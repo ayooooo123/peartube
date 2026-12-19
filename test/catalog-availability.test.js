@@ -283,3 +283,94 @@ test('after a failover, the swarm state follows the copy that serves, not the li
     'a settled listed copy does not settle a serving copy that is still discovering'
   )
 })
+
+test('shared slots use the core estimate for storage and file sizes for playback', async () => {
+  const key = hexFor(0x440000)
+  const sizes = [400 * 1024 + 11, 1050 * 1024 + 7]
+  const byteLength = sizes[0] + sizes[1]
+  const specs = sizes.map((size, i) => ({
+    entry: {
+      type: 'announce',
+      id: `clip:shared${i}`,
+      title: 'Shared ' + i,
+      size,
+      sha256: hexFor(0x450000 + i),
+      blobs: key,
+      blob: {
+        blockOffset: i ? 7 : 0,
+        blockLength: i ? 3 : 7,
+        byteOffset: i ? sizes[0] : 0,
+        byteLength: size
+      }
+    }
+  }))
+  for (const [first, second, orphan] of [
+    [7, 0, 0],
+    [0, 3, 524288],
+    [4, 1, 524288],
+    [7, 3, 0]
+  ]) {
+    const { ctx } = makeAvailabilityCtx(specs)
+    ctx.blobs.cachedBlobs.set(key, { blocks: first + second, byteLength, length: 10 })
+    ctx.blobs.entryCachedBytes = async (_, entry, usage) => {
+      const blocks = entry.blob.blockOffset ? second : first
+      if (usage) usage.blocks = blocks
+      return Math.round((blocks / entry.blob.blockLength) * entry.size)
+    }
+    const rows = await createCatalog(ctx).search()
+    assert.deepEqual(
+      rows.map((r) => r.cachedBytes),
+      [Math.round((first / 7) * sizes[0]), Math.round((second / 3) * sizes[1])]
+    )
+    const total = Math.round(((first + second) / 10) * byteLength) + orphan
+    assert.equal(total - rows.reduce((n, r) => n + (r.listedBytes ?? r.cachedBytes), 0), orphan)
+  }
+})
+
+test('a film that failed over between two copies owns the bytes held of both', async () => {
+  const copy = (n, cached) => ({
+    cached,
+    open: true,
+    wholePeers: 1,
+    settled: true,
+    rangesKnown: true,
+    entry: {
+      type: 'announce',
+      id: 'imdb:tt0133093',
+      title: 'The Matrix',
+      size: SIZE,
+      sha256: hexFor(0x420000),
+      blobs: hexFor(0x430000 + n),
+      blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
+    }
+  })
+  const first = copy(1, SIZE)
+  const alias = copy(1, SIZE)
+  alias.entry.id = 'imdb:tt0133094'
+  const other = copy(1, SIZE)
+  other.entry.id = 'imdb:tt0133095'
+  other.entry.blob.blockOffset = 55
+  for (const [specs, titles, bytes] of [
+    [[first], 1, SIZE],
+    [[first, first], 1, SIZE],
+    [[first, alias], 2, SIZE],
+    [[first, alias, other], 3, 2 * SIZE]
+  ]) {
+    const rows = await createCatalog(makeAvailabilityCtx(specs).ctx).search()
+    assert.equal(rows.length, titles)
+    assert.ok(rows.every((r) => r.cachedBytes === SIZE))
+    assert.equal(
+      rows.reduce((n, r) => n + (r.listedBytes ?? r.cachedBytes), 0),
+      bytes
+    )
+  }
+  // It played the first publisher's copy for 1 MB, then failed over to the second.
+  const { ctx } = makeAvailabilityCtx([copy(1, 1_000_000), copy(2, 3_000_000)])
+  const results = await createCatalog(ctx).search()
+  assert.equal(results.length, 1, 'one film, listed once')
+  assert.deepEqual(
+    [results[0].cachedBytes, results[0].copyBytes],
+    [3_000_000, 1_000_000],
+    'the listed copy and the copy it failed over from'
+  )
+})

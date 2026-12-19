@@ -2227,6 +2227,7 @@ const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
 let cameFrom = ''
+let savedListenDetail = false
 function lastRoom () {
   let last = ''
   try { last = localStorage.getItem(ROOM_KEY) || '' } catch {}
@@ -2274,9 +2275,23 @@ function goPlace (hash, then) {
 }
 function showTab () {
   const place = readPlace()
+  const fromSavedListen = savedMusicView()
   cameFrom = tab
   tab = place.name
+  // At hashchange history.state already belongs to the destination. Carry
+  // the previous detail's origin separately for album ↔ artist links.
+  if (tab === 'album' || tab === 'artist') {
+    savedListenDetail = history.state?.savedListen ?? fromSavedListen
+    if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
+  } else savedListenDetail = false
   placeArg = place.arg
+  if (tab === 'watch') {
+    watchSaved = history.state?.savedWatch ?? watchSaved
+    if (history.state?.savedWatch == null) history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  }
+  if (tab === 'title' && history.state?.savedWatch == null) {
+    history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
+  }
   // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
@@ -2820,6 +2835,33 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
+// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
+// second publisher's copy holds bytes of both).
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
+// A row holds its own file and the other copies merged into it (an album track saved from two releases).
+const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
+// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
+// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
+// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
+// named apart instead of hiding inside it.
+const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
+// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
+const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
+function keptBytes (st, entries) {
+  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  let listed = 0
+  for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
+  const unlisted = Math.max(0, total - listed)
+  return { total, unlisted }
+}
+function keptText (st, entries) {
+  const k = keptBytes(st, entries)
+  const maxB = Number(st.cacheMaxBytes) || 0
+  return 'Kept ' + size(k.total) +
+    (maxB > 0 ? ' · cache ' + size(Number(st.cachedBytes) || 0) + ' of ' + size(maxB) : '') +
+    (k.unlisted ? ' · ' + size(k.unlisted) + ' in no title' : '')
+}
 const playable = e => Boolean(e?.streamUrl && !e.locked)
 const readableHere = e => playable(e) && !e.private && saved(e)
 const where = e => saved(e) ? 'Saved here' : e.cachedBytes ? 'Partly saved' : 'On the network'
@@ -2856,7 +2898,7 @@ function buildTiles () {
     if (t.kind === 'album') continue
     t.items.sort((a, b) => (a.season - b.season) || (a.episode - b.episode) || (b.e.size - a.e.size))
     t.saved = t.items.filter(i => saved(i.e)).length
-    t.partial = t.items.some(i => !saved(i.e) && i.e.cachedBytes)
+    t.partial = partlyHere(t.items)
   }
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
@@ -2933,7 +2975,7 @@ function mergeAlbums (tiles) {
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
-      partial: rows.some(i => !saved(i.e) && i.e.cachedBytes),
+      partial: partlyHere(rows),
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
@@ -3104,7 +3146,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle()
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -4583,17 +4625,29 @@ function renderWatchChannels (all) {
   return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
     h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
 }
+// Selection and queues use held rows. Leave the original tile intact for
+// availability, version counts and the partial-save badge.
+function savedWatchView () {
+  return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
+}
+function watchCandidates (t) {
+  return savedWatchView() ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
+}
+function playWatchItem (t, i) {
+  if (t.kind === 'show') return startShowQueue(watchCandidates(t), i, false)
+  play(i.e)
+}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
   const feat = first ? first.t : all.find(t => t.saved === t.items.length) || all[0]
   if (!feat) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const up = first ? { i: first.i } : nextUp(feat)
+  const up = first ? { i: first.i } : nextUp(watchCandidates(feat))
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
-    h('button', { class: 'btn primary', type: 'button', onclick: () => play(up.i.e) }, heroIcon('play'), first ? 'Continue' : 'Play'),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => playWatchItem(feat, up.i) }, heroIcon('play'), first ? 'Continue' : 'Play'),
     h('a', { class: 'btn', href: '#title/' + encodeURIComponent(feat.key) }, 'Details')
   ]
   box.replaceChildren(h('div', { class: 'watch-hero', style: '--h:' + hueOf(feat.title) },
@@ -4610,15 +4664,15 @@ function renderWatchHero (all, keep) {
 function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
-  const all = watchSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = watchSaved ? every.filter(heldHere) : every
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(all) : []
+  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
   const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
-    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length)].join('|')
+    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
@@ -4656,7 +4710,7 @@ function renderLibrary (force) {
     ...shown.map(t => wide ? wideTile(t, tileLine(t), 0, () => openDetail(t.key)) : videoTile(t)),
     ...(main.length > libShown ? [h('div', { class: 'more', id: 'libMore' }, h('button', { class: 'btn', onclick: showMore }, 'Show more'))] : []))
   const parts = []
-  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => play(k.i.e))))))
+  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => playWatchItem(k.t, k.i))))))
   const extra = kind === 'all' && films.length ? clips : []
   parts.push(keep.length || extra.length ? homeRow(wide ? 'Clips' : 'Movies and series', '', '', grid) : grid)
   if (extra.length) parts.push(homeRow('Clips', 'All clips', '#watch/clips', h('div', { class: 'grid wide-grid' }, extra.slice(0, 12).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
@@ -4674,7 +4728,12 @@ function renderLibrary (force) {
   }
 }
 function showMore () { libShown += 60; renderLibrary() }
-$('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
+$('watchSaved').onclick = () => {
+  watchSaved = !watchSaved
+  history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  libShown = 60
+  renderLibrary(true)
+}
 
 // ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
@@ -4814,7 +4873,7 @@ function renderTracksTable (rows, label) {
 function renderListenActs (list, label) {
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
-  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing')
+  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
     ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
@@ -4822,19 +4881,60 @@ function renderListenActs (list, label) {
     firstBtn,
     h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
 }
+function savedMusicView () {
+  return tab === 'listen' ? listenSaved : savedListenDetail
+}
+// Keep full albums for facts and deletion. Every playback action uses the
+// held rows, promoting a held alternate before ranking likes or queuing.
+function heldAlbum (t) {
+  const items = []
+  for (const i of t.items) {
+    if (heldPlayableSong(i.e)) items.push(i)
+    else {
+      const e = i.alts?.find(heldPlayableSong)
+      if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
+    }
+  }
+  return { ...t, items }
+}
+// Only copies folded into the same album row can replace an evicted song.
+let heldMusicFrom = null
+const heldMusicCopies = new Map()
+function heldSong (key) {
+  if (heldMusicFrom !== S.entries) {
+    heldMusicCopies.clear()
+    for (const t of libraryTiles()) {
+      if (t.kind !== 'album') continue
+      for (const { e, alts } of t.items) {
+        const first = heldPlayableSong(e) ? e : alts.find(heldPlayableSong)
+        if (!first) continue
+        heldMusicCopies.set(e.key, first)
+        for (const a of alts) heldMusicCopies.set(a.key, heldPlayableSong(a) ? a : first)
+      }
+    }
+    heldMusicFrom = S.entries
+  }
+  return heldMusicCopies.get(key)
+}
+function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
+function canResumeMusic () {
+  return !savedMusicView() || queue.every(e => e.savedOnly && heldSong(e.key))
+}
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
-  const all = listenSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all)
+  const songs = listenSaved ? all.map(heldAlbum) : all
+  const tracks = albumTracksList(songs)
+  const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+    ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
@@ -7233,26 +7333,27 @@ function isSeriesEpisodeEntry (e) {
   return e.season != null && e.episode != null
 }
 function startClipQueue (e, startAt) {
-  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+  const savedOnly = savedWatchView()
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
   const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
   const nextItems = []
   for (const t of rotated) {
-    const it = t.items.find(i => playable(i.e))
+    const it = t.items.find(i => playable(i.e) && (!savedOnly || rowHeldBytes(i) > 0))
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
   if (!nextItems.length) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
-function play (e, at, fromQueue = false) {
+function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
@@ -7277,7 +7378,7 @@ function play (e, at, fromQueue = false) {
       if (startClipQueue(e, at)) return
     }
   }
-  openPlayer(e, at == null ? resumeAtFor(e) : at)
+  openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
 }
 function downloadHref (e, nameOverride) {
   if (!e || !e.streamUrl) return ''
@@ -7387,7 +7488,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
       !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
-      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo(videoEntry(e, e.title || text, text)) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
@@ -7548,7 +7649,9 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key
+// Pausing the current audio never starts a file, even if refresh evicted a later song.
+const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
+const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -7627,18 +7730,26 @@ const canQueue = e => playable(e) && e.season != null && e.episode != null && !S
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
+// Save the restriction per occurrence, including additions to mixed queues.
+function queuedSongs (list) {
+  const songs = list.filter(canQueue)
+  if (savedMusicView()) {
+    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
+  }
+  return songs
+}
 function startQueue (list, start, title, verb = 'Playing') {
-  const q = list.filter(canQueue)
+  const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  const i = Math.max(0, q.indexOf(start))
+  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
-  const added = list.filter(canQueue)
+  const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
     // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
@@ -7664,9 +7775,18 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
+function resolveQueuedSong (i) {
+  const song = queue[i]
+  if (!song?.savedOnly) return song
+  const current = heldSong(song.key)
+  if (!current) return null
+  if (current.key === song.key && current.streamUrl === song.streamUrl) return song
+  queueRevision++
+  return (queue[i] = { ...current, savedOnly: true })
+}
 function playAt (i, announce, offset = 0) {
-  const e = queue[i]
-  if (!e) return
+  const e = resolveQueuedSong(i)
+  if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
   heldForVideo = false
@@ -7693,6 +7813,10 @@ function musicToggle () {
   if (npState === 'done') playAt(0, nowLine('Playing', 0))
   else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
   else if (a.paused) {
+    const previous = queue[queueIndex]
+    const current = resolveQueuedSong(queueIndex)
+    if (!current) return toast('This song is no longer saved here.')
+    if (current !== previous) return playAt(queueIndex, '', musicPosition())
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -7714,13 +7838,21 @@ function skipMusic (i) {
   paintBar()
 }
 function musicNext () {
-  if (queueIndex + 1 < queue.length) skipMusic(queueIndex + 1)
-  else if (repeatList && queue.length) skipMusic(0)
+  const end = repeatList ? queueIndex + queue.length : queue.length - 1
+  for (let n = queueIndex + 1; n <= end; n++) {
+    const i = n % queue.length
+    if (resolveQueuedSong(i)) { skipMusic(i); return true }
+  }
+  return false
 }
 function musicPrev () {
   if (!queue.length) return
   if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else skipMusic(queueIndex - 1)
+  else {
+    for (let i = queueIndex - 1; i >= 0; i--) {
+      if (resolveQueuedSong(i)) { skipMusic(i); break }
+    }
+  }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
@@ -7755,7 +7887,7 @@ function removeUpcoming (i, clear) {
 }
 function trackEnded () {
   if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (queueIndex + 1 < queue.length || repeatList) { musicNext(); return }
+  if (musicNext()) return
   npState = 'done'
   toast('Finished “' + albumName(queueTitle) + '”')
   saveMusic(true)
@@ -7780,7 +7912,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -7801,7 +7933,7 @@ function restoreMusic () {
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
-    queue.push(e)
+    queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
   queueRevision++
   queueTitle = m.title || cur.title
@@ -7993,7 +8125,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')
@@ -8404,6 +8536,8 @@ function computeDetailSignature () {
   const base = [
     tab,
     placeArg,
+    history.state?.savedWatch,
+    history.state?.savedListen,
     S.loaded ? 1 : 0,
     needsToken ? 1 : 0,
     S.status && S.status.privateRouting ? 1 : 0,
@@ -8413,7 +8547,7 @@ function computeDetailSignature () {
   if (tab === 'artist') {
     const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
       .sort((a, b) => a.album.localeCompare(b.album))
-    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, i.e.cachedBytes || 0, i.e.local ? 1 : 0, i.e.locked ? 1 : 0])]))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, heldBytes(i.e), i.e.local ? 1 : 0, i.e.locked ? 1 : 0, i.alts?.map(e => [e.key, heldBytes(e)])])]))
     return JSON.stringify(base)
   }
   const t = libraryTiles().find(x => x.key === placeArg)
@@ -8428,7 +8562,7 @@ function computeDetailSignature () {
     return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
-    ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
+    ? relatedAlbums(t).map(x => x.key).sort()
     : []
   base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
@@ -8572,13 +8706,17 @@ function albumQuietLine (t) {
   const rest = [bytes ? size(bytes) : '', tileState(t)[0], t.releases > 1 ? 'from ' + t.releases + ' releases' : ''].filter(Boolean).join(' · ')
   return [h('span', { 'data-av': t.key }, verdict), h('span', null, (verdict && rest ? ' · ' : '') + rest)]
 }
+function relatedAlbums (t) {
+  return libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist) && (!savedMusicView() || heldHere(x)))
+}
 function renderAlbumPage (box, t) {
   $('placeName').textContent = t.album
-  const list = albumTracks(t)
-  const common = commonQuality(t)
-  const discs = [...new Set(t.items.map(i => i.season))].sort((a, b) => a - b)
+  const songs = savedMusicView() ? heldAlbum(t) : t
+  const list = albumTracks(songs)
+  const common = commonQuality(songs)
+  const discs = [...new Set(songs.items.map(i => i.season))].sort((a, b) => a - b)
   const also = albumAlso(t)
-  const more = t.artist ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)) : []
+  const more = t.artist ? relatedAlbums(t) : []
   box.replaceChildren(h('div', { class: 'page' },
     h('div', { class: 'page-art' }, albumArt(t, 'xl')),
     h('div', { class: 'page-head' },
@@ -8592,14 +8730,14 @@ function renderAlbumPage (box, t) {
       allYt(t) ? h('div', { class: 'tag-row' }, h('span', { class: 'tag' }, 'Lossy')) : null,
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
-      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
+      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
       list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
-        h('div', { class: 'rows tracks' }, t.items.filter(i => i.season === d).map(i => trackRow(i, t, common)))]).flat(),
+        h('div', { class: 'rows tracks' }, songs.items.filter(i => i.season === d).map(i => trackRow(i, songs, common)))]).flat(),
       more.length ? h('h3', { class: 'sec-head' }, 'More by ' + t.artist) : null,
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
@@ -8609,12 +8747,13 @@ function renderAlbumPage (box, t) {
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
-  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || ''))
+  const savedOnly = savedMusicView()
+  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || '') && (!savedOnly || heldHere(t)))
     .sort((a, b) => a.album.localeCompare(b.album))
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albums.flatMap(t => t.items.map(i => ({ t, i })))
+  const pairs = (savedOnly ? albums.map(heldAlbum) : albums).flatMap(t => t.items.map(i => ({ t, i })))
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },
@@ -8702,16 +8841,20 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at, fromQueue = false) {
+async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!e) return
   if (!fromQueue) primeAudioGesture()
-  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at, fromQueue)
+  if (savedOnly) {
+    const current = fromQueue ? e : heldVideoEntry(e)
+    if (!current) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue, true)
+  }
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at, fromQueue)
+  return play(e, at, fromQueue, false)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -8744,7 +8887,12 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const up = nextUp(t)
+  const candidates = watchCandidates(t)
+  if (!candidates.items.length) {
+    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+    return
+  }
+  const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
   const from = sourceName(t.items[0].e.source)
@@ -8762,13 +8910,13 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
         : null,
       srcTarget
         ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
@@ -8778,7 +8926,7 @@ function renderTitlePage (box, t) {
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t),
-    h('div', { class: 'page-body' }, titleBody(t)))
+    h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
@@ -9505,7 +9653,7 @@ function renderNetFlow (st) {
     netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
     netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
     netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
 function createP2pStatsPanel () {
@@ -9607,9 +9755,7 @@ function createP2pStatsPanel () {
           h('span', { class: 'p2p-band-bytes' }, bytesTxt))
       }))
 
-      const cached = Number(curSt.cachedBytes) || 0
-      const maxB = Number(curSt.cacheMaxBytes) || 0
-      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
@@ -9703,9 +9849,7 @@ function renderNetworkViz () {
             h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
-        const cached = Number(curSt.cachedBytes) || 0
-        const maxB = Number(curSt.cacheMaxBytes) || 0
-        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+        keptEl.textContent = keptText(curSt, S.entries)
       }
     }
   }
@@ -10712,6 +10856,15 @@ function renderCatalogItemRow (item) {
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+// The same file can appear twice, once from Saved here and once from Find.
+// Keep the choice on the occurrence, not the file or the current page.
+function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
+  return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
+}
+function heldVideoEntry (entry) {
+  return S.entries.find(e => e.key === entry.key && heldBytes(e) > 0 && playable(e))
+}
+
 let videoQueue = []
 let videoQueueIdx = -1
 let videoQueueShuffle = false
@@ -10786,12 +10939,14 @@ function prewarmNextVideo () {
 async function playVideoQueueAt (idx, at = null) {
   cancelVideoAutoAdvance()
   if (idx < 0 || idx >= videoQueue.length) return
-  videoQueueIdx = idx
   const q = videoQueue[idx]
+  const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
+  videoQueueIdx = idx
   updateVideoQueueControls()
   prewarmNextVideo()
-  if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true)
+  if (q.kind === 'entry' && entry) {
+    await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -10846,13 +11001,7 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     seenEp.add(epKey)
     deduped.push(i)
   }
-  const ordered = deduped.map(i => ({
-    kind: 'entry',
-    entry: i.e,
-    title: t.title + ' · ' + epCode(i),
-    sub: epWords(i),
-    id: i.e.id
-  }))
+  const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
   if (doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
@@ -10909,7 +11058,7 @@ function enqueueVideo (item, playNext = false) {
   if (!item) return
   if (!player || videoQueueIdx < 0 || !videoQueue.length) {
     if (player && playerEntry) {
-      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueue = [videoEntry(playerEntry, playerEntry.title, 'Now playing', player.savedOnly), item]
       videoQueueIdx = 0
       updateVideoQueueControls()
       prewarmNextVideo()
@@ -13475,7 +13624,7 @@ function prewarmEntry (e) {
   } catch (err) { void err }
 }
 
-function openPlayer (entry, at = 0) {
+function openPlayer (entry, at = 0, savedOnly = false) {
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
@@ -13645,6 +13794,7 @@ function openPlayer (entry, at = 0) {
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
+    savedOnly,
     startAt: initialAt,
     streamUrl,
     worker,

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { fold, likedSongId, songId, stripFeat } from './song-id.js'
 
 const ASSET_VER = (() => {
   try {
@@ -2488,6 +2489,8 @@ function paintBoot () {
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 async function refresh () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
+  if (S.restoringLibrary) return
+  const generation = S.likedGeneration
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
@@ -2501,6 +2504,7 @@ async function refresh () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
+    if (generation !== S.likedGeneration || S.restoringLibrary) return
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -2516,6 +2520,7 @@ async function refresh () {
     noticeJobs(!S.loaded)
     S.loaded = true
     restoreMusic()
+    syncLikedWithAccount()
   } catch (err) {
     S.offline = !needsToken
   }
@@ -2861,20 +2866,12 @@ function buildTiles () {
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
 }
+// fold, stripFeat and the song id rule every client shares (src/song-id.js, spec/song-id-vectors.json).
+${[fold, stripFeat, songId, likedSongId].map(String).join('\n')}
 // An album is its artist and its name, not its release id: a peer that tagged by release group and another that
 // tagged by release announce the same album under two ids, and both land here as one tile. A track held twice is one
 // row, playing the copy saved here (or the larger one). The album's name is what most of its tracks' titles say, so
 // one badly tagged track ("Untitled album") neither renames the album nor splits it off.
-// Case, width and punctuation fold away; so do the accents of Latin and Greek letters. A mark stays where its
-// script uses it as a letter: Cyrillic й and ё, and the marks of Indic, Arabic and other scripts. Turkish has two
-// i's; both fold to i, and a Greek final sigma folds to σ.
-const ACCENT_BASE = /[A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF\\u2C60-\\u2C7F\\uA720-\\uA7FF\\u0370-\\u03FF\\u1F00-\\u1FFF]/
-const fold = s => String(s || '').toLowerCase().normalize('NFKD')
-  .replace(/(.)[\\u0300-\\u036F]+/gu, (all, base) => ACCENT_BASE.test(base) ? base : all)
-  .replace(/ı/g, 'i')
-  .replace(/ς/g, 'σ')
-  .replace(/[^\\p{L}\\p{N}\\p{M}]+/gu, ' ')
-  .trim()
 function mergeAlbums (tiles) {
   const groups = new Map()
   for (const t of [...tiles.values()]) {
@@ -3114,33 +3111,156 @@ function toggleAlbum (t) {
 const LIKED_KEY = 'peartube.likedSongs.v1'
 const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
 const likedMap = new Map()
+// Keep ambiguous legacy likes local. A library title match alone cannot identify the original song.
+const legacyLiked = new Set()
+let likedChannel = ''
+S.likedGeneration = 0
+S.restoringLibrary = false
+let likedSuffix = ''
+function selectLikedChannel (channel = '') {
+  channel = channel || ''
+  if (channel === likedChannel) return
+  likedChannel = channel
+  S.likedGeneration++
+  likedMap.clear()
+  legacyLiked.clear()
+  likeWrites.clear()
+  clearTimeout(likeRetry)
+  likeDraining = false
+  likedMergeEdits = null
+  likedSyncAt = 0
+  if (!channel) return
+  // Only the first channel may use the original unscoped stores.
+  likedSuffix = ':' + channel
+  if (channel === 'guest') {
+    loadLiked()
+    return
+  }
+  try {
+    const owner = 'peartube.likedOwner.v1'
+    if (!localStorage.getItem(owner)) localStorage.setItem(owner, channel)
+    if (localStorage.getItem(owner) === channel) likedSuffix = ''
+  } catch (err) { /* storage disabled */ }
+  loadLiked()
+  loadLikeWrites()
+}
 function loadLiked () {
   try {
-    const raw = JSON.parse(localStorage.getItem(LIKED_KEY) || '[]')
+    const raw = JSON.parse(localStorage.getItem(LIKED_KEY + likedSuffix) || '[]')
     if (!Array.isArray(raw)) return
     for (const item of raw) {
-      if (item && typeof item.id === 'string' && item.id) likedMap.set(item.id, item)
+      if (!item || typeof item.id !== 'string' || !item.id) continue
+      const id = likedSongId(item)
+      if (item.id.startsWith('song:') && id.startsWith('title:')) {
+        likedMap.set(item.id, item)
+        legacyLiked.add(item.id)
+      } else likedMap.set(id, { ...item, id })
     }
   } catch (err) { /* ignore storage errors */ }
 }
-loadLiked()
 function saveLiked () {
   const list = [...likedMap.values()].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
-  try { localStorage.setItem(LIKED_KEY, JSON.stringify(list)) } catch (err) { /* ignore storage errors */ }
+  try { localStorage.setItem(LIKED_KEY + likedSuffix, JSON.stringify(list)) } catch (err) { /* ignore storage errors */ }
 }
-function stripFeat (s) {
-  return String(s || '')
-    .replace(/\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]/gi, '')
-    .replace(/\\s+(?:feat\\.?|ft\\.?|featuring)\\b.+$/i, '')
-    .trim()
+// Liked Songs belong to the account: each like or unlike is one account record (like:<song id>), so every device
+// of the account shows the same hearts. The page keeps its own copy and merges the account's on each refresh.
+// A like keeps every input of its id (externalVideoId too), so the id it was saved under stays its id.
+const likeRecord = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '', likedAt: r.addedAt || 0 })
+const likedFromAccount = r => ({ id: r.id, addedAt: r.likedAt || 0, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '' })
+// The page's account writes of likes, one at a time in the order they were made, each kept (across reloads too)
+// until the account confirms it. An unlike stays a pending delete until then, so a refresh that still finds the
+// like on the account cannot bring it back; a like made after it replaces it and goes out once the delete is done.
+const LIKE_WRITES_KEY = 'peartube.likedWrites.v1'
+const likeWrites = new Map() // song id -> { op: 'put', value } | { op: 'del' }
+function loadLikeWrites () {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LIKE_WRITES_KEY + likedSuffix) || '[]')
+    for (const w of Array.isArray(raw) ? raw : []) {
+      if (!w || typeof w.id !== 'string' || !w.id) continue
+      if (w.op === 'del') likeWrites.set(w.id, { op: 'del' })
+      else if (w.op === 'put' && w.value) likeWrites.set(w.id, { op: 'put', value: w.value })
+    }
+  } catch (err) { /* ignore storage errors */ }
+}
+function saveLikeWrites () {
+  try { localStorage.setItem(LIKE_WRITES_KEY + likedSuffix, JSON.stringify([...likeWrites].map(([id, w]) => ({ id, ...w })))) } catch (err) { /* ignore storage errors */ }
+}
+// A merge may arrive after the account has already acknowledged a newer edit.
+let likedMergeEdits = null
+function writeLike (id, w) {
+  if (likedChannel === 'guest') return
+  likedMergeEdits?.add(id)
+  likeWrites.set(id, w)
+  saveLikeWrites()
+  drainLikeWrites()
+}
+let likeDraining = false
+let likeRetry = 0
+async function drainLikeWrites () {
+  if (likeDraining || !likedChannel) return
+  const generation = S.likedGeneration
+  const owner = 'libraryChannel=' + encodeURIComponent(likedChannel)
+  likeDraining = true
+  try {
+    for (;;) {
+      const first = likeWrites.entries().next()
+      if (first.done) return
+      const [id, w] = first.value
+      try {
+        if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
+        else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id) + '&' + owner, { method: 'DELETE' })
+        if (generation !== S.likedGeneration) return
+      } catch (err) {
+        if (generation !== S.likedGeneration) return
+        // No account yet, or the relay is away: the write waits and goes out again.
+        clearTimeout(likeRetry)
+        likeRetry = setTimeout(drainLikeWrites, 30000)
+        return
+      }
+      // A write made for this song while this one was out replaced it and goes out next.
+      if (likeWrites.get(id) === w) likeWrites.delete(id)
+      saveLikeWrites()
+    }
+  } finally {
+    if (generation === S.likedGeneration) likeDraining = false
+  }
+}
+let likedSyncAt = 0
+selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
+async function syncLikedWithAccount () {
+  if (S.restoringLibrary) return
+  selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
+  if (!likedChannel || likedChannel === 'guest') return
+  const generation = S.likedGeneration
+  if (likedMergeEdits || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
+  likedMergeEdits = new Set(likeWrites.keys())
+  likedSyncAt = Date.now() + 5000
+  try {
+    drainLikeWrites()
+    const mine = [...likedMap.values()].filter(r => !legacyLiked.has(r.id))
+    const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
+    const plan = (await api('/v1/account/merge-plan?libraryChannel=' + encodeURIComponent(likedChannel), { body: { localSnapshot } })).likedSongs || {}
+    if (generation !== S.likedGeneration) return
+    let changed = false
+    for (const id of plan.remove || []) if (!likedMergeEdits.has(id)) changed = likedMap.delete(id) || changed
+    for (const r of plan.put || []) {
+      if (likedMergeEdits.has(r.id)) continue
+      likedMap.set(r.id, likedFromAccount(r))
+      changed = true
+    }
+    if (changed) { saveLiked(); syncLikedUi() }
+    for (const id of plan.upload || []) if (likedMap.has(id) && !likedMergeEdits.has(id)) writeLike(id, { op: 'put', value: likeRecord(likedMap.get(id)) })
+  } catch (err) {
+    // No account on this relay yet, or it refused a write: ask again in a minute, not on every refresh.
+    if (generation === S.likedGeneration) likedSyncAt = Date.now() + 60000
+  } finally {
+    if (generation === S.likedGeneration) likedMergeEdits = null
+  }
 }
 function canonicalSongId (e, t) {
   if (!e) return ''
-  const rawArtist = (e.music && e.music.artist) || (t && t.artist) || ''
-  const artist = fold(stripFeat(rawArtist))
-  const title = fold(stripFeat(trackName(e)))
-  if (artist || title) return 'song:' + artist + '|' + title
-  return 'key:' + String(e.key || '')
+  const artist = (e.music && e.music.artist) || (t && t.artist) || ''
+  return songId({ title: trackName(e), artist, entryKey: e.key })
 }
 function isLiked (e, t) {
   const id = canonicalSongId(e, t)
@@ -3191,7 +3311,8 @@ function syncLikedUi () {
   if (tab === 'listen') renderMusic(true)
 }
 function toggleLiked (e, t, btn) {
-  if (!e) return
+  if (!e || !likedChannel || S.restoringLibrary) return
+  const generation = S.likedGeneration
   const resolvedTile = t || tileOf(e)
   const id = canonicalSongId(e, resolvedTile)
   if (!id) return
@@ -3201,26 +3322,33 @@ function toggleLiked (e, t, btn) {
     likedMap.delete(id)
     saveLiked()
     syncLikedUi()
+    writeLike(id, { op: 'del' })
     toast('Removed “' + name + '” from Liked Songs', {
       label: 'Undo',
       onclick: () => {
+        if (generation !== S.likedGeneration) return
         likedMap.set(id, prev)
         saveLiked()
         syncLikedUi()
+        writeLike(id, { op: 'put', value: likeRecord(prev) })
         toast('Restored “' + name + '” to Liked Songs')
       }
     })
     return
   }
-  likedMap.set(id, {
+  const liked = {
     id,
     addedAt: Date.now(),
     title: name,
     artist: (e.music && e.music.artist) || (resolvedTile && resolvedTile.artist) || '',
-    albumKey: resolvedTile ? resolvedTile.key : ''
-  })
+    album: (e.music && e.music.album) || (resolvedTile && resolvedTile.title) || '',
+    albumKey: resolvedTile ? resolvedTile.key : '',
+    entryKey: e.key || ''
+  }
+  likedMap.set(id, liked)
   saveLiked()
   syncLikedUi()
+  writeLike(id, { op: 'put', value: likeRecord(liked) })
   if (btn && btn.isConnected) {
     btn.classList.remove('pop')
     void btn.offsetWidth
@@ -8920,10 +9048,21 @@ $('recoverForm').onsubmit = async ev => {
   const mnemonic = $('recoverInput').value.trim()
   if (!mnemonic) { say('recoverMsg', 'Add the 12 words that came with the channel.', true); $('recoverInput').focus(); return }
   await act(ev.submitter, async () => {
-    S.identity = await api('/v1/identity/recover', { body: { mnemonic } })
-    $('recoverInput').value = ''
-    say('recoverMsg', 'Channel restored. The 12 words were discarded after deriving your vault key.')
-    refresh()
+    if (S.restoringLibrary) return
+    S.restoringLibrary = true
+    S.likedGeneration++
+    try {
+      selectLikedChannel()
+      syncLikedUi()
+      S.identity = await api('/v1/identity/recover', { body: { mnemonic } })
+      selectLikedChannel(S.identity.channel)
+      $('recoverInput').value = ''
+      say('recoverMsg', 'Channel restored. The 12 words were discarded after deriving your vault key.')
+    } finally {
+      S.restoringLibrary = false
+      syncLikedUi()
+      refresh()
+    }
   }, 'recoverMsg')
 }
 

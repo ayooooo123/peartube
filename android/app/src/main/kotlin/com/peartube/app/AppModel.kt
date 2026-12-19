@@ -57,7 +57,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -1284,10 +1287,21 @@ class AppModel(private val app: Application) {
     val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
-    private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
-    val likedSongs = MutableStateFlow(likedSongsStore.load())
-    private val favoriteArtistsStore = FavoriteArtistFileStore(File(dataDir, "favorite-artists.json"))
-    val favoriteArtists = MutableStateFlow(favoriteArtistsStore.load())
+    private val libraryOwner = File(dataDir, "library-owner")
+    private val libraryGate = Mutex()
+    private var libraryRetry: Job? = null
+    private val mergeGate = Mutex()
+    private var libraryMergeEdits: MutableSet<String>? = null
+    private var mergeLibrary: LibraryAccountWrites? = null
+    @Volatile private var libraryChannel = ""
+    @Volatile private var linkingLibrary = false
+    private var likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
+    private var favoriteArtistsStore = FavoriteArtistFileStore(File(dataDir, "favorite-artists.json"))
+    @Volatile private var libraryWrites = LibraryAccountWrites(File(dataDir, "library-writes.json")) { key, value ->
+        sendLibraryWrite("", key, value)
+    }
+    val likedSongs = MutableStateFlow(if (libraryOwner.exists()) emptyList() else likedSongsStore.load())
+    val favoriteArtists = MutableStateFlow(if (libraryOwner.exists()) emptyList() else favoriteArtistsStore.load())
     val includeFollowedArtistsInLiked = MutableStateFlow(loadIncludeFollowedArtistsInLiked())
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
     val recentSongs = MutableStateFlow(recentSongsStore.load())
@@ -1597,19 +1611,28 @@ class AppModel(private val app: Application) {
         id.isNotBlank() && likedSongs.value.any { it.id == id }
 
     fun toggleLikeSong(record: SavedSongRecord): Boolean {
+        if (linkingLibrary || (libraryChannel.isEmpty() && libraryOwner.exists())) return false
         val (updated, nowLiked) = SongCollectionReducer.toggleLiked(likedSongs.value, record)
         likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
+        val store = likedSongsStore
+        scope.launch(Dispatchers.IO) { store.save(updated) }
+        val liked = updated.firstOrNull { it.id == record.id }
+        if (nowLiked && liked != null) {
+            writeLibraryItem(LibrarySyncReducer.likeKey(liked.id), liked.toLikeAccountJson())
+        } else if (!nowLiked) {
+            writeLibraryItem(LibrarySyncReducer.likeKey(record.id), null)
         }
         return nowLiked
     }
 
     fun restoreLikedSong(record: SavedSongRecord) {
+        if (linkingLibrary || (libraryChannel.isEmpty() && libraryOwner.exists())) return
         val updated = SongCollectionReducer.restoreLiked(likedSongs.value, record)
         likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
+        val store = likedSongsStore
+        scope.launch(Dispatchers.IO) { store.save(updated) }
+        updated.firstOrNull { it.id == record.id }?.let {
+            writeLibraryItem(LibrarySyncReducer.likeKey(it.id), it.toLikeAccountJson())
         }
     }
 
@@ -1650,6 +1673,7 @@ class AppModel(private val app: Application) {
         subscribers: String = "",
         songs: List<YtmSongItem> = emptyList(),
     ): Boolean {
+        if (linkingLibrary || (libraryChannel.isEmpty() && libraryOwner.exists())) return false
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
         val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
@@ -1660,10 +1684,17 @@ class AppModel(private val app: Application) {
             subscribers = subscribers.trim(),
             songs = savedSongs,
         )
+        val unfollowed = favoriteArtists.value.filter { it.matches(record.browseId, record.name) }
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         favoriteArtists.value = updated
-        scope.launch(Dispatchers.IO) {
-            favoriteArtistsStore.save(updated)
+        val store = favoriteArtistsStore
+        scope.launch(Dispatchers.IO) { store.save(updated) }
+        if (nowFavorited) {
+            updated.firstOrNull { it.matches(record.browseId, record.name) }?.let {
+                writeLibraryItem(LibrarySyncReducer.artistKey(it.accountId), it.toAccountJson())
+            }
+        } else {
+            unfollowed.forEach { writeLibraryItem(LibrarySyncReducer.artistKey(it.accountId), null) }
         }
         if (nowFavorited && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
@@ -1682,7 +1713,7 @@ class AppModel(private val app: Application) {
                 } else {
                     page.topSongs
                 }
-                if (fullSongs.isNotEmpty()) {
+                if (fullSongs.isNotEmpty() && store === favoriteArtistsStore && !linkingLibrary) {
                     updateFavoriteArtistDiscography(
                         browseId = page.browseId,
                         name = page.name.ifBlank { cleanName },
@@ -1715,9 +1746,8 @@ class AppModel(private val app: Application) {
         )
         if (updated !== favoriteArtists.value) {
             favoriteArtists.value = updated
-            scope.launch(Dispatchers.IO) {
-                favoriteArtistsStore.save(updated)
-            }
+            val store = favoriteArtistsStore
+            scope.launch(Dispatchers.IO) { store.save(updated) }
         }
     }
 
@@ -10003,7 +10033,7 @@ class AppModel(private val app: Application) {
                 val res = worker.pairJoin(
                     uriOrCode = trimmed,
                     deviceName = deviceName,
-                    applyNow = localOwn.isEmpty(),
+                    applyNow = false,
                 )
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
@@ -10012,7 +10042,7 @@ class AppModel(private val app: Application) {
                 val seed = res.masterSeed
                 val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
                 val currentChannel = status.value?.channel.orEmpty()
-                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
+                if ((localOwn.isNotEmpty() || hasPersonalLibrary()) && res.channelKey != currentChannel) {
                     pendingLocalMigration.value = PendingLocalMigration(
                         masterSeed = seed,
                         mnemonic = legacyPhrase,
@@ -10056,7 +10086,7 @@ class AppModel(private val app: Application) {
         }
         if (pairBusy.value) return
         val localOwn = localOwnPublishedEntries()
-        if (localOwn.isNotEmpty()) {
+        if (localOwn.isNotEmpty() || hasPersonalLibrary()) {
             pendingLocalMigration.value = PendingLocalMigration(
                 masterSeed = "",
                 mnemonic = cleaned,
@@ -10103,6 +10133,7 @@ class AppModel(private val app: Application) {
                     deviceName = pending.deviceName.ifBlank { defaultDeviceName() },
                     importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
                     migrateLocalPersonalState = importLocalItems,
+                    importLibrary = importLocalItems,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10124,6 +10155,42 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private fun hasPersonalLibrary() = likedSongs.value.isNotEmpty() || favoriteArtists.value.isNotEmpty()
+
+    // The original files belong to exactly one channel. Never reassign them or transfer
+    // pending operations, even when the user explicitly imports the visible library.
+    private fun selectLibrary(channel: String, import: Boolean) {
+        val owner = channel.lowercase(Locale.ROOT)
+        if (owner == libraryChannel || !owner.matches(Regex("[0-9a-f]+"))) return
+        if (libraryOwner.createNewFile()) libraryOwner.writeText(owner)
+        val root = if (libraryOwner.readText() == owner) dataDir else File(dataDir, "libraries/$owner")
+        check(root.isDirectory || root.mkdirs()) { "Could not open account library" }
+        val songs = SongCollectionFileStore(File(root, "liked-songs.json"))
+        val artists = FavoriteArtistFileStore(File(root, "favorite-artists.json"))
+        val writes = LibraryAccountWrites(File(root, "library-writes.json")) { key, value ->
+            sendLibraryWrite(owner, key, value)
+        }
+        val pending = writes.pendingKeys()
+        val saved = songs.load()
+        val followed = artists.load()
+        val merged = if (!import) saved else (saved + likedSongs.value.filterNot {
+            LibrarySyncReducer.likeKey(it.id) in pending
+        }).distinctBy { it.id }
+        val combined = if (!import) followed else (followed + favoriteArtists.value.filterNot {
+            LibrarySyncReducer.artistKey(it.accountId) in pending
+        }).distinctBy { it.accountId }
+        if (merged != saved) songs.save(merged)
+        if (combined != followed) artists.save(combined)
+        likedSongsStore = songs
+        favoriteArtistsStore = artists
+        libraryRetry?.cancel()
+        libraryRetry = null
+        libraryWrites = writes
+        libraryChannel = owner
+        likedSongs.value = merged
+        favoriteArtists.value = combined
+    }
+
     private suspend fun applyLinkedAccount(
         masterSeed: String,
         mnemonic: String,
@@ -10132,6 +10199,37 @@ class AppModel(private val app: Application) {
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
         activity: FragmentActivity?,
+        importLibrary: Boolean = false,
+    ) {
+        linkingLibrary = true
+        try {
+            libraryGate.withLock {
+                // A restart between claim and reopen must not let the next account adopt old files.
+                if (libraryChannel.isEmpty()) {
+                    val previous = status.value?.channel.orEmpty()
+                    if (previous.isNotBlank()) selectLibrary(previous, false)
+                    libraryOwner.createNewFile()
+                }
+                linkWorker(masterSeed, mnemonic, channelKey, deviceName, importLocalChannelKey, migrateLocalPersonalState, activity, importLibrary)
+            }
+        } finally {
+            linkingLibrary = false
+        }
+        refresh()
+        syncFromAccount()
+        showLinkDeviceSheet.value = false
+        linkDeviceInitialCode.value = ""
+    }
+
+    private suspend fun linkWorker(
+        masterSeed: String,
+        mnemonic: String,
+        channelKey: String,
+        deviceName: String,
+        importLocalChannelKey: String?,
+        migrateLocalPersonalState: Boolean,
+        activity: FragmentActivity?,
+        importLibrary: Boolean,
     ) {
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
@@ -10179,6 +10277,11 @@ class AppModel(private val app: Application) {
                 runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }
             }
         }
+        val active = worker.status().channel
+        check(active.isNotBlank() && (resolvedChannel.isBlank() || active.equals(resolvedChannel, true))) {
+            "Linked account is not active"
+        }
+        selectLibrary(active, importLibrary)
         saveSettingsToDisk(nextSettings)
         settings.value = nextSettings
         markOnboardingCompleted()
@@ -10206,10 +10309,6 @@ class AppModel(private val app: Application) {
             migrateAndScrubPlaintextPersonalFiles()
         }
 
-        refresh()
-        syncFromAccount()
-        showLinkDeviceSheet.value = false
-        linkDeviceInitialCode.value = ""
         notice.value = "Linked to account"
     }
 
@@ -10428,6 +10527,8 @@ class AppModel(private val app: Application) {
     }
 
     private fun buildAccountLocalSnapshot(): JSONObject {
+        mergeLibrary = libraryWrites
+        libraryMergeEdits = libraryWrites.pendingKeys().toMutableSet()
         val curSettings = settings.value
         val ownChannel = status.value?.channel?.takeIf { it.isNotBlank() } ?: curSettings.tracker
         val sourcesArr = JSONArray().apply {
@@ -10475,6 +10576,12 @@ class AppModel(private val app: Application) {
             .put("privateRouting", curSettings.privateRouting)
             .put("relayThrough", JSONArray(curSettings.relayThrough))
             .put("bootstrap", JSONArray(curSettings.bootstrap))
+        val likedArr = JSONArray().apply {
+            likedSongs.value.forEach { put(JSONObject().put("id", it.id).put("likedAt", it.timestampMs)) }
+        }
+        val artistsArr = JSONArray().apply {
+            favoriteArtists.value.forEach { put(JSONObject().put("id", it.accountId).put("followedAt", it.favoritedAtMs)) }
+        }
 
         return JSONObject()
             .put("ownChannel", ownChannel.lowercase(Locale.ROOT))
@@ -10489,13 +10596,33 @@ class AppModel(private val app: Application) {
             .put("soulseek", slskObj)
             .put("visitedShelves", shelvesArr)
             .put("networkPrefs", netObj)
+            .put("likedSongs", likedArr)
+            .put("followedArtists", artistsArr)
     }
 
     suspend fun syncFromAccount(unlockVaultKey: String? = null) {
+        if (linkingLibrary || !mergeGate.tryLock()) return
+        try {
+            syncAccountSnapshot(unlockVaultKey)
+        } finally {
+            libraryMergeEdits = null
+            mergeLibrary = null
+            mergeGate.unlock()
+        }
+    }
+
+    private suspend fun syncAccountSnapshot(unlockVaultKey: String?) {
+        val session = libraryWrites
         runCatching { worker.accountSyncStatus() }.onSuccess { accountSyncStatus.value = it }
         if (vaultStatus.value.locked || pendingVaultLock) return
-        val localSnapshot = buildAccountLocalSnapshot()
-        val plan = runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
+        val plan = libraryGate.withLock {
+            if (linkingLibrary || session !== libraryWrites) return
+            val channel = runCatching { worker.status().channel }.getOrNull() ?: return
+            if (linkingLibrary || session !== libraryWrites || channel.isBlank() || !channel.equals(libraryChannel, true)) return
+            val localSnapshot = buildAccountLocalSnapshot()
+            runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
+        }
+        if (linkingLibrary || session !== libraryWrites) return
         applyingRemoteSync = true
         try {
             applyRemoteSourcesPlan(plan.sources)
@@ -10510,9 +10637,87 @@ class AppModel(private val app: Application) {
             }
             mergeRemoteAlbumArt(plan.albumArt)
             plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
+            applyRemoteLibraryPlans(plan)
         } finally {
             applyingRemoteSync = false
         }
+        uploadLocalLibraryItems(plan)
+    }
+
+    private fun applyRemoteLibraryPlans(plan: AccountMergePlan) {
+        if (linkingLibrary || mergeLibrary !== libraryWrites) return
+        val pending = libraryMergeEdits ?: libraryWrites.pendingKeys()
+        val likedPlan = LibrarySyncReducer.withoutPending(plan.likedSongs, "like:", pending)
+        val liked = LibrarySyncReducer.applyLiked(likedSongs.value, likedPlan)
+        if (liked !== likedSongs.value) {
+            likedSongs.value = liked
+            val store = likedSongsStore
+            scope.launch(Dispatchers.IO) { store.save(liked) }
+        }
+        val artistsPlan = LibrarySyncReducer.withoutPending(plan.followedArtists, "artist:", pending)
+        val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
+        if (artists !== favoriteArtists.value) {
+            favoriteArtists.value = artists
+            val store = favoriteArtistsStore
+            scope.launch(Dispatchers.IO) { store.save(artists) }
+        }
+    }
+
+    /** Writes the likes and follows only this device holds (made before they synced), and any write still waiting. */
+    private fun uploadLocalLibraryItems(plan: AccountMergePlan) {
+        if (linkingLibrary || mergeLibrary !== libraryWrites) return
+        val pending = libraryMergeEdits ?: libraryWrites.pendingKeys()
+        val likedById = likedSongs.value.associateBy { it.id }
+        plan.likedSongs.upload.forEach { id ->
+            val key = LibrarySyncReducer.likeKey(id)
+            if (key !in pending) likedById[id]?.let { libraryWrites.enqueue(key, it.toLikeAccountJson()) }
+        }
+        val artistsById = favoriteArtists.value.associateBy { it.accountId }
+        plan.followedArtists.upload.forEach { id ->
+            val key = LibrarySyncReducer.artistKey(id)
+            if (key !in pending) artistsById[id]?.let { libraryWrites.enqueue(key, it.toAccountJson()) }
+        }
+        flushLibraryWrites()
+    }
+
+    /**
+     * Each like, unlike, follow and unfollow is one account write. They go out one at a time through
+     * [libraryWrites], which keeps each until the account takes it, even while a merge runs.
+     */
+    private fun writeLibraryItem(key: String, value: JSONObject?) {
+        libraryMergeEdits?.add(key)
+        libraryWrites.enqueue(key, value)
+        flushLibraryWrites()
+    }
+
+    private fun flushLibraryWrites() {
+        val session = libraryWrites
+        if (libraryChannel.isBlank() || linkingLibrary || libraryRetry?.isActive == true || session.pendingKeys().isEmpty()) return
+        // Decide whether to retire on Main alongside edits. A new edit can arrive
+        // while the completed IO flush is waiting to resume on Main.
+        libraryRetry = scope.launch {
+            while (session === libraryWrites && !linkingLibrary) {
+                val done = withContext(Dispatchers.IO) {
+                    libraryGate.withLock {
+                        linkingLibrary || session !== libraryWrites || session.flush()
+                    }
+                }
+                if (session !== libraryWrites || session.pendingKeys().isEmpty()) return@launch
+                if (!done) delay(30_000)
+            }
+        }
+    }
+
+    /** One library write; true once the account (or its queue for a locked vault) holds it. */
+    private fun sendLibraryWrite(owner: String, key: String, value: JSONObject?): Boolean = runBlocking {
+        if (owner.isEmpty() || linkingLibrary || vaultStatus.value.locked || pendingVaultLock) return@runBlocking false
+        if (!worker.status().channel.equals(owner, true)) return@runBlocking false
+        val res = if (value != null) worker.accountPut(key, value) else worker.accountDelete(key)
+        if (res.optBoolean("queued", false)) {
+            val count = res.optInt("pendingCount", -1)
+            if (count >= 0) vaultStatus.value = vaultStatus.value.copy(pendingCount = count)
+        }
+        true
     }
 
     private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {
@@ -12816,6 +13021,7 @@ class AppModel(private val app: Application) {
     }
 
     private fun recordStatus(st: Status) {
+        if (!linkingLibrary && st.channel.isNotBlank()) selectLibrary(st.channel, false)
         status.value = st
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }

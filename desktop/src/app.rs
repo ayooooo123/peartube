@@ -28,7 +28,7 @@ use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
 use peartube::worker::{
-    AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
+    AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountLibrarySetPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
     AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource, STORE_DIR,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
@@ -55,8 +55,8 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
-    restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
+    LibraryWrites, SavedSongRecord, apply_liked_plan, canonical_song_id, like_account_key,
+    load_recent_songs, record_recent, restore_liked, save_recent_songs, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
 use crate::mini_drag::{
@@ -468,6 +468,10 @@ pub struct PearTube {
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
     pub liked_songs: Vec<SavedSongRecord>,
+    /// Likes and unlikes waiting for the account, sent one at a time.
+    library_writes: LibraryWrites,
+    library_epoch: u64,
+    library_gate: Arc<tokio::sync::Mutex<()>>,
     pub recent_songs: Vec<SavedSongRecord>,
     pub liked_filter: Entity<InputState>,
     _liked_filter: Subscription,
@@ -904,15 +908,10 @@ impl PearTube {
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
-        let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
-            (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
+        let (watch_history, visited_shelves, recent_songs) = if initial_vault_locked {
+            (HashMap::new(), Vec::new(), Vec::new())
         } else {
-            (
-                load_watch_history(),
-                load_visited_shelves(),
-                load_liked_songs(),
-                load_recent_songs(),
-            )
+            (load_watch_history(), load_visited_shelves(), load_recent_songs())
         };
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
@@ -1076,7 +1075,10 @@ impl PearTube {
             cmdk_open: false,
             home_hero_index: 0,
             home_scope: HomeScope::All,
-            liked_songs,
+            liked_songs: Vec::new(),
+            library_writes: LibraryWrites::default(),
+            library_epoch: 0,
+            library_gate: Arc::new(tokio::sync::Mutex::new(())),
             recent_songs,
             liked_filter: inputs.liked_filter,
             _liked_filter: inputs.liked_filter_sub,
@@ -1654,6 +1656,9 @@ impl PearTube {
     }
 
     pub fn record_status_sample(&mut self, status: Status) {
+        if !self.pair_busy && !self.vault.locked && self.library_writes.channel().is_empty() {
+            self.select_library(&status.channel, &[]);
+        }
         const MAX_SAMPLES: usize = 40;
         if self.net_down_hist.len() >= MAX_SAMPLES {
             self.net_down_hist.pop_front();
@@ -2850,8 +2855,8 @@ impl PearTube {
 
     // ---- Liked Songs & Signal-Weave Scrubber helpers ----
 
-    pub fn is_liked(&self, title: &str, artist: &str, album: &str) -> bool {
-        let id = canonical_song_id(title, artist, album);
+    pub fn is_liked(&self, title: &str, artist: &str, _album: &str) -> bool {
+        let id = canonical_song_id(title, artist);
         !id.is_empty() && self.liked_songs.iter().any(|r| r.id == id)
     }
 
@@ -2870,13 +2875,21 @@ impl PearTube {
     }
 
     pub fn toggle_like_record(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) -> bool {
+        if self.library_writes.channel().is_empty() {
+            return false;
+        }
+        let id = record.id.clone();
         let (added, removed) = toggle_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        self.library_writes.save_likes(&self.liked_songs);
         if added {
+            if let Some(value) = self.liked_songs.iter().find(|r| r.id == id).map(SavedSongRecord::to_like_account_value) {
+                self.write_library_item(like_account_key(&id), Some(value), cx);
+            }
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
-        } else {
-            self.liked_undo = removed;
+        } else if let Some(previous) = removed {
+            self.write_library_item(like_account_key(&previous.id), None, cx);
+            self.liked_undo = Some(previous);
             self.liked_undo_dismiss_task = self.liked_undo.is_some().then(|| {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -2922,8 +2935,15 @@ impl PearTube {
     }
 
     pub fn restore_liked_song(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) {
+        if self.library_writes.channel().is_empty() || self.liked_undo.as_ref() != Some(&record) {
+            return;
+        }
+        let id = record.id.clone();
         restore_liked(&mut self.liked_songs, record);
-        save_liked_songs(&self.liked_songs);
+        self.library_writes.save_likes(&self.liked_songs);
+        if let Some(value) = self.liked_songs.iter().find(|r| r.id == id).map(SavedSongRecord::to_like_account_value) {
+            self.write_library_item(like_account_key(&id), Some(value), cx);
+        }
         self.liked_undo = None;
         self.liked_undo_dismiss_task = None;
         cx.notify();
@@ -6734,7 +6754,7 @@ impl PearTube {
         let same_channel = !channel_key.is_empty() && channel_key.eq_ignore_ascii_case(current_channel);
         let local_count = if same_channel { 0 } else { self.local_published_count() };
 
-        if local_count > 0 {
+        if local_count > 0 || (!same_channel && !self.liked_songs.is_empty()) {
             self.pending_local_migration = Some(PendingLocalMigration {
                 master_seed,
                 mnemonic,
@@ -6826,6 +6846,14 @@ impl PearTube {
         if !merge_local_data {
             next_settings.sources.clear();
         }
+        if let Err(err) = LibraryWrites::reserve_previous(old_channel.as_deref()) {
+            keychain::zeroize_string(&mut master_seed);
+            keychain::zeroize_string(&mut mnemonic);
+            self.pair_busy = false;
+            self.pair_error = Some(err.to_string().into());
+            cx.notify();
+            return;
+        }
         if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
             keychain::zeroize_string(&mut master_seed);
             keychain::zeroize_string(&mut mnemonic);
@@ -6834,6 +6862,13 @@ impl PearTube {
             cx.notify();
             return;
         }
+        self.library_epoch += 1;
+        self.account_syncing = false;
+        let gate = self.library_gate.clone();
+        let previous = std::mem::take(&mut self.liked_songs);
+        self.library_writes = LibraryWrites::default();
+        self.liked_undo = None;
+        self.liked_undo_dismiss_task = None;
         self.settings = next_settings.clone();
         self.status = None;
         self.entries.clear();
@@ -6868,6 +6903,8 @@ impl PearTube {
                 }
             };
 
+            // Wait for the previous channel's last account request before changing worker identity.
+            let _guard = gate.lock().await;
             let mut boot_settings = next_settings.clone();
             if master_seed.is_empty() && !mnemonic.is_empty() {
                 boot_settings.mnemonic = mnemonic.clone();
@@ -6986,6 +7023,7 @@ impl PearTube {
                     let opened_explicit_tracker = !next_settings.tracker.is_empty();
                     let _ = this.update(cx, |this, cx| {
                         this.pair_busy = false;
+                        this.select_library(&linked_channel, if keep_local_channel { &previous } else { &[] });
                         // Keep `tracker` empty when we opened `trackers/linked/` (e.g. recovery phrase)
                         // so subsequent restarts reopen `trackers/linked/` instead of creating an empty
                         // read-only `trackers/<channel>/` folder.
@@ -7156,18 +7194,41 @@ impl PearTube {
         self.push_account_put("soulseek:config".to_string(), Value::Object(payload), cx);
     }
 
+    fn select_library(&mut self, channel: &str, import: &[SavedSongRecord]) {
+        if self.library_writes.channel().eq_ignore_ascii_case(channel) {
+            return;
+        }
+        self.library_epoch += 1;
+        self.liked_undo = None;
+        self.library_writes = LibraryWrites::open(channel).unwrap_or_default();
+        self.liked_songs = self.library_writes.load_likes(import);
+    }
+
     pub fn sync_from_account(&mut self, cx: &mut Context<Self>) {
-        if self.account_syncing || !self.settings.is_onboarded() {
+        if self.account_syncing || self.pair_busy || !self.settings.is_onboarded() {
             return;
         }
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
-        let local_snapshot = self.build_account_local_snapshot();
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
             let Ok(w) = worker() else {
                 let _ = this.update(cx, |this, _| this.account_syncing = false);
                 return;
             };
+            let channel = w.status().await.map(|st| st.channel).unwrap_or_default();
+            let Ok(Some((local_snapshot, epoch, revision))) = this.update(cx, |this, _| {
+                if epoch != this.library_epoch || this.pair_busy || channel.is_empty() {
+                    this.account_syncing = false;
+                    return None;
+                }
+                if !locked {
+                    this.select_library(&channel, &[]);
+                }
+                Some((this.build_account_local_snapshot(), this.library_epoch, this.library_writes.revision()))
+            }) else { return };
             let status = w.account_sync_status().await.ok();
             let plan = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
                 w.account_merge_plan(local_snapshot).await.ok()
@@ -7175,11 +7236,18 @@ impl PearTube {
                 None
             };
             let _ = this.update(cx, |this, cx| {
+                if epoch != this.library_epoch {
+                    return;
+                }
                 this.account_syncing = false;
+                this.send_library_writes(cx);
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
-                if let Some(merge_plan) = plan {
+                if let Some(mut merge_plan) = plan {
+                    if this.library_writes.revision() != revision {
+                        merge_plan.liked_songs = AccountLibrarySetPlan::default();
+                    }
                     this.apply_account_merge_plan(merge_plan, cx);
                 }
                 cx.notify();
@@ -7249,6 +7317,11 @@ impl PearTube {
                 Value::Object(obj)
             })
             .collect();
+        let liked_songs: Vec<Value> = self
+            .liked_songs
+            .iter()
+            .map(|r| json!({ "id": r.id, "likedAt": r.timestamp_ms }))
+            .collect();
 
         json!({
             "ownChannel": own_channel,
@@ -7265,7 +7338,8 @@ impl PearTube {
                 "privateRouting": self.settings.private_routing,
                 "relayThrough": self.settings.relay_through,
                 "bootstrap": self.settings.bootstrap,
-            }
+            },
+            "likedSongs": liked_songs,
         })
     }
 
@@ -7281,6 +7355,7 @@ impl PearTube {
         self.apply_account_album_art(&plan.album_art, cx);
         let (net_changed, net_restart_needed) = self.apply_account_network_plan(plan.network_prefs);
         settings_changed |= net_changed;
+        self.apply_account_liked_plan(plan.liked_songs, cx);
 
         if settings_changed {
             let _ = self.settings.save_for_vault(self.vault.configured);
@@ -7289,6 +7364,82 @@ impl PearTube {
             let next = self.settings.clone();
             self.start(next, cx);
         }
+    }
+
+    /// Applies likes and unlikes made on the account's other devices, then writes the likes only this device
+    /// holds (made before Liked Songs synced, or while a write failed).
+    fn apply_account_liked_plan(&mut self, plan: AccountLibrarySetPlan, cx: &mut Context<Self>) {
+        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove, &self.library_writes) {
+            self.library_writes.save_likes(&self.liked_songs);
+        }
+        for id in &plan.upload {
+            let key = like_account_key(id);
+            if self.library_writes.waits(&key) {
+                continue;
+            }
+            if let Some(value) = self.liked_songs.iter().find(|r| &r.id == id).map(SavedSongRecord::to_like_account_value) {
+                self.library_writes.enqueue(key, Some(value));
+            }
+        }
+        self.send_library_writes(cx);
+    }
+
+    /// Each like and unlike is one account write, sent through [`LibraryWrites`] one at a time and kept until the
+    /// account takes it.
+    fn write_library_item(&mut self, key: String, value: Option<Value>, cx: &mut Context<Self>) {
+        self.library_writes.enqueue(key, value);
+        self.send_library_writes(cx);
+    }
+
+    /// Sends the next waiting library write; each one the account takes sends the next. One it does not take goes
+    /// out again after a pause (and at each merge).
+    fn send_library_writes(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() || self.pair_busy || self.vault.locked {
+            return;
+        }
+        let Some(write) = self.library_writes.next() else { return };
+        let epoch = self.library_epoch;
+        let gate = self.library_gate.clone();
+        let channel = self.library_writes.channel().to_owned();
+        cx.spawn(async move |this, cx| {
+            let guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch).unwrap_or(false) {
+                return;
+            }
+            let res = async {
+                let w = worker()?;
+                if !w.status().await?.channel.eq_ignore_ascii_case(&channel) {
+                    return Err(String::from("Library account changed"));
+                }
+                match write.value.clone() {
+                    Some(value) => w.account_put(&write.key, value).await,
+                    None => w.account_delete(&write.key).await,
+                }
+            }.await;
+            drop(guard);
+            let ok = res.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                if this.library_epoch != epoch {
+                    return;
+                }
+                this.library_writes.finish(&write, ok);
+                if let Ok(res) = &res
+                    && res.get("queued").and_then(Value::as_bool) == Some(true)
+                    && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
+                {
+                    this.vault.pending_count = count;
+                    cx.notify();
+                }
+                if ok {
+                    this.send_library_writes(cx);
+                }
+            });
+            if !ok {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                let _ = this.update(cx, |this, cx| this.send_library_writes(cx));
+            }
+        })
+        .detach();
     }
 
     fn apply_account_meta_sources(&mut self, meta_sources: &[Value], cx: &mut Context<Self>) -> bool {

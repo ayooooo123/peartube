@@ -163,7 +163,6 @@ impl TrackItem {
         let id = canonical_song_id_with_fallback(
             &self.title,
             &self.artist,
-            &self.album,
             &entry_key,
             &ext_vid,
         );

@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::worker::Entry;
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoKind {
@@ -340,76 +342,36 @@ fn is_accent_base(c: char) -> bool {
     )
 }
 
-/// Maps common precomposed lowercase Latin/Greek letters to their unaccented
-/// base character while leaving Cyrillic (`й`, `ё`) and non-Latin/Greek scripts
-/// intact, matching `src/ui.js`'s `fold`.
-fn strip_precomposed_latin_greek(c: char) -> char {
-    match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'ď' | 'đ' => 'd',
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'ĥ' | 'ħ' => 'h',
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-        'ĵ' => 'j',
-        'ķ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
-        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ţ' | 'ť' | 'ŧ' => 't',
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ŵ' => 'w',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'ź' | 'ż' | 'ž' => 'z',
-        // Greek accents & final sigma
-        'ά' | 'ἀ' | 'ἁ' | 'ἂ' | 'ἃ' | 'ἄ' | 'ἅ' | 'ἆ' | 'ἇ' | 'ὰ' | '\u{1F71}' => 'α',
-        'έ' | 'ἐ' | 'ἑ' | 'ἒ' | 'ἓ' | 'ἔ' | 'ἕ' | 'ὲ' => 'ε',
-        'ή' | 'ἠ' | 'ἡ' | 'ἢ' | 'ἣ' | 'ἤ' | 'ἥ' | 'ἦ' | 'ἧ' | 'ὴ' => 'η',
-        'ί' | 'ϊ' | 'ΐ' | 'ἰ' | 'ἱ' | 'ἲ' | 'ἳ' | 'ἴ' | 'ἵ' | 'ἶ' | 'ἷ' | 'ὶ' => 'ι',
-        'ό' | 'ὀ' | 'ὁ' | 'ὂ' | 'ὃ' | 'ὄ' | 'ὅ' | 'ὸ' => 'ο',
-        'ύ' | 'ϋ' | 'ΰ' | 'ὐ' | 'ὑ' | 'ὒ' | 'ὓ' | 'ὔ' | 'ὕ' | 'ὖ' | 'ὗ' | 'ὺ' => 'υ',
-        'ώ' | 'ὠ' | 'ὡ' | 'ὢ' | 'ὣ' | 'ὤ' | 'ὥ' | 'ὦ' | 'ὧ' | 'ὼ' => 'ω',
-        'ς' => 'σ',
-        // Fullwidth ASCII letters & digits
-        '\u{FF10}'..='\u{FF19}' => char::from_u32(c as u32 - 0xFF10 + '0' as u32).unwrap_or(c),
-        '\u{FF21}'..='\u{FF3A}' => char::from_u32(c as u32 - 0xFF21 + 'a' as u32).unwrap_or(c),
-        '\u{FF41}'..='\u{FF5A}' => char::from_u32(c as u32 - 0xFF41 + 'a' as u32).unwrap_or(c),
-        other => other,
-    }
-}
-
 /// Folds case, width, punctuation, and Latin/Greek diacritics while preserving
-/// non-Latin/Greek marks (such as Cyrillic `й`/`ё`), matching `src/ui.js`.
+/// other marks (such as Cyrillic `й`/`ё`, decomposed), matching `src/song-id.js`:
+/// lowercase, NFKD, drop U+0300..=U+036F marks after a Latin/Greek base, `ı`→`i`,
+/// `ς`→`σ`, and every run of characters that are not letters, digits or marks
+/// becomes one space.
 pub fn fold(s: &str) -> String {
     let lower = s.to_lowercase();
     let mut out = String::with_capacity(lower.len());
-    let mut last_base: Option<char> = None;
+    let mut base: Option<char> = None;
     let mut prev_space = true;
 
-    for raw in lower.chars() {
-        // Combining diacritical mark block U+0300..=U+036F
+    for raw in lower.nfkd() {
         if ('\u{0300}'..='\u{036F}').contains(&raw) {
-            if let Some(base) = last_base
-                && !is_accent_base(base)
-            {
-                out.push(raw);
+            if base.is_some_and(is_accent_base) {
+                continue;
             }
-            continue;
-        }
-        let c = strip_precomposed_latin_greek(raw);
-        if c.is_alphanumeric() {
-            out.push(c);
-            last_base = Some(c);
-            prev_space = false;
         } else {
-            last_base = None;
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
+            base = Some(raw);
+        }
+        let c = match raw {
+            'ı' => 'i',
+            'ς' => 'σ',
+            other => other,
+        };
+        if c.is_alphanumeric() || is_combining_mark(c) {
+            out.push(c);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
         }
     }
     if out.ends_with(' ') {
@@ -1043,8 +1005,9 @@ mod tests {
         assert_eq!(fold("Björk — Homogenic"), "bjork homogenic");
         assert_eq!(fold("İstanbul / ı"), "istanbul i");
         assert_eq!(fold("Τέλος"), "τελοσ");
-        // Cyrillic й and ё keep their identity
-        assert_eq!(fold("Ёлка и Йошкар-Ола"), "ёлка и йошкар ола");
+        // Cyrillic й and ё keep their marks, in the decomposed form NFKD gives them
+        assert_eq!(fold("Ёлка и Йошкар-Ола"), "е\u{308}лка и и\u{306}ошкар ола");
+        assert_eq!(fold("Ｒøyksopp"), "røyksopp");
         assert_eq!(monogram("Kind of Blue"), "KB");
         assert_eq!(monogram("The Dark Side of the Moon"), "DS");
         assert_eq!(monogram("of the"), "OT");

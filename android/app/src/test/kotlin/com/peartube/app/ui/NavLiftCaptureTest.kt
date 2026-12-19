@@ -63,7 +63,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import com.peartube.app.MusicState
-import com.peartube.app.Room
 import com.peartube.app.TrackItem
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
@@ -141,7 +140,7 @@ class NavLiftCaptureTest {
             }
         }
         activity.setContent {
-            var current by remember { mutableStateOf(Room.Home) }
+            var current by remember { mutableStateOf(ISLAND_ROOMS.first().room) }
             CompositionLocalProvider(LocalHapticFeedback provides recorder, LocalLayoutDirection provides direction) {
                 Box(Modifier.fillMaxSize().background(Bg)) {
                     Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -152,7 +151,7 @@ class NavLiftCaptureTest {
                         model, current, false, {}, if (live == BottomCompanion.Music) 80f / 264 else null,
                         false, live, 0,
                         { room ->
-                            picks += listOf(Room.Home, Room.Watch, Room.Listen, Room.Search).indexOf(room)
+                            picks += ISLAND_ROOMS.map { it.room }.indexOf(room)
                             current = room
                         }, {}, {}, {}, {}, {},
                     )
@@ -161,7 +160,7 @@ class NavLiftCaptureTest {
         }
         rule.waitForIdle()
         if (stage == BottomCompanion.None) {
-            rooms = listOf("Home", "Watch", "Listen", "Find").map { label ->
+            rooms = ISLAND_ROOMS.map { it.label }.map { label ->
                 rule.onNode(tab and hasContentDescription(label))
                     .fetchSemanticsNode().boundsInWindow
             }
@@ -320,7 +319,7 @@ class NavLiftCaptureTest {
         rule.waitForIdle()
         val anchor = rule.onNodeWithTag("nav.anchor").fetchSemanticsNode().boundsInWindow
         assertEquals("the folded room circle is 56 dp", 56f, anchor.width / density, 0.5f)
-        rule.onNodeWithText("Home").assertIsDisplayed()
+        rule.onNodeWithText(ISLAND_ROOMS.first().label).assertIsDisplayed()
         capture("lift-folded$suffix")
         // Start 1 dp inside the circle's edge that faces the rooms, not at its center.
         press(Offset(if (sideOfFind > 0) anchor.right - density else anchor.left + density, anchor.center.y))
@@ -346,7 +345,7 @@ class NavLiftCaptureTest {
             rule.onNodeWithTag("nav.anchor").performClick()
             rule.waitForIdle()
             assertEquals("$layout: a tap unfolds the four rooms", 4, rule.onAllNodes(tab).fetchSemanticsNodes().size)
-            rule.onNode(tab and hasContentDescription("Listen")).performClick()
+            rule.onNode(tab and hasContentDescription(ISLAND_ROOMS[2].label)).performClick()
             rule.waitForIdle()
             assertEquals("$layout: then a tap picks Listen", listOf(2), picks)
             picks.clear()
@@ -373,7 +372,7 @@ class NavLiftCaptureTest {
         capture("slot-sound-only")
         rule.onNodeWithText("Interstellar").assertIsDisplayed()
         rule.onNodeWithText("Background audio").assertIsDisplayed()
-        rule.onNodeWithText("Home").assertIsDisplayed()
+        rule.onNodeWithText(ISLAND_ROOMS.first().label).assertIsDisplayed()
     }
 
     @Test fun theNextVideoWithoutArtShowsItsOwnMonogram() {

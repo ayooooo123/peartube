@@ -10,9 +10,16 @@
 //! a git dependency), so nothing here compiles Rust.
 //!
 //! bare-kit only loads linked addons, so the worker's native addons are
-//! linked with bare-link into target/bare-addons/<host> as frameworks, and the
-//! bundle loads them by name. A Rust-engine build skips all of that and stages
-//! the dylib in target/native/<host> for desktop/bundle.sh.
+//! linked with bare-link into target/bare-addons/worker/<host> as frameworks,
+//! and the bundle loads them by name. A Rust-engine build skips all of that and
+//! stages the dylib in target/native/<host> for desktop/bundle.sh.
+//!
+//! With `--features updater`, in either engine: packs worklet/updater.js, the Pear
+//! OTA updater, beside the engine and links its addons the same way, into
+//! target/bare-addons/worker+updater/<host> (updater/<host> with the Rust
+//! engine): each set of worklets has its own frameworks. bundle.sh turns it on for
+//! builds with an upgrade link (`PEARTUBE_UPGRADE_LINK`), which this checks names
+//! a drive.
 //!
 //! The binary finds what it needs through its rpaths: in place for `cargo run`,
 //! and in Contents/Frameworks once desktop/bundle.sh has built PearTube.app.
@@ -40,16 +47,64 @@ fn main() {
 
     build_macos_auth(&manifest, &out);
     build_ipc_codegen(root);
+    app_metadata(root);
 
-    if env::var_os("CARGO_FEATURE_ENGINE_RUST_STATIC").is_some() {
-        // Static linking: peartube-native-ffi is linked as an rlib directly into the binary.
-        return;
+    let engine_js = env::var_os("CARGO_FEATURE_ENGINE_RUST").is_none();
+    let updater = env::var_os("CARGO_FEATURE_UPDATER").is_some();
+    if updater {
+        check_upgrade_link(root);
     }
-    if env::var_os("CARGO_FEATURE_ENGINE_RUST").is_some() {
+    // Static linking (engine-rust-static) links peartube-native-ffi as an rlib directly into the binary.
+    let rust_dylib = !engine_js && env::var_os("CARGO_FEATURE_ENGINE_RUST_STATIC").is_none();
+    if rust_dylib {
         rust_engine(&manifest, root, &out, host);
+    }
+    let worklets: Vec<&str> = [("worker", engine_js), ("updater", updater)]
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+    if !worklets.is_empty() {
+        bare_worklet(&manifest, root, &out, host, &worklets);
+    }
+    if rust_dylib || !worklets.is_empty() {
+        // Bundled, the engine's libraries and the addons load from Contents/Frameworks.
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+    }
+}
+
+/// The app's version and name are package.json's: `PEARTUBE_VERSION` and `PEARTUBE_PRODUCT_NAME`.
+fn app_metadata(root: &Path) {
+    let path = root.join("package.json");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    let pkg: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+    for (key, var) in [("version", "PEARTUBE_VERSION"), ("productName", "PEARTUBE_PRODUCT_NAME")] {
+        let value = pkg[key].as_str().unwrap_or_else(|| panic!("{} has no {key}", path.display()));
+        println!("cargo:rustc-env={var}={value}");
+    }
+}
+
+/// The link an updater build follows, `PEARTUBE_UPGRADE_LINK`, must name a drive:
+/// pear-runtime-updater follows nothing else. Without one the app has no updater.
+fn check_upgrade_link(root: &Path) {
+    println!("cargo:rerun-if-env-changed=PEARTUBE_UPGRADE_LINK");
+    if env::var_os("PEARTUBE_UPGRADE_LINK").is_none_or(|link| link.is_empty()) {
         return;
     }
-    bare_worklet(&manifest, root, &out, host);
+    println!("cargo:rerun-if-changed={}", root.join("desktop/check-upgrade-link.mjs").display());
+    // The child inherits the link and prints nothing; neither it nor a path reaches the log.
+    let status = Command::new("node")
+        .arg(root.join("desktop/check-upgrade-link.mjs"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => panic!("PEARTUBE_UPGRADE_LINK names no Pear drive"),
+        Err(err) => panic!("could not run node to check PEARTUBE_UPGRADE_LINK: {}", err.kind()),
+    }
 }
 
 /// Generates Rust codecs and HRPC client/server bindings from `spec/ipc-*`.
@@ -164,10 +219,8 @@ fn rust_engine(manifest: &Path, root: &Path, out: &Path, host: &str) {
 
     println!("cargo:rustc-link-search=native={}", native.display());
     println!("cargo:rustc-link-lib=dylib=peartube_native_ffi");
-    // In place for `cargo run`, and in Contents/Frameworks once bundled.
-    for rpath in [native.display().to_string(), "@executable_path/../Frameworks".into()] {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{rpath}");
-    }
+    // In place for `cargo run`.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", native.display());
 }
 
 fn copy_if_distinct(src: &Path, dst: &Path) {
@@ -185,25 +238,27 @@ fn copy_if_distinct(src: &Path, dst: &Path) {
         .unwrap_or_else(|err| panic!("copy {} -> {}: {err}", src.display(), dst.display()));
 }
 
-/// The JS engine: worklet/worker.js packed with bare-pack and run by bare-kit-rust.
-fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
+/// The worklets bare-kit-rust runs, packed with bare-pack into `<name>.bundle`: the JS engine,
+/// worklet/worker.js, and the updater, worklet/updater.js.
+fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str, names: &[&str]) {
     let worklet = root.join("worklet");
-    for path in ["worker.js", "hrpc-server.js", "helpers.js", "addons.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit/rust-darwin"] {
+    for path in ["worker.js", "hrpc-server.js", "helpers.js", "addons.js", "updater.js", "updater-core.js", "build.mjs", "pack.cjs", "imports.json", "crypto", "vendor/bare-kit/rust-darwin"] {
         println!("cargo:rerun-if-changed={}", worklet.join(path).display());
     }
     for path in ["src", "spec", "patches", "package.json", "package-lock.json"] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
 
-    // Pack and link one entry graph with identical builtin overrides.
-    let bundle = out.join("worker.bundle");
-    let addons = manifest.join("target/bare-addons").join(host);
-    run(Command::new("node")
-        .arg(worklet.join("build.mjs"))
-        .arg(host)
-        .arg(&bundle)
-        .arg(&addons)
-        .current_dir(root));
+    // Pack every entry and link all of their addons with identical builtin overrides. A build
+    // with other worklets links other frameworks, so each set has a folder of its own.
+    let addons = manifest.join("target/bare-addons").join(names.join("+")).join(host);
+    let mut build = Command::new("node");
+    build.arg(worklet.join("build.mjs")).arg(host).arg(out.join(format!("{}.bundle", names[0])));
+    build.arg(&addons).arg(worklet.join("imports.json"));
+    for name in &names[1..] {
+        build.arg(out.join(format!("{name}.bundle")));
+    }
+    run(build.current_dir(root));
 
     let kit = worklet.join("vendor/bare-kit/rust-darwin/libbare_kit.a");
     if !kit.is_file() {
@@ -216,10 +271,8 @@ fn bare_worklet(manifest: &Path, root: &Path, out: &Path, host: &str) {
     let exports = out.join("bare_kit_exports.txt");
     write_bare_kit_exports(&kit, &exports);
     println!("cargo:rustc-link-arg=-Wl,-exported_symbols_list,{}", exports.display());
-    // Native addons still load from target/bare-addons/<host> or Contents/Frameworks.
-    for rpath in [addons.display().to_string(), "@executable_path/../Frameworks".into()] {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{rpath}");
-    }
+    // Native addons load in place for `cargo run`.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", addons.display());
 }
 
 fn write_bare_kit_exports(kit: &Path, dest: &Path) {

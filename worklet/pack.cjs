@@ -3,12 +3,12 @@
 require('bare-process/global')
 
 if (process.argv[2] === '--link') {
-  const [host, out, importsPath, entry] = process.argv.slice(3)
+  const [host, out, importsPath, ...entries] = process.argv.slice(3)
   const link = require('bare-link')
   const imports = require(importsPath)
 
   async function main() {
-    for await (const resource of link(entry, { hosts: [host], imports, out })) {
+    for await (const resource of link(entries, { hosts: [host], imports, out })) {
       console.log(`Linked ${resource}`)
     }
   }

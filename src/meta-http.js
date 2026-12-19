@@ -289,7 +289,7 @@ export async function updateMetaSources(state, payload, { requireNode, notify = 
   if (hasP2p) n.meta.setP2pOnly?.(payload.p2pOnlyMetadata)
   if (hasSeed) n.meta.setSeedFull?.(payload.seedFullMetadata)
   const sources = n.meta.listSources()
-  if (hasSource) await state.onMetaSourcesChanged?.(sources)
+  if (hasSource) await state.onMetaSourcesChanged?.(sources, { added: source?.key })
   if (state.settings && (hasP2p || hasSeed)) {
     const patch = {}
     if (hasP2p) patch.p2pOnlyMetadata = payload.p2pOnlyMetadata
@@ -318,7 +318,7 @@ export async function deleteMetaSource(state, key, { requireNode, notify = null 
     .toLowerCase()
   const res = await n.meta.removeSource(cleanKey)
   const sources = n.meta.listSources()
-  await state.onMetaSourcesChanged?.(sources)
+  await state.onMetaSourcesChanged?.(sources, { removed: cleanKey })
   notify?.('update')
   return {
     ...res,

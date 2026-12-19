@@ -98,9 +98,9 @@ const {
 } = createRelayPersistence({ storage, env, cfg, getNode: () => state.node })
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
-state.onMetaSourcesChanged = (list) => {
+state.onMetaSourcesChanged = (list, change) => {
   try {
-    autoMirror.noteMetaSources(list)
+    autoMirror.noteMetaSources(list, change)
   } catch (err) {
     console.error(JSON.stringify({ msg: 'meta-channel pause update failed', error: reasonOf(err) }))
   }
@@ -329,11 +329,6 @@ async function start() {
   })
   await state.external?.applyNodeState?.().catch(() => {})
   state.external?.syncFromAccount().catch(() => {})
-  const savedLocalMeta = readSavedMetaChannel()
-  if (savedLocalMeta && !savedLocalMeta.paused)
-    await node.meta?.addSource?.(savedLocalMeta.key).catch((err) => {
-      void err
-    })
   node.serveSearch(searchServe())
   await syncDirectory(node.listSources()).catch((err) =>
     console.error(JSON.stringify({ msg: 'directory sync failed', error: err.message }))

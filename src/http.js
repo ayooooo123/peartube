@@ -922,7 +922,9 @@ export function createApi(state) {
         await syncSourceAddToAccount(n, res.source)
         await state.onSourcesChanged?.(n.listSources())
       } else if (res.action === 'meta') {
-        await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [])
+        await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [], {
+          added: res.source?.key
+        })
         srv.notify('update')
       }
       return res

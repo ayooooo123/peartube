@@ -5,6 +5,7 @@ import b4a from 'b4a'
 import { followedSources } from './index.js'
 import { publicJob, validateJobList } from './acquire.js'
 import { createMetaMirror } from './meta-mirror.js'
+import { parseMetaSpec } from './node/meta-helpers.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 
 // Why something failed, as text for the owner. A value that cannot be read still leaves a failure to report.
@@ -273,6 +274,18 @@ export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   return { stopGuard, applyGuard, status }
 }
 
+// The key a metadata source spec names, as the node opens it (any case, a 64-hex key or a peartube://meta/ link), or
+// null when the node would refuse it.
+function metaKeyOf(spec) {
+  if (spec === undefined || spec === null) return null
+  try {
+    return parseMetaSpec(spec).key
+  } catch (err) {
+    void err
+    return null
+  }
+}
+
 // The public status names the state and a fixed code; the key, the saved file's path and the open error are the owner's.
 const META_CHANNEL_CODES = { lost: 'meta_channel_lost', paused: 'meta_channel_paused' }
 
@@ -352,12 +365,16 @@ export function createAutoMirrorController({
     task = cur
   }
 
-  // The followed metadata sources changed. Unfollowing the relay's own channel pauses it; following it again resumes
-  // it at once. Neither creates nor forgets a channel.
-  function noteMetaSources(list) {
+  // The followed metadata sources changed. Only an explicit unfollow of the relay's own channel pauses it, and only
+  // following it again resumes it, at once; any other change (a lost channel missing from the list) leaves it as it
+  // is. `sources` is the followed list after the change. Neither creates nor forgets a channel.
+  function noteMetaSources(sources, { added, removed } = {}) {
     const saved = readSavedMetaChannel()
     if (!saved) return
-    const followed = list.some((s) => s.key === saved.key)
+    let followed
+    if (metaKeyOf(added) === saved.key) followed = true
+    else if (metaKeyOf(removed) === saved.key) followed = false
+    else return
     if (followed === !saved.paused) return
     saveMetaChannelKey(saved.key, { paused: !followed })
     if (followed) {
@@ -366,10 +383,10 @@ export function createAutoMirrorController({
     } else channelStatus = { key: saved.key, state: 'paused', error: '' }
   }
 
-  // The followed sources the node opens itself: every one but the relay's own channel.
+  // The followed sources the node opens itself: every one but the relay's own channel, in any spelling the node takes.
   function nodeMetaSources(keys) {
     const own = readSavedMetaChannel()?.key
-    return (keys || []).filter((key) => key !== own)
+    return (keys || []).filter((key) => !own || metaKeyOf(key) !== own)
   }
 
   function status({ owner = false } = {}) {

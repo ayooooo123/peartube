@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../src/http.js'
+import { parseMetaSpec } from '../src/node/meta-helpers.js'
 import { createAutoMirrorController, createRelayPersistence } from '../src/relay-helpers.js'
 
 const OLD = 'ab'.repeat(32)
@@ -19,7 +20,8 @@ const savedFile = (storage) => {
 // A relay as bin/relay.js wires it: createNode opens the followed metadata sources it is given (src/node/meta.js),
 // then the controller runs; the meta UI's follow and unfollow land in the controller. `open` answers each open of the
 // saved channel; `calls` records every open, every founding and every mirror run.
-function relay(t, { saved, open }) {
+function relay(t, { saved, open: firstOpen }) {
+  let open = firstOpen
   const storage = mkdtempSync(join(tmpdir(), 'relay-meta-channel-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   if (saved) writeFileSync(join(storage, 'meta-channel.json'), JSON.stringify(saved))
@@ -36,7 +38,9 @@ function relay(t, { saved, open }) {
       return []
     },
     meta: {
-      addSource: async (key) => {
+      // The node takes a key in any case or a peartube://meta/ link, and opens it by its 64-hex key.
+      addSource: async (spec) => {
+        const key = parseMetaSpec(spec).key
         calls.push(`addSource ${key}`)
         return open(key)
       },
@@ -46,23 +50,44 @@ function relay(t, { saved, open }) {
       }
     }
   }
-  const ctrl = createAutoMirrorController({
-    cfg: (k) => ON[k],
-    ...persistence,
-    getStateNode: () => node,
-    isShuttingDown: () => false
-  })
+  const make = () =>
+    createAutoMirrorController({
+      cfg: (k) => ON[k],
+      ...persistence,
+      getStateNode: () => node,
+      isShuttingDown: () => false
+    })
+  let ctrl = make()
   async function start(followed) {
     const opened = ctrl.nodeMetaSources ? ctrl.nodeMetaSources(followed) : followed
     for (const key of opened) await node.meta.addSource(key)
     ctrl.trigger()
     await ctrl.wait()
   }
-  async function follow(keys) {
-    ctrl.noteMetaSources?.(keys.map((key) => ({ key })))
+  // The meta UI follows (`added`) or unfollows (`removed`) one source; `keys` is the followed list after it.
+  async function follow({ keys, ...change }) {
+    ctrl.noteMetaSources?.(
+      keys.map((key) => ({ key })),
+      change
+    )
     await ctrl.wait()
   }
-  return { storage, calls, ctrl, start, follow }
+  // A restart with the corestore restored: the saved channel opens as `nextOpen` answers.
+  async function restart(nextOpen, followed) {
+    open = nextOpen
+    ctrl = make()
+    await start(followed)
+  }
+  return {
+    storage,
+    calls,
+    get ctrl() {
+      return ctrl
+    },
+    start,
+    follow,
+    restart
+  }
 }
 
 const writable = () => ({ writable: true })
@@ -103,6 +128,37 @@ const LIFECYCLE = [
     error: /not writable here \(boom\)/
   },
   {
+    name: 'a saved channel followed by an uppercase key opens only through recovery',
+    saved: { key: OLD },
+    followed: [OLD.toUpperCase(), NEW],
+    open: (key) => (key === OLD ? failing() : { writable: false }),
+    calls: [`addSource ${NEW}`, `addSource ${OLD}`],
+    file: { key: OLD },
+    status: { key: OLD, state: 'lost' },
+    error: /not writable here \(boom\)/
+  },
+  {
+    name: 'a saved channel followed by its link opens only through recovery',
+    saved: { key: OLD },
+    followed: [`peartube://meta/${OLD}?name=Local%20Relay`],
+    open: failing,
+    calls: [`addSource ${OLD}`],
+    file: { key: OLD },
+    status: { key: OLD, state: 'lost' },
+    error: /not writable here \(boom\)/
+  },
+  {
+    name: 'a lost channel stays unpaused when another source is followed, and mirrors once its store is back',
+    saved: { key: OLD },
+    followed: [],
+    open: failing,
+    steps: [{ keys: [NEW], added: NEW }],
+    restart: { open: writable, followed: [NEW] },
+    calls: [`addSource ${OLD}`, `addSource ${NEW}`, `addSource ${OLD}`, 'mirror'],
+    file: { key: OLD },
+    status: { key: OLD, state: 'ok', error: '' }
+  },
+  {
     name: 'a saved read-only channel is lost, never replaced',
     saved: { key: OLD },
     followed: [OLD],
@@ -117,7 +173,7 @@ const LIFECYCLE = [
     saved: { key: OLD },
     followed: [OLD],
     open: writable,
-    refollow: [],
+    steps: [{ keys: [], removed: OLD.toUpperCase() }],
     calls: [`addSource ${OLD}`, 'mirror'],
     file: { key: OLD, paused: true },
     status: { key: OLD, state: 'paused', error: '' }
@@ -127,7 +183,7 @@ const LIFECYCLE = [
     saved: { key: OLD, paused: true },
     followed: [],
     open: writable,
-    refollow: [OLD],
+    steps: [{ keys: [OLD], added: `peartube://meta/${OLD}` }],
     calls: [`addSource ${OLD}`, 'mirror'],
     file: { key: OLD },
     status: { key: OLD, state: 'ok', error: '' }
@@ -138,7 +194,8 @@ for (const c of LIFECYCLE) {
   test(`relay metadata channel: ${c.name}`, async (t) => {
     const r = relay(t, c)
     await assert.doesNotReject(r.start(c.followed), 'startup')
-    if (c.refollow) await r.follow(c.refollow)
+    for (const change of c.steps || []) await r.follow(change)
+    if (c.restart) await r.restart(c.restart.open, c.restart.followed)
     assert.deepEqual(r.calls, c.calls, 'opens, foundings and mirror runs')
     assert.deepEqual(savedFile(r.storage), c.file, 'saved channel')
     const status = r.ctrl.status?.({ owner: true })

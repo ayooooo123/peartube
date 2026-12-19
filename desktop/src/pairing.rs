@@ -68,9 +68,47 @@ impl Pairing {
     }
 }
 
+// A successful RPC can still request a reopen, or refer to a different
+// channel. Never publish that result as a completed account switch.
+pub fn verify_claim(
+    claim: &serde_json::Value,
+    opened: &str,
+    invited: &str,
+    vault_channel: Option<&str>,
+) -> Result<(), String> {
+    if claim["claimed"] != true || claim["reopenNeeded"] != false {
+        return Err("The account did not finish linking. Retry with your phrase or a new invite.".into());
+    }
+    if opened.is_empty()
+        || !claim["channel"].as_str().is_some_and(|key| key.eq_ignore_ascii_case(opened))
+        || (!invited.is_empty() && !invited.eq_ignore_ascii_case(opened))
+        || vault_channel.is_some_and(|key| !key.eq_ignore_ascii_case(opened))
+    {
+        return Err("The linked channel does not match. Check your recovery phrase or request a new invite.".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_completed_claim_for_the_opened_account_can_finish_recovery() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let mut reply = serde_json::json!({ "claimed": true, "reopenNeeded": false, "channel": a });
+        assert!(verify_claim(&reply, &a, "", Some(&a)).is_ok());
+        assert!(verify_claim(&reply, &a, &a, None).is_ok());
+        assert!(verify_claim(&reply, &a, "", Some(&b)).is_err());
+        assert!(verify_claim(&reply, &a, &b, None).is_err());
+        assert!(verify_claim(&reply, &b, "", None).is_err());
+        reply["claimed"] = false.into();
+        assert!(verify_claim(&reply, &a, "", None).is_err());
+        reply["claimed"] = true.into();
+        reply["reopenNeeded"] = true.into();
+        assert!(verify_claim(&reply, &a, "", None).is_err());
+    }
 
     #[test]
     fn welcome_navigation_cannot_release_a_manual_pair_or_its_successor() {

@@ -6865,7 +6865,7 @@ impl PearTube {
         mut master_seed: String,
         mut mnemonic: String,
         channel_key: String,
-        _account_key: String,
+        account_key: String,
         inviter_name: String,
         merge_local_data: bool,
         keep_local_channel: bool,
@@ -6948,24 +6948,52 @@ impl PearTube {
 
             // Let writes already sent by A finish. Queued work rechecks its epoch.
             let _guard = gate.lock().await;
-            if master_seed.is_empty() && !mnemonic.is_empty() {
-                boot_settings.mnemonic = mnemonic.clone();
-            }
-            let started = match worker().await {
-                Ok(w) => w
-                    .start_with_seed(&boot_settings, (!master_seed.is_empty()).then_some(master_seed.as_str()))
-                    .await
-                    .map(|st| (w, st)),
-                Err(err) => Err(err),
-            };
-            keychain::zeroize_string(&mut boot_settings.mnemonic);
-
-            let linked = started.and_then(|(w, st)| {
-                if !boot_settings.tracker.is_empty() && !st.channel.is_empty() {
-                    boot_settings.tracker = st.channel.clone();
+            let claimed = async {
+                let w = worker().await?;
+                if master_seed.is_empty() && !mnemonic.is_empty() {
+                    boot_settings.mnemonic = mnemonic.clone();
                 }
+                let started = w
+                    .start_with_seed(&boot_settings, (!master_seed.is_empty()).then_some(master_seed.as_str()))
+                    .await;
+                keychain::zeroize_string(&mut boot_settings.mnemonic);
+                let st = started?;
+
+                // Cold start can open the old encrypted channel without applying
+                // the supplied phrase. Check the actual claim before saving.
+                let claim = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
+                let vault = w.vault_status().await?;
+                if vault.locked {
+                    let message = "Unlock your existing vault, then enter your recovery phrase or a new invite.";
+                    this.update(cx, |this, cx| {
+                        this.apply_vault_status(vault);
+                        this.vault_error = Some(message.into());
+                        cx.notify();
+                    })
+                    .map_err(|_| "Account window closed")?;
+                    return Err(message.to_string());
+                }
+                peartube::pairing::verify_claim(
+                    &claim?,
+                    &st.channel,
+                    &boot_settings.tracker,
+                    vault.configured.then_some(vault.channel_key.as_str()),
+                )?;
+                if !account_key.is_empty()
+                    && !w.account_sync_status().await?.account_key.eq_ignore_ascii_case(&account_key)
+                {
+                    return Err("The account does not match the invite. Request a new invite.".to_string());
+                }
+                Ok((w, st, vault))
+            }
+            .await;
+            keychain::zeroize_string(&mut master_seed);
+            keychain::zeroize_string(&mut mnemonic);
+
+            let linked = claimed.and_then(|(w, st, vault)| {
                 this.update(cx, |this, cx| {
-                    boot_settings.save_for_vault(this.vault.configured)?;
+                    boot_settings.save_for_vault(vault.configured)?;
+                    this.vault = vault;
                     this.settings = boot_settings;
                     this.settings_link_open = false;
                     this.status = None;
@@ -6979,7 +7007,6 @@ impl PearTube {
 
             match linked {
                 Ok((w, st)) => {
-                    let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
                         let _ = w.migrate_local_library().await;
                     }
@@ -7077,8 +7104,6 @@ impl PearTube {
                         }
                     }
 
-                    keychain::zeroize_string(&mut master_seed);
-                    keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
                         let label = if !inviter_name.is_empty() {
                             format!("Linked to “{inviter_name}” — Account Sync active.")
@@ -7095,8 +7120,6 @@ impl PearTube {
                     });
                 }
                 Err(err) => {
-                    keychain::zeroize_string(&mut master_seed);
-                    keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
                         if !this.pairing.finish(operation) {
                             return;

@@ -281,6 +281,8 @@ for (const action of [
   'alternate',
   'restored',
   'resume',
+  'pause row',
+  'pause album',
   'regular'
 ]) {
   test(`Music queue after eviction: ${action}`, async () => {
@@ -333,7 +335,9 @@ for (const action of [
           `audioEl && !audioEl.paused && audioEl.readyState >= 2`,
           'initial audio playing'
         )
-        await evaluate('audioEl.pause()')
+        const pause = action.startsWith('pause ')
+        if (pause) await waitFor('audioEl.currentTime > 0.1', 'audio progressed')
+        else await evaluate('audioEl.pause()')
         if (action === 'shuffle') await evaluate('shuffleUpcoming()')
         if (action === 'repeat') await evaluate('transportAction.Repeat()')
         const evicted =
@@ -350,7 +354,28 @@ for (const action of [
           await evaluate('refresh()')
           await waitFor(`S.entries[${evicted}].cachedBytes === 0`, 'refreshed catalog')
         }
-        if (action === 'ended') {
+        if (pause) {
+          const selector =
+            action === 'pause row' ? '[data-track="Dawn"] .track-play' : '[data-album]'
+          const result = await evaluate(`(() => {
+            const q = queue, at = audioEl.currentTime
+            const changes = new MutationObserver(() => {})
+            changes.observe(audioEl, { attributes: true, attributeFilter: ['src'] })
+            const play = audioEl.play
+            let calls = 0
+            audioEl.play = function () { calls++; return play.call(this) }
+            document.querySelector('#detailBody ${selector}').click()
+            audioEl.play = play
+            const writes = changes.takeRecords().length
+            changes.disconnect()
+            return [audioEl.paused, queue === q, audioEl.currentTime >= at, calls, writes]
+          })()`)
+          assert.deepEqual(result, [true, true, true, 0, 0])
+          await evaluate('musicToggle()')
+          await waitFor('!audioEl.paused', 'resumed Dawn')
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Dawn')
+          await evaluate('musicNext()')
+        } else if (action === 'ended') {
           await evaluate(`audioEl.currentTime = audioEl.duration - 0.1; musicToggle()`)
           await waitFor(`queueIndex !== 0`, 'automatic advance')
         } else

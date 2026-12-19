@@ -3146,7 +3146,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key && canResumeMusic()) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle()
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -7649,7 +7649,9 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key && canResumeMusic()
+// Pausing the current audio never starts a file, even if refresh evicted a later song.
+const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
+const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -8123,7 +8125,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur && canResumeMusic() ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')

@@ -69,7 +69,10 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
   })
   writeFileSync(
     join(storage, 'cast-receivers.json'),
-    JSON.stringify([{ id: 'tv', publicKey: tv.publicKey, token: 't' }])
+    JSON.stringify([
+      { id: 'tv', publicKey: tv.publicKey, token: 't' },
+      { id: 'second', publicKey: 'bb'.repeat(32), token: 't' }
+    ])
   )
   const cast = createCastController({ storage, getNode: () => node })
   t.after(async () => {
@@ -82,8 +85,52 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
   const first = Promise.allSettled([play('A')])
   await Promise.race([loaded.promise, first])
   assert.equal(tv.state().playing, true)
-  return { cast, tv, first, reply, play, commands }
+  return { cast, tv, first, reply, play, commands, disconnect: () => firstChannel().close() }
 }
+
+test('a refused Load is not a Stop target while a second TV connects', async (t) => {
+  const dial = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { cast, first, reply, commands } = await setup(t, {
+    async beforeDial(n) {
+      if (n !== 2) return
+      dial.resolve()
+      await resume.promise
+    }
+  })
+  reply.reject(new Error('TV refused Load'))
+  const [failed] = await first
+  assert.match(failed.reason.message, /TV refused Load/)
+  const next = Promise.allSettled([
+    cast.castPlay({ receiverId: 'second', streamUrl: 'https://media.example/B' })
+  ])
+  await dial.promise
+  await cast.castStop()
+  resume.resolve()
+  assert.equal((await next)[0].status, 'rejected')
+  assert.deepEqual(commands, ['load'])
+})
+
+test('Stop reaches the playing TV during reconnect after an acknowledged Load', async (t) => {
+  const dial = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { cast, tv, first, reply, commands, disconnect } = await setup(t, {
+    async beforeDial(n) {
+      if (n !== 2) return
+      dial.resolve()
+      await resume.promise
+    }
+  })
+  reply.resolve()
+  assert.equal((await first)[0].status, 'fulfilled')
+  disconnect()
+  await dial.promise
+  const stopping = cast.castStop()
+  resume.resolve()
+  await stopping
+  assert.equal(tv.state().playing, false)
+  assert.deepEqual(commands, ['load', 'stop'])
+})
 
 for (const method of ['castStop', 'castControl']) {
   test(`${method} stops a TV before its Load reply and leaves the next film alone`, async (t) => {

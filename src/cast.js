@@ -1565,7 +1565,18 @@ export function createCastController({
         checkBeforeSend()
         const sent = attempt
         if (wire.action === 'load') stopTarget = session
-        session.state = stateFromWire(await control.call('command', wire, timeoutMs))
+        try {
+          session.state = stateFromWire(await control.call('command', wire, timeoutMs))
+        } catch (err) {
+          // A timeout or lost reply leaves delivery uncertain. Only retire our own refused Load.
+          if (
+            wire.action === 'load' &&
+            stopTarget === session &&
+            (err.code === 'HANDLER_ERROR' || err.code === 'UNKNOWN_OP')
+          )
+            stopTarget = null
+          throw err
+        }
         // A lookup for the next film alone does not retire an accepted Load.
         stillCurrent(sent === attempt)
       } finally {

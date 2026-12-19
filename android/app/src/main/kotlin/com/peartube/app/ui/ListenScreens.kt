@@ -124,11 +124,15 @@ private fun SuggestedHeading() {
     }
 }
 
-/** The ripeness a music row shows: none for a YouTube track, which has no swarm. */
-internal fun musicRipeness(entry: Entry): Ripeness? = if (isYt(entry)) null else ripenessOf(entry)
+/** The one rule for a song's pear: an unlocked, playable swarm song (Tracks rows and album page rows). */
+internal fun musicRipeness(entry: Entry): Ripeness? = if (isSwarmSong(entry)) ripenessOf(entry) else null
 
-/** The ripeness of an album's swarm songs, as ripe as its least shared one; none for a YouTube-only album. */
-internal fun albumRipeness(album: LibraryTile): Ripeness? = ripenessOf(album.items.map { it.entry }.filterNot(::isYt))
+/** The one rule for an album's pear (album rows and the album page): none while it is locked or unavailable. */
+internal fun albumRipeness(album: LibraryTile, state: String = tileStateLabel(album).first): Ripeness? =
+    when (state) {
+        "Subscriber pass needed", "Unavailable" -> null
+        else -> ripenessOf(album.items.map { it.entry })
+    }
 
 /** The canonical song ids of an album's playable tracks: what a liked song is stored under. */
 private fun albumSongId(track: TrackItem) =
@@ -252,12 +256,11 @@ private fun RoundAlbumAction(
 private fun MusicAlbumRow(album: LibraryTile, onOpen: () -> Unit, onLongClick: () -> Unit) {
     val (state, _) = tileStateLabel(album)
     // One state per row: the pear, except for a locked or unavailable album, which says so instead.
-    val keepsState = state == "Subscriber pass needed" || state == "Unavailable"
-    val ripeness = if (keepsState) null else albumRipeness(album)
+    val ripeness = albumRipeness(album, state)
     val subLine = listOfNotNull(
         album.artist.takeIf { it.isNotBlank() },
         album.year?.takeIf { it.isNotBlank() },
-        state.takeIf { keepsState },
+        state.takeIf { ripeness == null },
     ).joinToString(" · ")
     Row(
         modifier = Modifier
@@ -353,6 +356,10 @@ fun ListenScreen(
     // On this phone (savedOnly) is its own view: the song list under one predicate, the saved songs. The other
     // chips show the whole library.
     val artists = remember(catalog.albums) { buildArtists(catalog.albums) }
+    fun openFollowedArtist(browseId: String, name: String, artUrl: String) {
+        if (browseId.isBlank()) onOpenArtist(fold(name))
+        else model.openExternalArtist(browseId, name, artUrl)
+    }
     val tracks = remember(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc) {
         listenTrackRows(catalog.albums, savedOnly, trackFilter, trackSort, sortAsc)
     }
@@ -512,11 +519,7 @@ fun ListenScreen(
                                                 artUrl = fav.artUrl,
                                             ),
                                             onClick = {
-                                                model.openExternalArtist(
-                                                    browseId = fav.browseId,
-                                                    name = fav.name,
-                                                    artUrl = fav.artUrl,
-                                                )
+                                                openFollowedArtist(fav.browseId, fav.name, fav.artUrl)
                                             },
                                         )
                                     }
@@ -778,11 +781,7 @@ fun ListenScreen(
                                             artUrl = fav.artUrl,
                                         ),
                                         onClick = {
-                                            model.openExternalArtist(
-                                                browseId = fav.browseId,
-                                                name = fav.name,
-                                                artUrl = fav.artUrl,
-                                            )
+                                            openFollowedArtist(fav.browseId, fav.name, fav.artUrl)
                                         },
                                     )
                                 }
@@ -961,9 +960,10 @@ fun ListenScreen(
                     }
 
                     if (savedOnly && tracks.isNotEmpty()) {
-                        // Counted from the same rows the list shows.
+                        val count = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone"
+                            else "${tracks.size} matching"
                         Text(
-                            text = "${plural(tracks.size, "song", "songs")} on this phone · ${formatBytes(tracks.sumOf { it.size })}",
+                            text = "$count · ${formatBytes(tracks.sumOf { it.size })}",
                             color = Dim,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),
@@ -1433,9 +1433,7 @@ fun AlbumDetailScreen(
                             }
                         }
 
-                        // A swarm album says how ripe it is (design B); a locked or YouTube album keeps its truth line.
-                        // Both open the same provenance sheet.
-                        val ripeness = albumRipeness(album)?.takeIf { album.items.none { it.entry.locked } }
+                        val ripeness = albumRipeness(album)
                         if (ripeness != null) {
                             Row(
                                 modifier = Modifier
@@ -1477,7 +1475,7 @@ fun AlbumDetailScreen(
                         else -> null
                     },
                     if (isYt(e) && !album.isYoutubeOnly) "YouTube" else null,
-                    if (item.copies > 1) "${item.copies} copies" else null,
+                    if (item.copies > 1) "${item.copies} versions" else null,
                 ).joinToString(" · ")
                 var rowMenu by remember { mutableStateOf(false) }
 
@@ -1533,7 +1531,7 @@ fun AlbumDetailScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        val rowRipeness = musicRipeness(e)?.takeIf { !e.locked }
+                        val rowRipeness = musicRipeness(e)
                         if (metaParts.isNotEmpty() || rowRipeness != null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 if (metaParts.isNotEmpty()) {
@@ -1813,7 +1811,7 @@ fun ArtistDetailScreen(
                                         model.music.playTrackList(allItems, 0, artist.name, shuffleOn = false)
                                     }
                                 },
-                                modifier = Modifier.heightIn(min = 46.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             RoundAlbumAction(ShuffleIcon, "Shuffle") {
                                 if (allItems.isNotEmpty()) {
@@ -1825,7 +1823,7 @@ fun ArtistDetailScreen(
                                 icon = if (following) CheckIcon else AddIcon,
                                 shape = PillShape,
                                 onClick = { model.toggleFavoriteArtist(browseId = "", name = artist.name) },
-                                modifier = Modifier.heightIn(min = 46.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                             )
                             Box {
                                 Box(

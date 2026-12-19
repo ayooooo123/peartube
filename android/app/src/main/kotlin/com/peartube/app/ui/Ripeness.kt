@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
+import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 
 /**
@@ -49,10 +50,10 @@ sealed interface Ripeness {
         override val spoken = "On this phone. Still checking who else has a copy."
     }
 
-    /** The swarm settled and the copy on this phone is the only one seen. */
-    data object LastPear : Ripeness {
-        override val word = "Last pear"
-        override val spoken = "Last pear. Only copy, on this phone."
+    /** Every playable song on the album is saved. */
+    data object Here : Ripeness {
+        override val word = "Here"
+        override val spoken = "On this phone."
     }
 
     /** The swarm settled with [copies] whole copies to play from, this phone's included. */
@@ -61,44 +62,45 @@ sealed interface Ripeness {
         override val spoken = if (copies == 1) "Ripe. 1 copy to play from." else "Ripe. $copies copies to play from."
     }
 
-    /** The swarm settled and nobody, this phone included, has a whole copy. */
+    /** No whole copy was observed at settlement. */
     data object NoneSeen : Ripeness {
         override val word = "None seen"
         override val spoken = "No copies seen right now."
     }
 }
 
-/** On this phone: the library's one rule, saved on device. A cached copy can be evicted, so it is not here. */
-private fun isHere(entry: Entry): Boolean = isSaved(entry)
+private fun Entry.settled() = swarmState.equals("settled", ignoreCase = true)
+private fun Entry.copiesSeen() = seeders.coerceAtLeast(0) + if (isSaved(this)) 1 else 0
+private fun settledRipeness(copies: Int) = if (copies == 0) Ripeness.NoneSeen else Ripeness.Ripe(copies)
 
-/** The ripeness of one title from its swarm fields. */
-fun ripenessOf(entry: Entry): Ripeness {
-    val here = isHere(entry)
-    if (!entry.swarmState.equals("settled", ignoreCase = true)) {
-        return if (here) Ripeness.HereChecking else Ripeness.Checking
-    }
-    val peers = entry.seeders.coerceAtLeast(0)
-    return when {
-        here && peers == 0 -> Ripeness.LastPear
-        peers + (if (here) 1 else 0) > 0 -> Ripeness.Ripe(peers + if (here) 1 else 0)
-        else -> Ripeness.NoneSeen
-    }
+fun ripenessOf(entry: Entry): Ripeness = when {
+    entry.settled() -> settledRipeness(entry.copiesSeen())
+    isSaved(entry) -> Ripeness.HereChecking
+    else -> Ripeness.Checking
 }
 
-/**
- * The ripeness of an album: as ripe as its least shared song, so the word never promises more
- * than every song has. Null for an album with no songs.
- */
+// A yt: release can be a channel blob. Direct streams are identified by sourceKind, not release id.
+internal fun isSwarmSong(entry: Entry): Boolean = isPlayableMusicEntry(entry) &&
+    !entry.sourceKind.equals("external", ignoreCase = true) && !entry.sourceKind.equals("discover", ignoreCase = true)
+
+/** A saved album is here; otherwise every playable swarm song must settle before we report a count. */
 fun ripenessOf(entries: List<Entry>): Ripeness? {
-    if (entries.isEmpty()) return null
-    val each = entries.map(::ripenessOf)
-    if (each.any { it == Ripeness.Checking || it == Ripeness.HereChecking }) {
-        return if (entries.all(::isHere)) Ripeness.HereChecking else Ripeness.Checking
+    var found = false
+    var saved = true
+    var settled = true
+    var minimum = Int.MAX_VALUE
+    for (entry in entries) {
+        if (!isSwarmSong(entry)) continue
+        found = true
+        if (!isSaved(entry)) saved = false
+        if (!entry.settled()) settled = false
+        if (!saved && !settled) return Ripeness.Checking
+        minimum = minOf(minimum, entry.copiesSeen())
     }
     return when {
-        Ripeness.NoneSeen in each -> Ripeness.NoneSeen
-        Ripeness.LastPear in each -> Ripeness.LastPear
-        else -> Ripeness.Ripe(each.minOf { (it as Ripeness.Ripe).copies })
+        !found -> null
+        saved -> Ripeness.Here
+        else -> settledRipeness(minimum)
     }
 }
 
@@ -109,11 +111,10 @@ private val pearBody by lazy {
     ).toPath()
 }
 private val pearLeaf by lazy { PathParser().parsePathString("M12.2 4.6c.9-1.3 2.4-1.7 3.6-1.2-.5 1.3-1.9 1.9-3.6 1.2z").toPath() }
-private val pearSpark by lazy { PathParser().parsePathString("M19.5 3.5v3M18 5h3").toPath() }
 
 private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
     is Ripeness.Ripe -> Warn
-    Ripeness.LastPear -> BrandHover
+    Ripeness.Here -> BrandHover
     Ripeness.NoneSeen -> Dim
     Ripeness.Checking, Ripeness.HereChecking -> Ink
 }
@@ -122,7 +123,7 @@ private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
 @Composable
 fun PearGlyph(ripeness: Ripeness, size: Dp = 14.dp, modifier: Modifier = Modifier) {
     val color = pearColor(ripeness)
-    val filled = ripeness is Ripeness.Ripe || ripeness == Ripeness.LastPear
+    val filled = ripeness is Ripeness.Ripe || ripeness == Ripeness.Here
     val checking = ripeness == Ripeness.Checking || ripeness == Ripeness.HereChecking
     Canvas(modifier.size(size)) {
         val unit = this.size.minDimension / 24f
@@ -136,7 +137,6 @@ fun PearGlyph(ripeness: Ripeness, size: Dp = 14.dp, modifier: Modifier = Modifie
             drawPath(pearBody, color, style = stroke)
             drawLine(color, Offset(12f, 6.2f), Offset(12f, 3.6f), strokeWidth = 1.6f, cap = StrokeCap.Round)
             drawPath(pearLeaf, color)
-            if (ripeness == Ripeness.LastPear) drawPath(pearSpark, color, style = Stroke(width = 1.6f, cap = StrokeCap.Round))
         }
     }
 }

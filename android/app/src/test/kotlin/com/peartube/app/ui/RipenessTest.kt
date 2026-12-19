@@ -1,30 +1,18 @@
 package com.peartube.app.ui
 
 import com.peartube.app.Entry
+import com.peartube.app.LibraryKind
+import com.peartube.app.LibraryTile
+import com.peartube.app.TileItem
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 /** Design B · Ripeness: the word and the TalkBack line for every swarm state the engine reports today. */
 class RipenessTest {
-    // Reached by name, so this file also compiles where the Ripeness component does not exist yet.
-    private val component = runCatching { Class.forName("com.peartube.app.ui.RipenessKt") }.getOrNull()
-
-    private fun said(state: Any?): String {
-        assertNotNull("there is a ripeness for this input", state)
-        fun get(name: String) = state!!.javaClass.getMethod(name).invoke(state)
-        return "${get("getWord")} | ${get("getSpoken")}"
-    }
-
-    private fun of(entry: Entry): String {
-        assertNotNull("the Ripeness component exists", component)
-        return said(component!!.getMethod("ripenessOf", Entry::class.java).invoke(null, entry))
-    }
-
-    private fun ofAlbum(entries: List<Entry>): String {
-        assertNotNull("the Ripeness component exists", component)
-        return said(component!!.getMethod("ripenessOf", List::class.java).invoke(null, entries))
-    }
+    private fun said(state: Ripeness) = "${state.word} | ${state.spoken}"
+    private fun of(entry: Entry) = said(ripenessOf(entry))
+    private fun ofAlbum(entries: List<Entry>) = said(requireNotNull(ripenessOf(entries)))
 
     // Neutral test inputs: one song, 100 bytes.
     private fun song(
@@ -50,8 +38,8 @@ class RipenessTest {
         assertEquals("a part cached copy is not here", "Checking | Still checking who has a copy.", of(song(cached = 99)))
     }
 
-    @Test fun theOnlySettledCopyHereIsTheLastPear() {
-        assertEquals("Last pear | Last pear. Only copy, on this phone.", of(song(local = true, swarm = "settled")))
+    @Test fun settledWithoutConnectedPeersCountsTheSavedCopy() {
+        assertEquals("Ripe · 1 copy | Ripe. 1 copy to play from.", of(song(local = true, swarm = "settled")))
     }
 
     @Test fun settledCopiesCountPeersAndThisPhone() {
@@ -66,12 +54,39 @@ class RipenessTest {
     @Test fun anAlbumIsAsRipeAsItsLeastSharedSong() {
         val ripe = song(seeders = 4, swarm = "settled")
         assertEquals("Ripe · 2 copies | Ripe. 2 copies to play from.", ofAlbum(listOf(ripe, song(seeders = 2, swarm = "settled"))))
-        assertEquals("Last pear | Last pear. Only copy, on this phone.", ofAlbum(listOf(ripe, song(local = true, swarm = "settled"))))
+        assertEquals("Ripe · 1 copy | Ripe. 1 copy to play from.", ofAlbum(listOf(ripe, song(local = true, swarm = "settled"))))
         assertEquals("None seen | No copies seen right now.", ofAlbum(listOf(ripe, song(swarm = "settled"))))
         assertEquals("Checking | Still checking who has a copy.", ofAlbum(listOf(ripe, song())))
+    }
+
+    private fun album(vararg entries: Entry) =
+        LibraryTile(key = "album:a", kind = LibraryKind.Album, title = "Album A", items = entries.map { TileItem(it) })
+
+    @Test fun everyMusicSurfaceUsesOnePearRule() {
+        val open = song(seeders = 3, swarm = "settled").copy(sourceKind = "channel")
+        val locked = open.copy(key = "locked", locked = true)
+        assertEquals("an open song has a pear", "Ripe · 3 copies | Ripe. 3 copies to play from.", musicRipeness(open)?.let(::said))
+        assertNull("a locked song has no pear", musicRipeness(locked))
+        assertNull("a locked album has no pear", albumRipeness(album(locked)))
+        assertNull("an unavailable album has no pear", albumRipeness(album(open.copy(size = 0))))
         assertEquals(
-            "Here · checking | On this phone. Still checking who else has a copy.",
-            ofAlbum(listOf(song(local = true), song(local = true, swarm = "settled"))),
+            "a partly locked album counts its playable songs",
+            "Ripe · 3 copies | Ripe. 3 copies to play from.",
+            albumRipeness(album(open, locked))?.let(::said),
         )
+    }
+
+    @Test fun youtubeChannelBlobsHaveAPearButDirectStreamsDoNot() {
+        val blob = song(seeders = 2, swarm = "settled").copy(id = "yt:release", sourceKind = "channel")
+        assertEquals("Ripe · 2 copies | Ripe. 2 copies to play from.", musicRipeness(blob)?.let(::said))
+        assertEquals("Ripe · 2 copies | Ripe. 2 copies to play from.", albumRipeness(album(blob))?.let(::said))
+        assertNull(musicRipeness(blob.copy(sourceKind = "external", streamUrl = "https://example.invalid/a")))
+    }
+
+    @Test fun everyPlayableSongSavedMakesTheAlbumHereEvenWhileChecking() {
+        val saved = song(local = true)
+        assertEquals("Here | On this phone.", ofAlbum(listOf(saved, saved.copy(swarmState = "settled"))))
+        assertEquals("Here | On this phone.", ofAlbum(listOf(saved.copy(swarmState = "settled"))))
+        assertEquals("Checking | Still checking who has a copy.", ofAlbum(listOf(saved, song(swarm = "settled"))))
     }
 }

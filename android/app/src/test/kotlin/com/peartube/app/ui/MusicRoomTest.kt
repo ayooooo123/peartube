@@ -38,6 +38,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The Music room of the redesign (frames 1–4): Library's On this phone view, the pear on album rows, the album
@@ -134,7 +136,7 @@ class MusicRoomTest {
             song(key, title, album = album, local = local).copy(cachedBytes = cached)
         val model = start {
             it.entries.value = listOf(
-                state("a-1", "Saved Song", "Album A", local = true, cached = 1_000_000L),
+                state("a-1", "Saved Song", "Album A", local = true, cached = 1_000_000L).copy(id = "yt:a:s01e01"),
                 state("b-1", "Cached Song", "Album B", local = false, cached = 1_000_000L),
                 state("c-1", "Partial Song", "Album C", local = false, cached = 500_000L),
                 state("d-1", "Remote Song", "Album D", local = false, cached = 0L),
@@ -143,10 +145,14 @@ class MusicRoomTest {
         }
         val here = hasContentDescription("On this phone. Still checking who else has a copy.")
         fun count(m: SemanticsMatcher) = rule.onAllNodes(m, useUnmergedTree = true).fetchSemanticsNodes().size
-        assertEquals("only the saved album is here", 1, count(here))
+        assertEquals("the saved YouTube album is here", 1, count(hasContentDescription("On this phone.")))
         assertEquals("the three others are still checking", 3, count(hasContentDescription("Still checking who has a copy.")))
         assertFalse("an album row shows one state, the pear", exists(hasText("saved", substring = true)))
 
+        press(hasText("Album A"))
+        assertEquals("the album pill says here", 1, count(hasContentDescription("On this phone.")))
+        assertEquals("the saved YouTube song row is here", 1, count(here))
+        model.popScreen()
         model.openMusicLibrary(ListenTab.Tracks)
         rule.waitForIdle()
         assertEquals("only the saved song is here", 1, count(here))
@@ -156,6 +162,49 @@ class MusicRoomTest {
         assertTrue("On this phone counts the one saved song", exists(hasText("1 song on this phone", substring = true)))
         assertTrue("it lists the saved song", exists(hasText("Saved Song", substring = true)))
         assertFalse("a cached song is not on this phone", exists(hasText("Cached Song", substring = true)))
+    }
+
+    @Test fun duplicateFilesAreVersionsNotSwarmCopies() {
+        val model = start {
+            val first = song("a-1", "Song", seeders = 4, swarmState = "settled")
+            it.entries.value = listOf(first, first.copy(key = "b-1", id = "b-1", sha256 = "second"))
+        }
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        assertTrue("two library versions", exists(hasText("2 versions", substring = true)))
+        assertTrue("five swarm copies", exists(hasContentDescription("Ripe. 5 copies to play from.")))
+    }
+
+    @Test fun followedLibraryArtistReturnsToTheLibraryPage() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song"))
+            it.toggleFavoriteArtist("", "Artist A")
+            it.openMusicLibrary(ListenTab.Artists)
+        }
+        assertTrue("followed artists shelf", exists(hasText("Followed Artists")))
+        press(hasText("Artist A"))
+        assertEquals(Screen.ArtistDetail(fold("Artist A")), model.screen.value)
+    }
+
+    @Test fun followingALibraryArtistDoesNotSearchYouTubeMusicByName() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        val asked = CountDownLatch(1)
+        ExternalDiscoveryApi.clearnetRequestHook = {
+            asked.countDown()
+            throw CancellationException("network disabled in test")
+        }
+        model.toggleFavoriteArtist(browseId = "", name = "Artist A")
+        assertFalse("no YouTube Music backfill by name", asked.await(3, TimeUnit.SECONDS))
+    }
+
+    @Test fun filteredPhoneCountDescribesMatchesNotTheWholePhone() {
+        start {
+            it.entries.value = listOf(song("a-1", "First"), song("a-2", "Second"))
+            it.openMusicLibrary(ListenTab.Tracks)
+            it.listenSavedOnly.value = true
+            it.listenTrackFilter.value = "First"
+        }
+        assertTrue("one matching saved song", exists(hasText("1 matching", substring = true)))
     }
 
     @Test fun onThisPhoneListsOnlyTheSongsOnThePhone() {

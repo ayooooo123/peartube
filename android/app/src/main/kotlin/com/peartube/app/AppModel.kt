@@ -1663,11 +1663,12 @@ class AppModel(private val app: Application) {
         scope.launch(Dispatchers.IO) {
             favoriteArtistsStore.save(updated)
         }
-        if (nowFavorited && savedSongs.size < 10) {
+        // Without a browse id the name search can pick another artist's songs.
+        if (nowFavorited && record.browseId.isNotBlank() && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
             scope.launch {
                 val page = ExternalDiscoveryApi.loadYtmArtist(
-                    browseId = browseId.takeIf { it.isNotBlank() },
+                    browseId = record.browseId,
                     artistName = cleanName,
                 ) ?: return@launch
                 val fullSongs = if (page.songsBrowseId.isNotBlank()) {

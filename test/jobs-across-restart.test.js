@@ -353,6 +353,7 @@ function saveEnv(t, name, make) {
   })
   let held = null
   return {
+    storage,
     payload: kinds.find((k) => k.name === name).payload,
     open(download, placeAndScan = null) {
       const plugin = make({ storage, download, placeAndScan })
@@ -411,6 +412,34 @@ for (const [name, make] of savers) {
     assert.equal(second.cancelJob(jobId).status, 'cancelled', 'a Cancel that is saved works')
     const third = env.open(stallingDownloads().download)
     assert.equal(third.getJob(jobId), null, 'a saved Cancel ends the job across a restart')
+  })
+}
+
+// The engine closes (a restart) while a save waits behind another: the file keeps it queued, to run at the next
+// start. A Cancel that arrives during the close fails and changes nothing, so it never reports a cancel the file
+// does not hold.
+for (const [name, make] of savers) {
+  test(`${name} save: Cancel during the close fails and the file still has the save queued`, async (t) => {
+    const env = saveEnv(t, name, make)
+    const stall = stallingDownloads()
+    const first = env.open(stall.download)
+    await first.mirror(env.payload)
+    const { jobId } = (await first.mirror({ ...env.payload, album: 'Second' })).job
+    await until(() => stall.calls.length >= 1, 'the first save downloads')
+    assert.equal(first.getJob(jobId).status, 'queued', 'the second save waits')
+    const closing = first.stop()
+    assert.throws(
+      () => first.cancelJob(jobId),
+      (err) => err.status === 503 && /closing/.test(err.message),
+      'Cancel fails while the engine closes'
+    )
+    await closing
+    const saved = JSON.parse(readFileSync(join(env.storage, `${name}-jobs.json`), 'utf8'))
+    assert.equal(
+      saved.jobs.find((j) => j.jobId === jobId)?.status,
+      'queued',
+      'the file still has it queued'
+    )
   })
 }
 

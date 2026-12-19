@@ -96,7 +96,15 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
 
   // A change that a request makes (a new job, Cancel, a removal) holds only once the list is saved. `change` edits the
   // jobs; when the save fails, the jobs go back to how the file still has them and this throws, so the request fails.
+  // While the engine closes (`abortAll`), the file keeps each job as it was, so no request may change one.
   function commit(change, what) {
+    if (frozen)
+      throw Object.assign(
+        new Error(`The app is closing, so ${what}. Try again once it has started.`),
+        {
+          status: 503
+        }
+      )
     const before = [...jobs].map(([id, j]) => [id, j, { ...j }])
     const asked = new Map(requests)
     change()

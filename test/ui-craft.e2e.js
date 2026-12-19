@@ -295,6 +295,13 @@ for (const action of [
   'resume row',
   'resume album',
   'resume missing',
+  'into saved row',
+  'into saved album',
+  'out of saved row',
+  'out of saved album',
+  'replay album',
+  'replay transport',
+  'replay missing',
   'regular'
 ]) {
   test(`Music queue after eviction: ${action}`, async () => {
@@ -336,11 +343,14 @@ for (const action of [
       async ({ send, evaluate, waitFor }, base) => {
         await send('Page.navigate', { url: base + '#listen' })
         await waitFor(`document.querySelector('#albums .album-open')`, 'album')
-        if (action !== 'regular') await evaluate(`$('listenSaved').click()`)
+        const transition = action.includes('saved ')
+        const replay = action.startsWith('replay ')
+        if (action !== 'regular' && !action.startsWith('into saved'))
+          await evaluate(`$('listenSaved').click()`)
         await evaluate(`document.querySelector('#albums .album-open').click()`)
         await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
-        const resumeLast = action.startsWith('resume ')
-        const last = action === 'previous' || action === 'repeat' || resumeLast
+        const resumeLast = action.startsWith('resume ') || transition
+        const last = action === 'previous' || action === 'repeat' || resumeLast || replay
         await evaluate(
           `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
         )
@@ -348,6 +358,47 @@ for (const action of [
           `audioEl && !audioEl.paused && audioEl.readyState >= 2`,
           'initial audio playing'
         )
+        if (transition) {
+          await evaluate(`location.hash = '#listen'`)
+          await waitFor(
+            `tab === 'listen' && document.querySelector('#albums .album-open')`,
+            'return to Listen'
+          )
+          await evaluate(
+            `$('listenSaved').click(); document.querySelector('#albums .album-open').click()`
+          )
+          await waitFor(
+            `tab === 'album' && document.querySelector('#detailBody [data-album]')`,
+            'changed filter'
+          )
+          assert.equal(await evaluate('savedMusicView()'), action.startsWith('into saved'))
+          await evaluate(
+            `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`
+          )
+          assert.equal(await evaluate('audioEl.paused'), true)
+        }
+        if (replay) {
+          await evaluate('audioEl.currentTime = audioEl.duration - 0.1')
+          await waitFor(`npState === 'done'`, 'finished queue')
+          results[0].cachedBytes = 0
+          const missing = action === 'replay missing'
+          if (missing) for (const song of results) song.cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor('S.entries[0].cachedBytes === 0', 'first evicted')
+          await evaluate(
+            action === 'replay album'
+              ? `document.querySelector('#detailBody [data-album]').click()`
+              : 'transportAction.Play()'
+          )
+          assert.equal(
+            await evaluate('audioEl.src'),
+            base + 'audio/' + (missing ? 'Coda' : 'Beacon')
+          )
+          assert.equal(await evaluate('queueIndex'), missing ? 2 : 1)
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon', 'Coda'])
+          assert.equal(await evaluate('audioEl.paused'), missing)
+          return
+        }
         const pause = action.startsWith('pause ')
         if (pause) await waitFor('audioEl.currentTime > 0.1', 'audio progressed')
         else await evaluate('audioEl.pause()')
@@ -375,8 +426,9 @@ for (const action of [
         }
         if (resumeLast) {
           const missing = action === 'resume missing'
-          const selector =
-            action === 'resume row' ? '[data-track="Coda"] .track-play' : '[data-album]'
+          const selector = action.endsWith(' row')
+            ? '[data-track="Coda"] .track-play'
+            : '[data-album]'
           const state = await evaluate(`(() => {
             const changes = new MutationObserver(() => {})
             changes.observe(audioEl, { attributes: true, attributeFilter: ['src'] })
@@ -386,6 +438,8 @@ for (const action of [
             return [queue[queueIndex].key, audioEl.currentTime >= 77, audioEl.paused, writes]
           })()`)
           assert.deepEqual(state, ['Coda', true, missing, 0])
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda')
+          assert.deepEqual(await evaluate('queue.map(e => e.key)'), ['Dawn', 'Beacon', 'Coda'])
           if (missing)
             assert.match(await evaluate(`$('toast').textContent`), /no longer saved here/)
           return
@@ -597,6 +651,16 @@ for (const savedOnly of [false, true]) {
         streamUrl: '/video/' + key,
         locked: i === 1 && locked
       }))
+      results.push({
+        ...results[0],
+        key: 'film',
+        id: 'imdb:tt9999999',
+        title: 'Film',
+        season: null,
+        episode: null,
+        sha256: 'a'.repeat(64),
+        streamUrl: '/video/film'
+      })
       await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
         await send('Page.navigate', { url: base + '#watch' })
         await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
@@ -611,6 +675,17 @@ for (const savedOnly of [false, true]) {
         await evaluate(`document.querySelector('#watchHero .primary').click()`)
         assert.equal(await evaluate('playerEntry?.key || null'), locked ? null : 'second')
         assert.equal(await evaluate('videoQueueIdx'), locked ? -1 : 1)
+        if (!locked) {
+          await evaluate(
+            `$('pMiniBtn').click(); enqueueVideo(videoEntry(S.entries[2], 'Film', 'Movie')); document.querySelector('#watchHero .primary').click()`
+          )
+          assert.equal(await evaluate('playerEntry.streamUrl'), '/video/second')
+          assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), [
+            'first',
+            'second',
+            'film'
+          ])
+        }
         assert.equal(externalPlays.length, 0)
       })
     })

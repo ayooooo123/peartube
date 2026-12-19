@@ -4634,10 +4634,6 @@ function savedWatchView () {
 function watchCandidates (t) {
   return savedWatchView() ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
 }
-function playWatchItem (t, i) {
-  if (t.kind === 'show') return startShowQueue(watchCandidates(t), i, false)
-  play(i.e)
-}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
@@ -4648,7 +4644,7 @@ function renderWatchHero (all, keep) {
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
-    h('button', { class: 'btn primary', type: 'button', onclick: () => playWatchItem(feat, up.i) }, heroIcon('play'), first ? 'Continue' : 'Play'),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => play(up.i.e) }, heroIcon('play'), first ? 'Continue' : 'Play'),
     h('a', { class: 'btn', href: '#title/' + encodeURIComponent(feat.key) }, 'Details')
   ]
   box.replaceChildren(h('div', { class: 'watch-hero', style: '--h:' + hueOf(feat.title) },
@@ -4711,7 +4707,7 @@ function renderLibrary (force) {
     ...shown.map(t => wide ? wideTile(t, tileLine(t), 0, () => openDetail(t.key)) : videoTile(t)),
     ...(main.length > libShown ? [h('div', { class: 'more', id: 'libMore' }, h('button', { class: 'btn', onclick: showMore }, 'Show more'))] : []))
   const parts = []
-  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => playWatchItem(k.t, k.i))))))
+  if (keep.length) parts.push(homeRow('Keep watching', '', '', h('div', { class: 'grid wide-grid' }, keep.map(k => wideTile(k.t, timeLeft(k.w.dur - k.w.at), k.pct, () => play(k.i.e))))))
   const extra = kind === 'all' && films.length ? clips : []
   parts.push(keep.length || extra.length ? homeRow(wide ? 'Clips' : 'Movies and series', '', '', grid) : grid)
   if (extra.length) parts.push(homeRow('Clips', 'All clips', '#watch/clips', h('div', { class: 'grid wide-grid' }, extra.slice(0, 12).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
@@ -4920,7 +4916,11 @@ function heldSong (key) {
 function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
 function canResumeMusic () {
   const current = queue[queueIndex]
-  return !savedMusicView() || (current?.savedOnly && heldSong(current.key) && npState !== 'error')
+  if (!savedMusicView()) return true
+  if (!current || npState === 'error') return false
+  if (npState === 'done') return queue.every(song => song.savedOnly)
+  const held = heldSong(current.key)
+  return Boolean(held && (current.savedOnly || (held.key === current.key && held.streamUrl === current.streamUrl)))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -7359,7 +7359,8 @@ function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const existingIdx = videoQueue.findIndex(q => q && q.kind === 'entry' && q.entry && (q.entry.key === e.key || (e.id && q.id === e.id)))
+      const matches = q => q?.kind === 'entry' && q.entry.key === e.key && Boolean(q.savedOnly) === savedOnly
+      const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
         videoQueueIdx = existingIdx
         updateVideoQueueControls()
@@ -7367,8 +7368,8 @@ function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
       } else {
         const showTile = findShowTileForEntry(e)
         if (showTile) {
-          const startItem = showTile.items.find(i => i.e.key === e.key || (e.id && i.e.id === e.id)) || { e, season: e.season, episode: e.episode }
-          startShowQueue(showTile, startItem, false, at)
+          const startItem = showTile.items.find(i => i.e.key === e.key) || { e, season: e.season, episode: e.episode }
+          startShowQueue(watchCandidates(showTile), startItem, false, at)
           return
         }
         clearVideoQueue()
@@ -7653,7 +7654,7 @@ let playedSince = false // sound has come out since this queue was last saved: a
 const albumName = title => String(title || '').split(' · ').pop()
 // Pausing the current audio never starts a file, even if refresh evicted a later song.
 const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key && canToggleMusic()
+const isCurrent = e => npState !== 'done' && queue.length > 0 && queue[queueIndex].key === e.key && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -7812,8 +7813,12 @@ function playAt (i, announce, offset = 0) {
 function musicToggle () {
   const a = audioEl
   if (!a || !queue.length) return
-  if (npState === 'done') playAt(0, nowLine('Playing', 0))
-  else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
+  if (npState === 'done') {
+    for (let i = 0; i < queue.length; i++) {
+      if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
+    }
+    return toast('No songs in this queue are still saved here.')
+  } else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
   else if (a.paused) {
     const previous = queue[queueIndex]
     const current = resolveQueuedSong(queueIndex)

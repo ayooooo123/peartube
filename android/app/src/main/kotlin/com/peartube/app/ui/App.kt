@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -136,6 +137,8 @@ fun App(model: AppModel, player: PlayerHost) {
     val roomTab = roomTabs[room] ?: 0
     val roomBack = RoomNav.back(room, roomTab)
     val catalog by model.catalog.collectAsState()
+    // Watch › Home's scroll outlives a title page or See all pushed over it.
+    val watchHomeList = rememberLazyListState()
     val status by model.status.collectAsState()
     val cast by model.cast.collectAsState()
     val castReconnecting by model.castReconnecting.collectAsState()
@@ -406,6 +409,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                                     onOpenTitle = onOpenTitle,
                                                     topPadding = effectiveTop,
                                                     bottomPadding = floatingBottomInset,
+                                                    listState = watchHomeList,
                                                 )
                                             } else {
                                                 LibraryScreen(
@@ -618,6 +622,20 @@ fun App(model: AppModel, player: PlayerHost) {
                                             source = current.source,
                                             initialName = current.name,
                                             creatorId = current.creatorId,
+                                            onBack = { model.popScreen() },
+                                        )
+                                    }
+                                    FloatingStatusStack(model, companion, onOpenFull = { model.pushScreen(Screen.MusicPlayerFull) }, onHeightChanged = { statusStackPx[current] = it })
+                                }
+                            }
+                            is Screen.WatchSeeAll -> {
+                                Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+                                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                                        WatchSeeAllScreen(
+                                            model = model,
+                                            catalog = catalog,
+                                            kind = current.kind,
+                                            onOpenTitle = { key -> model.pushScreen(Screen.TitleDetail(key)) },
                                             onBack = { model.popScreen() },
                                         )
                                     }

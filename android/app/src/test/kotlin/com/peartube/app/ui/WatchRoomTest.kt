@@ -293,8 +293,10 @@ class WatchRoomTest {
         shelf.value = shelf.value.copy(items = (1..6).map(::item), loadingMore = false)
         rule.waitForIdle()
         val row = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)).onFirst()
-        // A held drag near the end: the page completes while the finger stays down and still, and the filter drops
-        // what it added.
+        fun atEnd(): Boolean = row.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange]
+            .let { it.value() >= it.maxValue() }
+        // A held drag: one request. Pages complete while the finger stays down and the filter drops what they add;
+        // neither that nor further movement in the same drag asks again.
         val held = requests
         row.performTouchInput {
             down(center)
@@ -306,22 +308,45 @@ class WatchRoomTest {
             shelf.value = shelf.value.copy(loadingMore = false)
             rule.waitForIdle()
         }
-        if (requests != held + 1) wrong += "with the finger still, finished pages led to ${requests - held - 1} more requests"
         row.performTouchInput { moveBy(Offset(-40f, 0f)) }
         rule.waitForIdle()
-        if (requests != held + 2) wrong += "one further move asked for ${requests - held - 1} pages, not 1"
+        if (requests != held + 1) wrong += "the held drag asked ${requests - held - 1} more times after its page landed"
         row.performTouchInput {
             advanceEventTime(1_000)
             up()
         }
-        shelf.value = shelf.value.copy(loadingMore = false)
         rule.waitForIdle()
 
-        // A swipe further on asks once.
-        val before = requests
+        // A fling: the page lands while the row is still gliding, and the glide does not ask again.
+        shelf.value = shelf.value.copy(loadingMore = false)
+        rule.waitForIdle()
+        val flung = requests
+        rule.mainClock.autoAdvance = false
+        row.performTouchInput { swipeLeft(durationMillis = 100) }
+        rule.mainClock.advanceTimeByFrame()
+        val glideFrom = row.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].value()
+        shelf.value = shelf.value.copy(loadingMore = false)
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        val glideTo = row.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].value()
+        if (glideTo <= glideFrom) wrong += "the fling did not glide on after its page landed"
+        if (requests != flung + 1) wrong += "a fling asked for ${requests - flung} pages, not 1"
+
+        // At the end: a page that adds no visible titles, then a new swipe asks for exactly one more.
+        repeat(3) {
+            if (!atEnd()) {
+                shelf.value = shelf.value.copy(loadingMore = false)
+                row.performTouchInput { swipeLeft() }
+                rule.waitForIdle()
+            }
+        }
+        if (!atEnd()) wrong += "the row never reached its end"
+        shelf.value = shelf.value.copy(loadingMore = false)
+        rule.waitForIdle()
+        val atTheEnd = requests
         row.performTouchInput { swipeLeft() }
         rule.waitForIdle()
-        if (requests != before + 1) wrong += "a swipe to the end asked for ${requests - before} pages, not 1"
+        if (requests != atTheEnd + 1) wrong += "a new swipe at the end asked for ${requests - atTheEnd} pages, not 1"
 
         // That page added nothing, so the model ends paging (hasMore = false); further swipes ask for nothing.
         shelf.value = shelf.value.copy(loadingMore = false, hasMore = false)

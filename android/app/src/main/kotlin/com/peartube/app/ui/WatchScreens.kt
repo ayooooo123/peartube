@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -2957,29 +2958,25 @@ internal fun CatalogDiscoveryShelfRow(
 ) {
     if (shelf.items.isEmpty()) return
     val listState = rememberLazyListState()
-    // One request per new scroll movement near the end. Under a filter the row can keep few of the shelf's items, so a
-    // page that adds nothing visible must not lead to another request until the user scrolls past where they last
-    // asked. The observer does not restart when loading ends; it reads the shelf's latest state, and waits for the shelf
-    // to change after a request, since drag events can arrive before the row sees the shelf loading.
+    // At most one request per drag. Under a filter the row can keep few of the shelf's items, so a page that adds
+    // nothing visible must not lead to another request on its own: each drag arms the row once, and the request
+    // disarms it until the next drag. A fling's momentum belongs to the drag that started it.
     val currentShelf by rememberUpdatedState(shelf)
     val currentOnLoadMore by rememberUpdatedState(onLoadMore)
-    LaunchedEffect(listState, shelf.id) {
-        var askedAt = -1L
-        var askedOf: CatalogShelf? = null
+    var armed by remember(listState) { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { if (it is DragInteraction.Start) armed = true }
+    }
+    LaunchedEffect(listState) {
         snapshotFlow {
-            if (listState.isScrollInProgress) {
-                listState.firstVisibleItemIndex.toLong() * Int.MAX_VALUE + listState.firstVisibleItemScrollOffset
-            } else {
-                -1L
-            }
+            val row = currentShelf
+            armed && row.hasMore && !row.loadingMore &&
+                (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= row.items.size - 4
         }
             .distinctUntilChanged()
-            .collect { position ->
-                val row = currentShelf
-                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                if (position > askedAt && row !== askedOf && row.hasMore && !row.loadingMore && lastVisible >= row.items.size - 4) {
-                    askedAt = position
-                    askedOf = row
+            .collect { ready ->
+                if (ready) {
+                    armed = false
                     currentOnLoadMore()
                 }
             }

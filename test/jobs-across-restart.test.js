@@ -2,14 +2,17 @@
 // save that an engine restart interrupted is listed again and runs again. One row per job kind and case.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { createMirrorHost } from '../src/mirror.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { createRumblePlugin } from '../src/providers/rumble.js'
 import { createSaveJobs } from '../src/providers/save-jobs.js'
+import { createSoundcloudPlugin } from '../src/providers/soundcloud.js'
 import { createYoutubePlugin } from '../src/providers/youtube.js'
+import { clearStateFileBlock } from '../src/state-file.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -263,6 +266,79 @@ test(
     assert.equal(answer.complete, true, 'the list says it holds every job store')
   }
 )
+
+// Each save provider, made with test downloads and a host step that counts the placements.
+const savers = [
+  ['youtube', (o) => createYoutubePlugin({ ...o, info: async () => ({}) })],
+  ['soundcloud', (o) => createSoundcloudPlugin({ ...o, searchTracks: async () => [] })],
+  ['rumble', (o) => createRumblePlugin({ ...o, fetchBytes: async () => ({ status: 404 }) })]
+]
+
+const fileDownload = (url, outDir) => {
+  const path = join(outDir, 'audio.m4a')
+  writeFileSync(path, url)
+  return { path }
+}
+
+// The job list cannot be saved just before the import: the save fails with the reason and moves nothing. The next
+// start finds the list as it was before the failed writes, runs the save again, and places the album once.
+for (const [name, make] of savers) {
+  test(
+    `${name} save: a failed save of the job list before the import moves no file, and the restart places the album once`,
+    { timeout: 30_000 },
+    async (t) => {
+      const storage = mkdtempSync(join(tmpdir(), `pt-jobs-unsaved-${name}-`))
+      t.after(() => rmSync(storage, { recursive: true, force: true }))
+      const file = join(storage, `${name}-jobs.json`)
+      const { payload } = kinds.find((k) => k.name === name)
+      let placements = 0
+      const open = (download) =>
+        make({
+          storage,
+          download,
+          placeAndScan: async (place) => {
+            place()
+            placements++
+            return { scanned: 0, ingested: 0, items: [] }
+          }
+        })
+      // From the second download on, a folder holds the list's path: every write of the list fails.
+      let held = null
+      let downloads = 0
+      const first = open(async (url, outDir) => {
+        if (++downloads === 2) {
+          held = readFileSync(file)
+          rmSync(file)
+          mkdirSync(join(file, 'blocked'), { recursive: true })
+        }
+        return fileDownload(url, outDir)
+      })
+      const outcome = await first.mirror({ ...payload, wait: true }).then(
+        () => null,
+        (err) => err
+      )
+      const [job] = first.listJobs()
+      await first.stop()
+      assert.ok(held, 'the job list was saved before its writes failed')
+      assert.equal(placements, 0, 'no file moved after the failed save')
+      assert.equal(job?.status, 'failed', 'the save fails with the reason')
+      assert.match(outcome?.message || '', /could not be saved/)
+
+      rmSync(file, { recursive: true })
+      writeFileSync(file, held)
+      clearStateFileBlock(file)
+      const second = open(async (url, outDir) => fileDownload(url, outDir))
+      t.after(() => second.stop())
+      second.resumePersisted(null)
+      await until(
+        () => TERMINAL.has(second.getJob(job.jobId)?.status),
+        `${name} save ends after the restart`
+      )
+      assert.equal(second.getJob(job.jobId).status, 'done', 'the restart runs the save again')
+      assert.equal(placements, 1, 'the album was placed once')
+    }
+  )
+}
 
 // A save that may have placed files when the engine closed never runs again (it would place a second copy): it ends
 // failed, with the reason, and the next start lists it so.

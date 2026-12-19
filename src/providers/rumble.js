@@ -343,9 +343,10 @@ export function createRumblePlugin({
             name: fileOf(g.item, g.ext),
             sidecar: audio ? null : sidecarOf(g.item)
           }))
-          // Saved before the first file moves: a restart never runs a job again that may have placed files.
-          job.phase = 'importing'
-          onchange?.()
+          // Saved before the first file moves: a restart never runs a job again that may have placed files. A failed
+          // save fails the job here, before any move.
+          saveJobs.beforePlacing(job)
+          notify?.()
           placeFiles({ finalDir, folderName, pin, files, placed })
         }
         Object.assign(job, {

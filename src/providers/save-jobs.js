@@ -56,8 +56,9 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     return { ...rest, request: requests.get(j.jobId) ?? null }
   }
 
+  // Returns false when the write failed (it logs a warning): only the save before a placement must hold up its step.
   function save() {
-    if (!file) return
+    if (!file) return true
     const list = []
     for (const j of jobs.values()) {
       const ended = j.status === 'done' || j.status === 'failed'
@@ -69,13 +70,23 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
         (e) => `${e.jobId}:${e.status}:${e.phase}:${e.note?.length || 0}:${e.skipped?.length || 0}`
       )
       .join('|')
-    if (state === written) return
+    if (state === written) return true
     try {
       writeJsonState(file, { version: 1, jobs: list }, { mode: 0o600, spaces: 0 })
       written = state
+      return true
     } catch (err) {
       logger.warn(`${name}: could not save the job list:`, err?.message || err)
+      return false
     }
+  }
+
+  // Saves the job list before a job's first file moves. A list that is not saved would bring the job back from its
+  // last saved step after a restart and place its files again, so the job fails instead and nothing moves.
+  function beforePlacing(job) {
+    job.phase = 'importing'
+    if (save()) return
+    throw new Error('The job list could not be saved, so no file was moved. Save it again.')
   }
 
   function changed() {
@@ -227,7 +238,18 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
 
   if (file) load()
 
-  return { publicJob, add, changed, resume, listJobs, getJob, cancelJob, abortAll, activeCount }
+  return {
+    publicJob,
+    add,
+    changed,
+    beforePlacing,
+    resume,
+    listJobs,
+    getJob,
+    cancelJob,
+    abortAll,
+    activeCount
+  }
 }
 
 // The `onProgress` of one download: `bytes` of this file, after `doneBytes` of the files before it.

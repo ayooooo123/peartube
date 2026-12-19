@@ -5,7 +5,7 @@ import { Readable } from 'streamx'
 import ByteStream from 'hypercore-byte-stream'
 import { checkUrlHost, guardedLookup } from './ssrf.js'
 
-export const TERMINAL_STATUS = new Set([400, 401, 403, 404, 410, 451])
+const TERMINAL_STATUS = new Set([400, 401, 403, 404, 410, 451])
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 const INTERNAL_STREAM_PREFIX = 'http://peartube.internal/external/stream/'
@@ -41,6 +41,10 @@ const noPeersError = (ms) =>
   Object.assign(new Error(`No BitTorrent peer sent data in ${formatWait(ms)}`), {
     code: 'NO_PEERS'
   })
+
+// A failure no retry can fix: a refused source, or a BitTorrent wait that ran out (a silent re-run would hide
+// that no peer came). The first open, every Range reopen and the job itself stop on it.
+export const endsJob = (err) => TERMINAL_STATUS.has(err?.status) || err?.code === 'NO_PEERS'
 
 // What a save from BitTorrent peers shows: how long it has waited for them, or how fast they send.
 class PeerMeter {
@@ -312,7 +316,7 @@ export function createResumableHttp({
               })
             } catch (err) {
               if (controller.aborted || isClosed()) throw new Error('Cancelled')
-              if (TERMINAL_STATUS.has(err.status) || ++reconnects > maxReconnects) throw err
+              if (endsJob(err) || ++reconnects > maxReconnects) throw err
               lastErr = err
               retryAfter = err.retryAfter || 0
               continue
@@ -341,7 +345,7 @@ export function createResumableHttp({
           } catch (err) {
             if (controller.aborted || isClosed()) throw new Error('Cancelled')
             // Reconnecting would not bring a peer, and the gap lets the engine drop the ones it has.
-            if (total == null || offset === 0 || err.code === 'NO_PEERS') throw err
+            if (total == null || offset === 0 || endsJob(err)) throw err
             lastErr = err
           } finally {
             clearTimeout(timer)

@@ -550,9 +550,8 @@ fun VideoSessionHost(
                     is TorrentStartStep.GiveUp -> {
                         torrentWaitLabel = null
                         if (openError == null) openError = step.reason
-                        // A piece that lands after this must not start playback behind the error.
                         handle = 0L
-                        NativePlayer.close(h)
+                        endTorrentStart(model, h, NativePlayer::close)
                         break
                     }
                 }
@@ -2662,6 +2661,16 @@ fun PlayScreen(model: AppModel, host: PlayerHost, entry: Entry, startPositionMs:
     )
 }
 
+
+/**
+ * Ends a BitTorrent stream whose start budget ran out. [close] frees the player, so a piece that lands later
+ * cannot start playback behind the error. The video then reports itself stopped, not buffering, so the media
+ * service drops its wake lock.
+ */
+internal fun endTorrentStart(model: AppModel, handle: Long, close: (Long) -> Unit) {
+    close(handle)
+    model.updateVideoPlaybackState(playing = false, displayAspect = null, buffering = false)
+}
 
 private fun resolutionTier(w: Int?, h: Int?): String? {
     if (w == null || h == null || w <= 0 || h <= 0) return null

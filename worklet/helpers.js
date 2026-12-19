@@ -3,6 +3,7 @@ import { basename, dirname, join } from 'node:path'
 import { logger } from '#logger'
 import { deriveIdentityFromSeed, normalizeMnemonic, validateMnemonic } from '../src/mnemonic.js'
 import { seedHexFromMnemonic } from '../src/node/identity.js'
+import { assertStorageFormat, openStorageFolder } from '../src/node/storage-format.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
 import { readJsonState, writeJsonState } from '../src/state-file.js'
@@ -232,11 +233,18 @@ export function resolveStartStorageDir({
   return opts.storage
 }
 
+// A start's node folder, through the one storage gate: a folder a newer engine wrote is refused before anything
+// writes in it. Only then, for a start given `names` (its settings' account, if any), does an old store move in.
+export function openStartStorage(storageDir, names = null) {
+  openStorageFolder(storageDir, names ? () => adoptLegacyNodeStore(storageDir, names) : null)
+}
+
 // Builds before #769 kept the node in `<root>/trackers/<folder>`. Since #769 every host starts it in `<root>/node`.
 // On the first start after that upgrade, this moves the old folder into `node/` whole. A fresh seed cannot write to
 // the channel that the settings name. Copying only the seed is not enough either: a granted writer's access lives in
 // its writer core, and a founder that appends from an empty genesis core forks the core that its peers hold.
 // Returns the folder it moved, or null when `storageDir` is in use or no old folder clearly belongs to this account.
+// Throws, moving nothing, when the old folder was written by a newer engine: it would become the node's folder.
 export function adoptLegacyNodeStore(
   storageDir,
   { tracker = '', masterSeed = '', mnemonic = '' } = {}
@@ -248,6 +256,7 @@ export function adoptLegacyNodeStore(
     mnemonic
   })
   if (!dir) return null
+  assertStorageFormat(dir)
   try {
     if (existsSync(storageDir)) rmdirSync(storageDir)
     renameSync(dir, storageDir)

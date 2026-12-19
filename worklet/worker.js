@@ -26,18 +26,17 @@ import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import {
   createCastController,
+  openReceiverStorage,
   receiverKeyPair,
-  reclaimLowDiskReceiverStorage,
   resolvePeerStorage
 } from '../src/cast.js'
 import {
-  adoptLegacyNodeStore,
   createDebouncedUpdate,
   createQueue,
   ipv4s,
   noteFor,
   openOrRecoverPeerApi,
-  preserveDiscoverOwner,
+  openStartStorage,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
@@ -244,7 +243,7 @@ async function openReceiverNode(receiverOpts = null) {
     }
   }
   const peerDir = await resolvePeerStorage(castPeerStorage, castStorage)
-  reclaimLowDiskReceiverStorage(peerDir)
+  openReceiverStorage(peerDir)
   const {
     settings = null,
     normalizedSettings = null,
@@ -383,10 +382,8 @@ const methods = {
       lastDefaultFolder = defaultFolder || null
       await close()
       // A guest start stays a guest: the host chose it because node/ held no account.
-      if (!keepCurrentStorage && !guest) {
-        adoptLegacyNodeStore(storageDir, { ...opts, masterSeed: masterSeed || opts.masterSeed })
-      }
-      if (accountScopedDiscover) preserveDiscoverOwner(storageDir)
+      const adopt = !keepCurrentStorage && !guest
+      openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,

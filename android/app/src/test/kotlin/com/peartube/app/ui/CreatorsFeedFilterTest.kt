@@ -28,6 +28,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertTrue
@@ -108,6 +109,7 @@ class CreatorsFeedFilterTest {
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
         val model = AppModel(activity.application).also { models += it }
         try {
+            assertTrue("the case must start past onboarding", model.onboardingCompleted.value)
             model.settings.value = model.settings.value.copy(
                 privateRouting = privateRouting,
                 sources = listOf(SourceSpec(CHANNEL_KEY, alias = "Video channel A")),
@@ -197,10 +199,14 @@ class CreatorsFeedFilterTest {
     private fun release(model: AppModel) {
         fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
         model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
+        // Every case seeds the same ui-prefs.json. Cancellation alone lets a room save
+        // already inside AtomicFile.startWrite race the next case's onboarding read.
+        val modelJob = (model.field("scope") as CoroutineScope).coroutineContext.job
+        modelJob.cancel()
         (model.worker.field("scope") as CoroutineScope).cancel()
         (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        rule.waitUntil { modelJob.isCompleted }
     }
 
     private companion object {

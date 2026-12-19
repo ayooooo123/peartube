@@ -21,6 +21,7 @@ import {
   readLegacyIdentity,
   streamCoreRange
 } from './migrate-helpers.js'
+import { readsStorageFormat } from './storage-format.js'
 import { logger } from '#logger'
 
 const MIGRATION_MARKER_VERSION = 2
@@ -242,8 +243,13 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
 
 // `complete`: every owned entry of the folder now lives in the current store, so the folder holds nothing the
 // user would lose. `locked` counts private entries that were not copied. `holdsActive`: the folder still holds the
-// current channel itself (it was never copied, it is the same channel), so it must stay.
+// current channel itself (it was never copied, it is the same channel), so it must stay. A folder whose own format
+// this engine cannot read (a newer engine's, or an unreadable marker) is kept as found, like another account's
+// folder: never scanned, marked or deleted.
 async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, force) {
+  if (!readsStorageFormat(legacyDir)) {
+    return { copied: 0, skipped: 0, locked: 0, complete: false, hadFailure: false, errors: [] }
+  }
   let copied = 0
   let skipped = 0
   let locked = 0

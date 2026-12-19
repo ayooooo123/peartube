@@ -383,6 +383,7 @@ internal fun ShowDetailScreen(
                             .padding(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        WatchKindPill(if (isSeries) "Show" else "Film")
                         val resolvedLogo = logoBitmap
                         if (resolvedLogo != null) {
                             Image(
@@ -724,7 +725,6 @@ internal fun ShowDetailScreen(
                     SimilarTitlesShelf(
                         items = similarState.first,
                         loading = similarState.second,
-                        mediaType = if (isSeries) "series" else "movie",
                         onOpenItem = { sim -> model.openCinemaDetail(sim.toCinemaDiscoverItem()) },
                         modifier = Modifier.padding(top = 18.dp),
                     )

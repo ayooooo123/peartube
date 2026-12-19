@@ -4411,7 +4411,7 @@ fun SearchScreen(
                                 onClick = {
                                     focusManager.clearFocus()
                                     model.setDiscoverTab(DiscoverTab.Cinema)
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Watch, tab = 0)
                                 },
                             )
                             SearchQuickJumpChip(
@@ -4420,7 +4420,7 @@ fun SearchScreen(
                                 onClick = {
                                     focusManager.clearFocus()
                                     model.setDiscoverTab(DiscoverTab.Music)
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Music, tab = 0)
                                 },
                             )
                             SearchQuickJumpChip(

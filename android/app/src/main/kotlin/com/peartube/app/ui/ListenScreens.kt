@@ -119,6 +119,7 @@ private fun SuggestedHeading() {
 
 @Composable
 private fun ListenScopeStrip(
+    tabs: List<ListenTab>,
     selected: ListenTab,
     likedCount: Int,
     onSelect: (ListenTab) -> Unit,
@@ -130,7 +131,7 @@ private fun ListenScopeStrip(
         horizontalArrangement = Arrangement.spacedBy(22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        items(ListenTab.entries, key = { it.name }) { item ->
+        items(tabs, key = { it.name }) { item ->
             val active = item == selected
             val label = if (item == ListenTab.Liked && likedCount > 0) "Liked · $likedCount" else item.label
             Column(
@@ -185,8 +186,12 @@ fun ListenScreen(
     embedded: Boolean = false,
     topPadding: Dp = 0.dp,
     bottomPadding: Dp = 24.dp,
+    tabs: List<ListenTab> = ListenTab.entries,
+    /** Where For You lives when this screen shows no For You tab (Music › Home). */
+    onOpenForYou: () -> Unit = {},
 ) {
-    val tab by model.listenTab.collectAsState()
+    val chosenTab by model.listenTab.collectAsState()
+    val tab = if (chosenTab in tabs) chosenTab else tabs.first()
     val savedOnly by model.listenSavedOnly.collectAsState()
     val trackFilter by model.listenTrackFilter.collectAsState()
     val trackSort by model.listenTrackSort.collectAsState()
@@ -280,6 +285,7 @@ fun ListenScreen(
     Column(Modifier.fillMaxSize().padding(top = topPadding + 4.dp)) {
         // Symmetrical Listen navigation pills (mirrors Watch's All · Movies · TV Shows · Creators · Clips)
         ListenScopeStrip(
+            tabs = tabs,
             selected = tab,
             likedCount = likedSongs.size,
             onSelect = { model.listenTab.value = it },
@@ -557,7 +563,7 @@ fun ListenScreen(
                     topPadding = 2.dp,
                     bottomPadding = bottomPadding,
                     showHeader = true,
-                    onExploreMusic = { model.listenTab.value = ListenTab.ForYou },
+                    onExploreMusic = { model.listenTab.value = ListenTab.ForYou; onOpenForYou() },
                 )
             }
 
@@ -948,7 +954,7 @@ fun ListenScreen(
                             text = "Explore music",
                             icon = ListenIcon,
                             shape = PillShape,
-                            onClick = { model.listenTab.value = ListenTab.ForYou },
+                            onClick = { model.listenTab.value = ListenTab.ForYou; onOpenForYou() },
                         )
                     }
                 }

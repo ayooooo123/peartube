@@ -1901,11 +1901,11 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }
     }
 
-    suspend fun listJobs(): Result<List<AcquireJob>> = requestJson(
+    suspend fun listJobs(): Result<JobList> = requestJson(
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json -> AcquireJob.listFrom(json) }
+    ).mapCatching { json -> JobList.from(json) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")

@@ -707,7 +707,7 @@ private fun DiscoverCinemaPeekContent(
                         icon = SparklesIcon,
                         onClick = {
                             onDismiss()
-                            model.selectRoom(Room.Discover)
+                            model.selectRoom(Room.Watch, tab = 0)
                             model.setDiscoverTab(DiscoverTab.Cinema)
                             model.loadCinemaDiscover(targetGenre)
                         },
@@ -1001,7 +1001,7 @@ private fun DiscoverAlbumPeekContent(
                 icon = MusicNoteIcon,
                 onClick = {
                     onDismiss()
-                    model.selectRoom(Room.Discover)
+                    model.selectRoom(Room.Music, tab = 0)
                     model.setDiscoverTab(DiscoverTab.Music)
                     model.exploreSuggestedArtist(
                         SuggestedArtist(
@@ -1167,7 +1167,7 @@ fun TonightsPickDialog(
                                 shape = PillShape,
                                 onClick = {
                                     onDismiss()
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Watch, tab = 0)
                                 },
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                             )

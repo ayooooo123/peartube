@@ -336,6 +336,14 @@ class MiniPlayerAndPipUpgradesTest {
                 vaultLocked = true,
             ),
         )
+        // The old policy cannot see the embedded player and leaves the floating copy visible.
+        val policy = Class.forName("com.peartube.app.PipPolicyKt").methods.single { it.name == "shouldShowBackgroundAudioBar" }
+        val visible = if (policy.parameterCount == 4) {
+            shouldShowBackgroundAudioBar(true, VideoDisplayMode.BackgroundAudio)
+        } else {
+            policy.invoke(null, true, VideoDisplayMode.BackgroundAudio, false, false, true) as Boolean
+        }
+        assertFalse("the floating bar duplicates the embedded player", visible)
     }
 
     @Test

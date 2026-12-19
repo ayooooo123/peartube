@@ -45,6 +45,9 @@ val DownloadIcon = icon("Download", "M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z")
 // Navigation & music transport icons
 val HomeIcon = icon("Home", "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z")
 val ListenIcon = icon("Listen", "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z")
+val CreatorsIcon = icon("Creators", "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z")
+// The Watch room on the bar: a play mark in a screen (Material smart_display), as in the design.
+val WatchRoomIcon = icon("Watch", "M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM9.5 16.5v-9l7 4.5-7 4.5z")
 val WatchIcon = icon("Watch", "M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z")
 val DiscoverIcon = icon("Discover", "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19zM12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1 1.1-.49 1.1-1.1-.49-1.1-1.1-1.1z")
 val SkipNextIcon = icon("Next", "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z")

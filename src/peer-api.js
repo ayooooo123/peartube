@@ -309,6 +309,8 @@ export async function openPeerApi({
     onchange: emitUpdate,
     onstarting: (host) => {
       mirrorHost = host
+      // The job lists answer with every provider's jobs from here on, not only after the startup backfill.
+      state.mirror = host
     }
   }).then(
     (mirror) => {

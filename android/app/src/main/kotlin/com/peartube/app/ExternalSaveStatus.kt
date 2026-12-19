@@ -115,9 +115,10 @@ data class ExternalSaves(
     fun requestEnded(key: String): ExternalSaves = if (jobs[key]?.jobId == "") copy(jobs = jobs - key) else this
 
     /**
-     * Applies the job list of request [snapshot]. A job that this list no longer shows, after an earlier
-     * list showed it running, counts as done. A failed or cancelled job drops its key, so the button comes
-     * back.
+     * Applies the job list of request [snapshot]. Only a done job counts as saved. A failed or cancelled job
+     * drops its key, so the button comes back; so does a job that this list no longer shows after an earlier
+     * list showed it running: it is gone, not done, and the library alone shows whether its item arrived. The
+     * caller passes a list that keeps the jobs an incomplete answer lacks ([JobListView.apply]).
      */
     fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
         if (jobs.isEmpty()) return this
@@ -131,7 +132,7 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (save.seen) done[key] = ExternalSaved(save.acquireId) else left[key] = save
+                job == null -> if (!save.seen) left[key] = save
                 job.isActive -> left[key] = save.copy(seen = true)
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }

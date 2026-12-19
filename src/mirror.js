@@ -274,8 +274,8 @@ export async function createMirrorHost({
   // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
   announceTimeoutMs = 60_000,
   onchange = null,
-  // Called with the host before the startup backfill and folder import, so a caller can close it while they run.
-  // A host that is closed inside this call starts neither.
+  // Called with the host (the one this call resolves to) before the startup backfill and folder import, so a caller
+  // can use it, and list every job, while they run, or close it. A host that is closed inside this call starts neither.
   onstarting = null
 }) {
   const plugins = new Map()
@@ -1656,74 +1656,6 @@ export async function createMirrorHost({
   }
 
   let timer = null
-  onstarting?.({ close })
-  if (mirrorChannel && !closed) {
-    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
-    if (writable) await run('channel-backfill').catch(() => {})
-  }
-  if (rechunk && !closed) {
-    run('blob-rechunk').catch(() => {})
-  } else if (!closed) {
-    // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
-    node
-      .rechunkLegacyBlobs?.({ limit: 0 })
-      .then((res) => {
-        if (!rechunkProgress.running)
-          rechunkProgress = { ...rechunkProgress, ...res, running: false }
-      })
-      .catch(() => {})
-  }
-  // The folder import stops between files once the host is closed.
-  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
-  if (watchDir && canWrite && !closed) {
-    mkdirSync(watchDir, { recursive: true })
-    await run('watch-dir').catch(() => {})
-  }
-  if (
-    canWrite &&
-    existsSync(stagingDir) &&
-    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
-    !closed
-  ) {
-    await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
-  }
-  if (configuredFeeds.length && !closed) {
-    run('feed-mirror').catch(() => {})
-  }
-  if (replicateEnabled && !closed) {
-    run('p2p-replicate').catch(() => {})
-  }
-  if (hiverelayPlugin.enabled() && !closed) {
-    run('hiverelay-seed').catch(() => {})
-  }
-  if (mediaCheckEnabled && !closed) {
-    run('media-check').catch(() => {})
-  }
-  if (!closed) {
-    soulseekPlugin.resumePersisted?.(ctxFor('soulseek'))
-  }
-
-  timer =
-    pollIntervalMs > 0 && !closed
-      ? setInterval(async () => {
-          if (closed) return
-          for (const [name, p] of plugins) {
-            if (typeof p.poll !== 'function') continue
-            try {
-              const res = await p.poll(ctxFor(name))
-              if (res) {
-                const st = stats.get(name)
-                st.lastRunAt = Date.now()
-                st.lastResult = res
-              }
-            } catch (err) {
-              const st = stats.get(name)
-              st.lastError = err.message
-            }
-          }
-        }, pollIntervalMs)
-      : null
-  timer?.unref?.()
 
   function list() {
     return [...plugins.entries()].map(([name, p]) => ({
@@ -2011,7 +1943,7 @@ export async function createMirrorHost({
     return out
   }
 
-  return {
+  const host = {
     register,
     run,
     list,
@@ -2167,4 +2099,75 @@ export async function createMirrorHost({
       return count
     }
   }
+
+  // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
+  // backfill or a first folder import can take minutes.
+  onstarting?.(host)
+  // Jobs that the last close interrupted run again now, not after that work.
+  if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
+  if (mirrorChannel && !closed) {
+    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
+    if (writable) await run('channel-backfill').catch(() => {})
+  }
+  if (rechunk && !closed) {
+    run('blob-rechunk').catch(() => {})
+  } else if (!closed) {
+    // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
+    node
+      .rechunkLegacyBlobs?.({ limit: 0 })
+      .then((res) => {
+        if (!rechunkProgress.running)
+          rechunkProgress = { ...rechunkProgress, ...res, running: false }
+      })
+      .catch(() => {})
+  }
+  // The folder import stops between files once the host is closed.
+  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
+  if (watchDir && canWrite && !closed) {
+    mkdirSync(watchDir, { recursive: true })
+    await run('watch-dir').catch(() => {})
+  }
+  if (
+    canWrite &&
+    existsSync(stagingDir) &&
+    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
+    !closed
+  ) {
+    await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
+  }
+  if (configuredFeeds.length && !closed) {
+    run('feed-mirror').catch(() => {})
+  }
+  if (replicateEnabled && !closed) {
+    run('p2p-replicate').catch(() => {})
+  }
+  if (hiverelayPlugin.enabled() && !closed) {
+    run('hiverelay-seed').catch(() => {})
+  }
+  if (mediaCheckEnabled && !closed) {
+    run('media-check').catch(() => {})
+  }
+
+  timer =
+    pollIntervalMs > 0 && !closed
+      ? setInterval(async () => {
+          if (closed) return
+          for (const [name, p] of plugins) {
+            if (typeof p.poll !== 'function') continue
+            try {
+              const res = await p.poll(ctxFor(name))
+              if (res) {
+                const st = stats.get(name)
+                st.lastRunAt = Date.now()
+                st.lastResult = res
+              }
+            } catch (err) {
+              const st = stats.get(name)
+              st.lastError = err.message
+            }
+          }
+        }, pollIntervalMs)
+      : null
+  timer?.unref?.()
+  return host
 }

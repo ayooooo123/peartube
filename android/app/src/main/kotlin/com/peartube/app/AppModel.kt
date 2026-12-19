@@ -862,6 +862,8 @@ sealed interface Screen {
         val artUrl: String = "",
     ) : Screen
     data class TitleDetail(val titleKey: String) : Screen
+    /** Watch › Home › See all for one kind (Movie or Series). */
+    data class WatchSeeAll(val kind: LibraryKind) : Screen
     data class ShelfDetail(val peer: String) : Screen
     data class SoulseekBrowser(val initialQuery: String = "") : Screen
     data class ExternalVideo(
@@ -1157,10 +1159,10 @@ class AppModel(private val app: Application) {
     val navbarStyleName = MutableStateFlow(loadNavbarStyleName())
     val pendulumOnRight = MutableStateFlow(loadPendulumOnRight())
     val autoAcquireBanner = MutableStateFlow<AutoAcquireBanner?>(null)
-    val libraryTab = MutableStateFlow(LibrarySubTab.Movies)
+    /** Watch › My list's kind; null shows every kind. */
+    val libraryTab = MutableStateFlow<LibrarySubTab?>(null)
     val watchFilter = MutableStateFlow(WatchFilter.All)
     val watchSavedOnly = MutableStateFlow(false)
-    val watchSourceKey = MutableStateFlow<String?>(null)
     val listenTab = MutableStateFlow(ListenTab.ForYou)
     val listenSavedOnly = MutableStateFlow(false)
     val listenTrackFilter = MutableStateFlow("")

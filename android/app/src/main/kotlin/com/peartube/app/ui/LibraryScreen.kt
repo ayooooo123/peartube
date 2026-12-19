@@ -7,7 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -50,20 +50,93 @@ import com.peartube.app.LibrarySubTab
 import com.peartube.app.LibraryTile
 import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
+import com.peartube.app.WatchProgress
+import com.peartube.app.onThisPhone
 import com.peartube.app.plural
+import com.peartube.app.savedTitle
 import com.peartube.app.sortTitleKey
-import com.peartube.app.tileFactsLine
+import com.peartube.app.watchedTitle
 import java.util.Locale
 
-private enum class CinemaGridSort(val label: String) {
+internal enum class CinemaGridSort(val label: String) {
     Title("A–Z"),
     Year("Year"),
 }
 
+/** My list's state chips (design at-6). */
+internal enum class MyListShow(val label: String) {
+    All("All"),
+    Saved("Saved"),
+    OnPhone("On this phone"),
+    Watched("Watched"),
+}
+
+/** The whole filter state of Watch › My list: the kind (null: every kind), the state chip and the order. */
+internal data class MyListFilter(
+    val kind: LibrarySubTab? = null,
+    val show: MyListShow = MyListShow.All,
+    val sort: CinemaGridSort = CinemaGridSort.Title,
+)
+
+private fun LibrarySubTab.libraryKind(): LibraryKind = when (this) {
+    LibrarySubTab.Movies -> LibraryKind.Movie
+    LibrarySubTab.Series -> LibraryKind.Series
+    LibrarySubTab.Videos -> LibraryKind.Clip
+}
+
+/** The rows of My list under [filter]; its empty state reads the same list. A title with no year sorts last by Year. */
+internal fun myListTitles(
+    filter: MyListFilter,
+    videos: List<LibraryTile>,
+    history: Map<String, WatchProgress>,
+): List<LibraryTile> {
+    val kind = filter.kind?.libraryKind()
+    val aToZ = compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) })
+    return videos.filter { tile ->
+        (kind == null || tile.kind == kind) && when (filter.show) {
+            MyListShow.All -> true
+            MyListShow.Saved -> savedTitle(tile)
+            MyListShow.OnPhone -> onThisPhone(tile)
+            MyListShow.Watched -> watchedTitle(tile, history)
+        }
+    }.sortedWith(
+        when (filter.sort) {
+            CinemaGridSort.Title -> aToZ
+            CinemaGridSort.Year -> compareBy<LibraryTile> { it.year?.take(4)?.toIntOrNull() == null }
+                .thenByDescending { it.year?.take(4)?.toIntOrNull() ?: 0 }
+                .then(aToZ)
+        },
+    )
+}
+
+/** What My list says when [filter] leaves no rows. */
+internal fun myListEmptyText(filter: MyListFilter): String = when (filter.show) {
+    MyListShow.Saved -> "Nothing saved on this device yet."
+    MyListShow.OnPhone -> "Nothing is fully on this phone yet."
+    MyListShow.Watched -> "Nothing watched yet."
+    MyListShow.All -> when (filter.kind) {
+        LibrarySubTab.Movies -> "No movies in your library yet."
+        LibrarySubTab.Series -> "No TV shows in your library yet."
+        LibrarySubTab.Videos -> "No videos in your library yet."
+        null -> "No movies, shows or videos in your library yet."
+    }
+}
+
+/** One My list row's facts: "Film · 1991", "Show · 2 seasons". */
+internal fun myListFacts(tile: LibraryTile): String = when (tile.kind) {
+    LibraryKind.Series -> {
+        val seasons = tile.items.mapNotNull { it.entry.seasonLabel }.distinct().size
+        "Show · " + if (seasons > 0) plural(seasons, "season", "seasons") else plural(tile.items.size, "episode", "episodes")
+    }
+    else -> listOfNotNull(watchKindWord(tile.kind), tile.year?.takeIf { it.isNotBlank() }).joinToString(" · ")
+}
+
 /**
- * Watch › My list: the saved movies, TV shows and videos, with a single flat pill row:
- * Movies | TV Shows (plus Videos only when clips exist). Library music lives in Music › Library.
+ * Watch › My list (design at-6): the library's movies, TV shows and videos as rows, filtered by the state chips
+ * All · Saved · On this phone · Watched, the kind pills Movies · TV Shows (· Videos when clips exist) and ordered
+ * A–Z or by Year. Every row and the empty state come from [myListTitles]. Library music lives in Music › Library.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
     model: AppModel,
@@ -75,7 +148,10 @@ fun LibraryScreen(
     val activeTab by model.libraryTab.collectAsState()
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
+    val history by model.watchHistory.collectAsState()
     val haptics = LocalHapticFeedback.current
+    var show by rememberSaveable { mutableStateOf(MyListShow.All) }
+    var sort by rememberSaveable { mutableStateOf(CinemaGridSort.Title) }
 
     val visibleTabs = remember(catalog.clips.size) {
         if (catalog.clips.isNotEmpty()) {
@@ -84,21 +160,8 @@ fun LibraryScreen(
             LibrarySubTab.entries.filterNot { it == LibrarySubTab.Videos }
         }
     }
-    val effectiveTab = if (activeTab == LibrarySubTab.Videos && catalog.clips.isEmpty()) {
-        LibrarySubTab.Movies
-    } else {
-        activeTab
-    }
-
-    val movies = remember(catalog.movies) {
-        catalog.movies.sortedWith(compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) }))
-    }
-    val series = remember(catalog.series) {
-        catalog.series.sortedWith(compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) }))
-    }
-    val clips = remember(catalog.clips) {
-        catalog.clips.sortedWith(compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) }))
-    }
+    val filter = MyListFilter(kind = activeTab?.takeIf { it in visibleTabs }, show = show, sort = sort)
+    val rows = remember(filter, catalog.videos, history) { myListTitles(filter, catalog.videos, history) }
 
     if (catalog.tiles.isEmpty()) {
         Box(
@@ -165,188 +228,89 @@ fun LibraryScreen(
             .fillMaxSize()
             .padding(top = topPadding),
     ) {
-        // Single flat edge-to-edge pill row: Movies | TV Shows (| Videos)
         LazyRow(
-            modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 8.dp),
             contentPadding = PaddingValues(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(visibleTabs, key = { "ltab-${it.name}" }) { tab ->
-                val selected = effectiveTab == tab
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(if (selected) Pearl else CardElevated)
-                        .clickable { model.libraryTab.value = tab }
-                        .padding(horizontal = 15.dp, vertical = 7.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = tab.label,
-                        color = if (selected) PearlInk else Dim,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
+            items(MyListShow.entries, key = { "show-${it.name}" }) { option ->
+                WatchChip(option.label, selected = show == option, onClick = { show = option })
             }
         }
-
-        when (effectiveTab) {
-            LibrarySubTab.Movies -> {
-                LibraryPosterGridTab(
-                    tiles = movies,
-                    emptyText = "No movies in your library yet.",
-                    onOpenTitle = onOpenTitle,
-                    onPeekTitle = { tile ->
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        model.openPeek(PeekTarget.LibraryTitle(tile))
-                    },
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
-            LibrarySubTab.Series -> {
-                LibraryPosterGridTab(
-                    tiles = series,
-                    emptyText = "No TV shows in your library yet.",
-                    onOpenTitle = onOpenTitle,
-                    onPeekTitle = { tile ->
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        model.openPeek(PeekTarget.LibraryTitle(tile))
-                    },
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
-            LibrarySubTab.Videos -> {
-                LibraryVideosTab(
-                    clips = clips,
-                    onOpenTitle = onOpenTitle,
-                    onPeekTitle = { tile ->
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        model.openPeek(PeekTarget.LibraryTitle(tile))
-                    },
-                    bottomPadding = bottomPadding,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun LibraryPosterGridTab(
-    tiles: List<LibraryTile>,
-    emptyText: String,
-    onOpenTitle: (String) -> Unit,
-    onPeekTitle: (LibraryTile) -> Unit,
-    bottomPadding: Dp,
-    modifier: Modifier = Modifier,
-) {
-    var sort by rememberSaveable { mutableStateOf(CinemaGridSort.Title) }
-    var savedOnly by rememberSaveable { mutableStateOf(false) }
-
-    if (tiles.isEmpty()) {
-        Box(
-            modifier = modifier.padding(horizontal = 24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(emptyText, color = Dim, fontSize = 14.sp, textAlign = TextAlign.Center)
-        }
-        return
-    }
-
-    val filtered = remember(tiles, sort, savedOnly) {
-        val base = if (savedOnly) tiles.filter { it.allSaved || it.saved > 0 } else tiles
-        when (sort) {
-            CinemaGridSort.Title -> base.sortedWith(
-                compareBy<LibraryTile>({ sortTitleKey(it.title) }, { it.title.lowercase(Locale.ROOT) }),
-            )
-            CinemaGridSort.Year -> base.sortedWith(
-                compareByDescending<LibraryTile> { it.year?.toIntOrNull() ?: 0 }
-                    .thenBy { sortTitleKey(it.title) },
-            )
-        }
-    }
-
-    Column(modifier = modifier) {
-        // Subtle compact right-aligned sort/filter row: A–Z | Year | Saved
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 10.dp),
-            horizontalArrangement = Arrangement.End,
+        LazyRow(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CinemaGridSort.entries.forEach { option ->
-                    val selected = sort == option
-                    QuietFilterPill(
-                        label = option.label,
-                        selected = selected,
-                        onClick = { sort = option },
-                    )
-                }
+            items(visibleTabs, key = { "ltab-${it.name}" }) { tab ->
                 QuietFilterPill(
-                    label = "Saved",
-                    selected = savedOnly,
-                    dotAccent = savedOnly,
-                    onClick = { savedOnly = !savedOnly },
+                    label = tab.label,
+                    selected = filter.kind == tab,
+                    onClick = { model.libraryTab.value = if (filter.kind == tab) null else tab },
                 )
+            }
+            item(key = "sort-gap") { Spacer(Modifier.width(10.dp)) }
+            items(CinemaGridSort.entries, key = { "sort-${it.name}" }) { option ->
+                QuietFilterPill(label = option.label, selected = sort == option, onClick = { sort = option })
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (rows.isEmpty()) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "Nothing saved on this device yet.",
-                    color = Dim,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                )
+                Text(myListEmptyText(filter), color = Dim, fontSize = 14.sp, textAlign = TextAlign.Center)
             }
             return
         }
 
-        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val columns = when {
-                maxWidth >= 600.dp -> 4
-                maxWidth >= 320.dp -> 3
-                else -> 2
-            }
-            val rows = remember(filtered, columns) { filtered.chunked(columns) }
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 2.dp, bottom = bottomPadding),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                items(rows.size, key = { idx -> "grid-row-$idx-${rows[idx].firstOrNull()?.key.orEmpty()}" }) { rowIdx ->
-                    val rowTiles = rows[rowIdx]
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        rowTiles.forEach { tile ->
-                            CinemaPosterCard(
-                                tile = tile,
-                                onOpen = { onOpenTitle(tile.key) },
-                                onLongClick = { onPeekTitle(tile) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        repeat(columns - rowTiles.size) {
-                            Spacer(Modifier.weight(1f))
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(top = 2.dp, bottom = bottomPadding),
+        ) {
+            items(rows, key = { "my-list-${it.key}" }) { tile ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            onClick = { onOpenTitle(tile.key) },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                model.openPeek(PeekTarget.LibraryTitle(tile))
+                            },
+                        )
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PosterArt(
+                        title = tile.title,
+                        year = tile.year,
+                        seed = tile.seed,
+                        kindLabel = posterKindLabel(tile.kind),
+                        imdb = tile.imdb,
+                        cornerRadius = 8.dp,
+                        borderless = true,
+                        modifier = Modifier.width(56.dp),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = tile.title,
+                            color = Ink,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SavedMark(tile)
+                            Text(myListFacts(tile), color = Dim, fontSize = 14.sp, maxLines = 1)
+                            TitleRipeness(tile)
                         }
                     }
                 }
@@ -359,7 +323,6 @@ private fun LibraryPosterGridTab(
 private fun QuietFilterPill(
     label: String,
     selected: Boolean,
-    dotAccent: Boolean = false,
     onClick: () -> Unit,
 ) {
     Row(
@@ -376,14 +339,6 @@ private fun QuietFilterPill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (dotAccent) {
-            Box(
-                modifier = Modifier
-                    .size(5.dp)
-                    .clip(CircleShape)
-                    .background(Accent),
-            )
-        }
         Text(
             text = label,
             color = if (selected) Ink else Dim,
@@ -391,87 +346,6 @@ private fun QuietFilterPill(
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
         )
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun LibraryVideosTab(
-    clips: List<LibraryTile>,
-    onOpenTitle: (String) -> Unit,
-    onPeekTitle: (LibraryTile) -> Unit,
-    bottomPadding: Dp,
-    modifier: Modifier = Modifier,
-) {
-    if (clips.isEmpty()) {
-        Box(
-            modifier = modifier.padding(horizontal = 24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("No videos in your library yet.", color = Dim, fontSize = 14.sp, textAlign = TextAlign.Center)
-        }
-        return
-    }
-
-    BoxWithConstraints(modifier = modifier) {
-        val columns = if (maxWidth >= 560.dp) 2 else 1
-        val rows = remember(clips, columns) { clips.chunked(columns) }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            items(rows.size, key = { idx -> "vid-row-$idx-${rows[idx].firstOrNull()?.key.orEmpty()}" }) { rowIdx ->
-                val rowClips = rows[rowIdx]
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    rowClips.forEach { tile ->
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .combinedClickable(
-                                    onClick = { onOpenTitle(tile.key) },
-                                    onLongClick = { onPeekTitle(tile) },
-                                ),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            WideTitleArt(
-                                title = tile.title,
-                                seed = tile.seed,
-                                kindLabel = posterKindLabel(tile.kind),
-                                imdb = tile.imdb,
-                                showTitleOverlay = false,
-                                borderless = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Text(
-                                text = tile.title,
-                                color = Ink,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = tileFactsLine(tile).ifBlank { "Video" },
-                                color = Dim,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    repeat(columns - rowClips.size) {
-                        Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -506,8 +380,6 @@ internal fun CinemaPosterCard(
             LibraryKind.Album -> tile.artist.ifBlank { "Album" }
         }
     }
-    val savedLocally = tile.allSaved
-
     Column(
         modifier = modifier.combinedClickable(
             onClick = onOpen,
@@ -537,14 +409,7 @@ internal fun CinemaPosterCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            if (savedLocally) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(Accent),
-                )
-            }
+            SavedMark(tile)
             Text(
                 text = sub,
                 color = Dim,

@@ -149,12 +149,20 @@ export async function createBlobs(ctx) {
   // Announces waiting for their file's gate, by file. Whoever holds that gate cannot see them in the channel yet, and
   // Remove all saved media keeps a file one of them plays from.
   const queuedAnnounces = new Map()
+  // Times this device freed a file it published, by file, counted when the free ends. Remove decides and frees a file
+  // in one step under its gate; an announce that queued for the gate in that step finds the file freed when its turn
+  // comes, and is refused rather than listing an entry whose only copy is gone.
+  const ownedFrees = new Map()
   function withAnnounceGate(hex, fn) {
+    const frees = ownedFrees.get(hex) || 0
     queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
     return withHexGate(hex, () => {
       const queued = queuedAnnounces.get(hex) - 1
       if (queued > 0) queuedAnnounces.set(hex, queued)
       else queuedAnnounces.delete(hex)
+      if ((ownedFrees.get(hex) || 0) !== frees) {
+        throw new Error('Blob core was freed on this device before announcement')
+      }
       return fn()
     })
   }
@@ -2291,6 +2299,7 @@ export async function createBlobs(ctx) {
       await c.ready()
       if (c.length > 0) await freeBlocks(c, hex, 0, c.length)
     } finally {
+      ownedFrees.set(hex, (ownedFrees.get(hex) || 0) + 1)
       await c.close().catch((err) => {
         logger.debug('blobs release close failed:', err?.message || err)
       })

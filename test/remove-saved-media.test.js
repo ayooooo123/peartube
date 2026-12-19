@@ -290,7 +290,7 @@ for (const row of UNCONFIRMED) {
 }
 
 test('Remove all saved media: an entry announced while the remove runs is never left without its file', async (t) => {
-  const { a, film } = await twoNodes(t)
+  const { a, bytes, film } = await twoNodes(t)
   assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
   // Another entry for the same file is announced right after the remove has read the entries and is about to free
   // the file: it records the file as released first. When the blocks go, no entry other than the ticked one may
@@ -309,7 +309,8 @@ test('Remove all saved media: an entry announced while the remove runs is never 
   const rename = fs.renameSync
   fs.renameSync = function (from, to) {
     const out = rename.call(this, from, to)
-    if (!announced && String(to).endsWith('released-owned.json')) announced = announce()
+    if (!announced && String(to).endsWith('released-owned.json'))
+      announced = announce().catch((err) => err)
     return out
   }
   syncBuiltinESMExports()
@@ -335,6 +336,7 @@ test('Remove all saved media: an entry announced while the remove runs is never 
 
   const res = await a.removeSavedMedia({ include: [film.key] })
   assert.ok(announced, 'the other entry was announced during the remove')
+  // The announce queued while the remove freed the file: it is either refused, or listed and playable.
   const alias = await announced
   assert.deepEqual(
     othersAtClear,
@@ -343,8 +345,23 @@ test('Remove all saved media: an entry announced while the remove runs is never 
   )
   const rows = await a.search(null)
   const filmRow = rows.find((r) => r.key === film.key)
+  if (alias instanceof Error) {
+    assert.equal(
+      rows.some((r) => r.id === 'imdb:tt7700032'),
+      false,
+      'a refused entry is not listed'
+    )
+    return
+  }
   const aliasRow = rows.find((r) => r.key === alias.key)
   assert.ok(aliasRow, 'the other entry is listed')
+  const played = await fetch(aliasRow.streamUrl, { signal: AbortSignal.timeout(5_000) })
+    .then((r) => r.arrayBuffer())
+    .then(
+      (buf) => sha256(Buffer.from(buf)),
+      () => null
+    )
+  assert.equal(played, sha256(bytes), 'the other entry plays')
   if (res.onlyCopy.length > 0) {
     assert.deepEqual(
       res.onlyCopy.map((r) => r.title),

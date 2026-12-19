@@ -5181,9 +5181,16 @@ function playRelayEntry (entry) {
     return
   }
   const show = findShowTileForEntry(chosen)
-  const item = show?.items.find(i => i.e.key === chosen.key)
-  if (item) return startShowQueue(watchCandidates(show, item), item, false, 0, true)
-  // An explicit relay result need not belong to the local series yet.
+  if (show) {
+    const listed = show.items.find(i => i.e.key === chosen.key)
+    if (listed) return startShowQueue(watchCandidates(show, listed), listed, false, 0, true)
+    // Opening a relay link can finish before its watch key reaches the
+    // catalog. Add only this choice to a private copy of the queue candidates.
+    const ep = /:s([0-9]+)e([0-9]+)$/i.exec(chosen.id)
+    const item = { e: chosen, season: ep ? Number(ep[1]) : chosen.season, episode: ep ? Number(ep[2]) : chosen.episode }
+    const candidates = watchCandidates(show)
+    return startShowQueue({ ...show, items: [...candidates.items, item] }, item, false, 0, true)
+  }
   clearVideoQueue()
   openPlayer(chosen, 0)
 }

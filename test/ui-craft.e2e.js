@@ -843,6 +843,8 @@ for (const action of [
   'detail global fresh',
   'detail library versions',
   'detail global versions',
+  'detail global versions dialog first',
+  'detail global versions refresh first',
   'detail library versions automatic',
   'detail global versions automatic',
   'detail library versions unrestricted',
@@ -908,8 +910,13 @@ for (const action of [
           cachedBytes: 0,
           streamUrl: '/video/large'
         })
-      results.push(version)
       const global = action.includes('global')
+      const dialogFirst = action.endsWith('dialog first')
+      const refreshFirst = action.endsWith('refresh first')
+      const remote = { ...version, key: 'watch/remote' }
+      let releaseRefresh
+      let intercept
+      if (!global) results.push(version)
       const fresh = action.endsWith('fresh') || versions
       await withLibrary(
         results,
@@ -939,13 +946,44 @@ for (const action of [
             `document.querySelectorAll('#extSourcesList .primary').length === 2`,
             'sources dialog'
           )
+          if (global) {
+            assert.equal(await evaluate(`S.entries.some(e=>e.sha256==='${version.sha256}')`), false)
+            if (refreshFirst)
+              await evaluate(`(() => {
+              const close = closeOverlay
+              closeOverlay = async (...args) => {
+                await new Promise(resolve => { window.finishDialog = resolve })
+                return close(...args)
+              }
+            })()`)
+            intercept = (res) => {
+              intercept = null
+              results.push(remote)
+              const finish = () => res.end(JSON.stringify({ results }))
+              if (dialogFirst) releaseRefresh = finish
+              else finish()
+              return true
+            }
+          }
           await evaluate(
             `dismissToast(); document.querySelectorAll('#extSourcesList .primary')[${global ? 1 : 0}].click()`
           )
+          if (refreshFirst) {
+            await waitFor(
+              `window.finishDialog && S.entries.some(e=>e.key==='watch/remote')`,
+              'refresh before close'
+            )
+            await evaluate('window.finishDialog()')
+          }
           await waitFor(
-            `playerEntry?.key === 'version' || $('toast').textContent.includes('not available') || $('toast').textContent.includes('no longer saved')`,
+            `playerEntry?.streamUrl === '/video/version' || $('toast').textContent.includes('not available') || $('toast').textContent.includes('no longer saved')`,
             'selected source'
           )
+          if (dialogFirst) {
+            assert.equal(await evaluate(`S.entries.some(e=>e.key==='watch/remote')`), false)
+            releaseRefresh()
+            await waitFor(`S.entries.some(e=>e.key==='watch/remote')`, 'refresh after close')
+          }
           const denied = version.locked || version.private
           assert.equal(
             await evaluate('playerEntry.streamUrl'),
@@ -978,7 +1016,9 @@ for (const action of [
           assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
           assert.equal(externalPlays.length, 0)
         },
-        { ...version, key: 'remote' }
+        remote,
+        null,
+        (res) => intercept?.(res)
       )
       return
     }

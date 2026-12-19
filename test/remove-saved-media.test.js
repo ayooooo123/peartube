@@ -5,7 +5,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import fs, { mkdtempSync, rmSync } from 'node:fs'
-import { syncBuiltinESMExports } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -14,6 +14,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import Hypercore from 'hypercore'
 import { createNode } from '../src/index.js'
 import { decodeOp } from '../src/protocol.js'
+import { mnemonicToMasterSeed } from '../src/mnemonic.js'
 
 const FILM_BYTES = 3 * 512 * 1024
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
@@ -209,6 +210,77 @@ async function twoNodes(t, bOpts = {}, aOpts = {}) {
   return { a, b, bytes, film, topic, links }
 }
 
+const settle = (work, ms) =>
+  Promise.race([
+    work.then(
+      (value) => value,
+      (err) => err
+    ),
+    new Promise((resolve) => setTimeout(resolve, ms, 'still waiting'))
+  ])
+
+const aliasOf = (film) => ({
+  type: 'announce',
+  size: film.size,
+  sha256: film.sha256,
+  blobs: film.blobs,
+  blob: film.blob
+})
+
+const SEED = b4a.toString(
+  mnemonicToMasterSeed(
+    'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+  ),
+  'hex'
+)
+const Hyperbee = createRequire(createRequire(import.meta.url).resolve('autobee'))('hyperbee2')
+
+// A device with the seed of a channel whose owner is offline: its writes read the owner record, which no peer
+// serves, until the test ends. It holds one file it has not announced yet.
+async function offlineOwnerHolder(t) {
+  const dirOwner = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-owner-'))
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-seed-'))
+  const owner = await createNode({ storage: dirOwner, masterSeed: SEED, bootstrap: [] })
+  const channel = owner.status().channel
+  await owner.close()
+  const node = await createNode({
+    storage: dir,
+    tracker: channel,
+    masterSeed: SEED,
+    join: true,
+    bootstrap: []
+  })
+  const get = Hyperbee.prototype.get
+  let reads = 0
+  let serve = null
+  const served = new Promise((resolve) => (serve = resolve))
+  t.mock.method(Hyperbee.prototype, 'get', function (key, opts) {
+    if (!b4a.isBuffer(key) || b4a.toString(key) !== 'meta/owner') return get.call(this, key, opts)
+    reads++
+    return served.then(() => null)
+  })
+  t.after(async () => {
+    serve()
+    await node.close()
+    rmSync(dirOwner, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const op = await node.put(
+    { id: 'imdb:tt7700061', title: 'Offline owner' },
+    Readable.from([randomBytes(FILM_BYTES)])
+  )
+  return { node, op, reads: () => reads }
+}
+
+// Whether this device still holds every block of the file `op` announces.
+async function heldHere(node, op) {
+  const core = node.store.get({ key: b4a.from(op.blobs, 'hex'), active: false })
+  await core.ready()
+  const whole = core.length > 0 && core.contiguousLength === core.length
+  await core.close()
+  return whole
+}
+
 const advertisedOn = (node, topic) => Boolean(node.swarm.status(topic)?.isServer)
 
 // A file is freed only on a complete scan of the channel that nothing lands behind. When the scan times out, ends part
@@ -289,88 +361,149 @@ for (const row of UNCONFIRMED) {
   })
 }
 
-test('Remove all saved media: an entry announced while the remove runs is never left without its file', async (t) => {
-  const { a, bytes, film } = await twoNodes(t)
-  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
-  // Another entry for the same file is announced right after the remove has read the entries and is about to free
-  // the file: it records the file as released first. When the blocks go, no entry other than the ticked one may
-  // play from them.
-  let announced = null
-  const announce = () =>
-    a.publishChannel({
-      type: 'announce',
-      id: 'imdb:tt7700032',
-      title: 'Alias',
-      size: film.size,
-      sha256: film.sha256,
-      blobs: film.blobs,
-      blob: film.blob
-    })
-  const rename = fs.renameSync
-  fs.renameSync = function (from, to) {
-    const out = rename.call(this, from, to)
-    if (!announced && String(to).endsWith('released-owned.json'))
-      announced = announce().catch((err) => err)
-    return out
-  }
-  syncBuiltinESMExports()
-  const othersAtClear = []
-  const clear = Hypercore.prototype.clear
-  Hypercore.prototype.clear = async function (...args) {
-    if (b4a.toString(this.key, 'hex') === film.blobs) {
-      await a.channel.update()
-      let others = 0
-      for await (const n of a.channel.view.createReadStream()) {
-        const op = decodeOp(n.value)
-        if (op?.type === 'announce' && op.blobs === film.blobs && op.id !== film.id) others++
-      }
-      othersAtClear.push(others)
+// Announces and Remove all saved media follow one rule (src/node/blobs.js, above withAnnounceGate), the same in the
+// Rust engine: one row per way an announce meets a remove. The offline rows hold a seed of a channel whose owner is
+// offline, so its write waits for the owner record no peer serves.
+const ANNOUNCE_ROWS = [
+  {
+    name: 'an announce blocked on an offline peer',
+    async run(t) {
+      const { node, op, reads } = await offlineOwnerHolder(t)
+      node.append(op).catch(() => {})
+      assert.ok(await until(async () => reads() > 0, 5_000), 'the announce waits for the owner')
+      const removed = await settle(node.removeSavedMedia({ include: [] }), 15_000)
+      assert.notEqual(removed, 'still waiting', 'Remove all saved media finishes')
+      assert.equal(await heldHere(node, op), true, 'the file is kept')
     }
-    return clear.apply(this, args)
-  }
-  t.after(() => {
-    fs.renameSync = rename
-    syncBuiltinESMExports()
-    Hypercore.prototype.clear = clear
-  })
+  },
+  {
+    name: 'an alias queued during the free',
+    async run(t) {
+      const { a, bytes, film } = await twoNodes(t)
+      assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+      // Another entry for the same file is announced right after the remove has read the entries and is about to free
+      // the file: it records the file as released first. When the blocks go, no entry other than the ticked one may
+      // play from them.
+      let announced = null
+      const announce = () =>
+        a.publishChannel({
+          type: 'announce',
+          id: 'imdb:tt7700032',
+          title: 'Alias',
+          size: film.size,
+          sha256: film.sha256,
+          blobs: film.blobs,
+          blob: film.blob
+        })
+      const rename = fs.renameSync
+      fs.renameSync = function (from, to) {
+        const out = rename.call(this, from, to)
+        if (!announced && String(to).endsWith('released-owned.json'))
+          announced = announce().catch((err) => err)
+        return out
+      }
+      syncBuiltinESMExports()
+      const othersAtClear = []
+      const clear = Hypercore.prototype.clear
+      Hypercore.prototype.clear = async function (...args) {
+        if (b4a.toString(this.key, 'hex') === film.blobs) {
+          await a.channel.update()
+          let others = 0
+          for await (const n of a.channel.view.createReadStream()) {
+            const op = decodeOp(n.value)
+            if (op?.type === 'announce' && op.blobs === film.blobs && op.id !== film.id) others++
+          }
+          othersAtClear.push(others)
+        }
+        return clear.apply(this, args)
+      }
+      t.after(() => {
+        fs.renameSync = rename
+        syncBuiltinESMExports()
+        Hypercore.prototype.clear = clear
+      })
 
-  const res = await a.removeSavedMedia({ include: [film.key] })
-  assert.ok(announced, 'the other entry was announced during the remove')
-  // The announce queued while the remove freed the file: it is either refused, or listed and playable.
-  const alias = await announced
-  assert.deepEqual(
-    othersAtClear,
-    othersAtClear.map(() => 0),
-    'no other entry plays from the file when it is freed'
-  )
-  const rows = await a.search(null)
-  const filmRow = rows.find((r) => r.key === film.key)
-  if (alias instanceof Error) {
-    assert.equal(
-      rows.some((r) => r.id === 'imdb:tt7700032'),
-      false,
-      'a refused entry is not listed'
-    )
-    return
+      const res = await a.removeSavedMedia({ include: [film.key] })
+      assert.ok(announced, 'the other entry was announced during the remove')
+      // The announce queued while the remove freed the file: it is either refused, or listed and playable.
+      const alias = await announced
+      assert.deepEqual(
+        othersAtClear,
+        othersAtClear.map(() => 0),
+        'no other entry plays from the file when it is freed'
+      )
+      const rows = await a.search(null)
+      const filmRow = rows.find((r) => r.key === film.key)
+      if (alias instanceof Error) {
+        assert.equal(
+          rows.some((r) => r.id === 'imdb:tt7700032'),
+          false,
+          'a refused entry is not listed'
+        )
+        return
+      }
+      const aliasRow = rows.find((r) => r.key === alias.key)
+      assert.ok(aliasRow, 'the other entry is listed')
+      const played = await fetch(aliasRow.streamUrl, { signal: AbortSignal.timeout(5_000) })
+        .then((r) => r.arrayBuffer())
+        .then(
+          (buf) => sha256(Buffer.from(buf)),
+          () => null
+        )
+      assert.equal(played, sha256(bytes), 'the other entry plays')
+      if (res.onlyCopy.length > 0) {
+        assert.deepEqual(
+          res.onlyCopy.map((r) => r.title),
+          ['Alias'],
+          'kept for the other entry'
+        )
+        assert.equal(filmRow.local, true, 'the file stays saved here')
+      }
+    }
+  },
+  {
+    name: 'an alias after the free',
+    async run(t) {
+      const { a, film } = await twoNodes(t)
+      assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+      await a.removeSavedMedia({ include: [film.key] })
+      const freed = (await a.search(null)).find((r) => r.key === film.key)
+      assert.equal(freed?.local, false, 'the file was freed')
+      const alias = await a
+        .publishChannel({ ...aliasOf(film), id: 'imdb:tt7700034', title: 'Late alias' })
+        .catch((err) => err)
+      assert.equal(
+        alias instanceof Error ? alias.message : null,
+        null,
+        'an alias after the free is accepted'
+      )
+      const rows = await a.search(null)
+      assert.ok(
+        rows.some((r) => r.key === alias.key),
+        'the alias is listed, to play from the peers that hold the file'
+      )
+    }
+  },
+  {
+    name: 'a save that timed out',
+    async run(t) {
+      const { node, op } = await offlineOwnerHolder(t)
+      const saved = await settle(node.append(op, { unadmittedWaitMs: 300 }), 3_000)
+      assert.equal(saved?.code, 'CHANNEL_NOT_WRITABLE', 'the save timed out')
+      // Under the remove's own 5 s wait: the gate is free once the save stopped waiting.
+      const removed = await settle(node.removeSavedMedia({ include: [] }), 4_000)
+      assert.notEqual(
+        removed,
+        'still waiting',
+        'Remove all saved media gets the gate the save gave up'
+      )
+      assert.equal(await heldHere(node, op), true, 'the file the save still waits to list is kept')
+    }
   }
-  const aliasRow = rows.find((r) => r.key === alias.key)
-  assert.ok(aliasRow, 'the other entry is listed')
-  const played = await fetch(aliasRow.streamUrl, { signal: AbortSignal.timeout(5_000) })
-    .then((r) => r.arrayBuffer())
-    .then(
-      (buf) => sha256(Buffer.from(buf)),
-      () => null
-    )
-  assert.equal(played, sha256(bytes), 'the other entry plays')
-  if (res.onlyCopy.length > 0) {
-    assert.deepEqual(
-      res.onlyCopy.map((r) => r.title),
-      ['Alias'],
-      'kept for the other entry'
-    )
-    assert.equal(filmRow.local, true, 'the file stays saved here')
-  }
-})
+]
+for (const row of ANNOUNCE_ROWS) {
+  test(`Remove all saved media and an announce: ${row.name}`, (t) => row.run(t))
+}
 
 test('Remove all saved media: a relay stops advertising the pinned copy it frees', async (t) => {
   const { a, b, film, topic, links } = await twoNodes(t, { announceCache: true })

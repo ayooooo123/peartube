@@ -146,25 +146,57 @@ export async function createBlobs(ctx) {
       }
     })
   }
-  // Announces waiting for their file's gate, by file. Whoever holds that gate cannot see them in the channel yet, and
-  // Remove all saved media keeps a file one of them plays from.
+  // Announces and Remove all saved media follow one rule, the same in the Rust engine (src/node/core.rs there):
+  // 1. Remove waits at most REMOVE_GATE_WAIT_MS for a file's gate. A file whose gate stays busy is kept, and its
+  //    ticked entries come back in `unconfirmed`.
+  // 2. An announce holds its file's gate only while its caller waits: a caller that stops waiting releases it. Until
+  //    the write lands or fails it counts as pending for the file, and Remove keeps a file with a pending announce.
+  // 3. An announce that queued for a file's gate and finds that this device freed the file meanwhile is refused with
+  //    'Blob core was freed on this device before announcement'.
+  // 4. An announce made after the free is accepted: the entry plays from the peers that hold the file.
+  const REMOVE_GATE_WAIT_MS = 5_000
+  // Announces not in the channel yet, by file (rule 2).
   const queuedAnnounces = new Map()
-  // Times this device freed a file it published, by file, counted when the free ends. Remove decides and frees a file
-  // in one step under its gate; an announce that queued for the gate in that step finds the file freed when its turn
-  // comes, and is refused rather than listing an entry whose only copy is gone.
+  // Times this device freed a file it published, by file, counted when the free ends (rule 3).
   const ownedFrees = new Map()
-  function withAnnounceGate(hex, fn) {
+  // Runs an announce's write `fn` under the file's gate. The gate goes when `fn` settles or `until` does (its caller
+  // stopped waiting); the write stays pending until its landing settles.
+  function withAnnounceGate(hex, fn, until = null) {
     const frees = ownedFrees.get(hex) || 0
     queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
-    return withHexGate(hex, () => {
-      const queued = queuedAnnounces.get(hex) - 1
-      if (queued > 0) queuedAnnounces.set(hex, queued)
-      else queuedAnnounces.delete(hex)
+    let write = null
+    const gated = withHexGate(hex, () => {
+      if (retiredOwned.has(hex)) throw new Error('Blob core was retired before announcement')
       if ((ownedFrees.get(hex) || 0) !== frees) {
         throw new Error('Blob core was freed on this device before announcement')
       }
-      return fn()
+      write = Promise.resolve().then(fn)
+      return until ? Promise.race([write, until]) : write
     })
+    const started = gated.then(() => write)
+    const done = () => {
+      const queued = queuedAnnounces.get(hex) - 1
+      if (queued > 0) queuedAnnounces.set(hex, queued)
+      else queuedAnnounces.delete(hex)
+    }
+    started.then((res) => res?.landing ?? res).then(done, done)
+    return started
+  }
+  // Runs `fn` under the file's gate, or resolves `busy` when the gate stays held for `ms` (rule 1).
+  function withHexGateWithin(hex, ms, fn, busy) {
+    let timedOut = false
+    let timer = null
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve(busy)
+      }, ms)
+    })
+    const run = withHexGate(hex, () => {
+      clearTimeout(timer)
+      return timedOut ? busy : fn()
+    })
+    return Promise.race([run, waited])
   }
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
@@ -2247,8 +2279,8 @@ export async function createBlobs(ctx) {
   // Each file is decided under its gate, the one every local announce takes until its op is in the channel
   // (`channel.append`): the entries that play from it are read and the blocks freed in one critical section, so an
   // entry announced meanwhile is seen and keeps the file. A file is freed only on a complete scan of the channel with
-  // no announce of it queued for the gate; otherwise it is kept, and its ticked entries come back in `unconfirmed`
-  // (kept: could not confirm).
+  // no announce of it pending, under a gate it got within REMOVE_GATE_WAIT_MS; otherwise it is kept, and its ticked
+  // entries come back in `unconfirmed` (kept: could not confirm). See the rule above withAnnounceGate.
   async function removeSavedMedia({ include = [] } = {}) {
     const ticked = new Set(include)
     for (const key of [...pins.keys()]) await pin(key, false)
@@ -2257,31 +2289,35 @@ export async function createBlobs(ctx) {
     const shared = []
     const unconfirmed = []
     let released = 0
+    // `gated` is false for a file whose gate stayed busy (rule 1): it is decided as on an unconfirmed scan.
+    const decide = async (hex, gated) => {
+      if (!ownedBlobs.has(hex) || ctx.life.closing) return 0
+      const scanned = gated && (await ctx.channel.refreshPrimaryCache({ confirm: true }))
+      const rows = await ctx.catalog.entriesOfBlob(hex)
+      if (rows.length === 0) return 0
+      const unticked = rows.filter((r) => !ticked.has(r.key))
+      if (unticked.length === 0) {
+        if (scanned && !queuedAnnounces.has(hex)) return releaseOwnedLocked(hex)
+        for (const r of rows) unconfirmed.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+        return 0
+      }
+      for (const r of unticked) onlyCopy.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+      for (const r of rows) {
+        if (!ticked.has(r.key)) continue
+        shared.push({
+          key: r.key,
+          title: r.title,
+          bytes: r.size || 0,
+          sharedWith: unticked.map((k) => k.title)
+        })
+      }
+      return 0
+    }
+    const busy = Symbol('busy')
     for (const hex of [...ownedBlobs.keys()]) {
       if (slotSet.has(hex)) continue
-      released += await withHexGate(hex, async () => {
-        if (!ownedBlobs.has(hex) || ctx.life.closing) return 0
-        const scanned = await ctx.channel.refreshPrimaryCache({ confirm: true })
-        const rows = await ctx.catalog.entriesOfBlob(hex)
-        if (rows.length === 0) return 0
-        const unticked = rows.filter((r) => !ticked.has(r.key))
-        if (unticked.length === 0) {
-          if (scanned && !queuedAnnounces.has(hex)) return releaseOwnedLocked(hex)
-          for (const r of rows) unconfirmed.push({ key: r.key, title: r.title, bytes: r.size || 0 })
-          return 0
-        }
-        for (const r of unticked) onlyCopy.push({ key: r.key, title: r.title, bytes: r.size || 0 })
-        for (const r of rows) {
-          if (!ticked.has(r.key)) continue
-          shared.push({
-            key: r.key,
-            title: r.title,
-            bytes: r.size || 0,
-            sharedWith: unticked.map((k) => k.title)
-          })
-        }
-        return 0
-      })
+      const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decide(hex, true), busy)
+      released += out === busy ? await decide(hex, false) : out
     }
     const { clearedBytes, reclaimedBytes } = await clearCache(null)
     return { onlyCopy, shared, unconfirmed, clearedBytes: clearedBytes + released, reclaimedBytes }

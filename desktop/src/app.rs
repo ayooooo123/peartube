@@ -19,7 +19,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
@@ -523,6 +523,10 @@ pub struct PearTube {
     _worker: Task<()>,
     _urls: Task<()>,
     _updates: Task<()>,
+    /// What the update strip tells the user (peartube::update).
+    update_state: update::State,
+    /// The user restarted to update: the app is quitting, and the button does nothing more.
+    restarting_to_update: bool,
     _search: Subscription,
     _track_filter: Subscription,
     _discover_follow: Subscription,
@@ -1132,6 +1136,8 @@ impl PearTube {
             _worker: cx.spawn(async move |this, cx| follow(this, cx).await),
             _urls: cx.spawn(async move |this, cx| follow_urls(this, url_rx, cx).await),
             _updates: cx.spawn(async move |this, cx| follow_updates(this, cx).await),
+            update_state: update::State::default(),
+            restarting_to_update: false,
             _search: inputs.search_sub,
             _track_filter: inputs.track_filter_sub,
             _discover_follow: inputs.discover_follow_sub,
@@ -2220,6 +2226,96 @@ impl PearTube {
         self.notice = None;
         self.notice_dismiss_task = None;
         cx.notify();
+    }
+
+    /// The update strip: what the updater found, in plain words, and the restart that installs a
+    /// staged update (peartube::update).
+    fn render_update_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let message = match &self.update_state {
+            update::State::Idle => return None,
+            update::State::MoveToApplications => "To get updates, move PearTube to the Applications folder. \
+                 If it's there already, ask an administrator of this Mac to update it."
+                .to_owned(),
+            update::State::Ready(next) => format!("PearTube {} is ready.", next.version),
+            update::State::Rejected { version } => format!(
+                "PearTube {version} didn't start on this Mac, so you're still on {}. \
+                 PearTube will wait for the next version.",
+                update::VERSION
+            ),
+            update::State::TooOld { minver } => format!(
+                "This version of PearTube is too old to update itself. \
+                 Install PearTube {minver} or newer to keep getting updates."
+            ),
+            update::State::NotUndone { version } => format!(
+                "The update to PearTube {version} did not start the first time, and it cannot be undone \
+                 safely: it may already have changed your library. PearTube stays on {version}."
+            ),
+            update::State::Failed => {
+                "Updates aren't working right now. PearTube will try again the next time it opens.".to_owned()
+            }
+        };
+        let ready = matches!(self.update_state, update::State::Ready(_));
+        Some(
+            div()
+                .bg(rgb(BG))
+                .px_4()
+                .pt(px(36.))
+                .child(
+                    crate::theme::card_surface()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_4()
+                        .py_2()
+                        .rounded(px(12.))
+                        .text_sm()
+                        .child(div().flex_1().child(message))
+                        .when(ready, |row| {
+                            row.child(
+                                Button::new("restart-to-update")
+                                    .primary()
+                                    .small()
+                                    .label("Restart to update")
+                                    .disabled(self.restarting_to_update)
+                                    .on_click(cx.listener(|this, _, window, cx| this.restart_to_update(window, cx))),
+                            )
+                        })
+                        .child(
+                            Button::new("dismiss-update")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_state = update::State::Idle;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Installs the staged update: the update helper takes over as the app quits
+    /// (peartube::update::restart_into).
+    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let update::State::Ready(next) = &self.update_state else {
+            return;
+        };
+        if self.restarting_to_update {
+            return;
+        }
+        match update::restart_into(DATA_DIR.as_path(), next) {
+            Ok(()) => {
+                self.restarting_to_update = true;
+                cx.notify();
+                window.dispatch_action(Box::new(crate::Quit), cx);
+            }
+            Err(err) => {
+                log_update(DATA_DIR.as_path(), &format!("could not restart into the update ({:?})", err.kind()));
+                self.update_state = update::State::Failed;
+                cx.notify();
+            }
+        }
     }
 
     pub fn focus_source_bg(&self, key: String, cx: &mut Context<Self>) {
@@ -9902,31 +9998,60 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
 }
 
 /// The Pear OTA updater, in builds that have one (peartube::update): what it does goes to
-/// `<data>/pear-runtime/update.log`.
-async fn follow_updates(_this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
+/// `<data>/pear-runtime/update.log`, and what the user can do about it to the update strip.
+async fn follow_updates(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let data_dir = DATA_DIR.as_path();
     let store_dir = STORE_DIR.as_path();
-    let status = cx.background_executor().spawn(async move { update::start(data_dir, store_dir) }).await;
+    let started = cx
+        .background_executor()
+        .spawn(async move {
+            let confirmed = update::confirm(data_dir)?;
+            std::io::Result::Ok((confirmed, update::start(data_dir, store_dir)))
+        })
+        .await;
+    let (confirmed, status) = match started {
+        Ok((confirmed, status)) => (confirmed, status),
+        Err(err) => (None, Err(err)),
+    };
+    if let Err(err) = &status {
+        // The error's kind only: its text may hold paths.
+        log_update(data_dir, &format!("the updater did not start: {:?}", err.kind()));
+    }
+    let shown = update::State::at_start(confirmed, status.is_ok());
+    if shown != update::State::Idle {
+        let _ = this.update(cx, |this, cx| {
+            this.update_state = shown;
+            cx.notify();
+        });
+    }
+    let Ok(status) = status else { return };
     let mut events = match status {
-        Ok(update::Status::Off) => return,
-        Ok(update::Status::Running { events }) => events,
-        Ok(update::Status::MoveToApplications) => {
+        update::Status::Off => return,
+        update::Status::Running { events } => events,
+        update::Status::MoveToApplications => {
             log_update(
                 data_dir,
                 "no updates: this user cannot replace the app in its folder (a disk image, another volume \
                  than the app's data, or a folder only an administrator can write)",
             );
-            return;
-        }
-        Err(err) => {
-            // The error's kind only: its text may hold paths.
-            log_update(data_dir, &format!("the updater did not start: {:?}", err.kind()));
+            let _ = this.update(cx, |this, cx| {
+                this.update_state = update::State::MoveToApplications;
+                cx.notify();
+            });
             return;
         }
     };
     while let Some(event) = events.next().await {
-        if !matches!(event, update::Event::UpdatingProgress { .. }) {
-            log_update(data_dir, &event.log_line());
+        if matches!(event, update::Event::UpdatingProgress { .. }) {
+            continue;
+        }
+        log_update(data_dir, &event.log_line());
+        let shown = this.update(cx, |this, cx| {
+            this.update_state = std::mem::take(&mut this.update_state).after(event);
+            cx.notify();
+        });
+        if shown.is_err() {
+            return;
         }
     }
 }
@@ -10444,7 +10569,16 @@ impl Render for PearTube {
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);
             self.close_minimized_video(window, cx);
-            return self.render_vault_lock_gate(cx).into_any_element();
+            let strip = if self.update_state.strip_visible(true, matches!(self.screen, Screen::Play(_))) {
+                self.render_update_strip(cx)
+            } else {
+                None
+            };
+            return v_flex()
+                .size_full()
+                .when_some(strip, |gate, strip| gate.child(strip))
+                .child(self.render_vault_lock_gate(cx))
+                .into_any_element();
         }
         if let Some((entry, pos)) = self.pending_watch.take() {
             self.activate_entry(entry, Some(pos), window, cx);
@@ -10495,6 +10629,11 @@ impl Render for PearTube {
                         .child(render_pending_approval_card(req, self.pair_busy, "global-pair", cx))
                         .into_any_element()
                 })
+        } else {
+            None
+        };
+        let update_strip = if self.update_state.strip_visible(false, is_video) {
+            self.render_update_strip(cx)
         } else {
             None
         };
@@ -10650,6 +10789,7 @@ impl Render for PearTube {
                     ),
                 )
             })
+            .when_some(update_strip, |this, strip| this.child(strip))
             .child(
                 div()
                     .relative()

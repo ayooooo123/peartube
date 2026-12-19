@@ -106,10 +106,28 @@ fn hold_single_instance() -> Option<std::fs::File> {
 }
 
 fn main() {
+    // The update helper, which the app starts as it quits to install an update.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(peartube::update::FINISH_UPDATE) {
+        if let Some(dir) = app_data_dir() {
+            peartube::update::finish(&dir, args.get(2).map(String::as_str));
+        }
+        return;
+    }
     let _instance_lock = match hold_single_instance() {
         Some(lock) => lock,
         None => return,
     };
+    // Before anything opens the engine's store: while the update helper runs, a bundle that it
+    // swapped in for another version quits, and the helper puts the previous version back.
+    if let Some(dir) = app_data_dir()
+        && let Err(err) = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .and_then(|exe| peartube::update::check_installed(&dir, &exe))
+    {
+        eprintln!("peartube: not starting: the update this app restarted into ({:?})", err.kind());
+        return;
+    }
     let (url_tx, url_rx) = futures_channel::mpsc::unbounded::<String>();
     for arg in std::env::args().skip(1) {
         if arg.starts_with("peartube:") {

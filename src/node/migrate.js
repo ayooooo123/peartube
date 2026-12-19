@@ -83,7 +83,7 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey, sourceC
   return found
 }
 
-async function readChannelAnnounces(store, nsName, keyHex) {
+async function readChannelAnnounces(store, nsName, keyHex, localOnly = false) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
     apply: makeApply(() => keyHex),
@@ -94,9 +94,12 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   try {
     await bee.ready()
     await bee.update()
+    // The view key, not the payload or cached bytes, identifies the original writer.
+    const writer = localOnly && b4a.toString(bee.local.key, 'hex')
     for await (const node of bee.view.createReadStream()) {
       const k = b4a.toString(node.key)
       if (isSystemViewKey(k) || k.startsWith('source/')) continue
+      if (writer && k.split('/', 2)[1] !== writer) continue
       const op = decodeOp(node.value)
       if (op?.type === 'announce') ops.push(op)
     }
@@ -126,7 +129,7 @@ async function migrateSameStore(ctx, existing, migratedChannels, sourceChannel) 
     if (ctx.life.closing) break
     let ops
     try {
-      ops = await readChannelAnnounces(store, nsName, keyHex)
+      ops = await readChannelAnnounces(store, nsName, keyHex, true)
     } catch (err) {
       errors.push(`channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`)
       continue

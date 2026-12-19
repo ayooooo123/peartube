@@ -5,12 +5,14 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import SecretStream from '@hyperswarm/secret-stream'
 import { createCastController, idleCastState } from '../src/cast.js'
 import { pairedToWire, serveControl, stateToWire } from '../src/cast-control.js'
+import { createNodeMethods } from '../worklet/node-methods.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const TV = randomBytes(32).toString('hex')
@@ -88,7 +90,8 @@ function fakeNode(t, { fault, faulted, answer = (n, reply) => reply(), at = asyn
                 return stateToWire(idleCastState())
               },
               command: (wire) => {
-                commands.push({ n, action: wire.action })
+                commands.push({ n, action: wire.action, url: wire.magnetUrl })
+                if (wire.action === 'load') node.playing = wire.magnetUrl
                 return answer(n, () => stateToWire(idleCastState()))
               }
             }
@@ -100,6 +103,74 @@ function fakeNode(t, { fault, faulted, answer = (n, reply) => reply(), at = asyn
   }
   return node
 }
+
+function worker(t, { lan, at } = {}) {
+  const storage = mkdtempSync(join(tmpdir(), 'peartube-worker-cast-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  writeFileSync(
+    join(storage, 'cast-receivers.json'),
+    JSON.stringify([{ id: 'tv', name: 'TV', publicKey: TV, token: 't' }])
+  )
+  const node = fakeNode(t, { at })
+  const cast = createCastController({
+    storage,
+    getNode: () => node,
+    getLanHost: () => '192.168.1.25'
+  })
+  t.after(() => cast.close())
+  const methods = createNodeMethods({
+    ensureCast: async () => cast,
+    castOnLan: async () => {
+      await lan
+      return cast
+    }
+  })
+  return { methods, node }
+}
+
+test('Stop during worker LAN setup prevents playback on the TV', async (t) => {
+  const lan = Promise.withResolvers()
+  const { methods, node } = worker(t, { lan: lan.promise })
+  const play = methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/film.mp4' })
+  await methods.castStop()
+  lan.resolve()
+  const [result] = await Promise.allSettled([play])
+  assert.deepEqual(node.commands, [])
+  assert.equal(node.playing, undefined)
+  assert.equal(result.status, 'rejected')
+})
+
+test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
+  const warming = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { methods, node } = worker(t, {
+    async at(point) {
+      if (point !== 'warm') return
+      warming.resolve()
+      await resume.promise
+    }
+  })
+  const server = createServer((req, res) => res.end('replacement film'))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const older = methods.castPlay({ receiverId: 'tv', key: 'film-key' })
+  await warming.promise
+  await methods.castStop()
+  await methods.castPlay({
+    receiverId: 'tv',
+    streamUrl: `http://127.0.0.1:${server.address().port}/film`
+  })
+  const url = node.playing.replace('192.168.1.25', '127.0.0.1')
+  resume.resolve()
+  await assert.rejects(older, /replaced/)
+  const response = await fetch(url)
+  assert.equal(response.status, 200)
+  assert.equal(await response.text(), 'replacement film')
+  assert.deepEqual(
+    node.commands.map((cmd) => cmd.action),
+    ['load']
+  )
+})
 
 // Each place a sender opens a channel: `run` starts it, then (for a dropped session) opens the faulted one.
 const SITES = {

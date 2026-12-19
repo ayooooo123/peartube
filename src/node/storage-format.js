@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { readJsonState, writeJsonState } from '../state-file.js'
+import { logger } from '#logger'
 
 // The newest storage-folder format this engine reads and writes. Bump it with any change an older engine would
 // misread (an identity field it would mint over, a store it cannot open). The Rust engine has the same constant;
@@ -61,6 +62,18 @@ const IDENTITY_FIELDS = new Set([
 ])
 // The vault.enc payload fields this engine reads, likewise.
 export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
+
+// True when this engine reads the folder's own format; a folder it cannot read (a newer engine's, or an unreadable
+// marker) is logged and left as found by the caller.
+export function readsStorageFormat(storage) {
+  try {
+    assertStorageFormat(storage)
+    return true
+  } catch (err) {
+    logger.warn('storage folder kept as found:', err?.message || err)
+    return false
+  }
+}
 
 // The fields of a saved record that this engine does not read: a newer engine's, to write back as found. A new object,
 // so holding it never holds the record (and the seeds and access keys beside these fields).

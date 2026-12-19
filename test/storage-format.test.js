@@ -151,6 +151,46 @@ test('a node refuses a folder a newer engine wrote before it opens a store there
   assert.deepEqual(snapshot(dir), before)
 })
 
+// Android passes every old store folder to reclaimLegacyStorage, node/ or not; each folder's own marker decides.
+for (const row of table.legacy.rows) {
+  test(`legacy folder reclaim: ${row.name}`, async (t) => {
+    const root = folder(t, {})
+    const legacyDir = join(root, 'trackers', 'old')
+    mkdirSync(join(legacyDir, 'corestore'), { recursive: true })
+    for (const [name, text] of Object.entries(row.files)) {
+      writeFileSync(join(legacyDir, name), text, { mode: 0o600 })
+    }
+    const node = await createNode({
+      storage: join(root, 'node'),
+      masterSeed: table.legacy.account,
+      bootstrap: [],
+      worklet: true,
+      streamServer: false
+    })
+    let before
+    try {
+      const to = node.status().channel
+      if (row.migrated) {
+        const marker = join(legacyDir, `.migrated-to-${to.slice(0, 16)}`)
+        writeFileSync(marker, JSON.stringify({ ...table.legacy.migrationMarker, to }))
+      }
+      before = snapshot(legacyDir)
+      await node.reclaimLegacyStorage({ legacyDirs: [legacyDir] })
+    } finally {
+      await node.close()
+    }
+    if (row.expect === 'removed') {
+      assert.equal(existsSync(legacyDir), false, 'the reclaim deletes a folder this engine reads')
+    } else {
+      assert.deepEqual(
+        snapshot(legacyDir),
+        before,
+        'a folder this engine cannot read keeps every byte and gains no file'
+      )
+    }
+  })
+}
+
 async function productionWorklet(t) {
   const { spawnProductionWorklet } = await import(HARNESS.href)
   const worklet = await spawnProductionWorklet()

@@ -2,7 +2,7 @@
 // save that an engine restart interrupted is listed again and runs again. One row per job kind and case.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
@@ -361,6 +361,7 @@ function saveEnv(t, name, make) {
     },
     block() {
       if (held) return
+      assert.ok(existsSync(file), 'the job list is on disk before its writes fail')
       held = readFileSync(file)
       rmSync(file)
       mkdirSync(join(file, 'blocked'), { recursive: true })

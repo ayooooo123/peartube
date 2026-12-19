@@ -42,6 +42,19 @@ export function externalLegacyDirs(
   return [...new Set(extra.filter((d) => d && d !== externalStorage))]
 }
 
+// Notify once more when the last transfer ends so the UI can clear the rate.
+export function transferUpdates(getActiveNode, update) {
+  let wasTransferring = false
+  return () => {
+    const node = getActiveNode()
+    if (!node) return
+    const st = node.status()
+    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
+    if (active || wasTransferring) update()
+    wasTransferring = active
+  }
+}
+
 export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
   let timer = null
   let lastAt = 0

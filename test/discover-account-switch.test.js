@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
-import { openOrRecoverPeerApi, preserveDiscoverOwner } from '../worklet/helpers.js'
+import * as worklet from '../worklet/helpers.js'
 
 const ACCOUNT_A = 'a1'.repeat(32)
 const ACCOUNT_B = 'b2'.repeat(32)
@@ -25,10 +25,10 @@ const names = (api) =>
 // One app session: the worklet opens a node for the account, then the peer API on the same device folder.
 // Every session also closes in `t.after`, so a failed assertion does not leave a node open.
 async function openSession(t, storage, masterSeed, accountScopedDiscover = false) {
-  if (accountScopedDiscover) preserveDiscoverOwner(storage)
+  if (accountScopedDiscover) worklet.preserveDiscoverOwner?.(storage)
   const node = await createNode({ storage, bootstrap: [], masterSeed, streamServer: false })
   let changes = 0
-  const api = await openOrRecoverPeerApi({
+  const api = await worklet.openOrRecoverPeerApi({
     openPeerApi,
     node,
     storage,

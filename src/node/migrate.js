@@ -137,18 +137,9 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
         skipped++
         continue
       }
-      if (op.wrappedKey) {
-        channelComplete = false
-        skipped++
-        continue
-      }
       try {
-        const adopted = await ctx.blobs.adoptOwned(op)
-        if (!adopted) {
-          channelComplete = false
-          skipped++
-          continue
-        }
+        if (op.wrappedKey) throw new Error('Private upload belongs to the original account')
+        if (!(await ctx.blobs.adoptOwned(op))) throw new Error('Upload data unavailable')
         ctx.net.announceContent(op.blobs)
         const nextOp = {
           type: 'announce',
@@ -166,7 +157,6 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
       } catch (err) {
         hadFailure = true
         channelComplete = false
-        skipped++
         errors.push(`channel ${keyHex.slice(0, 12)} adopt failed: ${err?.message || err}`)
       }
     }
@@ -468,6 +458,7 @@ export function createMigrator(ctx) {
         dirs.push({ dir: absDir, complete: res.complete, locked: res.locked })
       }
 
+      if (ctx.life.closing) errors.push('Library closed before migration finished')
       const cleanedSources =
         cleanupGhosts && !hadFailure && !ctx.life.closing
           ? await cleanupGhostSources(ctx, migratedChannels)

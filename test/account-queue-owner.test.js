@@ -18,6 +18,47 @@ after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
 
+for (const vaulted of [false, true]) {
+  test(`subscriber passes follow the account through switch, rollback and restart (vault: ${vaulted})`, async () => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-passes-'))
+    dirs.push(storage)
+    const a = createIdentity({ storage, mnemonic: PHRASE_A })
+    const channel = 'ab'.repeat(32)
+    const id = `${channel}:1`
+    await a.addAccessKey({ channel, epoch: 1, key: '11'.repeat(32) })
+    const vaultKey = vaulted ? a.setupVault({ slotKind: 'keychain' }).vmkHex : null
+    const b = createIdentity({ storage, mnemonic: PHRASE_B, vaultKey })
+    assert.equal(b.accessKeys.has(id), false, 'B must not inherit A’s subscriber pass')
+    await b.addAccessKey({ channel, epoch: 1, key: '22'.repeat(32) })
+    const claim = b.beginSeedSwitch()
+    b.switchMnemonic(PHRASE_A)
+    assert.equal(b.accessKeys.get(id) === '11'.repeat(32), true)
+    claim.rollback()
+    assert.equal(b.accessKeys.get(id) === '22'.repeat(32), true)
+    if (vaulted) {
+      b.lockVault()
+      assert.equal(b.accessKeys.size, 0)
+      b.unlockVault({ vmkHex: vaultKey })
+    }
+    const restored = createIdentity({ storage, mnemonic: PHRASE_A, vaultKey })
+    assert.equal(restored.accessKeys.get(id) === '11'.repeat(32), true)
+    restored.ensureVaultPersisted()
+    const again = createIdentity({ storage, mnemonic: PHRASE_B, vaultKey })
+    assert.equal(again.accessKeys.get(id) === '22'.repeat(32), true)
+  })
+}
+
+test('a live seed switch cannot use an outgoing pass, and returning restores it', async () => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-pass-live-'))
+  dirs.push(storage)
+  const identity = createIdentity({ storage, mnemonic: PHRASE_A })
+  await identity.addAccessKey({ channel: 'cd'.repeat(32), epoch: 2, key: '33'.repeat(32) })
+  identity.switchMnemonic(PHRASE_B)
+  assert.equal(identity.accessKeys.size, 0)
+  identity.switchMnemonic(PHRASE_A)
+  assert.equal(identity.accessKeys.size, 1)
+})
+
 // The real identity and sealed queue drive the real flush. Only the account store is synthetic: `put` records the
 // account that is current for each write, and every read of the queue is counted.
 function flusher(identity) {

@@ -42,6 +42,7 @@ import {
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
   resolveStartStorageDir,
+  transferUpdates,
   withDownload as formatDownload,
   withTimeout
 } from './helpers.js'
@@ -550,16 +551,7 @@ function start({ ipc: channel }, ready) {
     onHostEvent: (msg) => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
-  let wasTransferring = false
-  const transferTimer = setInterval(() => {
-    if (!node || suspended) return
-    const st = node.status()
-    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
-    if (active || wasTransferring) {
-      wasTransferring = active
-      update()
-    }
-  }, 2000)
+  const transferTimer = setInterval(transferUpdates(() => (suspended ? null : node), update), 2000)
   ready()
   return async function stop() {
     clearInterval(lanTimer)

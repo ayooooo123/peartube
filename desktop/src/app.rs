@@ -4054,6 +4054,7 @@ impl PearTube {
         cx.notify();
 
         let target = clean.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
             let res = run_blocking(move || client.browse_soulseek(&target, refresh_remote)).await;
             let outcome = match res {
@@ -4061,7 +4062,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                if this.shelf.peer != clean {
+                if this.library_epoch != epoch || this.settings.link_pending || this.shelf.peer != clean {
                     return;
                 }
                 this.shelf.busy = false;
@@ -6036,6 +6037,9 @@ impl PearTube {
     fn clear_personal_memory_on_lock(&mut self) {
         self.watch_history.clear();
         self.visited_shelves.clear();
+        self.shelf = ShelfState::default();
+        self.detail = None;
+        self.applied_access_keys.clear();
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
@@ -7797,7 +7801,13 @@ impl PearTube {
         if to_open.is_empty() {
             return;
         }
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn(async move |this, cx| {
+            let guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let Ok(w) = worker().await else { return };
             let mut failed_ids = Vec::new();
             let mut any_ok = false;
@@ -7815,6 +7825,7 @@ impl PearTube {
                     }
                 });
             }
+            drop(guard);
             if any_ok {
                 refresh(&this, cx).await;
             }

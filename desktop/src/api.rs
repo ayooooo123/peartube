@@ -7,13 +7,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_channel::oneshot;
-use crate::worker::{DATA_DIR, MusicMeta};
+use crate::worker::MusicMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -2891,17 +2891,17 @@ pub struct VisitedShelf {
     pub visited_at: u64,
 }
 
-pub fn load_visited_shelves() -> Vec<VisitedShelf> {
-    std::fs::read(DATA_DIR.join("visited-shelves.json"))
+pub fn load_visited_shelves(dir: &Path) -> Vec<VisitedShelf> {
+    std::fs::read(dir.join("visited-shelves.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<VisitedShelf>>(&bytes).ok())
         .unwrap_or_default()
 }
 
-pub fn save_visited_shelves(list: &[VisitedShelf]) {
-    let file = DATA_DIR.join("visited-shelves.json");
+pub fn save_visited_shelves(dir: &Path, list: &[VisitedShelf]) {
+    let file = dir.join("visited-shelves.json");
     let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
+    let _ = std::fs::create_dir_all(dir);
     if let Ok(bytes) = serde_json::to_vec_pretty(list)
         && std::fs::write(&tmp, bytes).is_ok()
     {
@@ -2909,7 +2909,7 @@ pub fn save_visited_shelves(list: &[VisitedShelf]) {
     }
 }
 
-pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
+pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, dir: Option<&Path>) {
     let clean = peer.trim();
     if clean.is_empty() {
         return;
@@ -2929,8 +2929,8 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
         },
     );
     list.truncate(24);
-    if persist_plaintext {
-        save_visited_shelves(list);
+    if let Some(dir) = dir {
+        save_visited_shelves(dir, list);
     }
 }
 

@@ -1226,10 +1226,14 @@ impl PearTube {
                         div()
                             .text_sm()
                             .text_color(rgb(DIM))
-                            .child(format!(
-                                "This Mac has {count} locally published item{} before switching to {target_label}. Choose how you would like to continue:",
-                                if count == 1 { "" } else { "s" }
-                            )),
+                            .child(if self.settings.link_pending {
+                                format!("The previous switch was interrupted. Choose whether to import local data into {target_label}.")
+                            } else {
+                                format!(
+                                    "This Mac has {count} locally published item{} before switching to {target_label}. Choose how you would like to continue:",
+                                    if count == 1 { "" } else { "s" }
+                                )
+                            }),
                     )
                     .child(
                         v_flex()

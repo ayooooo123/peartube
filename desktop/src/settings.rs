@@ -15,6 +15,22 @@ pub struct SourceSpec {
     pub alias: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AccountMigration {
+    Replace,
+    Import,
+    MergeWithoutUploads,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMigration {
+    pub choice: AccountMigration,
+    pub source: String,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -50,6 +66,8 @@ pub struct Settings {
     /// The engine may have replaced its identity, but the new settings are not committed yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_migration: Option<PendingMigration>,
     /// When true, the PiP mini-player stays docked/bound inside the main PearTube window instead of
     /// floating as a separate macOS window.
     #[serde(default)]
@@ -72,6 +90,7 @@ impl Default for Settings {
             seed_full_metadata: false,
             onboarding_completed: false,
             link_pending: false,
+            pending_migration: None,
             pip_bound_to_app: false,
         }
     }
@@ -87,16 +106,26 @@ impl Settings {
         !self.link_pending && (self.onboarding_completed || self.has_sources())
     }
 
+    /// A missing choice in an interrupted older install must ask again. The
+    /// catalog has already been closed, so its size says nothing about consent.
+    pub fn migration_for_link(&self, local_items: usize, target: &str) -> Option<AccountMigration> {
+        if self.link_pending {
+            let pending = self.pending_migration.as_ref()?;
+            pending.target.eq_ignore_ascii_case(target).then_some(pending.choice)
+        } else {
+            (local_items == 0).then_some(AccountMigration::MergeWithoutUploads)
+        }
+    }
+
     /// The worker can replace identity.json or vault.enc before start returns.
     /// On interruption, require an explicit link rather than opening the old
     /// tracker with whichever identity reached disk.
-    pub fn begin_account_switch(&mut self, vaulted: bool) -> Result<(), String> {
-        if self.is_onboarded() {
-            self.link_pending = true;
-            if let Err(err) = self.save_for_vault(vaulted) {
-                self.link_pending = false;
-                return Err(err);
-            }
+    pub fn begin_account_switch(&mut self, vaulted: bool, migration: PendingMigration) -> Result<(), String> {
+        let previous = (self.link_pending, self.pending_migration.replace(migration));
+        self.link_pending = true;
+        if let Err(err) = self.save_for_vault(vaulted) {
+            (self.link_pending, self.pending_migration) = previous;
+            return Err(err);
         }
         Ok(())
     }
@@ -123,6 +152,10 @@ impl Settings {
             stripped.meta_sources.clear();
             stripped.relay_through.clear();
             stripped.bootstrap.clear();
+            // Never reopen plaintext history on a cold retry of an encrypted account.
+            if let Some(pending) = stripped.pending_migration.as_mut() {
+                pending.source.clear();
+            }
             stripped
         } else {
             let mut clean = self.clone();
@@ -230,6 +263,18 @@ mod tests {
         restarted.tracker = "b".repeat(64);
         restarted.link_pending = false;
         assert!(restarted.is_onboarded());
+    }
+
+    #[test]
+    fn an_empty_catalog_after_restart_does_not_change_migration_consent() {
+        let mut settings = Settings { link_pending: true, ..Settings::default() };
+        assert_eq!(settings.migration_for_link(0, "b"), None, "ask again for legacy pending links");
+        for choice in [AccountMigration::Replace, AccountMigration::Import] {
+            settings.pending_migration = Some(PendingMigration { choice, source: "a".into(), target: "b".into() });
+            let restarted: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(restarted.migration_for_link(0, "b"), Some(choice));
+            assert_eq!(restarted.migration_for_link(0, "c"), None, "consent does not cover a different invite");
+        }
     }
 
     #[test]

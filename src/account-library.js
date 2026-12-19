@@ -92,7 +92,7 @@ export function planLibrarySet(set, localItems, remoteItems, tombstones, normali
     if (tomb && at <= tomb.ts) remove.push(id)
     else upload.push(id)
   }
-  const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
+  const byText = (a, b) => (a < b ? -1 : Number(a > b))
   put.sort((a, b) => byText(a.id, b.id))
   remove.sort(byText)
   upload.sort(byText)

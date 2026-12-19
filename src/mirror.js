@@ -1014,13 +1014,6 @@ export async function createMirrorHost({
   // One shared pacer for every replica worker: greedy backfill must leave seeders and this disk room for viewers.
   let replicateBytesPerMs = replicateMbps > 0 ? replicateMbps * 125 : 0
   let replicatePaceAt = 0
-  async function paceReplica(bytes) {
-    if (!replicateBytesPerMs || bytes <= 0) return
-    const now = Date.now()
-    const start = Math.max(now, replicatePaceAt)
-    replicatePaceAt = start + bytes / replicateBytesPerMs
-    if (start > now) await new Promise((resolve) => setTimeout(resolve, start - now))
-  }
 
   // Blocks of a slice this node stores, via Hypercore's public count().
   const countLocal = (core, offset, length) =>
@@ -1028,10 +1021,14 @@ export async function createMirrorHost({
       ? core.count(offset, Math.min(offset + length, core.length))
       : Promise.resolve(0)
 
-  // Backfill stands down while any connected relay reports it is serving viewers (`peartube/bulk-busy`).
-  const peersBusy = () => traffic.peersBusy()
-  async function waitWhilePeersBusy() {
-    while (!closed && peersBusy()) await new Promise((resolve) => setTimeout(resolve, 500))
+  // Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a source relay
+  // reports viewers over `peartube/bulk-busy`.
+  const viewersBusy = () => traffic.servingViewers() || traffic.peersBusy()
+  // Switching replication off ends a paused or pacing slice too, not only its in-flight ranges.
+  const replicaStopped = () => closed || !replicateEnabled
+  async function waitWhileViewersBusy() {
+    while (!replicaStopped() && viewersBusy())
+      await new Promise((resolve) => setTimeout(resolve, 500))
   }
 
   // Double-buffered 16 MiB linear windows stay sequential on spinning platters while the pacer spaces them out.
@@ -1050,14 +1047,36 @@ export async function createMirrorHost({
     const avgBlock = slice.blockLength > 0 ? Math.max(4096, slice.size / slice.blockLength) : 65536
     const winBlocks = Math.max(16, Math.min(256, Math.ceil((16 * 1024 * 1024) / avgBlock)))
     const cursor = slice.blockOffset
-    const openWin = async (start) => {
+    // Charge only when a window starts. Lookahead never owns a timer or reserves a future slot.
+    const openWin = async (start, speculative = false) => {
       if (start >= endBlock) return null
       const end = Math.min(endBlock, start + winBlocks)
-      const have = await countLocal(core, start, end - start)
-      await paceReplica((end - start - have) * avgBlock)
-      await waitWhilePeersBusy()
-      if (closed) return null
+      let missing
+      while (!replicaStopped()) {
+        // Playback can evict the idle session or fill the range while the worker waits.
+        if (core.closing || core.closed) core = await node.blobCore(slice.blobs)
+        missing = end - start - (await countLocal(core, start, end - start))
+        if (core.closing || core.closed) continue
+        if (!viewersBusy() && (!missing || !replicateBytesPerMs || replicatePaceAt <= Date.now()))
+          break
+        if (speculative) return null
+        do {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        } while (
+          !replicaStopped() &&
+          (viewersBusy() || (missing && replicateBytesPerMs && replicatePaceAt > Date.now()))
+        )
+      }
+      if (replicaStopped()) return null
+      const blockMs = replicateBytesPerMs ? avgBlock / replicateBytesPerMs : 0
+      const until = blockMs && missing ? Date.now() + missing * blockMs : 0
+      if (until) replicatePaceAt = until
       const handle = {
+        // The stall clock starts here at the earliest: a pacer wait is not the source's silence.
+        openedAt: Date.now(),
+        blockMs,
+        until,
+        missing,
         start,
         end,
         range: core.download({ start, end, linear: true }),
@@ -1066,7 +1085,8 @@ export async function createMirrorHost({
       }
       activeReplicaRanges.add(handle.range)
       handle.range.done().then(
-        () => {
+        (completed) => {
+          handle.cancelled = completed === false
           handle.done = true
         },
         (err) => {
@@ -1076,33 +1096,45 @@ export async function createMirrorHost({
       )
       return handle
     }
-    const closeWin = (h) => {
+    const closeWin = async (h) => {
       if (!h) return
       activeReplicaRanges.delete(h.range)
       h.range.destroy()
+      // Refund only this window's untransferred blocks, never another worker's newer charge.
+      if (
+        h.until > Date.now() &&
+        h.until === replicatePaceAt &&
+        (!h.done || h.cancelled || h.err)
+      ) {
+        const left = h.end - h.start - (await countLocal(core, h.start, h.end - h.start))
+        if (h.until === replicatePaceAt) replicatePaceAt -= Math.min(left, h.missing) * h.blockMs
+      }
     }
-    await waitWhilePeersBusy()
+    const openNext = (h) =>
+      h && (!replicateBytesPerMs || replicatePaceAt <= Date.now()) ? openWin(h.end, true) : null
+    await waitWhileViewersBusy()
     let cur = await openWin(cursor)
-    let next = cur && cur.end < endBlock ? await openWin(cur.end) : null
+    let next = null
     let lastProgressAt = Date.now()
     try {
-      while (cur && !closed) {
-        while (!cur.done && !closed) {
+      next = await openNext(cur)
+      while (cur && !replicaStopped()) {
+        while (!cur.done && !replicaStopped()) {
           await new Promise((resolve) => setTimeout(resolve, 250))
-          if (peersBusy()) {
-            // Drop the windows so no requests sit queued at the seeder, then pick up from this window's start.
+          if (viewersBusy()) {
+            // Cancel both windows now so no requests sit queued at the seeder, then pick up from this window's start.
             const resumeAt = cur.start
-            closeWin(cur)
-            closeWin(next)
+            await Promise.all([closeWin(cur), closeWin(next)])
             cur = next = null
-            await waitWhilePeersBusy()
-            if (closed) return { ok: false, reason: 'closed' }
-            lastProgressAt = Date.now()
+            await waitWhileViewersBusy()
+            if (replicaStopped()) return { ok: false, reason: 'closed' }
             cur = await openWin(resumeAt)
-            next = cur && cur.end < endBlock ? await openWin(cur.end) : null
             if (!cur) return { ok: false, reason: 'closed' }
+            lastProgressAt = Math.max(lastProgressAt, cur.openedAt)
+            next = await openNext(cur)
             continue
           }
+          if (!next && cur.end < endBlock) next = await openNext(cur)
           const nowHave = await countHave()
           if (nowHave > lastHave) {
             lastHave = nowHave
@@ -1118,21 +1150,24 @@ export async function createMirrorHost({
             if (quietMs >= REPLICA_LOOKUP_AFTER_MS) onQuiet?.()
           }
         }
-        if (cur.err || closed) return { ok: false, reason: closed ? 'closed' : 'error' }
+        if (replicaStopped()) return { ok: false, reason: 'closed' }
+        if (cur.err) return { ok: false, reason: 'error' }
         const nowHave = await countHave()
         if (nowHave > lastHave) {
           lastHave = nowHave
           lastProgressAt = Date.now()
           onProgress?.(nowHave)
         }
-        closeWin(cur)
-        cur = next
-        next = cur && cur.end < endBlock ? await openWin(cur.end) : null
+        const start = cur.end
+        await closeWin(cur)
+        cur = next || (await openWin(start))
+        next = null
+        if (cur) lastProgressAt = Math.max(lastProgressAt, cur.openedAt)
+        next = await openNext(cur)
       }
       return { ok: (await countHave()) >= slice.blockLength, bytes: slice.size }
     } finally {
-      closeWin(cur)
-      closeWin(next)
+      await Promise.all([closeWin(cur), closeWin(next)])
     }
   }
 
@@ -1334,7 +1369,9 @@ export async function createMirrorHost({
             },
             lookUp
           )
-          const afterHave = await countLocal(core, s.blockOffset, s.blockLength)
+          const afterHave = res.ok
+            ? s.blockLength
+            : await countLocal(core, s.blockOffset, s.blockLength)
           let afterBytes = 0
           if (afterHave >= s.blockLength) afterBytes = s.size
           else if (afterHave > 0) {
@@ -1426,7 +1463,7 @@ export async function createMirrorHost({
       replicating,
       minFreeBytes: replicateMinFreeBytes,
       freeDiskBytes: freeDiskBytes(),
-      waitingForViewers: peersBusy(),
+      waitingForViewers: viewersBusy(),
       ...repState
     })
   })
@@ -1505,9 +1542,7 @@ export async function createMirrorHost({
           held.add(key)
           if (mediaChecked.has(key)) continue
           if (loopBackoff.backoff()) await loopBackoff.wait()
-          await new Promise((resolve) =>
-            setTimeout(resolve, traffic.info().servingViewers ? 5000 : 500)
-          )
+          await new Promise((resolve) => setTimeout(resolve, traffic.servingViewers() ? 5000 : 500))
           if (closed || !mediaCheckEnabled) {
             whole = false
             break

@@ -106,6 +106,9 @@ export function createBlobRangeServer(store, opts = {}) {
   const busySockets = new Set()
   const activeStreams = new Set()
   const progress = new Map() // hex -> farthest byte read
+  // Playback responses (not probes): an open one holds its viewer until it closes, and each byte sent keeps them fresh.
+  let openViewers = 0
+  let viewerByteAt = 0
   let listeningPromise = null
   let closingPromise = null
   let suspended = false
@@ -118,6 +121,10 @@ export function createBlobRangeServer(store, opts = {}) {
     connections,
     get activeStreams() {
       return activeStreams.size
+    },
+    // Someone is watching: a playback response is open, or one sent its last byte within `holdMs`.
+    viewing(holdMs) {
+      return openViewers > 0 || Date.now() - viewerByteAt < holdMs
     },
     // Hexes currently serving a Range: the cache ceiling must never evict
     // one, or a playing film would be truncated mid-request.
@@ -245,6 +252,16 @@ export function createBlobRangeServer(store, opts = {}) {
       res.statusCode = 404
       res.end()
       return
+    }
+    if (req.method === 'GET' && !info.probe) {
+      openViewers++
+      let open = true
+      const release = () => {
+        if (open) openViewers--
+        open = false
+      }
+      res.once('finish', release)
+      res.once('close', release)
     }
     serveBlob(info, req, res).catch(() => {
       if (!res.destroyed) res.destroy()
@@ -452,7 +469,10 @@ export function createBlobRangeServer(store, opts = {}) {
       served += chunk.byteLength
       // Where the viewer's playhead is: the ceiling keeps a window around this
       // and trims behind it when one film alone exceeds the budget.
-      if (!info.probe) progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+      if (!info.probe) {
+        progress.set(hex, Math.max(progress.get(hex) || 0, start + served))
+        viewerByteAt = Date.now()
+      }
       advanceWindow()
       if (!res.write(chunk)) rs.pause()
     })

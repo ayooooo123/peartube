@@ -29,7 +29,7 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
   let turnConns = []
   const rawWritten = (conn) => conn.rawBytesWritten || conn.rawStream?.bytesTransmitted || 0
   // Viewing: more than 1 Mbps going to non-bulk peers, held 3 s. Each relay tells its peers over `peartube/bulk-busy`;
-  // p2p-replicate stops its backfill while any connected peer is busy (peersBusy()).
+  // p2p-replicate stops its backfill while this relay is viewing or any connected source peer is busy (peersBusy()).
   const VIEWER_BYTES_PER_TICK = (1 * 125_000) / 4
   const VIEWER_HOLD_MS = 3000
   const viewerSent = new WeakMap() // non-bulk conn -> raw bytes written at the last tick
@@ -201,14 +201,17 @@ export function createTrafficGate({ node, uploadMbps = 0 }) {
   if (!node.privateRouting) {
     detachConnections = node.onConnection(attachConnection)
     for (const conn of node.peerConnections()) attachConnection(conn)
-    tickTimer = setInterval(tick, TICK_MS)
-    tickTimer.unref?.()
   }
+  // Private routing opens no busy channel, but its viewers still hold this relay's backfill.
+  tickTimer = setInterval(tick, TICK_MS)
+  tickTimer.unref?.()
 
   return {
     markBulk,
     unmarkBulk,
     peersBusy,
+    // This relay served a viewer (peer or HTTP) within the last 3 s.
+    servingViewers: () => viewing,
     info: () => ({
       bulkUploadMbps: uploadMbps,
       bulkPeers: bulkConns.size,

@@ -570,20 +570,32 @@ export function createApi(state) {
       const n = requireNode(node)
       if (req.method === 'GET' && path === '/v1/account/status') return n.accountSyncStatus()
       if (req.method === 'GET' && path === '/v1/account/state') return n.accountState()
+      // Read the body before joining the lifecycle queue. A restore may already
+      // have replaced the node by the time this request reaches the front.
+      const libraryRequest = (run) => {
+        const channel = url.searchParams.get('libraryChannel')
+        if (channel === null) return run(n)
+        const checked = () => {
+          if (!channel || state.node !== n || n.status().channel !== channel)
+            throw Object.assign(new Error('Library channel changed'), { status: 409 })
+          return run(n)
+        }
+        return state.withLibraryChannel ? state.withLibraryChannel(checked) : checked()
+      }
       // The page's own library state (Liked Songs) against the account's: what to add, drop and upload.
       if (req.method === 'POST' && path === '/v1/account/merge-plan') {
         const { localSnapshot } = await body(req)
-        return n.accountMergePlan(localSnapshot || {})
+        return libraryRequest((active) => active.accountMergePlan(localSnapshot || {}))
       }
       if (req.method === 'PUT' && path === '/v1/account/item') {
         const { key, value } = await body(req)
-        const res = await n.accountPut(key, value)
+        const res = await libraryRequest((active) => active.accountPut(key, value))
         srv.notify('update')
         return res
       }
       if (req.method === 'DELETE' && path === '/v1/account/item') {
         const key = url.searchParams.get('key') || (await body(req)).key
-        const res = await n.accountDelete(key)
+        const res = await libraryRequest((active) => active.accountDelete(key))
         srv.notify('update')
         return res
       }

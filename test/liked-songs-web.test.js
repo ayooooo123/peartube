@@ -4,6 +4,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { createApi } from '../src/http.js'
+import { page as html } from '../src/ui.js'
 
 const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
 
@@ -15,6 +17,28 @@ async function load(path, what) {
   return import(url.href)
 }
 async function rules() {
+  // Exercise the page itself before asking for modules or fixtures absent on older releases.
+  const helpers = html.slice(
+    html.indexOf('const ACCENT_BASE'),
+    html.indexOf('function mergeAlbums')
+  )
+  const identity = html.slice(
+    html.indexOf('function canonicalSongId'),
+    html.indexOf('function isLiked')
+  )
+  const legacy = html.slice(
+    html.indexOf('function stripFeat'),
+    html.indexOf('function canonicalSongId')
+  )
+  const actual = vm.runInNewContext(
+    (helpers
+      ? helpers + legacy
+      : html.slice(html.indexOf('function fold('), html.indexOf('function mergeAlbums'))) +
+      identity +
+      '\ncanonicalSongId({key:"local"}, null)',
+    { trackName: () => 'Dawn' }
+  )
+  assert.equal(actual, 'key:local', 'an artistless local song has its entry key on every device')
   R ??= {
     library: await load(
       '../src/account-library.js',
@@ -44,6 +68,7 @@ function account(clock) {
   const held = []
   const state = { failDeletes: 0, holdDeletes: false }
   async function api(url, opts = {}) {
+    url = url.replace(/[?&]libraryChannel=[^&]*/, '')
     if (url === '/v1/account/merge-plan') {
       const local = opts.body.localSnapshot.likedSongs
       const plan = {
@@ -85,15 +110,22 @@ function account(clock) {
 }
 
 // One load of the page. `storage` is its localStorage, kept across loads.
-function page(storage, acct, clock) {
+function page(storage, acct, clock, channel = 'aaaa') {
+  const elements = { recoverForm: {}, recoverInput: {} }
   const ctx = {
+    $: (id) => elements[id],
+    act: (_, fn) => fn(),
+    say() {},
+    refresh() {
+      ctx.S.status = ctx.S.identity
+    },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v))
     },
     api: acct.api,
     Date: { now: () => clock.now },
-    S: { settings: {}, entries: [], vault: null },
+    S: { settings: {}, entries: [], vault: null, status: { channel } },
     needsToken: false,
     tab: 'home',
     document: { querySelectorAll: () => [] },
@@ -110,10 +142,15 @@ function page(storage, acct, clock) {
   const code = [
     slice('const LIKED_KEY', 'function likedTrackPairs'),
     slice('function syncLikedUi', 'function heartBtn'),
+    slice("$('recoverForm').onsubmit", 'function hexToBytes'),
     '({ likedMap, toggleLiked, syncLikedWithAccount, scan(entries) { S.entries = entries; if (typeof migrateLegacyLiked === "function") migrateLegacyLiked() } })'
   ].join('\n')
   const p = vm.runInNewContext(code, ctx)
   return {
+    async restore(channel) {
+      elements.recoverInput.value = channel
+      await elements.recoverForm.onsubmit({ preventDefault() {} })
+    },
     toggle: (e) => p.toggleLiked(e, null, null),
     scan: p.scan,
     liked: () => Array.from(p.likedMap.keys()).sort(),
@@ -136,6 +173,135 @@ async function setup() {
   const storage = new Map()
   return { clock, acct, storage, load: () => page(storage, acct, clock) }
 }
+
+test('channel restore isolates a held merge, a pending unlike, and the previous library across reloads', async () => {
+  const { clock, storage, acct: a } = await setup()
+  const b = account(clock)
+  let current = a
+  const relay = {
+    api(url, opts) {
+      if (url === '/v1/identity/recover') {
+        const channel = opts.body.mnemonic
+        current = channel === 'aaaa' ? a : b
+        return { channel }
+      }
+      return current.api(url, opts)
+    }
+  }
+  const p = page(storage, relay, clock)
+  p.toggle(DAWN)
+  p.toggle(DUSK)
+  await flush()
+  a.state.failDeletes = 3
+  p.toggle(DAWN)
+  await flush()
+  a.state.holdMerge = true
+  a.records.set('key:late', { id: 'key:late', title: 'Late', likedAt: clock.now })
+  const merging = p.sync()
+  await flush()
+  await p.restore('bbbb')
+  a.release()
+  await merging
+  assert.deepEqual(p.liked(), [])
+  await p.sync()
+  const restarted = page(storage, relay, clock, 'bbbb')
+  await restarted.sync()
+  assert.deepEqual(restarted.liked(), [])
+  assert.deepEqual(b.ids(), [])
+  a.state.failDeletes = 0
+  a.state.holdMerge = false
+  await restarted.restore('aaaa')
+  assert.deepEqual(restarted.liked(), ['sig:test band|dusk'])
+  await restarted.sync()
+  assert.deepEqual(a.ids(), ['key:late', 'sig:test band|dusk'])
+  assert.deepEqual(b.ids(), [])
+})
+
+test('an old in-flight delete cannot drain its queued successor into the restored channel', async () => {
+  const { clock, storage, acct: a } = await setup()
+  const b = account(clock)
+  let current = a
+  const p = page(
+    storage,
+    {
+      api(url, opts) {
+        if (url === '/v1/identity/recover') {
+          current = b
+          return { channel: 'bbbb' }
+        }
+        return current.api(url, opts)
+      }
+    },
+    clock
+  )
+  p.toggle(DAWN)
+  await flush()
+  a.state.holdDeletes = true
+  p.toggle(DAWN)
+  p.toggle(DUSK)
+  await p.restore('bbbb')
+  a.release()
+  await flush()
+  assert.deepEqual(b.ids(), [])
+  assert.deepEqual(p.liked(), [])
+  a.state.holdDeletes = false
+  const restored = page(storage, a, clock)
+  await restored.sync()
+  assert.deepEqual(a.ids(), ['sig:test band|dusk'])
+  assert.deepEqual(restored.liked(), a.ids())
+})
+
+test('after HTTP restore, stale like and follow requests cannot touch the replacement channel', async (t) => {
+  let channel = 'aaaa'
+  const writes = []
+  const state = {
+    node: {
+      status: () => ({ channel }),
+      accountPut: (key) => {
+        writes.push(key)
+        return {}
+      },
+      accountDelete: (key) => {
+        writes.push(key)
+        return {}
+      },
+      accountMergePlan: () => {
+        writes.push('merge')
+        return {}
+      }
+    },
+    recoverMnemonic(next) {
+      channel = next
+      return { channel }
+    }
+  }
+  const server = createApi(state)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const request = async (path, method, value) =>
+    (
+      await fetch(`http://127.0.0.1:${server.address().port}/v1/` + path, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(value)
+      })
+    ).status
+  assert.equal(await request('identity/recover', 'POST', { mnemonic: 'bbbb' }), 200)
+  for (const key of ['like:key:dawn', 'artist:band']) {
+    assert.equal(await request('account/item?libraryChannel=aaaa', 'PUT', { key, value: {} }), 409)
+    assert.equal(await request('account/item?libraryChannel=aaaa', 'DELETE', { key }), 409)
+  }
+  assert.equal(
+    await request('account/merge-plan?libraryChannel=aaaa', 'POST', { localSnapshot: {} }),
+    409
+  )
+  assert.deepEqual(writes, [])
+  assert.equal(
+    await request('account/item?libraryChannel=bbbb', 'PUT', { key: 'artist:new', value: {} }),
+    200
+  )
+  assert.deepEqual(writes, ['artist:new'])
+})
 
 test('legacy title alone never identifies a track; a stored entry key does', async () => {
   const { storage, acct, load } = await setup()

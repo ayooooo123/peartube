@@ -7334,16 +7334,16 @@ function startClipQueue (e, startAt) {
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, savedOnly, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
   if (!nextItems.length) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, savedOnly, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
-function play (e, at, fromQueue = false) {
+function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
@@ -7368,7 +7368,7 @@ function play (e, at, fromQueue = false) {
       if (startClipQueue(e, at)) return
     }
   }
-  openPlayer(e, at == null ? resumeAtFor(e) : at)
+  openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
 }
 function downloadHref (e, nameOverride) {
   if (!e || !e.streamUrl) return ''
@@ -7478,7 +7478,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
       !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
-      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo(videoEntry(e, e.title || text, text)) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
@@ -8804,16 +8804,16 @@ async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = save
   if (!e) return
   if (!fromQueue) primeAudioGesture()
   if (savedOnly) {
-    const current = S.entries.find(x => x.key === e.key)
-    if (!current || !heldBytes(current)) return toast('This file is no longer saved here.')
-    return play(current, at, fromQueue)
+    const current = fromQueue ? e : heldVideoEntry(e)
+    if (!current) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue, true)
   }
-  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue)
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at, fromQueue)
+  return play(e, at, fromQueue, false)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -8875,7 +8875,7 @@ function renderTitlePage (box, t) {
         ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
         : null,
       srcTarget
         ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
@@ -10815,6 +10815,15 @@ function renderCatalogItemRow (item) {
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+// The same file can appear twice, once from Saved here and once from Find.
+// Keep the choice on the occurrence, not the file or the current page.
+function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
+  return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
+}
+function heldVideoEntry (entry) {
+  return S.entries.find(e => e.key === entry.key && heldBytes(e) > 0 && playable(e))
+}
+
 let videoQueue = []
 let videoQueueIdx = -1
 let videoQueueShuffle = false
@@ -10889,12 +10898,14 @@ function prewarmNextVideo () {
 async function playVideoQueueAt (idx, at = null) {
   cancelVideoAutoAdvance()
   if (idx < 0 || idx >= videoQueue.length) return
-  videoQueueIdx = idx
   const q = videoQueue[idx]
+  const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
+  videoQueueIdx = idx
   updateVideoQueueControls()
   prewarmNextVideo()
-  if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true, Boolean(q.savedOnly))
+  if (q.kind === 'entry' && entry) {
+    await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -10949,14 +10960,7 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     seenEp.add(epKey)
     deduped.push(i)
   }
-  const ordered = deduped.map(i => ({
-    kind: 'entry',
-    entry: i.e,
-    savedOnly: savedWatchView(),
-    title: t.title + ' · ' + epCode(i),
-    sub: epWords(i),
-    id: i.e.id
-  }))
+  const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
   if (doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
@@ -11013,7 +11017,7 @@ function enqueueVideo (item, playNext = false) {
   if (!item) return
   if (!player || videoQueueIdx < 0 || !videoQueue.length) {
     if (player && playerEntry) {
-      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueue = [videoEntry(playerEntry, playerEntry.title, 'Now playing', player.savedOnly), item]
       videoQueueIdx = 0
       updateVideoQueueControls()
       prewarmNextVideo()
@@ -13579,7 +13583,7 @@ function prewarmEntry (e) {
   } catch (err) { void err }
 }
 
-function openPlayer (entry, at = 0) {
+function openPlayer (entry, at = 0, savedOnly = false) {
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
@@ -13749,6 +13753,7 @@ function openPlayer (entry, at = 0) {
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
+    savedOnly,
     startAt: initialAt,
     streamUrl,
     worker,

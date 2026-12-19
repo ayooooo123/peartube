@@ -240,13 +240,16 @@ async function launchBrowser() {
 }
 
 async function withLibrary(results, run, resolved = results[0]) {
+  const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
-    if (path === '/v1/external/play')
+    if (path === '/v1/external/play') {
+      externalPlays.push(path)
       return res.end(JSON.stringify({ mode: 'peartube', entry: resolved }))
+    }
     res.end(
       path === '/'
         ? page
@@ -257,11 +260,79 @@ async function withLibrary(results, run, resolved = results[0]) {
   let browser
   try {
     browser = await launchBrowser()
-    await run(browser, `http://127.0.0.1:${server.address().port}/`)
+    await run(browser, `http://127.0.0.1:${server.address().port}/`, externalPlays)
   } finally {
     await browser?.close()
     server.close()
   }
+}
+
+for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
+  test(`Saved movie manual queue: ${action}`, async () => {
+    const results = ['seeded', 'partial'].map((key, i) => ({
+      key,
+      id: 'imdb:tt0133093',
+      title: 'Versions',
+      streamUrl: '/video/' + key,
+      size: i ? 1080 : 4096,
+      cachedBytes: i ? 50 : 0,
+      seeders: i ? 0 : 5,
+      sha256: String(i).repeat(64)
+    }))
+    if (action === 'Queue')
+      results.push({
+        ...results[1],
+        key: 'other',
+        size: 800,
+        streamUrl: '/video/other',
+        sha256: '2'.repeat(64)
+      })
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+      await send('Page.navigate', { url: base + '#watch' })
+      await waitFor(`document.querySelector('#watchHero a') && S.settings`, 'movie')
+      await evaluate(`loadExternalConfig()`)
+      assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+      await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+      const button = (name) =>
+        `[...document.querySelectorAll('#detailBody button')].find(b => b.textContent === '${name}')`
+      await waitFor(button(action === 'Queue' ? 'Queue' : 'Add to queue'), 'movie queue button')
+      const first = action === 'mixed' || action === 'evicted' ? 'Play' : action
+      await evaluate(
+        `${first === 'Play' ? "document.querySelector('#detailBody [data-play]')" : button(first)}.click()`
+      )
+      await waitFor('playerEntry', 'initial movie')
+      assert.equal(await evaluate('playerEntry.streamUrl'), '/video/partial')
+      assert.equal(externalPlays.length, 0)
+      if (first !== 'Play') return
+      await evaluate(`$('pMiniBtn').click(); location.hash = '#search/Versions'`)
+      await waitFor(`tab === 'search' && document.querySelector('#findLib [data-tile]')`, 'Find')
+      await evaluate(`document.querySelector('#findLib [data-tile]').click()`)
+      await waitFor(
+        `tab === 'title' && document.querySelectorAll('#detailBody .row-item').length === 2`,
+        'regular detail'
+      )
+      await evaluate(
+        `[...document.querySelectorAll('#detailBody button')].filter(b => b.textContent === 'Queue').at(-1).click()`
+      )
+      assert.deepEqual(await evaluate('videoQueue.map(q => q.entry.key)'), ['partial', 'partial'])
+      await evaluate(`$('pNextBtn').click()`)
+      await waitFor(`playerEntry.key === 'seeded'`, 'regular entry uses resolver')
+      assert.equal(externalPlays.length, 1)
+      await evaluate(`$('pMiniBtn').click()`)
+      if (action === 'evicted') {
+        results[1].cachedBytes = 0
+        await evaluate('refresh()')
+        await waitFor(`S.entries.find(e => e.key === 'partial').cachedBytes === 0`, 'eviction')
+      }
+      await evaluate('playVideoQueueAt(0)')
+      assert.equal(
+        await evaluate('playerEntry.streamUrl'),
+        action === 'evicted' ? '/video/seeded' : '/video/partial'
+      )
+      assert.equal(externalPlays.length, 1)
+      assert.equal(await evaluate('videoQueueIdx'), action === 'evicted' ? 1 : 0)
+    })
+  })
 }
 
 for (const scenario of ['regular', 'reload', 'back', 'eviction']) {

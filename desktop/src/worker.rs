@@ -1108,9 +1108,11 @@ pub struct CastPlayTarget {
 impl Worker {
     pub(crate) fn spawn() -> Result<Worker, String> {
         // Before the engine opens its store: an update to this version that has not confirmed
-        // yet can no longer be rolled back onto the previous version, and a bundle swapped in
-        // for another version does not open it.
-        crate::update::opening_store(&DATA_DIR)
+        // yet can no longer be rolled back onto the previous version, and a bundle that runs
+        // another version than its update names does not open it: the app shows the error.
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .and_then(|exe| crate::update::opening_store(&DATA_DIR, &exe))
             .map_err(|err| format!("checking the update before the store opens ({:?})", err.kind()))?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

@@ -118,10 +118,12 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
-    // Before anything opens the engine's store: a bundle that an update swapped in for another
-    // version quits, and the update helper puts the previous version back.
+    // Before anything opens the engine's store: while the update helper runs, a bundle that it
+    // swapped in for another version quits, and the helper puts the previous version back.
     if let Some(dir) = app_data_dir()
-        && let Err(err) = peartube::update::check_installed(&dir)
+        && let Err(err) = std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .and_then(|exe| peartube::update::check_installed(&dir, &exe))
     {
         eprintln!("peartube: not starting: the update this app restarted into ({:?})", err.kind());
         return;

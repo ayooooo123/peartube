@@ -68,6 +68,8 @@ test(
       [data, 'trackers/list.json', 'trackers'],
       [data, 'cast/devices.json', 'cast'],
       [data, 'pear-runtime/update.log', 'earlier'],
+      [caches, 'settings.json', 'cached settings'],
+      [caches, 'trackers/list.json', 'cached trackers'],
       [caches, 'node/identity.json', 'cached identity'],
       [caches, 'node/db/CURRENT', 'engine store'],
       [caches, 'cast/state.json', 'cast state'],

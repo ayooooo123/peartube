@@ -10006,28 +10006,25 @@ async fn follow_updates(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
         .background_executor()
         .spawn(async move {
             let confirmed = update::confirm(data_dir)?;
-            let status = update::start(data_dir, store_dir)?;
-            std::io::Result::Ok((confirmed, status))
+            std::io::Result::Ok((confirmed, update::start(data_dir, store_dir)))
         })
         .await;
     let (confirmed, status) = match started {
-        Ok(started) => started,
-        Err(err) => {
-            // The error's kind only: its text may hold paths.
-            log_update(data_dir, &format!("the updater did not start: {:?}", err.kind()));
-            let _ = this.update(cx, |this, cx| {
-                this.update_state = update::State::Failed;
-                cx.notify();
-            });
-            return;
-        }
+        Ok((confirmed, status)) => (confirmed, status),
+        Err(err) => (None, Err(err)),
     };
-    if let Some(kept) = confirmed.filter(|apply| apply.kept) {
+    if let Err(err) = &status {
+        // The error's kind only: its text may hold paths.
+        log_update(data_dir, &format!("the updater did not start: {:?}", err.kind()));
+    }
+    let shown = update::State::at_start(confirmed, status.is_ok());
+    if shown != update::State::Idle {
         let _ = this.update(cx, |this, cx| {
-            this.update_state = update::State::NotUndone { version: kept.version };
+            this.update_state = shown;
             cx.notify();
         });
     }
+    let Ok(status) = status else { return };
     let mut events = match status {
         update::Status::Off => return,
         update::Status::Running { events } => events,

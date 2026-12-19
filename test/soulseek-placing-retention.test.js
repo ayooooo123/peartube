@@ -21,7 +21,7 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { createSoulseekPlugin, listPlaced, moveIntoPlace } from '../src/providers/soulseek.js'
+import { createSoulseekPlugin, moveIntoPlace } from '../src/providers/soulseek.js'
 import { MIRRORED_LIST, freePath } from '../src/providers/staging.js'
 
 // `A (2).flac` to `A (<last>).flac`: the numbered names that `freePath` gives after `A.flac`.
@@ -1084,7 +1084,7 @@ test('the job-list trim keeps a job whose files are not placed yet, and still re
 })
 
 test('a move between file systems copies through its own temp folder and never replaces a file', async (t) => {
-  const { moveIntoPlace } = await import('../src/providers/soulseek.js')
+  const { moveIntoPlace, listPlaced } = await import('../src/providers/soulseek.js')
   assert.equal(typeof moveIntoPlace, 'function', 'the plugin exports the move that it uses')
   const root = mkdtempSync(join(tmpdir(), 'pt-slsk-move-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

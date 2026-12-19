@@ -89,14 +89,22 @@ fn app_metadata(root: &Path) {
 /// pear-runtime-updater follows nothing else. Without one the app has no updater.
 fn check_upgrade_link(root: &Path) {
     println!("cargo:rerun-if-env-changed=PEARTUBE_UPGRADE_LINK");
-    let Some(link) = env::var_os("PEARTUBE_UPGRADE_LINK").filter(|link| !link.is_empty()) else {
+    if env::var_os("PEARTUBE_UPGRADE_LINK").is_none_or(|link| link.is_empty()) {
         return;
-    };
-    run(Command::new("node")
-        .arg("-e")
-        .arg("if (!require('pear-link').parse(process.argv[1]).drive.key) throw new Error('PEARTUBE_UPGRADE_LINK names no drive')")
-        .arg(link)
-        .current_dir(root));
+    }
+    println!("cargo:rerun-if-changed={}", root.join("desktop/check-upgrade-link.mjs").display());
+    // The child inherits the link and prints nothing; neither it nor a path reaches the log.
+    let status = Command::new("node")
+        .arg(root.join("desktop/check-upgrade-link.mjs"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(_) => panic!("PEARTUBE_UPGRADE_LINK names no Pear drive"),
+        Err(err) => panic!("could not run node to check PEARTUBE_UPGRADE_LINK: {}", err.kind()),
+    }
 }
 
 /// Generates Rust codecs and HRPC client/server bindings from `spec/ipc-*`.

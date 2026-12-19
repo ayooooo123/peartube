@@ -472,7 +472,15 @@ for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
   })
 }
 
-for (const action of ['manual', 'automatic', 'reverse', 'unavailable']) {
+for (const action of [
+  'manual',
+  'automatic',
+  'reverse',
+  'unavailable',
+  'direct forward',
+  'direct backward',
+  'direct available'
+]) {
   test(`Saved episode traversal: ${action}`, async () => {
     const results = ['first', 'middle', 'last'].map((key, i) => ({
       key,
@@ -492,16 +500,42 @@ for (const action of ['manual', 'automatic', 'reverse', 'unavailable']) {
         `$('watchSaved').click(); document.querySelector('#watchHero .primary').click()`
       )
       await waitFor(`playerEntry && videoQueue.length === 3`, 'episode queue')
-      if (action === 'reverse') await evaluate('playVideoQueueAt(2)')
+      if (action === 'reverse' || action === 'direct backward')
+        await evaluate('playVideoQueueAt(2)')
       await evaluate(`$('pMiniBtn').click()`)
       results[1].cachedBytes = 0
       if (action === 'unavailable') results[2].cachedBytes = 0
       await evaluate('refresh()')
       await waitFor('S.entries[1].cachedBytes === 0', 'middle evicted')
+      if (action.startsWith('direct')) {
+        const available = action === 'direct available'
+        const index = action === 'direct forward' ? 0 : 2
+        if (!available) {
+          await evaluate('playVideoQueueAt(1)')
+          assert.equal(await evaluate('videoQueueIdx'), index)
+          await evaluate('dismissToast()')
+        }
+        const samePlayer = await evaluate(`(async () => {
+          $('pMiniRestore').click()
+          const before = player
+          $('pQueueBtn').click()
+          $('videoQueueList').children[${available ? 2 : 1}].querySelector('.primary').click()
+          await overlayBacking
+          return player === before
+        })()`)
+        assert.equal(await evaluate('videoQueueIdx'), index)
+        assert.equal(await evaluate('playerEntry.streamUrl'), results[index].streamUrl)
+        assert.equal(externalPlays.length, 0)
+        if (!available) {
+          assert.equal(samePlayer, true)
+          assert.match(await evaluate(`$('toast').textContent`), /no longer saved here/)
+        }
+        return
+      }
       if (action === 'automatic') {
         await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
         await waitFor('!videoAutoTimer', 'countdown complete')
-      } else if (action === 'reverse') await evaluate('playVideoQueueAt(1)')
+      } else if (action === 'reverse') await evaluate('playNextQueuedVideo(-1)')
       else await evaluate(`$('pNextBtn').click()`)
       const expected = action === 'reverse' || action === 'unavailable' ? 0 : 2
       assert.equal(await evaluate('videoQueueIdx'), expected)

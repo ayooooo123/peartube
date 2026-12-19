@@ -10959,13 +10959,9 @@ function prewarmNextVideo () {
 async function playVideoQueueAt (idx, at = null) {
   cancelVideoAutoAdvance()
   if (idx < 0 || idx >= videoQueue.length) return
-  idx = availableVideoIndex(idx, idx < videoQueueIdx ? -1 : 1)
-  if (idx < 0) {
-    updateVideoQueueControls()
-    return toast('This file is no longer saved here.')
-  }
   const q = videoQueue[idx]
   const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   videoQueueIdx = idx
   updateVideoQueueControls()
   prewarmNextVideo()
@@ -11099,10 +11095,11 @@ function enqueueVideo (item, playNext = false) {
   toast((playNext ? 'Playing next: ' : 'Queued: ') + (item.title || item.id))
 }
 
-function playNextQueuedVideo () {
-  if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-    playVideoQueueAt(videoQueueIdx + 1, 0)
-  }
+function playNextQueuedVideo (step = 1) {
+  if (videoQueueIdx < 0 || (step !== 1 && step !== -1)) return
+  const idx = availableVideoIndex(videoQueueIdx + step, step)
+  if (idx < 0) return updateVideoQueueControls()
+  return playVideoQueueAt(idx, 0)
 }
 
 function shuffleUpcomingVideos () {
@@ -11129,7 +11126,11 @@ function renderVideoQueueDialog () {
         h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
         h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
       h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); playVideoQueueAt(i, 0) } }, 'Play') : null,
+        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
+          // Finish popping the dialog before replacing the player's history entry.
+          await closeOverlay('ui')
+          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
+        } }, 'Play') : null,
         !isNow ? h('button', { class: 'btn quiet', onclick: () => {
           videoQueue.splice(i, 1)
           if (i < videoQueueIdx) videoQueueIdx -= 1

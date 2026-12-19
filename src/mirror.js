@@ -292,6 +292,7 @@ export async function createMirrorHost({
     logger.error('mirror watch ledger load failed:', err?.message || err)
   }
   let closed = null // The close promise, set before the first plugin stops.
+  let startupScansDone = false
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
   let othersStopped = null // What a close() call made in that part gets.
   const closeCallers = new Set() // The plugins that made such a call.
@@ -2092,6 +2093,7 @@ export async function createMirrorHost({
       return null
     },
     wakeProviderJobs() {
+      if (!startupScansDone || closed) return 0
       let count = 0
       for (const [name, p] of plugins) {
         count += Number(p.wakeJobs?.(ctxFor(name))) || 0
@@ -2103,8 +2105,6 @@ export async function createMirrorHost({
   // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
   // backfill or a first folder import can take minutes.
   onstarting?.(host)
-  // Jobs that the last close interrupted run again now, not after that work.
-  if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
   if (mirrorChannel && !closed) {
     const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
     if (writable) await run('channel-backfill').catch(() => {})
@@ -2135,6 +2135,10 @@ export async function createMirrorHost({
   ) {
     await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
   }
+  // A resumed download can finish before the initial scan releases the folder. Don't spend its
+  // ordinary import timeout waiting for startup; the queued jobs were already visible above.
+  startupScansDone = true
+  if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
   if (configuredFeeds.length && !closed) {
     run('feed-mirror').catch(() => {})
   }

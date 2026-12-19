@@ -214,6 +214,71 @@ for (const kind of kinds) {
   )
 }
 
+for (const shutdown of [false, true]) {
+  test(`Soulseek: a long startup scan ${shutdown ? 'can shut down without resuming' : 'then resumes once'}`, async (t) => {
+    const kind = kinds.find((k) => k.name === 'soulseek')
+    const { node, options, jobId } = await interruptedSave(t, kind)
+    const staging = join(options.storage, 'staging')
+    mkdirSync(staging, { recursive: true })
+    writeFileSync(join(staging, 'startup.flac'), Buffer.alloc(32))
+    const gate = Promise.withResolvers()
+    const put = node.put.bind(node)
+    let scanning = false
+    node.put = async (...args) => {
+      scanning = true
+      await gate.promise
+      return put(...args)
+    }
+    const calls = []
+    const { Soulseek } = await stallingSoulseek().loadAddon()
+    class Client extends Soulseek {
+      async download(_user, filename, dest, onProgress) {
+        calls.push(filename)
+        const { size } = kind.payload.files.find((f) => f.filename === filename)
+        writeFileSync(dest, Buffer.alloc(size, size))
+        onProgress?.({ phase: 'completed', bytes: size, total: size })
+        return { size }
+      }
+    }
+    let host
+    const opening = createMirrorHost({
+      ...options,
+      ...kind.options({ loadAddon: async () => ({ Soulseek: Client }) }),
+      mirrorChannel: false,
+      importWaitMs: 1,
+      onstarting: (h) => {
+        host = h
+      }
+    })
+    try {
+      await until(() => scanning, 'the startup scan holds the folder')
+      assert.ok(host && listed(host, jobId), 'the queued job is visible before the scan finishes')
+      host.wakeProviderJobs()
+      await sleep(150)
+      assert.deepEqual(calls, [], 'startup outlasts the import timeout without starting a transfer')
+      if (shutdown) await host.close()
+      gate.resolve()
+      await opening
+      if (shutdown) {
+        assert.deepEqual(calls, [], 'closing during startup prevents a later resume')
+      } else {
+        const job = await until(() => {
+          const j = listed(host, jobId)
+          return TERMINAL.has(j?.status) && j
+        }, 'the resumed job ends')
+        assert.equal(job.status, 'done', job.error)
+        assert.deepEqual(
+          calls,
+          kind.payload.files.map((f) => f.filename)
+        )
+      }
+    } finally {
+      gate.resolve()
+      await (await opening).close()
+    }
+  })
+}
+
 // The worker's job list (GET /v1/jobs) answers with the persisted save jobs while the startup backfill runs, and
 // says whether it holds every job store.
 test(
@@ -526,6 +591,92 @@ test('a done save whose end cannot be saved fails, as the next start shows it', 
     job.status,
     'the next start shows it as this engine did'
   )
+})
+
+// Pause an import after placement, not the download: its result must still be recorded during a normal drain.
+async function drainingImport(env) {
+  const gate = Promise.withResolvers()
+  const first = env.open(fileDownload, async (place) => {
+    place()
+    await gate.promise
+    return { scanned: 0, ingested: 0, items: [] }
+  })
+  const { job } = await first.mirror(env.payload)
+  await until(() => first.getJob(job.jobId)?.phase === 'importing', 'the first import starts')
+  const closing = first.stop()
+  return async () => {
+    gate.resolve()
+    await closing
+    return job.jobId
+  }
+}
+
+test('a draining import cannot overwrite its successor or retire its writer', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const finish = await drainingImport(env)
+  const next = env.open(stallingDownloads().download)
+  const { job } = await next.mirror({ ...env.payload, album: 'New' })
+  await finish()
+  const file = join(env.storage, 'youtube-jobs.json')
+  assert.ok(existsSync(file), 'the new save is persisted')
+  const listed = () =>
+    JSON.parse(readFileSync(file, 'utf8')).jobs.some((j) => j.jobId === job.jobId)
+  assert.ok(listed(), 'the new save survives the old import')
+  next.cancelJob(job.jobId)
+  assert.equal(listed(), false, 'the successor still owns the file')
+})
+
+test('a failed replacement and a separate store leave a draining import able to finish', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const finish = await drainingImport(env)
+  try {
+    env.block()
+    env.open(fileDownload)
+    env.crash()
+    saveEnv(t, 'youtube', savers[0][1]).open(fileDownload)
+  } finally {
+    await finish()
+  }
+  const next = env.open(fileDownload)
+  assert.equal(next.listJobs()[0]?.status, 'done', 'the completed import survives restart')
+})
+
+test('a late import receipt after host shutdown cannot replace the next list', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const node = await createNode({ storage: env.storage, bootstrap: [] })
+  const receipt = Promise.withResolvers()
+  let appending = false
+  node.append = () => {
+    appending = true
+    return receipt.promise
+  }
+  const host = await createMirrorHost({
+    storage: env.storage,
+    node,
+    acquirer: null,
+    mirrorChannel: false,
+    pollIntervalMs: 0,
+    announceTimeoutMs: 10,
+    youtube: { info: async () => ({}), download: fileDownload }
+  })
+  try {
+    await host.run('youtube', { ...env.payload, tracks: env.payload.tracks.slice(0, 1) })
+    await until(() => appending, 'the channel write starts')
+    await host.close()
+    const [old] = host.listProviderJobs(['youtube'])
+    assert.equal(old.phase, 'importing', 'the receipt is outstanding after shutdown')
+    const next = env.open(stallingDownloads().download)
+    const { job } = await next.mirror({ ...env.payload, album: 'New' })
+    receipt.resolve()
+    await until(() => TERMINAL.has(listed(host, old.jobId)?.status), 'the old receipt lands')
+    await next.stop()
+    const reopened = env.open(fileDownload)
+    assert.ok(reopened.getJob(job.jobId), 'the next save survives the old receipt')
+  } finally {
+    receipt.resolve()
+    await host.close()
+    await node.close()
+  }
 })
 
 // A save that may have placed files when the engine closed never runs again (it would place a second copy): it ends

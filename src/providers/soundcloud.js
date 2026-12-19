@@ -414,8 +414,7 @@ export function createSoundcloudPlugin({
 
   async function stop() {
     closed = true
-    saveJobs.abortAll()
-    await chain
+    await saveJobs.stop(chain)
   }
 
   return {

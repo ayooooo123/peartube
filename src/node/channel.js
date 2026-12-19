@@ -420,19 +420,14 @@ export async function createChannel(ctx) {
     if (op?.type === 'announce' && op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
       return Promise.reject(new Error('synthetic must be true or false'))
     const bounded = Number.isFinite(unadmittedWaitMs)
-    let stopWaiting = null
-    const until = bounded ? new Promise((resolve) => (stopWaiting = resolve)) : null
-    // The blob gate covers the write until Autobee holds it, not its landing (playback takes that gate too), and only
-    // while the caller waits (src/node/blobs.js, rule 2).
+    // The pending announce protects the file even if admission outlives this caller.
     const started =
       op?.type === 'announce' && op.blobs && ctx.blobs?.withAnnounceGate
-        ? ctx.blobs.withAnnounceGate(op.blobs, () => appendUnlocked(op), until)
+        ? ctx.blobs.withAnnounceGate(op.blobs, () => appendUnlocked(op))
         : appendUnlocked(op)
     const landing = started.then((res) => (res?.landing ? res.landing : res))
     if (!bounded) return landing
-    const waited = boundAdmission(landing, unadmittedWaitMs, () => channel.writable)
-    waited.catch(stopWaiting)
-    return waited
+    return boundAdmission(landing, unadmittedWaitMs, () => channel.writable)
   }
 
   async function appendUnlocked(op) {

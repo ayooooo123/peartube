@@ -181,6 +181,44 @@ for (const row of ROWS) {
   })
 }
 
+test('Remove all saved media: each channel repost must consent even with one global result', async (t) => {
+  const { a, b, film, bytes, links } = await twoNodes(t)
+  const repost = await b.publishChannel({ ...aliasOf(film), id: film.id, title: 'Repost' })
+  const channel = b.status().channel
+  links.push(link(a, b))
+  await a.addSource({ key: channel, kind: 'channel' })
+  const other = `channel:${channel}/${repost.key}`
+  assert.ok(
+    await until(
+      async () => (await a.search(null, { source: channel })).some((r) => r.key === other),
+      10_000
+    ),
+    'the repost can be selected in its channel'
+  )
+  links.pop()()
+  const list = await a.search(null)
+  assert.equal(list.length, 1, 'one global result')
+  const winner = list[0].key
+  const hidden = winner === other ? film.key : other
+  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  const kept = await a.removeSavedMedia({ include: [winner] })
+  assert.deepEqual(
+    kept.onlyCopy.map((r) => r.key),
+    [hidden],
+    'the unticked repost keeps the file'
+  )
+  const [row] = await a.search(null, { source: hidden === other ? channel : a.status().channel })
+  assert.equal(row.key, hidden)
+  const played = await fetch(row.streamUrl, { signal: AbortSignal.timeout(5_000) })
+  assert.equal(
+    sha256(Buffer.from(await played.arrayBuffer())),
+    sha256(bytes),
+    'the repost plays offline'
+  )
+  await a.removeSavedMedia({ include: [winner, hidden] })
+  assert.equal(await heldHere(a, film), false, 'both keys consented')
+})
+
 async function until(fn, ms) {
   const end = Date.now() + ms
   for (;;) {
@@ -191,7 +229,7 @@ async function until(fn, ms) {
   }
 }
 
-async function twoNodes(t, bOpts = {}, aOpts = {}) {
+async function twoNodes(t, bOpts = {}, aOpts = {}, size = FILM_BYTES) {
   const dirA = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-a-'))
   const dirB = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-b-'))
   const a = await createNode({ storage: dirA, bootstrap: [], worklet: true, ...aOpts })
@@ -204,7 +242,7 @@ async function twoNodes(t, bOpts = {}, aOpts = {}) {
     rmSync(dirA, { recursive: true, force: true })
     rmSync(dirB, { recursive: true, force: true })
   })
-  const bytes = randomBytes(FILM_BYTES)
+  const bytes = randomBytes(size)
   const film = await a.publish({ id: 'imdb:tt7700031', title: 'Film' }, Readable.from([bytes]))
   const topic = hypercoreCrypto.discoveryKey(b4a.from(film.blobs, 'hex'))
   return { a, b, bytes, film, topic, links }
@@ -257,7 +295,10 @@ async function offlineOwnerHolder(t) {
   t.mock.method(Hyperbee.prototype, 'get', function (key, opts) {
     if (!b4a.isBuffer(key) || b4a.toString(key) !== 'meta/owner') return get.call(this, key, opts)
     reads++
-    return served.then(() => null)
+    return served.then((error) => {
+      if (error) throw error
+      return null
+    })
   })
   t.after(async () => {
     serve()
@@ -491,7 +532,7 @@ for (const row of ANNOUNCE_ROWS) {
 }
 
 test('Remove all saved media: an offline publish keeps an unpinned peer copy without a late clear', async (t) => {
-  const { a, film, links } = await twoNodes(t)
+  const { a, film, links } = await twoNodes(t, {}, {}, 18 * 512 * 1024)
   const { node, reads, serve } = await offlineOwnerHolder(t)
   links.push(link(a, node))
   const opened = await node.openUri(film.magnetUrl)
@@ -508,17 +549,32 @@ test('Remove all saved media: an offline publish keeps an unpinned peer copy wit
     .catch((err) => err)
   assert.ok(await until(async () => reads() > before, 5_000), 'the publish waits for the owner')
   const removed = await settle(node.removeSavedMedia({}), 10_000)
-  serve()
+  node.setCacheMaxBytes(512 * 1024)
+  const enforce = async () => {
+    for (let pass = 0; pass < 2; pass++) {
+      const result = await node.enforceCacheCeiling({ keepHex: film.blobs })
+      assert.equal(result.evicted, 0, 'pending media is protected')
+    }
+    return true
+  }
+  const [watch, passes] = await Promise.all([
+    settle(node.openUri(film.magnetUrl), 3_000),
+    settle(enforce(), 3_000)
+  ])
+  node.setCacheMaxBytes(0)
+  serve(new Error('Owner disconnected'))
+  assert.equal(passes, true, 'both enforcement passes finish before admission')
+  assert.equal(watch?.entry?.key, opened.entry.key, 'the watch opens before the owner responds')
   assert.notEqual(removed, 'still waiting', 'remove finishes behind the offline publisher')
   assert.equal(removed.clearedBytes, 0, 'the busy copy was skipped')
   assert.deepEqual(await node.pins(), [], 'the pin was released')
-  // The write releases the gate before admission. Queue behind any delayed clear.
+  assert.equal((await blocked).message, 'Owner disconnected', 'the pending write failed')
+  // Queue behind any delayed clear.
   const openedCore = await settle(node.blobCore(film.blobs), 5_000)
-  assert.ok(openedCore?.opened, 'the gate reopened before admission')
+  assert.ok(openedCore?.opened, 'the gate reopened')
   assert.ok(await heldHere(node, film), 'the skipped copy survives the gate opening')
   await node.clearCache(null)
   assert.equal(await heldHere(node, film), false, 'a new clear frees the unpinned copy')
-  assert.equal((await blocked).code, 'CHANNEL_NOT_WRITABLE', 'the writer stayed unadmitted')
 })
 
 test('Remove all saved media: a relay stops advertising the pinned copy it frees', async (t) => {

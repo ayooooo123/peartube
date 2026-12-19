@@ -34,8 +34,8 @@ export function createCatalog(ctx) {
   const ephemeralWatches = new Map()
   const MAX_WATCHES = 32
 
-  // Every catalog record the node knows, one per file (id + hash), with its raw announce as `entry`.
-  async function collect(id = null, { source: filterSource = null } = {}) {
+  // Keep distinct channel keys until the caller decides whether it needs a display list or references.
+  async function collectRaw(id, filterSource) {
     if (filterSource && ctx.sources.extraSources.has(filterSource)) {
       await ctx.sources.wakeSource(filterSource, { touch: true })
     }
@@ -117,6 +117,11 @@ export function createCatalog(ctx) {
         raw.push({ key, ...item })
     }
 
+    return raw
+  }
+
+  async function collect(id = null, { source = null } = {}) {
+    const raw = await collectRaw(id, source)
     // Batch-probe unindexed candidate discovery keys straight out of RocksDB in one `getInfos` pass,
     // negative-caching absent keys in `absentDisc` so repeat catalog searches touch zero disk.
     const openToProbe = []
@@ -274,10 +279,15 @@ export function createCatalog(ctx) {
     return list.map(entryView)
   }
 
-  // Every listed entry that plays from blob core `hex`, as `search` lists them.
+  // Consent belongs to the channel key, not the global search winner for an id and hash.
   async function entriesOfBlob(hex) {
-    const list = await collect()
-    return list.filter((r) => r.entry.blobs === hex).map(entryView)
+    const references = []
+    for (const { key, entry } of await collectRaw(null, null)) {
+      if (entry?.blobs === hex && isStreamableAnnounce(entry)) {
+        references.push({ key, title: entry.title, size: entry.size })
+      }
+    }
+    return references
   }
 
   // The announces global search may offer (src/search.js): public, from a channel, and held whole by this node, so
@@ -462,7 +472,7 @@ export function createCatalog(ctx) {
     const key = `watch/${entry.blobs}:${entry.blob.blockOffset}`
     // Newest last; an opened link that nothing plays any more leaves once 32 are held. A reference to the file, so it
     // lands under the file's gate, as an announce does (src/node/blobs.js removeSavedMedia).
-    await ctx.blobs.withBlobGate(entry.blobs, () => {
+    await ctx.blobs.withWatchGate(entry.blobs, () => {
       ephemeralWatches.delete(key)
       ephemeralWatches.set(key, {
         entry,

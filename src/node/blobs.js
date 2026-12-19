@@ -149,8 +149,7 @@ export async function createBlobs(ctx) {
   // Announces and Remove all saved media follow one rule, the same in the Rust engine (src/node/core.rs there):
   // 1. Remove waits at most REMOVE_GATE_WAIT_MS for a file's gate. A file whose gate stays busy is kept, and its
   //    ticked entries come back in `unconfirmed`.
-  // 2. An announce holds its file's gate only while its caller waits: a caller that stops waiting releases it. Until
-  //    the write lands or fails it counts as pending for the file, and Remove keeps a file with a pending announce.
+  // 2. Admission never holds the gate. The pending count protects the file until the write lands or fails.
   // 3. An announce that queued for a file's gate and finds that this device freed the file meanwhile is refused with
   //    'Blob core was freed on this device before announcement'.
   // 4. An announce made after the free is accepted: the entry plays from the peers that hold the file.
@@ -159,21 +158,15 @@ export async function createBlobs(ctx) {
   const queuedAnnounces = new Map()
   // Times this device freed a file it published, by file, counted when the free ends (rule 3).
   const ownedFrees = new Map()
-  // Runs an announce's write `fn` under the file's gate. The gate goes when `fn` settles or `until` does (its caller
-  // stopped waiting); the write stays pending until its landing settles.
-  function withAnnounceGate(hex, fn, until = null) {
+  function withAnnounceGate(hex, fn) {
     const frees = ownedFrees.get(hex) || 0
     queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
-    let write = null
-    const gated = withHexGate(hex, () => {
+    const started = withHexGate(hex, () => {
       if (retiredOwned.has(hex)) throw new Error('Blob core was retired before announcement')
       if ((ownedFrees.get(hex) || 0) !== frees) {
         throw new Error('Blob core was freed on this device before announcement')
       }
-      write = Promise.resolve().then(fn)
-      return until ? Promise.race([write, until]) : write
-    })
-    const started = gated.then(() => write)
+    }).then(fn)
     const done = () => {
       const queued = queuedAnnounces.get(hex) - 1
       if (queued > 0) queuedAnnounces.set(hex, queued)
@@ -198,9 +191,26 @@ export async function createBlobs(ctx) {
     })
     return Promise.race([run, waited])
   }
-  // An offline publisher can hold a peer copy's gate even after Remove unpins it.
   function withCacheGate(hex, fn) {
-    return withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, fn, 0)
+    if (queuedAnnounces.has(hex)) return Promise.resolve(0)
+    return withHexGateWithin(
+      hex,
+      REMOVE_GATE_WAIT_MS,
+      () => (queuedAnnounces.has(hex) ? 0 : fn()),
+      0
+    )
+  }
+  async function withWatchGate(hex, record) {
+    const opened = await withHexGateWithin(
+      hex,
+      REMOVE_GATE_WAIT_MS,
+      () => {
+        record()
+        return true
+      },
+      false
+    )
+    if (!opened) throw new Error('File busy; retry opening the watch link')
   }
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
@@ -1343,7 +1353,7 @@ export async function createBlobs(ctx) {
   function warm(entry, { full = false } = {}) {
     if (!entry?.blobs || !entry?.blob) return Promise.resolve()
     if (isOwnedBlob(entry.blobs)) return Promise.resolve()
-    return withHexGate(entry.blobs, async () => {
+    return withHexGateWithin(entry.blobs, REMOVE_GATE_WAIT_MS, async () => {
       if (ctx.life.closing || isOwnedBlob(entry.blobs)) return
       ctx.net.wantContent(entry.blobs)
       const core = await openBlobCoreUnlocked(entry.blobs)
@@ -1658,7 +1668,7 @@ export async function createBlobs(ctx) {
   async function gcUnreferencedSlotBlob(entry) {
     if (!entry?.blobs || !entry?.blob) return
     let clearedRange = null
-    await withHexGate(entry.blobs, async () => {
+    await withCacheGate(entry.blobs, async () => {
       if (ctx.life.closing) return
       if (ownedBlobs.has(entry.blobs) && !slotSet.has(entry.blobs)) {
         if (await hasLiveBlobReference(entry.blobs, null)) return
@@ -1763,7 +1773,7 @@ export async function createBlobs(ctx) {
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
-    const cleared = await withHexGate(blobsHex, async () => {
+    const cleared = await withCacheGate(blobsHex, async () => {
       const core = blobCores.get(blobsHex)
       if (
         ctx.life.closing ||
@@ -2284,8 +2294,8 @@ export async function createBlobs(ctx) {
   // the user ticked (`include`) every entry that plays from it. The unticked ones come back as `onlyCopy`; a ticked
   // one whose file another unticked entry also plays from is kept and comes back in `shared` with those titles.
   //
-  // Each file is decided under its gate, the one every local announce takes until its op is in the channel
-  // (`channel.append`): the entries that play from it are read and the blocks freed in one critical section, so an
+  // Each file is decided under its gate, the one every local announce crosses before admission:
+  // the entries that play from it are read and the blocks freed in one critical section, so an
   // entry announced meanwhile is seen and keeps the file. A file is freed only on a complete scan of the channel with
   // no announce of it pending, under a gate it got within REMOVE_GATE_WAIT_MS; otherwise it is kept, and its ticked
   // entries come back in `unconfirmed` (kept: could not confirm). See the rule above withAnnounceGate.
@@ -3302,7 +3312,7 @@ export async function createBlobs(ctx) {
     entryHealth,
     setAlternates,
     keepCopy,
-    withBlobGate: withHexGate,
+    withWatchGate,
     withAnnounceGate,
     isRetiredOwned: (hex) => retiredOwned.has(hex),
     isKept: (hex) => kept.has(hex),

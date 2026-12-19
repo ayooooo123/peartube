@@ -60,7 +60,7 @@ data class JobListView(
                 jobs = jobs,
                 active = jobs.filter { it.isActive }.mapTo(HashSet()) { it.jobId },
                 seenDone = (seenDone ?: emptySet()) + doneIds,
-                saves = saves.reconcile(jobs, snapshot),
+                saves = saves.reconcile(jobs, snapshot, complete),
                 streaming = if (streamingLeft.size == streaming.size) streaming else streamingLeft,
             ),
             completed = completed,
@@ -93,6 +93,18 @@ class JobSessions {
             parked[owner] = current
         }
         visible = null
+    }
+
+    fun awaitingRestore(channel: String): Boolean = channel in parked
+
+    /** The exact provisional entry follows its owner across a lock. Never settle a newer tap. */
+    fun settleHidden(channel: String, key: String, request: ExternalSaveJob, job: AcquireJob?, after: Long): Boolean {
+        val view = parked[channel] ?: return false
+        if (view.saves.jobs[key] === request) {
+            val saves = if (job == null) view.saves.requestEnded(key) else view.saves.submitted(key, job, after)
+            parked[channel] = view.copy(saves = saves)
+        }
+        return true
     }
 
     fun resume(channel: String, current: JobListView): JobListView {

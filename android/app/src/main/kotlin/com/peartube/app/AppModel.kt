@@ -7414,6 +7414,7 @@ class AppModel(private val app: Application) {
                 scope.launch { loadVaultPersonalState() }
             }
             if (prev.locked) {
+                jobsRedacted.value = true
                 refreshAcquireJobs()
                 reclaimLegacyStorageOnce()
             }
@@ -8018,6 +8019,7 @@ class AppModel(private val app: Application) {
     private fun hideJobs() {
         jobLists.accept(jobLists.start()) // invalidate every request issued before this transition
         jobSessions.hide(status.value?.channel.orEmpty(), jobView())
+        discoverSubmittingIds.value = emptySet()
         acquireJobs.value = emptyList()
         previousActiveJobIds = emptySet()
         seenDoneJobIds = null
@@ -9333,10 +9335,17 @@ class AppModel(private val app: Application) {
             null
         }
         val saveKey = externalSaveKey(submitKey, audioOnly)
+        val owner = status.value?.channel.orEmpty()
+        if (vaultStatus.value.locked || jobsRedacted.value || changingJobAccount || jobSessions.awaitingRestore(owner) ||
+            saveKey in externalSaves.value.jobs || submitKey in discoverSubmittingIds.value) return
         discoverSubmittingIds.value = discoverSubmittingIds.value + submitKey
         externalSaves.value = externalSaves.value.requested(saveKey)
+        val request = externalSaves.value.jobs.getValue(saveKey)
+        fun current() = owner == status.value?.channel.orEmpty() && externalSaves.value.jobs[saveKey] === request
         scope.launch {
+            var submitted: AcquireJob? = null
             try {
+                if (!current()) return@launch
                 val ytVid = if (audioOnly) extractYouTubeVideoId(targetUrl) else null
                 val direct = ytVid?.let {
                     acquireResolvedYouTubeTrack(
@@ -9349,6 +9358,7 @@ class AppModel(private val app: Application) {
                 val result = if (direct != null && direct.isSuccess) {
                     direct
                 } else {
+                    if (!current()) return@launch
                     loopbackApi.acquire(
                         id = normalizeAcquireId(
                             watch.acquireId,
@@ -9364,23 +9374,29 @@ class AppModel(private val app: Application) {
                         music = music,
                     )
                 }
+                submitted = result.getOrNull()
+                if (!current()) return@launch
                 result.fold(
                     onSuccess = { job ->
-                        externalSaves.value = externalSaves.value.submitted(saveKey, job, after = jobLists.next)
+                        discoverSubmittingIds.value = discoverSubmittingIds.value - submitKey
+                        externalSaves.value = externalSaves.value.submitted(saveKey, job, jobLists.next)
                         recordSubmittedJob(job)
-                        notice.value = if (audioOnly) {
+                        jobNotice = if (audioOnly) {
                             "Saving audio for ${watch.title}…"
                         } else {
                             "Saving ${watch.title}…"
                         }
+                        notice.value = jobNotice
                     },
                     onFailure = { err ->
                         error.value = err.message ?: "Could not save ${watch.title}."
                     },
                 )
             } finally {
-                discoverSubmittingIds.value = discoverSubmittingIds.value - submitKey
-                externalSaves.value = externalSaves.value.requestEnded(saveKey)
+                if (!jobSessions.settleHidden(owner, saveKey, request, submitted, jobLists.next) && current()) {
+                    discoverSubmittingIds.value = discoverSubmittingIds.value - submitKey
+                    externalSaves.value = externalSaves.value.requestEnded(saveKey)
+                }
             }
         }
     }

@@ -39,6 +39,8 @@ import kotlin.concurrent.thread
 class JobListModelTest {
     @Volatile private var answer = JSONObject().put("jobs", JSONArray())
     private val served = AtomicInteger()
+    private val requests = AtomicInteger()
+    @Volatile private var acquireReply: JSONObject? = null
     @Volatile private var holdNext = false
     @Volatile private var release: (() -> Unit)? = null
 
@@ -156,6 +158,56 @@ class JobListModelTest {
         assertEquals(setOf("song-b"), model.streamingSavedKeys.value)
     }
 
+    @Test
+    fun rejectionWhileLockedClearsTheOwnersProvisionalSave() = pendingSave(success = false, switch = false)
+
+    @Test
+    fun successWhileAnotherAccountIsVisibleOnlyBindsTheOwnersSave() = pendingSave(success = true, switch = true)
+
+    @Test
+    fun aBoundSaveMissingFromTheFirstCompleteAnswerStopsPolling() = pendingSave(success = true, switch = false)
+
+    private fun pendingSave(success: Boolean, switch: Boolean) = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        val page = DiscoverWatchResult(id = "page", webpageUrl = "https://example.org/video", acquireId = "clip:abcdef0123456789")
+        if (success) acquireReply = job("new-job", "http-acquire", "transferring")
+        model.saveDiscoverVideo(page)
+        runMain("save was dispatched") { release != null }
+        refresh(model, answer(false).put("locked", true))
+        if (switch) {
+            model.status.value = a.copy(channel = "B")
+            refresh(model, answer(true))
+            model.notice.value = null
+        } else {
+            refresh(model, answer(true))
+            assertTrue("empty list cannot reject an outstanding request", model.externalSaves.value.pending)
+            model.saveDiscoverVideo(page)
+            drainMain()
+            assertEquals("the outstanding request was not dispatched twice", 1, requests.get())
+            refresh(model, answer(false).put("locked", true))
+        }
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertFalse("settlement is private", model.externalSaves.value.pending)
+        assertTrue("no stale job", model.acquireJobs.value.isEmpty())
+        if (switch) {
+            assertEquals(null, model.notice.value)
+            model.status.value = a
+            refresh(model, answer(true, job("new-job", "http-acquire", "transferring")))
+            assertEquals("new-job", model.externalSaves.value.jobs.values.singleOrNull()?.jobId)
+            refresh(model, answer(true, job("new-job", "http-acquire", "done")))
+            assertTrue(model.externalSaves.value.saved.isNotEmpty())
+        } else {
+            refresh(model, answer(true))
+            assertTrue(model.externalSaves.value.saved.isEmpty())
+        }
+        assertFalse("the owner no longer polls a settled request", model.externalSaves.value.pending)
+        assertEquals(1, requests.get())
+    }
+
     /** Serves [next] and waits until AppModel applied it. */
     private fun refresh(model: AppModel, next: JSONObject) {
         answer = next
@@ -181,11 +233,27 @@ class JobListModelTest {
             while (true) {
                 val client = try { server.accept() } catch (_: SocketException) { break }
                 run {
-                    val buf = ByteArray(8192)
-                    val n = client.getInputStream().read(buf)
-                    val jobs = n > 0 && String(buf, 0, n, Charsets.UTF_8).startsWith("GET /v1/jobs ")
-                    val body = (if (jobs) answer else JSONObject()).toString().toByteArray(Charsets.UTF_8)
-                    val status = if (jobs) "200 OK" else "404 Not Found"
+                    val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                    val line = input.readLine()
+                    if (line == null) {
+                        client.close()
+                        return@run
+                    }
+                    var length = 0L
+                    while (true) {
+                        val header = input.readLine()?.takeIf { it.isNotEmpty() } ?: break
+                        if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toLong()
+                    }
+                    while (length > 0) {
+                        val read = input.skip(length)
+                        if (read == 0L) break
+                        length -= read
+                    }
+                    val jobs = line.startsWith("GET /v1/jobs ")
+                    val acquire = line.startsWith("POST /v1/acquire ")
+                    if (acquire) requests.incrementAndGet()
+                    val body = (if (jobs) answer else if (acquire) acquireReply ?: JSONObject() else JSONObject()).toString().toByteArray(Charsets.UTF_8)
+                    val status = if (jobs || (acquire && acquireReply != null)) "200 OK" else "404 Not Found"
                     val head = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
                     val send: () -> Unit = {
                         client.use {
@@ -194,10 +262,15 @@ class JobListModelTest {
                             if (jobs) served.incrementAndGet()
                         }
                     }
-                    if (jobs && holdNext) {
+                    if ((jobs && holdNext) || (acquire && requests.get() == 1)) {
                         holdNext = false
                         release = send
-                    } else send()
+                    } else try {
+                        send()
+                    } catch (e: SocketException) {
+                        // Startup requests unrelated to this test can be cancelled as the model refreshes.
+                        if (jobs || acquire) throw e
+                    }
                 }
             }
         }

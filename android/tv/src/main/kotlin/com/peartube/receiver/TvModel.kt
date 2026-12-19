@@ -3175,6 +3175,7 @@ class TvModel(
             jobsRedacted = answer.locked
             if (answer.locked) {
                 jobSessions.hide(channel, current)
+                _discoverSavingUrls.value = emptySet()
                 _externalSaves.value = ExternalSaves()
                 _acquireJobs.value = emptyList()
                 pollExternalSaves()
@@ -3884,10 +3885,16 @@ class TvModel(
             null
         }
         val saveKey = externalSaveKey(cleanUrl, audioOnly)
+        val owner = _status.value?.channel.orEmpty()
+        if (jobsRedacted || jobSessions.awaitingRestore(owner) || saveKey in _externalSaves.value.jobs) return
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
         _externalSaves.value = _externalSaves.value.requested(saveKey)
+        val request = _externalSaves.value.jobs.getValue(saveKey)
+        fun current() = owner == _status.value?.channel.orEmpty() && _externalSaves.value.jobs[saveKey] === request
         scope.launch {
+            var submitted: AcquireJob? = null
             try {
+                if (!current()) return@launch
                 loopbackApi.acquire(
                     id = acquireId,
                     title = cleanTitle,
@@ -3896,20 +3903,25 @@ class TvModel(
                     audio = audioOnly,
                     music = music,
                 ).onSuccess { job ->
+                    submitted = job
+                    if (!current()) return@onSuccess
+                    _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, jobLists.next)
                     _notice.value = if (audioOnly) {
                         "Saving audio for \"$cleanTitle\" to PearTube…"
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobLists.next)
                     refreshAcquireJobs()
                     pollExternalSaves()
                 }.onFailure { err ->
-                    _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
+                    if (current()) _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
                 }
             } finally {
-                _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
-                _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
+                if (!jobSessions.settleHidden(owner, saveKey, request, submitted, jobLists.next) && current()) {
+                    _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                    _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
+                }
             }
         }
     }

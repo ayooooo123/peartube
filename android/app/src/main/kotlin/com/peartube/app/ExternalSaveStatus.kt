@@ -35,13 +35,12 @@ class JobListOrder {
 
 /**
  * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
- * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
+ * started at snapshot [after] or later can show the job.
  * [acquireId] is the lowercase id that the saved item gets in the library.
  */
 data class ExternalSaveJob(
     val jobId: String = "",
     val after: Long = 0L,
-    val seen: Boolean = false,
     val acquireId: String = "",
 )
 
@@ -116,11 +115,11 @@ data class ExternalSaves(
 
     /**
      * Applies the job list of request [snapshot]. Only a done job counts as saved. A failed or cancelled job
-     * drops its key, so the button comes back; so does a job that this list no longer shows after an earlier
-     * list showed it running: it is gone, not done, and the library alone shows whether its item arrived. The
-     * caller passes a list that keeps the jobs an incomplete answer lacks ([JobListView.apply]).
+     * drops its key. Only a complete answer can drop a bound job that is missing. A request still
+     * waiting for its own reply is not bound yet; its callback owns that transition.
      */
-    fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
+    @JvmOverloads
+    fun reconcile(listed: List<AcquireJob>, snapshot: Long, complete: Boolean = true): ExternalSaves {
         if (jobs.isEmpty()) return this
         val byId = listed.associateBy { it.jobId }
         val left = LinkedHashMap<String, ExternalSaveJob>(jobs.size)
@@ -132,8 +131,8 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (!save.seen) left[key] = save
-                job.isActive -> left[key] = save.copy(seen = true)
+                job == null -> if (!complete) left[key] = save
+                job.isActive -> left[key] = save
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }

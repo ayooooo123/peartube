@@ -253,13 +253,84 @@ test('short playback releases unused pacing credit at 2 Mbps', { timeout: 90_000
   const rig = await replicaBackfilling(t, { replicateMbps: 2 })
   const started = rig.windows[0].at
   await (await fetch(rig.url)).arrayBuffer()
-  await until(() => rig.info().waitingForViewers && !rig.requesting(), 5000, 'viewer pause')
+  const paused = await until(
+    () => rig.info().waitingForViewers && !rig.requesting(),
+    5000,
+    'viewer pause'
+  ).catch(() => false)
+  assert.ok(paused, 'playback pauses backfill and closes its range')
   // Only four 512 KiB blocks transferred: about 8.4 s of bandwidth, not two 67 s windows.
   const resumed = await until(() => rig.windows[1], 15_000, 'capped resume').catch(() => null)
   assert.ok(resumed, 'backfill resumes without paying for cancelled windows')
   assert.ok(resumed.at - started >= 8000, 'the four transferred blocks still count')
 })
 
+test(
+  'switching off and restarting preserves only transferred bytes at 2 Mbps',
+  { timeout: 90_000 },
+  async (t) => {
+    const rig = await replicaBackfilling(t, { replicateMbps: 2 })
+    rig.host.configure({ replicate: false })
+    const stopped = await until(
+      () => !rig.info().replicating && !rig.requesting(),
+      5000,
+      'switch off'
+    ).catch(() => false)
+    assert.ok(stopped, 'switch-off ends the pass and closes its range')
+    rig.host.configure({ replicate: true })
+    const resumed = await until(() => rig.windows[1], 15_000, 'restart').catch(() => null)
+    assert.ok(resumed, 'restart does not pay for the cancelled range')
+    assert.ok(resumed.at - rig.windows[0].at >= 8000, 'restart still pays for transferred blocks')
+  }
+)
+
+test('backfill reopens an evicted session after playback', { timeout: 90_000 }, async (t) => {
+  const { open, mirror } = await cluster(t)
+  const { node: seeder } = await open('seeder')
+  const bytes = randomBytes(4 * 1024 * 1024)
+  const entry = await seeder.publish(
+    { id: 'imdb:tt0000106', title: 'Evicted' },
+    Readable.from([bytes])
+  )
+  const { node: replica, storage } = await open('replica', { tracker: seeder.status().tracker })
+  await until(async () => (await replica.search()).length > 0, 30_000, 'catalog')
+  const first = await replica.blobCore(entry.blobs)
+  const ranges = watchWindows(
+    first,
+    entry.blob.blockOffset,
+    entry.blob.blockOffset + entry.blob.blockLength
+  )
+  const peers = seeder.peerConnections()
+  for (const peer of peers) peer.pause()
+  let viewing = false
+  const node = Object.create(replica, { httpViewing: { value: () => viewing } })
+  const { info } = await mirror({ node, storage, replicateMbps: 0 })
+  try {
+    await until(ranges.requesting, 10_000, 'first window')
+    viewing = true
+    const paused = await until(
+      () => info().waitingForViewers && !ranges.requesting(),
+      5000,
+      'pause'
+    ).catch(() => false)
+    assert.ok(paused, 'playback closes the first range')
+    for (let i = 0; i < 32; i++) await replica.blobCore(Buffer.alloc(32, i).toString('hex'))
+    assert.ok(first.closing || first.closed, 'the session cap evicted the original core')
+  } finally {
+    for (const peer of peers) peer.resume()
+    viewing = false
+  }
+  await until(() => !info().replicating, 30_000, 'resume')
+  assert.equal(info().skippedUnavailable, 0)
+  assert.equal(info().replicatedEntries, 1, 'the healthy source completes on a fresh session')
+  const current = await replica.blobCore(entry.blobs)
+  assert.equal(
+    await current.count(entry.blob.blockOffset, entry.blob.blockOffset + entry.blob.blockLength),
+    entry.blob.blockLength
+  )
+})
+
+// Before, only the request's start counted: 6 s into one long response, backfill resumed under the playing film.
 // Before, only the request's start counted: 6 s into one long response, backfill resumed under the playing film.
 test(
   'one HTTP response streaming for longer than 6 s keeps replica backfill paused',

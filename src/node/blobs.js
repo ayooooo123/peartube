@@ -158,23 +158,37 @@ export async function createBlobs(ctx) {
   const queuedAnnounces = new Map()
   // Times this device freed a file it published, by file, counted when the free ends (rule 3).
   const ownedFrees = new Map()
+  // New pins and announces both make removal's reference snapshot incomplete.
+  function reserveReference(hex) {
+    queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
+    return () => {
+      const queued = queuedAnnounces.get(hex) - 1
+      if (queued > 0) queuedAnnounces.set(hex, queued)
+      else queuedAnnounces.delete(hex)
+    }
+  }
   function withAnnounceGate(hex, fn, blob) {
     const frees = ownedFrees.get(hex) || 0
-    queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
+    const done = reserveReference(hex)
     const started = withHexGate(hex, () => {
       if (retiredOwned.has(hex)) throw new Error('Blob core was retired before announcement')
       if ((ownedFrees.get(hex) || 0) !== frees) {
         throw new Error('Blob core was freed on this device before announcement')
       }
-      // An earlier release did not include this new reference.
-      if (blob && slotSet.has(hex) && releasedSlots[hex]?.length)
-        updateReleasedSlot(hex, blob.blockOffset, blob.blockOffset + blob.blockLength, false)
-    }).then(fn)
-    const done = () => {
-      const queued = queuedAnnounces.get(hex) - 1
-      if (queued > 0) queuedAnnounces.set(hex, queued)
-      else queuedAnnounces.delete(hex)
-    }
+    })
+      .then(fn)
+      .then((res) => {
+        // The pending reference already protects bytes while the channel writes.
+        // Only a durable write, not a dry-run skip or a failure, changes consent.
+        if (!res?.landing || !blob || !slotSet.has(hex)) return res
+        return {
+          landing: res.landing.then((result) => {
+            if (releasedSlots[hex]?.length)
+              updateReleasedSlot(hex, blob.blockOffset, blob.blockOffset + blob.blockLength, false)
+            return result
+          })
+        }
+      })
     started.then((res) => res?.landing ?? res).then(done, done)
     return started
   }
@@ -790,6 +804,21 @@ export async function createBlobs(ctx) {
     if (!entry?.blobs || !HEX64.test(entry.blobs) || !entry.blob) {
       throw pinError('This item is not in your library any more', 404)
     }
+    const done = reserveReference(entry.blobs)
+    try {
+      const result = await withHexGateWithin(
+        entry.blobs,
+        REMOVE_GATE_WAIT_MS,
+        () => savePin(key, entry),
+        null
+      )
+      if (!result) throw pinError('Media is busy; try saving again', 409)
+      return result
+    } finally {
+      done()
+    }
+  }
+  async function savePin(key, entry) {
     const size = Math.max(0, Number(entry.size) || 0)
     if (!ownedBlobs.has(entry.blobs) && !pins.has(key)) {
       const have = await entryCachedBytes(blobCores.get(entry.blobs), entry)
@@ -2486,7 +2515,7 @@ export async function createBlobs(ctx) {
       if (rows.length === 0) return 0
       const unticked = rows.filter((r) => !ticked.has(r.key))
       if (unticked.length === 0) {
-        if (scanned && !queuedAnnounces.has(hex)) return releaseOwnedLocked(hex)
+        if (scanned && !queuedAnnounces.has(hex) && !isHeld(hex)) return releaseOwnedLocked(hex)
         for (const r of rows) unconfirmed.push({ key: r.key, title: r.title, bytes: r.size || 0 })
         return 0
       }
@@ -2568,7 +2597,7 @@ export async function createBlobs(ctx) {
             for (let block = start; block < end; block++)
               count += (await core.get(block, { wait: false }))?.byteLength || 0
           }
-          if (!scanned || queuedAnnounces.has(hex) || ctx.life.closing) {
+          if (!scanned || queuedAnnounces.has(hex) || isHeld(hex) || ctx.life.closing) {
             unconfirmed.push(...group.map(copy))
             continue
           }

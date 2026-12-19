@@ -439,7 +439,13 @@ test('Late slot watch survives unpin and restart until explicitly removed', asyn
   })
   const opened = await node.openUri(uri)
   await node.pin(opened.entry.key, true)
+  await node.removeSavedMedia({})
   links.push(link(node, b))
+  await core.download({ start: 0, end: 1 }).done()
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(await core.count(1, 3), 0, 'a canceled preview must not fetch Cut on reconnect')
+  await node.clearCache(film.key)
+  await node.pin(opened.entry.key, true)
   assert.ok(await until(async () => (await core.count(1, 3)) === 2, 8000))
   links.pop()()
   assert.equal(await core.count(0, 1), 0)
@@ -458,6 +464,62 @@ test('Late slot watch survives unpin and restart until explicitly removed', asyn
   await node.removeSavedMedia({ include: [film.key, reopened.entry.key] })
   assert.equal(await core.count(0, 3), 0, 'fresh consent for all references removes the Cut')
 })
+
+for (const action of ['skipped', 'failed', 'new']) {
+  test(`Late slot ${action} post only protects a landed reference`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-repost-'))
+    let node = await createNode({ storage, bootstrap: [], worklet: true })
+    const { b, links } = await twoNodes(t)
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const data = randomBytes(3 * 65536)
+    const film = await legacyFilm(node, 'imdb:tt0088763', data)
+    let core = await node.blobCore(film.blobs)
+    const copy = b.store.get({ key: core.key })
+    await copy.ready()
+    links.push(link(node, b))
+    await copy.download({ start: 0, end: 3 }).done()
+    await node.removeSavedMedia({ include: [film.key] })
+    await core.download({ start: 1, end: 2 }).done()
+    links.pop()()
+    const op = {
+      type: 'announce',
+      id: film.id,
+      title: film.id,
+      blobs: film.blobs,
+      blob: film.blob,
+      size: data.length,
+      sha256: sha256(data)
+    }
+    const before = node.channel.local.length
+    if (action === 'failed') {
+      const append = node.channel.append
+      node.channel.append = async () => {
+        throw new Error('write refused')
+      }
+      try {
+        await assert.rejects(node.publishChannel({ ...op, id: 'imdb:tt7654444' }), /write refused/)
+      } finally {
+        node.channel.append = append
+      }
+    } else await node.publishChannel(action === 'new' ? { ...op, id: 'imdb:tt7654444' } : op)
+    assert.equal(node.channel.local.length, before + Number(action === 'new'))
+    assert.deepEqual(await core.get(1, { wait: false }), data.subarray(65536, 131072))
+    await node.close()
+    node = await createNode({ storage, bootstrap: [], worklet: true })
+    core = await node.blobCore(film.blobs)
+    await node.clearCache(null)
+    assert.equal(
+      await core.count(0, 3),
+      Number(action === 'new'),
+      'only a landed new reference protects a replay'
+    )
+    if (action === 'new')
+      assert.deepEqual(await core.get(1, { wait: false }), data.subarray(65536, 131072))
+  })
+}
 
 test('Late slot clear leaves unrelated pinned playback readable', async (t) => {
   const { a, b, links } = await twoNodes(t)
@@ -777,6 +839,40 @@ const advertisedOn = (node, topic) => Boolean(node.swarm.status(topic)?.isServer
 // way, or another entry for the file is announced while it runs, the file is kept and comes back as kept, could not
 // confirm, and the other entry plays from this device once the remove is done. The scans fail through the channel
 // view's read stream; the announce lands while the remove holds the file's gate, so it waits for the remove.
+test('Remove concurrent pin retains an owned film', async (t) => {
+  const { a, film, bytes } = await twoNodes(t)
+  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  const view = a.channel.view
+  const read = view.createReadStream
+  let pin
+  view.createReadStream = function (...args) {
+    const stream = read.apply(this, args)
+    view.createReadStream = read
+    return (async function* () {
+      try {
+        for await (const row of stream) {
+          yield row
+          pin ??= a.pin(film.key, true)
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+      } finally {
+        stream.destroy()
+      }
+    })()
+  }
+  await a.removeSavedMedia({ include: [film.key] })
+  assert.equal((await pin).pinned, true)
+  const core = await a.blobCore(film.blobs)
+  assert.equal(
+    await core.count(0, core.length),
+    core.length,
+    'the pin must not lose its only source'
+  )
+  const got = []
+  for (let i = 0; i < core.length; i++) got.push(await core.get(i, { wait: false }))
+  assert.equal(sha256(Buffer.concat(got)), sha256(bytes))
+})
+
 const UNCONFIRMED = [
   { name: 'the scan times out', scan: 'timeout' },
   { name: 'the scan ends part way', scan: 'partial' },

@@ -9,6 +9,44 @@ import { page as html } from '../src/ui.js'
 
 const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
 
+test('restoring music skips missing tracks and account-only likes without losing later tracks', () => {
+  const accountLike = Symbol('account-only like')
+  const entries = ['A', 'C', 'D'].map((key) => ({
+    key,
+    streamUrl: `/audio/${key}`,
+    season: 1,
+    episode: 1
+  }))
+  entries[2][accountLike] = 'sig:band|dawn'
+  const ctx = {
+    S: { entries },
+    accountLike,
+    musicRestored: false,
+    musicStore: { keys: ['A', 'B', 'C', 'D'], i: 2, boundary: 3 },
+    catalogFiles: () => new Map(entries.map((e) => [e.key, e])),
+    queue: [],
+    queueRevision: 0,
+    musicAudio() {},
+    setMediaSession() {},
+    paintBar() {}
+  }
+  const line = (name) => html.split('\n').find((s) => s.startsWith(`const ${name} =`))
+  const restore = html.slice(
+    html.indexOf('function restoreMusic ('),
+    html.indexOf('const musicHref =')
+  )
+  vm.runInNewContext(
+    [line('playable'), line('canQueue'), restore, 'restoreMusic()'].join('\n'),
+    ctx
+  )
+  assert.deepEqual(
+    Array.from(ctx.queue, (e) => e.key),
+    ['A', 'C']
+  )
+  assert.equal(ctx.queueIndex, 1)
+  assert.equal(ctx.queueBoundary, 2)
+})
+
 // The account's per-item library rules and the song id rule the page embeds, loaded at run time by each test.
 let R
 async function load(path, what) {

@@ -8227,7 +8227,7 @@ let repeatList = musicStore.repeat === true
 let heldForVideo = false
 let parkedAt = 0
 let musicActivity = Number(musicStore.t) || 0
-const canQueue = e => !e[accountLike] && playable(e) && e.season != null && e.episode != null && !String(e.id).startsWith('imdb:')
+const canQueue = e => playable(e) && !e[accountLike] && e.season != null && e.episode != null && !String(e.id).startsWith('imdb:')
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))

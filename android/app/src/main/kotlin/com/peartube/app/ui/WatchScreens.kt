@@ -500,7 +500,7 @@ fun WatchScreen(
                         Text(
                             when {
                                 savedOnly -> "Nothing here is saved on this device."
-                                catalog.albums.isNotEmpty() -> "No video yet. Your albums are in Listen."
+                                catalog.albums.isNotEmpty() -> "No video yet. Your albums are in Music."
                                 else -> "Nothing in your library yet."
                             },
                             color = Ink,

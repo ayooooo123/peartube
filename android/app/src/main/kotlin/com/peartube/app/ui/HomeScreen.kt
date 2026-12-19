@@ -335,7 +335,7 @@ fun HomeScreen(
                     text = if (settings.hasSources && status == null) {
                         "Connecting to your channels…"
                     } else {
-                        "Explore Watch, Listen, or Find, or paste a link to add to your library."
+                        "Explore Music, Watch, or Search, or paste a link to add to your library."
                     },
                     color = Dim,
                     fontSize = 14.sp,
@@ -562,7 +562,7 @@ fun HomeScreen(
             }
         }
 
-        // Band 4: Compact Quick Picks launchpad preview (full Mood Explorer lives in Listen)
+        // Band 4: Quick Picks with its mood chips (they moved here from Listen › For You)
         if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
             item(key = "home-quick-picks") {
                 QuickPicksPagerSection(
@@ -571,7 +571,7 @@ fun HomeScreen(
                     activeTrackId = activeTrackId,
                     likedIds = likedIds,
                     loading = musicDiscoverLoading,
-                    showMoodPills = false,
+                    showMoodPills = true,
                     selectedMood = musicMood,
                     privateRouting = settings.privateRouting,
                     onSelectMood = { model.loadMusicDiscover(mood = it, query = "") },
@@ -610,7 +610,7 @@ fun HomeScreen(
                             ),
                         )
                     },
-                    actionLabel = "Listen",
+                    actionLabel = "Library",
                     onAction = { model.openMusicLibrary() },
                 )
             }
@@ -1287,7 +1287,7 @@ private fun EditorialVinylRotationShelf(
     ) {
         SectionHeader(
             title = "In Rotation",
-            actionLabel = "Listen",
+            actionLabel = "Library",
             onAction = onSeeAll,
         )
         LazyRow(

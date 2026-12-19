@@ -1,0 +1,493 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
+import com.peartube.app.AppModel
+import com.peartube.app.Entry
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.MUSIC_MOODS
+import com.peartube.app.MusicDiscoverData
+import com.peartube.app.MusicMeta
+import com.peartube.app.Screen
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.SuggestedSong
+import com.peartube.app.VaultStatus
+import com.peartube.app.player.PlayerHost
+import com.peartube.shared.CatalogShelfLogic
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import java.time.Instant
+
+/**
+ * Every destination and control of today's app (origin/main) is still reachable from the four rooms within two
+ * taps. Each row starts a fresh app on its first room, taps its way from the bar, and checks the place opened or
+ * the control is on screen (scrolling is not a tap). A row may take three taps only with a reason.
+ *
+ * Rows for enum-backed controls are keyed by the enum's name; [everyOldControlHasARow] reads each enum's values by
+ * name, so a value with no row fails. Values that this PR removed are listed in [REMOVED_VALUES].
+ * Controls with no enum behind them were found by grepping the composables on origin/main for click handlers
+ * (`clickable`, `onClick`, `SearchQuickJumpChip`, `UtilityFourUpRow`, `TopCircleButton`, `TopStatusPill`).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h800dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class OldControlsReachTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val models = mutableListOf<AppModel>()
+
+    @After fun dispose() {
+        models.forEach(::release)
+        ExternalDiscoveryApi.clearnetRequestHook = null
+    }
+
+    @Test fun everyOldControlHasARow() {
+        val ids = rows.map { it.id }.toSet()
+        val missing = ENUMS.flatMap { (name, className) ->
+            (enumNames(className) + REMOVED_VALUES[name].orEmpty()).map { "$name.$it" }
+        }.filterNot { it in ids } +
+            MUSIC_MOODS.map { "Mood.${it.id}" }.filterNot { it in ids } +
+            CatalogShelfLogic.DISCOVER_GENRES.map { "Genre.${it.second}" }.filterNot { it in ids } +
+            roomTabIds().filterNot { it in ids }
+        assertTrue("every old control has a row; missing: $missing", missing.isEmpty())
+    }
+
+    @Test fun everyOldControlIsReachableWithinTwoTaps() {
+        // Refused as a cancellation, so a composable that asks for cover art stops quietly instead of crashing.
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
+        val failures = rows.mapNotNull { row ->
+            val taps = row.steps.size + (if (row.then != null) 1 else 0)
+            val allowed = if (row.why3 != null) 3 else 2
+            if (taps > allowed) return@mapNotNull "${row.id}: takes $taps taps"
+            runCatching { walk(row) }.exceptionOrNull()?.let {
+                if (it !is AssertionError) it.printStackTrace()
+                "${row.id}: ${it.message?.lineSequence()?.first()}"
+            }
+        }
+        assertTrue(
+            "${failures.size} of ${rows.size} old controls are not reachable from the rooms within 2 taps:\n" +
+                failures.joinToString("\n"),
+            failures.isEmpty(),
+        )
+    }
+
+    // ---- The walk ----
+
+    private fun walk(row: Reach) {
+        val app = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
+        val model = start(row, app.get())
+        try {
+            row.steps.forEachIndexed { index, step -> tap(step, "${row.id} tap ${index + 1}") }
+            check(row.goal, model)
+            row.then?.let { (step, goal) ->
+                // A sheet that the test window cannot draw (material3's modal sheet needs app resources) is checked
+                // before the next frame, then closed again.
+                val reset = (goal as? Goal.State)?.reset
+                tap(step, "${row.id} tap ${row.steps.size + 1}", settle = reset == null)
+                check(goal, model)
+                reset?.invoke(model)
+            }
+        } finally {
+            // Close this row's app, so the next row's checks see only its own screen.
+            app.pause().stop().destroy()
+            models.remove(model)
+            release(model)
+        }
+    }
+
+    private fun start(row: Reach, activity: ComponentActivity): AppModel {
+        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        val model = AppModel(activity.application).also { models += it }
+        if (row.withLibrary) {
+            model.entries.value = catalogEntries + NEUTRAL_TRACK
+            model.musicDiscoverData.value = NEUTRAL_SONGS
+        }
+        row.setUp(model)
+        val host = PlayerHost(activity)
+        activity.setContent { App(model, host) }
+        rule.waitForIdle()
+        return model
+    }
+
+    private fun tap(step: Step, where: String, settle: Boolean = true) {
+        val node = when (step) {
+            is Step.Bar -> {
+                val bar = barTab(step.label)
+                assertTrue("$where: the bar has no ${step.label}", exists(bar))
+                rule.onAllNodes(bar).onFirst()
+            }
+            is Step.Tab -> {
+                val tab = headerTab(step.label)
+                assertTrue("$where: the room has no ${step.label} tab", exists(tab))
+                rule.onAllNodes(tab).onFirst()
+            }
+            is Step.Press -> {
+                val control = control(step.label)
+                assertTrue("$where: no ${step.label} on screen", reveal(control, null))
+                rule.onAllNodes(control).onFirst()
+            }
+            Step.More -> rule.onNode(hasTestTag(ContractIds.navMenu))
+            is Step.Type -> {
+                assertTrue("$where: no search field", exists(hasSetTextAction()))
+                rule.onAllNodes(hasSetTextAction()).onFirst().performTextReplacement(step.text)
+                rule.waitForIdle()
+                return
+            }
+        }
+        node.performClick()
+        if (settle) rule.waitForIdle()
+    }
+
+    private fun check(goal: Goal, model: AppModel) {
+        when (goal) {
+            is Goal.Opens -> {
+                assertTrue("${goal.room} is not open", exists(hasText(goal.room) and isHeading()))
+                goal.tab?.let { assertTrue("${goal.room} › $it is not open", exists(headerTab(it) and isSelected())) }
+            }
+            is Goal.Shows -> assertTrue(
+                "${goal.label} is not on screen",
+                reveal(
+                    control(goal.label),
+                    goal.group?.let { labels -> hasScrollAction() and hasAnyDescendant(labels.map(::hasText).reduce { a, b -> a or b }) },
+                ),
+            )
+            is Goal.Described -> assertTrue("nothing reads \"${goal.text}\"", exists(hasContentDescription(goal.text, substring = true)))
+            is Goal.State -> assertTrue("${goal.what} did not happen", goal.holds(model))
+            is Goal.NotOnMain -> Unit
+        }
+    }
+
+    /** Brings [target] on screen by scrolling, first the row that holds it when [row] is given. */
+    private fun reveal(target: SemanticsMatcher, row: SemanticsMatcher?): Boolean {
+        if (exists(target)) return true
+        val containers = rule.onAllNodes(hasScrollAction())
+        if (row != null) {
+            for (i in containers.fetchSemanticsNodes().indices) {
+                if (exists(row)) break
+                runCatching { containers[i].performScrollToNode(hasAnyDescendant(row) or row) }
+            }
+            if (exists(row)) runCatching { rule.onAllNodes(row).onLast().performScrollToNode(target) }
+        } else {
+            for (i in containers.fetchSemanticsNodes().indices) {
+                if (exists(target)) break
+                runCatching { containers[i].performScrollToNode(target) }
+            }
+        }
+        rule.waitForIdle()
+        return exists(target)
+    }
+
+    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+
+    private val tabRole = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+    private fun barTab(label: String) = tabRole and hasContentDescription(label)
+    private fun headerTab(label: String) = tabRole and hasText(label) and !hasContentDescription(label)
+    private fun control(label: String) = hasText(label) and !hasContentDescription(label) and !isHeading()
+
+    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
+    private fun release(model: AppModel) {
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+    }
+
+    // ---- The table ----
+
+    private sealed interface Step {
+        /** A room on the bar. */
+        data class Bar(val label: String) : Step
+        /** A tab under the room's name. */
+        data class Tab(val label: String) : Step
+        /** Any other control with this text. */
+        data class Press(val label: String) : Step
+        /** The ⋮ More button. */
+        data object More : Step
+        /** Typing a query counts as one tap. */
+        data class Type(val text: String) : Step
+    }
+
+    private sealed interface Goal {
+        data class Opens(val room: String, val tab: String? = null) : Goal
+        /** [group]: the other labels of the scrolling row that holds it. */
+        data class Shows(val label: String, val group: List<String>? = null) : Goal
+        data class Described(val text: String) : Goal
+        class State(val what: String, val reset: ((AppModel) -> Unit)? = null, val holds: (AppModel) -> Boolean) : Goal
+        /** Nothing in the app on main showed this, so there is nothing to keep reachable. */
+        data class NotOnMain(val why: String) : Goal
+    }
+
+    private class Reach(
+        val id: String,
+        val steps: List<Step>,
+        val goal: Goal,
+        val then: Pair<Step, Goal>? = null,
+        /** Why this row needs a third tap. */
+        val why3: String? = null,
+        val withLibrary: Boolean = true,
+        val setUp: (AppModel) -> Unit = {},
+    )
+
+    private val music = Step.Bar("Music")
+    private val watch = Step.Bar("Watch")
+    private val creators = Step.Bar("Creators")
+    private val search = Step.Bar("Search")
+    private val musicLibrary = listOf(music, Step.Tab("Library"))
+    private val myList = listOf(watch, Step.Tab("My list"))
+    private val query = listOf(search, Step.Type("ab"))
+    private val musicHome = Goal.Shows("Quick Picks")
+
+    private val rows: List<Reach> by lazy {
+        buildList {
+            // Rooms on main: Home, Listen, Watch, Discover, Library, Search; and the new Music and Creators.
+            add(Reach("Room.Home", listOf(music), Goal.Opens("Music", "Home")))
+            add(Reach("Room.Music", listOf(music), Goal.Opens("Music", "Home")))
+            add(Reach("Room.Listen", musicLibrary, Goal.Opens("Music", "Library")))
+            add(Reach("Room.Watch", listOf(watch), Goal.Opens("Watch", "Home")))
+            // On main the Discover and Library rooms both drew WatchScreen.
+            add(Reach("Room.Discover", listOf(watch), Goal.Opens("Watch", "Home")))
+            add(Reach("Room.Library", myList, Goal.Opens("Watch", "My list")))
+            add(Reach("Room.Creators", listOf(creators), Goal.Opens("Creators", "Feed")))
+            add(Reach("Room.Search", listOf(search), Goal.Opens("Search")))
+
+            // Each room's tabs.
+            for ((room, tabs) in listOf("Music" to listOf("Home", "Library"), "Watch" to listOf("Home", "My list"), "Creators" to listOf("Feed", "Following"))) {
+                tabs.forEachIndexed { index, tab ->
+                    val steps = if (index == 0) listOf(Step.Bar(room)) else listOf(Step.Bar(room), Step.Tab(tab))
+                    add(Reach("Tab.$room.$tab", steps, Goal.Opens(room, tab)))
+                }
+            }
+
+            // Home's scope pills on main: All · Music · Liked · Watch.
+            add(Reach("HomeScope.All", listOf(music), musicHome))
+            add(Reach("HomeScope.Music", listOf(music), musicHome))
+            add(Reach("HomeScope.Liked", musicLibrary, Goal.Shows("Liked")))
+            add(Reach("HomeScope.Watch", listOf(watch), Goal.Opens("Watch", "Home")))
+
+            // Listen's tabs on main: For You · Liked · Albums · Artists · Tracks.
+            add(Reach("ListenTab.ForYou", listOf(music), musicHome))
+            for (tab in listOf("Liked", "Albums", "Artists", "Tracks")) add(Reach("ListenTab.$tab", musicLibrary, Goal.Shows(tab)))
+
+            // The Quick Picks moods (Listen › For You on main): each opens its picks.
+            for (mood in MUSIC_MOODS) {
+                add(
+                    Reach(
+                        "Mood.${mood.id}", listOf(music), Goal.Shows(mood.label, group = MUSIC_MOODS.map { it.label }),
+                        then = Step.Press(mood.label) to Goal.State("the ${mood.label} picks") { it.musicDiscoverMood.value == mood.id },
+                    ),
+                )
+            }
+
+            // Watch's filters on main: All · Movies · TV Shows · Creators · Clips, and the Saved pill.
+            val filters = listOf("All" to "All", "Movies" to "Movies", "Series" to "TV Shows", "Clips" to "Clips")
+            for ((name, label) in filters) {
+                add(Reach("WatchFilter.$name", listOf(watch), Goal.Shows(label, group = filters.map { it.second })))
+            }
+            add(Reach("WatchFilter.Creators", listOf(creators), Goal.Opens("Creators", "Feed")))
+            add(Reach("Watch.Saved", listOf(watch), Goal.Shows("Saved", group = filters.map { it.second })))
+            // The genre chips under Movies and TV Shows.
+            for ((_, label) in CatalogShelfLogic.DISCOVER_GENRES) {
+                add(
+                    Reach(
+                        "Genre.$label", listOf(watch, Step.Press("Movies")),
+                        Goal.Shows(label, group = CatalogShelfLogic.DISCOVER_GENRES.drop(1).map { it.second }),
+                    ),
+                )
+            }
+
+            // LibraryScreen's pills on main: Movies · TV Shows · Music · Videos, its sort and its Saved pill.
+            for ((name, label) in listOf("Movies" to "Movies", "Series" to "TV Shows", "Videos" to "Videos")) {
+                add(Reach("LibrarySubTab.$name", myList, Goal.Shows(label)))
+            }
+            add(Reach("LibrarySubTab.Music", musicLibrary, Goal.Opens("Music", "Library")))
+            add(Reach("CinemaGridSort.Title", myList, Goal.Shows("A–Z")))
+            add(Reach("CinemaGridSort.Year", myList, Goal.Shows("Year")))
+            add(Reach("MyList.Saved", myList, Goal.Shows("Saved")))
+
+            // Listen › Tracks sort menu: the row reaches its Sort button, which opens the six orders.
+            for (sort in listOf("LibraryOrder", "Title", "Artist", "Album", "Quality", "Size")) {
+                add(Reach("TrackSort.$sort", musicLibrary, Goal.Shows("Tracks"), then = Step.Press("Tracks") to Goal.Shows("Sort"), why3 = TRACKS_WHY))
+            }
+
+            // Search: its scopes after a query, the source toggles in Sources, and the quick jumps.
+            for ((name, label) in listOf(
+                "Top" to "All", "MoviesTv" to "Movies & TV", "Videos" to "Videos", "Music" to "Music",
+                "Lossless" to "Lossless", "Creators" to "Creators", "Library" to "Library", "Sources" to "Sources", "Relays" to "Relays",
+            )) {
+                add(Reach("SearchScope.$name", query, Goal.Shows(label)))
+            }
+            for (source in listOf("Soulseek", "YouTube", "SoundCloud", "Rumble")) {
+                add(Reach("SearchSource.$source", query + Step.Press("Sources"), Goal.Shows(source), why3 = SOURCES_WHY))
+            }
+            add(Reach("DiscoverTab.Cinema", listOf(search, Step.Press("Browse Movies & TV")), Goal.Opens("Watch", "Home")))
+            add(Reach("DiscoverTab.Music", listOf(search, Step.Press("Browse Music")), Goal.Opens("Music", "Home")))
+            add(Reach("DiscoverTab.All", emptyList(), Goal.NotOnMain(DISCOVER_WHY)))
+            add(Reach("DiscoverTab.Videos", emptyList(), Goal.NotOnMain(DISCOVER_WHY)))
+            add(Reach("Search.Soulseek · Lossless", listOf(search), Goal.Shows("Soulseek · Lossless")))
+            add(Reach("Search.Paste link or scan QR", listOf(search), Goal.Shows("Paste link or scan QR")))
+
+            // The utility tray on main (TVs · Add Link · Node · Settings), now the ⋮ More sheet.
+            val tvs = Goal.State("the TVs sheet", reset = { it.showTvsDialog.value = false }) { it.showTvsDialog.value }
+            val addLink = Goal.State("the Add a link sheet", reset = { it.showAddSheet.value = false }) { it.showAddSheet.value }
+            val settings = Goal.State("Settings") { it.screen.value == Screen.Settings }
+            // Sharing opens the node sheet (a material3 modal sheet the test window cannot draw);
+            // RoomsCaptureTest asserts that More › Sharing opens it.
+            add(Reach("Tray.TVs", listOf(Step.More), Goal.Shows("TVs"), then = Step.Press("TVs") to tvs))
+            add(Reach("Tray.Add Link", listOf(Step.More), Goal.Shows("Add a link"), then = Step.Press("Add a link") to addLink))
+            add(Reach("Tray.Node", listOf(Step.More), Goal.Shows("Sharing")))
+            add(Reach("Tray.Settings", listOf(Step.More), Goal.Shows("Settings"), then = Step.Press("Settings") to settings))
+            add(Reach("More.Downloads", listOf(Step.More), Goal.Shows("DOWNLOADS")))
+
+            // Main's room header: the status pill (opens the node sheet) and the vault lock.
+            add(Reach("Header.Status", emptyList(), Goal.Described("Swarm status")))
+            add(
+                Reach("Header.Lock", emptyList(), Goal.Described("Lock vault"), setUp = { it.vaultStatus.value = VaultStatus(configured = true, locked = false) }),
+            )
+
+            // Home with nothing in the library: Find media and Add link.
+            add(Reach("Home.Find media", listOf(music), Goal.Shows("Find media"), then = Step.Press("Find media") to Goal.Opens("Search"), withLibrary = false))
+            add(Reach("Home.Add link", listOf(music), Goal.Shows("Add link"), then = Step.Press("Add link") to addLink, withLibrary = false))
+
+            // Main's Follow a channel button (Watch › Creators).
+            add(Reach("Creators.Follow", listOf(creators, Step.Tab("Following")), Goal.Shows("Follow")))
+        }
+    }
+
+    private fun roomTabIds(): List<String> {
+        val nav = runCatching { Class.forName("com.peartube.app.RoomNav").getField("INSTANCE").get(null) }.getOrNull()
+        assertNotNull("the rooms have their navigation rules", nav)
+        val tabs = nav!!.javaClass.methods.single { it.name == "tabs" }
+        val roomClass = Class.forName("com.peartube.app.Room")
+        return roomClass.enumConstants!!.flatMap { room ->
+            @Suppress("UNCHECKED_CAST")
+            (tabs.invoke(nav, room) as List<String>).map { "Tab.${(room as Enum<*>).name}.$it" }
+        }
+    }
+
+    private fun enumNames(className: String): List<String> =
+        Class.forName(className).enumConstants!!.map { (it as Enum<*>).name }
+
+    /** The relay catalog entries behind the library, checked on load like the capture fixtures. */
+    private val catalogEntries: List<Entry> by lazy {
+        val entries = JSONObject(FIXTURE).getJSONArray("entries")
+        List(entries.length()) { i ->
+            val entry = entries.getJSONObject(i)
+            val values = entry.keys().asSequence().filter { it != "kind" }.associateWith { entry.getJSONObject(it) }
+            for ((name, value) in values) {
+                assertTrue("$name says where it came from", value.optString("source").isNotBlank())
+                Instant.parse(value.getString("measuredAt"))
+                assertTrue("$name is settled", value.optString("state") == "settled")
+            }
+            fun v(name: String) = values.getValue(name).get("value")
+            val id = v("id") as String
+            Entry(
+                key = id, id = id, title = v("title") as String, size = (v("size") as Number).toLong(), sha256 = "sha-$i",
+                local = true, streamUrl = "", sourceKind = "channel",
+                season = values["season"]?.getInt("value"), episode = values["episode"]?.getInt("value"),
+            )
+        }
+    }
+
+    private companion object {
+        /** Enums behind chip groups and tabs on main, by name, so a value with no row fails. */
+        val ENUMS = listOf(
+            "Room" to "com.peartube.app.Room",
+            "HomeScope" to "com.peartube.app.HomeScope",
+            "ListenTab" to "com.peartube.app.ListenTab",
+            "WatchFilter" to "com.peartube.app.WatchFilter",
+            "LibrarySubTab" to "com.peartube.app.LibrarySubTab",
+            "SearchScope" to "com.peartube.app.SearchScope",
+            "SearchSource" to "com.peartube.app.SearchSource",
+            "DiscoverTab" to "com.peartube.app.DiscoverTab",
+            "TrackSort" to "com.peartube.app.TrackSort",
+            "CinemaGridSort" to "com.peartube.app.ui.CinemaGridSort",
+        )
+
+        /** Values on origin/main that the four rooms removed from their enum; each still needs a row. */
+        val REMOVED_VALUES = mapOf(
+            "Room" to listOf("Home", "Listen", "Discover", "Library"),
+            "HomeScope" to listOf("Liked"),
+            "WatchFilter" to listOf("Creators"),
+            "LibrarySubTab" to listOf("Music"),
+        )
+
+        const val TRACKS_WHY = "the sort menu sits in the Tracks tab: on main Listen › Tracks (2 taps), now " +
+            "Music › Library › Tracks, one deeper because Listen became Music's Library tab"
+        const val SOURCES_WHY = "unchanged: the source toggles sit in Search › Sources, which a query opens; " +
+            "on main also 3 (Find, a query, Sources)"
+        const val DISCOVER_WHY = "DiscoverScreen, the only screen that draws DiscoverTab, has no caller on origin/main " +
+            "(git grep 'DiscoverScreen(' finds only its declaration), so main showed no Everything or Videos tab"
+
+        /** Neutral test input for the Quick Picks shelf; the relay holds no music. */
+        val NEUTRAL_SONGS = MusicDiscoverData(
+            mood = "featured", query = "",
+            songs = listOf(SuggestedSong(id = "song-1", title = "Song 1", artist = "Artist 1", album = "Album 1", durationSecs = 180, artUrl = "", previewUrl = "")),
+        )
+
+        /** Neutral test input for Listen's Tracks tab and its sort menu; the relay holds no music. */
+        val NEUTRAL_TRACK = Entry(
+            key = "album-1", id = "album-1", title = "Artist 1 · Album 1", size = 1_000_000L, sha256 = "sha-track",
+            local = true, streamUrl = "", sourceKind = "channel", season = 1, episode = 1,
+            music = MusicMeta(title = "Track 1", artist = "Artist 1"),
+        )
+
+        /** Real catalog titles, ids and sizes, read over HTTP from the PearTube relay (GET /v1/entries). */
+        val FIXTURE = """
+{
+  "entries": [
+    {
+      "id": { "value": "clip:8ca867855cbd76bd", "source": "GET /v1/entries: id of the clip titled below", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "title": { "value": "Lying From You - Linkin Park (Meteora)", "source": "GET /v1/entries: title", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "size": { "value": 4436906, "source": "GET /v1/entries: size in bytes", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" }
+    },
+    {
+      "id": { "value": "imdb:tt0103064", "source": "GET /v1/entries: id of the movie titled below", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "title": { "value": "Terminator 2: Judgment Day", "source": "GET /v1/entries: title", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "size": { "value": 52909268332, "source": "GET /v1/entries: size in bytes", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" }
+    },
+    {
+      "id": { "value": "imdb:tt0103359:s01e37", "source": "GET /v1/entries: id of the episode titled below", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "title": { "value": "Batman: The Animated Series", "source": "GET /v1/entries: title", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "size": { "value": 2691388547, "source": "GET /v1/entries: size in bytes", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "season": { "value": 1, "source": "GET /v1/entries: season", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" },
+      "episode": { "value": 37, "source": "GET /v1/entries: episode", "measuredAt": "2026-12-19T01:39:07Z", "state": "settled" }
+    }
+  ]
+}
+        """.trimIndent()
+    }
+}

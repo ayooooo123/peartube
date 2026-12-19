@@ -850,6 +850,11 @@ for (const action of [
   'detail library versions unrestricted',
   'detail global versions unrestricted',
   'detail normal versions',
+  ...['library', 'global'].flatMap((source) =>
+    ['switch', 'switch automatic', 'switch unrestricted', 'same', 'same unrestricted'].map(
+      (mode) => `detail ${source} versions ${mode}`
+    )
+  ),
   'detail library locked',
   'detail global locked',
   'detail global private',
@@ -917,13 +922,16 @@ for (const action of [
       let releaseRefresh
       let intercept
       if (!global) results.push(version)
-      const fresh = action.endsWith('fresh') || versions
+      const switching = action.includes(' switch')
+      const same = action.includes(' same')
+      if (switching || same) results[0].local = true
+      const fresh = action.endsWith('fresh') || (versions && !switching && !same)
       await withLibrary(
         results,
         async ({ send, evaluate, waitFor }, base, externalPlays) => {
           await send('Page.navigate', { url: base + '#watch' })
           await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
-          if (saved) await evaluate(`$('watchSaved').click()`)
+          if (switching ? !saved : saved) await evaluate(`$('watchSaved').click()`)
           if (!fresh || normal) {
             await evaluate(`document.querySelector('#watchHero .primary').click()`)
             await waitFor(`playerEntry?.key === 'first'`, 'initial show')
@@ -934,6 +942,13 @@ for (const action of [
               return
             }
             await evaluate(`$('pMiniBtn').click()`)
+          }
+          if (switching || same) {
+            assert.equal(await evaluate('videoQueue[1].savedOnly'), switching ? !saved : saved)
+            await evaluate(
+              `enqueueVideo(videoEntry(S.entries[2],'Manual')); window.initialQueue = videoQueue`
+            )
+            if (switching) await evaluate(`$('watchSaved').click()`)
           }
           await evaluate(`document.querySelector('#watchHero a').click()`)
           const sources = `[...document.querySelectorAll('#detailBody button')].find(b=>b.textContent==='Sources')`
@@ -1001,6 +1016,10 @@ for (const action of [
             if (saved) {
               assert.equal(await evaluate('playerEntry.streamUrl'), '/video/middle')
               assert.equal(externalPlays.length, 0)
+            }
+            if (switching || same) {
+              assert.equal(await evaluate('videoQueue === window.initialQueue'), same)
+              assert.equal(await evaluate(`videoQueue.some(q=>q.title==='Manual')`), same)
             }
             return
           }

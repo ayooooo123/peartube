@@ -5176,7 +5176,7 @@ function playRelayEntry (entry) {
   // Sources authorizes this version once, not network playback on later visits
   // to the occurrence. Keep manual additions and the original traversal rules.
   const current = videoQueue[videoQueueIdx]
-  if (current?.kind === 'entry' && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
+  if (matchesVideoScope(current, savedWatchView()) && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
     openPlayer(chosen, 0, Boolean(current.savedOnly))
     return
   }
@@ -7426,11 +7426,14 @@ function startClipQueue (e, startAt, savedOnly) {
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
+function matchesVideoScope (item, savedOnly) {
+  return item?.kind === 'entry' && Boolean(item.savedOnly) === savedOnly
+}
 function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const matches = q => q?.kind === 'entry' && Boolean(q.savedOnly) === savedOnly && currentFile(q.entry)?.key === e.key
+      const matches = q => matchesVideoScope(q, savedOnly) && currentFile(q.entry)?.key === e.key
       const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
         if (savedOnly) return playVideoQueueAt(existingIdx, at)

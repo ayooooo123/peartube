@@ -207,8 +207,9 @@ class RoomsCaptureTest {
         rule.onNodeWithTag(ContractIds.navMenu).performClick()
         capture("more-sheet")
         rule.onNodeWithText("DOWNLOADS").assertIsDisplayed()
-        // Newest first: the relay lists its jobs oldest first.
+        // Newest first: the relay lists its jobs oldest first. With none measured, the sheet says so.
         jobs.asReversed().forEach { rule.onNodeWithText(it.title).assertIsDisplayed() }
+        if (jobs.isEmpty() && pins.isEmpty()) rule.onNodeWithText("Nothing downloading").assertIsDisplayed()
         rule.onNodeWithText("ALSO HERE").assertIsDisplayed()
 
         val places = listOf("TVs" to "tvs", "Add a link" to "add", "Settings" to "settings", "Sharing" to "sharing")

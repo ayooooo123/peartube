@@ -974,7 +974,10 @@ export function createApi(state) {
       const extra = state.mirror?.listProviderJobs?.() || []
       // `complete`: false while the provider job stores are not open (the node or its plugins still start). A client
       // keeps a job that such a list lacks; it is not gone.
-      return { jobs: extra.length ? [...base, ...extra] : base, complete: Boolean(state.mirror) }
+      return {
+        jobs: extra.length ? [...base, ...extra] : base,
+        complete: state.mirror?.jobsReady === true
+      }
     }
     const match = path.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/)
     if (match && req.method === 'GET') {
@@ -1485,6 +1488,7 @@ export function createApi(state) {
       payload = {
         error: err.message,
         ...(err.code ? { code: err.code } : {}),
+        ...(err.jobId ? { jobId: err.jobId } : {}),
         ...(Array.isArray(err.formats) ? { formats: err.formats } : {}),
         ...(err.profile ? { profile: err.profile } : {})
       }

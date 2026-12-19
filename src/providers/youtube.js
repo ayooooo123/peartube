@@ -95,13 +95,11 @@ export function createYoutubePlugin({
 }) {
   const available = typeof ubitInfo === 'function' && typeof downloadPage === 'function'
   const saveJobs = createSaveJobs({ onchange: notify, storage, name: 'youtube' })
-  const { publicJob, listJobs, getJob, cancelJob, changed: onchange } = saveJobs
+  const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
   if (available) removeScratch(workRoot, 'youtube')
   let closed = false
-  // `ubit` holds one connection at a time, so saves run one after another across jobs.
-  let chain = Promise.resolve()
   let lastSearchAt = null
   let lastResultCount = null
   let emptyStreak = 0
@@ -227,7 +225,6 @@ export function createYoutubePlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job, payload)
 
     const run = async () => {
       let workDir = null
@@ -357,11 +354,7 @@ export function createYoutubePlugin({
       }
     }
 
-    const result = chain.then(run)
-    chain = result.catch(() => {})
-    if (payload.wait === true) return result
-    result.catch(() => {})
-    return { queued: true, job: publicJob(job) }
+    return saveJobs.enqueue(job, payload, ctx, resumed, run)
   }
 
   function info() {
@@ -417,7 +410,7 @@ export function createYoutubePlugin({
 
   async function stop() {
     closed = true
-    await saveJobs.stop(chain)
+    await saveJobs.stop()
   }
 
   return {
@@ -432,6 +425,7 @@ export function createYoutubePlugin({
     },
     search,
     mirror,
+    jobsReady: saveJobs.jobsReady,
     listJobs,
     getJob,
     cancelJob,

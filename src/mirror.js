@@ -2062,6 +2062,10 @@ export async function createMirrorHost({
         throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.mirror(payload, ctxFor(name))
     },
+    get jobsReady() {
+      for (const plugin of plugins.values()) if (plugin.jobsReady === false) return false
+      return true
+    },
     // `names`: list only the jobs of these plugins; without it, every plugin's jobs.
     listProviderJobs(names = null) {
       const out = []
@@ -2087,7 +2091,7 @@ export async function createMirrorHost({
     },
     retryProviderJob(jobId) {
       for (const [name, p] of plugins) {
-        const j = p.retryJob?.(jobId, ctxFor(name))
+        const j = p.retryJob?.(jobId, ctxFor(name), { defer: !startupScansDone })
         if (j) return j
       }
       return null

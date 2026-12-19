@@ -880,7 +880,7 @@ export function createSoulseekPlugin({
       })
     } catch (err) {
       logger.error('soulseek jobs load failed:', err?.message || err)
-      return
+      return false
     }
     if (!parsed) return
     const now = Date.now()
@@ -1989,7 +1989,7 @@ export function createSoulseekPlugin({
     return publicSlskJob(j)
   }
 
-  function retryJob(jobId, ctx) {
+  function retryJob(jobId, ctx, { defer = false } = {}) {
     if (!persistJobs || closed) return null
     if (ctx) hostCtx = ctx
     const j = jobs.get(jobId)
@@ -2010,7 +2010,7 @@ export function createSoulseekPlugin({
     meta.autoResumes = 0
     saveJobs()
     onchange?.()
-    executeJob(jobId, null, ctx || hostCtx).catch(() => {})
+    if (!defer) executeJob(jobId, null, ctx || hostCtx).catch(() => {})
     return publicSlskJob(j)
   }
 
@@ -2169,7 +2169,7 @@ export function createSoulseekPlugin({
     closeClient()
   }
 
-  if (persistJobs) loadPersistedJobs()
+  const jobsReady = !persistJobs || loadPersistedJobs() !== false
   // Probe addon availability lazily when configured so /v1/plugins stays unconfigured-inert when credentials are empty,
   // and reports `unavailable` when configured on a platform without a prebuild.
   if (configured())
@@ -2209,6 +2209,7 @@ export function createSoulseekPlugin({
     browse,
     mirror,
     configure,
+    jobsReady,
     listJobs,
     getJob,
     cancelJob,

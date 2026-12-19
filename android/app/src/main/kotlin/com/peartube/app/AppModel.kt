@@ -7996,6 +7996,7 @@ class AppModel(private val app: Application) {
     }
 
     private fun recordSubmittedJob(job: AcquireJob) {
+        jobLists.invalidate()
         val current = acquireJobs.value.filterNot { it.jobId == job.jobId }
         acquireJobs.value = listOf(job) + current
         if (job.isActive) {
@@ -8016,7 +8017,7 @@ class AppModel(private val app: Application) {
     )
 
     private fun hideJobs() {
-        jobLists.accept(jobLists.start()) // invalidate every request issued before this transition
+        jobLists.invalidate()
         jobSessions.hide(status.value?.channel.orEmpty(), jobView())
         discoverSubmittingIds.value = emptySet()
         acquireJobs.value = emptyList()

@@ -25,6 +25,11 @@ class JobListOrder {
 
     fun start(): Long = ++started
 
+    /** Ignore answers started before a local submission or owner transition. */
+    fun invalidate() {
+        applied = started
+    }
+
     /** True when the answer of request [snapshot] is newer than every answer applied so far. */
     fun accept(snapshot: Long): Boolean {
         if (snapshot <= applied) return false

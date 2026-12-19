@@ -340,8 +340,10 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
     var isFailed: Bool { status.lowercased() == "failed" }
     var isDone: Bool { status.lowercased() == "done" }
 
+    var isRecoveryNotice: Bool { !plugin.isEmpty && jobId == "\(plugin)-recovery" }
+
     var canRetry: Bool {
-        isFailed && !saved && (retryable || plugin.lowercased() == "soulseek")
+        !isRecoveryNotice && isFailed && !saved && (retryable || plugin.lowercased() == "soulseek")
     }
 
     /// Why a Retry reply did not start the job again, or nil when it runs again.

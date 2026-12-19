@@ -215,10 +215,11 @@ data class AcquireJob(
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
     val isFailed: Boolean get() = status.lowercase(Locale.ROOT) in FAILED_JOB_STATUSES
     val isRetrying: Boolean get() = phase.equals("retrying", ignoreCase = true)
+    val isRecoveryNotice: Boolean get() = plugin.isNotEmpty() && jobId == "$plugin-recovery"
 
     // Relays that predate `retryable` retry any failed Soulseek job, unless its files are saved.
     val canRetry: Boolean
-        get() = isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
+        get() = !isRecoveryNotice && isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
 
     /** Why a Retry reply did not start the job again, or null when it runs again. */
     fun retryRefusal(): String? =
@@ -239,6 +240,7 @@ data class AcquireJob(
         }
 
     fun statusLabel(): String {
+        if (isRecoveryNotice) return "This save has no account information. Recover it from the original account."
         val st = status.lowercase(Locale.ROOT)
         val pct = progressFraction?.let { (it * 100f).toInt().coerceIn(0, 100) }
         return when (st) {

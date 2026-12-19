@@ -2791,7 +2791,11 @@ $('copyForm').onsubmit = async ev => {
 // Copying: the file is already in a followed channel, so the relay takes that copy from peers instead of downloading.
 // Albums from music sources have their own card under Find music (srcJobItem); this list is everything else.
 const JOB_TEXT = { queued: 'Waiting', copying: 'Copying from peers', running: 'Downloading', announcing: 'Publishing', done: 'Added', failed: 'Failed', cancelled: 'Cancelled' }
+function recoveryNotice () {
+  return h('div', { class: 'item meta wrap' }, 'This save has no account information. Recover it from the original account.')
+}
 function jobItem (j) {
+  if (j.plugin && j.jobId === j.plugin + '-recovery') return recoveryNotice()
   const active = j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing'
   const moving = j.status === 'running' || j.status === 'copying'
   const pct = j.total ? Math.min(100, Math.round((j.bytes || 0) / j.total * 100)) : null
@@ -7018,6 +7022,7 @@ function ytSayFail (id, error) {
 // the album it went into.
 const ytJobSong = j => (j.plugin === 'youtube' || j.plugin === 'soundcloud' || (j.plugin === 'rumble' && j.audio)) && j.fileCount === 1 && j.file ? j.file.replace(/^[0-9]+ - /, '').replace(/[.][a-z0-9]{2,4}$/i, '') : ''
 function srcJobItem (j) {
+  if (j.plugin && j.jobId === j.plugin + '-recovery') return recoveryNotice()
   const yt = isPageSource(j)
   const st = jobState(j)
   const active = MIRROR_ACTIVE.has(j.status)

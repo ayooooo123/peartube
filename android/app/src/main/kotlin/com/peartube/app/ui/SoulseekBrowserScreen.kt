@@ -662,6 +662,10 @@ private fun SoulseekActiveDownloadsCard(
             fontWeight = FontWeight.SemiBold,
         )
         jobs.take(4).forEach { job ->
+            if (job.isRecoveryNotice) {
+                Text(job.statusLabel(), color = Dim, fontSize = 12.sp)
+                return@forEach
+            }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),

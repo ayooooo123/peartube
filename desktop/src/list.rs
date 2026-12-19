@@ -2741,6 +2741,14 @@ impl PearTube {
     }
 
     pub(crate) fn render_job_row(&self, job: AcquireJob, id_prefix: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        if !job.plugin.is_empty() && job.job_id.strip_suffix("-recovery") == Some(job.plugin.as_str()) {
+            return v_flex()
+                .id(SharedString::from(format!("{id_prefix}-{}", job.job_id)))
+                .p_3()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child("This save has no account information. Recover it from the original account.");
+        }
         let active = job.is_active();
         let failed = job.is_failed();
         let done = job.is_done();

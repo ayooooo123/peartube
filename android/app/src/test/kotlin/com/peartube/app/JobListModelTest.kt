@@ -43,6 +43,10 @@ class JobListModelTest {
     @Volatile private var acquireReply: JSONObject? = null
     @Volatile private var holdNext = false
     @Volatile private var release: (() -> Unit)? = null
+    @Volatile private var holdPoll = false
+    @Volatile private var releasePoll: (() -> Unit)? = null
+    private val laterPolls = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+    @Volatile private var holdRefreshes = false
 
     private fun job(jobId: String, plugin: String, status: String) =
         JSONObject().put("jobId", jobId).put("id", "$plugin:album").put("title", "Album").put("plugin", plugin)
@@ -255,6 +259,56 @@ class JobListModelTest {
         assertEquals(1, requests.get())
     }
 
+    @Test
+    fun aPreSubmissionPollCannotEraseAStreamBinding() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        val track = TrackItem(
+            entry = Entry("key", "id", "Song", 0L, "", false, streamUrl = ""),
+            title = "Song", artist = "Artist", album = "Album", albumKey = "", hue = 0, seed = 0L,
+            externalStreamSource = "test", externalSaveUrl = "https://example.org/song",
+        )
+        val running = job("new-job", "http-acquire", "transferring")
+        acquireReply = running
+        model.saveStreamingTrackToLibrary(track)
+        runMain("stream request reached engine") { release != null }
+        holdPoll = true
+        model.refreshAcquireJobs()
+        runMain("empty answer is held") { releasePoll != null }
+        // Hold the post-submit refresh too so the old empty answer arrives first.
+        holdRefreshes = true
+        answer = answer(true, running)
+        val submit = release!!
+        release = null
+        submit()
+        runMain("submitted job was bound") { laterPolls.isNotEmpty() && "new-job" in model.streamingSaveJobs.value.values }
+        releasePoll!!.invoke()
+        releasePoll = null
+        drainMain()
+        assertTrue("the older answer cannot erase the new save", "new-job" in model.streamingSaveJobs.value.values)
+        holdRefreshes = false
+        while (true) (laterPolls.poll() ?: break).invoke()
+        drainMain()
+        model.status.value = a.copy(channel = "B")
+        refresh(model, answer(false))
+        assertTrue("B sees no stream association", model.streamingSaveJobs.value.isEmpty())
+        model.status.value = a
+        refresh(model, answer(true, running))
+        assertTrue("A retains its binding", "new-job" in model.streamingSaveJobs.value.values)
+        refresh(model, answer(true))
+        assertTrue("later authoritative removal applies", model.streamingSaveJobs.value.isEmpty())
+        assertTrue(model.streamingSavedKeys.value.isEmpty())
+    }
+
+    @Test
+    fun recoveryIsInformationNotARetryableTransfer() {
+        val notice = AcquireJob.from(job("soulseek-recovery", "soulseek", "failed"))
+        assertFalse("a recovery notice has no job to retry", notice.canRetry)
+        assertTrue("the user gets recovery guidance", notice.statusLabel().contains("original account"))
+        assertTrue("real failures keep retry", AcquireJob.from(job("real", "soulseek", "failed")).canRetry)
+    }
+
     /** Serves [next] and waits until AppModel applied it. */
     private fun refresh(model: AppModel, next: JSONObject) {
         answer = next
@@ -309,7 +363,12 @@ class JobListModelTest {
                             if (jobs) served.incrementAndGet()
                         }
                     }
-                    if ((jobs && holdNext) || (acquire && requests.get() == 1)) {
+                    if (jobs && holdRefreshes) {
+                        laterPolls.add(send)
+                    } else if (jobs && holdPoll) {
+                        holdPoll = false
+                        releasePoll = send
+                    } else if ((jobs && holdNext) || (acquire && requests.get() == 1)) {
                         holdNext = false
                         release = send
                     } else try {
@@ -335,6 +394,8 @@ class JobListModelTest {
             } catch (t: Throwable) {
                 failure?.addSuppressed(t) ?: throw t
             } finally {
+                while (true) (laterPolls.poll() ?: break).invoke()
+                releasePoll?.invoke()
                 release?.invoke()
                 server.close()
                 engine.join(3_000)

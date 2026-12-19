@@ -27,6 +27,19 @@ function jobRowText(job) {
   return text(jobItem(job))
 }
 
+test('Web Library offers guidance without job actions or private details for a recovery notice', () => {
+  const failed = {
+    plugin: 'soulseek',
+    status: 'failed',
+    title: 'Private song',
+    error: 'Private reason'
+  }
+  const row = jobRowText({ ...failed, jobId: 'soulseek-recovery' })
+  assert.match(row, /original account/)
+  assert.doesNotMatch(row, /Private|Retry|Dismiss|Cancel/)
+  assert.match(jobRowText({ ...failed, jobId: 'real' }), /Dismiss/)
+})
+
 // A device the channel has not admitted keeps its job publishing and retrying (src/acquire.js). The web row said only
 // "Publishing", so the user never saw why it did not finish or that relinking the device fixes it.
 test('Web Library shows why a publishing job does not finish', () => {

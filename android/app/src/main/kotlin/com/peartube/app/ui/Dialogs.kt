@@ -1060,6 +1060,10 @@ fun AddToLibrarySheet(
                         }
                     }
                     jobs.forEach { job ->
+                        if (job.isRecoveryNotice) {
+                            Text(job.statusLabel(), color = Dim, fontSize = 13.sp)
+                            return@forEach
+                        }
                         AcquireJobCard(
                             job = job,
                             onAction = { model.cancelOrDismissJob(job.jobId) },

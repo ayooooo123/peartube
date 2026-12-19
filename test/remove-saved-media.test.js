@@ -328,6 +328,7 @@ test('Remove all saved media: legacy slot consent is per range, including overla
 })
 
 async function legacyFilm(node, id, bytes, name = 'blobs') {
+  assert.equal(typeof node.removeSavedMedia, 'function', 'the node offers Remove all saved media')
   const core = node.store.get({ name })
   await core.ready()
   try {
@@ -344,6 +345,71 @@ async function legacyFilm(node, id, bytes, name = 'blobs') {
   } finally {
     await core.close()
   }
+}
+
+for (const cut of [true, false]) {
+  test(`Legacy cleanup: ${cut ? 'restored cut survives unpin' : 'unrelated pin does not hold a partial replay'}`, async (t) => {
+    const { a, b, links } = await twoNodes(t)
+    const data = randomBytes(3 * 65536)
+    const retained = randomBytes(65536)
+    const film = await legacyFilm(a, 'imdb:tt0088763', data)
+    const other = await legacyFilm(a, 'imdb:tt0133093', retained)
+    const excerpt = await a.publishChannel({
+      type: 'announce',
+      id: 'imdb:tt7654444',
+      title: 'Cut',
+      blobs: film.blobs,
+      blob: { blockOffset: 1, blockLength: 2, byteOffset: 65536, byteLength: 131072 },
+      size: 131072,
+      sha256: sha256(data.subarray(65536))
+    })
+    const slot = await a.blobCore(film.blobs)
+    const copy = b.store.get({ key: slot.key })
+    await copy.ready()
+    links.push(link(a, b))
+    await copy.download({ start: 0, end: 3 }).done()
+    links.pop()()
+    await a.removeSavedMedia({ include: [film.key, excerpt.key] })
+    assert.equal(await slot.count(0, 3), 0)
+    if (cut) {
+      await a.pin(excerpt.key, true)
+      links.push(link(a, b))
+      assert.ok(await until(async () => (await slot.count(1, 3)) === 2, 8000))
+      links.pop()()
+      await a.removeSavedMedia({})
+      assert.equal(
+        await slot.count(1, 3),
+        2,
+        'Remove without selections protects the fully restored Cut'
+      )
+      await a.pin(excerpt.key, true)
+      await a.pin(excerpt.key, false)
+    } else await a.pin(other.key, true)
+    for (const mode of ['global', 'entry', 'automatic']) {
+      if (!cut) {
+        links.push(link(a, b))
+        await slot.download({ start: 0, end: 1 }).done()
+        links.pop()()
+        assert.equal(await slot.count(0, 3), 1)
+      }
+      if (mode === 'automatic') {
+        a.setCacheMaxBytes(1)
+        await a.enforceCacheCeiling({ keepHex: 'ff'.repeat(32) })
+      } else await a.clearCache(mode === 'entry' ? film.key : null)
+      assert.equal(
+        await slot.count(0, 3),
+        cut ? 2 : 0,
+        `${mode} clears only unprotected replay blocks`
+      )
+      assert.equal(sha256(await slot.get(3, { wait: false })), sha256(retained))
+      if (cut)
+        for (let i = 1; i < 3; i++)
+          assert.equal(
+            sha256(await slot.get(i, { wait: false })),
+            sha256(data.subarray(i * 65536, (i + 1) * 65536))
+          )
+    }
+  })
 }
 
 test('Legacy recovery: partial replay obeys entry, global and automatic cleanup after restart', async (t) => {

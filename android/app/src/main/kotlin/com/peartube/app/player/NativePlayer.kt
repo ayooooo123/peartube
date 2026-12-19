@@ -31,6 +31,7 @@ object NativePlayer {
         audioMode: String?,
         frameRateMode: String?,
         preferFel12Bit: Boolean,
+        isBitTorrent: Boolean = false,
     ): Long
 
     @JvmStatic external fun openWithSource(

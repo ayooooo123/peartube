@@ -22,8 +22,11 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CinemaDiscoverData
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
@@ -33,8 +36,11 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
+import com.peartube.app.isSaved
 import com.peartube.app.player.PlayerHost
+import com.peartube.shared.CatalogShelf
 import com.peartube.shared.RecentWatchEntry
+import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -134,7 +140,7 @@ class WatchRoomTest {
         rule.waitForIdle()
         val all = listOf("Movie A", "Movie B", "Movie C", "Show 1", "Show 2", "Clip 1")
         val cases = linkedMapOf(
-            "On this phone" to listOf("Movie B"),
+            "On this phone" to listOf("Movie B", "Show 2"),
             "Watched" to listOf("Movie B"),
             "Saved" to listOf("Movie B", "Show 2"),
             "All" to all,
@@ -225,12 +231,17 @@ class WatchRoomTest {
             rule.waitForIdle()
         }
 
-        // Recently Watched under Saved: a library watch stays exactly when its title is saved. Each card's title
-        // differs from the shelves' so only the Recently Watched card can match.
+        // Recently Watched under Saved: a library watch, or a catalog watch recorded by IMDb id, stays exactly when
+        // its title is saved. Each card's title differs from the shelves' so only the Recently Watched card can match.
         val recent = listOf("Show 2" to "show-2", "Movie A" to "movie-a").map { (title, key) ->
             RecentWatchEntry(
                 id = key, kind = "library", title = "Last night: $title", entryKey = key,
                 positionMs = 600_000L, durationMs = 1_000_000L, watchedAtMs = 1L,
+            )
+        } + listOf("Show 2" to "tt0000202", "Movie A" to "tt0000101").map { (title, imdb) ->
+            RecentWatchEntry(
+                id = "imdb:$imdb", kind = "catalog", title = "Streamed: $title", imdbId = imdb,
+                positionMs = 600_000L, durationMs = 1_000_000L, watchedAtMs = 2L,
             )
         }
         @Suppress("UNCHECKED_CAST")
@@ -240,11 +251,96 @@ class WatchRoomTest {
         rule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("Home")).onFirst().performClick()
         model.watchSavedOnly.value = true
         rule.waitForIdle()
-        for ((title, isSaved) in listOf("Show 2" to true, "Movie A" to false)) {
-            val kept = reveal(hasText("Last night: $title"))
-            if (kept != isSaved) wrong += "Recently Watched under Saved: $title is ${if (kept) "kept, though Saved leaves it out" else "left out, though Saved lists it"}"
+        for (card in listOf("Last night", "Streamed")) {
+            for ((title, isSaved) in listOf("Show 2" to true, "Movie A" to false)) {
+                val kept = reveal(hasText("$card: $title"))
+                if (kept != isSaved) {
+                    wrong += "Recently Watched under Saved: \"$card: $title\" is ${if (kept) "kept, though Saved leaves it out" else "left out, though Saved lists it"}"
+                }
+            }
         }
         assertTrue("Watch's saved marks disagree with Saved:\n" + wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
+    @Test fun aFilteredShelfAsksForMoreOnlyWhenScrolled() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
+        fun item(n: Int) = CatalogBrowseItem(imdbId = "tt00006%02d".format(n), id = "tt00006%02d".format(n), title = "Movie R$n")
+        // Under Saved one item of the shelf passes; the shelf still has more pages.
+        val shelf = mutableStateOf(CatalogShelf(id = "row-r", title = "Row R", type = "movie", items = listOf(item(1)), hasMore = true))
+        var requests = 0
+        activity.setContent {
+            CatalogDiscoveryShelfRow(
+                shelf = shelf.value,
+                onSelectItem = {},
+                onSeeAll = {},
+                onLoadMore = {
+                    requests++
+                    shelf.value = shelf.value.copy(loadingMore = true)
+                },
+            )
+        }
+        rule.waitForIdle()
+        // Each page the model fetches adds items the filter drops: loading ends, and the row is unchanged.
+        repeat(3) {
+            shelf.value = shelf.value.copy(loadingMore = false)
+            rule.waitForIdle()
+        }
+        val wrong = mutableListOf<String>()
+        if (requests != 0) wrong += "with no scroll the row asked for $requests pages"
+
+        // A row that can scroll: a swipe near its end asks once.
+        shelf.value = shelf.value.copy(items = (1..6).map(::item), loadingMore = false)
+        rule.waitForIdle()
+        val row = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)).onFirst()
+        val before = requests
+        row.performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        if (requests != before + 1) wrong += "a swipe to the end asked for ${requests - before} pages, not 1"
+        // That page added nothing, so the model ends paging (hasMore = false); further swipes ask for nothing.
+        shelf.value = shelf.value.copy(loadingMore = false, hasMore = false)
+        rule.waitForIdle()
+        val ended = requests
+        row.performTouchInput { swipeRight() }
+        row.performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        if (requests != ended) wrong += "after an empty page the row asked for ${requests - ended} more"
+        assertTrue("The shelf row pages wrongly:\n" + wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
+    @Test fun onThisPhoneAgreesWithOnDeviceAndHere() {
+        // Saved here and kept, saved here only, partly cached, not here, and a show with one of two episodes here.
+        val titles = listOf(
+            listOf(entry("p", "imdb:tt0000401", "Movie P", local = true, pinned = true)),
+            listOf(entry("l", "imdb:tt0000402", "Movie L", local = true)),
+            listOf(entry("q", "imdb:tt0000403", "Movie Q", local = false).copy(cachedBytes = 500_000L)),
+            listOf(entry("n", "imdb:tt0000404", "Movie N", local = false)),
+            listOf(
+                entry("h1", "imdb:tt0000501:s01e01", "Show H", local = true),
+                entry("h2", "imdb:tt0000501:s01e02", "Show H", local = false),
+            ),
+        )
+        start(titles.flatten())
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")
+        rule.onAllNodes(tab).onFirst().performClick()
+        rule.waitForIdle()
+        val wrong = mutableListOf<String>()
+        if (!exists(hasText("On this phone"))) {
+            wrong += "My list has no On this phone chip"
+        } else {
+            rule.onAllNodes(hasText("On this phone")).onFirst().performClick()
+            rule.waitForIdle()
+            for (files in titles) {
+                val title = files.first().title
+                val onDevice = files.all { resolveEntryOriginLabel(it, null) == "On device" }
+                val saved = files.all { isSaved(it) }
+                val listed = reveal(hasText(title))
+                if (onDevice != saved) wrong += "$title: the title page says ${if (onDevice) "On device" else "not on device"}, isSaved says $saved"
+                if (listed != onDevice) {
+                    wrong += "$title: On this phone ${if (listed) "lists it" else "leaves it out"}, but the title page says ${if (onDevice) "On device" else "not on device"}"
+                }
+            }
+        }
+        assertTrue("On this phone disagrees with On device:\n" + wrong.joinToString("\n"), wrong.isEmpty())
     }
 
     @Test fun onlineTitlesFollowTheLibrarysSavedRule() {

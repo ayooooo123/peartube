@@ -112,7 +112,7 @@ internal fun myListTitles(
 /** What My list says when [filter] leaves no rows. */
 internal fun myListEmptyText(filter: MyListFilter): String = when (filter.show) {
     MyListShow.Saved -> "Nothing saved on this device yet."
-    MyListShow.OnPhone -> "Nothing kept on this phone yet."
+    MyListShow.OnPhone -> "Nothing is fully on this phone yet."
     MyListShow.Watched -> "Nothing watched yet."
     MyListShow.All -> when (filter.kind) {
         LibrarySubTab.Movies -> "No movies in your library yet."

@@ -245,8 +245,8 @@ internal class WatchSeeAllMemory {
 }
 
 /**
- * A recently watched entry's facts for [WatchHomeFilter]. [saved]: the entry belongs to a library title that
- * [savedTitle] accepts, so Saved keeps it exactly when it keeps that title.
+ * A recently watched entry's facts for [WatchHomeFilter]. [saved]: the entry is a library title that [savedTitle]
+ * accepts, by its file or by its IMDb id (a catalog watch), so Saved keeps it exactly when it keeps that title.
  */
 internal fun watchFacts(item: RecentWatchEntry, saved: Boolean): WatchFacts = WatchFacts(
     kind = when {
@@ -370,7 +370,13 @@ internal fun watchHomeView(
         clips = titles.filter { it.kind == LibraryKind.Clip },
         recent = recent.filter { entry ->
             (entry.kind != "library" || entry.entryKey.isBlank() || entry.entryKey !in startedKeys) &&
-                filter.shows(watchFacts(entry, saved = entry.kind == "library" && entry.entryKey in savedKeys))
+                filter.shows(
+                    watchFacts(
+                        entry,
+                        saved = (entry.kind == "library" && entry.entryKey in savedKeys) ||
+                            (entry.imdbId.isNotBlank() && entry.imdbId.trim() in savedIds),
+                    ),
+                )
         }.take(16),
         becauseYouWatched = becauseYouWatched.mapNotNull(::kept).take(3),
         shelves = shelves,
@@ -2950,13 +2956,16 @@ internal fun CatalogDiscoveryShelfRow(
 ) {
     if (shelf.items.isEmpty()) return
     val listState = rememberLazyListState()
+    // Only a scroll near the end asks for the next page. Under a filter the row can keep few of the shelf's items, so
+    // asking whenever the end is in view would page the catalog with no one scrolling.
     LaunchedEffect(listState, shelf.items.size, shelf.hasMore, shelf.loadingMore) {
-        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+        snapshotFlow {
+            listState.isScrollInProgress &&
+                (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= shelf.items.size - 4
+        }
             .distinctUntilChanged()
-            .collect { lastVisible ->
-                if (shelf.hasMore && !shelf.loadingMore && shelf.items.isNotEmpty() && lastVisible >= shelf.items.size - 4) {
-                    onLoadMore()
-                }
+            .collect { scrolledNearEnd ->
+                if (scrolledNearEnd && shelf.hasMore && !shelf.loadingMore) onLoadMore()
             }
     }
 

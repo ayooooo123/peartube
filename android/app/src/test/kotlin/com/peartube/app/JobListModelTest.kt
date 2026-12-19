@@ -260,6 +260,57 @@ class JobListModelTest {
     }
 
     @Test
+    fun youtubeResolutionCannotFallbackIntoAnotherAccount() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        val candidate = YouTubeCandidate("abcdefghijk", "Private song")
+        val previous = ExternalDiscoveryApi.isFailClosed()
+        try {
+            // A fail-closed lookup returns no audio via Dispatchers.IO. Switch before Main handles it.
+            ExternalDiscoveryApi.configureLocalMeta(a.apiUrl, true)
+            model.saveYouTubeTrack(candidate, "Artist", "Album")
+            model.status.value = a.copy(channel = "B")
+            drainMain()
+            assertEquals("no fallback submission under B", 0, requests.get())
+            model.saveYouTubeTrack(candidate, "Artist", "Album")
+            runMain("a current resolution can fall back") { release != null }
+            assertEquals(1, requests.get())
+            release!!.invoke()
+            release = null
+            drainMain()
+        } finally {
+            ExternalDiscoveryApi.configureLocalMeta(a.apiUrl, previous)
+        }
+    }
+
+    @Test
+    fun soundCloudReplyCannotInvalidateAnotherAccountsPoll() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        acquireReply = job("private-a", "soundcloud", "queued")
+        model.saveSoundCloudTrack(SoundCloudCandidate("123", "Private song", url = "https://example.org/song"))
+        runMain("SoundCloud save started") { release != null }
+        model.status.value = a.copy(channel = "B")
+        refresh(model, answer(true, job("b", "soundcloud", "queued")))
+        holdPoll = true
+        answer = answer(true, job("b", "soundcloud", "done"))
+        model.refreshAcquireJobs()
+        runMain("B's poll held") { releasePoll != null }
+        holdRefreshes = true
+        model.notice.value = "B"
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertEquals("B never sees A's job", listOf("b"), model.acquireJobs.value.map { it.jobId })
+        assertEquals("B", model.notice.value)
+        releasePoll!!.invoke()
+        releasePoll = null
+        runMain("B's poll remains valid") { model.acquireJobs.value.singleOrNull()?.isDone == true }
+    }
+
+    @Test
     fun lateStreamSubmissionCannotReplaceAnotherAccountsJobs() = withModel { model ->
         val a = model.status.value!!.copy(channel = "A")
         model.status.value = a
@@ -381,7 +432,9 @@ class JobListModelTest {
                         length -= read
                     }
                     val jobs = line.startsWith("GET /v1/jobs ")
-                    val acquire = line.startsWith("POST /v1/acquire ")
+                    val acquire = line.startsWith("POST /v1/acquire ") ||
+                        line.startsWith("POST /v1/providers/youtube/mirror ") ||
+                        line.startsWith("POST /v1/providers/soundcloud/mirror ")
                     val firstAcquire = acquire && requests.incrementAndGet() == 1
                     val body = (if (jobs) answer else if (acquire) acquireReply ?: JSONObject() else JSONObject()).toString().toByteArray(Charsets.UTF_8)
                     val status = if (jobs || (acquire && acquireReply != null)) "200 OK" else "404 Not Found"

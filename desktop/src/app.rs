@@ -6843,7 +6843,6 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         self.pair_error = None;
-        self.settings_link_open = false;
 
         let old_channel = self
             .status
@@ -6857,34 +6856,21 @@ impl PearTube {
         let old_shelves = self.visited_shelves.clone();
         let old_api = self.api_client();
 
-        let mut next_settings = self.settings.clone();
-        next_settings.tracker = channel_key.clone();
-        // Never persist plaintext mnemonic to disk; pass mnemonic only in memory if no master_seed.
-        keychain::zeroize_string(&mut next_settings.mnemonic);
-        next_settings.onboarding_completed = true;
+        // Stage the link in memory. Until the engine opens, a retry still needs
+        // the recovery form, not a normal startup without the recovery phrase.
+        let mut boot_settings = self.settings.clone();
+        boot_settings.tracker = channel_key;
+        keychain::zeroize_string(&mut boot_settings.mnemonic);
+        boot_settings.onboarding_completed = true;
         if let Some(old_ch) = old_channel.as_ref()
-            && !old_ch.eq_ignore_ascii_case(&channel_key)
+            && !old_ch.eq_ignore_ascii_case(&boot_settings.tracker)
         {
-            next_settings
-                .sources
-                .retain(|s| !s.key.eq_ignore_ascii_case(old_ch));
+            boot_settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(old_ch));
         }
         if !merge_local_data {
-            next_settings.sources.clear();
+            boot_settings.sources.clear();
         }
-        if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
-            keychain::zeroize_string(&mut master_seed);
-            keychain::zeroize_string(&mut mnemonic);
-            self.pairing.finish(operation);
-            self.pair_error = Some(err.into());
-            cx.notify();
-            return Task::ready(());
-        }
-        self.settings = next_settings.clone();
-        self.status = None;
-        self.entries.clear();
-        self.catalog = crate::catalog::Catalog::default();
-        self.show_list(cx);
+        cx.notify();
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
@@ -6901,33 +6887,37 @@ impl PearTube {
                 None
             };
 
-            let w = match worker().await {
-                Ok(w) => w,
-                Err(err) => {
-                    keychain::zeroize_string(&mut master_seed);
-                    keychain::zeroize_string(&mut mnemonic);
-                    let _ = this.update(cx, |this, cx| {
-                        this.pairing.finish(operation);
-                        this.fail(err, cx);
-                    });
-                    return;
-                }
-            };
-
-            let mut boot_settings = next_settings.clone();
             if master_seed.is_empty() && !mnemonic.is_empty() {
                 boot_settings.mnemonic = mnemonic.clone();
             }
-            let start_res = w
-                .start_with_seed(
-                    &boot_settings,
-                    (!master_seed.is_empty()).then_some(master_seed.as_str()),
-                )
-                .await;
+            let started = match worker().await {
+                Ok(w) => w
+                    .start_with_seed(&boot_settings, (!master_seed.is_empty()).then_some(master_seed.as_str()))
+                    .await
+                    .map(|st| (w, st)),
+                Err(err) => Err(err),
+            };
             keychain::zeroize_string(&mut boot_settings.mnemonic);
 
-            match start_res {
-                Ok(st) => {
+            let linked = started.and_then(|(w, st)| {
+                if !boot_settings.tracker.is_empty() && !st.channel.is_empty() {
+                    boot_settings.tracker = st.channel.clone();
+                }
+                this.update(cx, |this, cx| {
+                    boot_settings.save_for_vault(this.vault.configured)?;
+                    this.settings = boot_settings;
+                    this.settings_link_open = false;
+                    this.status = None;
+                    this.entries.clear();
+                    this.catalog = crate::catalog::Catalog::default();
+                    this.show_list(cx);
+                    Ok((w, st))
+                })
+                .map_err(|_| "Account window closed")?
+            });
+
+            match linked {
+                Ok((w, st)) => {
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
                         let _ = w.migrate_local_library().await;
@@ -7028,17 +7018,7 @@ impl PearTube {
 
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
-                    let linked_channel = st.channel.clone();
-                    let opened_explicit_tracker = !next_settings.tracker.is_empty();
                     let _ = this.update(cx, |this, cx| {
-                        // Keep `tracker` empty when we opened `trackers/linked/` (e.g. recovery phrase)
-                        // so subsequent restarts reopen `trackers/linked/` instead of creating an empty
-                        // read-only `trackers/<channel>/` folder.
-                        if opened_explicit_tracker && !linked_channel.is_empty() {
-                            this.settings.tracker = linked_channel;
-                            keychain::zeroize_string(&mut this.settings.mnemonic);
-                            let _ = this.settings.save_for_vault(this.vault.configured);
-                        }
                         let label = if !inviter_name.is_empty() {
                             format!("Linked to “{inviter_name}” — Account Sync active.")
                         } else {
@@ -7057,8 +7037,19 @@ impl PearTube {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
-                        this.pairing.finish(operation);
-                        this.fail(err, cx);
+                        if !this.pairing.finish(operation) {
+                            return;
+                        }
+                        if matches!(this.screen, Screen::Welcome) || this.settings_link_open {
+                            this.pair_error = Some(if this.welcome_mode == WelcomeMode::RecoveryPhrase {
+                                format!("Could not open your library: {err}. Enter your recovery phrase again to retry.").into()
+                            } else {
+                                err.into()
+                            });
+                            cx.notify();
+                        } else {
+                            this.fail_start(err, cx);
+                        }
                     });
                 }
             }

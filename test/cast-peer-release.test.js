@@ -352,7 +352,7 @@ for (const order of ['reply first', 'lookup first']) {
         assert.equal(first.status, 'rejected')
         assert.deepEqual(
           node.commands.map((cmd) => cmd.action),
-          ['load']
+          ['load', 'stop']
         )
       }
     })

@@ -2,12 +2,27 @@
 // its storage kept across reloads, and the account plans each merge with the relay's own planLibrarySet.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import vm from 'node:vm'
-import { LIBRARY_SETS, normalizeLibraryValue, planLibrarySet } from '../src/account-library.js'
-import * as songIdRule from '../src/song-id.js'
 
 const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
+
+// The account's per-item library rules and the song id rule the page embeds, loaded at run time by each test.
+let R
+async function load(path, what) {
+  const url = new URL(path, import.meta.url)
+  assert.ok(existsSync(url), what)
+  return import(url.href)
+}
+async function rules() {
+  R ??= {
+    library: await load(
+      '../src/account-library.js',
+      'src/account-library.js plans the account merge per library item'
+    ),
+    songId: await load('../src/song-id.js', 'src/song-id.js holds the song id rule the page embeds')
+  }
+}
 
 function slice(from, to) {
   const start = UI_SRC.indexOf(from)
@@ -32,12 +47,21 @@ function account(clock) {
     if (url === '/v1/account/merge-plan') {
       const local = opts.body.localSnapshot.likedSongs
       return {
-        likedSongs: planLibrarySet(LIBRARY_SETS[0], local, [...records.values()], tombs, ts)
+        likedSongs: R.library.planLibrarySet(
+          R.library.LIBRARY_SETS[0],
+          local,
+          [...records.values()],
+          tombs,
+          ts
+        )
       }
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
       const key = opts.body.key
-      records.set(key.slice(5), normalizeLibraryValue(key, opts.body.value, ++clock.now, ts))
+      records.set(
+        key.slice(5),
+        R.library.normalizeLibraryValue(key, opts.body.value, ++clock.now, ts)
+      )
       delete tombs[key]
       return { ok: true }
     }
@@ -79,7 +103,7 @@ function page(storage, acct, clock) {
     tileOf: () => null,
     setTimeout: () => 0,
     clearTimeout() {},
-    ...songIdRule
+    ...R.songId
   }
   const code = [
     slice('const LIKED_KEY', 'function likedTrackPairs'),
@@ -102,7 +126,8 @@ function page(storage, acct, clock) {
 const DAWN = { key: 'k:dawn', title: 'Dawn', music: { artist: 'Test Band' } }
 const DUSK = { key: 'k:dusk', title: 'Dusk', music: { artist: 'Test Band' } }
 
-function setup() {
+async function setup() {
+  await rules()
   const clock = { now: 1_000_000 }
   const acct = account(clock)
   const storage = new Map()
@@ -110,7 +135,7 @@ function setup() {
 }
 
 test('an artist-less like synced from another device stays one like after a reload', async () => {
-  const { acct, load } = setup()
+  const { acct, load } = await setup()
   await acct.api('/v1/account/item', {
     method: 'PUT',
     body: {
@@ -140,7 +165,7 @@ test('an artist-less like synced from another device stays one like after a relo
 })
 
 test('an unlike whose account delete failed stays unliked across a reload and reaches the account', async () => {
-  const { acct, load } = setup()
+  const { acct, load } = await setup()
   const first = load()
   first.toggle(DAWN)
   await flush()
@@ -166,7 +191,7 @@ test('an unlike whose account delete failed stays unliked across a reload and re
 })
 
 test('two unlikes made together both reach the account when the first delete fails once', async () => {
-  const { acct, load } = setup()
+  const { acct, load } = await setup()
   const p = load()
   p.toggle(DAWN)
   p.toggle(DUSK)
@@ -191,7 +216,7 @@ test('two unlikes made together both reach the account when the first delete fai
 })
 
 test('a like made while its unlike is still going out ends liked on the account', async () => {
-  const { acct, load } = setup()
+  const { acct, load } = await setup()
   const p = load()
   p.toggle(DAWN)
   await flush()

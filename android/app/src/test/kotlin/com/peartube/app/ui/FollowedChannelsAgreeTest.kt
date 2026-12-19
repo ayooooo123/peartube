@@ -136,6 +136,7 @@ class FollowedChannelsAgreeTest {
             val following = NAMES.filter { shown(hasText(it)) }
             if (following.toSet() != want.toSet()) problems += "Creators › Following lists $following, expected $want"
             val head = when {
+                want.size == 1 -> "1 channel"
                 want.isNotEmpty() -> "${want.size} channels"
                 load == Load.Loaded -> EMPTY
                 load == Load.Loading -> "Loading followed channels…"

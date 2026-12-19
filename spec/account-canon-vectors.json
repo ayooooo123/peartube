@@ -1,0 +1,889 @@
+{
+  "version": 1,
+  "about": "Account Sync key and value canonicalisation (canonicalizeAccountKey / canonicalizeAccountWrite in src/account-sync.js). Shared verbatim by peartube (spec/account-canon-vectors.json) and peartube-native (fixtures/account-canon-vectors.json). Reads skip every case with an error.",
+  "keys": [
+    {
+      "input": "  SOURCE:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF ",
+      "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "input": "source: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "input": "source:bad",
+      "error": "Account source key must be 64 hex characters"
+    },
+    {
+      "input": "Watch:  Channel:ABC/imdb:tt1 ",
+      "key": "watch:Channel:ABC/imdb:tt1"
+    },
+    {
+      "input": "watch:",
+      "error": "Account watch key requires an entryKey"
+    },
+    {
+      "input": "watch:Café",
+      "key": "watch:Café"
+    },
+    {
+      "input": "watch:Café",
+      "key": "watch:Café"
+    },
+    {
+      "input": "Discover:YouTube: UC_Mixed ",
+      "key": "discover:youtube:UC_Mixed"
+    },
+    {
+      "input": "discover:yt",
+      "error": "Account discover key must be discover:<source>:<id>"
+    },
+    {
+      "input": "ACCESS:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF:02",
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:2"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:0x10",
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:16"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1e3",
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1000"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef: 3 ",
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:1.5",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:0",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "error": "Account access key must be access:<64hex>:<epoch>"
+    },
+    {
+      "input": "shelf: Vinyl Peer ",
+      "key": "shelf:Vinyl Peer"
+    },
+    {
+      "input": "shelf:",
+      "error": "Account shelf key requires a peer"
+    },
+    {
+      "input": " Like:  sig:a|b ",
+      "key": "like:sig:a|b"
+    },
+    {
+      "input": "like:",
+      "error": "Account like key requires an id"
+    },
+    {
+      "input": "LIKE:vid:AbC",
+      "key": "like:vid:AbC"
+    },
+    {
+      "input": " ARTIST: Daft Punk ",
+      "key": "artist:daft punk"
+    },
+    {
+      "input": " artist:Daft   PUNK",
+      "key": "artist:daft punk"
+    },
+    {
+      "input": "artist:",
+      "error": "Account artist key requires an id"
+    },
+    {
+      "input": "DEVICE:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "key": "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "input": "device:abc",
+      "error": "Account device key must be 64 hex characters"
+    },
+    {
+      "input": "Music:State",
+      "key": "music:state"
+    },
+    {
+      "input": " PREFS:NETWORK\t",
+      "key": "prefs:network"
+    },
+    {
+      "input": "External:Config",
+      "key": "external:config"
+    },
+    {
+      "input": "soulseeK:config",
+      "key": "soulseek:config"
+    },
+    {
+      "input": "ART: Serj Tankian::X Games ",
+      "key": "art:serj tankian::x games"
+    },
+    {
+      "input": "art:CAFÉ::CAFÉ",
+      "key": "art:café::café"
+    },
+    {
+      "input": "art:İstanbul",
+      "key": "art:i̇stanbul"
+    },
+    {
+      "input": "art:ΟΔΟΣ",
+      "key": "art:οδος"
+    },
+    {
+      "input": "art:",
+      "error": "Account art key requires an album"
+    },
+    {
+      "input": "art:   ",
+      "error": "Account art key requires an album"
+    },
+    {
+      "input": "META:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "key": "meta:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "input": "meta:abc",
+      "error": "Account meta key must be 64 hex characters"
+    },
+    {
+      "input": "favorites:movies",
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "input": "Foo",
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "input": "sources:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "input": "watchx:1",
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "input": " music:state﻿",
+      "key": "music:state"
+    },
+    {
+      "input": " watch:x　",
+      "key": "watch:x"
+    },
+    {
+      "input": "music:state",
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "input": "   ",
+      "error": "Invalid logical account key"
+    },
+    {
+      "input": "watch:😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "key": "watch:😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    },
+    {
+      "input": "watch:😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "error": "Invalid logical account key"
+    },
+    {
+      "input": "watch:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "watch:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "input": "watch:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": "Invalid logical account key"
+    }
+  ],
+  "writes": [
+    {
+      "key": "watch:channel:abc/imdb:tt0133093",
+      "value": {
+        "positionMs": 9000000,
+        "durationMs": 8160000,
+        "id": "",
+        "updatedAt": 1700000100
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:channel:abc/imdb:tt0133093",
+        "value": {
+          "key": "channel:abc/imdb:tt0133093",
+          "id": "channel:abc/imdb:tt0133093",
+          "positionMs": 8160000,
+          "durationMs": 8160000,
+          "updatedAt": 1700000100000
+        }
+      }
+    },
+    {
+      "key": "watch:imdb:tt1",
+      "value": {
+        "posMs": -50,
+        "updatedAt": 1001
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:imdb:tt1",
+        "value": {
+          "key": "imdb:tt1",
+          "id": "imdb:tt1",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1001
+        }
+      }
+    },
+    {
+      "key": "watch:imdb:tt2",
+      "value": {
+        "positionMs": null,
+        "posMs": "1500.7",
+        "durationMs": "3000",
+        "id": [
+          "x"
+        ]
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:imdb:tt2",
+        "value": {
+          "key": "imdb:tt2",
+          "id": "x",
+          "positionMs": 1500,
+          "durationMs": 3000,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:imdb:tt3",
+      "value": null,
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:imdb:tt3",
+        "value": {
+          "key": "imdb:tt3",
+          "id": "imdb:tt3",
+          "positionMs": 0,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "watch:imdb:tt4",
+      "value": {
+        "positionMs": true,
+        "durationMs": [],
+        "id": 42,
+        "updatedAt": "nope"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "watch:imdb:tt4",
+        "value": {
+          "key": "imdb:tt4",
+          "id": "42",
+          "positionMs": 1,
+          "durationMs": 0,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "trackKey": " t1 ",
+        "queueKeys": [
+          " a ",
+          7,
+          "",
+          "b"
+        ],
+        "order": [
+          1,
+          1
+        ],
+        "index": 9,
+        "repeatMode": "ALL",
+        "shuffle": 1,
+        "sourceLabel": "Mix",
+        "updatedAt": 1700000200
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "t1",
+          "queueKeys": [
+            "a",
+            "b"
+          ],
+          "order": [
+            0,
+            1
+          ],
+          "index": 1,
+          "positionMs": 0,
+          "sourceLabel": "Mix",
+          "shuffle": true,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000200000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "trackKey": "solo",
+        "index": -3,
+        "repeatMode": "one",
+        "finished": "yes",
+        "pausedForVideo": 0
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "solo",
+          "queueKeys": [
+            "solo"
+          ],
+          "order": [
+            0
+          ],
+          "index": 0,
+          "positionMs": 0,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "one",
+          "pausedForVideo": false,
+          "finished": true,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "music:state",
+      "value": {
+        "queueKeys": [
+          "a",
+          "b",
+          "c"
+        ],
+        "order": [
+          "2",
+          0,
+          1
+        ],
+        "index": "1.9",
+        "positionMs": 1234.9
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "music:state",
+        "value": {
+          "trackKey": "",
+          "queueKeys": [
+            "a",
+            "b",
+            "c"
+          ],
+          "order": [
+            2,
+            0,
+            1
+          ],
+          "index": 1,
+          "positionMs": 1234,
+          "sourceLabel": "",
+          "shuffle": false,
+          "repeatMode": "off",
+          "pausedForVideo": false,
+          "finished": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "value": {
+        "kind": "tracker",
+        "alias": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+        "updatedAt": 1700000300000
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "value": {
+          "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "kind": "channel",
+          "alias": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa�",
+          "addedAt": 1700000300000
+        }
+      }
+    },
+    {
+      "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "value": {
+        "kind": "mirror",
+        "addedAt": 0
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "value": {
+          "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "kind": "mirror",
+          "alias": "",
+          "addedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "discover:YouTube:UC_x",
+      "value": {
+        "source": " YT ",
+        "id": " UC_x ",
+        "name": "Creator",
+        "url": " https://y/c ",
+        "handle": "@c",
+        "channelId": " UC1 ",
+        "avatarUrl": " HTTPS://img/a.jpg ",
+        "addedAt": 1700000400
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "discover:youtube:UC_x",
+        "value": {
+          "source": "yt",
+          "id": "UC_x",
+          "name": "Creator",
+          "url": "https://y/c",
+          "handle": "@c",
+          "channelId": "UC1",
+          "avatarUrl": "HTTPS://img/a.jpg",
+          "addedAt": 1700000400000
+        }
+      }
+    },
+    {
+      "key": "discover:rumble:abc",
+      "value": {
+        "avatarUrl": "ftp://nope",
+        "channelId": 5,
+        "url": 7
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "discover:rumble:abc",
+        "value": {
+          "source": "rumble",
+          "id": "abc",
+          "name": "",
+          "url": "",
+          "handle": "",
+          "addedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "channel": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        "epoch": 3,
+        "key": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        "updatedAt": 1700000500
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+        "value": {
+          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "epoch": 3,
+          "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "passUri": "peartube://access/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "updatedAt": 1700000500000
+        }
+      }
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "epochKey": " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
+        "addedAt": 1700000600
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+        "value": {
+          "channel": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "epoch": 3,
+          "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "passUri": "peartube://access/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "updatedAt": 1700000600000
+        }
+      }
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "key": "not-hex"
+      },
+      "now": 1700000000000,
+      "error": "Subscriber access key must be 64 hex characters"
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "channel": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+      "now": 1700000000000,
+      "error": "Access pass channel mismatch"
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "epoch": "4"
+      },
+      "now": 1700000000000,
+      "error": "Access pass epoch mismatch"
+    },
+    {
+      "key": "access:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:3",
+      "value": {
+        "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "channel": null
+      },
+      "now": 1700000000000,
+      "error": "Access pass channel mismatch"
+    },
+    {
+      "key": "soulseek:config",
+      "value": {
+        "user": " alice ",
+        "password": "pw",
+        "server": " s:1 ",
+        "share": true,
+        "updatedAt": 1005
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "soulseek:config",
+        "value": {
+          "username": "alice",
+          "password": "pw",
+          "server": "s:1",
+          "sharePublicMusic": true,
+          "updatedAt": 1005
+        }
+      }
+    },
+    {
+      "key": "soulseek:config",
+      "value": {
+        "username": "bob",
+        "password": "",
+        "sharePublicMusic": false
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "soulseek:config",
+        "value": {
+          "username": "bob",
+          "server": "",
+          "sharePublicMusic": false,
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "shelf:VinylPeer",
+      "value": {
+        "label": "Vinyl Peer",
+        "trackCount": 12.8,
+        "folderCount": -2,
+        "visitedAt": 1700000700
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "shelf:VinylPeer",
+        "value": {
+          "peer": "VinylPeer",
+          "label": "Vinyl Peer",
+          "visitedAt": 1700000700000,
+          "trackCount": 12
+        }
+      }
+    },
+    {
+      "key": "shelf:Peer2",
+      "value": {
+        "peer": "  ",
+        "trackCount": "5",
+        "folderCount": null
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "shelf:Peer2",
+        "value": {
+          "peer": "Peer2",
+          "label": "Peer2",
+          "visitedAt": 1700000000000,
+          "trackCount": 5
+        }
+      }
+    },
+    {
+      "key": "prefs:network",
+      "value": {
+        "privateRouting": 1,
+        "relayThrough": [
+          "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+          " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ",
+          "bad",
+          3
+        ],
+        "bootstrap": [
+          "dht.example.org:49737",
+          "dht.example.org:49737",
+          "nope",
+          "h:0",
+          " a.b:1 "
+        ],
+        "updatedAt": 1006
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "prefs:network",
+        "value": {
+          "privateRouting": true,
+          "relayThrough": [
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          ],
+          "bootstrap": [
+            "dht.example.org:49737",
+            "a.b:1"
+          ],
+          "updatedAt": 1006
+        }
+      }
+    },
+    {
+      "key": "device:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "value": {
+        "name": "Phone",
+        "accountWriterKey": " 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF "
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "device:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "value": {
+          "key": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "name": "Phone",
+          "accountWriterKey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "device:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "value": {
+        "name": 12,
+        "accountWriterKey": "short"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "device:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        "value": {
+          "key": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+          "name": "12",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "external:config",
+      "value": {
+        "providers": [
+          {
+            "id": "p"
+          }
+        ],
+        "updatedAt": 1700000800
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "external:config",
+        "value": {
+          "providers": [
+            {
+              "id": "p"
+            }
+          ],
+          "updatedAt": 1700000800000
+        }
+      }
+    },
+    {
+      "key": "external:config",
+      "value": "plain",
+      "now": 1700000000000,
+      "out": {
+        "key": "external:config",
+        "value": "plain"
+      }
+    },
+    {
+      "key": "art:serj tankian::x games",
+      "value": {
+        "artist": "Serj",
+        "url": "https://img/x.jpg"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "art:serj tankian::x games",
+        "value": {
+          "artist": "Serj",
+          "url": "https://img/x.jpg",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "art:x::y",
+      "value": "https://img/y.jpg",
+      "now": 1700000000000,
+      "out": {
+        "key": "art:x::y",
+        "value": "https://img/y.jpg"
+      }
+    },
+    {
+      "key": "meta:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "value": {
+        "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "alias": "Meta"
+      },
+      "now": 1700000000000,
+      "out": {
+        "key": "meta:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "value": {
+          "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "alias": "Meta",
+          "updatedAt": 1700000000000
+        }
+      }
+    },
+    {
+      "key": "favorites:movies",
+      "value": {
+        "ids": [
+          "tt1"
+        ],
+        "updatedAt": 1700000900
+      },
+      "now": 1700000000000,
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "key": "like:sig:daft punk|one more time",
+      "value": {
+        "title": "One More Time",
+        "artist": "Daft Punk",
+        "album": "Discovery",
+        "albumKey": "daft punk|discovery",
+        "entryKey": "e1",
+        "artUrl": "javascript:x",
+        "timestampMs": 1765000000
+      },
+      "now": 1765000000000,
+      "out": {
+        "key": "like:sig:daft punk|one more time",
+        "value": {
+          "id": "sig:daft punk|one more time",
+          "title": "One More Time",
+          "artist": "Daft Punk",
+          "album": "Discovery",
+          "albumKey": "daft punk|discovery",
+          "entryKey": "e1",
+          "artUrl": "",
+          "albumBrowseId": "",
+          "externalVideoId": "",
+          "likedAt": 1765000000000
+        }
+      }
+    },
+    {
+      "key": "artist:Daft Punk",
+      "value": {
+        "name": "Daft Punk",
+        "browseId": "UC123",
+        "favoritedAtMs": 1765000000000
+      },
+      "now": 1765000000000,
+      "out": {
+        "key": "artist:daft punk",
+        "value": {
+          "id": "daft punk",
+          "browseId": "UC123",
+          "name": "Daft Punk",
+          "artUrl": "",
+          "followedAt": 1765000000000
+        }
+      }
+    }
+  ],
+  "tombstones": [
+    {
+      "input": "SOURCE:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "tombstone": {
+        "rev": 2,
+        "ts": 1700000000,
+        "writer": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+      "out": {
+        "key": "source:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "rev": 2,
+        "ts": 1700000000000,
+        "writer": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      }
+    },
+    {
+      "input": "watch:imdb:ttold",
+      "tombstone": {
+        "rev": "3",
+        "ts": 2000,
+        "writer": 5
+      },
+      "out": {
+        "key": "watch:imdb:ttold",
+        "rev": 3,
+        "ts": 2000,
+        "writer": ""
+      }
+    },
+    {
+      "input": "favorites:movies",
+      "tombstone": {
+        "rev": 1,
+        "ts": 1,
+        "writer": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+      "out": null
+    }
+  ]
+}

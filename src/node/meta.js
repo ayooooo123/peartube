@@ -26,7 +26,7 @@ import {
   makeMetaApply,
   mirrorMetaLanding,
   pad5,
-  parseMetaSpec,
+  orderedSubscriptions,
   querySnapshotList,
   querySnapshotSearch,
   registerKnownMetaCores,
@@ -53,6 +53,7 @@ export async function createMeta(ctx) {
   const caches = createMetaCaches(ctx, () => globalSeedFull)
   const { artCache, cardCache, detailCache, segmentsCache, removedMeta } = caches
   const sources = new Map() // metaKeyHex -> SourceState
+  const { addSource, removeSource } = orderedSubscriptions(subscribe, unsubscribe)
   let peerMesh = null
   const metaApplyHooks = caches.createApplyHooks(() => peerMesh)
 
@@ -174,8 +175,7 @@ export async function createMeta(ctx) {
     return sourceView(src)
   }
 
-  async function addSource(spec, opts = {}) {
-    const parsed = parseMetaSpec(spec, opts)
+  async function subscribe(parsed) {
     const existing = sources.get(parsed.key)
     if (existing) {
       if (parsed.alias) existing.alias = parsed.alias
@@ -223,10 +223,7 @@ export async function createMeta(ctx) {
     ctx.replication.destroyWakeup(scopeId)
   }
 
-  async function removeSource(key) {
-    const k = String(key || '')
-      .trim()
-      .toLowerCase()
+  async function unsubscribe(k) {
     const src = sources.get(k)
     if (!src) return { removed: false }
     sources.delete(k)

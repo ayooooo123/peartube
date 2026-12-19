@@ -399,8 +399,8 @@ test(
     const phoneIdentity = await phone.call('identity')
     assert.match(phoneIdentity.channel, /^[0-9a-f]{64}$/)
     await phone.call('accountPut', {
-      key: 'watch/imdb:tt9900002',
-      value: { position: 120, duration: 1800 }
+      key: 'watch:imdb:tt9900002',
+      value: { positionMs: 120_000, durationMs: 1_800_000 }
     })
 
     tv1 = await spawnProductionWorklet()
@@ -535,8 +535,8 @@ test(
     })
     assert.ok(mig.migrated >= 1, `expected >=1 migrated entry, got ${JSON.stringify(mig)}`)
     await tv1.call('accountPut', {
-      key: 'watch/imdb:tt9900010',
-      value: { position: 420, duration: 3600 }
+      key: 'watch:imdb:tt9900010',
+      value: { positionMs: 420_000, durationMs: 3_600_000 }
     })
 
     const hits = await tv1.call('search', { id: 'imdb:tt9900010' })
@@ -560,9 +560,9 @@ test(
     const persistedHits = await tv2.call('search', { id: 'imdb:tt9900010' })
     assert.equal(persistedHits.length, 1)
     assert.equal(persistedHits[0].title, 'Guest Movie To Import')
-    const savedWatch = await tv2.call('accountGet', { key: 'watch/imdb:tt9900010' })
-    assert.equal(savedWatch?.value?.position, 420)
-    assert.equal(savedWatch?.value?.duration, 3600)
+    const savedWatch = await tv2.call('accountGet', { key: 'watch:imdb:tt9900010' })
+    assert.equal(savedWatch?.value?.positionMs, 420_000)
+    assert.equal(savedWatch?.value?.durationMs, 3_600_000)
   }
 )
 

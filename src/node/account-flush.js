@@ -1,4 +1,7 @@
 // Drains sealed-pending offline account writes once the vault unlocks and the Account Autobee is writable.
+import { logger } from '#logger'
+import { canonicalizeAccountKey, canonicalizeAccountWrite } from '../account-sync.js'
+
 export const WORKLET_ACCOUNT_STORAGE_OPTS = {
   writeBufferSize: 4 * 1024 * 1024,
   maxOpenFiles: 16,
@@ -11,6 +14,35 @@ export const WORKLET_ACCOUNT_STORAGE_OPTS = {
   unpartitionedPinningTier: 0,
   optimizeFiltersForMemory: true,
   treeCache: { maxSize: 128 }
+}
+
+// The account write a queued record asks for, or null for a record type the flush ignores. Throws when the
+// write is one the account refuses (an unknown key or an invalid value): it can never succeed on a retry.
+function queuedOp(rec, item) {
+  if (rec.type === 'put' && typeof rec.key === 'string') {
+    canonicalizeAccountWrite(rec.key, rec.value)
+    return { key: rec.key, value: rec.value }
+  }
+  if (rec.type === 'del' && typeof rec.key === 'string') {
+    canonicalizeAccountKey(rec.key)
+    return { key: rec.key, del: true }
+  }
+  const entryKey = rec.entryKey || rec.key || rec.id
+  if ((rec.type === 'watchProgress' || rec.type === 'history') && typeof entryKey === 'string') {
+    const op = {
+      key: `watch:${entryKey}`,
+      value: {
+        key: entryKey,
+        id: rec.id || entryKey,
+        positionMs: Number(rec.positionMs ?? rec.posMs) || 0,
+        durationMs: Number(rec.durationMs) || 0,
+        updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
+      }
+    }
+    canonicalizeAccountWrite(op.key, op.value)
+    return op
+  }
+  return null
 }
 
 export function createAccountFlush(ctx, { canFlush, put, del }) {
@@ -33,22 +65,17 @@ export function createAccountFlush(ctx, { canFlush, put, del }) {
         if (item?.line) consumed.push(item.line)
         continue
       }
+      let op
       try {
-        if (rec.type === 'put' && typeof rec.key === 'string') await put(rec.key, rec.value)
-        else if (rec.type === 'del' && typeof rec.key === 'string') await del(rec.key)
-        else if (
-          (rec.type === 'watchProgress' || rec.type === 'history') &&
-          typeof (rec.entryKey || rec.key || rec.id) === 'string'
-        ) {
-          const entryKey = rec.entryKey || rec.key || rec.id
-          await put(`watch:${entryKey}`, {
-            key: entryKey,
-            id: rec.id || entryKey,
-            positionMs: Number(rec.positionMs ?? rec.posMs) || 0,
-            durationMs: Number(rec.durationMs) || 0,
-            updatedAt: Number(rec.updatedAt || item.ts) || Date.now()
-          })
-        }
+        op = queuedOp(rec, item)
+      } catch (err) {
+        logger.warn('account flush dropped a queued write the account refuses:', err.message)
+        if (item?.line) consumed.push(item.line)
+        continue
+      }
+      try {
+        if (op?.del) await del(op.key)
+        else if (op) await put(op.key, op.value)
         if (item?.line) consumed.push(item.line)
       } catch (err) {
         if (!canFlush()) break

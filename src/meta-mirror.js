@@ -357,7 +357,9 @@ export function createMetaMirror({
   caaUrl = DEFAULT_CAA_URL,
   allowPrivate = false,
   transcode = false,
-  ffmpegBin = undefined
+  ffmpegBin = undefined,
+  // Aborting it stops the mirror before its next outside request.
+  signal = null
 } = {}) {
   if (!node?.meta) throw new Error('createMetaMirror requires a node with node.meta')
   const key = String(metaKey || '')
@@ -371,11 +373,16 @@ export function createMetaMirror({
   const defaultFfmpeg = ffmpegBin
 
   const isClearnetBlocked = () => Boolean(node.privateRouting || node.meta.isP2pOnly?.())
+  // Errors that end the whole mirror, not just the record: stopped, or clearnet refused.
+  const isFatal = (err) => err?.code === 'P2P_ONLY' || err?.code === 'MIRROR_STOPPED'
 
   async function requestBytes(
     url,
     { maxBytes = MAX_ART_BYTES, headers = {}, timeoutMs = 10_000 } = {}
   ) {
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Metadata mirror stopped'), { code: 'MIRROR_STOPPED' })
+    }
     if (isClearnetBlocked()) {
       throw Object.assign(
         new Error('Clearnet metadata fetch refused in P2P-only or private routing mode'),
@@ -391,7 +398,14 @@ export function createMetaMirror({
       }
       return toBytes(res)
     }
-    const res = await send(url, { binary: true, maxBytes, allowPrivate, headers, timeoutMs })
+    const res = await send(url, {
+      binary: true,
+      maxBytes,
+      allowPrivate,
+      headers,
+      timeoutMs,
+      signal
+    })
     if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status} fetching ${url}`)
     return res.body
   }
@@ -401,7 +415,7 @@ export function createMetaMirror({
       const buf = await requestBytes(url, { maxBytes: MAX_JSON_BYTES, headers })
       return buf ? JSON.parse(b4a.toString(buf, 'utf8')) : null
     } catch (err) {
-      if (err?.code === 'P2P_ONLY') throw err
+      if (isFatal(err)) throw err
       return null
     }
   }
@@ -456,7 +470,7 @@ export function createMetaMirror({
       else counts.artAdded++
       return { hash: art.hash, thumbHash: art.thumbHash }
     } catch (err) {
-      if (err?.code === 'P2P_ONLY') throw err
+      if (isFatal(err)) throw err
       return { hash: '', thumbHash: b4a.alloc(0) }
     }
   }
@@ -538,9 +552,12 @@ export function createMetaMirror({
     let artAdded = 0
     let artDeduped = 0
     const errors = []
+    // A failed record counts toward the limit too, so a channel that refuses every write (or a source that answers
+    // nothing) costs at most `limit` records of outside requests. An abort stops the scan before the next request.
     for (const id of uniqueIds) {
-      if (mirrored >= maxCount) break
+      if (mirrored + errors.length >= maxCount || signal?.aborted) break
       if (await node.meta.getCard(id)) continue
+      if (signal?.aborted) break
       try {
         const res = id.startsWith('imdb:')
           ? await mirrorCinemetaTitle(id)
@@ -551,6 +568,7 @@ export function createMetaMirror({
           artDeduped += res.artDeduped
         }
       } catch (err) {
+        if (err?.code === 'MIRROR_STOPPED') break
         errors.push({ id, error: err?.message || String(err) })
       }
     }

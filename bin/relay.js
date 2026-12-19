@@ -1,7 +1,7 @@
 #!/usr/bin/env bare
 import 'bare-process/global'
 import { createServer as createHttpsServer } from 'node:https'
-import { mkdirSync, unlinkSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
 import { createNode, idleStatus } from '../src/index.js'
@@ -93,22 +93,13 @@ const {
   saveSources,
   syncDirectory,
   fallbackJobs,
-  readSavedMetaChannelKey,
+  readSavedMetaChannel,
   saveMetaChannelKey
 } = createRelayPersistence({ storage, env, cfg, getNode: () => state.node })
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
-state.onMetaSourcesChanged = (list) => {
-  const savedLocal = readSavedMetaChannelKey()
-  if (savedLocal && !list.some((s) => s.key === savedLocal)) {
-    try {
-      unlinkSync(metaChannelFile)
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        console.error(JSON.stringify({ msg: 'meta-channel unlink failed', error: reasonOf(err) }))
-      }
-    }
-  }
+state.onMetaSourcesChanged = (list, change) => {
+  autoMirror.noteMetaSources(list, change)
   try {
     settings.update({ metaSources: list.map((s) => s.key) })
   } catch (err) {
@@ -280,7 +271,8 @@ const searchServe = () =>
 
 const autoMirror = createAutoMirrorController({
   cfg,
-  readSavedMetaChannelKey,
+  metaChannelFile,
+  readSavedMetaChannel,
   saveMetaChannelKey,
   getStateNode: () => state.node,
   isShuttingDown: () => shuttingDown
@@ -305,7 +297,7 @@ async function start() {
     dhtPort: cfg('dhtPort') || undefined,
     privateRouting: cfg('privateRouting'),
     relayThrough: list(cfg('relayThrough')),
-    metaSources: cfg('metaSources'),
+    metaSources: autoMirror.nodeMetaSources(cfg('metaSources')),
     p2pOnlyMetadata: cfg('p2pOnlyMetadata'),
     seedFullMetadata: cfg('seedFullMetadata'),
     lan: lanFactory(),
@@ -327,17 +319,14 @@ async function start() {
   }
   state.fallbackStatus.tracker = node.status().tracker
   state.node = node
+  // Queue recovery before any owner request can start removing this source.
+  triggerAutoMirrorMetadata()
   node.setCacheMaxBytes(cfg('cacheMaxGb') * 1e9)
   node.onAccountChange?.(() => {
     state.external?.syncFromAccount().catch(() => {})
   })
   await state.external?.applyNodeState?.().catch(() => {})
   state.external?.syncFromAccount().catch(() => {})
-  const savedLocalMeta = readSavedMetaChannelKey()
-  if (savedLocalMeta)
-    await node.meta?.addSource?.(savedLocalMeta).catch((err) => {
-      void err
-    })
   node.serveSearch(searchServe())
   await syncDirectory(node.listSources()).catch((err) =>
     console.error(JSON.stringify({ msg: 'directory sync failed', error: err.message }))
@@ -398,7 +387,6 @@ async function start() {
       )
     }
   )
-  triggerAutoMirrorMetadata()
   api.notify('update')
 }
 
@@ -475,12 +463,13 @@ async function reopen() {
   await start()
 }
 
-state.extraStatus = () => {
+state.extraStatus = ({ owner = false } = {}) => {
   const lan = state.node?.lanEndpoint()
   return {
     lan: lan ? { host: lan.host, port: lan.port } : null,
     privateRouting: Boolean(state.node?.privateRouting),
-    privateGuard: guardCtrl.status()
+    privateGuard: guardCtrl.status(),
+    metaChannel: autoMirror.status({ owner })
   }
 }
 // Live settings apply in place; any other change reopens the node. A failed reopen leaves its keys in `restartNeeded`.
@@ -502,6 +491,7 @@ state.applySettings = (changed) =>
         mirrorConfig,
         searchServe,
         triggerAutoMirrorMetadata,
+        nodeMetaSources: autoMirror.nodeMetaSources,
         lanHost,
         lanFactory
       })

@@ -5,10 +5,14 @@ import {
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import { canonicalizeLibraryKey, normalizeLibraryValue } from './account-library.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
 const MAX_KEY_LEN = 512
+const UNKNOWN_ACCOUNT_KEY =
+  'Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config'
+const SINGLE_KEYS = new Set(['music:state', 'soulseek:config', 'prefs:network', 'external:config'])
 const MAX_QUEUE_KEYS = 500
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -59,8 +63,7 @@ export function canonicalizeAccountKey(logicalKey) {
   const trimmed = logicalKey.trim()
   if (!trimmed || trimmed.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
   const lower = trimmed.toLowerCase()
-  if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network')
-    return lower
+  if (SINGLE_KEYS.has(lower)) return lower
   if (lower.startsWith('source:')) {
     const ch = lower.slice(7).trim()
     if (!HEX64.test(ch)) throw new Error('Account source key must be 64 hex characters')
@@ -93,12 +96,24 @@ export function canonicalizeAccountKey(logicalKey) {
     if (!peer) throw new Error('Account shelf key requires a peer')
     return `shelf:${peer}`
   }
+  const libraryKey = canonicalizeLibraryKey(trimmed, lower)
+  if (libraryKey) return libraryKey
   if (lower.startsWith('device:')) {
     const writer = lower.slice(7).trim()
     if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')
     return `device:${writer}`
   }
-  return trimmed
+  if (lower.startsWith('art:')) {
+    const album = lower.slice(4).trim()
+    if (!album) throw new Error('Account art key requires an album')
+    return `art:${album}`
+  }
+  if (lower.startsWith('meta:')) {
+    const ch = lower.slice(5).trim()
+    if (!HEX64.test(ch)) throw new Error('Account meta key must be 64 hex characters')
+    return `meta:${ch}`
+  }
+  throw new Error(UNKNOWN_ACCOUNT_KEY)
 }
 
 function normalizeMusicOrder(rawOrder, len) {
@@ -264,6 +279,8 @@ export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) 
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
   if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
+  const libraryValue = normalizeLibraryValue(key, obj, now, normalizeTsMs)
+  if (libraryValue) return { key, value: libraryValue }
   if (isPlainObj(value))
     return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
   return { key, value }

@@ -2,13 +2,11 @@ package com.peartube.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,16 +49,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -86,11 +86,44 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-private enum class SettingsWorkspace(val label: String) {
-    Streaming("Streaming"),
-    Account("Account"),
-    Network("Network"),
-    Media("Media"),
+private enum class SettingsWorkspace(val label: String, val hint: String, val icon: ImageVector) {
+    Playback("Playback", "Bottom bar and MIDI sound", MusicNoteIcon),
+    Media("Storage", "Saved media and cache", DownloadIcon),
+    Streaming("Sources", "Where PearTube looks for things", SearchIcon),
+    Account("Sharing", "Your devices and your library", TvIcon),
+    Network("Relays", "Advanced. Routing and privacy", SettingsIcon),
+    Support("About & support", "Build details and diagnostics", InfoIcon),
+}
+
+@Composable
+private fun SettingsSection(
+    section: SettingsWorkspace,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClick = onToggle)
+            .heightIn(min = 60.dp)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(section.icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(section.label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(section.hint, color = Dim, fontSize = 13.sp)
+        }
+        Icon(if (expanded) ChevronUpIcon else MinimizeIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+    }
+    if (expanded) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            content()
+        }
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 }
 
 private enum class SettingsTray {
@@ -142,6 +175,8 @@ fun SettingsScreen(model: AppModel) {
     val workspace = remember(workspaceName) {
         SettingsWorkspace.entries.firstOrNull { it.name == workspaceName } ?: SettingsWorkspace.Streaming
     }
+    var expanded by rememberSaveable(workspace) { mutableStateOf(listOf(workspace)) }
+    val scroll = rememberScrollState()
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
 
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
@@ -158,8 +193,9 @@ fun SettingsScreen(model: AppModel) {
     val relayScope = rememberCoroutineScope()
     val apiBase = status?.apiUrl?.trim().orEmpty()
 
-    LaunchedEffect(activeTray, workspace, apiBase) {
-        if ((activeTray != SettingsTray.RelayMode && workspace != SettingsWorkspace.Network) || apiBase.isEmpty()) return@LaunchedEffect
+    val showingNetwork = SettingsWorkspace.Network in expanded
+    LaunchedEffect(activeTray, showingNetwork, apiBase) {
+        if ((activeTray != SettingsTray.RelayMode && !showingNetwork) || apiBase.isEmpty()) return@LaunchedEffect
         relayBusy = true
         LoopbackApi { apiBase }.getRelaySettings()
             .onSuccess { relayDraft = it }
@@ -277,39 +313,19 @@ fun SettingsScreen(model: AppModel) {
             .navigationBarsPadding(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Clean Minimal Header: Circular Back + Settings + Subtle Status/Bar Pill
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .semantics { contentDescription = "Back" }
-                        .tactilePress { model.popScreen() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
-                }
-                Text(
-                    text = "Settings",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp,
-                    color = Ink,
-                    modifier = Modifier.weight(1f),
-                )
+                CinemaIcon(ChevronLeftIcon, "Back", Ink) { model.popScreen() }
                 Row(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(CardBg)
                         .tactilePress {
-                            model.settingsWorkspaceName.value = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
+                            expanded = listOf(if (peers > 0L) SettingsWorkspace.Network else SettingsWorkspace.Playback)
+                            scope.launch { scroll.scrollTo(0) }
                         }
                         .padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -332,31 +348,21 @@ fun SettingsScreen(model: AppModel) {
                 }
             }
 
-            // Gliding 4-Workspace Rail (sole bright Pearl rail on the screen)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 16.dp),
-            ) {
-                val workspaces = SettingsWorkspace.entries
-                GlidingSegmentedRail(
-                    labels = workspaces.map { it.label },
-                    selectedIndex = workspaces.indexOf(workspace).coerceAtLeast(0),
-                    onSelect = { model.settingsWorkspaceName.value = workspaces[it].name },
-                    height = 42.dp,
-                )
-            }
-
-            // Airy Workspace Canvas (20dp margins, 28dp section cadence directly on OLED Bg)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(horizontal = 20.dp)
                     .padding(top = 6.dp, bottom = if (hasPendingNodeChanges) 96.dp else 36.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp),
             ) {
+                Text(
+                    text = "Settings",
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                    color = Ink,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
                 problem?.let { err ->
                     Text(
                         text = err,
@@ -370,18 +376,49 @@ fun SettingsScreen(model: AppModel) {
                     )
                 }
 
-                AnimatedContent(
-                    targetState = workspace,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
-                    label = "settingsWorkspace",
-                ) { currentTab ->
-                    Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                for (currentTab in SettingsWorkspace.entries) {
+                    val open = currentTab in expanded
+                    SettingsSection(currentTab, open, onToggle = {
+                        expanded = if (open) expanded - currentTab else expanded + currentTab
+                    }) {
                         when (currentTab) {
                             SettingsWorkspace.Streaming -> {
-                                ExternalStreamingSettingsSection(model = model)
+                                SourceSettings(model, onAdded = {
+                                    if (SettingsWorkspace.Account !in expanded) expanded = expanded + SettingsWorkspace.Account
+                                }) {
+                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
+                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
+                                    Column(Modifier.fillMaxWidth().cardSurface(CardShape)) {
+                                        GroupedTrayRow(
+                                            title = "Channel Keys",
+                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
+                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.ChannelKeys },
+                                        )
+                                        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = ListDivider)
+                                        GroupedTrayRow(
+                                            title = "Soulseek Network",
+                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
+                                            statusDot = if (isSlskConnected) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                        )
+                                    }
+                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    ExternalStreamingSettingsSection(model = model)
+                                }
                             }
 
                             SettingsWorkspace.Account -> {
+                                Column(Modifier.padding(start = 32.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (identity == null) Text("Device list unavailable", color = Dim, fontSize = 13.sp)
+                                    QuietActionButton(
+                                        text = if (pairBusy) "Preparing…" else "Link a device",
+                                        icon = AddIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.startAddDevice() },
+                                    )
+                                }
                                 // 01 · VAULT SECURITY PLATE (Mullvad / Opal architectural plate)
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     val vaultAccent = when {
@@ -636,82 +673,45 @@ fun SettingsScreen(model: AppModel) {
                                         onClick = { model.openLinkTvSheet() },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HeroPrimaryButton(
-                                            text = if (pairBusy) "Preparing…" else "Link Device",
-                                            icon = DevicesIcon,
-                                            enabled = !pairBusy,
-                                            shape = PillShape,
-                                            onClick = { model.startAddDevice() },
-                                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .heightIn(min = 44.dp)
-                                                .cardSurface(PillShape)
-                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Icon(QrCodeScannerIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                                                Text(
-                                                    "Join Device",
-                                                    color = Ink,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
+                                    QuietActionButton(
+                                        text = "Join Device",
+                                        icon = QrCodeScannerIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.openLinkDeviceSheet() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                 }
 
-                                // 03 · CHANNELS & SOULSEEK (Single Unified Hairline Plate)
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    EngravedSectionHeader(
-                                        index = "03",
-                                        title = "Channels & Music",
-                                        statusText = if (settings.sources.isNotEmpty()) "${settings.sources.size} FOLLOWED" else null,
-                                        statusColor = Accent,
-                                    )
-                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
-                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .cardSurface(CardShape),
-                                    ) {
-                                        GroupedTrayRow(
-                                            title = "Channel Keys",
-                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
-                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.ChannelKeys },
-                                        )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = ListDivider,
-                                        )
-                                        GroupedTrayRow(
-                                            title = "Soulseek Network",
-                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
-                                            statusDot = if (isSlskConnected) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = ShareImportMode.entries.map { it.label },
+                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
+                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
+                                            subtle = true,
                                         )
                                     }
-                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
-                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = PodcastImportFormat.entries.map { it.label },
+                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
+                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
+                                            subtle = true,
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsWorkspace.Network -> {
+                                QuietActionButton(
+                                    text = "Add a relay",
+                                    icon = AddIcon,
+                                    onClick = { activeTray = SettingsTray.RelaysBootstrap },
+                                    modifier = Modifier.padding(start = 32.dp),
+                                )
                                 // 01 · MULLVAD / WARP DIRECT-CONTROL ROUTING MATRIX
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     EngravedSectionHeader(
@@ -888,45 +888,6 @@ fun SettingsScreen(model: AppModel) {
                             }
 
                             SettingsWorkspace.Media -> {
-                                // 01 · BOTTOM BAR LAB (Live 3-Style Switcher for Optical Loupe, Hi-Fi Monolith & Kinetic Pendulum)
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    val styles = NavbarStyle.entries
-                                    val activeStyle = NavbarLabState.style
-                                    EngravedSectionHeader(
-                                        index = "01",
-                                        title = "Bottom Bar Lab",
-                                        statusText = activeStyle.shortLabel,
-                                        statusColor = BrandHover,
-                                    )
-                                    GlidingSegmentedRail(
-                                        labels = styles.map { it.shortLabel },
-                                        selectedIndex = styles.indexOf(activeStyle).coerceAtLeast(0),
-                                        onSelect = { idx ->
-                                            val chosen = styles[idx]
-                                            NavbarLabState.style = chosen
-                                            model.setNavbarStyleName(chosen.name)
-                                        },
-                                        height = 42.dp,
-                                        subtle = true,
-                                    )
-                                    Text(
-                                        text = activeStyle.summary,
-                                        color = Dim,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 17.5.sp,
-                                    )
-                                    if (activeStyle == NavbarStyle.KineticPendulum) {
-                                        HardwareToggleLine(
-                                            title = "Anchor Pendulum on right thumb",
-                                            checked = NavbarLabState.pendulumOnRight,
-                                            onToggle = { onRight ->
-                                                NavbarLabState.pendulumOnRight = onRight
-                                                model.setPendulumOnRight(onRight)
-                                            },
-                                        )
-                                    }
-                                }
-
                                 // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     LaunchedEffect(Unit) {
@@ -1234,34 +1195,44 @@ fun SettingsScreen(model: AppModel) {
                                         }
                                     }
                                 }
+                            }
 
-                                // 03 · SMART SHARING & IMPORTS
-                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = ShareImportMode.entries.map { it.label },
-                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
-                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
-                                            subtle = true,
-                                        )
-                                    }
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = PodcastImportFormat.entries.map { it.label },
-                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
-                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
-                                            subtle = true,
+                            SettingsWorkspace.Playback -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val styles = NavbarStyle.entries
+                                    val activeStyle = NavbarLabState.style
+                                    EngravedSectionHeader(
+                                        index = "01",
+                                        title = "Bottom Bar Lab",
+                                        statusText = activeStyle.shortLabel,
+                                        statusColor = BrandHover,
+                                    )
+                                    GlidingSegmentedRail(
+                                        labels = styles.map { it.shortLabel },
+                                        selectedIndex = styles.indexOf(activeStyle).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            val chosen = styles[idx]
+                                            NavbarLabState.style = chosen
+                                            model.setNavbarStyleName(chosen.name)
+                                        },
+                                        height = 42.dp,
+                                        subtle = true,
+                                    )
+                                    Text(activeStyle.summary, color = Dim, fontSize = 12.5.sp, lineHeight = 17.5.sp)
+                                    if (activeStyle == NavbarStyle.KineticPendulum) {
+                                        HardwareToggleLine(
+                                            title = "Anchor Pendulum on right thumb",
+                                            checked = NavbarLabState.pendulumOnRight,
+                                            onToggle = { onRight ->
+                                                NavbarLabState.pendulumOnRight = onRight
+                                                model.setPendulumOnRight(onRight)
+                                            },
                                         )
                                     }
                                 }
-
-                                // 04 · PLAYBACK & MIDI SOUNDFONT CARTRIDGE
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     EngravedSectionHeader(
-                                        index = "04",
+                                        index = "02",
                                         title = "Playback & MIDI",
                                         statusText = if (bankSelected) "SF2 LOADED" else "DEFAULT SYNTH",
                                         statusColor = if (bankSelected) Accent else Dim,
@@ -1303,12 +1274,13 @@ fun SettingsScreen(model: AppModel) {
                                     }
                                 }
                             }
+                            SettingsWorkspace.Support -> {
+                                AboutThisBuildRow()
+                                DiagnosticsRow(model)
+                            }
                         }
                     }
                 }
-
-                AboutThisBuildRow()
-                DiagnosticsRow(model)
             }
         }
 

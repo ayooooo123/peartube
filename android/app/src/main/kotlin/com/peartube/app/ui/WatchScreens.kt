@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -2956,16 +2957,31 @@ internal fun CatalogDiscoveryShelfRow(
 ) {
     if (shelf.items.isEmpty()) return
     val listState = rememberLazyListState()
-    // Only a scroll near the end asks for the next page. Under a filter the row can keep few of the shelf's items, so
-    // asking whenever the end is in view would page the catalog with no one scrolling.
-    LaunchedEffect(listState, shelf.items.size, shelf.hasMore, shelf.loadingMore) {
+    // One request per new scroll movement near the end. Under a filter the row can keep few of the shelf's items, so a
+    // page that adds nothing visible must not lead to another request until the user scrolls past where they last
+    // asked. The observer does not restart when loading ends; it reads the shelf's latest state, and waits for the shelf
+    // to change after a request, since drag events can arrive before the row sees the shelf loading.
+    val currentShelf by rememberUpdatedState(shelf)
+    val currentOnLoadMore by rememberUpdatedState(onLoadMore)
+    LaunchedEffect(listState, shelf.id) {
+        var askedAt = -1L
+        var askedOf: CatalogShelf? = null
         snapshotFlow {
-            listState.isScrollInProgress &&
-                (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) >= shelf.items.size - 4
+            if (listState.isScrollInProgress) {
+                listState.firstVisibleItemIndex.toLong() * Int.MAX_VALUE + listState.firstVisibleItemScrollOffset
+            } else {
+                -1L
+            }
         }
             .distinctUntilChanged()
-            .collect { scrolledNearEnd ->
-                if (scrolledNearEnd && shelf.hasMore && !shelf.loadingMore) onLoadMore()
+            .collect { position ->
+                val row = currentShelf
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                if (position > askedAt && row !== askedOf && row.hasMore && !row.loadingMore && lastVisible >= row.items.size - 4) {
+                    askedAt = position
+                    askedOf = row
+                    currentOnLoadMore()
+                }
             }
     }
 

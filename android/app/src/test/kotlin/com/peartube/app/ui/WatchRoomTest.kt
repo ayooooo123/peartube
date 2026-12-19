@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
@@ -288,14 +289,40 @@ class WatchRoomTest {
         val wrong = mutableListOf<String>()
         if (requests != 0) wrong += "with no scroll the row asked for $requests pages"
 
-        // A row that can scroll: a swipe near its end asks once.
+        // A row that can scroll, with its end in view.
         shelf.value = shelf.value.copy(items = (1..6).map(::item), loadingMore = false)
         rule.waitForIdle()
         val row = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.HorizontalScrollAxisRange)).onFirst()
+        // A held drag near the end: the page completes while the finger stays down and still, and the filter drops
+        // what it added.
+        val held = requests
+        row.performTouchInput {
+            down(center)
+            repeat(6) { moveBy(Offset(-40f, 0f)) }
+        }
+        rule.waitForIdle()
+        if (requests != held + 1) wrong += "a held drag asked for ${requests - held} pages, not 1"
+        repeat(3) {
+            shelf.value = shelf.value.copy(loadingMore = false)
+            rule.waitForIdle()
+        }
+        if (requests != held + 1) wrong += "with the finger still, finished pages led to ${requests - held - 1} more requests"
+        row.performTouchInput { moveBy(Offset(-40f, 0f)) }
+        rule.waitForIdle()
+        if (requests != held + 2) wrong += "one further move asked for ${requests - held - 1} pages, not 1"
+        row.performTouchInput {
+            advanceEventTime(1_000)
+            up()
+        }
+        shelf.value = shelf.value.copy(loadingMore = false)
+        rule.waitForIdle()
+
+        // A swipe further on asks once.
         val before = requests
         row.performTouchInput { swipeLeft() }
         rule.waitForIdle()
         if (requests != before + 1) wrong += "a swipe to the end asked for ${requests - before} pages, not 1"
+
         // That page added nothing, so the model ends paging (hasMore = false); further swipes ask for nothing.
         shelf.value = shelf.value.copy(loadingMore = false, hasMore = false)
         rule.waitForIdle()

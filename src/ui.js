@@ -3127,6 +3127,7 @@ function selectLikedChannel (channel = '') {
   legacyLiked.clear()
   likeWrites.clear()
   likeVersions.clear()
+  unsavedLikes.clear()
   clearTimeout(likeRetry)
   likeDraining = false
   likedMergeEdits = null
@@ -3176,14 +3177,52 @@ const likedFromAccount = r => ({ ...likeFields(r), addedAt: r.likedAt || 0 })
 const LIKE_WRITES_KEY = 'peartube.likedWrites.v1'
 const likeWrites = new Map()
 const likeVersions = new Map()
+const unsavedLikes = new Map()
+const backupPrefix = () => 'peartube.likeBackup.v1:' + likedChannel + ':'
+function clearLikeBackup (id) {
+  unsavedLikes.delete(id)
+  try { sessionStorage.removeItem(backupPrefix() + id) } catch (err) { /* storage disabled */ }
+}
+// A failed write must supersede the old local edit, but never a later edit from another tab.
+function persistLikeEdit (id, w, base) {
+  try {
+    localStorage.setItem(editPrefix() + id, JSON.stringify(w))
+    if (unsavedLikes.get(id)?.w === w && unsavedLikes.get(id).confirmed) {
+      try { localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version })) } catch (err) { /* replay on reload */ }
+    }
+    clearLikeBackup(id)
+    return true
+  } catch (err) {
+    if (unsavedLikes.get(id)?.w === w) return false
+    const backup = { base, w }
+    unsavedLikes.set(id, backup)
+    let scope = 'this page'
+    try {
+      sessionStorage.setItem(backupPrefix() + id, JSON.stringify(backup))
+      scope = 'this tab'
+    } catch (err) { /* memory only */ }
+    Promise.resolve().then(() => {
+      if (unsavedLikes.get(id) === backup) toast('Browser storage unavailable. Keeping your change in ' + scope + ' and retrying.')
+    })
+    return false
+  }
+}
 // One atomic localStorage write per song. Acknowledgements live separately: an
 // old tab must never remove or overwrite another tab's more recent edit.
 const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
 const ackKey = id => 'peartube.likeAck.v2:' + likedChannel + ':' + id
 function readLikeEdit (id) {
   const raw = localStorage.getItem(editPrefix() + id)
-  if (!raw) return
-  const w = JSON.parse(raw)
+  const w = raw && JSON.parse(raw)
+  const backup = unsavedLikes.get(id)
+  if (backup) {
+    if (backup.base === w?.version) {
+      if (!persistLikeEdit(id, backup.w, backup.base)) return
+      return readLikeEdit(id)
+    }
+    clearLikeBackup(id)
+  }
+  if (!w) return
   const ack = JSON.parse(localStorage.getItem(ackKey(id)) || 'null')
   const confirmed = ack?.version === w.version
   if (likeVersions.get(id) !== w.version) {
@@ -3199,6 +3238,23 @@ function readLikeEdit (id) {
   else likedMap.delete(id)
 }
 function loadLikeWrites () {
+  try {
+    const prefix = backupPrefix()
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i)
+      if (!key?.startsWith(prefix)) continue
+      const id = key.slice(prefix.length)
+      if (unsavedLikes.has(id)) continue
+      const backup = JSON.parse(sessionStorage.getItem(key))
+      unsavedLikes.set(id, backup)
+      const w = backup.w
+      likeWrites.set(id, w)
+      likeVersions.set(id, w.version)
+      if (w.value) likedMap.set(id, likedFromAccount(w.value))
+      else likedMap.delete(id)
+      readLikeEdit(id)
+    }
+  } catch (err) { /* session storage disabled */ }
   try {
     const old = LIKE_WRITES_KEY + likedSuffix
     const raw = localStorage.getItem(old)
@@ -3233,9 +3289,11 @@ function writeLike (id, w) {
   if (likedChannel === 'guest') return
   likedMergeEdits?.add(id)
   w.version = Date.now() + ':' + Math.random()
+  let base
+  try { base = JSON.parse(localStorage.getItem(editPrefix() + id) || 'null')?.version } catch (err) { /* storage disabled */ }
   likeVersions.set(id, w.version)
   likeWrites.set(id, w)
-  try { localStorage.setItem(editPrefix() + id, JSON.stringify(w)) } catch (err) { /* keep retrying in memory */ }
+  persistLikeEdit(id, w, base)
   drainLikeWrites()
 }
 let likeDraining = false
@@ -3245,19 +3303,23 @@ async function drainLikeWrites () {
   const generation = S.likedGeneration
   const owner = 'libraryChannel=' + encodeURIComponent(likedChannel)
   likeDraining = true
+  let failed
   try {
-    for (;;) {
-      const first = likeWrites.entries().next()
-      if (first.done) return
-      const [id, w] = first.value
+    for (const [id, w] of likeWrites) {
+      if (failed?.has(id)) continue
       try {
         const send = async () => {
           if (generation !== S.likedGeneration) return
           try { readLikeEdit(id) } catch (err) { /* storage disabled */ }
-          if (likeWrites.get(id) !== w) return
+          if (likeWrites.get(id) !== w || unsavedLikes.get(id)?.confirmed) return
           if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
-          else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id) + '&' + owner, { method: 'DELETE' })
+          else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
           if (generation !== S.likedGeneration) return
+          const backup = unsavedLikes.get(id)
+          if (backup) {
+            if (backup.w === w) backup.confirmed = true
+            return
+          }
           try {
             localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
             readLikeEdit(id)
@@ -3270,11 +3332,19 @@ async function drainLikeWrites () {
         if (generation !== S.likedGeneration) return
       } catch (err) {
         if (generation !== S.likedGeneration) return
-        // No account yet, or the relay is away: the write waits and goes out again.
-        clearTimeout(likeRetry)
-        likeRetry = setTimeout(drainLikeWrites, 30000)
-        return
+        failed ??= new Set()
+        failed.add(id)
       }
+      // A replacement made while sending must also get a turn in this pass.
+      if (likeWrites.has(id) && likeWrites.get(id) !== w) {
+        const next = likeWrites.get(id)
+        likeWrites.delete(id)
+        likeWrites.set(id, next)
+      }
+    }
+    if (likeWrites.size) {
+      clearTimeout(likeRetry)
+      likeRetry = setTimeout(drainLikeWrites, 30000)
     }
   } finally {
     if (generation === S.likedGeneration) likeDraining = false

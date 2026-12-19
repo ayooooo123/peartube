@@ -443,6 +443,7 @@ pub struct LibraryWrites {
     path: Option<std::path::PathBuf>,
     pending: Vec<LibraryWrite>,
     in_flight: bool,
+    retrying: bool,
     seq: u64,
 }
 
@@ -582,8 +583,16 @@ impl LibraryWrites {
         // A failed attempt still owns the slot until its one timer expires.
         if ok {
             self.in_flight = false;
+            self.retrying = false;
             self.pending.retain(|w| !(w.key == sent.key && w.seq == sent.seq));
             self.persist();
+        } else if self.retrying && self.pending.len() > 1 {
+            // Keep the rejected edit durable, but let another key take the next slot.
+            self.pending.rotate_left(1);
+            self.retrying = false;
+            self.persist();
+        } else {
+            self.retrying = true;
         }
     }
 
@@ -735,6 +744,23 @@ mod tests {
 
     const DAWN: &str = "like:sig:test band|dawn";
     const DUSK: &str = "like:sig:test band|dusk";
+
+    #[test]
+    fn a_rejected_like_cannot_starve_another_song() {
+        let mut writes = LibraryWrites::load_at(writes_file("rejected"));
+        writes.enqueue(DAWN.into(), None);
+        writes.enqueue(DUSK.into(), None);
+        for _ in 0..3 {
+            let sent = writes.next().expect("pending");
+            let ok = sent.key == DUSK;
+            writes.finish(&sent, ok);
+            if !ok {
+                writes.retry_ready();
+            }
+        }
+        assert!(writes.waits(DAWN));
+        assert!(!writes.waits(DUSK));
+    }
 
     #[test]
     fn an_artistless_like_synced_without_its_video_id_keeps_its_id_after_a_reload() {

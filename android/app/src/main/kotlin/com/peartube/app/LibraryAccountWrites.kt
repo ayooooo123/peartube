@@ -17,7 +17,9 @@ class LibraryAccountWrites(
     private val file: File,
     private val send: (key: String, value: JSONObject?) -> Boolean,
 ) {
-    private class Write(val key: String, val value: JSONObject?)
+    private class Write(val key: String, val value: JSONObject?) {
+        var failed = false
+    }
 
     private val lock = Any()
     private val sending = Any()
@@ -49,7 +51,18 @@ class LibraryAccountWrites(
         var next = first()
         while (next != null) {
             val write = next
-            if (!runCatching { send(write.key, write.value) }.getOrDefault(false)) return@synchronized false
+            if (!runCatching { send(write.key, write.value) }.getOrDefault(false)) {
+                synchronized(lock) {
+                    // Retry a transient failure first. A repeated rejection yields to other keys.
+                    if (write.failed && pending.size > 1 && pending[write.key] === write) {
+                        pending.remove(write.key)
+                        pending[write.key] = write
+                        persist()
+                    }
+                    write.failed = true
+                }
+                return@synchronized false
+            }
             synchronized(lock) {
                 if (pending[write.key] === write) pending.remove(write.key)
                 persist()

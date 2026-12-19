@@ -171,6 +171,22 @@ test(
         'account peers'
       )
 
+      await t.test('maximal catalog likes survive encrypted write, merge and delete', async () => {
+        const artist = 'ﷺ'.repeat(300)
+        const title = 'ﷺ'.repeat(299) + 'x'
+        const id = `sig:${artist.normalize('NFKD')}|${title.normalize('NFKD')}`
+        const key = 'like:' + id
+        await nodeA.accountPut(key, { title, artist, likedAt: Date.now() })
+        const plan = await nodeA.accountMergePlan({ likedSongs: [] })
+        assert.deepEqual(
+          plan.likedSongs.put.map((r) => r.id),
+          [id]
+        )
+        await nodeA.accountDelete(key)
+        const after = await nodeA.accountMergePlan({ likedSongs: [{ id, likedAt: 1 }] })
+        assert.deepEqual(after.likedSongs.remove, [id])
+      })
+
       for (const c of COLLECTIONS) {
         const onA = libraryStore(c)
         const onB = libraryStore(c)

@@ -287,6 +287,22 @@ class LikedSongsStoreTest {
     }
 
     @Test
+    fun aRejectedLikeCannotStarveAnotherSong() {
+        val bad = "like:${upgradedId("Dawn")}"
+        val good = "like:${upgradedId("Dusk")}"
+        val sent = mutableListOf<String>()
+        val writes = Library.writes(writesFile()) { key, _ ->
+            if (key != bad) sent += key
+            key != bad
+        }
+        writes.enqueue(bad, null)
+        writes.enqueue(good, null)
+        repeat(3) { assertFalse(writes.flush()) }
+        assertEquals(listOf(good), sent)
+        assertEquals(setOf(bad), writes.pending())
+    }
+
+    @Test
     fun anUnlikeWhoseDeleteFailedStaysUnlikedAcrossAReloadUntilTheAccountTakesIt() {
         val dawn = "like:${upgradedId("Dawn")}"
         val file = writesFile()

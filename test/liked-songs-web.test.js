@@ -90,6 +90,7 @@ function account(clock) {
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
       if (state.offlinePuts) throw new Error('offline')
+      if (opts.body.key === state.rejected) throw new Error('invalid key')
       const key = opts.body.key
       records.set(
         key.slice(5),
@@ -98,13 +99,16 @@ function account(clock) {
       delete tombs[key]
       return { ok: true }
     }
-    if (opts.method === 'DELETE' && url.startsWith('/v1/account/item?key=')) {
+    if (
+      opts.method === 'DELETE' &&
+      (url === '/v1/account/item' || url.startsWith('/v1/account/item?key='))
+    ) {
       if (state.holdDeletes) await new Promise((resolve) => held.push(resolve))
       if (state.failDeletes > 0) {
         state.failDeletes--
         throw new Error('relay unreachable')
       }
-      const key = decodeURIComponent(url.slice('/v1/account/item?key='.length))
+      const key = opts.body?.key ?? decodeURIComponent(url.slice('/v1/account/item?key='.length))
       records.delete(key.slice(5))
       tombs[key] = { ts: ++clock.now }
       return { ok: true }
@@ -119,6 +123,8 @@ function account(clock) {
 function page(storage, acct, clock, channel = 'aaaa') {
   const elements = { recoverForm: {}, recoverInput: {} }
   const timers = new Set()
+  const notices = []
+  const session = (storage.session ??= new Map())
   let undo
   const ctx = {
     TextEncoder,
@@ -128,6 +134,15 @@ function page(storage, acct, clock, channel = 'aaaa') {
     refresh() {
       ctx.S.status = ctx.S.identity
     },
+    sessionStorage: {
+      getItem: (k) => session.get(k) ?? null,
+      setItem: (k, v) => session.set(k, v),
+      removeItem: (k) => session.delete(k),
+      get length() {
+        return session.size
+      },
+      key: (i) => [...session.keys()][i] ?? null
+    },
     localStorage: {
       get length() {
         return storage.size
@@ -135,7 +150,11 @@ function page(storage, acct, clock, channel = 'aaaa') {
       key: (i) => [...storage.keys()][i] ?? null,
       removeItem: (k) => storage.delete(k),
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-      setItem: (k, v) => storage.set(k, String(v))
+      setItem: (k, v) => {
+        if (storage.full && k.startsWith('peartube.likeEdit.'))
+          throw new Error('QuotaExceededError')
+        storage.set(k, String(v))
+      }
     },
     api: acct.api,
     Date: { now: () => clock.now },
@@ -146,7 +165,8 @@ function page(storage, acct, clock, channel = 'aaaa') {
     paintHearts() {},
     renderHome() {},
     renderMusic() {},
-    toast(_, action) {
+    toast(message, action) {
+      notices.push(message)
       if (action) undo = action.onclick
     },
     trackName: (e) => e.title,
@@ -173,6 +193,7 @@ function page(storage, acct, clock, channel = 'aaaa') {
     toggle: (e) => p.toggleLiked(e, null, null),
     undo: () => undo(),
     retries: () => timers.size,
+    notices,
     scan: p.scan,
     liked: () => Array.from(p.likedMap.keys()).sort(),
     // Each sync runs as if minutes passed since the last, as a page refresh does.
@@ -183,6 +204,77 @@ function page(storage, acct, clock, channel = 'aaaa') {
     }
   }
 }
+
+for (const offline of [false, true]) {
+  test(`quota preserves a re-like after a confirmed delete, offline=${offline}`, async () => {
+    const { acct, load, storage } = await setup()
+    const tab = load()
+    tab.toggle(DAWN)
+    await flush()
+    tab.toggle(DAWN)
+    await flush()
+    assert.deepEqual(acct.ids(), [])
+    storage.full = true
+    acct.state.offlinePuts = offline
+    tab.toggle(DAWN)
+    await flush()
+    assert.deepEqual(tab.liked(), ['sig:test band|dawn'])
+    assert.match(tab.notices.at(-1), /storage/i)
+    if (offline) assert.ok(tab.retries())
+    else assert.deepEqual(acct.ids(), tab.liked())
+    const restarted = load()
+    assert.deepEqual(restarted.liked(), tab.liked())
+    storage.full = false
+    acct.state.offlinePuts = false
+    await restarted.sync()
+    assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+    assert.deepEqual(load().liked(), acct.ids())
+  })
+}
+
+test('a rejected key does not stall other songs, including after restart', async () => {
+  const { acct, load } = await setup()
+  const first = load()
+  acct.state.rejected = 'like:sig:test band|dawn'
+  first.toggle(DAWN)
+  first.toggle(DUSK)
+  await flush()
+  assert.deepEqual(acct.ids(), ['sig:test band|dusk'])
+  const restarted = load()
+  await restarted.sync()
+  assert.deepEqual(restarted.liked(), ['sig:test band|dawn', 'sig:test band|dusk'])
+  acct.state.rejected = null
+  await restarted.sync()
+  assert.deepEqual(acct.ids(), restarted.liked())
+})
+
+test('a quota backup does not overwrite another tab’s subsequent unlike', async () => {
+  const { acct, storage, load } = await setup()
+  const first = load()
+  first.toggle(DAWN)
+  await flush()
+  first.toggle(DAWN)
+  await flush()
+  storage.full = true
+  acct.state.offlinePuts = true
+  first.toggle(DAWN)
+  await flush()
+  const original = storage.session
+  storage.session = new Map()
+  storage.full = false
+  acct.state.offlinePuts = false
+  const second = load()
+  second.toggle(DAWN)
+  await flush()
+  assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+  second.toggle(DAWN)
+  await flush()
+  storage.session = original
+  const restarted = load()
+  await restarted.sync()
+  assert.deepEqual(restarted.liked(), [])
+  assert.deepEqual(acct.ids(), [])
+})
 
 const DAWN = { key: 'k:dawn', title: 'Dawn', music: { artist: 'Test Band' } }
 const DUSK = { key: 'k:dusk', title: 'Dusk', music: { artist: 'Test Band' } }

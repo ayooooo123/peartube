@@ -30,5 +30,6 @@ Decentralized CDN and media provider on the Holepunch stack.
 - `tvos/README.md` — tvOS project generation and simulator E2E commands
 - `web/demo/DEPLOY.md` — manual Cloudflare Pages deploy (`web/demo/cf-pages-assets-function.js`)
 - `bench/README.md` — Rust vs Bare/JS benchmark and differential eval harness
+- `STORAGE_MESH.md` — proposed device budgets, copy verification and placement
 
 Run builds, installs, and deploy commands only when explicitly requested.

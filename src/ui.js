@@ -3147,7 +3147,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -4833,7 +4833,7 @@ function renderTracksTable (rows, label) {
     const secs = trackSecs(infoData.get(e.key))
     const go = () => {
       if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle()
+      if (isCurrent(e)) musicToggle('selection')
       else startQueue(queueEntries, e, label)
     }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
@@ -4872,7 +4872,7 @@ function renderListenActs (list, label) {
   const cur = queue.length ? queue[queueIndex] : null
   const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
-    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
+    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle('selection') }, heroIcon('play'), 'Resume')
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
   $('listenActs').replaceChildren(
     firstBtn,
@@ -7556,7 +7556,7 @@ function trackRow (i, t, common) {
   const d = infoData.get(e.key)
   infoEntries.set(e.key, e)
   if (!d && readableHere(e)) loadInfo(e.key)
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   const btn = h('button', { class: 'track-play', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 'tn' }, String(i.episode)))
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   const dl = e.streamUrl ? h('a', { class: 'track-dl', href: downloadHref(e, (trackNo(e) ? trackNo(e) + ' ' : '') + trackName(e) + ' — ' + t.title), download: '', title: 'Download', 'aria-label': 'Download ' + trackName(e) }) : null
@@ -7787,17 +7787,18 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
-function resolveQueuedSong (i, resumeSaved = false) {
+function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
   const song = queue[i]
   if (!song?.savedOnly && !resumeSaved) return song
-  const current = heldSong(song.key)
+  // An explicit unrestricted resume may use the same file from the network
+  // once. Keep savedOnly on the occurrence for future traversal and replay.
+  const current = heldSong(song.key) || (allowNetwork && S.entries.find(e => e.key === song.key && canQueue(e)))
   if (!current) return null
   if (current.key === song.key && current.streamUrl === song.streamUrl) return song
   queueRevision++
   return (queue[i] = { ...current, savedOnly: true })
 }
-function playAt (i, announce, offset = 0, resumeSaved = false) {
-  const e = resolveQueuedSong(i, resumeSaved)
+function playAt (i, announce, offset = 0, e = resolveQueuedSong(i)) {
   if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
@@ -7820,7 +7821,7 @@ function playAt (i, announce, offset = 0, resumeSaved = false) {
   saveMusic(true)
   paintBar()
 }
-function musicToggle () {
+function musicToggle (intent) {
   const a = audioEl
   if (!a || !queue.length) return
   if (npState === 'done') {
@@ -7828,12 +7829,13 @@ function musicToggle () {
       if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
     }
     return toast('No songs in this queue are still saved here.')
-  } else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt, savedMusicView())
-  else if (a.paused) {
+  } else if (a.paused || npState === 'error' || !a.getAttribute('src')) {
     const previous = queue[queueIndex]
-    const current = resolveQueuedSong(queueIndex, savedMusicView())
+    const saved = savedMusicView()
+    const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
     if (!current) return toast('This song is no longer saved here.')
-    if (current !== previous) return playAt(queueIndex, '', musicPosition())
+    if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
+    if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -8796,10 +8798,10 @@ function renderArtistPage (box, name) {
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
-  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) })
+  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) })
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   btn.append(h('span', { class: 'track-name' }, trackName(e)))
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   return h('div', { class: 'row-item', 'data-track': e.key, 'data-name': trackName(e) },
     rowHit('Play ' + trackName(e), go),
     btn,

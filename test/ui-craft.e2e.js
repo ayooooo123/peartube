@@ -304,6 +304,8 @@ for (const action of [
   'replacement leave row',
   'replacement leave album',
   'replacement leave transport',
+  'replacement leave network row',
+  'replacement leave network album',
   'replacement enter row',
   'replacement enter album',
   'replacement enter transport',
@@ -339,10 +341,11 @@ for (const action of [
       streamUrl: '/audio/' + key
     }))
     const replacement = action.startsWith('replacement ')
+    const network = action.includes('network ')
     if (
       action === 'alternate' ||
       action === 'resume' ||
-      (replacement && action !== 'replacement missing')
+      (replacement && !network && action !== 'replacement missing')
     ) {
       const song = results[replacement ? 2 : action === 'resume' ? 0 : 1]
       results.push({
@@ -431,6 +434,10 @@ for (const action of [
           results[2].cachedBytes = 0
           await evaluate('refresh()')
           await waitFor('S.entries[2].cachedBytes === 0', 'Coda evicted')
+          if (network)
+            await evaluate(
+              `window.requestsBefore = performance.getEntriesByName(audioEl.src).length`
+            )
           const displayed = leave ? 'Coda' : 'copy'
           if (enter || leave) {
             await evaluate(`location.hash = '#listen'`)
@@ -446,6 +453,39 @@ for (const action of [
               'visible copy'
             )
             assert.equal(await evaluate('savedMusicView()'), enter)
+          }
+          if (network) {
+            assert.equal(await evaluate('audioEl.paused'), true)
+            assert.equal(
+              await evaluate(
+                'performance.getEntriesByName(audioEl.src).length === window.requestsBefore'
+              ),
+              true
+            )
+            await evaluate(
+              action.endsWith(' row')
+                ? `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`
+                : `document.querySelector('#detailBody [data-album]').click()`
+            )
+            assert.equal(await evaluate('audioEl.paused'), false)
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda')
+            assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+            assert.deepEqual(await evaluate('queue.map(e => e.key)'), [
+              'Dawn',
+              'Beacon',
+              'Coda',
+              'Dawn'
+            ])
+            assert.equal(await evaluate('queueIndex'), 2)
+            await evaluate('musicNext(); musicPrev()')
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Beacon')
+            assert.equal(await evaluate('queueIndex'), 1)
+            results[0].cachedBytes = 0
+            await evaluate('refresh()')
+            await waitFor('S.entries[0].cachedBytes === 0', 'manual song evicted')
+            assert.equal(await evaluate('musicNext()'), false)
+            assert.equal(await evaluate('audioEl.src'), base + 'audio/Beacon')
+            return
           }
           const missing = action === 'replacement missing'
           const distinct = action === 'replacement distinct'

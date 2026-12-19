@@ -1055,10 +1055,11 @@ export async function createMirrorHost({
       ? core.count(offset, Math.min(offset + length, core.length))
       : Promise.resolve(0)
 
-  // Backfill stands down while any connected relay reports it is serving viewers (`peartube/bulk-busy`).
-  const peersBusy = () => traffic.peersBusy()
-  async function waitWhilePeersBusy() {
-    while (!closed && peersBusy()) await new Promise((resolve) => setTimeout(resolve, 500))
+  // Backfill stands down while this relay serves viewers (its disk and uplink are theirs) or a source relay
+  // reports viewers over `peartube/bulk-busy`.
+  const viewersBusy = () => traffic.servingViewers() || traffic.peersBusy()
+  async function waitWhileViewersBusy() {
+    while (!closed && viewersBusy()) await new Promise((resolve) => setTimeout(resolve, 500))
   }
 
   // Double-buffered 16 MiB linear windows stay sequential on spinning platters while the pacer spaces them out.
@@ -1082,7 +1083,7 @@ export async function createMirrorHost({
       const end = Math.min(endBlock, start + winBlocks)
       const have = await countLocal(core, start, end - start)
       await paceReplica((end - start - have) * avgBlock)
-      await waitWhilePeersBusy()
+      await waitWhileViewersBusy()
       if (closed) return null
       const handle = {
         start,
@@ -1108,7 +1109,7 @@ export async function createMirrorHost({
       activeReplicaRanges.delete(h.range)
       h.range.destroy()
     }
-    await waitWhilePeersBusy()
+    await waitWhileViewersBusy()
     let cur = await openWin(cursor)
     let next = cur && cur.end < endBlock ? await openWin(cur.end) : null
     let lastProgressAt = Date.now()
@@ -1116,13 +1117,13 @@ export async function createMirrorHost({
       while (cur && !closed) {
         while (!cur.done && !closed) {
           await new Promise((resolve) => setTimeout(resolve, 250))
-          if (peersBusy()) {
+          if (viewersBusy()) {
             // Drop the windows so no requests sit queued at the seeder, then pick up from this window's start.
             const resumeAt = cur.start
             closeWin(cur)
             closeWin(next)
             cur = next = null
-            await waitWhilePeersBusy()
+            await waitWhileViewersBusy()
             if (closed) return { ok: false, reason: 'closed' }
             lastProgressAt = Date.now()
             cur = await openWin(resumeAt)
@@ -1453,7 +1454,7 @@ export async function createMirrorHost({
       replicating,
       minFreeBytes: replicateMinFreeBytes,
       freeDiskBytes: freeDiskBytes(),
-      waitingForViewers: peersBusy(),
+      waitingForViewers: viewersBusy(),
       ...repState
     })
   })
@@ -1532,9 +1533,7 @@ export async function createMirrorHost({
           held.add(key)
           if (mediaChecked.has(key)) continue
           if (loopBackoff.backoff()) await loopBackoff.wait()
-          await new Promise((resolve) =>
-            setTimeout(resolve, traffic.info().servingViewers ? 5000 : 500)
-          )
+          await new Promise((resolve) => setTimeout(resolve, traffic.servingViewers() ? 5000 : 500))
           if (closed || !mediaCheckEnabled) {
             whole = false
             break

@@ -2330,19 +2330,24 @@ export async function createBlobs(ctx) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || !cacheCandidate(entry.blobs))
         return { clearedBytes: 0, reclaimedBytes: 0 }
-      if (!slotSet.has(entry.blobs)) await abortAllStreams(entry.blobs)
-      const tag = `${entry.blobs}:${entry.blob.blockOffset}`
-      if (warmRanges.has(tag)) {
-        for (const r of warmRanges.get(tag)) r.destroy()
-        warmRanges.delete(tag)
-        warmFull.delete(tag)
+      const cancelWarm = () => {
+        const tag = `${entry.blobs}:${entry.blob.blockOffset}`
+        if (warmRanges.has(tag)) {
+          for (const r of warmRanges.get(tag)) r.destroy()
+          warmRanges.delete(tag)
+          warmFull.delete(tag)
+        }
       }
       if (slotSet.has(entry.blobs)) {
-        const clearedBytes = await withCacheGate(entry.blobs, () =>
-          clearSlotReplay(entry.blobs, entry.blob)
-        )
+        const clearedBytes = await withCacheGate(entry.blobs, () => {
+          // Wait for an earlier warm to finish registering its ranges.
+          cancelWarm()
+          return clearSlotReplay(entry.blobs, entry.blob)
+        })
         return { clearedBytes, reclaimedBytes: 0 }
       }
+      await abortAllStreams(entry.blobs)
+      cancelWarm()
       let clearedRange = null
       const clearedBytes = await withCacheGate(entry.blobs, async () => {
         if (
@@ -2598,6 +2603,11 @@ export async function createBlobs(ctx) {
               count += (await core.get(block, { wait: false }))?.byteLength || 0
           }
           if (!scanned || queuedAnnounces.has(hex) || isHeld(hex) || ctx.life.closing) {
+            unconfirmed.push(...group.map(copy))
+            continue
+          }
+          await abortAllStreams(hex, { startBlock: start, endBlock: end })
+          if (queuedAnnounces.has(hex) || isHeld(hex) || ctx.life.closing) {
             unconfirmed.push(...group.map(copy))
             continue
           }

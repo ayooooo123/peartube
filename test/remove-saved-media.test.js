@@ -521,6 +521,99 @@ for (const action of ['skipped', 'failed', 'new']) {
   })
 }
 
+test('Late slot entry clear cancels a registering warm but not its neighbor', async (t) => {
+  const { a, b, links } = await twoNodes(t)
+  const data = randomBytes(3 * 65536),
+    other = randomBytes(2 * 65536)
+  const film = await legacyFilm(a, 'imdb:tt0088763', data)
+  const cut = await legacyFilm(a, 'imdb:tt0133093', other)
+  const core = await a.blobCore(film.blobs)
+  const copy = b.store.get({ key: core.key })
+  await copy.ready()
+  links.push(link(a, b))
+  await copy.download({ start: 0, end: 5 }).done()
+  await a.removeSavedMedia({ include: [film.key, cut.key] })
+  await core.download({ start: 1, end: 2 }).done()
+  links.pop()()
+  assert.equal(await core.count(0, 5), 1)
+  await a.warm(cut)
+  const entered = Promise.withResolvers(),
+    resume = Promise.withResolvers()
+  const has = core.has
+  core.has = async function (...args) {
+    core.has = has
+    entered.resolve()
+    await resume.promise
+    return has.apply(this, args)
+  }
+  const warming = a.warm(film)
+  await entered.promise
+  const clearing = a.clearCache(film.key)
+  await new Promise((resolve) => setImmediate(resolve))
+  resume.resolve()
+  await Promise.all([warming, clearing])
+  assert.equal(await core.count(0, 5), 0)
+  links.push(link(a, b))
+  assert.ok(
+    await until(async () => (await core.count(3, 5)) === 2, 5000),
+    'the neighboring preview continues'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(await core.count(0, 3), 0, 'cleared Film must not reappear on reconnect')
+  await a.warm(film)
+  assert.ok(
+    await until(async () => (await core.count(0, 3)) === 3, 5000),
+    'an intentional preview can warm again'
+  )
+  links.pop()()
+  const blocks = []
+  for (let i = 0; i < 5; i++) blocks.push(await core.get(i, { wait: false }))
+  assert.deepEqual(Buffer.concat(blocks), Buffer.concat([data, other]))
+})
+
+test('Late slot removal ends only the selected reader before deleting its blocks', async (t) => {
+  const { a } = await twoNodes(t)
+  const film = await legacyFilm(a, 'imdb:tt0088763', randomBytes(3 * 65536))
+  const bytes = randomBytes(2 * 65536)
+  const other = await legacyFilm(a, 'imdb:tt0133093', bytes)
+  const { blobSpecEncoding, createMediaSessionManager } = await import('../src/media-session.js')
+  const media = createMediaSessionManager({
+    getStore: () => a.store.session(),
+    resolveBlob: a.resolveBlob
+  })
+  a.registerMediaSessions(media)
+  t.after(() => media.abortAll())
+  const open = async (entry) =>
+    media.open({
+      kind: 'p2p',
+      key: entry.key,
+      blobs: entry.blobs,
+      blobSpec: (await import('compact-encoding')).default.encode(blobSpecEncoding, entry.blob),
+      purpose: 'play'
+    })
+  const removed = await open(film),
+    retained = await open(other)
+  const read = async ({ handle }, offset) => {
+    const chunks = []
+    await media.readStream({ handle, offset, length: 65536 }, async (chunk) => {
+      chunks.push(chunk)
+    })
+    return Buffer.concat(chunks)
+  }
+  assert.equal((await read(removed, 0)).length, 65536)
+  const first = await read(retained, 0)
+  await a.removeSavedMedia({ include: [film.key] })
+  assert.equal(await (await a.blobCore(film.blobs)).count(0, 3), 0)
+  const stopped = await settle(read(removed, 65536), 1000)
+  assert.match(
+    stopped?.message || String(stopped),
+    /unknown media handle/i,
+    'the removed reader must settle offline'
+  )
+  const last = await read(retained, 65536)
+  assert.deepEqual(Buffer.concat([first, last]), bytes)
+})
+
 test('Late slot clear leaves unrelated pinned playback readable', async (t) => {
   const { a, b, links } = await twoNodes(t)
   const film = await legacyFilm(a, 'imdb:tt0088763', randomBytes(3 * 65536))

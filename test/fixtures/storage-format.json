@@ -1,5 +1,5 @@
 {
-  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `useReceiverKey` makes it a worklet init with castStorage cast/ first and a start under the receiver key saved there; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given; `relay` is a relay process with PEARTUBE_STORAGE relay/, bootstrap 127.0.0.1:9 and no LAN. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder, and no path in `absent` exists after it (no node opened there under a new key).",
+  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. `enrollKey`: before that save the engine enrolls its vault under this raw keychain key and locks it; it then holds no seed or access key that identity.json held (JS: none in a heap snapshot); identity.json is removed, the vault unlocks with the key, and the save writes the fields this engine does not read from what it kept. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `useReceiverKey` makes it a worklet init with castStorage cast/ first and a start under the receiver key saved there; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given; `relay` is a relay process with PEARTUBE_STORAGE relay/, bootstrap 127.0.0.1:9 and no LAN. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder, and no path in `absent` exists after it (no node opened there under a new key).",
   "storageFormat": 1,
   "markerFile": "storage-format.json",
   "cases": [
@@ -62,6 +62,27 @@
               "two",
               null
             ]
+          }
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "main folder with a field this engine does not know, enrolled in a vault, locked, unlocked and saved",
+      "enrollKey": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8\",\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:3\": \"0909090909090909090909090909090909090909090909090909090909090909\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\"\n  }\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "389f467c11a64017d28c824dbed09e0e660e232e8b564976aaaa5cccac7fce16",
+        "identity": {
+          "masterSeed": "",
+          "founded": "",
+          "formerFounded": [],
+          "accessKeys": {},
+          "laterField": {
+            "added": "by a newer engine"
           }
         },
         "format": 1

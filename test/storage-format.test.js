@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { getHeapSnapshot } from 'node:v8'
 import b4a from 'b4a'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
@@ -61,6 +62,33 @@ function snapshot(dir, base = dir, out = {}) {
 const readJson = (dir, name) =>
   existsSync(join(dir, name)) ? JSON.parse(readFileSync(join(dir, name), 'utf8')) : null
 
+// Every string the heap still holds; taking the snapshot collects garbage first.
+async function heapStrings() {
+  const stream = getHeapSnapshot()
+  stream.setEncoding('utf8')
+  let text = ''
+  for await (const chunk of stream) text += chunk
+  return new Set(JSON.parse(text).strings)
+}
+
+// `enrollKey`: enrolls the vault under that raw key and locks it, then no seed or access key that identity.json held
+// may stay in memory. identity.json is removed and the vault unlocked, so the next save writes the fields this engine
+// does not read from what it kept, not from the file.
+async function enrollAndLock(id, dir, c) {
+  id.setupVault({ rawKeyHex: c.enrollKey })
+  id.lockVault()
+  const held = await heapStrings()
+  const saved = JSON.parse(c.files['identity.json'])
+  const secrets = [saved.masterSeed, ...Object.values(saved.accessKeys)]
+  assert.deepEqual(
+    secrets.filter((s) => held.has(s)),
+    [],
+    'a locked vault leaves no seed or access key that identity.json held in memory'
+  )
+  rmSync(join(dir, 'identity.json'))
+  id.unlockVault({ rawKeyHex: c.enrollKey })
+}
+
 for (const c of table.cases) {
   test(`storage format ${table.storageFormat}: ${c.name}`, async (t) => {
     const dir = folder(t, c.files)
@@ -84,16 +112,17 @@ for (const c of table.cases) {
         assert.equal(snapshot(dir)[name], before[name], `${name} keeps its bytes`)
       }
     } else {
-      const vault = id.ensureVaultPersisted()
+      const { channelKey } = id.ensureVaultPersisted()
       if (c.accessKey) await id.addAccessKey(c.accessKey)
+      if (c.enrollKey) await enrollAndLock(id, dir, c)
       id.saveIdentity()
       const saved = readJson(dir, 'identity.json')
       if (expect.channelKey === 'minted') {
-        assert.match(vault.channelKey, HEX64)
+        assert.match(channelKey, HEX64)
         assert.match(saved.masterSeed, HEX64)
         assert.deepEqual(saved, { ...expect.identity, masterSeed: saved.masterSeed })
       } else {
-        assert.equal(vault.channelKey, expect.channelKey)
+        assert.equal(channelKey, expect.channelKey)
         assert.deepEqual(saved, expect.identity)
       }
       if (expect.vaultPayload) {

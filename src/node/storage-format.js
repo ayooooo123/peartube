@@ -62,7 +62,8 @@ const IDENTITY_FIELDS = new Set([
 // The vault.enc payload fields this engine reads, likewise.
 export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
 
-// The fields of a saved record that this engine does not read: a newer engine's, to write back as found.
+// The fields of a saved record that this engine does not read: a newer engine's, to write back as found. A new object,
+// so holding it never holds the record (and the seeds and access keys beside these fields).
 export function unknownFields(record, known) {
   return Object.fromEntries(Object.entries(record || {}).filter(([k]) => !known.has(k)))
 }

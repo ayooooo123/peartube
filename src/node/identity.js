@@ -97,7 +97,9 @@ export function createIdentity({
   const setupListeners = new Set()
 
   // Refuses a folder a newer engine wrote, or an identity it cannot read, before anything here writes.
+  // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
   const folder = openIdentityFolder(storage, vault, validatePersistedIdentity)
+  const { format, saved, extraFields } = folder
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -112,13 +114,13 @@ export function createIdentity({
   let idVault = null
   const vaultMeta = vault.metadata()
   let foundedKey = ''
-  if (typeof folder.saved.founded === 'string' && HEX64.test(folder.saved.founded)) {
-    foundedKey = folder.saved.founded
+  if (typeof saved.founded === 'string' && HEX64.test(saved.founded)) {
+    foundedKey = saved.founded
   } else if (vaultMeta?.founded && HEX64.test(vaultMeta.founded)) {
     foundedKey = vaultMeta.founded
   }
   // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
-  let formerFounded = new Set(folder.saved.formerFounded || [])
+  let formerFounded = new Set(saved.formerFounded || [])
   const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 
@@ -146,23 +148,22 @@ export function createIdentity({
       }
     }
   } else {
-    loadAccessMap(folder.saved.accessKeys)
-    if (masterSeedOpt || mnemonicOpt) {
-      currentSeedHex = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-    } else {
-      currentSeedHex = parseOptionalSeed(folder.saved, false)
-    }
+    loadAccessMap(saved.accessKeys)
+    currentSeedHex =
+      masterSeedOpt || mnemonicOpt
+        ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
+        : parseOptionalSeed(saved, false)
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-    const savedSeed = parseOptionalSeed({ masterSeed: folder.saved.masterSeed }, false)
+    const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
     // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
     dirty = Boolean(
-      (currentSeedHex && currentSeedHex !== savedSeed) || (folder.saved.mnemonic && currentSeedHex)
+      (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
   }
-  markStorageFormat(storage, folder.format)
+  markStorageFormat(storage, format)
 
   function writePlaintextIdentity(payload) {
-    writeJsonState(identityFile, { ...payload, ...folder.extraFields }, { mode: 0o600 })
+    writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.

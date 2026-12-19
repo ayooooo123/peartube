@@ -1526,8 +1526,8 @@ class AppModel(private val app: Application) {
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
     private val jobLists = JobListOrder()
-    private var seenDoneJobIds: Set<String> = emptySet()
-    private var seenDoneJobIdsSeeded = false
+    /** The ids of the done jobs that a job list showed; null before the first list. */
+    private var seenDoneJobIds: Set<String>? = null
     private var lastLoadedApiUrl: String? = null
 
     val previewPlayer: MusicPreviewPlayer = MusicPreviewPlayer(
@@ -8002,51 +8002,30 @@ class AppModel(private val app: Application) {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
             val snapshot = jobLists.start()
-            loopbackApi.listJobs().onSuccess { jobs ->
+            loopbackApi.listJobs().onSuccess { answer ->
                 if (!jobLists.accept(snapshot)) return@onSuccess
-                val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
-                val newlySeenDone = if (seenDoneJobIdsSeeded) {
-                    jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
-                } else {
-                    emptyList()
+                val step = JobListView(
+                    jobs = acquireJobs.value,
+                    active = previousActiveJobIds,
+                    seenDone = seenDoneJobIds,
+                    saves = externalSaves.value,
+                    streaming = streamingSaveJobs.value,
+                ).apply(answer.jobs, answer.complete, snapshot)
+                val view = step.view
+                externalSaves.value = view.saves
+                if (step.savedTracks.isNotEmpty()) {
+                    streamingSavedKeys.value = streamingSavedKeys.value + step.savedTracks
                 }
-                seenDoneJobIds = seenDoneJobIds + doneIds
-                seenDoneJobIdsSeeded = true
-                val newlyCompleted = jobs.filter {
-                    it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
-                }
-                val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
-                externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
-                val jobsById = jobs.associateBy { it.jobId }
-                val trackedSaves = streamingSaveJobs.value
-                if (trackedSaves.isNotEmpty()) {
-                    val remaining = LinkedHashMap<String, String>(trackedSaves.size)
-                    val newlySavedKeys = HashSet<String>()
-                    for ((trackKey, jobId) in trackedSaves) {
-                        val job = jobsById[jobId]
-                        when {
-                            job == null && jobId in vanishedDone -> newlySavedKeys.add(trackKey)
-                            job == null -> Unit
-                            job.isDone -> newlySavedKeys.add(trackKey)
-                            job.isFailed -> Unit
-                            else -> remaining[trackKey] = jobId
-                        }
-                    }
-                    if (newlySavedKeys.isNotEmpty()) {
-                        streamingSavedKeys.value = streamingSavedKeys.value + newlySavedKeys
-                    }
-                    if (remaining.size != trackedSaves.size) {
-                        streamingSaveJobs.value = remaining
-                    }
-                }
-                if (newlyCompleted.isNotEmpty() || vanishedDone.isNotEmpty()) {
+                streamingSaveJobs.value = view.streaming
+                if (step.completed.isNotEmpty() || step.left) {
                     scheduleCatalogRefreshBurst()
-                    newlyCompleted.firstOrNull()?.let { done ->
+                    step.completed.firstOrNull()?.let { done ->
                         notice.value = "Saved ${done.title.ifBlank { "track" }} in library"
                     }
                 }
-                previousActiveJobIds = jobs.filter { it.isActive }.map { it.jobId }.toSet()
-                acquireJobs.value = jobs
+                previousActiveJobIds = view.active
+                seenDoneJobIds = view.seenDone
+                acquireJobs.value = view.jobs
                 applyBackgroundPolicy()
             }
         }

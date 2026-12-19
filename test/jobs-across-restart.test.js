@@ -1,0 +1,294 @@
+// The job list after an engine start: every provider's jobs are listed while the startup backfill still runs, and a
+// save that an engine restart interrupted is listed again and runs again. One row per job kind and case.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createNode } from '../src/index.js'
+import { createMirrorHost } from '../src/mirror.js'
+import { openPeerApi } from '../src/peer-api.js'
+import { createSaveJobs } from '../src/providers/save-jobs.js'
+import { createYoutubePlugin } from '../src/providers/youtube.js'
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function until(check, label, ms = 10_000) {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = await check()
+    if (value) return value
+    if (Date.now() > end) assert.fail(`timed out: ${label}`)
+    await sleep(20)
+  }
+}
+
+const TERMINAL = new Set(['done', 'failed', 'cancelled', 'removed'])
+
+// A download that never ends by itself: it ends when its save is cancelled or the engine closes.
+function stallingDownloads() {
+  const calls = []
+  const download = (url, _outDir, { controller } = {}) =>
+    new Promise((_resolve, reject) => {
+      calls.push(url)
+      if (controller) controller.onabort = () => reject(new Error('Cancelled'))
+    })
+  return { calls, download }
+}
+
+// Soulseek with a stub client whose transfers end only when the client closes.
+function stallingSoulseek() {
+  const calls = []
+  const loadAddon = async () => ({
+    Soulseek: class {
+      constructor() {
+        this.closing = new Promise((_resolve, reject) => {
+          this.close = () => reject(new Error('client closed'))
+        })
+        this.closing.catch(() => {})
+      }
+
+      state() {
+        return { connected: true, logged_in: true, listen_port: 0 }
+      }
+
+      async login() {
+        return this.state()
+      }
+
+      async download(_user, filename, _dest, onProgress) {
+        calls.push(filename)
+        onProgress?.({ phase: 'transferring', bytes: 1, total: 15 })
+        return this.closing
+      }
+    }
+  })
+  return { calls, loadAddon }
+}
+
+const tracks = (extra) =>
+  ['One', 'Two'].map((title, i) => ({ title, track: i + 1, ...extra(i + 1) }))
+
+// Each job kind: its host options (one set per engine, sharing the download calls) and the save that starts it.
+const kinds = [
+  {
+    name: 'soulseek',
+    fakes: stallingSoulseek,
+    options: ({ loadAddon }) => ({
+      slskUser: 'tester',
+      slskPass: 'secret',
+      slskListenPort: 0,
+      soulseekOpts: { persistJobs: true, loadAddon }
+    }),
+    payload: {
+      username: 'peer1',
+      title: 'Artist - Album (2024)',
+      files: [
+        { filename: 'Music\\Album\\01 - One.flac', size: 15 },
+        { filename: 'Music\\Album\\02 - Two.flac', size: 16 }
+      ]
+    }
+  },
+  {
+    name: 'youtube',
+    fakes: stallingDownloads,
+    options: ({ download }) => ({ youtube: { info: async () => ({}), download } }),
+    payload: {
+      artist: 'Artist',
+      album: 'Album',
+      tracks: tracks((n) => ({ videoId: `aaaaaaaaaa${n}` }))
+    }
+  },
+  {
+    name: 'soundcloud',
+    fakes: stallingDownloads,
+    options: ({ download }) => ({
+      soundcloud: { download, fetchBytes: async () => ({ status: 404 }) }
+    }),
+    payload: {
+      artist: 'Artist',
+      album: 'Album',
+      tracks: tracks((n) => ({ url: `https://soundcloud.com/artist/track-${n}` }))
+    }
+  },
+  {
+    name: 'rumble',
+    fakes: stallingDownloads,
+    options: ({ download }) => ({
+      rumble: { download, fetchBytes: async () => ({ status: 404 }), info: async () => ({}) }
+    }),
+    payload: {
+      artist: 'Artist',
+      album: 'Album',
+      audio: true,
+      tracks: tracks((n) => ({ url: `https://rumble.com/v1aa${n}-t.html` }))
+    }
+  }
+]
+
+const listed = (host, jobId) =>
+  (host?.listProviderJobs?.() || []).find((j) => j.jobId === jobId) || null
+
+// Runs a save on a first engine until its first download is in flight, then closes that engine. Returns the job id.
+async function interruptedSave(t, kind) {
+  const storage = mkdtempSync(join(tmpdir(), `pt-jobs-restart-${kind.name}-`))
+  const node = await createNode({ storage, bootstrap: [] })
+  t.after(async () => {
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const fakes = kind.fakes()
+  const options = { node, storage, acquirer: null, pollIntervalMs: 0, ...kind.options(fakes) }
+  const first = await createMirrorHost({ ...options, mirrorChannel: false })
+  await first.run(kind.name, kind.payload)
+  await until(() => fakes.calls.length >= 1, `${kind.name} first download started`)
+  const running = first.listProviderJobs([kind.name]).find((j) => !TERMINAL.has(j.status))
+  assert.ok(running, `the ${kind.name} save runs`)
+  await first.close()
+  return { node, options, fakes, jobId: running.jobId, callsBefore: fakes.calls.length }
+}
+
+for (const kind of kinds) {
+  test(
+    `${kind.name} job: an engine restart mid-transfer lists the job again and runs it again`,
+    { timeout: 60_000 },
+    async (t) => {
+      const { options, fakes, jobId, callsBefore } = await interruptedSave(t, kind)
+      const second = await createMirrorHost({ ...options, mirrorChannel: false })
+      t.after(() => second.close())
+      const job = listed(second, jobId)
+      assert.ok(job, `the restarted engine lists the ${kind.name} job that the restart interrupted`)
+      assert.ok(
+        !TERMINAL.has(job.status),
+        `the interrupted job is not ended (status ${job.status})`
+      )
+      await until(
+        () => fakes.calls.length > callsBefore,
+        `${kind.name} job downloads again after the restart`
+      )
+      assert.ok(
+        !TERMINAL.has(listed(second, jobId)?.status),
+        'the job runs again after the restart'
+      )
+    }
+  )
+
+  test(
+    `${kind.name} job: listed while the startup backfill still runs`,
+    { timeout: 60_000 },
+    async (t) => {
+      const { node, options, jobId } = await interruptedSave(t, kind)
+      let release
+      const gate = new Promise((resolve) => (release = resolve))
+      const sync = node.syncLocalChannel
+      node.syncLocalChannel = async () => {
+        await gate
+        return sync()
+      }
+      let starting = null
+      let started = false
+      const opening = createMirrorHost({
+        ...options,
+        mirrorChannel: true,
+        onstarting: (host) => {
+          starting = host
+        }
+      }).then((host) => {
+        started = true
+        return host
+      })
+      t.after(async () => {
+        release()
+        await (await opening).close()
+      })
+      await until(() => starting, 'the host starts')
+      await sleep(100)
+      assert.equal(started, false, 'the backfill is still running')
+      const job = listed(starting, jobId)
+      assert.ok(job, `the starting engine lists the ${kind.name} job before its backfill ends`)
+      assert.ok(!TERMINAL.has(job.status), `the job is not ended (status ${job.status})`)
+    }
+  )
+}
+
+// The worker's job list (GET /v1/jobs) answers with the persisted save jobs while the startup backfill runs, and
+// says whether it holds every job store.
+test(
+  'GET /v1/jobs lists persisted save jobs while the startup backfill runs, as a complete list',
+  { timeout: 60_000 },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-jobs-api-'))
+    const plugin = createYoutubePlugin({
+      storage,
+      info: async () => ({}),
+      download: async (url, outDir) => {
+        const path = join(outDir, 'audio.m4a')
+        writeFileSync(path, url)
+        return { path }
+      }
+    })
+    await plugin.mirror({
+      artist: 'Artist',
+      album: 'Album',
+      tracks: tracks((n) => ({ videoId: `aaaaaaaaaa${n}` })),
+      wait: true
+    })
+    const [done] = plugin.listJobs()
+    await plugin.stop?.()
+    assert.equal(done?.status, 'done')
+
+    const node = await createNode({ storage, bootstrap: [] })
+    let release
+    const gate = new Promise((resolve) => (release = resolve))
+    const sync = node.syncLocalChannel
+    node.syncLocalChannel = async () => {
+      await gate
+      return sync()
+    }
+    const peer = await openPeerApi({ node, storage, preferredPort: 0 })
+    t.after(async () => {
+      release()
+      await peer.close()
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const answer = await until(async () => {
+      const body = await (await fetch(`${peer.url}/v1/jobs`)).json()
+      return body.jobs.some((j) => j.jobId === done.jobId) ? body : null
+    }, 'the saved job is listed').catch(() => null)
+    assert.ok(
+      answer,
+      'the job list holds the save that the last run finished, before the backfill ends'
+    )
+    assert.equal(answer.complete, true, 'the list says it holds every job store')
+  }
+)
+
+// A save that may have placed files when the engine closed never runs again (it would place a second copy): it ends
+// failed, with the reason, and the next start lists it so.
+test('a save that was importing its files at the restart ends failed with the reason and does not run again', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-jobs-placing-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const first = createSaveJobs({ onchange: null, storage, name: 'youtube' })
+  const job = {
+    jobId: 'job-placing',
+    plugin: 'youtube',
+    status: 'announcing',
+    phase: 'importing',
+    created: Date.now(),
+    bytes: 10,
+    progressAt: Date.now(),
+    controller: { aborted: false, onabort: null }
+  }
+  first.add(job, { artist: 'Artist', album: 'Album', tracks: [] })
+  first.abortAll()
+
+  const second = createSaveJobs({ onchange: null, storage, name: 'youtube' })
+  const starts = []
+  second.resume?.((request) => starts.push(request))
+  const listedJob = second.listJobs().find((j) => j.jobId === 'job-placing')
+  assert.ok(listedJob, 'the restarted engine lists the save')
+  assert.equal(listedJob.status, 'failed')
+  assert.match(listedJob.error || '', /closed/)
+  assert.deepEqual(starts, [], 'the save does not run again')
+})

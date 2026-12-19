@@ -3,7 +3,11 @@
 import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { logger } from '#logger'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
+
+// A finished job stays in the list across restarts for this long.
+const FINISHED_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 // Removes a scratch folder of downloads. A folder that stays is removed at the next start of the relay.
 export function removeScratch(dir, source) {
@@ -21,8 +25,25 @@ const cancellable = (j) =>
   j.status === 'transferring' ||
   (j.status === 'announcing' && j.phase === 'waiting')
 
-export function createSaveJobs({ onchange }) {
+// With `storage` and `name`, the jobs persist in `<storage>/<name>-jobs.json`, written when a job's state changes
+// (not on byte progress), so an engine restart lists them at once. A job that had placed nothing (queued, downloading,
+// or waiting for another import; its downloads were in a scratch folder that the restart removes) comes back queued
+// and starts again from the request it was made with (`resume`). A job that was placing its files or importing them
+// is not run again, which would place a second copy: it ends failed, with the reason. Finished jobs stay listed for
+// `FINISHED_JOB_TTL_MS`; cancelled ones are not kept.
+// `changed`: what the provider calls when a job changes (it saves the list, then calls `onchange`).
+export function createSaveJobs({ onchange, storage = null, name = null }) {
   const jobs = new Map()
+  // The request each job was made with, by job id: what a restart runs again.
+  const requests = new Map()
+  // Jobs that a restart brought back queued, waiting for `resume`.
+  const restored = new Set()
+  const file = storage && name ? join(storage, `${name}-jobs.json`) : null
+  // What was last written: the jobs' states, not their byte progress.
+  let written = null
+  // The list as it was when the engine began to close (`abortAll`), by job id. The close ends running jobs as
+  // cancelled; the file keeps them as they were before it, so the next start runs them again.
+  let frozen = null
 
   const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
     ...rest,
@@ -30,8 +51,112 @@ export function createSaveJobs({ onchange }) {
       rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
   })
 
-  // Adds a job. Above 48 jobs, the oldest finished jobs go first, down to 32.
-  function add(job) {
+  const entryOf = (j) => {
+    const { controller: _c, progressAt: _p, speed: _s, ...rest } = j
+    return { ...rest, request: requests.get(j.jobId) ?? null }
+  }
+
+  function save() {
+    if (!file) return
+    const list = []
+    for (const j of jobs.values()) {
+      const ended = j.status === 'done' || j.status === 'failed'
+      const entry = frozen?.has(j.jobId) && !ended ? frozen.get(j.jobId) : entryOf(j)
+      if (entry.status !== 'cancelled') list.push(entry)
+    }
+    const state = list
+      .map(
+        (e) => `${e.jobId}:${e.status}:${e.phase}:${e.note?.length || 0}:${e.skipped?.length || 0}`
+      )
+      .join('|')
+    if (state === written) return
+    try {
+      writeJsonState(file, { version: 1, jobs: list }, { mode: 0o600, spaces: 0 })
+      written = state
+    } catch (err) {
+      logger.warn(`${name}: could not save the job list:`, err?.message || err)
+    }
+  }
+
+  function changed() {
+    save()
+    onchange?.()
+  }
+
+  function load() {
+    let parsed = null
+    try {
+      parsed = readJsonState(file, {
+        onMissing: () => null,
+        validate: (val) =>
+          Boolean(val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.jobs))
+      })
+    } catch (err) {
+      logger.error(`${name}: could not load the job list:`, err?.message || err)
+      return
+    }
+    const now = Date.now()
+    for (const entry of parsed?.jobs || []) {
+      if (typeof entry?.jobId !== 'string' || !entry.jobId || jobs.has(entry.jobId)) continue
+      const { request, ...job } = entry
+      Object.assign(job, {
+        speed: 0,
+        progressAt: now,
+        controller: { aborted: false, onabort: null }
+      })
+      if (entry.status === 'done' || entry.status === 'failed') {
+        if (now - (Number(entry.created) || 0) > FINISHED_JOB_TTL_MS) continue
+      } else if (entry.status === 'announcing' && entry.phase !== 'waiting') {
+        Object.assign(job, {
+          status: 'failed',
+          phase: 'failed',
+          error:
+            'The app closed while this album was being added to the library. The next import adds the files it placed.'
+        })
+      } else if (cancellable(entry) && request && typeof request === 'object') {
+        Object.assign(job, {
+          status: 'queued',
+          phase: 'queued',
+          bytes: 0,
+          queuePlace: null,
+          error: null
+        })
+        restored.add(job.jobId)
+      } else continue
+      jobs.set(job.jobId, job)
+      if (request && typeof request === 'object') requests.set(job.jobId, request)
+    }
+    if (parsed) save()
+  }
+
+  // Starts each job that a restart brought back queued: `start(request, { jobId, created })` is the provider's
+  // `mirror`, which replaces the queued job with a running one under the same id. A job the provider can no longer
+  // run (the source is unavailable now, or the request is refused) ends failed, with the reason.
+  function resume(start) {
+    for (const jobId of restored) {
+      restored.delete(jobId)
+      const job = jobs.get(jobId)
+      if (job?.status !== 'queued' || job.controller.aborted) continue
+      const fail = (err) => {
+        if (jobs.get(jobId) !== job || job.status !== 'queued') return
+        failSave(
+          job,
+          `Could not start again after the app restarted: ${err?.message || err}`,
+          false,
+          changed
+        )
+      }
+      try {
+        Promise.resolve(start(requests.get(jobId), { jobId, created: job.created })).catch(fail)
+      } catch (err) {
+        fail(err)
+      }
+    }
+  }
+
+  // Adds a job, made with `request` (the request without `wait`). Above 48 jobs, the oldest finished jobs go first,
+  // down to 32.
+  function add(job, request = null) {
     if (jobs.size > 48) {
       for (const [id, j] of jobs) {
         if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
@@ -41,7 +166,12 @@ export function createSaveJobs({ onchange }) {
       }
     }
     jobs.set(job.jobId, job)
-    onchange?.()
+    if (request) {
+      const { wait: _w, ...rest } = request
+      requests.set(job.jobId, rest)
+    }
+    for (const id of requests.keys()) if (!jobs.has(id)) requests.delete(id)
+    changed()
   }
 
   function getJob(jobId) {
@@ -57,20 +187,26 @@ export function createSaveJobs({ onchange }) {
       j.controller.onabort?.()
       j.status = 'cancelled'
       j.phase = 'cancelled'
-      onchange?.()
+      changed()
       return publicJob(j)
     }
     if (j.status !== 'announcing') {
       jobs.delete(jobId)
-      onchange?.()
+      requests.delete(jobId)
+      changed()
       return { ...publicJob(j), status: 'removed' }
     }
     return publicJob(j)
   }
 
-  // Stops each job that has placed nothing yet. A save that waits for another import ends as a cancel, as Cancel
-  // would; the others end at their next step (a killed download, the wait's next check).
+  // Stops each job that has placed nothing yet, at the engine's close. A save that waits for another import ends as a
+  // cancel, as Cancel would; the others end at their next step (a killed download, the wait's next check). The saved
+  // list keeps each job as it was before this, so the next start runs it again; a job that ends done or failed after
+  // this is saved as it ended.
   function abortAll() {
+    save()
+    frozen = new Map([...jobs.values()].map((j) => [j.jobId, entryOf(j)]))
+    restored.clear()
     for (const j of jobs.values()) {
       if (cancellable(j)) {
         j.controller.aborted = true
@@ -89,7 +225,9 @@ export function createSaveJobs({ onchange }) {
 
   const listJobs = () => [...jobs.values()].map(publicJob)
 
-  return { publicJob, add, listJobs, getJob, cancelJob, abortAll, activeCount }
+  if (file) load()
+
+  return { publicJob, add, changed, resume, listJobs, getJob, cancelJob, abortAll, activeCount }
 }
 
 // The `onProgress` of one download: `bytes` of this file, after `doneBytes` of the files before it.

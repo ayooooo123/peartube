@@ -156,15 +156,17 @@ class ExternalSaveStatusTest {
         assertEquals("the audio button stays", "Unsaved", audio(saves, listOf(done)))
     }
 
+    // A job that leaves the list was dismissed or dropped, not finished: an engine that restarts mid-transfer lists
+    // its jobs again, and only a done job is saved.
     @Test
-    fun jobThatLeavesTheListAfterRunningCountsAsDone() {
+    fun jobThatLeavesTheListAfterRunningIsNotSaved() {
         val key = Api.key(pageId, audioOnly = true)
         val running = job("j3", "yt:x:s01e01", "downloading")
         val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
         assertEquals("never listed", "Saving", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
         val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
-        assertEquals("gone after running", "Saved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
+        assertEquals("gone after running", "Unsaved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
     }
 
     // A job list request that started before the acquire request returned cannot show the new job. Its late
@@ -216,7 +218,7 @@ class ExternalSaveStatusTest {
         var saves = Api.submitted(Api.requested(Api.empty(), audioKey), audioKey, audioJob, after = 1)
         saves = Api.submitted(Api.requested(saves, videoKey), videoKey, clipJob, after = 1)
         saves = Api.reconcile(saves, listOf(audioJob, clipJob), snapshot = 1)
-        saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done")), snapshot = 2)
+        saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done"), clipJob.copy(status = "done")), snapshot = 2)
         assertEquals("audio saved, library not loaded yet", "Saved", audio(saves))
         assertEquals("video saved, library not loaded yet", "Saved", video(saves))
 

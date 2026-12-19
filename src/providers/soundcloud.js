@@ -62,13 +62,13 @@ export function createSoundcloudPlugin({
   apiBase = 'https://api-v2.soundcloud.com',
   searchTracks = null,
   searchTimeoutMs = 20_000,
-  onchange = null
+  onchange: notify = null
 }) {
   const canSearch = typeof searchTracks === 'function' || typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange })
-  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
+  const saveJobs = createSaveJobs({ onchange: notify, storage, name: NAME })
+  const { publicJob, listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
   const workRoot = join(storage, 'soundcloud-work')
@@ -177,7 +177,8 @@ export function createSoundcloudPlugin({
     }
   }
 
-  async function mirror(payload = {}, ctx) {
+  // `resumed` (`{ jobId, created }`): a job that a restart runs again.
+  async function mirror(payload = {}, ctx, resumed = null) {
     if (!canSave) throw unavailable()
     const isSingle = !Array.isArray(payload.tracks) && typeof payload.url === 'string'
     let artist
@@ -233,7 +234,7 @@ export function createSoundcloudPlugin({
         `${String(t.track).padStart(2, '0')} - ${t.title}`,
         String(t.track).padStart(2, '0')
       ) + ext
-    const jobId = randomUUID()
+    const jobId = resumed?.jobId || randomUUID()
     const job = {
       jobId,
       id: release,
@@ -244,7 +245,7 @@ export function createSoundcloudPlugin({
       private: false,
       status: 'queued',
       phase: 'queued',
-      created: Date.now(),
+      created: resumed?.created || Date.now(),
       peer: null,
       queuePlace: null,
       file: fileOf(tracks[0], '.mp3'),
@@ -259,7 +260,7 @@ export function createSoundcloudPlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
+    saveJobs.add(job, payload)
 
     const run = async () => {
       let workDir = null
@@ -325,9 +326,10 @@ export function createSoundcloudPlugin({
             name: fileOf(g.item, g.ext),
             sidecar: null
           }))
-          placeFiles({ finalDir, folderName, pin, files, placed })
+          // Saved before the first file moves: a restart never runs a job again that may have placed files.
           job.phase = 'importing'
           onchange?.()
+          placeFiles({ finalDir, folderName, pin, files, placed })
         }
         Object.assign(job, {
           status: 'announcing',
@@ -430,6 +432,10 @@ export function createSoundcloudPlugin({
     listJobs,
     getJob,
     cancelJob,
+    // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    resumePersisted(ctx) {
+      saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
+    },
     thumbnail,
     status: info,
     info,

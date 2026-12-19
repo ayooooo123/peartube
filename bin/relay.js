@@ -382,7 +382,8 @@ async function start() {
     pluginsDir: env.PEARTUBE_PLUGINS_DIR || join(storage, 'plugins'),
     onchange: () => api.notify('update'),
     onstarting: (host) => {
-      mirrorHost = host
+      // The job lists answer with every provider's jobs from here on, not only after the startup backfill.
+      state.mirror = mirrorHost = host
       // A stop that began while the plugins were still loading closes the host now, before it starts any work. So
       // does a shutdown signal: shutdown may still be waiting for a step in flight, and then no stop has begun yet.
       // ast-grep-ignore: close-error-dropped -- starts close early while closeAll awaits the same shared promise

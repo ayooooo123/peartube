@@ -411,10 +411,15 @@ test('YouTube save: waits for a running import with nothing placed, can be cance
   // The wait has a limit (100 ms on this second host): after it the save fails in plain words, again with nothing
   // placed, while the other import is still running.
   mirror = await host(100)
+  // The save that the close interrupted had placed nothing: the next start lists it and runs it again, to its end.
+  const resumed = await until(() => { const j = mirror.getProviderJob(parked.job.jobId); return (j?.status === 'done' || j?.status === 'failed') && j }, 30_000).catch(() => null)
+  assert.equal(resumed?.status, 'done', resumed?.error || 'the interrupted save ran again')
+  const saved = ['Waits - Closed [YouTube]', 'Waits - Goes through [YouTube]']
+  assert.deepEqual(ytFolders(), saved)
   const second = longImport()
   await assert.rejects(save('Gave up', true), err => /Another import has held the folder for 1 s\. Nothing was saved/.test(err.message) && err.status === 503)
   assert.equal(second.done(), false, 'it gave up while the other import was still running')
-  assert.deepEqual(ytFolders(), ['Waits - Goes through [YouTube]'])
+  assert.deepEqual(ytFolders(), saved)
   assert.ok((await second.run).ingested >= 300, 'the import it gave up behind ran to its end')
   assert.equal((await mirror.run('watch-dir')).ingested, 0, 'the abandoned save left nothing to import')
 })

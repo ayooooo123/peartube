@@ -7392,8 +7392,7 @@ function isSeriesEpisodeEntry (e) {
   if (typeof e.id === 'string' && /^imdb:tt[0-9]+:s[0-9]+e[0-9]+/i.test(e.id)) return true
   return e.season != null && e.episode != null
 }
-function startClipQueue (e, startAt) {
-  const savedOnly = savedWatchView()
+function startClipQueue (e, startAt, savedOnly) {
   const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
@@ -7407,7 +7406,7 @@ function startClipQueue (e, startAt) {
     nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
-  if (!nextItems.length) return false
+  if (!nextItems.length && !savedOnly) return false
   const curTile = clipTiles[curIdx]
   const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
@@ -7420,6 +7419,7 @@ function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
       const matches = q => q?.kind === 'entry' && Boolean(q.savedOnly) === savedOnly && currentFile(q.entry)?.key === e.key
       const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
+        if (savedOnly) return playVideoQueueAt(existingIdx, at)
         videoQueueIdx = existingIdx
         updateVideoQueueControls()
         prewarmNextVideo()
@@ -7435,8 +7435,9 @@ function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
     } else if (isMovieEntry(e)) {
       clearVideoQueue()
     } else {
+      if (startClipQueue(e, at, savedOnly)) return
+      if (savedOnly) return toast('This file is no longer saved here.')
       clearVideoQueue()
-      if (startClipQueue(e, at)) return
     }
   }
   openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
@@ -10955,6 +10956,7 @@ function cancelVideoAutoAdvance () {
 }
 
 function clearVideoQueue () {
+  checkingVideo = null
   cancelVideoAutoAdvance()
   videoQueue = []
   videoQueueIdx = -1
@@ -10979,6 +10981,9 @@ function startVideoAutoAdvance (p, nextTitle) {
       cancelVideoAutoAdvance()
       return
     }
+    // Keep the remaining seconds while a choice is being checked. Success
+    // cancels this timer; only the latest failed choice can release it.
+    if (checkingVideo) return
     secsLeft -= 1
     if (secsLeft <= 0) {
       cancelVideoAutoAdvance()
@@ -11025,19 +11030,23 @@ function prewarmNextVideo () {
   }
 }
 
-let videoSelection = 0
+let checkingVideo = null
 async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
   const list = staged ? staged.list : videoQueue
   if (idx < 0 || idx >= list.length) return
-  const selection = ++videoSelection
+  checkingVideo = null
   if (list[idx].savedOnly) {
+    const selection = list[idx]
     // The full player defers rendering, not availability checks. Never use
     // an old response after another selection, queue edit or player close.
-    const target = list[idx]
     const active = videoQueue
     const playing = player
-    const entries = await api('/v1/entries').catch(() => null)
-    if (selection !== videoSelection || playing !== player || active !== videoQueue || target !== list[idx]) return
+    const request = api('/v1/entries').catch(() => null)
+    checkingVideo = request
+    const entries = await request
+    if (request !== checkingVideo) return
+    checkingVideo = null
+    if (playing !== player || active !== videoQueue || selection !== list[idx]) return
     if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
     S.entries = entries.results
     updateVideoQueueControls()
@@ -13748,6 +13757,7 @@ function prewarmEntry (e) {
 }
 
 function openPlayer (entry, at = 0, savedOnly = false) {
+  checkingVideo = null
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   // Carry a running AudioContext across in-player transitions (such as episode auto-advance)

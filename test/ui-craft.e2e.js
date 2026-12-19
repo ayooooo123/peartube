@@ -833,6 +833,12 @@ for (const action of [
   'stage success',
   'stage delayed',
   'stage superseded',
+  'stage clip evicted',
+  'stage clip failed',
+  'stage clip success',
+  'stage countdown success',
+  'stage countdown failed',
+  'stage countdown superseded',
   'reverse',
   'unavailable',
   'direct forward',
@@ -867,6 +873,10 @@ for (const action of [
           streamUrl: '/video/other' + i
         }))
       )
+      const clip = action.startsWith('stage clip')
+      if (clip)
+        for (const e of results.slice(3))
+          Object.assign(e, { id: 'clip:' + e.key, title: e.key, season: null, episode: null })
       let intercept
       await withLibrary(
         results,
@@ -878,9 +888,54 @@ for (const action of [
           )
           await waitFor(`playerEntry?.key === 'first'`, 'initial show')
           await evaluate(`$('pMiniBtn').click()`)
-          const select = `(() => {const t = libraryTiles().find(t=>t.items.some(i=>i.e.key==='other0')); startShowQueue(t,t.items[0],false,0)})()`
-          if (action === 'stage evicted') results[3].cachedBytes = 0
-          if (action === 'stage failed')
+          if (action.startsWith('stage countdown')) {
+            await evaluate(`player.ended=true; startVideoAutoAdvance(player,'Middle')`)
+            await waitFor(`$('pUpNextText').textContent.endsWith('1s')`, 'last countdown second')
+            let release
+            const started = new Promise((resolve) => {
+              intercept = (res) => {
+                intercept = null
+                release = () => {
+                  if (action.endsWith('failed')) res.writeHead(503)
+                  res.end(JSON.stringify({ results }))
+                }
+                resolve()
+                return true
+              }
+            })
+            await evaluate('void (window.selected = playVideoQueueAt(2))')
+            await started
+            await evaluate(`new Promise(resolve=>setTimeout(resolve,1150))`)
+            const pending = await evaluate('playerEntry.key')
+            const suspended = await evaluate(
+              `!$('pUpNext').hidden && $('pUpNextText').textContent.endsWith('1s')`
+            )
+            if (action.endsWith('superseded'))
+              await evaluate(
+                `startVideoQueue([videoEntry(S.entries[3],'Other','',false)],0,{direct:true})`
+              )
+            release()
+            await evaluate('window.selected')
+            assert.equal(pending, 'first')
+            assert.equal(suspended, true)
+            if (action.endsWith('failed'))
+              await waitFor(`playerEntry.key === 'middle'`, 'countdown resumed')
+            assert.equal(
+              await evaluate('playerEntry.key'),
+              action.endsWith('failed')
+                ? 'middle'
+                : action.endsWith('superseded')
+                  ? 'other0'
+                  : 'last'
+            )
+            assert.equal(await evaluate('Boolean(videoAutoTimer)'), false)
+            return
+          }
+          const select = clip
+            ? `play(S.entries[3],0)`
+            : `(() => {const t = libraryTiles().find(t=>t.items.some(i=>i.e.key==='other0')); startShowQueue(t,t.items[0],false,0)})()`
+          if (action.endsWith('evicted')) results[3].cachedBytes = 0
+          if (action.endsWith('failed'))
             intercept = (res) => {
               res.writeHead(503)
               res.end('{}')
@@ -920,14 +975,14 @@ for (const action of [
             return
           }
           await evaluate(select)
-          if (action === 'stage success') {
+          if (action.endsWith('success')) {
             await waitFor(`playerEntry.key === 'other0'`, 'replacement playback')
             assert.equal(await evaluate('videoQueueIdx'), 0)
             assert.deepEqual(await evaluate('videoQueue.map(q=>q.entry.key)'), ['other0', 'other1'])
             return
           }
           await waitFor(
-            `$('toast').textContent.includes(${JSON.stringify(action === 'stage failed' ? 'Could not check' : 'no longer saved')})`,
+            `$('toast').textContent.includes(${JSON.stringify(action.endsWith('failed') ? 'Could not check' : 'no longer saved')})`,
             'selection declined'
           )
           intercept = null

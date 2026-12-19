@@ -45,6 +45,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +94,8 @@ fun TvsDialog(model: AppModel) {
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val pending by model.pendingCast.collectAsState()
+    val localVideo by model.activeVideo.collectAsState()
+    var showReceivers by rememberSaveable { mutableStateOf(false) }
     val ccDevices by model.chromecastDevices.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
     val ccScanning by model.chromecastScanning.collectAsState()
@@ -128,17 +131,10 @@ fun TvsDialog(model: AppModel) {
 
     ModalBottomSheet(
         onDismissRequest = ::requestClose,
-        modifier = Modifier.statusBarsPadding(),
-        containerColor = Bg,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 10.dp, bottom = 6.dp)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(PillShape)
-                    .background(Line),
-            )
-        },
+        modifier = Modifier.statusBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp),
+        containerColor = CardElevated,
+        shape = RoundedCornerShape(26.dp),
+        dragHandle = { EntrySheetHandle() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         if (scanner) {
@@ -152,78 +148,33 @@ fun TvsDialog(model: AppModel) {
         } else {
             val reconnecting = cast.session == null && castReconnecting
             val session = cast.session ?: lastCastSession.takeIf { reconnecting }
+            val hasRemote = session != null || lanTvSession != null || ccStatus.active
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(if (showReceivers || hasRemote) 14.dp else 0.dp),
             ) {
-                // Sheet header
                 item(key = "cast-header") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = pending?.let { "Play on a TV" } ?: "Cast & TVs",
-                                color = Ink,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.3).sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            pending?.let {
-                                Text(
-                                    text = it.title,
-                                    color = Dim,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .cardSurface(CircleShape)
-                                .clickable { requestClose() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(CloseIcon, contentDescription = "Close TVs", tint = Ink, modifier = Modifier.size(18.dp))
+                    EntrySheetHeader(if (hasRemote && pending == null) "Cast & TVs" else "Play on", "Close TVs", ::requestClose)
+                    pending?.title?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, color = Dim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (pending != null || (!hasRemote && localVideo != null)) {
+                    item(key = "cast-this-phone") {
+                        CastDestination("This phone", WatchRoomIcon) {
+                            if (pending != null) model.playPendingOnThisPhone() else requestClose()
                         }
                     }
                 }
-
-                // Quick "This phone" option when invoked from a playback picker
-                if (pending != null) {
-                    item(key = "cast-this-phone") {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .cardSurface(CardShape)
-                                .clickable { model.playPendingOnThisPhone() }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Pearl.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(18.dp))
-                            }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text("This phone", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text("Play locally on this screen", color = Dim, fontSize = 12.sp, maxLines = 1)
-                            }
-                            Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+                // A connected or reconnecting remote always opens directly, never behind the picker.
+                if (!hasRemote && !ccBusy && ccError == null) {
+                    item(key = "cast-find") {
+                        CastDestination(if (showReceivers) "Hide TVs" else "Find a TV", TvIcon) {
+                            showReceivers = !showReceivers
                         }
                     }
+                    if (!showReceivers) return@LazyColumn
                 }
 
                 val lanMatchesCast = LanTvRemoteLogic.isSameTv(session, lanTvSession)
@@ -791,6 +742,18 @@ fun TvsDialog(model: AppModel) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CastDestination(label: String, icon: ImageVector, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 60.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+        Text(label, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

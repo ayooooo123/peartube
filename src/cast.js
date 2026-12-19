@@ -3,7 +3,7 @@
 // (src/cast-control.js). The film reaches it over the same connection and the swarm. Pairing secrets stay outside
 // Corestore, so they never reach replicating strangers.
 import { createServer } from 'node:http'
-import { mkdirSync, readdirSync, rmSync, statfsSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync, statfsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
 import os from 'node:os'
@@ -45,6 +45,7 @@ import {
   subscribeToWire
 } from './cast-control.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { assertStorageFormat, openStorageFolder } from './node/storage-format.js'
 import { logger } from '#logger'
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -90,6 +91,12 @@ function freeDiskBytes(dir) {
   }
 }
 
+// The TV receiver's peer folder, through the one storage gate: a folder a newer engine wrote is refused before the
+// low-disk purge (or anything else) writes in it.
+export function openReceiverStorage(storage) {
+  openStorageFolder(storage, () => reclaimLowDiskReceiverStorage(storage))
+}
+
 // Purges stale receiver Corestores on boot when a tiny TV disk is choked, keeping pairing identity untouched.
 export function reclaimLowDiskReceiverStorage(storage) {
   if (!storage) return false
@@ -109,9 +116,19 @@ export function reclaimLowDiskReceiverStorage(storage) {
 
 const probedPeerDirs = new Map()
 
+function isFolder(path) {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 // Probes an external SSD/USB path with a real RocksDB Corestore lock+append before trusting it with P2P blocks.
+// A folder a newer engine wrote is refused before the probe writes in it; a path that is not a folder falls back.
 export async function resolvePeerStorage(candidate, fallback) {
   if (!candidate || candidate === fallback) return fallback
+  if (isFolder(candidate)) assertStorageFormat(candidate)
   if (probedPeerDirs.has(candidate)) return probedPeerDirs.get(candidate) ? candidate : fallback
   const probeDir = join(candidate, '.rocksdb-probe')
   let ok = false
@@ -264,7 +281,7 @@ function writeJsonAtomic(file, data) {
 
 // A receiver's saved identity: its name, the seed of the key senders pair with, and its pairing secrets.
 function loadIdentity(storage, name = '') {
-  mkdirSync(storage, { recursive: true, mode: 0o700 })
+  openStorageFolder(storage)
   const file = join(storage, 'receiver.json')
   let identity = readJsonState(file, {
     onMissing: () => null,
@@ -1232,7 +1249,7 @@ export function createCastController({
   adapter = null,
   onchange = null
 }) {
-  mkdirSync(storage, { recursive: true, mode: 0o700 })
+  openStorageFolder(storage)
   const savedFile = join(storage, 'cast-receivers.json')
   const saved = new Map() // receiver id -> { id, name, publicKey, token }
   try {

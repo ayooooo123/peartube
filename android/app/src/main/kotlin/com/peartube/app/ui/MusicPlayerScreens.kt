@@ -113,7 +113,7 @@ import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
-import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.isDownloading
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
@@ -310,9 +310,9 @@ fun MiniPlayerDock(
     val savedKeys by model.streamingSavedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack ?: return
-    val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs) {
+    val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs, catalog) {
         val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-        id.isNotBlank() && likedSongs.any { it.id == id }
+        id.isNotBlank() && catalog.isLiked(likedSongs, id)
     }
     val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
         resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
@@ -604,11 +604,11 @@ fun MusicPlayerFullScreen(
     val savedKeys by model.streamingSavedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack
-    val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs) {
+    val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs, catalog) {
         if (track == null) false
         else {
             val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-            id.isNotBlank() && likedSongs.any { it.id == id }
+            id.isNotBlank() && catalog.isLiked(likedSongs, id)
         }
     }
     var scrub by remember { mutableStateOf<Float?>(null) }
@@ -1116,7 +1116,7 @@ fun MusicPlayerFullScreen(
                                         if (track.isExternalStream) {
                                             model.openExternalArtist(name = track.artist)
                                         } else {
-                                            onOpenArtist(fold(track.artist))
+                                            onOpenArtist(libraryArtistKey(track.artist))
                                         }
                                     },
                             )
@@ -1805,7 +1805,7 @@ fun MusicPlayerFullScreen(
                 if (track.isExternalStream) {
                     model.openExternalArtist(name = track.artist)
                 } else {
-                    onOpenArtist(fold(track.artist))
+                    onOpenArtist(libraryArtistKey(track.artist))
                 }
             },
             onFindLossless = {

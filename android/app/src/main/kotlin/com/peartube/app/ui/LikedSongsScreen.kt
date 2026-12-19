@@ -78,6 +78,7 @@ import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.plural
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -265,11 +266,9 @@ fun LikedSongsContent(
     val status by model.status.collectAsState()
     var undoRemoved by remember(status?.channel) { mutableStateOf<SavedSongRecord?>(null) }
 
-    val individuallyLikedIds = remember(likedSongs) {
-        likedSongs.map { it.id }.toHashSet()
-    }
-    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed) {
-        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed)
+    val individuallyLikedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
+    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed, catalog) {
+        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed, catalog)
     }
 
     LaunchedEffect(undoRemoved?.id) {
@@ -307,13 +306,14 @@ fun LikedSongsContent(
 
     val visibleSongs = remember(effectiveSongs, filterQuery, sort, facet, selectedArtist, libraryKeys, librarySigs) {
         val needle = fold(filterQuery)
+        val selectedKey = selectedArtist?.let(::libraryArtistKey)
         val filtered = effectiveSongs.filter { song ->
             val matchesFacet = when (facet) {
                 LikedFacet.All -> true
                 LikedFacet.Library -> isInLibrary(song)
                 LikedFacet.Streaming -> !isInLibrary(song)
             }
-            val matchesArtist = selectedArtist == null || song.artist.equals(selectedArtist, ignoreCase = true)
+            val matchesArtist = selectedKey == null || libraryArtistKey(song.artist) == selectedKey
             val matchesQuery = needle.isEmpty() ||
                 fold(song.title).contains(needle) ||
                 fold(song.artist).contains(needle) ||
@@ -328,8 +328,12 @@ fun LikedSongsContent(
         }
     }
 
-    val activeTrackId = musicState.currentTrack?.let { cur ->
-        canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
+    val activeTrackIds = remember(catalog, musicState.currentTrack) {
+        buildSet {
+            musicState.currentTrack?.let { cur ->
+                catalog.addLikeId(this, canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId))
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -538,13 +542,7 @@ fun LikedSongsContent(
                                             ?: fav.subscribers,
                                         artUrl = fav.artUrl,
                                     ),
-                                    onClick = {
-                                        model.openExternalArtist(
-                                            browseId = fav.browseId,
-                                            name = fav.name,
-                                            artUrl = fav.artUrl,
-                                        )
-                                    },
+                                    onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                 )
                             }
                         }
@@ -709,7 +707,7 @@ fun LikedSongsContent(
                 }
             } else {
                 itemsIndexed(visibleSongs, key = { _, song -> song.id }) { idx, song ->
-                    val isPlaying = song.id == activeTrackId
+                    val isPlaying = song.id in activeTrackIds
                     val inLibrary = isInLibrary(song)
                     val isIndividuallyLiked = song.id in individuallyLikedIds
                     LikedSongRow(
@@ -769,9 +767,9 @@ fun LikedSongsContent(
                         },
                         onOpenArtist = if (song.artist.isNotBlank()) {
                             {
-                                val localArtistKey = fold(song.artist)
-                                if (catalog.artistByKey(localArtistKey) != null) {
-                                    onOpenArtist(localArtistKey)
+                                val local = catalog.libraryArtist(song.artist)
+                                if (local != null) {
+                                    onOpenArtist(local.key)
                                 } else {
                                     model.openExternalArtist(name = song.artist)
                                 }
@@ -779,10 +777,12 @@ fun LikedSongsContent(
                         } else {
                             null
                         },
-                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank()) {
+                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank() || song.entryKey.isNotBlank()) {
                             {
-                                if (song.albumKey.isNotBlank() && catalog.albumByKey(song.albumKey) != null) {
-                                    onOpenAlbum(song.albumKey)
+                                val local = song.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
+                                    ?: song.entryKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
+                                if (local != null) {
+                                    onOpenAlbum(local.key)
                                 } else if (song.album.isNotBlank()) {
                                     model.openExternalAlbum(
                                         browseId = song.albumBrowseId,
@@ -930,7 +930,7 @@ private fun LikedSongRow(
                         .background(Bg.copy(alpha = 0.56f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(PlayIcon, null, tint = BrandHover, modifier = Modifier.size(18.dp))
+                    Icon(PlayIcon, "Now playing", tint = BrandHover, modifier = Modifier.size(18.dp))
                 }
             }
         }

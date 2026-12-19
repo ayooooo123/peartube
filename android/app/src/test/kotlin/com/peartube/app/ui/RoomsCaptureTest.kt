@@ -17,10 +17,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -312,6 +314,67 @@ class RoomsCaptureTest {
         }
     }
 
+    private val moreCaption = "This phone's downloads. Other devices keep their own."
+
+    @Test fun theMoreSheetSaysItsDownloadsAreThisPhonesEvenWhenEmpty() {
+        assertTrue("the caption claims no copies", !AVAILABILITY_CLAIM.containsMatchIn(moreCaption))
+        show()
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Nothing downloading").assertIsDisplayed()
+        rule.onNodeWithText(moreCaption).assertIsDisplayed()
+    }
+
+    @Test fun moreThanFourDownloadsShowFourAndARowThatOpensTheRest() {
+        // Download labels are test inputs. Seven under way: four shown, three behind "3 more".
+        val jobs = List(7) { AcquireJob(jobId = "job-$it", title = "Download ${it + 1}", status = "downloading", bytes = 40, total = 100) }
+        show { model -> model.acquireJobs.value = jobs }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText(moreCaption).assertExists()
+        jobs.take(4).forEach { rule.onNodeWithText(it.title).assertExists() }
+        jobs.drop(4).forEach { rule.onNodeWithText(it.title).assertDoesNotExist() }
+        rule.onNodeWithText("3 more").performScrollTo().assertIsDisplayed().assertHasClickAction().performClick()
+        rule.waitForIdle()
+        jobs.forEach { rule.onNodeWithText(it.title).assertExists() }
+        rule.onAllNodes(hasText(" more", substring = true)).assertCountEquals(0)
+    }
+
+    @Test fun fiveDownloadsShowOneMoreAndFourShowNone() {
+        val jobs = List(5) { AcquireJob(jobId = "job-$it", title = "Download ${it + 1}", status = "downloading", bytes = 40, total = 100) }
+        show { model -> model.acquireJobs.value = jobs }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("1 more").assertExists()
+        rule.onNodeWithText("Download 5").assertDoesNotExist()
+        rule.onNodeWithText("1 more").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Download 5").assertExists()
+
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        models.last().acquireJobs.value = jobs.take(4)
+        rule.waitForIdle()
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        jobs.take(4).forEach { rule.onNodeWithText(it.title).assertExists() }
+        rule.onAllNodes(hasText(" more", substring = true)).assertCountEquals(0)
+    }
+
+    @Test fun aFinishedKeptCopyShowsItsRipeness() {
+        // A test input: a whole copy on this phone whose swarm has not settled.
+        val entry = Entry(key = "kept-1", id = "", title = "Clip 1", size = 100L, sha256 = "sha", local = true, streamUrl = "")
+        show { model ->
+            model.entries.value = listOf(entry)
+            model.pinnedItems.value = listOf(PinnedItem(key = "kept-1", id = "", title = "Clip 1", size = 100, localBytes = 100, at = 1))
+        }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Clip 1").assertIsDisplayed()
+        rule.onNode(hasContentDescription("On this phone. Still checking who else has a copy.")).assertIsDisplayed()
+        rule.onNodeWithText("Here · checking", useUnmergedTree = true).assertExists()
+    }
+
     @Test fun aRestartOpensTheSavedRoomAndOldRoomsMoveToTheirNewHome() {
         newActivity()
         val prefs = File(activity.filesDir, "ui-prefs.json")
@@ -324,12 +387,15 @@ class RoomsCaptureTest {
 
         val creators = Room.entries.firstOrNull { it.name == "Creators" }
         assertNotNull("there is a Creators room", creators)
+        // SDK 29 exposes the new JSON before finishWrite removes the backup. Until then,
+        // AtomicFile.openRead() would restore the previous room.
+        val backup = File(prefs.path + ".bak")
+        fun committed() = runCatching { JSONObject(prefs.readText()).optString("room") }.getOrNull() == "Creators" &&
+            !backup.exists()
         restart().selectRoom(creators!!)
-        // The room is saved off the main thread. The finished save replaces the whole file at once, so poll the file
-        // itself: reading through AtomicFile here would delete the save that is still in progress.
-        fun saved() = runCatching { JSONObject(prefs.readText()).optString("room") }.getOrNull()
         val deadline = System.nanoTime() + 5_000_000_000L
-        while (saved() != "Creators" && System.nanoTime() < deadline) Thread.sleep(20)
+        while (!committed() && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue("Creators must be committed before restart", committed())
         assertEquals("the room survives a restart", "Creators", restart().currentRoom.value.name)
     }
 

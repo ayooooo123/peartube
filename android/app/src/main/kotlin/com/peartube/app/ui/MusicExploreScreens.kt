@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistReducer
+import com.peartube.app.FollowSource
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.ResolvedTrackAlbumMeta
 import com.peartube.app.SavedSongRecord
@@ -74,6 +76,7 @@ import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.trackName
@@ -102,7 +105,7 @@ fun ExternalArtistDetailScreen(
     val likedSongs by model.likedSongs.collectAsState()
     val favoriteArtists by model.favoriteArtists.collectAsState()
     val haptics = LocalHapticFeedback.current
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     var page by remember(browseId, initialName) { mutableStateOf<YtmArtistPage?>(null) }
     var allSongs by remember(browseId, initialName) { mutableStateOf<List<YtmSongItem>>(emptyList()) }
     var allAlbums by remember(browseId, initialName) { mutableStateOf<List<YtmAlbumSummary>>(emptyList()) }
@@ -205,7 +208,7 @@ fun ExternalArtistDetailScreen(
                 }
                 loadingDiscography = false
                 model.updateFavoriteArtistDiscography(
-                    browseId = loaded.browseId,
+                    browseId = browseId.ifBlank { loaded.browseId },
                     name = resolvedName,
                     songs = allSongs,
                     artUrl = loaded.artUrl.ifBlank { initialArtUrl },
@@ -216,16 +219,18 @@ fun ExternalArtistDetailScreen(
     }
 
     val resolvedBrowseId = page?.browseId?.ifBlank { browseId } ?: browseId
+    // Recovery may resolve an iTunes fallback to YouTube Music. Only content changes provider.
+    val followBrowseId = browseId.ifBlank { resolvedBrowseId }
     val displayName = page?.name?.ifBlank { initialName } ?: initialName.ifBlank { "Artist" }
     val heroArt = page?.artUrl?.ifBlank { initialArtUrl } ?: initialArtUrl
-    val isFavorited = remember(favoriteArtists, resolvedBrowseId, displayName) {
-        favoriteArtists.any { it.matches(resolvedBrowseId, displayName) }
+    val isFavorited = remember(favoriteArtists, followBrowseId, displayName) {
+        FavoriteArtistReducer.isFavorited(favoriteArtists, followBrowseId, displayName, FollowSource.External)
     }
     val seed = remember(displayName) { sleeveHash(fold(displayName)) }
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
     val topGlow = Color.hsl(hue.toFloat(), 0.52f, 0.24f, alpha = 0.36f)
     val localAlbums = remember(catalog.albums, displayName) {
-        catalog.albumsByArtist(displayName)
+        if (displayName.isBlank()) emptyList() else catalog.albumsByArtist(displayName)
     }
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
@@ -375,7 +380,8 @@ fun ExternalArtistDetailScreen(
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.toggleFavoriteArtist(
-                                        browseId = resolvedBrowseId,
+                                        source = FollowSource.External,
+                                        browseId = followBrowseId,
                                         name = displayName,
                                         artUrl = heroArt,
                                         subscribers = page?.monthlyListeners.orEmpty(),
@@ -703,7 +709,7 @@ fun ExternalAlbumDetailScreen(
 ) {
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     var page by remember(browseId, initialTitle, initialArtist) { mutableStateOf<YtmAlbumPage?>(null) }
     var loading by remember(browseId, initialTitle, initialArtist) { mutableStateOf(true) }
     var failed by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
@@ -1441,18 +1447,22 @@ fun TrackDetailActionSheet(
             externalVideoId = target.videoId,
         )
     }
-    val isLiked = remember(likedSongs, songId) {
-        songId.isNotBlank() && likedSongs.any { it.id == songId }
+    val isLiked = remember(likedSongs, songId, catalog) {
+        songId.isNotBlank() && catalog.isLiked(likedSongs, songId)
     }
-    val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist) {
-        effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }
+    val localArtist = if (!target.isExternal && target.artistBrowseId.isBlank() && effectiveArtist.isNotBlank()) {
+        catalog.libraryArtist(effectiveArtist)
+    } else null
+    val source = if (localArtist == null) FollowSource.External else FollowSource.Library
+    val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist, source) {
+        FavoriteArtistReducer.isFavorited(favoriteArtists, target.artistBrowseId, effectiveArtist, source)
     }
     val localAlbumMatch = remember(catalog.albums, target.albumKey, effectiveAlbum, effectiveArtist) {
-        target.albumKey.takeIf { it.isNotBlank() }?.let { catalog.albumByKey(it) }
+        target.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
             ?: effectiveAlbum.takeIf { it.isNotBlank() }?.let { alb ->
                 catalog.albums.firstOrNull {
                     fold(it.album.ifBlank { it.title }) == fold(alb) &&
-                        (effectiveArtist.isBlank() || fold(it.artist) == fold(effectiveArtist))
+                        (effectiveArtist.isBlank() || libraryArtistKey(it.artist) == libraryArtistKey(effectiveArtist))
                 }
             }
     }
@@ -1475,19 +1485,14 @@ fun TrackDetailActionSheet(
 
     fun openArtist() {
         onDismiss()
-        if (target.isExternal || target.artistBrowseId.isNotBlank()) {
+        if (localArtist != null) {
+            onOpenLocalArtist(localArtist.key)
+        } else {
             model.openExternalArtist(
                 browseId = target.artistBrowseId,
                 name = effectiveArtist,
                 artUrl = "",
             )
-        } else {
-            val localKey = fold(effectiveArtist)
-            if (localKey.isNotEmpty() && catalog.artistByKey(localKey) != null) {
-                onOpenLocalArtist(localKey)
-            } else {
-                model.openExternalArtist(name = effectiveArtist)
-            }
         }
     }
 
@@ -1700,6 +1705,7 @@ fun TrackDetailActionSheet(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             model.toggleFavoriteArtist(
+                                source = source,
                                 browseId = target.artistBrowseId,
                                 name = effectiveArtist,
                                 artUrl = "",

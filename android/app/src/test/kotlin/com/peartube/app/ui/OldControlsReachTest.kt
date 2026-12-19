@@ -1,6 +1,7 @@
 package com.peartube.app.ui
 
 import android.app.Application
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.Role
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.peartube.app.AppModel
 import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.canonicalSongId
 import com.peartube.app.CinemaDiscoverData
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
@@ -38,6 +40,7 @@ import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.VaultStatus
+import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
 import com.peartube.app.player.PlayerHost
 import com.peartube.shared.CatalogShelf
@@ -47,6 +50,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNotNull
@@ -56,6 +60,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -171,6 +176,8 @@ class OldControlsReachTest {
     }
 
     private fun start(row: Reach, activity: ComponentActivity): AppModel {
+        // A Shuffle row starts playback; what it saves (queue, recents) must not change the next row's screens.
+        activity.filesDir.listFiles()?.forEach { it.deleteRecursively() }
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
         val model = AppModel(activity.application).also { models += it }
         if (row.withLibrary) {
@@ -200,6 +207,11 @@ class OldControlsReachTest {
             }
             is Step.Press -> {
                 val control = control(step.label)
+                assertTrue("$where: no ${step.label} on screen", reveal(control, null))
+                rule.onAllNodes(control).onFirst()
+            }
+            is Step.PressNamed -> {
+                val control = control(step.label) or hasContentDescription(step.label)
                 assertTrue("$where: no ${step.label} on screen", reveal(control, null))
                 rule.onAllNodes(control).onFirst()
             }
@@ -269,10 +281,17 @@ class OldControlsReachTest {
     private fun release(model: AppModel) {
         fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
         model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
+        // A room save inside AtomicFile can outlive cancellation and race the next row's onboarding read.
+        val modelJob = (model.field("scope") as CoroutineScope).coroutineContext.job
+        modelJob.cancel()
         (model.worker.field("scope") as CoroutineScope).cancel()
         (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        // Children on Dispatchers.Main need the paused looper to finish cancellation.
+        rule.waitUntil {
+            if (!modelJob.isCompleted) shadowOf(Looper.getMainLooper()).idle()
+            modelJob.isCompleted
+        }
     }
 
     // ---- The table ----
@@ -284,6 +303,8 @@ class OldControlsReachTest {
         data class Tab(val label: String) : Step
         /** Any other control with this text. */
         data class Press(val label: String) : Step
+        /** A control with this text or TalkBack name: main drew some as text buttons, the rooms as icons. */
+        data class PressNamed(val label: String) : Step
         /** The ⋮ More button. */
         data object More : Step
         /** Typing a query counts as one tap. */
@@ -352,6 +373,27 @@ class OldControlsReachTest {
             // Listen's tabs on main: For You · Liked · Albums · Artists · Tracks.
             add(Reach("ListenTab.ForYou", listOf(music), musicHome))
             for (tab in listOf("Liked", "Albums", "Artists", "Tracks")) add(Reach("ListenTab.$tab", musicLibrary, Goal.Shows(tab)))
+            // Listen's "Saved on device" chip on main is Music › Library's On this phone view.
+            add(
+                Reach(
+                    "Listen.Saved on device", musicLibrary, Goal.Shows("On this phone"),
+                    then = Step.Press("On this phone") to Goal.State("the songs on this phone") { it.listenSavedOnly.value },
+                    why3 = "main's chip sat inside the Listen room; it is now a chip inside Music › Library",
+                ),
+            )
+            // The album and artist pages keep main's Play, Shuffle and More options.
+            for ((page, opener) in listOf("Album" to "Album B", "Artist" to "Band B")) {
+                val toPage = listOf(music, Step.Press(opener))
+                add(Reach("$page.Play", toPage, Goal.Shows("Play"), withLibrary = false, setUp = ::fillShelves))
+                add(Reach(
+                    "$page.Shuffle", toPage, Goal.Shows("Play"), withLibrary = false, setUp = ::fillShelves,
+                    then = Step.PressNamed("Shuffle") to Goal.State("shuffle the page's songs") {
+                        it.musicState.value.shuffle && it.musicState.value.queue.isNotEmpty()
+                    },
+                    why3 = "two taps reach the page; the third starts shuffled playback",
+                ))
+                add(Reach("$page.More options", toPage, Goal.Described("More options"), withLibrary = false, setUp = ::fillShelves))
+            }
 
             // The Quick Picks moods (Listen › For You on main): each opens its picks.
             for (mood in MUSIC_MOODS) {
@@ -388,6 +430,13 @@ class OldControlsReachTest {
             add(Reach("CinemaGridSort.Title", myList, Goal.Shows("A–Z")))
             add(Reach("CinemaGridSort.Year", myList, Goal.Shows("Year")))
             add(Reach("MyList.Saved", myList, Goal.Shows("Saved")))
+            // My list's state chips (design at-6) beside Saved.
+            add(Reach("MyList.OnPhone", myList, Goal.Shows("On this phone")))
+            add(Reach("MyList.Watched", myList, Goal.Shows("Watched")))
+            // Watch › Home › See all (design at-8) and its four orders.
+            for (sort in listOf("Recently added", "A to Z", "Year", "Not watched")) {
+                add(Reach("SeeAll.$sort", listOf(watch, Step.Press("See all")), Goal.Shows(sort)))
+            }
 
             // Listen › Tracks sort menu: the row reaches its Sort button, which opens the six orders.
             for (sort in listOf("LibraryOrder", "Title", "Artist", "Album", "Quality", "Size")) {
@@ -501,6 +550,15 @@ class OldControlsReachTest {
         // Scope All showed every followed channel's latest item: albums stay on Music, videos are Creators › Feed.
         shelf("home-the-porch#music", toMusicHome, "From People You Follow", "Band B · Album", "Album B"),
         shelf("home-the-porch#video", listOf(creators), "Latest from channels you follow", "Video channel A · Video", "Clip 1"),
+        shelf("home-jump-back-in", toMusicHome, "JUMP BACK IN", "Album B") {
+            fillShelves(it)
+            it.recentSongs.value = listOf(SavedSongRecord(id = "recent-b1", title = "Song B1", artist = "Band B", entryKey = "band-b-1"))
+        },
+        shelf("home-albums-you-like", toMusicHome, "Albums you like", "No liked albums yet. Tap the heart on a song."),
+        shelf("home-albums-you-like#liked", toMusicHome, "Albums you like", "Album B") {
+            fillShelves(it)
+            it.likedSongs.value = listOf(SavedSongRecord(id = canonicalSongId("Song B1", "Band B"), title = "Song B1", artist = "Band B"))
+        },
         shelf("home-quick-picks", toMusicHome, "Quick Picks", "Song 1"),
         shelf("home-listen-again", toMusicHome, "Listen Again", "Recent Song 1"),
         shelf("home-artists", toMusicHome, "Artists", "Artist C"),
@@ -546,7 +604,11 @@ class OldControlsReachTest {
         noContent("embedded-clip-", EMBEDDED_WHY),
         shelf("watch-featured-hero", toWatchHome, "Movie 1"),
         shelf("keep-watching", toWatchHome, "Keep watching", "Movie 1", "Show 1"),
-        shelf("films-head", toWatchHome, "Movies & TV", "Movie 1", "Show 1"),
+        shelf("films-head", toWatchHome, "Movies", "Movie 1", "TV shows", "Show 1"),
+        shelf("watch-movies", toWatchHome, "Movies", "Movie 1"),
+        shelf("watch-series", toWatchHome, "TV shows", "Show 1"),
+        shelf("watch-genre-row-", toWatchHome, "Genre Movie 1") { fillShelves(it); fillGenre(it, busy = false) },
+        shelf("watch-genre-loading", toWatchHome, "Loading Action…") { fillShelves(it); fillGenre(it, busy = true) },
         shelf("clips-head", toWatchHome, "Clips", "Clip 1"),
         shelf("watch-recent-watches-tail", toWatchHome, "Watched 1"),
         shelf("watch-byw-", toWatchHome, "Because you watched Movie 1", "Similar Movie 1"),
@@ -613,6 +675,23 @@ class OldControlsReachTest {
         }
     }
 
+    /** Watch › Home under Movies with the Action chip on: one online genre title, or the grid still loading. */
+    private fun fillGenre(model: AppModel, busy: Boolean) {
+        fun AppModel.set(name: String, value: Any) {
+            @Suppress("UNCHECKED_CAST")
+            (javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this) as MutableStateFlow<Any>).value = value
+        }
+        model.watchFilter.value = WatchFilter.Movies
+        model.set("_watchCatalogGenre", "Action")
+        model.set("_watchCatalogGridBusy", busy)
+        if (!busy) {
+            model.set(
+                "_watchCatalogGridItems",
+                listOf(CatalogBrowseItem("tt0000051", "tt0000051", title = "Genre Movie 1", genres = listOf("Action"))),
+            )
+        }
+    }
+
     /** The shelf keys in the composables that drew the old Home, Listen › For You and WatchScreen. */
     private fun shelfKeys(): Set<String> {
         val ui = File("src/main/kotlin/com/peartube/app/ui")
@@ -635,20 +714,26 @@ class OldControlsReachTest {
     }
 
     private companion object {
-        /** The shelf keys of origin/main's Home, so a shelf this PR removed still needs a row. */
+        /** The shelf keys of origin/main's Home and WatchScreen, so a shelf this PR removed still needs a row. */
         val BASE_SHELF_KEYS = listOf(
             "home-editorial-stage", "home-scope-pills", "home-global-radio-hero", "home-fast-music-launch",
             "home-resume-music", "home-quick-grid", "home-cinema-seat-watch", "home-the-porch", "home-quick-picks",
             "home-listen-again", "home-artists", "home-albums", "home-modality-divider", "home-cinema-seat",
             "home-continue-watching", "home-cinema-spotlight", "home-videos", "home-recently-watched", "home-byw-",
             "home-shelf-", "home-discover-movies", "home-discover-series",
+            "saved-pill", "genre:", "watch-editorial-hero", "watch-empty-recent-watches", "watch-empty-byw-",
+            "watch-empty-shelf-", "watch-discover-loading", "watch-discover-movies", "watch-discover-series",
+            "watch-grid-row-", "embedded-clips-head", "embedded-clip-", "watch-featured-hero", "keep-watching",
+            "films-head", "clips-head", "watch-recent-watches-tail", "watch-byw-", "watch-shelf-",
+            "watch-discover-movies-tail", "watch-discover-series-tail",
         )
 
         /** Keys of the items inside a shelf's row, by the shelf that holds them; that shelf's row checks them. */
         val INNER_KEYS = mapOf(
             "rec-" to "home-listen-again", "lib-alb-" to "home-albums", "disc-alb-" to "home-albums",
+            "liked-alb-" to "home-albums-you-like",
             "listen-fav-" to "listen-followed-artists", "lrec-" to "listen-again", "lalb-" to "listen-albums-shelf",
-            "ldisc-" to "listen-suggested-albums-shelf",
+            "ldisc-" to "listen-suggested-albums-shelf", "watch-clip-" to "clips-head",
         )
 
         const val EMBEDDED_WHY = "drawn only by WatchScreen(embedded = true); main called WatchScreen once, not embedded " +

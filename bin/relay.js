@@ -1,10 +1,10 @@
 #!/usr/bin/env bare
 import 'bare-process/global'
 import { createServer as createHttpsServer } from 'node:https'
-import { mkdirSync, unlinkSync } from 'node:fs'
+import { unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
-import { createNode, idleStatus } from '../src/index.js'
+import { createNode, idleStatus, openStorageFolder } from '../src/index.js'
 import { createLan, lanAddress } from '../src/lan.js'
 import { createAcquirer } from '../src/acquire.js'
 import { createApi } from '../src/http.js'
@@ -63,7 +63,8 @@ if (on(env.PEARTUBE_PRIVATE_RELAY) || env.PEARTUBE_PRIVATE_RELAY_PORT) {
   await new Promise(() => {})
 }
 const storage = env.PEARTUBE_STORAGE || './peartube-data'
-mkdirSync(storage, { recursive: true, mode: 0o700 })
+// A folder a newer engine wrote stops the relay before it writes settings or keys there.
+openStorageFolder(storage)
 // Everything below reads settings: settings.json (set from the UI) wins, then an env var, then the default.
 const settings = createSettings(storage, env)
 const cfg = settings.get

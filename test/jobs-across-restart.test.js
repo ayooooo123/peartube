@@ -15,6 +15,7 @@ import { openPeerApi } from '../src/peer-api.js'
 import { createRumblePlugin } from '../src/providers/rumble.js'
 import { createSaveJobs } from '../src/providers/save-jobs.js'
 import { createSoundcloudPlugin } from '../src/providers/soundcloud.js'
+import { createSoulseekPlugin } from '../src/providers/soulseek.js'
 import { createYoutubePlugin } from '../src/providers/youtube.js'
 import { clearStateFileBlock } from '../src/state-file.js'
 
@@ -249,6 +250,65 @@ async function completingSoulseek(kind, calls) {
   }
   return kind.options({ loadAddon: async () => ({ Soulseek: Client }) })
 }
+
+test('a late Soulseek import cannot overwrite or retire the next host’s queued save', async (t) => {
+  const kind = kinds.find((k) => k.name === 'soulseek')
+  const root = mkdtempSync(join(tmpdir(), 'pt-slsk-owner-'))
+  const storage = join(root, 'shared')
+  const other = join(root, 'other')
+  const gate = Promise.withResolvers()
+  const plugins = []
+  const open = (dir, options, placeAndScan) => {
+    mkdirSync(dir, { recursive: true })
+    const plugin = createSoulseekPlugin({
+      node: { accountKey: 'tester' },
+      storage: dir,
+      ...options,
+      ...options.soulseekOpts,
+      placeAndScan
+    })
+    plugins.push(plugin)
+    return plugin
+  }
+  t.after(async () => {
+    gate.resolve()
+    for (const plugin of plugins) await plugin.stop()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const completed = await completingSoulseek(kind, [])
+  const first = open(storage, completed, async (place) => {
+    place()
+    await gate.promise
+    return { items: [] }
+  })
+  const result = first.mirror({ ...kind.payload, wait: true })
+  await until(() => first.listJobs()[0]?.phase === 'importing', 'the first import is held')
+  await first.stop()
+  const next = open(storage, kind.options(stallingSoulseek()))
+  const control = open(other, completed)
+  const { job } = await next.mirror({ ...kind.payload, username: 'second-peer' })
+  const saved = () => JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'))).jobs
+  assert.ok(
+    saved().some((j) => j.id === job.jobId),
+    'opening a different store leaves the successor writable'
+  )
+  gate.resolve()
+  await result
+  await first.stop()
+  assert.ok(
+    saved().some((j) => j.id === job.jobId),
+    'the old completion leaves the successor intact'
+  )
+  next.cancelJob(job.jobId)
+  assert.ok(!saved().some((j) => j.id === job.jobId), 'the old stop did not retire the successor')
+  const done = await control.mirror({ ...kind.payload, wait: true })
+  await control.stop()
+  assert.equal(
+    open(other, completed).getJob(done.jobId)?.status,
+    'done',
+    'a drained completion survives reopening'
+  )
+})
 
 for (const mode of ['automatic', 'manual', 'settings', 'shutdown']) {
   test(`Soulseek: long startup scan, ${mode} retry`, async (t) => {
@@ -579,7 +639,9 @@ test(
   { timeout: 60_000 },
   async (t) => {
     const storage = mkdtempSync(join(tmpdir(), 'pt-jobs-api-'))
+    const node = await createNode({ storage, bootstrap: [] })
     const plugin = createYoutubePlugin({
+      node,
       storage,
       info: async () => ({}),
       download: async (url, outDir) => {
@@ -598,7 +660,6 @@ test(
     await plugin.stop?.()
     assert.equal(done?.status, 'done')
 
-    const node = await createNode({ storage, bootstrap: [] })
     let release
     const gate = new Promise((resolve) => (release = resolve))
     const sync = node.syncLocalChannel
@@ -638,6 +699,163 @@ const fileDownload = (url, outDir) => {
   return { path }
 }
 
+test('a locked host resumes only the matching account on unlock', async (t) => {
+  const kind = kinds.find((k) => k.name === 'youtube')
+  const { node, options, jobId } = await interruptedSave(t, kind)
+  const calls = []
+  let unlock
+  const session = Object.create(node, {
+    accountKey: { value: '', writable: true },
+    onVaultUnlock: {
+      value: (fn) => {
+        unlock = fn
+        return () => {
+          unlock = null
+        }
+      }
+    }
+  })
+  const host = await createMirrorHost({
+    ...options,
+    node: session,
+    mirrorChannel: false,
+    ...kind.options({
+      download(url, dir) {
+        calls.push(session.accountKey)
+        return fileDownload(url, dir)
+      }
+    })
+  })
+  try {
+    assert.equal(host.getProviderJob(jobId), null)
+    assert.equal(typeof unlock, 'function', 'the host listens for the account to unlock')
+    session.accountKey = 'another-account'
+    unlock()
+    assert.equal(host.getProviderJob(jobId), null)
+    assert.deepEqual(calls, [])
+    session.accountKey = node.accountKey
+    unlock()
+    unlock()
+    await until(
+      () => host.getProviderJob(jobId)?.status === 'done',
+      'unlock starts the matching job'
+    )
+    assert.deepEqual(
+      calls,
+      kind.payload.tracks.map(() => node.accountKey)
+    )
+  } finally {
+    await host.close()
+  }
+  assert.equal(unlock, null)
+})
+
+for (const kind of kinds) {
+  test(`${kind.name}: account changes during startup and placement keep the original save private`, async (t) => {
+    const { name, payload } = kind
+    const storage = mkdtempSync(join(tmpdir(), 'pt-job-account-'))
+    const node = { accountKey: 'A' }
+    const calls = []
+    const placements = []
+    const gate = Promise.withResolvers()
+    const beforeMove = Promise.withResolvers()
+    const move = Promise.withResolvers()
+    const plugins = []
+    const options = name === 'soulseek' ? await completingSoulseek(kind, calls) : {}
+    const open = () => {
+      const make =
+        name === 'soulseek' ? createSoulseekPlugin : savers.find(([id]) => id === name)[1]
+      const plugin = make({
+        ...options,
+        ...options.soulseekOpts,
+        node,
+        storage,
+        download(url, dir) {
+          calls.push(url)
+          return fileDownload(url, dir)
+        },
+        async placeAndScan(place) {
+          beforeMove.resolve()
+          await move.promise
+          place()
+          placements.push(node.accountKey)
+          return { items: [] }
+        }
+      })
+      plugins.push(plugin)
+      return plugin
+    }
+    t.after(async () => {
+      gate.resolve()
+      move.resolve()
+      for (const p of plugins) await p.stop()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const first = open()
+    const waiting = rejection(() =>
+      first.mirror({ ...payload, wait: true }, { node, waitForStartup: () => gate.promise })
+    )
+    const id = first.listJobs()[0]?.jobId
+    assert.ok(id, 'A sees its queued job')
+    node.accountKey = 'B'
+    assert.deepEqual(
+      first.listJobs(),
+      [],
+      'switching accounts hides the previous account before startup ends'
+    )
+    gate.resolve()
+    assert.equal((await waiting)?.code, 'JOB_ACCOUNT_CHANGED')
+    assert.deepEqual(calls, [])
+    assert.deepEqual(first.listJobs(), [])
+    assert.equal(first.cancelJob(id), null)
+    await first.stop()
+    const next = open()
+    next.resumePersisted({ node })
+    assert.equal(next.getJob(id), null)
+    node.accountKey = ''
+    next.wakeJobs({ node })
+    await assert.rejects(next.mirror(payload, { node }), { status: 503 })
+    assert.deepEqual(next.listJobs(), [])
+    assert.deepEqual(calls, [])
+    node.accountKey = 'A'
+    next.wakeJobs({ node })
+    await beforeMove.promise
+    node.accountKey = 'B'
+    move.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(placements, [])
+    assert.equal(next.getJob(id), null)
+    await next.stop()
+    node.accountKey = 'A'
+    const last = open()
+    last.resumePersisted({ node })
+    await until(() => last.getJob(id)?.status === 'done', 'A resumes its original job')
+    assert.deepEqual(placements, ['A'])
+    await last.stop()
+    const file = join(storage, `${name}-jobs.json`)
+    const state = JSON.parse(readFileSync(file))
+    const [legacy] = state.jobs
+    delete legacy.accountKey
+    legacy.status = legacy.phase = 'queued'
+    writeFileSync(file, JSON.stringify(state))
+    const count = calls.length
+    const old = open()
+    old.resumePersisted({ node })
+    assert.deepEqual(old.listJobs(), [
+      {
+        jobId: `${name}-recovery`,
+        plugin: name,
+        status: 'failed',
+        phase: 'failed',
+        error: 'This save has no account information. Recover it from the original account.'
+      }
+    ])
+    await old.stop()
+    assert.equal(calls.length, count)
+    assert.deepEqual(JSON.parse(readFileSync(file)).jobs, [legacy])
+  })
+}
+
 // The job list cannot be saved just before the import: the save fails with the reason and moves nothing. The next
 // start finds the list as it was before the failed writes, runs the save again, and places the album once.
 for (const [name, make] of savers) {
@@ -653,6 +871,7 @@ for (const [name, make] of savers) {
       const open = (download) =>
         make({
           storage,
+          node: { accountKey: 'tester' },
           download,
           placeAndScan: async (place) => {
             place()
@@ -713,8 +932,9 @@ function saveEnv(t, name, make) {
   return {
     storage,
     payload: kinds.find((k) => k.name === name).payload,
+    node: { accountKey: 'tester' },
     open(download, placeAndScan = null) {
-      const plugin = make({ storage, download, placeAndScan })
+      const plugin = make({ storage, download, placeAndScan, node: this.node })
       plugins.push(plugin)
       return plugin
     },
@@ -872,14 +1092,15 @@ test('wait joins the real transfer; stable-ID retries cannot replay completed or
 test('equivalent saves join only within one account', async (t) => {
   const env = saveEnv(t, 'youtube', savers[0][1])
   const plugin = env.open(stallingDownloads().download)
-  const a = { node: { accountKey: 'one' } }
-  const b = { node: { accountKey: 'two' } }
+  const a = { node: env.node }
+  env.node.accountKey = 'one'
   const { job } = await plugin.mirror(env.payload, a)
   const { tracks, artist, album } = env.payload
   const retry = await plugin.mirror({ tracks, artist, album }, a)
   assert.equal(retry.job.jobId, job.jobId)
-  assert.notEqual((await plugin.mirror(env.payload, b)).job.jobId, job.jobId)
-  await assert.rejects(plugin.mirror({ ...env.payload, jobId: job.jobId }, b), { status: 404 })
+  env.node.accountKey = 'two'
+  assert.notEqual((await plugin.mirror(env.payload, a)).job.jobId, job.jobId)
+  await assert.rejects(plugin.mirror({ ...env.payload, jobId: job.jobId }, a), { status: 404 })
 })
 
 test('an uncertain importing marker cannot permit placement', async (t) => {
@@ -1129,9 +1350,11 @@ test('a late import receipt after host shutdown cannot replace the next list', a
 test('a save that was importing its files at the restart ends failed with the reason and does not run again', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-jobs-placing-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
-  const first = createSaveJobs({ onchange: null, storage, name: 'youtube' })
+  const node = { accountKey: 'tester' }
+  const first = createSaveJobs({ onchange: null, storage, name: 'youtube', node })
   const job = {
     jobId: 'job-placing',
+    accountKey: node.accountKey,
     plugin: 'youtube',
     status: 'announcing',
     phase: 'importing',
@@ -1143,7 +1366,7 @@ test('a save that was importing its files at the restart ends failed with the re
   first.add(job, { artist: 'Artist', album: 'Album', tracks: [] })
   first.abortAll()
 
-  const second = createSaveJobs({ onchange: null, storage, name: 'youtube' })
+  const second = createSaveJobs({ onchange: null, storage, name: 'youtube', node })
   const starts = []
   second.resume?.((request) => starts.push(request))
   const listedJob = second.listJobs().find((j) => j.jobId === 'job-placing')

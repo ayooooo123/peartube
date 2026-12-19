@@ -4,7 +4,8 @@ import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync
 import { basename, join, resolve } from 'node:path'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
-import { reconcileSave, uncertain } from './save-retries.js'
+import { reconcileSave, saveQueue, uncertain } from './save-retries.js'
+import { jobOwner } from './job-owner.js'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
 // Import receipts can settle after stop(). Only the current instance may write a given list.
@@ -38,14 +39,15 @@ const cancellable = (j) =>
 // is not run again, which would place a second copy: it ends failed, with the reason. Finished jobs stay listed for
 // `FINISHED_JOB_TTL_MS`; cancelled ones are not kept.
 // `changed`: what the provider calls when a job changes (it saves the list, then calls `onchange`).
-export function createSaveJobs({ onchange, storage = null, name = null }) {
+export function createSaveJobs({ onchange, storage = null, name = null, node }) {
+  const owner = jobOwner(node, name)
+  const legacy = []
   const jobs = new Map()
-  let chain = Promise.resolve()
-  const running = new Map()
   // The request each job was made with, by job id: what a restart runs again.
   const requests = new Map()
   // Jobs that a restart brought back queued, waiting for `resume`.
   const restored = new Set()
+  const { running, start } = saveQueue(owner, restored, changed)
   const file = storage && name ? resolve(storage, `${name}-jobs.json`) : null
   const writer = Symbol()
   // What was last written: the jobs' states, not their byte progress.
@@ -72,7 +74,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   }
 
   function persist() {
-    const list = []
+    const list = legacy.slice()
     for (const j of jobs.values()) {
       const ended = j.status === 'done' || j.status === 'failed'
       const entry = frozen?.has(j.jobId) && !ended ? frozen.get(j.jobId) : entryOf(j)
@@ -102,6 +104,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // Saves the job list before a job's first file moves. A list that is not saved would bring the job back from its
   // last saved step after a restart and place its files again, so the job fails instead and nothing moves.
   function beforePlacing(job) {
+    owner.check(job)
     job.phase = 'importing'
     if (save()) return
     throw new Error('The job list could not be saved, so no file was moved.')
@@ -183,6 +186,10 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     const now = Date.now()
     for (const entry of parsed?.jobs || []) {
       if (typeof entry?.jobId !== 'string' || !entry.jobId || jobs.has(entry.jobId)) continue
+      if (typeof entry.accountKey !== 'string' || !entry.accountKey.trim()) {
+        legacy.push(entry)
+        continue
+      }
       disk.set(entry.jobId, entry)
       const { request, ...job } = entry
       Object.assign(job, {
@@ -220,8 +227,9 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // run (the source is unavailable now, or the request is refused) ends failed, with the reason.
   function resume(start) {
     for (const jobId of restored) {
-      restored.delete(jobId)
       const job = jobs.get(jobId)
+      if (job && !owner.owns(job)) continue
+      restored.delete(jobId)
       if (job?.status !== 'queued' || job.controller.aborted) continue
       const fail = (err) => {
         if (jobs.get(jobId) !== job || job.status !== 'queued') return
@@ -263,7 +271,8 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   function enqueue(job, payload, ctx, resumed, run) {
     ensureOpen('the save was not started')
     const { wait, jobId, ...request } = payload
-    job.accountKey = resumed ? jobs.get(job.jobId).accountKey : ctx?.node?.accountKey || ''
+    job.accountKey = resumed ? jobs.get(job.jobId).accountKey : owner.requireOwner()
+    owner.check(job)
     if (!resumed) {
       const retry = reconcileSave({
         jobs,
@@ -278,19 +287,11 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
       if (retry) return retry
     }
     const saved = add(job, request)
-    const dispatch = () => {
-      const transfer = chain.then(run)
-      chain = transfer.catch(() => {})
-      return transfer
-    }
-    const ready = ctx?.waitForStartup?.(job.controller)
-    const result = (ready ? ready.then(dispatch) : dispatch()).then((outcome) => {
+    const result = start(job, ctx, async () => {
+      const outcome = await run()
       if (file && written === null) throw uncertain(job.jobId)
       return outcome
     })
-    running.set(job.jobId, result)
-    const settled = () => running.delete(job.jobId)
-    result.then(settled, settled)
     if (wait === true) return result
     if (!saved) throw uncertain(job.jobId)
     return { queued: true, job: publicJob(job) }
@@ -298,12 +299,12 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
 
   function getJob(jobId) {
     const j = jobs.get(jobId)
-    return j ? publicJob(j) : null
+    return owner.owns(j) ? publicJob(j) : null
   }
 
   function cancelJob(jobId) {
     const j = jobs.get(jobId)
-    if (!j) return null
+    if (!owner.owns(j)) return null
     // Cancel and removal throw when the list cannot be saved: the job stays as it was, and runs on.
     if (cancellable(j)) {
       const saved = commit(
@@ -358,11 +359,15 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   function activeCount() {
     let n = 0
     for (const j of jobs.values())
-      if (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') n++
+      if (
+        owner.owns(j) &&
+        (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing')
+      )
+        n++
     return n
   }
 
-  const listJobs = () => [...jobs.values()].map(publicJob)
+  const listJobs = () => owner.list(jobs, legacy.length, publicJob)
 
   const jobsReady = !file || load()
   if (file && jobsReady) writers.set(file, writer)
@@ -374,6 +379,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     add,
     changed,
     beforePlacing,
+    checkOwner: owner.check,
     resume,
     listJobs,
     getJob,
@@ -570,6 +576,7 @@ export function finishSave({
 
 // Ends a run that failed or was cancelled, and gives the error that the save rejects with.
 export function failSave(job, err, cancelled, onchange) {
+  if (err?.code === 'JOB_ACCOUNT_CHANGED') return err
   if (cancelled) {
     job.status = 'cancelled'
     job.phase = 'cancelled'

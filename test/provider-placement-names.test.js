@@ -119,6 +119,7 @@ function setup(t, provider, placeAndScan = null) {
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const downloads = []
   const plugin = provider.make({
+    node: { accountKey: 'tester' },
     storage,
     placeAndScan: placeAndScan && ((place) => placeAndScan(place, downloads)),
     download: async (url, outDir) => {

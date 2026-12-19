@@ -39,6 +39,7 @@ function asText(body) {
 }
 
 export function createRumblePlugin({
+  node,
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -54,7 +55,7 @@ export function createRumblePlugin({
   const canSearch = typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange: notify, storage, name: NAME })
+  const saveJobs = createSaveJobs({ onchange: notify, storage, node, name: NAME })
   const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
@@ -281,6 +282,7 @@ export function createRumblePlugin({
         let doneBytes = 0
         for (const [i, item] of items.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
+          saveJobs.checkOwner(job)
           Object.assign(job, {
             status: 'transferring',
             phase: 'downloading',
@@ -449,6 +451,9 @@ export function createRumblePlugin({
     getJob,
     cancelJob,
     // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    wakeJobs(ctx) {
+      this.resumePersisted(ctx)
+    },
     resumePersisted(ctx) {
       saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
     },

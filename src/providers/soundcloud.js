@@ -52,6 +52,7 @@ function asText(body) {
 }
 
 export function createSoundcloudPlugin({
+  node,
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -67,7 +68,7 @@ export function createSoundcloudPlugin({
   const canSearch = typeof searchTracks === 'function' || typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange: notify, storage, name: NAME })
+  const saveJobs = createSaveJobs({ onchange: notify, storage, node, name: NAME })
   const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
@@ -270,6 +271,7 @@ export function createSoundcloudPlugin({
         let doneBytes = 0
         for (const [i, t] of tracks.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
+          saveJobs.checkOwner(job)
           Object.assign(job, {
             status: 'transferring',
             phase: 'downloading',
@@ -428,6 +430,9 @@ export function createSoundcloudPlugin({
     getJob,
     cancelJob,
     // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    wakeJobs(ctx) {
+      this.resumePersisted(ctx)
+    },
     resumePersisted(ctx) {
       saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
     },

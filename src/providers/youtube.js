@@ -80,6 +80,7 @@ export function normalizeYoutubeResults(info, limit = YOUTUBE_SEARCH_CAP) {
 }
 
 export function createYoutubePlugin({
+  node,
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -94,7 +95,7 @@ export function createYoutubePlugin({
   onchange: notify = null
 }) {
   const available = typeof ubitInfo === 'function' && typeof downloadPage === 'function'
-  const saveJobs = createSaveJobs({ onchange: notify, storage, name: 'youtube' })
+  const saveJobs = createSaveJobs({ onchange: notify, storage, node, name: 'youtube' })
   const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
@@ -238,6 +239,7 @@ export function createYoutubePlugin({
         let refused = null
         for (const [i, t] of tracks.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
+          saveJobs.checkOwner(job)
           if (refused) {
             // Every other track would be refused the same way; asking again only deepens the block.
             job.skipped.push({ track: t.track, title: t.title, error: refused })
@@ -430,6 +432,9 @@ export function createYoutubePlugin({
     getJob,
     cancelJob,
     // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    wakeJobs(ctx) {
+      this.resumePersisted(ctx)
+    },
     resumePersisted(ctx) {
       saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
     },

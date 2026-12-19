@@ -1606,6 +1606,7 @@ export async function createMirrorHost({
     })
   const soulseekPlugin = register(
     createSoulseekPlugin({
+      node,
       storage,
       stagingRoot: slskStaging,
       stagingLabel: slskStagingLabel,
@@ -1622,6 +1623,7 @@ export async function createMirrorHost({
   )
   register(
     createYoutubePlugin({
+      node,
       storage,
       stagingRoot: slskStaging,
       stagingLabel: slskStagingLabel,
@@ -1634,6 +1636,7 @@ export async function createMirrorHost({
   )
   register(
     createSoundcloudPlugin({
+      node,
       storage,
       stagingRoot: slskStaging,
       stagingLabel: slskStagingLabel,
@@ -1648,6 +1651,7 @@ export async function createMirrorHost({
   )
   register(
     createRumblePlugin({
+      node,
       storage,
       stagingRoot: slskStaging,
       stagingLabel: slskStagingLabel,
@@ -1754,6 +1758,8 @@ export async function createMirrorHost({
   }
 
   async function stopAll() {
+    unsubUnlock?.()
+    unsubAccount?.()
     clearInterval(timer)
     // Cancel parked work in this turn. Keep the node available until every stop has settled.
     const others = Promise.withResolvers()
@@ -2130,6 +2136,9 @@ export async function createMirrorHost({
     }
   }
 
+  const wakeOwnedJobs = () => host.wakeProviderJobs()
+  const unsubUnlock = node.onVaultUnlock?.(wakeOwnedJobs)
+  const unsubAccount = node.onAccountChange?.(wakeOwnedJobs)
   try {
     // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
     // backfill or a first folder import can take minutes.

@@ -75,6 +75,7 @@ test('a settings change ends the closed connection’s pending browse, search an
   const tmp = mkdtempSync(join(tmpdir(), 'slsk-reconf-'))
   const clients = []
   const plug = createSoulseekPlugin({
+    node: { accountKey: 'alice' },
     storage: tmp,
     slskUser: 'alice',
     slskPass: 'secret',

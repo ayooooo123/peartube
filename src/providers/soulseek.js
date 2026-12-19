@@ -40,6 +40,7 @@ import {
   safeSegment
 } from './staging.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
+import { jobOwner } from './job-owner.js'
 import { logger } from '#logger'
 
 // Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
@@ -62,6 +63,8 @@ const DURABLE_RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000]
 const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
+// A download or scan can settle after stop. Only the current owner may publish its snapshot.
+const jobWriters = new Map()
 
 // The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
 // token that the job records before the first copy: a name alone does not make a folder the job's.
@@ -421,6 +424,7 @@ export function normalizeSoulseekBrowse(records, username) {
 }
 
 export function createSoulseekPlugin({
+  node,
   storage,
   // The folder mirrors land in: the relay passes the root `watch-dir` sweeps; a bare plugin uses `<storage>/staging`.
   stagingRoot = join(storage, 'staging'),
@@ -466,6 +470,11 @@ export function createSoulseekPlugin({
   const clientCalls = new WeakMap() // client -> Set of reject functions for its calls still waiting on the addon
   let loginPromise = null
   let closed = false
+  const jobsPath = persistJobs && storage ? resolve(storage, JOBS_FILENAME) : null
+  const writer = Symbol()
+  const owner = jobOwner(node, 'soulseek')
+  let parked = []
+  let legacy = false
   const jobs = new Map() // jobId -> job record for /v1/jobs progress
   const jobMeta = new Map() // jobId -> { request, items, workDir, completedFiles, activeRunner, transientFailure, autoResumes }
   const wakeListeners = new Set()
@@ -733,15 +742,20 @@ export function createSoulseekPlugin({
   // Writes the job list. Returns false when the write failed (it logs a warning): only the save of a placement plan
   // must hold up the work that follows it.
   function saveJobs() {
-    if (!persistJobs || !storage) return true
+    if (!jobsPath) return true
+    return jobWriters.get(jobsPath) === writer && writeSnapshot() === true
+  }
+
+  function writeSnapshot() {
     const now = Date.now()
-    const snapshot = []
+    const snapshot = parked.slice()
     for (const [id, j] of jobs) {
       if (j.cancelled || j.status === 'cancelled') continue
       const meta = jobMeta.get(id)
       if (!meta) continue
       snapshot.push({
         id,
+        accountKey: j.accountKey,
         request: meta.request,
         items: meta.items,
         completedFiles: meta.completedFiles,
@@ -761,22 +775,20 @@ export function createSoulseekPlugin({
         autoResumes: Number(meta.autoResumes) || 0
       })
     }
-    const path = join(storage, JOBS_FILENAME)
     try {
-      writeJsonState(path, { version: 1, jobs: snapshot }, { mode: 0o600, spaces: 0 })
+      writeJsonState(jobsPath, { version: 1, jobs: snapshot }, { mode: 0o600, spaces: 0 })
     } catch (err) {
       logger.warn('soulseek jobs save failed:', err?.message || err)
-      return false
+      return err.published ? null : false
     }
     return true
   }
 
   function loadPersistedJobs() {
-    if (!persistJobs || !storage) return
-    const path = join(storage, JOBS_FILENAME)
+    if (!jobsPath) return
     let parsed = null
     try {
-      parsed = readJsonState(path, {
+      parsed = readJsonState(jobsPath, {
         onMissing: () => null,
         validate: (val) =>
           Boolean(val && typeof val === 'object' && !Array.isArray(val) && Array.isArray(val.jobs))
@@ -785,9 +797,21 @@ export function createSoulseekPlugin({
       logger.error('soulseek jobs load failed:', err?.message || err)
       return false
     }
-    if (!parsed) return
+    restoreOwned(parsed?.jobs || [])
+    // A failed normalization must not take ownership unless its rename was already visible.
+    if (jobs.size && writeSnapshot() === false) return false
+    jobWriters.set(jobsPath, writer)
+  }
+
+  function restoreOwned(entries) {
+    parked = []
     const now = Date.now()
-    for (const entry of parsed.jobs) {
+    for (const entry of entries) {
+      if (!owner.owns(entry)) {
+        if (typeof entry?.accountKey !== 'string' || !entry.accountKey.trim()) legacy = true
+        parked.push(entry)
+        continue
+      }
       if (
         !entry?.id ||
         !Array.isArray(entry.items) ||
@@ -868,6 +892,7 @@ export function createSoulseekPlugin({
       else if (status === 'done') phase = 'completed'
       const job = {
         jobId: entry.id,
+        accountKey: entry.accountKey,
         id: callerId && ID.test(callerId) ? callerId : callerRelease,
         title: rawTitle || peerFolderHint(items)?.album || 'Album download',
         plugin: 'soulseek',
@@ -904,7 +929,6 @@ export function createSoulseekPlugin({
         autoResumes: Number(entry.autoResumes) || 0
       })
     }
-    if (jobs.size > 0) saveJobs()
   }
 
   // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
@@ -1146,11 +1170,13 @@ export function createSoulseekPlugin({
     try {
       const ready = ctx?.waitForStartup?.(meta)
       if (ready) await ready
+      owner.check(job)
       if (closed || job.cancelled) throw new Error('Cancelled')
       mkdirSync(workDir, { recursive: true, mode: 0o700 })
       const activeClientRef = { client: initialClient || (await loginWithBackoff(job)) }
       for (let i = 0; i < items.length; i++) {
         if (closed || job.cancelled) throw new Error('Cancelled')
+        owner.check(job)
         const item = items[i]
         const usedNames = new Set(downloaded.map((d) => d.name.toLowerCase()))
         let destName = item.base
@@ -1292,6 +1318,7 @@ export function createSoulseekPlugin({
       const finalAlbumDir = join(stagingRoot, folderName)
       const placed = new Set()
       const place = () => {
+        owner.check(job)
         mkdirSync(finalAlbumDir, { recursive: true })
         // The list comes before the pin: a folder with a pin and no list counts every file in it as mirrored, and a
         // stop before the moves must not leave the files of another program in such a folder.
@@ -1446,10 +1473,10 @@ export function createSoulseekPlugin({
           : {})
       }
     } catch (err) {
-      if (persistJobs && closed && !job.cancelled) {
+      if (persistJobs && (closed || err?.code === 'JOB_ACCOUNT_CHANGED') && !job.cancelled) {
         Object.assign(job, { status: 'queued', phase: 'queued', queuePlace: null, speed: 0 })
         saveJobs()
-        if (err?.code === 'MIRROR_STARTUP_FAILED') throw err
+        if (err?.code === 'MIRROR_STARTUP_FAILED' || err?.code === 'JOB_ACCOUNT_CHANGED') throw err
         throw Object.assign(new Error('Cancelled'), { status: 502 })
       }
       if (!persistJobs || job.cancelled) cleanupDir(workDir)
@@ -1515,8 +1542,11 @@ export function createSoulseekPlugin({
     if (!items.length)
       throw Object.assign(new Error('files must list at least one audio file'), { status: 400 })
 
+    const accountKey = owner.requireOwner()
     const c = ctx?.waitForStartup ? null : await ensureLoggedIn()
     if (closed) throw Object.assign(new Error('The app is closing.'), { status: 503 })
+    if (jobsPath && jobWriters.get(jobsPath) !== writer)
+      throw Object.assign(new Error('The Soulseek job list is unavailable.'), { status: 503 })
     const callerId = typeof payload.id === 'string' ? payload.id.trim().toLowerCase() : ''
     const callerRelease = parseRelease(callerId) || parseRelease(payload.releaseId)
     const rawTitle =
@@ -1529,8 +1559,10 @@ export function createSoulseekPlugin({
     // each transfer starts); null until then, so a percentage is never computed against a partial sum.
     const albumTotal = () =>
       items.every((f) => f.size > 0) ? items.reduce((sum, f) => sum + f.size, 0) : null
+    owner.check({ accountKey })
     const job = {
       jobId,
+      accountKey,
       id: callerId && ID.test(callerId) ? callerId : callerRelease,
       title: rawTitle || peerFolderHint(items)?.album || 'Album download',
       plugin: 'soulseek',
@@ -1620,7 +1652,14 @@ export function createSoulseekPlugin({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, partDir: _d, ...rest }) {
+  function publicSlskJob({
+    accountKey: _a,
+    cancelled: _c,
+    progressAt,
+    placing: _p,
+    partDir: _d,
+    ...rest
+  }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
@@ -1630,17 +1669,17 @@ export function createSoulseekPlugin({
   }
 
   function listJobs() {
-    return [...jobs.values()].map(publicSlskJob)
+    return owner.list(jobs, legacy, publicSlskJob)
   }
 
   function getJob(jobId) {
     const j = jobs.get(jobId)
-    return j ? publicSlskJob(j) : null
+    return owner.owns(j) ? publicSlskJob(j) : null
   }
 
   function cancelJob(jobId) {
     const j = jobs.get(jobId)
-    if (!j) return null
+    if (!owner.owns(j)) return null
     const meta = jobMeta.get(jobId)
     // Cancel works until this album's own import starts: while it waits for another import, nothing is placed yet.
     if (
@@ -1680,11 +1719,11 @@ export function createSoulseekPlugin({
   }
 
   function retryJob(jobId, ctx) {
-    if (!persistJobs || closed) return null
+    if (!persistJobs || closed || (jobsPath && jobWriters.get(jobsPath) !== writer)) return null
     if (ctx) hostCtx = ctx
     const j = jobs.get(jobId)
     const meta = jobMeta.get(jobId)
-    if (!j || !meta) return null
+    if (!owner.owns(j) || !meta) return null
     if (j.status !== 'failed' || j.saved || meta.activeRunner) return publicSlskJob(j)
     Object.assign(j, {
       status: 'queued',
@@ -1706,11 +1745,13 @@ export function createSoulseekPlugin({
 
   function resumePersisted(ctx) {
     if (ctx) hostCtx = ctx
-    if (!persistJobs || closed || !configured()) return
+    if (!persistJobs || closed || !configured() || jobWriters.get(jobsPath) !== writer) return
+    if (parked.some(owner.owns)) restoreOwned(parked)
     let started = false
     for (const [id, j] of jobs) {
       const meta = jobMeta.get(id)
-      if (!meta || meta.activeRunner || j.cancelled || j.status !== 'queued') continue
+      if (!owner.owns(j) || !meta || meta.activeRunner || j.cancelled || j.status !== 'queued')
+        continue
       j.progressAt = Date.now()
       started = true
       executeJob(id, null, ctx || hostCtx).catch(() => {})
@@ -1721,12 +1762,13 @@ export function createSoulseekPlugin({
   function wakeJobs(ctx) {
     if (ctx) hostCtx = ctx
     notifyWake()
-    if (!persistJobs || closed || !configured()) return 0
+    if (!persistJobs || closed || !configured() || jobWriters.get(jobsPath) !== writer) return 0
+    if (parked.some(owner.owns)) restoreOwned(parked)
     let active = 0
     let started = false
     for (const [id, j] of jobs) {
       const meta = jobMeta.get(id)
-      if (!meta || j.cancelled) continue
+      if (!owner.owns(j) || !meta || j.cancelled) continue
       if (meta.activeRunner) {
         active++
         continue
@@ -1795,7 +1837,9 @@ export function createSoulseekPlugin({
     // Probe addon availability lazily when configured, or report current known state without crashing.
     const isCfg = configured()
     const activeJobs = [...jobs.values()].filter(
-      (j) => j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing'
+      (j) =>
+        owner.owns(j) &&
+        (j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing')
     ).length
     if (addonState === 'unavailable') {
       return {
@@ -1856,7 +1900,10 @@ export function createSoulseekPlugin({
       }
     }
     notifyWake()
-    saveJobs()
+    if (jobsPath && jobWriters.get(jobsPath) === writer) {
+      saveJobs()
+      jobWriters.delete(jobsPath)
+    }
     closeClient()
   }
 

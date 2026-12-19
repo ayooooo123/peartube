@@ -23,6 +23,36 @@ export function uncertain(jobId) {
   )
 }
 
+// Startup waits are cancellable independently. Only the actual transfers share a serial queue.
+export function saveQueue(owner, restored, changed) {
+  let chain = Promise.resolve()
+  const running = new Map()
+  function start(job, ctx, run) {
+    const dispatch = () => {
+      const transfer = chain.then(() => {
+        owner.check(job)
+        return run()
+      })
+      chain = transfer.catch(() => {})
+      return transfer
+    }
+    const ready = ctx?.waitForStartup?.(job.controller)
+    const result = (ready ? ready.then(dispatch) : dispatch()).catch((err) => {
+      if (err?.code === 'JOB_ACCOUNT_CHANGED' && !job.controller.aborted) {
+        Object.assign(job, { status: 'queued', phase: 'queued', speed: 0, bytes: 0 })
+        restored.add(job.jobId)
+        changed()
+      }
+      throw err
+    })
+    running.set(job.jobId, result)
+    const settled = () => running.delete(job.jobId)
+    result.then(settled, settled)
+    return result
+  }
+  return { running, start }
+}
+
 function active(job) {
   return ['queued', 'transferring', 'announcing'].includes(job.status)
 }

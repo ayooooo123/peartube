@@ -95,7 +95,8 @@ function jobFixture(
 }
 
 function writeJobs(storage, entries) {
-  writeFileSync(join(storage, 'soulseek-jobs.json'), JSON.stringify({ version: 1, jobs: entries }))
+  const jobs = entries.map((entry) => ({ accountKey: 'tester', ...entry }))
+  writeFileSync(join(storage, 'soulseek-jobs.json'), JSON.stringify({ version: 1, jobs }))
 }
 
 // `moves.fail`: moves out of the pending job's download folder fail, as on a full disk. `moves.stop`: the process
@@ -110,6 +111,7 @@ function plugin(
   } = {}
 ) {
   return createSoulseekPlugin({
+    node: { accountKey: 'tester' },
     storage,
     slskUser: 'tester',
     slskPass: 'secret',

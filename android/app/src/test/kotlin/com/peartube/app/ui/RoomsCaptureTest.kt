@@ -17,10 +17,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -240,6 +242,67 @@ class RoomsCaptureTest {
             rule.waitForIdle()
             assertEquals("$label opens its screen", screen, opened.lastOrNull())
         }
+    }
+
+    private val moreCaption = "This phone's downloads. Other devices keep their own."
+
+    @Test fun theMoreSheetSaysItsDownloadsAreThisPhonesEvenWhenEmpty() {
+        assertTrue("the caption claims no copies", !AVAILABILITY_CLAIM.containsMatchIn(moreCaption))
+        show()
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Nothing downloading").assertIsDisplayed()
+        rule.onNodeWithText(moreCaption).assertIsDisplayed()
+    }
+
+    @Test fun moreThanFourDownloadsShowFourAndARowThatOpensTheRest() {
+        // Download labels are test inputs. Seven under way: four shown, three behind "3 more".
+        val jobs = List(7) { AcquireJob(jobId = "job-$it", title = "Download ${it + 1}", status = "downloading", bytes = 40, total = 100) }
+        show { model -> model.acquireJobs.value = jobs }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText(moreCaption).assertExists()
+        jobs.take(4).forEach { rule.onNodeWithText(it.title).assertExists() }
+        jobs.drop(4).forEach { rule.onNodeWithText(it.title).assertDoesNotExist() }
+        rule.onNodeWithText("3 more").performScrollTo().assertIsDisplayed().assertHasClickAction().performClick()
+        rule.waitForIdle()
+        jobs.forEach { rule.onNodeWithText(it.title).assertExists() }
+        rule.onAllNodes(hasText(" more", substring = true)).assertCountEquals(0)
+    }
+
+    @Test fun fiveDownloadsShowOneMoreAndFourShowNone() {
+        val jobs = List(5) { AcquireJob(jobId = "job-$it", title = "Download ${it + 1}", status = "downloading", bytes = 40, total = 100) }
+        show { model -> model.acquireJobs.value = jobs }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("1 more").assertExists()
+        rule.onNodeWithText("Download 5").assertDoesNotExist()
+        rule.onNodeWithText("1 more").performScrollTo().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Download 5").assertExists()
+
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        models.last().acquireJobs.value = jobs.take(4)
+        rule.waitForIdle()
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        jobs.take(4).forEach { rule.onNodeWithText(it.title).assertExists() }
+        rule.onAllNodes(hasText(" more", substring = true)).assertCountEquals(0)
+    }
+
+    @Test fun aFinishedKeptCopyShowsItsRipeness() {
+        // A test input: a whole copy on this phone whose swarm has not settled.
+        val entry = Entry(key = "kept-1", id = "", title = "Clip 1", size = 100L, sha256 = "sha", local = true, streamUrl = "")
+        show { model ->
+            model.entries.value = listOf(entry)
+            model.pinnedItems.value = listOf(PinnedItem(key = "kept-1", id = "", title = "Clip 1", size = 100, localBytes = 100, at = 1))
+        }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Clip 1").assertIsDisplayed()
+        rule.onNode(hasContentDescription("On this phone. Still checking who else has a copy.")).assertIsDisplayed()
+        rule.onNodeWithText("Here · checking", useUnmergedTree = true).assertExists()
     }
 
     @Test fun aRestartOpensTheSavedRoomAndOldRoomsMoveToTheirNewHome() {

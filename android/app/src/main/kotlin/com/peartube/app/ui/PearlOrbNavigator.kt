@@ -215,7 +215,11 @@ private fun OpticalLoupeNavigator(
     val pins by model.pinnedItems.collectAsState()
     val entries by model.entries.collectAsState()
     val moreRows = remember(acquireJobs, exports, pins, entries) {
-        moreDownloadRows(acquireJobs, exports, pins, titleOf = { key -> entries.firstOrNull { it.key == key }?.title })
+        moreDownloadRows(
+            acquireJobs, exports, pins,
+            titleOf = { key -> entries.firstOrNull { it.key == key }?.title },
+            limit = Int.MAX_VALUE,
+        )
     }
     val scrimAlpha by animateFloatAsState(
         targetValue = if (expanded) 1f else 0f,
@@ -341,6 +345,7 @@ private fun OpticalLoupeNavigator(
         ) {
             MoreSheet(
                 rows = moreRows,
+                ripenessOf = { key -> entries.firstOrNull { it.key == key }?.let(::ripenessOf) },
                 onOpenCast = { onExpandedChange(false); onOpenCast() },
                 onOpenAdd = { onExpandedChange(false); onOpenAdd() },
                 onOpenSettings = { onExpandedChange(false); onOpenSettings() },

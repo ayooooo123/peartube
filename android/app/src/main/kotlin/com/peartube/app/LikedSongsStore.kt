@@ -454,6 +454,21 @@ data class FavoriteArtistRecord(
             FollowSource.External -> if (browseId.isBlank()) "name:${fold(name)}" else "external:${browseId.trim()}"
         }
 
+    // Account keys fold case. Encode case-sensitive browse ids before they reach the relay.
+    val accountId: String
+        get() = when {
+            source == FollowSource.Library -> stableKey
+            browseId.isBlank() -> "name:${fold(name)}"
+            else -> "external:" + browseId.trim().toByteArray().joinToString("") { "%02x".format(it) }
+        }
+
+    fun toAccountJson(): JSONObject = JSONObject()
+        .put("id", accountId)
+        .put("browseId", browseId)
+        .put("name", name)
+        .put("artUrl", artUrl)
+        .put("followedAt", favoritedAtMs)
+
     fun toJson(): JSONObject = JSONObject()
         .put("browseId", browseId)
         .put("name", name)
@@ -502,6 +517,7 @@ data class FavoriteArtistRecord(
                 name = name,
                 artUrl = json.optString("artUrl").trim(),
                 favoritedAtMs = json.optLong("followedAt", 0L),
+                source = if (json.optString("id").startsWith("library:")) FollowSource.Library else FollowSource.External,
             )
         }
     }
@@ -657,7 +673,11 @@ object LibrarySyncReducer {
         val out = current.filterNot { it.accountId in drop }.toMutableList()
         for (json in plan.put) {
             val incoming = FavoriteArtistRecord.fromAccountJson(json) ?: continue
-            val idx = out.indexOfFirst { it.matches(incoming.browseId, incoming.name) }
+            val idx = out.indexOfFirst { it.accountId == incoming.accountId }.takeIf { it >= 0 }
+                ?: out.indexOfFirst {
+                    it.source == FollowSource.External && incoming.source == FollowSource.External &&
+                        it.browseId.isBlank() && fold(it.name) == fold(incoming.name)
+                }
             if (idx < 0) {
                 out.add(incoming)
             } else {

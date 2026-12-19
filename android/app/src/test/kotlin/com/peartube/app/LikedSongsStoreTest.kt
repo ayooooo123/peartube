@@ -246,7 +246,12 @@ class LikedSongsStoreTest {
         val song = SavedSongRecord(id = "sig:delete|payback", title = "Payback", artist = "Delete")
         val nameOnly = FavoriteArtistRecord(browseId = "", name = "Délete", favoritedAtMs = 10L, songs = listOf(song))
         val withBrowseId = nameOnly.copy(browseId = "UCA2FXEWJelEn11VtIVlpnJA")
-        assertEquals(Library.accountId(nameOnly), Library.accountId(withBrowseId))
+        val local = withBrowseId.copy(source = FollowSource.Library)
+        val namesake = withBrowseId.copy(browseId = withBrowseId.browseId.lowercase())
+        assertEquals(4, listOf(nameOnly, withBrowseId, local, namesake).map(Library::accountId).toSet().size)
+        val separate = Library.setPlan(listOf(Library.artistJson(local), Library.artistJson(namesake)), emptyList())
+        val merged = Library.applyArtists(listOf(withBrowseId), separate)
+        assertEquals(setOf(local.stableKey, withBrowseId.stableKey, namesake.stableKey), merged.map { it.stableKey }.toSet())
 
         val followedElsewhere = FavoriteArtistRecord(browseId = "UCA2FXEWJelEn11VtIVlpnJA", name = "Delete", favoritedAtMs = 50L)
         val other = FavoriteArtistRecord(browseId = "UCother", name = "Other", favoritedAtMs = 20L)

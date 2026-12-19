@@ -1623,20 +1623,37 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private val likeSaves = OrderedSave(likedSongsStore::save)
-    private val followSaves = OrderedSave(favoriteArtistsStore::save)
+    private var likeSaves = OrderedSave(likedSongsStore::save)
+    private var followSaves = OrderedSave(favoriteArtistsStore::save)
+    private val libraryChanging get() = linkingLibrary || (libraryChannel.isEmpty() && libraryOwner.exists())
 
     private fun setLikedSongs(updated: List<SavedSongRecord>) {
+        val previous = likedSongs.value.associateBy { it.id }.toMutableMap()
         likeSaves.submit(updated)
         likedSongs.value = updated
+        for (song in updated) {
+            if (previous.remove(song.id) != song) {
+                writeLibraryItem(LibrarySyncReducer.likeKey(song.id), song.toLikeAccountJson())
+            }
+        }
+        for (id in previous.keys) writeLibraryItem(LibrarySyncReducer.likeKey(id), null)
     }
 
     private fun setFavoriteArtists(updated: List<FavoriteArtistRecord>) {
+        val previous = favoriteArtists.value.associateBy { it.accountId }.toMutableMap()
         followSaves.submit(updated)
         favoriteArtists.value = updated
+        for (artist in updated) {
+            val old = previous.remove(artist.accountId)
+            if (old == null || old.artUrl != artist.artUrl || old.name != artist.name) {
+                writeLibraryItem(LibrarySyncReducer.artistKey(artist.accountId), artist.toAccountJson())
+            }
+        }
+        for (id in previous.keys) writeLibraryItem(LibrarySyncReducer.artistKey(id), null)
     }
 
     fun toggleLikeSong(record: SavedSongRecord): Boolean {
+        if (libraryChanging) return false
         val current = likedSongs.value
         if (record.id.startsWith("key:") && isSongLiked(record.id)) {
             setLikedSongs(SongCollectionReducer.setLiked(current, listOf(record), false, catalog.value))
@@ -1649,6 +1666,7 @@ class AppModel(private val app: Application) {
 
     /** Likes or unlikes every track at once: one list update and one file write, so no like races another save. */
     fun setTracksLiked(tracks: List<TrackItem>, liked: Boolean) {
+        if (libraryChanging) return
         val before = likedSongs.value
         val records = tracks.mapNotNull(SavedSongRecord::fromTrackItem)
         val updated = SongCollectionReducer.setLiked(before, records, liked, catalog.value)
@@ -1671,7 +1689,7 @@ class AppModel(private val app: Application) {
     }
 
     fun restoreLikedSong(record: SavedSongRecord) {
-        if (isSongLiked(record.id)) return
+        if (libraryChanging || isSongLiked(record.id)) return
         setLikedSongs(SongCollectionReducer.restoreLiked(likedSongs.value, record))
     }
 
@@ -1710,7 +1728,7 @@ class AppModel(private val app: Application) {
         subscribers: String = "",
         songs: List<YtmSongItem> = emptyList(),
     ): Boolean {
-        if (linkingLibrary || (libraryChannel.isEmpty() && libraryOwner.exists())) return false
+        if (libraryChanging) return false
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
         val savedSongs = if (source == FollowSource.Library) {
@@ -1731,7 +1749,7 @@ class AppModel(private val app: Application) {
             songs = savedSongs,
             source = source,
         )
-        val unfollowed = favoriteArtists.value.filter { it.matches(record.browseId, record.name) }
+        val store = favoriteArtistsStore
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         setFavoriteArtists(updated)
         if (nowFavorited && source == FollowSource.External && savedSongs.size < 10) {
@@ -1772,7 +1790,7 @@ class AppModel(private val app: Application) {
         artUrl: String = "",
         subscribers: String = "",
     ) {
-        if (!FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name, FollowSource.External)) return
+        if (libraryChanging || !FavoriteArtistReducer.isFavorited(favoriteArtists.value, browseId, name, FollowSource.External)) return
         val savedSongs = songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = name) }
         val updated = FavoriteArtistReducer.updateArtistMetadata(
             current = favoriteArtists.value,
@@ -10243,6 +10261,8 @@ class AppModel(private val app: Application) {
         if (combined != followed) artists.save(combined)
         likedSongsStore = songs
         favoriteArtistsStore = artists
+        likeSaves = OrderedSave(songs::save)
+        followSaves = OrderedSave(artists::save)
         libraryRetry?.cancel()
         libraryRetry = null
         libraryWrites = writes
@@ -10711,15 +10731,13 @@ class AppModel(private val app: Application) {
         val liked = LibrarySyncReducer.applyLiked(likedSongs.value, likedPlan)
         if (liked !== likedSongs.value) {
             likedSongs.value = liked
-            val store = likedSongsStore
-            scope.launch(Dispatchers.IO) { store.save(liked) }
+            likeSaves.submit(liked)
         }
         val artistsPlan = LibrarySyncReducer.withoutPending(plan.followedArtists, "artist:", pending)
         val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
         if (artists !== favoriteArtists.value) {
             favoriteArtists.value = artists
-            val store = favoriteArtistsStore
-            scope.launch(Dispatchers.IO) { store.save(artists) }
+            followSaves.submit(artists)
         }
     }
 

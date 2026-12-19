@@ -63,6 +63,29 @@ class LibraryIsolationTest {
         File(app.filesDir, "library-writes.json").writeText(queue.toString())
     }
 
+    @Test fun batchLikesAndUnlikesQueueEveryChangedSongOnce() {
+        val model = start(old)
+        val queue = model.field("libraryWrites")
+        val sent = ConcurrentLinkedQueue<Pair<String, String?>>()
+        val writer: (String, JSONObject?) -> Boolean = { key, value ->
+            sent.add(key to value?.getString("title"))
+            true
+        }
+        queue.javaClass.getDeclaredField("send").apply { isAccessible = true }.set(queue, writer)
+        val tracks = listOf(song, song.copy(id = "sig:band|dusk", title = "Dusk")).map {
+            it.toPlayableTrackItem(LibraryCatalog.Empty)
+        }
+        val expected = mapOf("like:sig:band|dawn" to "Dawn", "like:sig:band|dusk" to "Dusk")
+        for (liked in listOf(true, false)) {
+            model.setTracksLiked(tracks + tracks.first(), liked)
+            model.setTracksLiked(tracks, liked)
+            queue.javaClass.getMethod("flush").invoke(queue)
+            assertEquals(2, sent.size)
+            assertEquals(if (liked) expected else expected.mapValues { null }, sent.toMap())
+            sent.clear()
+        }
+    }
+
     @Test fun failedBurstHasOneRetryAndSwitchCancelsIt() {
         val model = start(old)
         assertEquals(0, model.snapshot().optJSONArray("likedSongs")?.length())

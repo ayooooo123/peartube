@@ -21,20 +21,32 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.CinemaDiscoverData
+import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.MusicDiscoverData
 import com.peartube.app.MusicMeta
+import com.peartube.app.SavedSongRecord
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.SourceSpec
+import com.peartube.app.SuggestedAlbum
+import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.VaultStatus
+import com.peartube.app.WatchProgress
 import com.peartube.app.player.PlayerHost
+import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
+import com.peartube.shared.RecentWatchEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNotNull
@@ -59,6 +71,9 @@ import java.time.Instant
  * name, so a value with no row fails. Values that this PR removed are listed in [REMOVED_VALUES].
  * Controls with no enum behind them were found by grepping the composables on origin/main for click handlers
  * (`clickable`, `onClick`, `SearchQuickJumpChip`, `UtilityFourUpRow`, `TopCircleButton`, `TopStatusPill`).
+ *
+ * The same walk checks content: every shelf of main's Home, Listen › For You and WatchScreen still shows its items
+ * in a room, with one library that holds music and video channels ([shelfRows], [fillShelves]).
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h800dp-xhdpi",
@@ -85,9 +100,42 @@ class OldControlsReachTest {
     }
 
     @Test fun everyOldControlIsReachableWithinTwoTaps() {
+        val failures = walkAll(rows)
+        assertTrue(
+            "${failures.size} of ${rows.size} old controls are not reachable from the rooms within 2 taps:\n" +
+                failures.joinToString("\n"),
+            failures.isEmpty(),
+        )
+    }
+
+    /**
+     * Every shelf the old Home (in each of its scopes), Listen › For You, and the Watch, Library and Discover rooms
+     * (all three drew WatchScreen) built is keyed in the source with `item(key = …)` / `items(…, key = { "prefix…" })`.
+     * This reads those keys from the composables, so a shelf with no row fails here.
+     */
+    @Test fun everyOldShelfHasARow() {
+        val ids = shelfRows.map { it.id }
+        val missing = (shelfKeys() + BASE_SHELF_KEYS).map { INNER_KEYS[it] ?: it }
+            .filterNot { key -> ids.any { it == "Shelf.$key" || it.startsWith("Shelf.$key#") } }
+        assertTrue("every old shelf has a row; missing: $missing", missing.isEmpty())
+    }
+
+    /**
+     * With one library that holds music and video channels, songs, films, shows, clips, history and the online
+     * shelves, every old shelf shows the same items in a room.
+     */
+    @Test fun everyOldShelfShowsItsItemsInARoom() {
+        val failures = walkAll(shelfRows)
+        assertTrue(
+            "${failures.size} of ${shelfRows.size} old shelves lost items in the rooms:\n" + failures.joinToString("\n"),
+            failures.isEmpty(),
+        )
+    }
+
+    private fun walkAll(rows: List<Reach>): List<String> {
         // Refused as a cancellation, so a composable that asks for cover art stops quietly instead of crashing.
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
-        val failures = rows.mapNotNull { row ->
+        return rows.mapNotNull { row ->
             val taps = row.steps.size + (if (row.then != null) 1 else 0)
             val allowed = if (row.why3 != null) 3 else 2
             if (taps > allowed) return@mapNotNull "${row.id}: takes $taps taps"
@@ -96,11 +144,6 @@ class OldControlsReachTest {
                 "${row.id}: ${it.message?.lineSequence()?.first()}"
             }
         }
-        assertTrue(
-            "${failures.size} of ${rows.size} old controls are not reachable from the rooms within 2 taps:\n" +
-                failures.joinToString("\n"),
-            failures.isEmpty(),
-        )
     }
 
     // ---- The walk ----
@@ -184,6 +227,10 @@ class OldControlsReachTest {
                 ),
             )
             is Goal.Described -> assertTrue("nothing reads \"${goal.text}\"", exists(hasContentDescription(goal.text, substring = true)))
+            is Goal.ShowsAll -> {
+                val missing = goal.labels.filterNot { reveal(hasText(it), null) }
+                assertTrue("not shown: ${missing.joinToString()}", missing.isEmpty())
+            }
             is Goal.State -> assertTrue("${goal.what} did not happen", goal.holds(model))
             is Goal.NotOnMain -> Unit
         }
@@ -247,6 +294,8 @@ class OldControlsReachTest {
         data class Shows(val label: String, val group: List<String>? = null) : Goal
         data class Described(val text: String) : Goal
         class State(val what: String, val reset: ((AppModel) -> Unit)? = null, val holds: (AppModel) -> Boolean) : Goal
+        /** Every one of these texts (a shelf's title and its items) is on screen, after scrolling. */
+        data class ShowsAll(val labels: List<String>) : Goal
         /** Nothing in the app on main showed this, so there is nothing to keep reachable. */
         data class NotOnMain(val why: String) : Goal
     }
@@ -422,7 +471,187 @@ class OldControlsReachTest {
         }
     }
 
+    // ---- Shelves ----
+
+    private fun shelf(key: String, steps: List<Step>, vararg labels: String, why3: String? = null, setUp: (AppModel) -> Unit = ::fillShelves) =
+        Reach("Shelf.$key", steps, Goal.ShowsAll(labels.toList()), why3 = why3, withLibrary = false, setUp = setUp)
+
+    private fun noContent(key: String, why: String) = Reach("Shelf.$key", emptyList(), Goal.NotOnMain(why), withLibrary = false)
+
+    private val toMusicHome = listOf(music)
+    private val toWatchHome = listOf(watch)
+
+    /**
+     * One row per shelf on main, keyed by its LazyColumn key; `#part` splits a shelf whose items now sit in two
+     * rooms. Items come from [fillShelves]. On main, Home's default scope was All (music and video shelves together).
+     */
+    private val shelfRows: List<Reach> = listOf(
+        // Home (scopes All, Music, Watch, Liked).
+        shelf("home-editorial-stage", toWatchHome, "Movie 1"),
+        noContent("home-scope-pills", "the scope pills are controls; they became the rooms (rows HomeScope.* and Room.Home)"),
+        shelf("home-global-radio-hero", toMusicHome, "Global Radio"),
+        shelf("home-fast-music-launch", toMusicHome, "Recent Song 1"),
+        noContent("home-resume-music", "drawn only while the player holds a song paused for a video, a player state " +
+            "this test cannot set; Music › Home draws the same band under the same condition"),
+        shelf("home-quick-grid", toMusicHome, "Liked Songs"),
+        shelf("home-cinema-seat-watch", toWatchHome, "Keep watching", "Movie 1"),
+        shelf("home-cinema-seat", toWatchHome, "Keep watching", "Movie 1"),
+        // Scope All showed every followed channel's latest item: albums stay on Music, videos are Creators › Feed.
+        shelf("home-the-porch#music", toMusicHome, "From People You Follow", "Band B · Album", "Album B"),
+        shelf("home-the-porch#video", listOf(creators), "Latest from channels you follow", "Video channel A · Video", "Clip 1"),
+        shelf("home-quick-picks", toMusicHome, "Quick Picks", "Song 1"),
+        shelf("home-listen-again", toMusicHome, "Listen Again", "Recent Song 1"),
+        shelf("home-artists", toMusicHome, "Artists", "Artist C"),
+        shelf("home-albums", toMusicHome, "Albums", "Album B", "Explore Album 1"),
+        noContent("home-modality-divider", "a divider between Home's music and video halves; the halves are now rooms"),
+        shelf("home-continue-watching", toWatchHome, "Keep watching", "Show 1"),
+        shelf("home-cinema-spotlight", toWatchHome, "Movie 1") { fillShelves(it); it.watchHistory.value = emptyMap() },
+        shelf("home-videos", toWatchHome, "Movie 1", "Show 1", "Clip 1"),
+        shelf("home-recently-watched", toWatchHome, "Watched 1"),
+        shelf("home-byw-", toWatchHome, "Because you watched Movie 1", "Similar Movie 1"),
+        shelf("home-shelf-", toWatchHome, "Top Movies", "Shelf Movie 1"),
+        shelf("home-discover-movies", toWatchHome, "Trending Movies", "Trending Movie 1") { fillShelves(it, catalogShelves = false) },
+        shelf("home-discover-series", toWatchHome, "Popular TV Shows", "Popular Show 1") { fillShelves(it, catalogShelves = false) },
+        shelf("home-liked-scope", musicLibrary, "Liked Song 1"),
+        // Listen › For You.
+        shelf("listen-global-radio-hero", toMusicHome, "Global Radio"),
+        shelf("listen-fast-launch", toMusicHome, "Recent Song 1"),
+        shelf("listen-liked-hero", toMusicHome, "Liked Songs"),
+        shelf(
+            "listen-followed-artists", musicLibrary + Step.Press("Artists"), "Followed Artists", "Artist F",
+            why3 = "Listen › For You was one tap on main; followed artists now sit in Music › Library › Artists",
+        ),
+        shelf("listen-quick-picks", toMusicHome, "Quick Picks", "Song 1"),
+        shelf("listen-again", toMusicHome, "Listen Again", "Recent Song 1"),
+        shelf("listen-artists-shelf", toMusicHome, "Artists", "Artist C"),
+        shelf("listen-albums-shelf", toMusicHome, "Albums", "Album B"),
+        shelf("listen-suggested-albums-shelf", toMusicHome, "Explore Album 1"),
+        // WatchScreen (the Watch, Library and Discover rooms on main); now Watch › Home.
+        noContent("saved-pill", "a filter control (row WatchFilter.* and the Saved pill rows)"),
+        noContent("genre:", "a genre control (rows Genre.*)"),
+        shelf("watch-editorial-hero", toWatchHome, "Shelf Movie 1") { fillShelves(it, videos = false) },
+        shelf("watch-empty-recent-watches", toWatchHome, "Watched 1") { fillShelves(it, videos = false) },
+        shelf("watch-empty-byw-", toWatchHome, "Because you watched Movie 1", "Similar Movie 1") { fillShelves(it, videos = false) },
+        shelf("watch-empty-shelf-", toWatchHome, "Top Movies", "Shelf Movie 1") { fillShelves(it, videos = false) },
+        shelf("watch-discover-loading", toWatchHome, "Loading movies & shows…") {
+            fillShelves(it, videos = false, catalogShelves = false, cinema = false)
+            it.cinemaDiscoverLoading.value = true
+        },
+        shelf("watch-discover-movies", toWatchHome, "Trending Movies", "Trending Movie 1") { fillShelves(it, videos = false, catalogShelves = false) },
+        shelf("watch-discover-series", toWatchHome, "Popular TV Shows", "Popular Show 1") { fillShelves(it, videos = false, catalogShelves = false) },
+        noContent("watch-grid-row-", EMBEDDED_WHY),
+        noContent("embedded-clips-head", EMBEDDED_WHY),
+        noContent("embedded-clip-", EMBEDDED_WHY),
+        shelf("watch-featured-hero", toWatchHome, "Movie 1"),
+        shelf("keep-watching", toWatchHome, "Keep watching", "Movie 1", "Show 1"),
+        shelf("films-head", toWatchHome, "Movies & TV", "Movie 1", "Show 1"),
+        shelf("clips-head", toWatchHome, "Clips", "Clip 1"),
+        shelf("watch-recent-watches-tail", toWatchHome, "Watched 1"),
+        shelf("watch-byw-", toWatchHome, "Because you watched Movie 1", "Similar Movie 1"),
+        shelf("watch-shelf-", toWatchHome, "Top Movies", "Shelf Movie 1"),
+        shelf("watch-discover-movies-tail", toWatchHome, "Trending Movies", "Trending Movie 1") { fillShelves(it, catalogShelves = false) },
+        shelf("watch-discover-series-tail", toWatchHome, "Popular TV Shows", "Popular Show 1") { fillShelves(it, catalogShelves = false) },
+    )
+
+    /**
+     * One library with a followed video channel, a followed band, a film, a show, songs, history and the online
+     * shelves. All names are neutral test input.
+     */
+    private fun fillShelves(model: AppModel, videos: Boolean = true, catalogShelves: Boolean = true, cinema: Boolean = true) {
+        fun Any.set(name: String, value: Any) {
+            @Suppress("UNCHECKED_CAST")
+            (javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this) as MutableStateFlow<Any>).value = value
+        }
+        model.settings.value = model.settings.value.copy(
+            sources = listOf(SourceSpec("video-channel-a", alias = "Video channel A"), SourceSpec("band-b", alias = "Band B")),
+        )
+        fun entry(key: String, id: String, title: String, source: String = "", season: Int? = null, episode: Int? = null, music: MusicMeta? = null) =
+            Entry(
+                key = key, id = id, title = title, size = 1_000_000L, sha256 = "sha-$key", local = true, streamUrl = "",
+                sourceKind = "channel", source = source, season = season, episode = episode, music = music,
+            )
+        val album = entry("band-b-1", "band-b-1", "Band B · Album B", "band-b", 1, 1, MusicMeta(title = "Song B1", artist = "Band B"))
+        val films = listOf(
+            entry("movie-1", "imdb:tt0000001", "Movie 1"),
+            entry("show-1", "imdb:tt0000002:s01e01", "Show 1"),
+            entry("clip-1", "clip-1", "Clip 1", "video-channel-a"),
+        )
+        model.entries.value = if (videos) films + album else listOf(album)
+        if (videos) {
+            model.watchHistory.value = mapOf(
+                "movie-1" to WatchProgress("movie-1", "imdb:tt0000001", positionMs = 600_000L, durationMs = 6_000_000L, updatedAt = 2L),
+                "show-1" to WatchProgress("show-1", "imdb:tt0000002:s01e01", positionMs = 300_000L, durationMs = 1_800_000L, updatedAt = 1L),
+            )
+        }
+        model.likedSongs.value = listOf(SavedSongRecord(id = "liked-1", title = "Liked Song 1", artist = "Artist L"))
+        model.recentSongs.value = listOf(SavedSongRecord(id = "recent-1", title = "Recent Song 1", artist = "Artist R"))
+        model.favoriteArtists.value = listOf(FavoriteArtistRecord(name = "Artist F"))
+        model.musicDiscoverData.value = NEUTRAL_SONGS.copy(
+            albums = listOf(SuggestedAlbum(title = "Explore Album 1", artist = "Artist E", year = "", artUrl = "")),
+            artists = listOf(SuggestedArtist(name = "Artist C", genre = "", artUrl = "")),
+        )
+        if (cinema) {
+            fun item(id: String, kind: String, title: String) =
+                CinemaDiscoverItem(id, kind, title, "", "", "", emptyList(), "", "", "", emptyList())
+            model.cinemaDiscoverData.value = CinemaDiscoverData(
+                genre = "", movies = listOf(item("tt0000011", "movie", "Trending Movie 1")),
+                series = listOf(item("tt0000012", "series", "Popular Show 1")),
+            )
+        }
+        model.set("_recentWatches", listOf(RecentWatchEntry(id = "rw-1", kind = "external", title = "Watched 1")))
+        model.set(
+            "_becauseYouWatchedShelves",
+            listOf(CatalogShelf("byw-1", "Because you watched Movie 1", "movie", items = listOf(CatalogBrowseItem("tt0000031", "tt0000031", title = "Similar Movie 1")))),
+        )
+        if (catalogShelves) {
+            model.set(
+                "_homeCatalogShelves",
+                listOf(CatalogShelf("top-movies", "Top Movies", "movie", items = listOf(CatalogBrowseItem("tt0000021", "tt0000021", title = "Shelf Movie 1")))),
+            )
+        }
+    }
+
+    /** The shelf keys in the composables that drew the old Home, Listen › For You and WatchScreen. */
+    private fun shelfKeys(): Set<String> {
+        val ui = File("src/main/kotlin/com/peartube/app/ui")
+        fun part(file: String, from: String, to: Regex): String {
+            val text = File(ui, file).readText()
+            val start = text.indexOf(from)
+            assertTrue("$file has $from", start >= 0)
+            val end = to.find(text, start + from.length)?.range?.first ?: text.length
+            return text.substring(start, end)
+        }
+        val topLevelFun = Regex("\n(private |internal )?fun ")
+        val sources = listOf(
+            part("HomeScreen.kt", "\nfun HomeScreen(", topLevelFun),
+            part("ListenScreens.kt", "ListenTab.ForYou -> {", Regex("ListenTab\\.Liked -> \\{")),
+            part("WatchScreens.kt", "\nfun WatchScreen(", topLevelFun),
+        ).joinToString("\n")
+        val literal = Regex("""item\(key = "([^"$]+)"\)""").findAll(sources).map { it.groupValues[1] }
+        val prefixed = Regex("""key = \{[^}"]*"([a-z:-]+)\$""").findAll(sources).map { it.groupValues[1] }
+        return (literal + prefixed).toSet()
+    }
+
     private companion object {
+        /** The shelf keys of origin/main's Home, so a shelf this PR removed still needs a row. */
+        val BASE_SHELF_KEYS = listOf(
+            "home-editorial-stage", "home-scope-pills", "home-global-radio-hero", "home-fast-music-launch",
+            "home-resume-music", "home-quick-grid", "home-cinema-seat-watch", "home-the-porch", "home-quick-picks",
+            "home-listen-again", "home-artists", "home-albums", "home-modality-divider", "home-cinema-seat",
+            "home-continue-watching", "home-cinema-spotlight", "home-videos", "home-recently-watched", "home-byw-",
+            "home-shelf-", "home-discover-movies", "home-discover-series",
+        )
+
+        /** Keys of the items inside a shelf's row, by the shelf that holds them; that shelf's row checks them. */
+        val INNER_KEYS = mapOf(
+            "rec-" to "home-listen-again", "lib-alb-" to "home-albums", "disc-alb-" to "home-albums",
+            "listen-fav-" to "listen-followed-artists", "lrec-" to "listen-again", "lalb-" to "listen-albums-shelf",
+            "ldisc-" to "listen-suggested-albums-shelf",
+        )
+
+        const val EMBEDDED_WHY = "drawn only by WatchScreen(embedded = true); main called WatchScreen once, not embedded " +
+            "(git grep 'WatchScreen(' on origin/main)"
+
         /** Enums behind chip groups and tabs on main, by name, so a value with no row fails. */
         val ENUMS = listOf(
             "Room" to "com.peartube.app.Room",

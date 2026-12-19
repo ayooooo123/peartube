@@ -417,7 +417,13 @@ fun App(model: AppModel, player: PlayerHost) {
                                                 )
                                             }
                                             Room.Creators -> if (roomTab == 0) {
-                                                CreatorsFeed(model, topPadding = effectiveTop, bottomPadding = floatingBottomInset)
+                                                CreatorsFeed(
+                                                    model = model,
+                                                    catalog = catalog,
+                                                    onOpenTitle = onOpenTitle,
+                                                    topPadding = effectiveTop,
+                                                    bottomPadding = floatingBottomInset,
+                                                )
                                             } else {
                                                 CreatorsFollowing(model, topPadding = effectiveTop, bottomPadding = floatingBottomInset)
                                             }

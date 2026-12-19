@@ -2297,12 +2297,14 @@ private fun CinemaSeatCard(
  * typography left, constant 96×84dp right optical artwork slot (`76×76` square, `56×84` poster, `96×54` wide).
  */
 @Composable
-private fun ThePorchSection(
+internal fun ThePorchSection(
     rows: List<PorchPersonRow>,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenTitle: (String) -> Unit,
+    title: String = "From People You Follow",
+    tag: String = "home.the_porch",
 ) {
     val cap = if (rows.size <= 5) rows.size else 4
     val shownRows = if (expanded) rows else rows.take(cap)
@@ -2311,11 +2313,11 @@ private fun ThePorchSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("home.the_porch"),
+            .testTag(tag),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         SectionHeader(
-            title = "From People You Follow",
+            title = title,
             actionLabel = if (hasMore) {
                 if (expanded) "Show less" else "All ${rows.size} people →"
             } else {

@@ -769,9 +769,20 @@ fun WatchScreen(
 
 /** Creators › Feed: new videos from followed channels, recommended channels and the Follow dialog. */
 @Composable
-fun CreatorsFeed(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp = 24.dp) {
+fun CreatorsFeed(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    onOpenTitle: (String) -> Unit,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 24.dp,
+) {
     val status by model.status.collectAsState()
     val settings by model.settings.collectAsState()
+    val entries by model.entries.collectAsState()
+    // Followed channels whose latest item is a video; channels whose latest is an album stay on Music › Home.
+    val videoChannels = remember(catalog.tiles, entries, status, settings) {
+        buildPorchRows(catalog, entries, status, settings).filter { it.featuredTile.kind != LibraryKind.Album }
+    }
     val discoverCreators by model.discoverCreators.collectAsState()
     val discoverFeed by model.discoverFeed.collectAsState()
     val discoverLoading by model.discoverLoading.collectAsState()
@@ -797,6 +808,8 @@ fun CreatorsFeed(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp = 24.
             followBusy = discoverFollowBusy,
             sourceFilter = discoverSourceFilter,
             featured = if (settings.privateRouting) emptyList() else featuredCreators,
+            videoChannels = videoChannels,
+            onOpenTitle = onOpenTitle,
             bottomPadding = bottomPadding,
             onOpenFollowDialog = { showFollowDialog = true },
         )
@@ -924,9 +937,12 @@ private fun WatchCreatorsBrowser(
     followBusy: Boolean,
     sourceFilter: String,
     featured: List<CreatorSuggestion>,
+    videoChannels: List<PorchPersonRow>,
+    onOpenTitle: (String) -> Unit,
     bottomPadding: Dp,
     onOpenFollowDialog: () -> Unit,
 ) {
+    var showAllVideoChannels by rememberSaveable { mutableStateOf(false) }
     val status by model.status.collectAsState()
     val settings by model.settings.collectAsState()
     val plugins by model.plugins.collectAsState()
@@ -1302,6 +1318,21 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
+                }
+            }
+
+            // The latest item from each followed channel whose newest drop is a video (Home's porch on main).
+            if (videoChannels.isNotEmpty()) {
+                item(key = "watch-creators-latest") {
+                    ThePorchSection(
+                        rows = videoChannels,
+                        expanded = showAllVideoChannels,
+                        onToggleExpanded = { showAllVideoChannels = !showAllVideoChannels },
+                        onOpenAlbum = {},
+                        onOpenTitle = onOpenTitle,
+                        title = "Latest from channels you follow",
+                        tag = "creators.latest",
+                    )
                 }
             }
 

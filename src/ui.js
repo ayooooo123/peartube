@@ -3166,8 +3166,9 @@ function saveLiked () {
 // Liked Songs belong to the account: each like or unlike is one account record (like:<song id>), so every device
 // of the account shows the same hearts. The page keeps its own copy and merges the account's on each refresh.
 // A like keeps every input of its id (externalVideoId too), so the id it was saved under stays its id.
-const likeRecord = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '', likedAt: r.addedAt || 0 })
-const likedFromAccount = r => ({ id: r.id, addedAt: r.likedAt || 0, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '' })
+const likeFields = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '', externalStreamSource: r.externalStreamSource || '' })
+const likeRecord = r => ({ ...likeFields(r), likedAt: r.addedAt || 0 })
+const likedFromAccount = r => ({ ...likeFields(r), addedAt: r.likedAt || 0 })
 // The page's account writes of likes, one at a time in the order they were made, each kept (across reloads too)
 // until the account confirms it. An unlike stays a pending delete until then, so a refresh that still finds the
 // like on the account cannot bring it back; a like made after it replaces it and goes out once the delete is done.

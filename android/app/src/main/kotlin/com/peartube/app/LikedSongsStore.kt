@@ -52,6 +52,19 @@ fun likedSongId(storedId: String, title: String, artist: String, entryKey: Strin
     return canonicalSongId(title, artist, entryKey, externalVideoId).ifEmpty { id }
 }
 
+private val youtubeId = Regex("[A-Za-z0-9_-]{11}")
+
+internal fun discoverProvider(source: String?): Boolean =
+    source.equals("Discover", true) || source.equals("Deezer", true) || source.equals("iTunes", true)
+
+internal inline fun resolveSaveVideoId(track: TrackItem, lookup: (String, String) -> String): String {
+    val id = track.externalVideoId.trim()
+    if (!discoverProvider(track.externalStreamSource) && youtubeId.matches(id) &&
+        (track.externalSaveKind.isNullOrBlank() || track.externalSaveKind.equals("youtube", true))
+    ) return id
+    return lookup(track.artist.trim(), track.title.trim()).takeIf(youtubeId::matches).orEmpty()
+}
+
 data class SavedSongRecord(
     val id: String,
     val title: String,
@@ -132,8 +145,9 @@ data class SavedSongRecord(
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
             }
         }
+        val videoId = externalVideoId.takeIf { !discoverProvider(externalStreamSource) && youtubeId.matches(it) }.orEmpty()
         val resolvedKey = when {
-            externalVideoId.isNotBlank() -> "ext:ytm:$externalVideoId"
+            videoId.isNotBlank() -> "ext:ytm:$videoId"
             entryKey.isNotBlank() -> entryKey
             else -> "ext:saved:${id.hashCode().toUInt()}"
         }
@@ -170,9 +184,9 @@ data class SavedSongRecord(
             artUrl = artUrl,
             albumBrowseId = albumBrowseId,
             externalStreamSource = if (isLibraryRecord) null else (externalStreamSource?.ifBlank { null } ?: "Streaming"),
-            externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
+            externalSaveUrl = videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = if (isLibraryRecord) null else "youtube",
-            externalVideoId = externalVideoId,
+            externalVideoId = videoId,
         )
     }
 
@@ -184,8 +198,14 @@ data class SavedSongRecord(
         fun fromJson(json: JSONObject): SavedSongRecord? {
             val title = json.optString("title").trim()
             val artist = json.optString("artist").trim()
-            val entryKey = json.optString("entryKey").trim()
-            val videoId = json.optString("externalVideoId").trim()
+            val source = if (json.isNull("externalStreamSource")) null else json.optString("externalStreamSource").trim().ifEmpty { null }
+            val rawId = json.optString("externalVideoId").trim()
+            val discover = discoverProvider(source) || rawId.startsWith("dz:") ||
+                (source == null && rawId.isNotEmpty() && rawId.all(Char::isDigit))
+            val entryKey = json.optString("entryKey").trim().ifEmpty {
+                if (discover && rawId.isNotEmpty()) "discover:$rawId" else ""
+            }
+            val videoId = if (discover) "" else rawId
             val id = likedSongId(json.optString("id"), title, artist, entryKey, videoId)
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
@@ -201,11 +221,7 @@ data class SavedSongRecord(
                 artUrl = json.optString("artUrl").trim(),
                 albumBrowseId = json.optString("albumBrowseId").trim(),
                 externalVideoId = videoId,
-                externalStreamSource = if (json.isNull("externalStreamSource")) {
-                    null
-                } else {
-                    json.optString("externalStreamSource").trim().takeIf { it.isNotEmpty() }
-                },
+                externalStreamSource = if (discover && source == null) "Discover" else source,
                 hue = hue,
                 seed = seed,
                 timestampMs = json.optLong("timestampMs", 0L),
@@ -227,7 +243,7 @@ data class SavedSongRecord(
                 artist = track.artist.trim(),
                 album = track.album.trim(),
                 albumKey = track.albumKey.trim(),
-                entryKey = if (track.isExternalStream) "" else track.key.trim(),
+                entryKey = if (track.isExternalStream && !track.key.startsWith("discover:")) "" else track.key.trim(),
                 artUrl = track.artUrl.trim(),
                 albumBrowseId = track.albumBrowseId.trim(),
                 externalVideoId = track.externalVideoId.trim(),

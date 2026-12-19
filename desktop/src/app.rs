@@ -2863,10 +2863,7 @@ impl PearTube {
     }
 
     pub fn is_track_liked(&self, track: &TrackItem) -> bool {
-        if self.is_liked(&track.title, &track.artist, &track.album) {
-            return true;
-        }
-        !track.entry.key.is_empty() && self.liked_songs.iter().any(|r| r.entry_key == track.entry.key)
+        track.is_liked_in(&self.liked_songs)
     }
 
     pub fn is_row_liked(&self, row: &TrackRow) -> bool {

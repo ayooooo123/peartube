@@ -3149,7 +3149,7 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private suspend fun findMatchingYouTubeVideoId(
+    internal suspend fun findMatchingYouTubeVideoId(
         cleanArtist: String,
         cleanTitle: String,
         expectedDurationSec: Int,

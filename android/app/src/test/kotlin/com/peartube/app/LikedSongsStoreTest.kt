@@ -92,6 +92,40 @@ class LikedSongsStoreTest {
     }
 
     @Test
+    fun desktopDiscoverRequiresAMatchedYouTubeVideoBeforeSaving() {
+        val catalog = LibraryCatalog.build(emptyList())
+        val youtube = "ylXk1LBvIqU"
+        for ((source, raw) in listOf(
+            "Discover" to "12345678901", "Discover" to "dz:123", "Discover" to "123",
+            "iTunes" to "", "Deezer" to "", null to "12345678901", null to "dz:123", "Streaming" to youtube,
+        )) {
+            val saved = SavedSongRecord.fromJson(
+                JSONObject().put("id", "sig:miles davis|so what").put("artist", "Miles Davis")
+                    .put("title", "So What").put("externalStreamSource", source).put("externalVideoId", raw),
+            )!!
+            val track = saved.toPlayableTrackItem(catalog)
+            val direct = source == "Streaming"
+            assertEquals(if (direct) youtube else "", track.externalVideoId)
+            assertEquals(if (direct) "https://www.youtube.com/watch?v=$youtube" else null, track.externalSaveUrl)
+            val resolver = Class.forName("com.peartube.app.LikedSongsStoreKt")
+                .getMethod("resolveSaveVideoId", TrackItem::class.java, Function2::class.java)
+            var searches = 0
+            val lookup: (String, String) -> String = { artist, title ->
+                searches++
+                assertEquals("Miles Davis", artist)
+                assertEquals("So What", title)
+                youtube
+            }
+            assertEquals(youtube, resolver.invoke(null, track, lookup))
+            assertEquals(if (direct) 0 else 1, searches)
+            val otherService = track.copy(externalStreamSource = "SoundCloud", externalSaveKind = "soundcloud", externalVideoId = "12345678901")
+            assertEquals(youtube, resolver.invoke(null, otherService, lookup))
+            val missing: (String, String) -> String = { _, _ -> "dz:123" }
+            assertEquals(if (direct) youtube else "", resolver.invoke(null, track, missing))
+        }
+    }
+
+    @Test
     fun canonicalSongIdUnifiesLibraryAndExternalCopies() {
         val streamId = canonicalSongId(
             title = "So What",

@@ -4399,12 +4399,13 @@ class AppModel(private val app: Application) {
     }
 
     fun saveStreamingTrackToLibrary(track: TrackItem) {
-        val videoId = track.externalVideoId.trim()
-        val saveUrl = track.externalSaveUrl?.trim()?.takeIf { it.isNotBlank() }
+        val discover = discoverProvider(track.externalStreamSource) || track.key.startsWith("discover:")
+        val knownVideoId = track.externalVideoId.trim()
+        val directUrl = track.externalSaveUrl?.trim()?.takeIf { it.isNotBlank() && !discoverProvider(track.externalStreamSource) }
         val initialArtist = track.artist.trim().ifBlank { "YouTube" }
         val initialAlbum = track.album.trim()
-        val cleanTitle = track.title.trim().ifBlank { videoId.ifBlank { "Track" } }
-        val trackKeys = streamSaveLookupKeys(track.key, videoId, initialArtist, cleanTitle)
+        val cleanTitle = track.title.trim().ifBlank { knownVideoId.ifBlank { "Track" } }
+        val trackKeys = streamSaveLookupKeys(track.key, knownVideoId, initialArtist, cleanTitle)
         val currentState = resolveStreamSaveState(
             track = track,
             catalog = catalog.value,
@@ -4415,10 +4416,27 @@ class AppModel(private val app: Application) {
         )
         if (currentState != StreamSaveState.Unsaved) return
 
-        if (videoId.isNotBlank()) {
+        if (knownVideoId.isNotBlank() || discover) {
             streamingSubmittingKeys.value = streamingSubmittingKeys.value + trackKeys
             notice.value = "Saving $cleanTitle to Music library…"
             scope.launch {
+                val videoId = withTimeoutOrNull(12_000L) {
+                    resolveSaveVideoId(track) { artist, title ->
+                        try {
+                            ExternalDiscoveryApi.findMatchingYouTubeVideoId(artist, title, 0)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            ""
+                        }
+                    }
+                }.orEmpty()
+                if (videoId.isEmpty()) {
+                    streamingSubmittingKeys.value = streamingSubmittingKeys.value - trackKeys
+                    openSearchForStreamingTrack(track)
+                    return@launch
+                }
+                val saveUrl = if (discover || knownVideoId != videoId) "https://www.youtube.com/watch?v=$videoId" else directUrl
                 val resolvedMeta = withTimeoutOrNull(5_000L) {
                     runCatching {
                         ExternalDiscoveryApi.resolveTrackAlbumMeta(
@@ -4549,14 +4567,14 @@ class AppModel(private val app: Application) {
                     },
                 )
             }
-        } else if (saveUrl != null) {
+        } else if (directUrl != null) {
             streamingSubmittingKeys.value = streamingSubmittingKeys.value + trackKeys
             val cleanAlbum = initialAlbum.ifBlank { cleanTitle }
             if (track.artUrl.isNotBlank()) {
                 ExternalDiscoveryApi.rememberAlbumArtUrl(initialArtist, cleanAlbum, track.artUrl)
             }
             acquireMusicUrlDirectly(
-                url = saveUrl,
+                url = directUrl,
                 title = cleanTitle,
                 artist = initialArtist,
                 album = cleanAlbum,

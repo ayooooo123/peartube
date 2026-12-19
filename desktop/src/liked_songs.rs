@@ -203,12 +203,8 @@ impl SavedSongRecord {
     }
 
     pub fn from_suggested_song(song: &SuggestedSong) -> Option<Self> {
-        let id = canonical_song_id_with_fallback(
-            &song.title,
-            &song.artist,
-            &format!("discover-song:{}", song.id),
-            &song.id,
-        );
+        let entry_key = format!("discover:{}", song.id);
+        let id = canonical_song_id_with_fallback(&song.title, &song.artist, &entry_key, "");
         if id.is_empty() || song.title.trim().is_empty() {
             return None;
         }
@@ -219,10 +215,10 @@ impl SavedSongRecord {
             artist: song.artist.trim().to_string(),
             album: song.album.trim().to_string(),
             album_key: String::new(),
-            entry_key: String::new(),
+            entry_key,
             art_url: song.art_url.trim().to_string(),
-            external_video_id: song.id.trim().to_string(),
-            external_stream_source: Some("Discover".to_string()),
+            external_video_id: String::new(),
+            external_stream_source: Some(discover_provider(&song.id).into()),
             hue: seed % 360,
             seed,
             timestamp_ms: now_epoch_ms(),
@@ -264,13 +260,10 @@ impl SavedSongRecord {
     }
 
     pub fn to_suggested_song(&self) -> SuggestedSong {
-        let fallback_id = if !self.external_video_id.is_empty() {
-            self.external_video_id.clone()
-        } else {
-            format!("saved-{:x}", sleeve_hash(&self.id))
-        };
+        // The player resolves audio by artist/title. Carry the account key,
+        // not a hash or provider id, through the persisted playback queue.
         SuggestedSong {
-            id: fallback_id,
+            id: format!("saved-{}", self.id),
             title: self.title.clone(),
             artist: self.artist.clone(),
             album: self.album.clone(),
@@ -293,12 +286,27 @@ fn default_version() -> u32 {
     1
 }
 
+pub fn discover_provider(raw: &str) -> &'static str {
+    if raw.starts_with("dz:") {
+        "Deezer"
+    } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        "iTunes"
+    } else {
+        "Discover"
+    }
+}
+
 fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     item.id = liked_song_id(&item.id, &item);
     finish_record(item)
 }
 
 fn finish_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
+    if item.external_stream_source.as_deref() == Some("Discover") && !item.external_video_id.is_empty() {
+        let raw = std::mem::take(&mut item.external_video_id);
+        item.external_stream_source = Some(discover_provider(&raw).into());
+        item.entry_key = format!("discover:{raw}");
+    }
     item.title = item.title.trim().to_string();
     item.artist = item.artist.trim().to_string();
     item.album = item.album.trim().to_string();
@@ -697,6 +705,26 @@ mod tests {
         let text = std::fs::read_to_string(&path);
         assert!(text.is_ok(), "spec/song-id-vectors.json holds the cases every client reads");
         serde_json::from_str(&text.unwrap_or_default()).unwrap_or_default()
+    }
+
+    #[test]
+    fn discover_account_records_keep_provider_ids_out_of_youtube() {
+        for (raw, provider) in [("12345678901", "iTunes"), ("dz:123", "Deezer")] {
+            let song = SuggestedSong { id: raw.into(), title: "Dawn".into(), artist: "Band".into(), ..Default::default() };
+            let record = SavedSongRecord::from_suggested_song(&song).expect("discover like");
+            let account = record.to_like_account_value();
+            assert_eq!(account["externalVideoId"], "");
+            assert_eq!(account["externalStreamSource"], provider);
+            assert_eq!(account["entryKey"], format!("discover:{raw}"));
+            assert_eq!(account["id"], "sig:band|dawn");
+            let legacy = SavedSongRecord::from_like_account_value(&json!({
+                "id": "sig:band|dawn", "title": "Dawn", "artist": "Band",
+                "externalVideoId": raw, "externalStreamSource": "Discover"
+            })).expect("old desktop record");
+            assert_eq!(legacy.entry_key, record.entry_key);
+            assert_eq!(legacy.external_stream_source, record.external_stream_source);
+            assert!(legacy.external_video_id.is_empty());
+        }
     }
 
     fn writes_file(name: &str) -> std::path::PathBuf {

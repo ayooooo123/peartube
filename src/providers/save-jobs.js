@@ -6,7 +6,7 @@ import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { reconcileSave, saveQueue, uncertain } from './save-retries.js'
 import { jobOwner } from './job-owner.js'
-import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
+import { ALBUM_PIN, freePaths, markStaged, noteMirrored, pinnedRelease } from './staging.js'
 
 // Import receipts can settle after stop(). Only the current instance may write a given list.
 const writers = new Map()
@@ -422,7 +422,7 @@ export function skippedNote(job, count, noun) {
 // Every name is chosen before the folder or the pin is written: a folder with no free name for one file fails the
 // save before it places any file. A file placed before a failed move or sidecar write is in the mirrored list, so a
 // removal of the album deletes it.
-export function placeFiles({ finalDir, folderName, pin, files, placed }) {
+export function placeFiles({ finalDir, folderName, pin, files, placed, accountKey }) {
   if (pin) {
     let pinned
     try {
@@ -449,6 +449,7 @@ export function placeFiles({ finalDir, folderName, pin, files, placed }) {
     files.map((f) => f.name)
   )
   mkdirSync(finalDir, { recursive: true })
+  markStaged(finalDir, dsts, accountKey)
   if (pin) writeFileSync(join(finalDir, ALBUM_PIN), JSON.stringify(pin) + '\n')
   try {
     for (const [i, f] of files.entries()) {

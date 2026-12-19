@@ -36,6 +36,7 @@ import {
   formatAlbumDir,
   freePath,
   freePaths,
+  markStaged,
   noteMirrored,
   safeSegment
 } from './staging.js'
@@ -852,7 +853,9 @@ export function createSoulseekPlugin({
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
       removePartDir(entry.partDir)
-      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      const unplaced = Array.isArray(entry.placing)
+        ? finishPlacing(workDir, entry.placing, entry.accountKey)
+        : null
       let error = entry.error || null
       if (unplaced) error = placingError(unplaced)
       else if (closedWhileSaving || Array.isArray(entry.placing))
@@ -935,7 +938,7 @@ export function createSoulseekPlugin({
   // download folder, so the next import finds every file and nothing is downloaded again. Returns null once every
   // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
   // the download folder can hold the only full copy of a track.
-  function finishPlacing(workDir, placing) {
+  function finishPlacing(workDir, placing, accountKey) {
     const root = resolve(stagingRoot)
     let partDir
     try {
@@ -959,7 +962,7 @@ export function createSoulseekPlugin({
         try {
           // This file's own planned name is not reserved against itself.
           const others = reserved.filter((_, j) => j !== i)
-          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
+          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir, accountKey)
           if (!dst) continue
           reserved[i] = dst
           p.to = relative(root, dst)
@@ -1016,10 +1019,11 @@ export function createSoulseekPlugin({
   // null when `src` is gone: nothing then shows which file at the planned name is this download, so no file there is
   // marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download, even with the
   // same bytes: only a file that this call moved is the provider's, and only that file can be removed.
-  function placeSaved(src, planned, reserved, partDir) {
+  function placeSaved(src, planned, reserved, partDir, accountKey) {
     if (!existsSync(src)) return null
     const dst = freePath(dirname(planned), basename(planned), reserved)
     mkdirSync(dirname(dst), { recursive: true })
+    markStaged(dirname(dst), [dst], accountKey)
     moveFile(src, dst, partDir)
     return dst
   }
@@ -1028,6 +1032,7 @@ export function createSoulseekPlugin({
     const maxAttempts = persistJobs ? DURABLE_RETRY_BACKOFF_MS.length : 0
     for (let attempt = 0; attempt <= maxAttempts; attempt++) {
       if (closed || job.cancelled) throw new Error('Cancelled')
+      owner.check(job)
       try {
         return await ensureLoggedIn()
       } catch (err) {
@@ -1127,6 +1132,7 @@ export function createSoulseekPlugin({
       const maxRetries = persistJobs ? DURABLE_RETRY_BACKOFF_MS.length : 3
       let activeClient = activeClientRef.client
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        owner.check(job)
         try {
           const res = await downloadAttempt(activeClient, item, tmpDest, onProgress)
           activeClientRef.client = activeClient
@@ -1155,6 +1161,7 @@ export function createSoulseekPlugin({
           saveJobs()
           onchange?.()
           await waitBackoff(job, waitMs)
+          owner.check(job)
           try {
             activeClient = await ensureLoggedIn()
             // ast-grep-ignore: js-no-empty-catch -- keep the existing client when reconnect has not finished yet; the next download attempt will surface any persistent login error
@@ -1371,6 +1378,7 @@ export function createSoulseekPlugin({
         }
         try {
           for (const { d, dst } of moves) {
+            markStaged(finalAlbumDir, [dst], job.accountKey)
             placed.add(basename(dst))
             moveFile(d.tmpPath, dst, job.partDir.dir)
             if (sidecar) writeFileSync(`${dst}.json`, sidecar)
@@ -1699,7 +1707,7 @@ export function createSoulseekPlugin({
     if (j.status !== 'announcing') {
       // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
       if (j.placing && meta) {
-        const failure = finishPlacing(meta.workDir, j.placing)
+        const failure = finishPlacing(meta.workDir, j.placing, j.accountKey)
         if (failure) {
           j.error = placingError(failure)
           saveJobs()

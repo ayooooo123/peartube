@@ -699,6 +699,172 @@ const fileDownload = (url, outDir) => {
   return { path }
 }
 
+test('Soulseek checks the account again after retry backoff', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-retry-lock-'))
+  const node = { accountKey: 'A' }
+  const kind = kinds.find((k) => k.name === 'soulseek')
+  const { Soulseek } = await stallingSoulseek().loadAddon()
+  let attempts = 0
+  class Client extends Soulseek {
+    async download(_user, filename, dest) {
+      if (++attempts === 1) throw new Error('server session disconnected')
+      const { size } = kind.payload.files.find((f) => f.filename === filename)
+      writeFileSync(dest, Buffer.alloc(size))
+      return { size }
+    }
+  }
+  const plugin = createSoulseekPlugin({
+    node,
+    storage,
+    persistJobs: true,
+    slskUser: 'tester',
+    slskPass: 'test',
+    loadAddon: async () => ({ Soulseek: Client })
+  })
+  t.after(async () => {
+    await plugin.stop()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const waiting = rejection(() => plugin.mirror({ ...kind.payload, wait: true }))
+  await until(() => plugin.listJobs()[0]?.phase === 'retrying', 'the first attempt reached backoff')
+  const { jobId } = plugin.listJobs()[0]
+  node.accountKey = ''
+  plugin.wakeJobs()
+  const err = await waiting
+  assert.equal(attempts, 1, 'no second transfer while locked')
+  assert.equal(err?.code, 'JOB_ACCOUNT_CHANGED')
+  node.accountKey = 'A'
+  plugin.wakeJobs()
+  await until(() => plugin.getJob(jobId)?.status === 'done', 'the owner resumes after unlock')
+  assert.equal(attempts, 1 + kind.payload.files.length)
+})
+
+for (const root of ['watch', 'staging']) {
+  test(`${root}: startup and live scans keep staged files with their owner`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-import-owner-'))
+    const folder = join(storage, root)
+    mkdirSync(folder)
+    const real = await createNode({ storage, bootstrap: [] })
+    const session = Object.create(real, { accountKey: { value: 'A', writable: true } })
+    const imports = []
+    const published = []
+    const options = {
+      storage,
+      node: session,
+      acquirer: null,
+      mirrorChannel: false,
+      pollIntervalMs: 0,
+      watchDir: root === 'watch' ? folder : null
+    }
+    let host
+    t.after(async () => {
+      await host?.close()
+      await real.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const payload = kinds.find((k) => k.name === 'youtube').payload
+    const put = real.put.bind(real)
+    session.put = async (meta, stream) => {
+      imports.push([session.accountKey, stream.path])
+      assert.ok(!JSON.stringify(meta).includes('accountKey'))
+      return put(meta, stream)
+    }
+    session.append = async (op) => {
+      published.push(session.accountKey)
+      return real.append(op)
+    }
+    const save = async (key) => {
+      const plugin = createYoutubePlugin({
+        storage: join(storage, key),
+        node: { accountKey: key },
+        stagingRoot: folder,
+        info: async () => ({}),
+        download: fileDownload,
+        placeAndScan: async (place) => {
+          place()
+          throw new Error('stopped after placement')
+        }
+      })
+      try {
+        await assert.rejects(plugin.mirror({ ...payload, wait: true }), /stopped after placement/)
+      } finally {
+        await plugin.stop()
+      }
+    }
+    await Promise.all([save('A'), save('C')])
+    const album = join(folder, fs.readdirSync(folder)[0])
+    const ordinary = join(folder, 'user.flac')
+    writeFileSync(ordinary, 'ordinary')
+    session.accountKey = 'B'
+    host = await createMirrorHost(options)
+    await host.run('watch-dir')
+    assert.deepEqual(imports, [['B', ordinary]], 'only the user file goes to B')
+    await host.close()
+    session.accountKey = 'A'
+    host = await createMirrorHost(options)
+    await host.run('watch-dir')
+    const manifest = join(album, '.peartube-owners.json')
+    const { owners } = JSON.parse(readFileSync(manifest))
+    assert.equal(imports.length, 1 + payload.tracks.length)
+    for (const [, path] of imports.slice(1)) assert.equal(owners[path.slice(album.length + 1)], 'A')
+    session.accountKey = 'C'
+    writeFileSync(manifest, '{')
+    await host.run('watch-dir')
+    rmSync(manifest)
+    await host.run('watch-dir')
+    assert.equal(
+      imports.length,
+      1 + payload.tracks.length,
+      'corrupt and absent ownership never authorize a provider import'
+    )
+    writeFileSync(manifest, JSON.stringify({ version: 1, owners }))
+    await host.run('watch-dir')
+    assert.equal(imports.length, 1 + 2 * payload.tracks.length)
+    for (const [, path] of imports.slice(1 + payload.tracks.length))
+      assert.equal(owners[path.slice(album.length + 1)], 'C')
+    assert.deepEqual(
+      published,
+      imports.map(([owner]) => owner)
+    )
+  })
+}
+
+test('a switch during a staged put cannot append the previous account’s file', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-put-owner-'))
+  const folder = join(storage, 'staging', 'album')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, 'track.flac'), 'A')
+  writeFileSync(
+    join(folder, '.peartube-owners.json'),
+    JSON.stringify({ version: 1, owners: { 'track.flac': 'A' } })
+  )
+  const real = await createNode({ storage, bootstrap: [] })
+  const node = Object.create(real, { accountKey: { value: 'A', writable: true } })
+  let switchDuringPut = true
+  const appends = []
+  node.put = async (...args) => {
+    const op = await real.put(...args)
+    if (switchDuringPut) node.accountKey = 'B'
+    return op
+  }
+  node.append = (op) => {
+    appends.push(node.accountKey)
+    return real.append(op)
+  }
+  const host = await createMirrorHost({ storage, node, mirrorChannel: false, pollIntervalMs: 0 })
+  t.after(async () => {
+    await host.close()
+    await real.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  assert.equal(node.accountKey, 'B')
+  assert.deepEqual(appends, [], 'B receives nothing from A')
+  switchDuringPut = false
+  node.accountKey = 'A'
+  await host.run('watch-dir')
+  assert.deepEqual(appends, ['A'])
+})
+
 test('a locked host resumes only the matching account on unlock', async (t) => {
   const kind = kinds.find((k) => k.name === 'youtube')
   const { node, options, jobId } = await interruptedSave(t, kind)

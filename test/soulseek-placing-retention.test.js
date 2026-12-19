@@ -653,9 +653,13 @@ test('a dismissal after a failed restore does not place a planned name beside a 
   assert.equal(restored.cancelJob('pending')?.status, 'removed')
   assert.deepEqual(
     readdirSync(albumDir).sort(),
-    [MIRRORED_LIST, 'Clip (2).flac', 'clip.flac.json'].sort()
+    [MIRRORED_LIST, '.peartube-owners.json', 'Clip (2).flac', 'clip.flac.json'].sort()
   )
   assert.equal(shaAt(join(albumDir, 'Clip (2).flac')), sha(ours))
+  assert.equal(
+    JSON.parse(readFileSync(join(albumDir, '.peartube-owners.json'))).owners['Clip (2).flac'],
+    'tester'
+  )
   assert.equal(readFileSync(join(albumDir, 'clip.flac.json'), 'utf8'), '{"id":"theirs"}')
   assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), [
     'Clip (2).flac'
@@ -681,7 +685,10 @@ test('a restore keeps each free planned name: a plan is not reserved against its
   const restored = plugin(storage)
   assert.equal(shaAt(join(albumDir, 'Clip.flac')), sha(ours.clip))
   assert.equal(shaAt(join(albumDir, 'Other.flac')), sha(ours.other))
-  assert.deepEqual(readdirSync(albumDir).sort(), [MIRRORED_LIST, 'Clip.flac', 'Other.flac'].sort())
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, '.peartube-owners.json', 'Clip.flac', 'Other.flac'].sort()
+  )
   await restored.stop()
 })
 
@@ -710,7 +717,7 @@ test('a restore that renames a file skips a name that another file of the plan h
   assert.equal(shaAt(join(albumDir, 'song (2).flac')), sha(ours.b), 'the other plan keeps its name')
   assert.deepEqual(
     readdirSync(albumDir).sort(),
-    [MIRRORED_LIST, 'Song.flac', 'Song (3).flac', 'song (2).flac'].sort()
+    [MIRRORED_LIST, '.peartube-owners.json', 'Song.flac', 'Song (3).flac', 'song (2).flac'].sort()
   )
   await restored.stop()
 })

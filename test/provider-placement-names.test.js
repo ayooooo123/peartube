@@ -167,7 +167,7 @@ for (const provider of providers) {
     await assert.rejects(mirror(), /ENOENT/)
     assert.deepEqual(
       readdirSync(albumDir).sort(),
-      [MIRRORED_LIST, ALBUM_PIN, '01 - One.m4a'].sort()
+      [MIRRORED_LIST, ALBUM_PIN, '.peartube-owners.json', '01 - One.m4a'].sort()
     )
     assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), [
       '01 - One.m4a'
@@ -288,6 +288,9 @@ test('Rumble video: a video placed before its sidecar write fails is in the mirr
   })
 
   await assert.rejects(mirror(), /no space left on device/)
-  assert.deepEqual(readdirSync(albumDir).sort(), [MIRRORED_LIST, 'Video.m4a'].sort())
+  assert.deepEqual(
+    readdirSync(albumDir).sort(),
+    [MIRRORED_LIST, '.peartube-owners.json', 'Video.m4a'].sort()
+  )
   assert.deepEqual(JSON.parse(readFileSync(join(albumDir, MIRRORED_LIST), 'utf8')), ['Video.m4a'])
 })

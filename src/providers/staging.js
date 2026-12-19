@@ -33,6 +33,56 @@ export const RELEASE_ID =
 // only when the file is listed here (or sits in `<storage>/staging`, where nothing else writes): a file the owner put
 // in the import folder is theirs, and only its announce goes.
 export const MIRRORED_LIST = '.peartube-mirrored.json'
+export const STAGED_OWNERS = '.peartube-owners.json'
+
+function readOwners(dir) {
+  return readJsonState(join(dir, STAGED_OWNERS), {
+    onMissing: () => null,
+    quarantine: false,
+    validate: (v) =>
+      Boolean(
+        v?.version === 1 &&
+        v.owners &&
+        typeof v.owners === 'object' &&
+        !Array.isArray(v.owners) &&
+        Object.values(v.owners).every((key) => typeof key === 'string' && key.trim())
+      )
+  })?.owners
+}
+
+// Persist before the move, not after: a crash can leave only the media and this note.
+export function markStaged(dir, paths, accountKey) {
+  if (!accountKey) throw new Error('Cannot place files without their account.')
+  const owners = readOwners(dir) || {}
+  for (const path of paths) owners[basename(path)] = accountKey
+  writeJsonState(join(dir, STAGED_OWNERS), { version: 1, owners }, { mode: 0o600, spaces: 0 })
+}
+
+// null means a user file; an empty key means unknown ownership, never an anonymous account.
+export function stagedOwners(dir) {
+  try {
+    const owners = readOwners(dir)
+    const list = readJsonState(join(dir, MIRRORED_LIST), {
+      onMissing: () => null,
+      quarantine: false,
+      validate: Array.isArray
+    })
+    const mirrored = list && new Set(list.map(nameKey))
+    const pinned = !list && existsSync(join(dir, ALBUM_PIN))
+    const keyed = new Map()
+    for (const [file, key] of Object.entries(owners || {})) {
+      const normalized = nameKey(file)
+      keyed.set(normalized, keyed.has(normalized) && keyed.get(normalized) !== key ? '' : key)
+    }
+    return (name) => {
+      const key = nameKey(name)
+      return keyed.get(key) ?? (pinned || mirrored?.has(key) ? '' : null)
+    }
+  } catch {
+    // Unreadable ownership metadata cannot turn a provider file into an ordinary watch import.
+    return () => ''
+  }
+}
 
 // True when a file is at `path`, or its sidecar (`<path>.json`) is. A file placed beside a sidecar that another program
 // wrote would pair with it: the import reads it as the file's sidecar, and a removal of the file deletes it.

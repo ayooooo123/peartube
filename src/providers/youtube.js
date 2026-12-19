@@ -320,7 +320,8 @@ export function createYoutubePlugin({
           // save fails the job here, before any move.
           saveJobs.beforePlacing(job)
           notify?.()
-          placeFiles({ finalDir, folderName, pin, files, placed })
+          saveJobs.checkOwner(job)
+          placeFiles({ finalDir, folderName, pin, files, placed, accountKey: job.accountKey })
         }
         // 'waiting' (for another import to finish; Cancel still works) then 'importing' (this album's own files).
         Object.assign(job, {

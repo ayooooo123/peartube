@@ -347,7 +347,8 @@ export function createRumblePlugin({
           // save fails the job here, before any move.
           saveJobs.beforePlacing(job)
           notify?.()
-          placeFiles({ finalDir, folderName, pin, files, placed })
+          saveJobs.checkOwner(job)
+          placeFiles({ finalDir, folderName, pin, files, placed, accountKey: job.accountKey })
         }
         Object.assign(job, {
           status: 'announcing',

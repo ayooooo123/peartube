@@ -38,7 +38,13 @@ import { announceWithin } from './announce-within.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
-import { ALBUM_PIN, MIRRORED_LIST, RELEASE_ID } from './providers/staging.js'
+import {
+  ALBUM_PIN,
+  MIRRORED_LIST,
+  RELEASE_ID,
+  STAGED_OWNERS,
+  stagedOwners
+} from './providers/staging.js'
 import { createYoutubePlugin } from './providers/youtube.js'
 import { createSoundcloudPlugin } from './providers/soundcloud.js'
 import { createRumblePlugin } from './providers/rumble.js'
@@ -360,9 +366,20 @@ export async function createMirrorHost({
         return job
       },
       // A write that runs past the limit rejects with `late`: the op once that write lands, or null if it fails.
-      async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
+      async ingestStream({
+        id,
+        title,
+        stream,
+        private: isPrivate = false,
+        music = null,
+        accountKey = null
+      }) {
         const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
-        const write = Promise.resolve().then(() => node.append(op))
+        const write = Promise.resolve().then(() => {
+          if (accountKey && accountKey !== node.accountKey)
+            throw new Error('The account changed before import.')
+          return node.append(op)
+        })
         try {
           await announceWithin(write, announceTimeoutMs)
         } catch (err) {
@@ -640,7 +657,13 @@ export async function createMirrorHost({
     if (scanningWatchDir) return { scanned: 0, ingested: 0, busy: true, items: [] }
     scanningWatchDir = true
     try {
-      const files = listMedia(resolve(dir))
+      const byFolder = new Map()
+      const files = listMedia(resolve(dir)).filter((f) => {
+        const folder = dirname(f.full)
+        if (!byFolder.has(folder)) byFolder.set(folder, stagedOwners(folder))
+        f.accountKey = byFolder.get(folder)(basename(f.full))
+        return f.accountKey === null || (f.accountKey && f.accountKey === node.accountKey)
+      })
       // Nested folders are albums, so each is identified once; root files are handled one at a time as before.
       const albums = new Map()
       for (const f of files) if (f.dir && !albums.has(f.dir)) albums.set(f.dir, [])
@@ -692,7 +715,9 @@ export async function createMirrorHost({
             tags,
             album ? { ...identities.get(album), position } : null
           )
+          if (f.accountKey && f.accountKey !== node.accountKey) continue
           const op = await ctx.ingestStream({
+            accountKey: f.accountKey,
             id: meta.id,
             title: meta.title,
             stream: createReadStream(full),
@@ -1817,7 +1842,7 @@ export async function createMirrorHost({
     try {
       const list = join(folder, MIRRORED_LIST)
       const left = readdirSync(folder)
-      if (left.some((n) => n !== ALBUM_PIN && n !== MIRRORED_LIST)) {
+      if (left.some((n) => n !== ALBUM_PIN && n !== MIRRORED_LIST && n !== STAGED_OWNERS)) {
         if (left.includes(MIRRORED_LIST)) {
           const existing = readJsonState(list, {
             onMissing: () => null,

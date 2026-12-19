@@ -111,6 +111,7 @@ for (const row of ROWS) {
     unlink()
     unlink = () => {}
 
+    assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
     const res = await a.removeSavedMedia({ include: row.include.map((k) => keys[k]) })
     assert.deepEqual(
       res.onlyCopy.map((r) => r.title).sort(),

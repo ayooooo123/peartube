@@ -38,10 +38,10 @@ class LikedSongsStoreTest {
             return method!!
         }
 
-        private fun reducer(name: String, current: List<*>, plan: Any): List<*> {
+        private fun reducer(name: String, current: List<*>, plan: Any): Any {
             val reducer = type("LibrarySyncReducer")
             return method(reducer, name, List::class.java, type("AccountLibrarySetPlan"))
-                .invoke(reducer.getField("INSTANCE").get(null), current, plan) as List<*>
+                .invoke(reducer.getField("INSTANCE").get(null), current, plan)
         }
 
         fun likeJson(song: SavedSongRecord): JSONObject =
@@ -88,7 +88,7 @@ class LikedSongsStoreTest {
             )
 
         fun applyArtists(current: List<FavoriteArtistRecord>, plan: Any): List<FavoriteArtistRecord> =
-            reducer("applyArtists", current, plan) as List<FavoriteArtistRecord>
+            (reducer("applyArtists", current, plan) as Pair<List<FavoriteArtistRecord>, List<String>>).first
     }
 
     @Test
@@ -262,9 +262,17 @@ class LikedSongsStoreTest {
 
         assertEquals(1, next.size)
         assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
-        assertEquals(Library.accountId(nameOnly), Library.accountId(next[0]))
+        assertEquals(Library.accountId(followedElsewhere), Library.accountId(next[0]))
         val received = Library.applyArtists(emptyList(), Library.setPlan(listOf(Library.artistJson(next[0])), emptyList()))
-        assertEquals(Library.accountId(nameOnly), Library.accountId(received.single()))
+        assertEquals(Library.accountId(followedElsewhere), Library.accountId(received.single()))
+        val second = Library.applyArtists(next, plan)
+        assertEquals(next, second)
+        val removal = Library.setPlan(emptyList(), listOf(Library.accountId(followedElsewhere)))
+        assertTrue(Library.applyArtists(second, removal).isEmpty())
+        val ambiguous = Library.applyArtists(listOf(nameOnly), Library.setPlan(
+            listOf(Library.artistJson(withBrowseId), Library.artistJson(namesake)), emptyList(),
+        ))
+        assertEquals(setOf(nameOnly, withBrowseId, namesake).map(Library::accountId).toSet(), ambiguous.map(Library::accountId).toSet())
         assertEquals(50L, next[0].favoritedAtMs)
         assertEquals(listOf(song.id), next[0].songs.map { it.id })
     }

@@ -123,6 +123,51 @@ class LibraryIsolationTest {
         assertEquals(0, model.snapshot().getJSONArray("followedArtists").length())
     }
 
+    @Test fun localUnfollowAfterTwoDeviceFollowRetiresBothKeys() = reconcileFollows(remote = false)
+    @Test fun remoteUnfollowAfterTwoDeviceFollowRetiresBothKeys() = reconcileFollows(remote = true)
+
+    private fun reconcileFollows(remote: Boolean) {
+        val model = start(old)
+        model.settings.value = model.settings.value.copy(privateRouting = true)
+        val queue = model.field("libraryWrites")
+        val sent = ConcurrentLinkedQueue<Pair<String, JSONObject?>>()
+        val writer: (String, JSONObject?) -> Boolean = { key, value -> sent.add(key to value); true }
+        queue.javaClass.getDeclaredField("send").apply { isAccessible = true }.set(queue, writer)
+        val name = "name:band"
+        val strong = "external:554341"
+        val other = "external:554342"
+        fun record(id: String, browse: String) = JSONObject().put("id", id).put("name", "Band").put("browseId", browse)
+        fun merge(put: List<JSONObject>, remove: List<String> = emptyList()) {
+            model.snapshot()
+            val changes = JSONObject().put("put", JSONArray(put)).put("remove", JSONArray(remove))
+            val plan = AccountMergePlan.from(JSONObject().put("followedArtists", changes))
+            model.call("applyRemoteLibraryPlans", plan)
+            model.call("uploadLocalLibraryItems", plan)
+            queue.javaClass.getMethod("flush").invoke(queue)
+        }
+        model.favoriteArtists.value = if (remote) listOf(FavoriteArtistRecord(name = "Band", browseId = "UCA")) else listOf(artist)
+        merge(if (remote) listOf(record(name, "")) else listOf(record(strong, "UCA")))
+        assertEquals(listOf("artist:$name" to null), sent.toList())
+        sent.clear()
+        model.favoriteArtists.value = FavoriteArtistReducer.decode(FavoriteArtistReducer.encode(model.favoriteArtists.value))
+        merge(listOf(record(strong, "UCA"), record(other, "UCB")))
+        assertEquals(setOf("UCA", "UCB"), model.favoriteArtists.value.map { it.browseId }.toSet())
+        assertEquals(2, model.favoriteArtists.value.size)
+        assertTrue(sent.isEmpty())
+        if (remote) {
+            merge(emptyList(), listOf(strong))
+            assertTrue(sent.isEmpty())
+        } else {
+            model.toggleFavoriteArtist(FollowSource.External, "UCA", "Band")
+            queue.javaClass.getMethod("flush").invoke(queue)
+            assertEquals(listOf("artist:$strong" to null), sent.toList())
+            sent.clear()
+        }
+        merge(listOf(record(other, "UCB")))
+        assertEquals(listOf("UCB"), model.favoriteArtists.value.map { it.browseId })
+        assertTrue(sent.isEmpty())
+    }
+
     @Test fun failedBurstHasOneRetryAndSwitchCancelsIt() {
         val model = start(old)
         assertEquals(0, model.snapshot().optJSONArray("likedSongs")?.length())

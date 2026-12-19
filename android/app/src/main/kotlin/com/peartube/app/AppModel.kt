@@ -10762,7 +10762,8 @@ class AppModel(private val app: Application) {
             likeSaves.submit(liked)
         }
         val artistsPlan = LibrarySyncReducer.withoutPending(plan.followedArtists, "artist:", pending)
-        val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
+        val (artists, retired) = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
+        for (id in retired) writeLibraryItem(LibrarySyncReducer.artistKey(id), null)
         if (artists !== favoriteArtists.value) cacheFavoriteArtists(artists)
         hydrateArtists(artists.filter { it.songs.isEmpty() })
     }

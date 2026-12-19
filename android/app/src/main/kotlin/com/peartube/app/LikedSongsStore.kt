@@ -684,30 +684,44 @@ object LibrarySyncReducer {
         return byId.values.sortedByDescending { it.timestampMs }
     }
 
-    /** Returns [current] itself when the plan changes nothing. An artist the device follows keeps its cached songs. */
-    fun applyArtists(current: List<FavoriteArtistRecord>, plan: AccountLibrarySetPlan): List<FavoriteArtistRecord> {
-        if (plan.put.isEmpty() && plan.remove.isEmpty()) return current
-        val drop = plan.remove.toHashSet()
-        val out = current.filterNot { it.accountId in drop }.toMutableList()
+    /** Reconcile complete account identities before resolving any ambiguous name-only rows. */
+    fun applyArtists(current: List<FavoriteArtistRecord>, plan: AccountLibrarySetPlan): Pair<List<FavoriteArtistRecord>, List<String>> {
+        if (plan.put.isEmpty() && plan.remove.isEmpty()) return current to emptyList()
+        val byId = current.associateByTo(LinkedHashMap()) { it.accountId }
+        plan.remove.forEach { byId.remove(it) }
         for (json in plan.put) {
             val incoming = FavoriteArtistRecord.fromAccountJson(json) ?: continue
-            val idx = out.indexOfFirst { it.accountId == incoming.accountId }.takeIf { it >= 0 }
-                ?: out.indexOfFirst {
-                    it.source == FollowSource.External && incoming.source == FollowSource.External &&
-                        it.browseId.isBlank() && fold(it.name) == fold(incoming.name)
-                }
-            if (idx < 0) {
-                out.add(incoming)
-            } else {
-                val held = out[idx]
-                out[idx] = held.copy(
-                    browseId = held.browseId.ifBlank { incoming.browseId },
-                    artUrl = incoming.artUrl.ifBlank { held.artUrl },
-                    favoritedAtMs = incoming.favoritedAtMs,
-                )
-            }
+            val held = byId[incoming.accountId]
+            byId[incoming.accountId] = held?.copy(
+                browseId = held.browseId.ifBlank { incoming.browseId },
+                artUrl = incoming.artUrl.ifBlank { held.artUrl },
+                favoritedAtMs = incoming.favoritedAtMs,
+            ) ?: incoming
         }
-        return out.sortedByDescending { it.favoritedAtMs }
+        val retired = mutableListOf<String>()
+        val byName = HashMap<String, String?>()
+        for (artist in byId.values) {
+            if (artist.source != FollowSource.External || !artist.accountId.startsWith("external:")) continue
+            val name = fold(artist.name)
+            // A null entry means multiple browse IDs share this name.
+            byName[name] = if (name in byName) null else artist.accountId
+        }
+        for (weak in byId.values) {
+            if (weak.source != FollowSource.External || !weak.accountId.startsWith("name:")) continue
+            val strongId = if (weak.browseId.isBlank()) byName[fold(weak.name)]
+                else followAccountId(weak.source, weak.name, weak.browseId)
+            val strong = byId[strongId] ?: continue
+            // Only the stronger account record owns the timestamp. A newer alias
+            // timestamp could otherwise suppress a subsequent strong-key tombstone.
+            byId[strong.accountId] = strong.copy(
+                songs = strong.songs.ifEmpty { weak.songs },
+                artUrl = strong.artUrl.ifBlank { weak.artUrl },
+                subscribers = strong.subscribers.ifBlank { weak.subscribers },
+            )
+            retired.add(weak.accountId)
+        }
+        retired.forEach { byId.remove(it) }
+        return byId.values.sortedByDescending { it.favoritedAtMs } to retired
     }
 }
 

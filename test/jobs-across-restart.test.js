@@ -340,6 +340,164 @@ for (const [name, make] of savers) {
   )
 }
 
+// A provider's saves on one storage folder. `open(download)` starts an engine's plugin; `block()` makes every write of
+// the job list fail from now on, and `crash()` ends that: the file reads as it was before the failed writes, as the
+// next start finds it after the engine stopped without another write.
+function saveEnv(t, name, make) {
+  const storage = mkdtempSync(join(tmpdir(), `pt-jobs-write-${name}-`))
+  const file = join(storage, `${name}-jobs.json`)
+  const plugins = []
+  t.after(async () => {
+    for (const p of plugins) await p.stop()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  let held = null
+  return {
+    payload: kinds.find((k) => k.name === name).payload,
+    open(download, placeAndScan = null) {
+      const plugin = make({ storage, download, placeAndScan })
+      plugins.push(plugin)
+      return plugin
+    },
+    block() {
+      if (held) return
+      held = readFileSync(file)
+      rmSync(file)
+      mkdirSync(join(file, 'blocked'), { recursive: true })
+    },
+    crash() {
+      rmSync(file, { recursive: true })
+      writeFileSync(file, held)
+      clearStateFileBlock(file)
+    }
+  }
+}
+
+const placeOnly = async (place) => {
+  place()
+  return { scanned: 0, ingested: 0, items: [] }
+}
+
+const rejection = async (start) => {
+  try {
+    await start()
+    return null
+  } catch (err) {
+    return err
+  }
+}
+
+// Cancel holds only once the job list is saved. A Cancel whose save fails is an error, and the job runs on, as the
+// file still has it; a restart then lists it running. A Cancel that is saved ends the job for good.
+for (const [name, make] of savers) {
+  test(`${name} save: Cancel fails when the job list cannot be saved, and a restart agrees with it`, async (t) => {
+    const env = saveEnv(t, name, make)
+    const stall = stallingDownloads()
+    const first = env.open(stall.download)
+    const { jobId } = (await first.mirror(env.payload)).job
+    await until(() => stall.calls.length >= 1, 'the download runs')
+    env.block()
+    assert.throws(
+      () => first.cancelJob(jobId),
+      (err) => err.status === 503 && /not cancelled/.test(err.message),
+      'Cancel fails when its save fails'
+    )
+    assert.equal(first.getJob(jobId).status, 'transferring', 'the job runs on')
+
+    env.crash()
+    const second = env.open(stallingDownloads().download)
+    assert.equal(second.getJob(jobId)?.status, 'queued', 'the restart lists the job to run again')
+    assert.equal(second.cancelJob(jobId).status, 'cancelled', 'a Cancel that is saved works')
+    const third = env.open(stallingDownloads().download)
+    assert.equal(third.getJob(jobId), null, 'a saved Cancel ends the job across a restart')
+  })
+}
+
+test('a removal of a finished save fails when the job list cannot be saved', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const first = env.open(async (url, outDir) => fileDownload(url, outDir), placeOnly)
+  const { jobId } = await first.mirror({ ...env.payload, wait: true })
+  env.block()
+  assert.throws(
+    () => first.cancelJob(jobId),
+    (err) => err.status === 503 && /not removed/.test(err.message),
+    'the removal fails when its save fails'
+  )
+  assert.equal(first.getJob(jobId)?.status, 'done', 'the job stays listed, as the file has it')
+})
+
+test('a new save fails when the job list cannot be saved, and nothing starts', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const first = env.open(async (url, outDir) => fileDownload(url, outDir), placeOnly)
+  await first.mirror({ ...env.payload, wait: true })
+  const calls = []
+  const second = env.open(async (url, outDir) => {
+    calls.push(url)
+    return fileDownload(url, outDir)
+  }, placeOnly)
+  env.block()
+  const err = await rejection(() => second.mirror({ ...env.payload, album: 'Other' }))
+  assert.equal(err?.status, 503, 'the request fails when its job is not saved')
+  assert.match(err?.message || '', /not started/)
+  assert.equal(second.listJobs().length, 1, 'only the saved job is listed')
+  await sleep(50)
+  assert.deepEqual(calls, [], 'no download started')
+})
+
+// A failure that the list cannot record: the file still lists the save to run, so its error says the next start runs
+// it again, and the next start does.
+test('a failed save whose failure cannot be saved says that the next start runs it again', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const first = env.open(async () => {
+    env.block()
+    throw new Error('gone')
+  }, placeOnly)
+  const { jobId } = (await first.mirror(env.payload)).job
+  await until(() => TERMINAL.has(first.getJob(jobId)?.status), 'the save ends')
+  const job = first.getJob(jobId)
+  assert.equal(job.status, 'failed')
+  assert.match(
+    job.error || '',
+    /next start runs the save again/,
+    'the error says what a restart does'
+  )
+
+  env.crash()
+  const second = env.open(stallingDownloads().download)
+  assert.equal(
+    second.getJob(jobId)?.status,
+    'queued',
+    'the next start runs it again, as the error said'
+  )
+})
+
+// A save that placed its files but whose end cannot be saved: the file has it importing, which the next start ends
+// as failed. It fails now with the reason, and the next start lists it failed too.
+test('a done save whose end cannot be saved fails, as the next start shows it', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const first = env.open(
+    async (url, outDir) => fileDownload(url, outDir),
+    async (place) => {
+      place()
+      env.block()
+      return { scanned: 0, ingested: 0, items: [] }
+    }
+  )
+  const err = await rejection(() => first.mirror({ ...env.payload, wait: true }))
+  const [job] = first.listJobs()
+  assert.ok(err, 'the save does not report done')
+  assert.match(err.message, /files were placed/)
+  assert.equal(job.status, 'failed')
+
+  env.crash()
+  const second = env.open(stallingDownloads().download)
+  assert.equal(
+    second.getJob(job.jobId)?.status,
+    job.status,
+    'the next start shows it as this engine did'
+  )
+})
+
 // A save that may have placed files when the engine closed never runs again (it would place a second copy): it ends
 // failed, with the reason, and the next start lists it so.
 test('a save that was importing its files at the restart ends failed with the reason and does not run again', async (t) => {

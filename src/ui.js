@@ -2820,6 +2820,28 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk.
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0)
+// "Saved here" keeps every title with any of its bytes on this relay: a series with one saved episode and a film still
+// downloading both stay, each tile saying how much of it is here. Kept adds up those same bytes, so the filter lists
+// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
+// named apart instead of hiding inside it.
+const heldHere = t => t.items.some(i => heldBytes(i.e) > 0)
+function keptBytes (st, entries) {
+  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  let listed = 0
+  for (const e of entries) listed += heldBytes(e)
+  // A core shared by several files counts its blocks once as a whole and once per file; the two round apart by bytes.
+  const unlisted = total - listed >= 1e6 ? total - listed : 0
+  return { total, unlisted }
+}
+function keptText (st, entries) {
+  const k = keptBytes(st, entries)
+  const maxB = Number(st.cacheMaxBytes) || 0
+  return 'Kept ' + size(k.total) +
+    (maxB > 0 ? ' · cache ' + size(Number(st.cachedBytes) || 0) + ' of ' + size(maxB) : '') +
+    (k.unlisted ? ' · ' + size(k.unlisted) + ' in no title' : '')
+}
 const playable = e => Boolean(e?.streamUrl && !e.locked)
 const readableHere = e => playable(e) && !e.private && saved(e)
 const where = e => saved(e) ? 'Saved here' : e.cachedBytes ? 'Partly saved' : 'On the network'
@@ -4610,7 +4632,7 @@ function renderWatchHero (all, keep) {
 function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
-  const all = watchSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = watchSaved ? every.filter(heldHere) : every
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
@@ -4824,7 +4846,7 @@ function renderListenActs (list, label) {
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
-  const all = listenSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
   const tracks = albumTracksList(all)
@@ -9505,7 +9527,7 @@ function renderNetFlow (st) {
     netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
     netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
     netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
 function createP2pStatsPanel () {
@@ -9607,9 +9629,7 @@ function createP2pStatsPanel () {
           h('span', { class: 'p2p-band-bytes' }, bytesTxt))
       }))
 
-      const cached = Number(curSt.cachedBytes) || 0
-      const maxB = Number(curSt.cacheMaxBytes) || 0
-      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
@@ -9703,9 +9723,7 @@ function renderNetworkViz () {
             h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
-        const cached = Number(curSt.cachedBytes) || 0
-        const maxB = Number(curSt.cacheMaxBytes) || 0
-        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+        keptEl.textContent = keptText(curSt, S.entries)
       }
     }
   }

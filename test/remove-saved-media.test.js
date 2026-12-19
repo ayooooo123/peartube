@@ -211,6 +211,84 @@ async function twoNodes(t, bOpts = {}, aOpts = {}) {
 
 const advertisedOn = (node, topic) => Boolean(node.swarm.status(topic)?.isServer)
 
+// A file is freed only on a complete scan of the channel that nothing lands behind. When the scan times out, ends part
+// way, or another entry for the file is announced while it runs, the file is kept and comes back as kept, could not
+// confirm, and the other entry plays from this device once the remove is done. The scans fail through the channel
+// view's read stream; the announce lands while the remove holds the file's gate, so it waits for the remove.
+const UNCONFIRMED = [
+  { name: 'the scan times out', scan: 'timeout' },
+  { name: 'the scan ends part way', scan: 'partial' },
+  { name: 'another entry is announced during the scan', scan: 'announce' }
+]
+for (const row of UNCONFIRMED) {
+  test(`Remove all saved media, scan not confirmed: ${row.name}`, async (t) => {
+    const { a, bytes, film } = await twoNodes(t)
+    assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+    assert.ok(
+      (await a.search(null)).some((r) => r.key === film.key),
+      'the film is listed'
+    )
+    const announce = () =>
+      a.publishChannel({
+        type: 'announce',
+        id: 'imdb:tt7700033',
+        title: 'Alias',
+        size: film.size,
+        sha256: film.sha256,
+        blobs: film.blobs,
+        blob: film.blob
+      })
+    const view = a.channel.view
+    const read = view.createReadStream
+    let scan = null
+    let alias = null
+    view.createReadStream = function (...args) {
+      const stream = read.apply(this, args)
+      const at = scan
+      if (!at) return stream
+      if (at === 'announce') scan = null
+      return (async function* () {
+        try {
+          for await (const node of stream) {
+            if (at === 'timeout') break
+            yield node
+            if (at === 'partial') break
+            alias ??= announce()
+          }
+        } finally {
+          stream.destroy()
+        }
+        if (at !== 'announce')
+          throw Object.assign(new Error('timed out'), { code: 'REQUEST_TIMEOUT' })
+      })()
+    }
+    t.after(() => {
+      view.createReadStream = read
+    })
+    scan = row.scan
+    if (row.scan !== 'announce') alias = announce()
+    const res = await a.removeSavedMedia({ include: [film.key] })
+    scan = null
+    const aliasEntry = await alias
+    const rows = await a.search(null)
+    assert.equal(rows.find((r) => r.key === film.key)?.local, true, 'the file is kept')
+    const aliasRow = rows.find((r) => r.key === aliasEntry.key)
+    assert.ok(aliasRow, 'the other entry is listed')
+    const played = await fetch(aliasRow.streamUrl, { signal: AbortSignal.timeout(5_000) })
+      .then((r) => r.arrayBuffer())
+      .then(
+        (buf) => sha256(Buffer.from(buf)),
+        () => null
+      )
+    assert.equal(played, sha256(bytes), 'the other entry plays from this device')
+    assert.deepEqual(
+      res.unconfirmed?.map((r) => r.title),
+      ['Film'],
+      'kept: could not confirm'
+    )
+  })
+}
+
 test('Remove all saved media: an entry announced while the remove runs is never left without its file', async (t) => {
   const { a, film } = await twoNodes(t)
   assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
@@ -324,6 +402,7 @@ const FREED_WHILE_OPEN = [
 for (const row of FREED_WHILE_OPEN) {
   test(`Remove all saved media, freed while open: ${row.name}`, async (t) => {
     const { a, film, topic } = await twoNodes(t, {}, { announceCache: true })
+    assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
     const open = await a.blobCore(film.blobs)
     const isFilm = (core) => Boolean(core.key) && b4a.toString(core.key, 'hex') === film.blobs
     let freed = false

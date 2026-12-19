@@ -146,6 +146,18 @@ export async function createBlobs(ctx) {
       }
     })
   }
+  // Announces waiting for their file's gate, by file. Whoever holds that gate cannot see them in the channel yet, and
+  // Remove all saved media keeps a file one of them plays from.
+  const queuedAnnounces = new Map()
+  function withAnnounceGate(hex, fn) {
+    queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
+    return withHexGate(hex, () => {
+      const queued = queuedAnnounces.get(hex) - 1
+      if (queued > 0) queuedAnnounces.set(hex, queued)
+      else queuedAnnounces.delete(hex)
+      return fn()
+    })
+  }
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
     cachedByDiscovery.delete(blobDisc(hex).hex)
@@ -2226,23 +2238,30 @@ export async function createBlobs(ctx) {
   //
   // Each file is decided under its gate, the one every local announce takes until its op is in the channel
   // (`channel.append`): the entries that play from it are read and the blocks freed in one critical section, so an
-  // entry announced meanwhile is seen and keeps the file.
+  // entry announced meanwhile is seen and keeps the file. A file is freed only on a complete scan of the channel with
+  // no announce of it queued for the gate; otherwise it is kept, and its ticked entries come back in `unconfirmed`
+  // (kept: could not confirm).
   async function removeSavedMedia({ include = [] } = {}) {
     const ticked = new Set(include)
     for (const key of [...pins.keys()]) await pin(key, false)
     for (const hex of [...kept]) await keepCopy(hex, false)
     const onlyCopy = []
     const shared = []
+    const unconfirmed = []
     let released = 0
     for (const hex of [...ownedBlobs.keys()]) {
       if (slotSet.has(hex)) continue
       released += await withHexGate(hex, async () => {
         if (!ownedBlobs.has(hex) || ctx.life.closing) return 0
-        await ctx.channel.refreshPrimaryCache()
+        const scanned = await ctx.channel.refreshPrimaryCache({ confirm: true })
         const rows = await ctx.catalog.entriesOfBlob(hex)
         if (rows.length === 0) return 0
         const unticked = rows.filter((r) => !ticked.has(r.key))
-        if (unticked.length === 0) return releaseOwnedLocked(hex)
+        if (unticked.length === 0) {
+          if (scanned && !queuedAnnounces.has(hex)) return releaseOwnedLocked(hex)
+          for (const r of rows) unconfirmed.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+          return 0
+        }
         for (const r of unticked) onlyCopy.push({ key: r.key, title: r.title, bytes: r.size || 0 })
         for (const r of rows) {
           if (!ticked.has(r.key)) continue
@@ -2257,7 +2276,7 @@ export async function createBlobs(ctx) {
       })
     }
     const { clearedBytes, reclaimedBytes } = await clearCache(null)
-    return { onlyCopy, shared, clearedBytes: clearedBytes + released, reclaimedBytes }
+    return { onlyCopy, shared, unconfirmed, clearedBytes: clearedBytes + released, reclaimedBytes }
   }
 
   // Frees this device's blocks of a file it published, and stops treating the file as held here, so a play finds
@@ -3231,6 +3250,7 @@ export async function createBlobs(ctx) {
     setAlternates,
     keepCopy,
     withBlobGate: withHexGate,
+    withAnnounceGate,
     isRetiredOwned: (hex) => retiredOwned.has(hex),
     isKept: (hex) => kept.has(hex),
     isPinnedBlob: (hex) => pinnedByBlob.has(hex),

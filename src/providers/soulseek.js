@@ -12,10 +12,12 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
+  constants,
   copyFileSync,
   existsSync,
   fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -155,9 +157,9 @@ function setIdentity(p, identity) {
 }
 
 // Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
-// into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
-// sits at a name that another file can have. The copy is on the disk before the source can go. Before the rename, a
-// note in the temp folder (`PART_INTO`) names the source, `to` and the copy's size: a stop after the rename leaves a
+// into `partDir`, the placement's own temp folder on the side of `to`, and publishes without replacing a racing file.
+// The copy is on the disk before the source can go. Before publication, a
+// note in the temp folder (`PART_INTO`) names the source, `to` and the copy's size: a stop after publication leaves a
 // new file that the saved plan does not know, and the next placement finds by the note that the copy landed
 // (`landStoppedMove`). The note stays after the move: only `listPlaced` lets it go, once the file is on the list of
 // mirrored files. A temp folder that still holds a note takes no other move. `rename` is for tests.
@@ -199,7 +201,20 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       sha256: copyDigest(part)
     })
   )
-  rename(part, to)
+  try {
+    linkSync(part, to)
+  } catch (err) {
+    if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS'].includes(err?.code)) throw err
+    // FAT and similar volumes have no links. Exclusive creation must still win the name.
+    copyFileSync(part, to, constants.COPYFILE_EXCL)
+    const published = openSync(to, 'r+')
+    try {
+      fsyncSync(published)
+    } finally {
+      closeSync(published)
+    }
+  }
+  rmSync(part)
   rmSync(from, { force: true })
 }
 

@@ -88,6 +88,28 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
   return { cast, tv, first, reply, play, commands, disconnect: () => firstChannel().close() }
 }
 
+test('Stop during a replacement dial stops the acknowledged film', async (t) => {
+  const dial = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { cast, tv, first, reply, play, commands } = await setup(t, {
+    async beforeDial(n) {
+      if (n !== 2) return
+      dial.resolve()
+      await resume.promise
+    }
+  })
+  reply.resolve()
+  assert.equal((await first)[0].status, 'fulfilled')
+  const next = Promise.allSettled([play('B')])
+  await dial.promise
+  const stop = cast.castStop()
+  resume.resolve()
+  await stop
+  assert.equal((await next)[0].status, 'rejected')
+  assert.equal(tv.state().playing, false)
+  assert.deepEqual(commands, ['load', 'stop'])
+})
+
 test('a refused Load is not a Stop target while a second TV connects', async (t) => {
   const dial = Promise.withResolvers()
   const resume = Promise.withResolvers()

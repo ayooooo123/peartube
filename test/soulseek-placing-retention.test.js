@@ -1181,6 +1181,32 @@ test('a mirror between file systems copies through a temp folder that it makes a
   await second.stop()
 })
 
+test('a copy collision during hashing preserves both files', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-collision-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const from = join(dir, '.slsk-job-source')
+  const to = join(dir, 'track')
+  writeFileSync(from, 'ours')
+  const read = fs.readSync
+  fs.readSync = (...args) => {
+    if (!existsSync(to)) writeFileSync(to, 'theirs')
+    return read(...args)
+  }
+  syncBuiltinESMExports()
+  let failure
+  try {
+    moveIntoPlace(from, to, dir, crossDeviceRename)
+  } catch (err) {
+    failure = err
+  } finally {
+    fs.readSync = read
+    syncBuiltinESMExports()
+  }
+  assert.equal(readFileSync(to, 'utf8'), 'theirs')
+  assert.equal(readFileSync(from, 'utf8'), 'ours')
+  assert.equal(failure?.code, 'EEXIST')
+})
+
 test('a stopped copy never takes a same-size replacement as its own', async (t) => {
   for (const replaced of [true, false]) {
     const storage = mkdtempSync(join(tmpdir(), 'pt-copy-identity-'))
@@ -1199,14 +1225,18 @@ test('a stopped copy never takes a same-size replacement as its own', async (t) 
     writeJobs(storage, [job.entry])
     const from = join(job.workDir, name)
     const to = join(root, name)
-    assert.throws(
-      () =>
-        moveIntoPlace(from, to, dir, (src, dst) => {
-          crossDeviceRename(src, dst)
-          throw new Error('stop after rename')
-        }),
-      /stop after rename/
-    )
+    const remove = fs.rmSync
+    fs.rmSync = (path, ...args) => {
+      if (path === from) throw new Error('stop after publish')
+      remove(path, ...args)
+    }
+    syncBuiltinESMExports()
+    try {
+      assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
+    } finally {
+      fs.rmSync = remove
+      syncBuiltinESMExports()
+    }
     if (replaced) writeFileSync(to, track(2))
     await plugin(storage).stop()
     assert.equal(shaAt(to), sha(track(replaced ? 2 : 1)))
@@ -1889,6 +1919,7 @@ async function placementCell(kind, mode, stopAt, drive, clip) {
   const jobsFile = join(storage, 'soulseek-jobs.json')
   const snapshot = mkdtempSync(join(tmpdir(), 'pt-slsk-matrix-stop-'))
   const rename = fs.renameSync
+  const link = fs.linkSync
   const rm = fs.rmSync
   const fsync = fs.fsyncSync
   const full = track(88)
@@ -1938,15 +1969,9 @@ async function placementCell(kind, mode, stopAt, drive, clip) {
     let part
     const copying = (from, to, partDir) => {
       part = join(partDir, 'part')
-      moveIntoPlace(from, to, partDir, (a, b) => {
-        if (a === from) {
-          take('mid-copy', (at) => writeFileSync(at(join(partDir, 'part')), full.subarray(0, 10)))
-          throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
-        }
-        take('after the copy')
-        renameSync(a, b)
-        take('after the rename')
-        take('after the source removal', (at) => rmSync(at(from)))
+      moveIntoPlace(from, to, partDir, () => {
+        take('mid-copy', (at) => writeFileSync(at(part), full.subarray(0, 10)))
+        throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
       })
       moved = true
       take('after the move')
@@ -1965,12 +1990,18 @@ async function placementCell(kind, mode, stopAt, drive, clip) {
     // The note of a move is `into` in a temp folder; the part copy is `part`.
     const inPartDir = (path, name) =>
       basename(String(path)) === name && basename(dirname(String(path))).startsWith('.slsk-part-')
+    fs.linkSync = (from, to) => {
+      if (from === part) take('after the copy')
+      link(from, to)
+    }
     fs.rmSync = (path, ...rest) => {
       if (refusing && resolve(String(path)) === source)
         throw Object.assign(new Error(`${refusing}: the source cannot be removed`), {
           code: refusing
         })
       rm(path, ...rest)
+      if (path === part) take('after the rename')
+      if (mode === 'copy' && path === source) take('after the source removal')
       if (inPartDir(path, 'into')) take('after the note removal')
     }
     fs.fsyncSync = (fd) => {
@@ -2017,6 +2048,7 @@ async function placementCell(kind, mode, stopAt, drive, clip) {
     take('source removal keeps failing')
     if (refusing === 'EACCES') refusing = null
     fs.renameSync = rename
+    fs.linkSync = link
     fs.fsyncSync = fsync
     syncBuiltinESMExports()
     assert.ok(taken, `the placement reached "${stopAt}"`)
@@ -2153,6 +2185,7 @@ async function placementCell(kind, mode, stopAt, drive, clip) {
   } catch (err) {
     return String(err?.message ?? err).split('\n')[0]
   } finally {
+    fs.linkSync = link
     fs.renameSync = rename
     fs.rmSync = rm
     fs.fsyncSync = fsync

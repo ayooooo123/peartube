@@ -1639,17 +1639,9 @@ class AppModel(private val app: Application) {
         for (id in previous.keys) writeLibraryItem(LibrarySyncReducer.likeKey(id), null)
     }
 
-    private fun setFavoriteArtists(updated: List<FavoriteArtistRecord>) {
-        val previous = favoriteArtists.value.associateBy { it.accountId }.toMutableMap()
+    private fun cacheFavoriteArtists(updated: List<FavoriteArtistRecord>) {
         followSaves.submit(updated)
         favoriteArtists.value = updated
-        for (artist in updated) {
-            val old = previous.remove(artist.accountId)
-            if (old == null || old.artUrl != artist.artUrl || old.name != artist.name) {
-                writeLibraryItem(LibrarySyncReducer.artistKey(artist.accountId), artist.toAccountJson())
-            }
-        }
-        for (id in previous.keys) writeLibraryItem(LibrarySyncReducer.artistKey(id), null)
     }
 
     fun toggleLikeSong(record: SavedSongRecord): Boolean {
@@ -1749,8 +1741,13 @@ class AppModel(private val app: Application) {
             songs = savedSongs,
             source = source,
         )
-        val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
-        setFavoriteArtists(updated)
+        val before = favoriteArtists.value
+        val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(before, record)
+        // Only an explicit follow action publishes an account edit. Artwork and
+        // discography refreshes must never compete with an unfollow on another device.
+        val changed = if (nowFavorited) updated.first() else before[before.indices.first { before[it] !== updated.getOrNull(it) }]
+        cacheFavoriteArtists(updated)
+        writeLibraryItem(LibrarySyncReducer.artistKey(changed.accountId), if (nowFavorited) changed.toAccountJson() else null)
         if (nowFavorited && source == FollowSource.External && savedSongs.size < 10) {
             hydrateArtists(listOf(updated.first()))
         }
@@ -1800,8 +1797,8 @@ class AppModel(private val app: Application) {
                     favoriteArtists.value.any { it === record }
                 ) {
                     updateFavoriteArtistDiscography(
-                        browseId = record.browseId.ifBlank { page.browseId },
-                        name = page.name.ifBlank { cleanName },
+                        browseId = record.browseId,
+                        name = record.name,
                         songs = fullSongs,
                         artUrl = page.artUrl.ifBlank { record.artUrl },
                         subscribers = page.monthlyListeners.ifBlank { record.subscribers },
@@ -1828,7 +1825,7 @@ class AppModel(private val app: Application) {
             artUrl = artUrl,
             subscribers = subscribers,
         )
-        if (updated !== favoriteArtists.value) setFavoriteArtists(updated)
+        if (updated !== favoriteArtists.value) cacheFavoriteArtists(updated)
     }
 
     fun setIncludeFollowedArtistsInLiked(include: Boolean) {
@@ -10766,10 +10763,7 @@ class AppModel(private val app: Application) {
         }
         val artistsPlan = LibrarySyncReducer.withoutPending(plan.followedArtists, "artist:", pending)
         val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
-        if (artists !== favoriteArtists.value) {
-            favoriteArtists.value = artists
-            followSaves.submit(artists)
-        }
+        if (artists !== favoriteArtists.value) cacheFavoriteArtists(artists)
         hydrateArtists(artists.filter { it.songs.isEmpty() })
     }
 

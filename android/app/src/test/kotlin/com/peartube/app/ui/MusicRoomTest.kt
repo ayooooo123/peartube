@@ -487,6 +487,54 @@ class MusicRoomTest {
             .apply { isAccessible = true }.invoke(this, plan)
     }
 
+    @Test fun artworkBeforeRemoteUnfollowCannotRepublishTheFollow() = checkArtworkRace(removeFirst = false)
+
+    @Test fun artworkAfterRemoteUnfollowCannotRestoreTheArtist() = checkArtworkRace(removeFirst = true)
+
+    private fun checkArtworkRace(removeFirst: Boolean) {
+        val model = start {}
+        val id = "UCArtworkRace"
+        val name = "Artwork Race"
+        @Suppress("UNCHECKED_CAST")
+        val pages = ExternalDiscoveryApi::class.java.getDeclaredField("ytmArtistCache")
+            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, YtmArtistPage>>
+        val song = YtmSongItem(videoId = "externalso1", title = "Received Track", artist = name)
+        val page = YtmArtistPage(id, name, artUrl = "https://example.org/cover.jpg", topSongs = listOf(song))
+        val previous = pages.put(id, System.currentTimeMillis() to page)
+        try {
+            // Hold the IO result by keeping the main looper paused until the removal plan is ready.
+            model.receiveExternalFollow(id, name)
+            fun field(key: String) = model.javaClass.getDeclaredField(key).apply { isAccessible = true }.get(model)
+            val hydration = field("artistHydration") as Job
+            assertTrue(hydration.isActive)
+            val snapshot = model.javaClass.getDeclaredMethod("buildAccountLocalSnapshot")
+                .apply { isAccessible = true }.invoke(model) as JSONObject
+            val artistId = snapshot.getJSONArray("followedArtists").getJSONObject(0).getString("id")
+            val removal = com.peartube.app.AccountMergePlan.from(
+                JSONObject().put("followedArtists", JSONObject().put("remove", org.json.JSONArray().put(artistId))),
+            )
+            fun remove() {
+                model.javaClass.getDeclaredMethod("applyRemoteLibraryPlans", removal.javaClass)
+                    .apply { isAccessible = true }.invoke(model, removal)
+            }
+            if (removeFirst) remove()
+            rule.waitUntil(5_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                hydration.isCompleted
+            }
+            if (!removeFirst) {
+                assertEquals(page.artUrl, model.favoriteArtists.value.single().artUrl)
+                remove()
+            }
+            assertEquals("hydration never submits an account edit", emptySet<String>(), field("libraryMergeEdits"))
+            assertTrue("remote unfollow survives the artwork response", model.favoriteArtists.value.isEmpty())
+            val queue = field("libraryWrites")!!
+            assertEquals(emptySet<String>(), queue.javaClass.getMethod("pendingKeys").invoke(queue))
+        } finally {
+            if (previous == null) pages.remove(id) else pages[id] = previous
+        }
+    }
+
     @Test fun syncedExternalFollowFillsRowsAndShuffleWithoutOpeningArtist() {
         val model = start { it.entries.value = listOf(song("a-1", "Unrelated")) }
         val id = "UCSyncedArtist"

@@ -2033,6 +2033,32 @@ internal enum class PorchKind {
     }
 }
 
+/** A channel's latest item: its tile, and that item's position in catalog order. */
+internal data class LatestItem(val tile: LibraryTile, val order: Int)
+
+/**
+ * The one "latest" picker: [channelKey]'s latest item of [kind] among [tiles], the tile holding its entry that is last
+ * in catalog order ([entryOrder], index in `entries`), as on main. The catalog carries no publication order yet, so
+ * a new follower can see an older upload as latest (known, predates S1); when it does, only this function changes.
+ */
+internal fun latestOf(
+    tiles: List<LibraryTile>,
+    channelKey: String,
+    kind: PorchKind,
+    entryOrder: Map<String, Int>,
+): LatestItem? {
+    var best: LatestItem? = null
+    for (t in tiles) {
+        if (!kind.includes(t.kind)) continue
+        val order = t.items
+            .filter { it.entry.source.trim().lowercase(Locale.ROOT) == channelKey }
+            .maxOfOrNull { entryOrder[it.entry.key] ?: -1 }
+            ?: continue
+        if (best == null || order > best.order) best = LatestItem(t, order)
+    }
+    return best
+}
+
 /**
  * Wave 2 #4 — The Porch (`From People You Follow`):
  * Every followed native channel ([FollowedChannels], the one list of follows) with catalog entries of [kind]
@@ -2066,20 +2092,7 @@ internal fun buildPorchRows(
 
     return tilesBySource.entries.mapNotNull { (srcKey, tiles) ->
         val name = nameByKey.getValue(srcKey)
-        val kindTiles = tiles.filter { kind.includes(it.kind) }
-        if (kindTiles.isEmpty()) return@mapNotNull null
-        var bestTile = kindTiles.first()
-        var bestOrder = -1
-        for (t in kindTiles) {
-            val tileOrder = t.items
-                .filter { it.entry.source.trim().lowercase(Locale.ROOT) == srcKey }
-                .maxOfOrNull { entryOrderByKey[it.entry.key] ?: -1 }
-                ?: -1
-            if (tileOrder > bestOrder) {
-                bestOrder = tileOrder
-                bestTile = t
-            }
-        }
+        val (bestTile, bestOrder) = latestOf(tiles, srcKey, kind, entryOrderByKey) ?: return@mapNotNull null
         val albumCount = tiles.count { it.kind == LibraryKind.Album }
         val movieCount = tiles.count { it.kind == LibraryKind.Movie }
         val seriesCount = tiles.count { it.kind == LibraryKind.Series }

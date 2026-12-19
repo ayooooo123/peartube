@@ -12,7 +12,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
-  constants,
   copyFileSync,
   existsSync,
   fstatSync,
@@ -201,19 +200,8 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       sha256: copyDigest(part)
     })
   )
-  try {
-    linkSync(part, to)
-  } catch (err) {
-    if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS'].includes(err?.code)) throw err
-    // FAT and similar volumes have no links. Exclusive creation must still win the name.
-    copyFileSync(part, to, constants.COPYFILE_EXCL)
-    const published = openSync(to, 'r+')
-    try {
-      fsyncSync(published)
-    } finally {
-      closeSync(published)
-    }
-  }
+  // A direct copy would expose incomplete media to the scanner. Without links the job stays pending.
+  linkSync(part, to)
   rmSync(part)
   rmSync(from, { force: true })
 }
@@ -1274,12 +1262,12 @@ export function createSoulseekPlugin({
   }
 
   // The note of the move whose copy landed in the placement's temp folder `record`, or null. The copy landed when the
-  // folder holds the note of the move and no part copy (only the rename onto `to` takes it), and a file of the copy's
+  // folder holds the note and either no part copy or a second link to the same file, and a file of the copy's
   // size is at the noted name. No note, or one that a stop cut: the copy did not land. A lookup that fails other than
   // by a missing path (`found`) throws, and is never a copy that did not land: the note stays.
   function landedNote(record) {
     const owner = found(() => readFileSync(join(record.dir, PART_OWNER), 'utf8'))
-    if (owner !== record.token || isThere(join(record.dir, PART_FILE))) return null
+    if (owner !== record.token) return null
     const text = found(() => readFileSync(join(record.dir, PART_INTO), 'utf8'))
     if (text === null) return null
     let note
@@ -1289,6 +1277,11 @@ export function createSoulseekPlugin({
       return null
     }
     if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
+    const part = join(record.dir, PART_FILE)
+    if (isThere(part)) {
+      const identity = identityAt(part)
+      if (!identity || identity !== identityAt(note.to)) return null
+    }
     const stat = found(() => lstatSync(note.to))
     return stat?.isFile() && stat.size === note.size ? note : null
   }

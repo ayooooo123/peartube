@@ -1181,6 +1181,41 @@ test('a mirror between file systems copies through a temp folder that it makes a
   await second.stop()
 })
 
+test('unsupported links keep the download pending until retry', async (t) => {
+  for (const code of ['ENOTSUP', 'EPERM', 'EXDEV', 'EACCES']) {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-'))
+    t.after(() => rmSync(storage, { recursive: true, force: true }))
+    const root = join(storage, 'staging')
+    mkdirSync(root)
+    const name = '01 - One.flac'
+    const job = jobFixture(storage, {
+      id: 'copy',
+      files: { [name]: track(1) },
+      placing: [{ from: name, to: name, root }]
+    })
+    writeJobs(storage, [job.entry])
+    const link = fs.linkSync
+    fs.linkSync = () => {
+      throw Object.assign(new Error(code), { code })
+    }
+    syncBuiltinESMExports()
+    try {
+      const move = (from, to, dir) => moveIntoPlace(from, to, dir, crossDeviceRename)
+      await plugin(storage, { move }).stop()
+    } finally {
+      fs.linkSync = link
+      syncBuiltinESMExports()
+    }
+    assert.equal(existsSync(join(root, name)), false)
+    assert.equal(shaAt(join(job.workDir, name)), sha(track(1)))
+    const { jobs } = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8'))
+    assert.equal(jobs[0].placing[0].to, name)
+    await plugin(storage).stop()
+    assert.equal(shaAt(join(root, name)), sha(track(1)))
+    assert.equal(existsSync(join(root, '01 - One (2).flac')), false)
+  }
+})
+
 test('a copy collision during hashing preserves both files', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-collision-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1208,7 +1243,9 @@ test('a copy collision during hashing preserves both files', (t) => {
 })
 
 test('a stopped copy never takes a same-size replacement as its own', async (t) => {
-  for (const replaced of [true, false]) {
+  for (const stage of ['replaced', 'published', 'linked']) {
+    if (stage === 'linked' && process.platform === 'win32') continue
+    const replaced = stage === 'replaced'
     const storage = mkdtempSync(join(tmpdir(), 'pt-copy-identity-'))
     t.after(() => rmSync(storage, { recursive: true, force: true }))
     const root = join(storage, 'staging')
@@ -1227,7 +1264,8 @@ test('a stopped copy never takes a same-size replacement as its own', async (t) 
     const to = join(root, name)
     const remove = fs.rmSync
     fs.rmSync = (path, ...args) => {
-      if (path === from) throw new Error('stop after publish')
+      const interrupt = stage === 'linked' ? join(dir, 'part') : from
+      if (path === interrupt) throw new Error('stop after publish')
       remove(path, ...args)
     }
     syncBuiltinESMExports()

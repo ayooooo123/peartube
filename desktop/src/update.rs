@@ -481,7 +481,7 @@ impl State {
     }
 }
 
-/// Confirms the update the user restarted into, if `apply.json` names this version: the helper
+/// Confirms the update if `apply.json` records this version as installed: the helper
 /// stops waiting for it ([`finish_update`]), and `apply.json` and the bundle it replaced go.
 /// The update it confirmed. Every build confirms, with an updater or not: one that did not
 /// would be rolled back.
@@ -489,7 +489,7 @@ pub fn confirm(data_dir: &Path) -> io::Result<Option<Apply>> {
     let runtime = data_dir.join("pear-runtime");
     let apply = runtime.join(APPLY);
     match load_json_state::<Apply>(&apply).map_err(io::Error::other)? {
-        Some(update) if update.version == VERSION => {
+        Some(update) if update.installed && update.version == VERSION => {
             fs::remove_file(&apply)?;
             cleanup_previous(data_dir);
             Ok(Some(update))
@@ -530,13 +530,22 @@ fn check_installed_as(data_dir: &Path, exe: &Path, running: &str) -> io::Result<
         return Ok(());
     }
     // A replacement attempt can overwrite apply.json without ever replacing the bad bundle.
-    // Leave its recovery copy alone until a verified replacement is ready to install.
+    // Leave its recovery copy alone until the helper swaps in a verified replacement.
     if named.as_deref().is_some_and(|v| v != running) {
         log_or_print(data_dir, "installed version mismatch: the engine will not open the store");
         return Ok(());
     }
     match update {
-        Some(update) if named.as_deref() == Some(update.version.as_str()) => Ok(()),
+        Some(update) if named.as_deref() == Some(update.version.as_str()) => {
+            // The helper may have stopped between the swap and recording it. Only a matching
+            // bundle can complete that record; a pending attempt alone must never confirm.
+            if !update.installed
+                && let Err(err) = save_apply(&runtime.join(APPLY), &Apply { installed: true, ..update })
+            {
+                log_or_print(data_dir, &format!("could not record the installed update ({:?})", err.kind()));
+            }
+            Ok(())
+        }
         Some(update) if update.rolling_back => {
             if let Err(err) = finish_rollback(data_dir) {
                 let line =
@@ -555,7 +564,7 @@ fn check_installed_as(data_dir: &Path, exe: &Path, running: &str) -> io::Result<
     }
 }
 
-// Only after confirmation or reconciliation. Installation still requires an empty destination.
+// Once the previous bundle is no longer needed, cleanup must not prevent a launch.
 fn cleanup_previous(data_dir: &Path) {
     if let Err(err) = remove_dir_all_if_exists(&data_dir.join("pear-runtime").join(PREVIOUS)) {
         log_or_print(data_dir, &format!("previous bundle cleanup deferred ({:?})", err.kind()));
@@ -847,7 +856,7 @@ pub fn finish_update(data_dir: &Path, exe: &Path, attempt: u64) -> Result<Finish
     if update.opened && !previous_opens_store(&previous.join(BUNDLE_NAME)).step("read the store's format")? {
         save_apply(&apply, &Apply { kept: true, ..update }).step("record that the update stays")?;
         durable("record that the update stays");
-        fs::remove_dir_all(&previous).step("remove the previous version")?;
+        cleanup_previous(data_dir);
         durable("remove the previous version");
         drop((no_app_runs, helper));
         Command::new(exe).spawn().step("start the new version again")?;
@@ -883,22 +892,17 @@ fn install(data_dir: &Path, app: &Path, exe: &Path, attempt: u64) -> Result<Opti
     let exe_name =
         exe.file_name().ok_or_else(|| Failure::new("name the app's executable", io::ErrorKind::NotFound.into()))?;
     let staged = staged_bundle(data_dir, &update, exe_name).step("check the staged update")?;
-    let previous = runtime.join(PREVIOUS);
-    // What an earlier restart that never finished left: no helper rolls back to it any more.
-    remove_dir_all_if_exists(&previous).step("clear an earlier update")?;
-    durable("clear an earlier update");
-    fs::create_dir_all(&previous).step("make room for the previous version")?;
-    durable("make room for the previous version");
-    // The old bundle lands where the new one was staged, under `next`, which the updater
-    // empties as it starts: move it out.
+    // Until the swap succeeds, `previous` may be the only usable recovery copy.
     swap(&staged, app).step("swap the bundles")?;
     durable("swap the bundles");
-    let replaced = previous.join(BUNDLE_NAME);
-    if let Err(err) = fs::rename(&staged, &replaced) {
-        swap(&staged, app).step("swap the bundles back")?;
-        durable("swap the bundles back");
-        return Err(Failure::new("keep the previous version", err));
-    }
+    let replaced = match keep_previous(&staged, &runtime.join(PREVIOUS)) {
+        Ok(replaced) => replaced,
+        Err(failure) => {
+            swap(&staged, app).step("swap the bundles back")?;
+            durable("swap the bundles back");
+            return Err(failure);
+        }
+    };
     durable("keep the previous version");
     let installed = Apply { installed: true, ..update };
     if let Err(err) = save_apply(&apply, &installed) {
@@ -911,6 +915,17 @@ fn install(data_dir: &Path, app: &Path, exe: &Path, attempt: u64) -> Result<Opti
     }
     durable("record the update as installed");
     Ok(Some(installed.version))
+}
+
+/// Move the replaced bundle out of `next` before the updater empties it at startup.
+fn keep_previous(staged: &Path, previous: &Path) -> Result<PathBuf, Failure> {
+    remove_dir_all_if_exists(previous).step("clear an earlier update")?;
+    durable("clear an earlier update");
+    fs::create_dir(previous).step("make room for the previous version")?;
+    durable("make room for the previous version");
+    let replaced = previous.join(BUNDLE_NAME);
+    fs::rename(staged, &replaced).step("keep the previous version")?;
+    Ok(replaced)
 }
 
 /// The bundle staged for `update`, checked as it is about to be swapped in, the app's lock held.
@@ -1416,9 +1431,9 @@ mod apply_tests {
 
     /// The steps of [`install`] that stay done, in order.
     const INSTALL_STEPS: [&str; 5] = [
+        "swap the bundles",
         "clear an earlier update",
         "make room for the previous version",
-        "swap the bundles",
         "keep the previous version",
         "record the update as installed",
     ];
@@ -2056,6 +2071,61 @@ mod apply_tests {
             assert!(opening_store(&data, &exe).is_err(), "pending attempt replaced the guard");
             assert!(data.join("pear-runtime/previous").join(BUNDLE_NAME).is_dir());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_second_swap_preserves_recovery_across_startup() {
+        let _serial = serial();
+        let dir = temp_dir("failed-swap");
+        let data = dir.join("data");
+        let store = dir.join("store");
+        let (exe, first) = restarting(&dir, &data, "9.0.1", &engine(&data, &store, true));
+        let app = bundle_of(&exe).unwrap();
+        let original = fs::read(&exe).unwrap();
+        install(&data, app, &exe, first).unwrap();
+        check_installed(&data, &exe).unwrap();
+        let recovery = data.join("pear-runtime/previous").join(BUNDLE_NAME);
+        let saved = recovery.join("Contents/MacOS/PearTube");
+        assert_eq!(fs::read(&saved).unwrap(), original);
+        let staged = staged_in(&data);
+        script_app(&staged, VERSION, "exit 0");
+        let second = record(&data, &Apply { version: VERSION.into(), app: staged, ..Apply::default() }).unwrap();
+        let parent = app.parent().unwrap();
+        let permissions = fs::metadata(parent).unwrap().permissions();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = finish_update(&data, &exe, second);
+        fs::set_permissions(parent, permissions).unwrap();
+        assert_eq!(failed.unwrap_err().step, "swap the bundles");
+        assert_eq!(exits(&store, 1), "101\n");
+        assert!(!store.exists());
+        check_installed(&data, &exe).unwrap();
+        assert_eq!(confirm(&data).unwrap(), None);
+        assert!(opening_store(&data, &exe).is_err());
+        assert_eq!(fs::read(saved).expect("recovery after restart"), original);
+        assert!(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(recovery).status().unwrap().success());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kept_update_relaunches_despite_cleanup_failure() {
+        let _serial = serial();
+        let dir = temp_dir("kept-cleanup");
+        let data = dir.join("data");
+        let store = dir.join("store");
+        let (exe, attempt) = restarting(&dir, &data, VERSION, &engine(&data, &store, false));
+        let protected = bundle_of(&exe).unwrap().join("Contents/protected");
+        fs::create_dir(&protected).unwrap();
+        fs::write(protected.join("file"), b"protected").unwrap();
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
+        let finished = finish_update(&data, &exe, attempt);
+        let moved = data.join("pear-runtime/previous").join(BUNDLE_NAME).join("Contents/protected");
+        fs::set_permissions(&moved, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(finished, Ok(Finished::Kept { .. })), "{finished:?}");
+        assert_eq!(exits(&store, 2), "0\n0\n");
+        assert_eq!(started(&dir, "update\nupdate\n"), "update\nupdate\n");
+        assert!(confirm(&data).unwrap().unwrap().kept);
+        assert!(!moved.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

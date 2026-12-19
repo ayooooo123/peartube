@@ -1,6 +1,7 @@
 package com.peartube.app.ui
 
 import android.app.Application
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.Role
@@ -48,6 +49,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNotNull
@@ -57,6 +59,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
@@ -270,10 +273,17 @@ class OldControlsReachTest {
     private fun release(model: AppModel) {
         fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
         model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
+        // A room save inside AtomicFile can outlive cancellation and race the next row's onboarding read.
+        val modelJob = (model.field("scope") as CoroutineScope).coroutineContext.job
+        modelJob.cancel()
         (model.worker.field("scope") as CoroutineScope).cancel()
         (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        // Children on Dispatchers.Main need the paused looper to finish cancellation.
+        rule.waitUntil {
+            if (!modelJob.isCompleted) shadowOf(Looper.getMainLooper()).idle()
+            modelJob.isCompleted
+        }
     }
 
     // ---- The table ----

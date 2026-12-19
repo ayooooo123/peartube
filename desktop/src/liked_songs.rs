@@ -323,7 +323,7 @@ fn finish_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     Some(item)
 }
 
-fn decode_collection(bytes: &[u8], mut migrated: impl FnMut(&str)) -> Vec<SavedSongRecord> {
+fn decode_collection(bytes: &[u8], mut migrated: impl FnMut(&str, &str)) -> Vec<SavedSongRecord> {
     let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
         return Vec::new();
     };
@@ -333,7 +333,7 @@ fn decode_collection(bytes: &[u8], mut migrated: impl FnMut(&str)) -> Vec<SavedS
         let old = std::mem::take(&mut item.id);
         item.id = liked_song_id(&old, &item);
         if old.starts_with("sig:") && old != item.id && !item.id.is_empty() && !item.title.trim().is_empty() {
-            migrated(&old);
+            migrated(&old, &item.id);
         }
         let Some(item) = finish_record(item) else { continue };
         if seen.insert(item.id.clone()) {
@@ -346,7 +346,7 @@ fn decode_collection(bytes: &[u8], mut migrated: impl FnMut(&str)) -> Vec<SavedS
 fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
     std::fs::read(path)
         .ok()
-        .map(|b| decode_collection(&b, |_| {}))
+        .map(|b| decode_collection(&b, |_, _| {}))
         .unwrap_or_default()
 }
 
@@ -524,14 +524,23 @@ impl LibraryWrites {
     pub fn load_likes(&mut self, import: &[SavedSongRecord]) -> Vec<SavedSongRecord> {
         let Some(path) = self.path.as_ref() else { return Vec::new() };
         let mut migrated = false;
+        let before = self.pending.len();
         let mut songs = std::fs::read(path.with_file_name("liked-songs.json"))
-            .map(|bytes| decode_collection(&bytes, |old| {
+            .map(|bytes| decode_collection(&bytes, |old, current| {
                 migrated = true;
-                // Persist retirement before rewriting the collection. A retry of
-                // an old put must not recreate its alias after an unlike.
-                self.enqueue(like_account_key(old), None);
+                // The old album signature might be another device's valid artist
+                // signature. Cancel only a stale local put for this same song.
+                // Only apply_liked_plan sees the remote value and can retire it.
+                self.pending.retain(|write| {
+                    write.key.strip_prefix("like:") != Some(old)
+                        || write.value.as_ref().and_then(SavedSongRecord::from_like_account_value)
+                            .is_none_or(|record| record.id != current)
+                });
             }))
             .unwrap_or_default();
+        if before != self.pending.len() {
+            self.persist();
+        }
         if migrated || !import.is_empty() {
             songs.retain(|r| !self.pending.iter().any(|w| w.value.is_none() && w.key.strip_prefix("like:") == Some(r.id.as_str())));
             let mut ids: HashSet<_> = songs.iter().map(|r| r.id.clone()).collect();
@@ -828,6 +837,33 @@ mod tests {
     }
 
     #[test]
+    fn album_signature_migration_preserves_an_independent_tagged_like() {
+        let path = writes_file("album-collision");
+        let root = path.parent().expect("library root");
+        let local = SavedSongRecord {
+            id: "sig:metallica|enter sandman".into(),
+            title: "Enter Sandman".into(),
+            album: "Metallica".into(),
+            entry_key: "untagged".into(),
+            ..Default::default()
+        };
+        let tagged = SavedSongRecord {
+            artist: "Metallica".into(),
+            entry_key: "tagged".into(),
+            ..local.clone()
+        };
+        save_collection_at(&root.join("liked-songs.json"), std::slice::from_ref(&local));
+        let mut writes = LibraryWrites::open_at(root, "aaaa").expect("upgrade");
+        writes.enqueue(like_account_key(&local.id), Some(local.to_like_account_value()));
+        let mut songs = writes.load_likes(&[]);
+        assert_eq!(songs[0].id, "key:untagged");
+        apply_liked_plan(&mut songs, &[tagged.to_like_account_value()], &[], &mut writes);
+        assert!(songs.iter().any(|r| r.id == tagged.id && r.entry_key == tagged.entry_key));
+        assert!(!writes.waits(&like_account_key(&tagged.id)));
+        assert_eq!(songs.len(), 2);
+    }
+
+    #[test]
     fn one_toggle_removes_the_pre_upgrade_like_after_restart() {
         let path = writes_file("upgrade");
         let root = path.parent().expect("library root");
@@ -847,6 +883,7 @@ mod tests {
             assert_eq!(songs[0].to_like_account_value()["id"], canonical);
             let mut account = std::collections::HashMap::from([(like_account_key(&saved.id), saved.to_like_account_value())]);
             library.enqueue(like_account_key(&canonical), Some(songs[0].to_like_account_value()));
+            apply_liked_plan(&mut songs, &[saved.to_like_account_value()], &[], &mut library);
             while let Some(write) = library.next() {
                 if let Some(value) = &write.value {
                     account.insert(write.key.clone(), value.clone());

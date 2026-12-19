@@ -5388,7 +5388,7 @@ function renderMusic (force) {
   const artists = view === 'artists' ? artistList(all) : []
   const songs = listenSaved ? all.map(heldAlbum) : all
   const tracks = albumTracksList(songs)
-  const likedPairs = likedTrackPairs(songs)
+  const likedPairs = likedTrackPairs(songs, listenSaved)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks

@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../src/http.js'
+import { createMetaMirror } from '../src/meta-mirror.js'
 import { parseMetaSpec } from '../src/node/meta-helpers.js'
 import { createAutoMirrorController, createRelayPersistence } from '../src/relay-helpers.js'
 
@@ -258,6 +259,40 @@ for (const c of SCANS) {
     )
     assert.deepEqual(savedFile(r.storage), c.file, 'saved channel')
     assert.equal(r.ctrl.status({ owner: true })?.state, c.state)
+  })
+}
+
+// Count actual fetches, including a fallback request within the record interrupted by a pause.
+for (const [name, pause, expected] of [
+  ['pause during a movie lookup prevents even the series fallback', true, 1],
+  ['failed writes spend the request budget', false, 25]
+]) {
+  test(`catalog mirror: ${name}`, async () => {
+    const stop = new AbortController()
+    let requests = 0
+    let writes = 0
+    const mirror = createMetaMirror({
+      metaKey: OLD,
+      signal: stop.signal,
+      node: {
+        search: async () => catalog(40).map((id) => ({ id })),
+        meta: {
+          getCard: async () => null,
+          putCard: async () => {
+            writes++
+            throw new Error('channel no longer writable')
+          }
+        }
+      },
+      fetchBytes: async () => {
+        requests++
+        if (pause) stop.abort()
+        return Buffer.from(pause ? '{}' : '{"meta":{"name":"Movie","videos":[]}}')
+      }
+    })
+    await mirror.mirrorNodeCatalog({ limit: 25 })
+    assert.equal(requests, expected, 'outside requests')
+    assert.equal(writes, pause ? 0 : expected, 'attempted writes')
   })
 }
 

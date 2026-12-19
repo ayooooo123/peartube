@@ -40,6 +40,11 @@ enum class PlaybackFailureKind {
     Unknown,
 }
 
+// A loopback URL can serve any provider. Use the provider on the entry
+// being opened, not another session's mutable playback state.
+internal val Entry.isBitTorrentStream: Boolean
+    get() = sourceKind == "external" && source.equals("bittorrent", ignoreCase = true)
+
 /** What a BitTorrent stream does before its first frame. */
 sealed class TorrentStartStep {
     /** Keep the player open and show [label]. */
@@ -58,10 +63,8 @@ private fun formatWaited(ms: Long): String {
 }
 
 /**
- * The player's read timeouts (10 s a read, 30 s of retries) are shorter than a phone can take to find
- * BitTorrent peers. A timeout before the first frame means the first piece is late, not that the
- * stream broke: reopening at once keeps a reader on the torrent, so the engine does not pause it and
- * drop the peers it found, and the screen keeps one "Finding peers" wait instead of a reconnect loop.
+ * A timeout opening the stream can precede the player's first body read. Keep one
+ * "Finding peers" deadline across reopens so they cannot restart the wait.
  */
 fun torrentStartStep(
     playerError: String?,

@@ -452,6 +452,7 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
     audio_mode: JString,
     frame_rate_mode: JString,
     prefer_fel_12bit: jboolean,
+    is_bittorrent: jboolean,
 ) -> jlong {
     let url: String = match env.get_string(&url) {
         Ok(url) => url.into(),
@@ -460,7 +461,10 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
             return 0;
         }
     };
-    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
+    let mut options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
+    if is_bittorrent != 0 {
+        options.first_byte_timeouts = Some(player::source::FirstByteTimeouts::BITTORRENT);
+    }
     let telemetry = Arc::new(PresentationTelemetry::new());
     let backend: Arc<dyn Backend> = Arc::new(ObservingBackend {
         inner: BACKEND.clone(),

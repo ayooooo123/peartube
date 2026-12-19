@@ -15,6 +15,25 @@ class StreamRecoveryTest {
     )
 
     @Test
+    fun onlyExternalBitTorrentGetsThePeerWaitEvenOnTheSameLoopbackRoute() {
+        val entry = Entry(
+            key = "ext-stream:test", id = "test", title = "Movie", size = 10,
+            sha256 = "", local = false, streamUrl = "http://127.0.0.1:8174/v1/external/stream/test",
+            sourceKind = "external", source = "BitTorrent",
+        )
+        // CI overlays this test on the old player too. Without the new policy
+        // all of these URLs still receive the same short timeout.
+        val policy = Class.forName("com.peartube.app.StreamRecoveryKt").methods
+            .firstOrNull { it.name == "isBitTorrentStream" }
+        fun waitsForPeers(item: Entry) = policy?.invoke(null, item) == true
+
+        assertTrue(waitsForPeers(entry))
+        assertFalse(waitsForPeers(entry.copy(source = "youtube")))
+        assertFalse(waitsForPeers(entry.copy(source = "")))
+        assertFalse(waitsForPeers(entry.copy(sourceKind = "local")))
+    }
+
+    @Test
     fun classifiesHttpDemuxAndFormatErrorsAccurately() {
         assertEquals(
             PlaybackFailureKind.Connection,

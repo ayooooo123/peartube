@@ -136,6 +136,7 @@ import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
 import com.peartube.app.TorrentStartStep
 import com.peartube.app.torrentStartStep
+import com.peartube.app.isBitTorrentStream
 import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
@@ -243,6 +244,7 @@ fun VideoSessionHost(
     var handle by remember { mutableLongStateOf(0L) }
     // A BitTorrent stream waits for its first piece across the player reopens torrentStartStep asks for, so the
     // clock and the "Finding peers" label belong to the stream, not to one player.
+    val isBitTorrent = liveEntry.isBitTorrentStream
     var torrentReopens by remember(playbackId, liveEntry.streamUrl) { mutableIntStateOf(0) }
     var torrentWaitStartMs by remember(playbackId, liveEntry.streamUrl) { mutableLongStateOf(0L) }
     var torrentWaitLabel by remember(playbackId, liveEntry.streamUrl) { mutableStateOf<String?>(null) }
@@ -281,7 +283,7 @@ fun VideoSessionHost(
         }
     }
 
-    DisposableEffect(playbackId, liveEntry.streamUrl, torrentReopens) {
+    DisposableEffect(playbackId, liveEntry.streamUrl, isBitTorrent, torrentReopens) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -310,6 +312,7 @@ fun VideoSessionHost(
                         "auto",
                         frameRateMode,
                         false,
+                        isBitTorrent = isBitTorrent,
                     )
                 }
             } catch (e: Exception) {
@@ -513,8 +516,6 @@ fun VideoSessionHost(
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
-        val extProvider = model.activeExternalPlayback.value?.provider.orEmpty()
-        val isBitTorrent = extProvider.equals("bittorrent", ignoreCase = true)
         // BitTorrent has its own start budget (torrentStartStep); this one is for every other source.
         val startTimeoutMs = if (liveEntry.sourceKind != "external") 90_000L else 35_000L
         val startTimeoutMsg = if (liveEntry.sourceKind == "external") {

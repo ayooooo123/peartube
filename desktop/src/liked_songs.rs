@@ -297,16 +297,7 @@ fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     item.title = item.title.trim().to_string();
     item.artist = item.artist.trim().to_string();
     item.album = item.album.trim().to_string();
-    // A record saved under an older id rule takes the current id of its fields.
-    let id = canonical_song_id_with_fallback(
-        &item.title,
-        &item.artist,
-        &item.entry_key,
-        &item.external_video_id,
-    );
-    if !id.is_empty() {
-        item.id = id;
-    }
+    item.id = liked_song_id(&item);
     if item.id.is_empty() || item.title.is_empty() {
         return None;
     }
@@ -391,18 +382,150 @@ pub fn toggle_liked(
     }
 }
 
+/// The id of a stored like (src/song-id.js likedSongId). A like keeps the id it was saved under: its record may lack
+/// an input the id came from, so the id is never computed again from less. Only an id of an older rule moves to the
+/// current one: an empty id, the web page's `song:` id, and a `sig:` id whose artist part is not the like's artist
+/// (this app once keyed artist-less likes by album).
+fn liked_song_id(item: &SavedSongRecord) -> String {
+    let id = item.id.trim();
+    let older = id.is_empty()
+        || id.starts_with("song:")
+        || (id.starts_with("sig:") && !id.starts_with(&format!("sig:{}|", fold(&item.artist))));
+    if !older {
+        return id.to_string();
+    }
+    let current = canonical_song_id_with_fallback(
+        &item.title,
+        &item.artist,
+        &item.entry_key,
+        &item.external_video_id,
+    );
+    if current.is_empty() { id.to_string() } else { current }
+}
+
 /// Account Sync key of one liked song.
 pub fn like_account_key(id: &str) -> String {
     format!("like:{id}")
 }
 
+/// One library account write: a put of `value`, or a delete when it is `None`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryWrite {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(skip)]
+    seq: u64,
+}
+
+/// The library's account writes (`like:<song id>`): one at a time, in the order they were made, each kept on disk
+/// until the account confirms it. An unlike stays a pending delete until then, so a merge that still finds the like
+/// on the account cannot bring it back ([`apply_liked_plan`]). A later write for the same key replaces the waiting
+/// one and goes out after the one in flight.
+#[derive(Debug, Default)]
+pub struct LibraryWrites {
+    path: Option<std::path::PathBuf>,
+    pending: Vec<LibraryWrite>,
+    in_flight: bool,
+    seq: u64,
+}
+
+impl LibraryWrites {
+    /// The writes still waiting in `path`, or none.
+    pub fn load_at(path: std::path::PathBuf) -> Self {
+        let pending: Vec<LibraryWrite> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut writes = Self {
+            path: Some(path),
+            ..Self::default()
+        };
+        for w in pending {
+            writes.enqueue(w.key, w.value);
+        }
+        writes
+    }
+
+    pub fn load() -> Self {
+        Self::load_at(DATA_DIR.join("library-writes.json"))
+    }
+
+    /// Whether a write of `key` waits for the account.
+    pub fn waits(&self, key: &str) -> bool {
+        self.pending.iter().any(|w| w.key == key)
+    }
+
+    /// Records a put of `value`, or a delete when it is `None`, of `key`.
+    pub fn enqueue(&mut self, key: String, value: Option<Value>) {
+        self.seq += 1;
+        let write = LibraryWrite {
+            key,
+            value,
+            seq: self.seq,
+        };
+        match self.pending.iter_mut().find(|w| w.key == write.key) {
+            Some(held) => *held = write,
+            None => self.pending.push(write),
+        }
+        self.persist();
+    }
+
+    /// The next write to send, unless one is out already. [`Self::finish`] reports how it went.
+    pub fn next(&mut self) -> Option<LibraryWrite> {
+        if self.in_flight {
+            return None;
+        }
+        let next = self.pending.first().cloned()?;
+        self.in_flight = true;
+        Some(next)
+    }
+
+    /// Ends the write `next` returned. One the account took leaves the queue, unless a later write of its key
+    /// replaced it; that one goes out next.
+    pub fn finish(&mut self, sent: &LibraryWrite, ok: bool) {
+        self.in_flight = false;
+        if ok {
+            self.pending.retain(|w| !(w.key == sent.key && w.seq == sent.seq));
+            self.persist();
+        }
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec(&self.pending)
+            && std::fs::write(&tmp, bytes).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 /// Applies an Account Sync Liked Songs plan. Returns whether `items` changed. A record the device holds keeps
-/// its sleeve colour and play count.
-pub fn apply_liked_plan(items: &mut Vec<SavedSongRecord>, put: &[Value], remove: &[String]) -> bool {
-    if put.is_empty() && remove.is_empty() {
+/// its sleeve colour and play count. A song whose own write still waits for the account keeps what this device
+/// last did to it, so a pending unlike never shows the song liked again.
+pub fn apply_liked_plan(
+    items: &mut Vec<SavedSongRecord>,
+    put: &[Value],
+    remove: &[String],
+    writes: &LibraryWrites,
+) -> bool {
+    let put: Vec<&Value> = put
+        .iter()
+        .filter(|v| !writes.waits(&like_account_key(v.get("id").and_then(Value::as_str).unwrap_or(""))))
+        .collect();
+    let drop: HashSet<&str> = remove
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !writes.waits(&like_account_key(id)))
+        .collect();
+    if put.is_empty() && drop.is_empty() {
         return false;
     }
-    let drop: HashSet<&str> = remove.iter().map(String::as_str).collect();
     items.retain(|r| !drop.contains(r.id.as_str()));
     for value in put {
         let Some(mut record) = SavedSongRecord::from_like_account_value(value) else {
@@ -463,6 +586,90 @@ mod tests {
     use super::*;
     use crate::worker::Entry;
 
+    /// The song id rule every client shares, read at run time from the checkout's spec/song-id-vectors.json.
+    fn song_id_vectors() -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../spec/song-id-vectors.json");
+        let text = std::fs::read_to_string(&path);
+        assert!(text.is_ok(), "spec/song-id-vectors.json holds the cases every client reads");
+        serde_json::from_str(&text.unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn writes_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("peartube-library-writes-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("library-writes.json")
+    }
+
+    const DAWN: &str = "like:sig:test band|dawn";
+    const DUSK: &str = "like:sig:test band|dusk";
+
+    #[test]
+    fn an_artistless_like_synced_without_its_video_id_keeps_its_id_after_a_reload() {
+        let stored = SavedSongRecord {
+            id: "vid:AbC_12-xyz9".into(),
+            title: "Dawn".into(),
+            entry_key: "k:dawn".into(),
+            ..SavedSongRecord::default()
+        };
+        let path = writes_file("reload").with_file_name("liked-songs.json");
+        save_collection_at(&path, &[stored]);
+        let ids: Vec<String> = load_collection_at(&path).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["vid:AbC_12-xyz9".to_string()]);
+    }
+
+    #[test]
+    fn an_unlike_whose_delete_failed_stays_unliked_across_a_reload_until_the_account_takes_it() {
+        let path = writes_file("failed-delete");
+        let mut first = LibraryWrites::load_at(path.clone());
+        first.enqueue(DAWN.into(), None);
+        let sent = first.next().expect("the delete goes out");
+        first.finish(&sent, false);
+
+        let mut reloaded = LibraryWrites::load_at(path);
+        assert!(reloaded.waits(DAWN));
+        let from_account = json!({ "id": "sig:test band|dawn", "title": "Dawn", "artist": "Test Band" });
+        let mut items = Vec::new();
+        apply_liked_plan(&mut items, &[from_account], &[], &reloaded);
+        assert!(items.is_empty(), "the account still holding the like does not bring it back");
+
+        let retry = reloaded.next().expect("the delete goes out again");
+        assert_eq!((retry.key.as_str(), retry.value.is_none()), (DAWN, true));
+        reloaded.finish(&retry, true);
+        assert!(!reloaded.waits(DAWN));
+        assert!(reloaded.next().is_none());
+    }
+
+    #[test]
+    fn two_unlikes_made_together_both_reach_the_account_when_the_first_delete_fails() {
+        let mut writes = LibraryWrites::load_at(writes_file("two-unlikes"));
+        writes.enqueue(DAWN.into(), None);
+        let first = writes.next().expect("the first delete goes out");
+        writes.enqueue(DUSK.into(), None);
+        assert!(writes.next().is_none(), "one write is out at a time");
+        writes.finish(&first, false);
+
+        let mut sent = Vec::new();
+        while let Some(w) = writes.next() {
+            sent.push(w.key.clone());
+            writes.finish(&w, true);
+        }
+        assert_eq!(sent, vec![DAWN.to_string(), DUSK.to_string()], "neither delete is lost");
+    }
+
+    #[test]
+    fn a_like_made_while_its_unlike_is_going_out_goes_out_after_it() {
+        let mut writes = LibraryWrites::load_at(writes_file("like-after-unlike"));
+        writes.enqueue(DAWN.into(), None);
+        let unlike = writes.next().expect("the delete goes out");
+        writes.enqueue(DAWN.into(), Some(json!({ "id": "sig:test band|dawn", "title": "Dawn" })));
+        writes.finish(&unlike, true);
+
+        let like = writes.next().expect("the like goes out after the delete");
+        assert_eq!((like.key.as_str(), like.value.is_some()), (DAWN, true));
+        writes.finish(&like, true);
+        assert!(writes.next().is_none());
+    }
+
     fn mk_track_row(key: &str, id: &str, title: &str, artist: &str, album: &str, local: bool, size: u64) -> TrackRow {
         TrackRow {
             entry: Entry {
@@ -489,7 +696,7 @@ mod tests {
 
     #[test]
     fn song_ids_match_the_shared_vectors() {
-        let vectors: Value = serde_json::from_str(include_str!("../../spec/song-id-vectors.json")).unwrap();
+        let vectors = song_id_vectors();
         for row in vectors["ids"].as_array().unwrap() {
             let s = |k: &str| row[k].as_str().unwrap();
             let id = canonical_song_id_with_fallback(s("title"), s("artist"), s("entryKey"), s("videoId"));
@@ -499,7 +706,7 @@ mod tests {
 
     #[test]
     fn likes_stored_under_an_older_id_rule_move_to_the_current_id() {
-        let vectors: Value = serde_json::from_str(include_str!("../../spec/song-id-vectors.json")).unwrap();
+        let vectors = song_id_vectors();
         for row in vectors["migrations"].as_array().unwrap() {
             let s = |k: &str| row["stored"][k].as_str().unwrap().to_string();
             let stored = SavedSongRecord {
@@ -626,7 +833,12 @@ mod tests {
         .expect("AccountMergePlan");
         let mut items = vec![held, unliked];
 
-        assert!(apply_liked_plan(&mut items, &plan.liked_songs.put, &plan.liked_songs.remove));
+        assert!(apply_liked_plan(
+            &mut items,
+            &plan.liked_songs.put,
+            &plan.liked_songs.remove,
+            &LibraryWrites::default()
+        ));
 
         let ids: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["sig:delete|orbit", "sig:delete|payback"]);

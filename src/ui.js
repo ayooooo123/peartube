@@ -3151,12 +3151,56 @@ function migrateLegacyLiked () {
 }
 // Liked Songs belong to the account: each like or unlike is one account record (like:<song id>), so every device
 // of the account shows the same hearts. The page keeps its own copy and merges the account's on each refresh.
-const likeRecord = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', likedAt: r.addedAt || 0 })
-function putLikedToAccount (r) {
-  return api('/v1/account/item', { method: 'PUT', body: { key: 'like:' + r.id, value: likeRecord(r) } })
+// A like keeps every input of its id (externalVideoId too), so the id it was saved under stays its id.
+const likeRecord = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '', likedAt: r.addedAt || 0 })
+const likedFromAccount = r => ({ id: r.id, addedAt: r.likedAt || 0, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', artUrl: r.artUrl || '', albumBrowseId: r.albumBrowseId || '', externalVideoId: r.externalVideoId || '' })
+// The page's account writes of likes, one at a time in the order they were made, each kept (across reloads too)
+// until the account confirms it. An unlike stays a pending delete until then, so a refresh that still finds the
+// like on the account cannot bring it back; a like made after it replaces it and goes out once the delete is done.
+const LIKE_WRITES_KEY = 'peartube.likedWrites.v1'
+const likeWrites = new Map() // song id -> { op: 'put', value } | { op: 'del' }
+try {
+  const raw = JSON.parse(localStorage.getItem(LIKE_WRITES_KEY) || '[]')
+  for (const w of Array.isArray(raw) ? raw : []) {
+    if (!w || typeof w.id !== 'string' || !w.id) continue
+    if (w.op === 'del') likeWrites.set(w.id, { op: 'del' })
+    else if (w.op === 'put' && w.value) likeWrites.set(w.id, { op: 'put', value: w.value })
+  }
+} catch (err) { /* ignore storage errors */ }
+function saveLikeWrites () {
+  try { localStorage.setItem(LIKE_WRITES_KEY, JSON.stringify([...likeWrites].map(([id, w]) => ({ id, ...w })))) } catch (err) { /* ignore storage errors */ }
 }
-function deleteLikedFromAccount (id) {
-  api('/v1/account/item?key=' + encodeURIComponent('like:' + id), { method: 'DELETE' }).catch(() => {})
+function writeLike (id, w) {
+  likeWrites.set(id, w)
+  saveLikeWrites()
+  drainLikeWrites()
+}
+let likeDraining = false
+let likeRetry = 0
+async function drainLikeWrites () {
+  if (likeDraining) return
+  likeDraining = true
+  try {
+    for (;;) {
+      const first = likeWrites.entries().next()
+      if (first.done) return
+      const [id, w] = first.value
+      try {
+        if (w.op === 'put') await api('/v1/account/item', { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
+        else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id), { method: 'DELETE' })
+      } catch (err) {
+        // No account yet, or the relay is away: the write waits and goes out again.
+        clearTimeout(likeRetry)
+        likeRetry = setTimeout(drainLikeWrites, 30000)
+        return
+      }
+      // A write made for this song while this one was out replaced it and goes out next.
+      if (likeWrites.get(id) === w) likeWrites.delete(id)
+      saveLikeWrites()
+    }
+  } finally {
+    likeDraining = false
+  }
 }
 let likedSyncAt = 0
 let likedSyncing = false
@@ -3165,17 +3209,20 @@ async function syncLikedWithAccount () {
   likedSyncing = true
   likedSyncAt = Date.now() + 5000
   try {
+    drainLikeWrites()
     const mine = [...likedMap.values()].filter(r => !legacyLiked.has(r.id))
     const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
     const plan = (await api('/v1/account/merge-plan', { body: { localSnapshot } })).likedSongs || {}
     let changed = false
-    for (const id of plan.remove || []) changed = likedMap.delete(id) || changed
+    // A song with a write still waiting keeps what this page last did to it.
+    for (const id of plan.remove || []) if (!likeWrites.has(id)) changed = likedMap.delete(id) || changed
     for (const r of plan.put || []) {
-      likedMap.set(r.id, { id: r.id, addedAt: r.likedAt || 0, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '' })
+      if (likeWrites.has(r.id)) continue
+      likedMap.set(r.id, likedFromAccount(r))
       changed = true
     }
     if (changed) { saveLiked(); syncLikedUi() }
-    for (const id of plan.upload || []) if (likedMap.has(id)) await putLikedToAccount(likedMap.get(id))
+    for (const id of plan.upload || []) if (likedMap.has(id) && !likeWrites.has(id)) writeLike(id, { op: 'put', value: likeRecord(likedMap.get(id)) })
   } catch (err) {
     // No account on this relay yet, or it refused a write: ask again in a minute, not on every refresh.
     likedSyncAt = Date.now() + 60000
@@ -3247,14 +3294,14 @@ function toggleLiked (e, t, btn) {
     likedMap.delete(id)
     saveLiked()
     syncLikedUi()
-    deleteLikedFromAccount(id)
+    writeLike(id, { op: 'del' })
     toast('Removed “' + name + '” from Liked Songs', {
       label: 'Undo',
       onclick: () => {
         likedMap.set(id, prev)
         saveLiked()
         syncLikedUi()
-        putLikedToAccount(prev).catch(() => {})
+        writeLike(id, { op: 'put', value: likeRecord(prev) })
         toast('Restored “' + name + '” to Liked Songs')
       }
     })
@@ -3272,7 +3319,7 @@ function toggleLiked (e, t, btn) {
   likedMap.set(id, liked)
   saveLiked()
   syncLikedUi()
-  putLikedToAccount(liked).catch(() => {})
+  writeLike(id, { op: 'put', value: likeRecord(liked) })
   if (btn && btn.isConnected) {
     btn.classList.remove('pop')
     void btn.offsetWidth

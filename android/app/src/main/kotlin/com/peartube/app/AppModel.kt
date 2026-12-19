@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1288,6 +1289,7 @@ class AppModel(private val app: Application) {
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
     val likedSongs = MutableStateFlow(likedSongsStore.load())
     private val favoriteArtistsStore = FavoriteArtistFileStore(File(dataDir, "favorite-artists.json"))
+    private val libraryWrites = LibraryAccountWrites(File(dataDir, "library-writes.json"), ::sendLibraryWrite)
     val favoriteArtists = MutableStateFlow(favoriteArtistsStore.load())
     val includeFollowedArtistsInLiked = MutableStateFlow(loadIncludeFollowedArtistsInLiked())
     private val recentSongsStore = SongCollectionFileStore(File(dataDir, "recent-songs.json"))
@@ -1597,9 +1599,9 @@ class AppModel(private val app: Application) {
         }
         val liked = updated.firstOrNull { it.id == record.id }
         if (nowLiked && liked != null) {
-            pushAccountPut(LibrarySyncReducer.likeKey(liked.id), liked.toLikeAccountJson())
+            writeLibraryItem(LibrarySyncReducer.likeKey(liked.id), liked.toLikeAccountJson())
         } else if (!nowLiked) {
-            pushAccountDelete(LibrarySyncReducer.likeKey(record.id))
+            writeLibraryItem(LibrarySyncReducer.likeKey(record.id), null)
         }
         return nowLiked
     }
@@ -1611,7 +1613,7 @@ class AppModel(private val app: Application) {
             likedSongsStore.save(updated)
         }
         updated.firstOrNull { it.id == record.id }?.let {
-            pushAccountPut(LibrarySyncReducer.likeKey(it.id), it.toLikeAccountJson())
+            writeLibraryItem(LibrarySyncReducer.likeKey(it.id), it.toLikeAccountJson())
         }
     }
 
@@ -1670,10 +1672,10 @@ class AppModel(private val app: Application) {
         }
         if (nowFavorited) {
             updated.firstOrNull { it.matches(record.browseId, record.name) }?.let {
-                pushAccountPut(LibrarySyncReducer.artistKey(it.accountId), it.toAccountJson())
+                writeLibraryItem(LibrarySyncReducer.artistKey(it.accountId), it.toAccountJson())
             }
         } else {
-            unfollowed.forEach { pushAccountDelete(LibrarySyncReducer.artistKey(it.accountId)) }
+            unfollowed.forEach { writeLibraryItem(LibrarySyncReducer.artistKey(it.accountId), null) }
         }
         if (nowFavorited && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
@@ -10556,32 +10558,64 @@ class AppModel(private val app: Application) {
     }
 
     private fun applyRemoteLibraryPlans(plan: AccountMergePlan) {
-        val liked = LibrarySyncReducer.applyLiked(likedSongs.value, plan.likedSongs)
+        val pending = libraryWrites.pendingKeys()
+        val likedPlan = LibrarySyncReducer.withoutPending(plan.likedSongs, "like:", pending)
+        val liked = LibrarySyncReducer.applyLiked(likedSongs.value, likedPlan)
         if (liked !== likedSongs.value) {
             likedSongs.value = liked
             scope.launch(Dispatchers.IO) { likedSongsStore.save(liked) }
         }
-        val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, plan.followedArtists)
+        val artistsPlan = LibrarySyncReducer.withoutPending(plan.followedArtists, "artist:", pending)
+        val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, artistsPlan)
         if (artists !== favoriteArtists.value) {
             favoriteArtists.value = artists
             scope.launch(Dispatchers.IO) { favoriteArtistsStore.save(artists) }
         }
     }
 
-    /** Writes the likes and follows only this device holds (made before they synced, or while a write failed). */
+    /** Writes the likes and follows only this device holds (made before they synced), and any write still waiting. */
     private fun uploadLocalLibraryItems(plan: AccountMergePlan) {
-        if (plan.likedSongs.upload.isNotEmpty()) {
-            val byId = likedSongs.value.associateBy { it.id }
-            plan.likedSongs.upload.forEach { id ->
-                byId[id]?.let { pushAccountPut(LibrarySyncReducer.likeKey(id), it.toLikeAccountJson()) }
+        val pending = libraryWrites.pendingKeys()
+        val likedById = likedSongs.value.associateBy { it.id }
+        plan.likedSongs.upload.forEach { id ->
+            val key = LibrarySyncReducer.likeKey(id)
+            if (key !in pending) likedById[id]?.let { libraryWrites.enqueue(key, it.toLikeAccountJson()) }
+        }
+        val artistsById = favoriteArtists.value.associateBy { it.accountId }
+        plan.followedArtists.upload.forEach { id ->
+            val key = LibrarySyncReducer.artistKey(id)
+            if (key !in pending) artistsById[id]?.let { libraryWrites.enqueue(key, it.toAccountJson()) }
+        }
+        flushLibraryWrites()
+    }
+
+    /**
+     * Each like, unlike, follow and unfollow is one account write. They go out one at a time through
+     * [libraryWrites], which keeps each until the account takes it, even while a merge runs.
+     */
+    private fun writeLibraryItem(key: String, value: JSONObject?) {
+        libraryWrites.enqueue(key, value)
+        flushLibraryWrites()
+    }
+
+    private fun flushLibraryWrites() {
+        scope.launch(Dispatchers.IO) {
+            if (!libraryWrites.flush()) {
+                // No account yet, or the worker is away: try again later; a merge also sends what waits.
+                delay(30_000)
+                libraryWrites.flush()
             }
         }
-        if (plan.followedArtists.upload.isNotEmpty()) {
-            val byId = favoriteArtists.value.associateBy { it.accountId }
-            plan.followedArtists.upload.forEach { id ->
-                byId[id]?.let { pushAccountPut(LibrarySyncReducer.artistKey(id), it.toAccountJson()) }
-            }
+    }
+
+    /** One library write; true once the account (or its queue for a locked vault) holds it. */
+    private fun sendLibraryWrite(key: String, value: JSONObject?): Boolean = runBlocking {
+        val res = if (value != null) worker.accountPut(key, value) else worker.accountDelete(key)
+        if (res.optBoolean("queued", false)) {
+            val count = res.optInt("pendingCount", -1)
+            if (count >= 0) vaultStatus.value = vaultStatus.value.copy(pendingCount = count)
         }
+        true
     }
 
     private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {

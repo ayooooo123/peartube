@@ -39,13 +39,22 @@ export function songId({ title = '', artist = '', videoId = '', entryKey = '' } 
   return t ? 'title:' + t : ''
 }
 
-// The id of a stored like under the current rule, so likes saved under an older rule move to it once.
+// The id of a stored like. A like keeps the id it was saved under: its record may lack an input the id came from
+// (an artist-less like synced without its video id), so the id is never computed again from less. Only an id of an
+// older rule moves to the current one: the web page's song:<artist>|<title>, and a sig: id whose artist part is not
+// the like's artist (the desktop app once keyed artist-less likes by album).
 export function likedSongId(stored) {
-  const id = songId({
+  const id = String(stored.id || '').trim()
+  const older =
+    !id ||
+    id.startsWith('song:') ||
+    (id.startsWith('sig:') && !id.startsWith('sig:' + fold(stored.artist) + '|'))
+  if (!older) return id
+  const current = songId({
     title: stored.title,
     artist: stored.artist,
     videoId: stored.externalVideoId,
     entryKey: stored.entryKey
   })
-  return id || String(stored.id || '')
+  return current || id
 }

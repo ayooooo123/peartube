@@ -40,6 +40,18 @@ fun canonicalSongId(
     return if (normTitle.isNotEmpty()) "title:$normTitle" else ""
 }
 
+/**
+ * The id of a stored like (src/song-id.js likedSongId). A like keeps the id it was saved under: its record may lack
+ * an input the id came from, so the id is never computed again from less. Only an id of an older rule moves to the
+ * current one: an empty id, the web page's song: id, and a sig: id whose artist part is not the like's artist.
+ */
+fun likedSongId(storedId: String, title: String, artist: String, entryKey: String, externalVideoId: String): String {
+    val id = storedId.trim()
+    val older = id.isEmpty() || id.startsWith("song:") || (id.startsWith("sig:") && !id.startsWith("sig:${fold(artist)}|"))
+    if (!older) return id
+    return canonicalSongId(title, artist, entryKey, externalVideoId).ifEmpty { id }
+}
+
 data class SavedSongRecord(
     val id: String,
     val title: String,
@@ -174,9 +186,7 @@ data class SavedSongRecord(
             val artist = json.optString("artist").trim()
             val entryKey = json.optString("entryKey").trim()
             val videoId = json.optString("externalVideoId").trim()
-            val rawId = json.optString("id").trim()
-            // A record saved under an older id rule takes the current id of its fields (spec/song-id-vectors.json).
-            val id = canonicalSongId(title, artist, entryKey, videoId).ifEmpty { rawId }
+            val id = likedSongId(json.optString("id"), title, artist, entryKey, videoId)
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
             val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }
@@ -559,6 +569,20 @@ object LibrarySyncReducer {
     fun likeKey(id: String): String = "like:$id"
 
     fun artistKey(id: String): String = "artist:$id"
+
+    /**
+     * [plan] without the items of [prefix] whose own write still waits for the account ([pending] keys): the device
+     * keeps what it last did to them, so a pending unlike never shows the song liked again.
+     */
+    fun withoutPending(plan: AccountLibrarySetPlan, prefix: String, pending: Set<String>): AccountLibrarySetPlan {
+        if (pending.isEmpty()) return plan
+        val waits = { id: String -> "$prefix$id" in pending }
+        return AccountLibrarySetPlan(
+            put = plan.put.filterNot { waits(it.optString("id")) },
+            remove = plan.remove.filterNot(waits),
+            upload = plan.upload.filterNot(waits),
+        )
+    }
 
     /** Returns [current] itself when the plan changes nothing. A record the device holds keeps its sleeve colour. */
     fun applyLiked(current: List<SavedSongRecord>, plan: AccountLibrarySetPlan): List<SavedSongRecord> {

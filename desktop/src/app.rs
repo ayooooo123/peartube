@@ -54,7 +54,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, apply_liked_plan, canonical_song_id, like_account_key, load_liked_songs,
+    LibraryWrites, SavedSongRecord, apply_liked_plan, canonical_song_id, like_account_key, load_liked_songs,
     load_recent_songs, record_recent, restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
@@ -467,6 +467,8 @@ pub struct PearTube {
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
     pub liked_songs: Vec<SavedSongRecord>,
+    /// Likes and unlikes waiting for the account, sent one at a time.
+    library_writes: LibraryWrites,
     pub recent_songs: Vec<SavedSongRecord>,
     pub liked_filter: Entity<InputState>,
     _liked_filter: Subscription,
@@ -1075,6 +1077,7 @@ impl PearTube {
             home_hero_index: 0,
             home_scope: HomeScope::All,
             liked_songs,
+            library_writes: LibraryWrites::load(),
             recent_songs,
             liked_filter: inputs.liked_filter,
             _liked_filter: inputs.liked_filter_sub,
@@ -2872,13 +2875,13 @@ impl PearTube {
         let (added, removed) = toggle_liked(&mut self.liked_songs, record);
         save_liked_songs(&self.liked_songs);
         if added {
-            if let Some(liked) = self.liked_songs.iter().find(|r| r.id == id) {
-                self.push_account_put(key, liked.to_like_account_value(), cx);
+            if let Some(value) = self.liked_songs.iter().find(|r| r.id == id).map(SavedSongRecord::to_like_account_value) {
+                self.write_library_item(key, Some(value), cx);
             }
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
         } else {
-            self.push_account_delete(key, cx);
+            self.write_library_item(key, None, cx);
             self.liked_undo = removed;
             self.liked_undo_dismiss_task = self.liked_undo.is_some().then(|| {
                 cx.spawn(async move |this, cx| {
@@ -2928,8 +2931,8 @@ impl PearTube {
         let id = record.id.clone();
         restore_liked(&mut self.liked_songs, record);
         save_liked_songs(&self.liked_songs);
-        if let Some(liked) = self.liked_songs.iter().find(|r| r.id == id) {
-            self.push_account_put(like_account_key(&id), liked.to_like_account_value(), cx);
+        if let Some(value) = self.liked_songs.iter().find(|r| r.id == id).map(SavedSongRecord::to_like_account_value) {
+            self.write_library_item(like_account_key(&id), Some(value), cx);
         }
         self.liked_undo = None;
         self.liked_undo_dismiss_task = None;
@@ -7183,6 +7186,7 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| {
                 this.account_syncing = false;
+                this.send_library_writes(cx);
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
@@ -7308,14 +7312,63 @@ impl PearTube {
     /// Applies likes and unlikes made on the account's other devices, then writes the likes only this device
     /// holds (made before Liked Songs synced, or while a write failed).
     fn apply_account_liked_plan(&mut self, plan: AccountLibrarySetPlan, cx: &mut Context<Self>) {
-        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove) {
+        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove, &self.library_writes) {
             save_liked_songs(&self.liked_songs);
         }
         for id in &plan.upload {
-            if let Some(liked) = self.liked_songs.iter().find(|r| &r.id == id) {
-                self.push_account_put(like_account_key(id), liked.to_like_account_value(), cx);
+            let key = like_account_key(id);
+            if self.library_writes.waits(&key) {
+                continue;
+            }
+            if let Some(value) = self.liked_songs.iter().find(|r| &r.id == id).map(SavedSongRecord::to_like_account_value) {
+                self.library_writes.enqueue(key, Some(value));
             }
         }
+        self.send_library_writes(cx);
+    }
+
+    /// Each like and unlike is one account write, sent through [`LibraryWrites`] one at a time and kept until the
+    /// account takes it.
+    fn write_library_item(&mut self, key: String, value: Option<Value>, cx: &mut Context<Self>) {
+        self.library_writes.enqueue(key, value);
+        self.send_library_writes(cx);
+    }
+
+    /// Sends the next waiting library write; each one the account takes sends the next. One it does not take goes
+    /// out again after a pause (and at each merge).
+    fn send_library_writes(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.is_onboarded() {
+            return;
+        }
+        let Some(write) = self.library_writes.next() else { return };
+        cx.spawn(async move |this, cx| {
+            let res = match worker() {
+                Ok(w) => match write.value.clone() {
+                    Some(value) => w.account_put(&write.key, value).await,
+                    None => w.account_delete(&write.key).await,
+                },
+                Err(e) => Err(e),
+            };
+            let ok = res.is_ok();
+            let _ = this.update(cx, |this, cx| {
+                this.library_writes.finish(&write, ok);
+                if let Ok(res) = &res
+                    && res.get("queued").and_then(Value::as_bool) == Some(true)
+                    && let Some(count) = res.get("pendingCount").and_then(Value::as_u64)
+                {
+                    this.vault.pending_count = count;
+                    cx.notify();
+                }
+                if ok {
+                    this.send_library_writes(cx);
+                }
+            });
+            if !ok {
+                cx.background_executor().timer(Duration::from_secs(30)).await;
+                let _ = this.update(cx, |this, cx| this.send_library_writes(cx));
+            }
+        })
+        .detach();
     }
 
     fn apply_account_meta_sources(&mut self, meta_sources: &[Value], cx: &mut Context<Self>) -> bool {

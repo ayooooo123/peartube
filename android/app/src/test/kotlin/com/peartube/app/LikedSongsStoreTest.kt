@@ -2,6 +2,11 @@ package com.peartube.app
 
 import java.io.File
 import java.lang.reflect.Method
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -58,6 +63,29 @@ class LikedSongsStoreTest {
 
         fun applyLiked(current: List<SavedSongRecord>, plan: Any): List<SavedSongRecord> =
             reducer("applyLiked", current, plan) as List<SavedSongRecord>
+
+        fun withoutPending(plan: Any, prefix: String, pending: Set<String>): Any {
+            val reducer = type("LibrarySyncReducer")
+            return method(reducer, "withoutPending", type("AccountLibrarySetPlan"), String::class.java, Set::class.java)
+                .invoke(reducer.getField("INSTANCE").get(null), plan, prefix, pending)
+        }
+
+        /** The device's queue of library account writes, kept in [file]. */
+        class Writes(private val target: Any) {
+            fun enqueue(key: String, value: JSONObject?) {
+                method(target.javaClass, "enqueue", String::class.java, JSONObject::class.java).invoke(target, key, value)
+            }
+
+            fun flush(): Boolean = method(target.javaClass, "flush").invoke(target) as Boolean
+
+            fun pending(): Set<String> = method(target.javaClass, "pendingKeys").invoke(target) as Set<String>
+        }
+
+        fun writes(file: File, send: (String, JSONObject?) -> Boolean): Writes =
+            Writes(
+                type("LibraryAccountWrites").getConstructor(File::class.java, Function2::class.java)
+                    .newInstance(file, send),
+            )
 
         fun applyArtists(current: List<FavoriteArtistRecord>, plan: Any): List<FavoriteArtistRecord> =
             reducer("applyArtists", current, plan) as List<FavoriteArtistRecord>
@@ -196,6 +224,103 @@ class LikedSongsStoreTest {
         assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
         assertEquals(50L, next[0].favoritedAtMs)
         assertEquals(listOf(song.id), next[0].songs.map { it.id })
+    }
+
+    private fun writesFile(): File = File.createTempFile("library-writes", ".json").apply {
+        delete()
+        deleteOnExit()
+    }
+
+    private val dawn = "like:sig:test band|dawn"
+    private val dusk = "like:sig:test band|dusk"
+
+    @Test
+    fun anArtistlessLikeSyncedWithoutItsVideoIdKeepsItsIdAfterAReload() {
+        val stored = JSONObject()
+            .put("id", "vid:AbC_12-xyz9")
+            .put("title", "Dawn")
+            .put("artist", "")
+            .put("entryKey", "k:dawn")
+            .put("externalVideoId", "")
+        val reloaded = SongCollectionReducer.decode(JSONObject().put("items", JSONArray().put(stored)).toString())
+        assertEquals(listOf("vid:AbC_12-xyz9"), reloaded.map { it.id })
+    }
+
+    @Test
+    fun anUnlikeWhoseDeleteFailedStaysUnlikedAcrossAReloadUntilTheAccountTakesIt() {
+        val file = writesFile()
+        val first = Library.writes(file) { _, _ -> error("relay unreachable") }
+        first.enqueue(dawn, null)
+        assertFalse(first.flush())
+
+        val sent = mutableListOf<String>()
+        val reloaded = Library.writes(file) { key, value ->
+            sent += (if (value == null) "del " else "put ") + key
+            true
+        }
+        assertEquals(setOf(dawn), reloaded.pending())
+        val fromAccount = JSONObject().put("id", "sig:test band|dawn").put("title", "Dawn").put("artist", "Test Band")
+        val plan = Library.withoutPending(Library.setPlan(listOf(fromAccount), emptyList()), "like:", reloaded.pending())
+        assertEquals(
+            "the account still holding the like does not bring it back",
+            emptyList<String>(),
+            Library.applyLiked(emptyList(), plan).map { it.id },
+        )
+        assertTrue(reloaded.flush())
+        assertEquals(listOf("del $dawn"), sent)
+        assertTrue(reloaded.pending().isEmpty())
+    }
+
+    @Test
+    fun twoUnlikesMadeTogetherBothReachTheAccountWhenTheFirstDeleteFails() {
+        val inFlight = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val sent = Collections.synchronizedList(mutableListOf<String>())
+        val writes = Library.writes(writesFile()) { key, _ ->
+            if (calls.getAndIncrement() == 0) {
+                inFlight.countDown()
+                assertTrue(release.await(10, TimeUnit.SECONDS))
+                false
+            } else {
+                sent += key
+                true
+            }
+        }
+        writes.enqueue(dawn, null)
+        val first = thread { writes.flush() }
+        assertTrue(inFlight.await(10, TimeUnit.SECONDS))
+        writes.enqueue(dusk, null)
+        val second = thread { writes.flush() }
+        release.countDown()
+        first.join(10_000)
+        second.join(10_000)
+        assertEquals("neither delete is lost", listOf(dawn, dusk), sent.toList())
+        assertTrue(writes.pending().isEmpty())
+    }
+
+    @Test
+    fun aLikeMadeWhileItsUnlikeIsGoingOutGoesOutAfterIt() {
+        val inFlight = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val sent = Collections.synchronizedList(mutableListOf<String>())
+        val writes = Library.writes(writesFile()) { key, value ->
+            if (value == null) {
+                inFlight.countDown()
+                assertTrue(release.await(10, TimeUnit.SECONDS))
+            }
+            sent += (if (value == null) "del " else "put ") + key
+            true
+        }
+        writes.enqueue(dawn, null)
+        val flushing = thread { writes.flush() }
+        assertTrue(inFlight.await(10, TimeUnit.SECONDS))
+        writes.enqueue(dawn, JSONObject().put("id", "sig:test band|dawn").put("title", "Dawn"))
+        release.countDown()
+        flushing.join(10_000)
+        assertTrue(writes.flush())
+        assertEquals(listOf("del $dawn", "put $dawn"), sent.toList())
+        assertTrue(writes.pending().isEmpty())
     }
 
     /** The song id rule every client shares, read from the checkout's spec/song-id-vectors.json. */

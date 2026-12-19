@@ -4,14 +4,18 @@
 // as one line of JSON to Bare.IPC. An uncaught error would abort the whole app, so
 // every error is reported as an event instead. When the app ends Bare.IPC, the
 // updater closes its swarm and store and ends Bare.IPC in turn, so the worklet exits.
-import { startUpdater } from './updater-core.js'
+import { codeOf, startUpdater } from './updater-core.js'
 
 function send(event) {
   Bare.IPC.write(JSON.stringify(event) + '\n')
 }
 
 function fail(err) {
-  send({ event: 'error', message: err instanceof Error ? err.message : String(err) })
+  send({
+    event: 'error',
+    code: codeOf(err),
+    message: err instanceof Error ? err.message : String(err)
+  })
 }
 
 Bare.on('uncaughtException', fail)

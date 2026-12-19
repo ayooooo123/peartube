@@ -16,7 +16,7 @@ import { arch, platform } from 'which-runtime'
  *   { event: 'updating-progress', bytes } bytes of the new bundle downloaded so far
  *   { event: 'updated', version, app }    `app` is the new bundle, staged to swap in
  *   { event: 'minver-required', minver }  this version is too old to update in place
- *   { event: 'error', message }
+ *   { event: 'error', code, message }  `code` is the error's code, if it has one
  * The updater keeps its own Corestore at `store`, joins a client-only swarm, and stages
  * bundles under <dir>/pear-runtime. If it cannot start, it closes what it opened and throws.
  * @param {object} opts
@@ -35,8 +35,11 @@ export async function startUpdater(
   emit
 ) {
   const store = new Corestore(storage)
+  // The updater's own session of the store: closing it cancels the updater's reads.
+  const session = store.session()
   let updater = null
   let swarm = null
+  let closing = null
   try {
     updater = new PearRuntimeUpdater({
       dir,
@@ -44,10 +47,13 @@ export async function startUpdater(
       version,
       app,
       name,
-      store,
+      store: session,
       skipUpdate: rejected ? () => skips(updater.drive, rejected, emit) : null
     })
-    updater.on('error', (err) => emit({ event: 'error', message: err.message }))
+    // Reads that a close cancels fail: that is no error.
+    updater.on('error', (err) => {
+      if (closing === null) emit({ event: 'error', code: codeOf(err), message: err.message })
+    })
     updater.on('update-scheduled', (delay) => emit({ event: 'update-scheduled', delay }))
     updater.on('updating-progress', (stats) =>
       emit({ event: 'updating-progress', bytes: stats.download.bytes })
@@ -68,24 +74,32 @@ export async function startUpdater(
     swarm.on('connection', (connection) => store.replicate(connection))
     swarm.join(updater.drive.discoveryKey, { client: true, server: false })
   } catch (err) {
-    await close(swarm, updater, store)
+    closing = close(swarm, updater, session, store)
+    await closing
     throw err
   }
   return {
-    close: () => close(swarm, updater, store)
+    close() {
+      closing ??= close(swarm, updater, session, store)
+      return closing
+    }
   }
 }
 
-// The updater first: its close waits for the update in progress, which needs the swarm's
-// peers to finish. Closing its checkout (a public field, not in the README) aborts that
-// download instead, so a quit does not wait for a whole bundle.
-async function close(swarm, updater, store) {
-  if (updater !== null) {
-    if (updater.checkout !== null) await updater.checkout.close()
-    await updater.close()
-  }
+// The updater's close waits for the update in progress, whose reads (metadata or bundle)
+// wait for blocks that may never come. Closing its store session cancels those reads, so
+// the update fails at once and the updater closes; then the swarm and the store.
+async function close(swarm, updater, session, store) {
+  const closingUpdater = updater === null ? null : updater.close()
+  await session.close()
+  if (closingUpdater !== null) await closingUpdater
   if (swarm !== null) await swarm.destroy()
   await store.close()
+}
+
+/** @returns {string | undefined} the error's code, when it is a string */
+export function codeOf(err) {
+  return typeof err?.code === 'string' ? err.code : undefined
 }
 
 // pear-runtime-updater asks before each check whether to skip it, without naming the

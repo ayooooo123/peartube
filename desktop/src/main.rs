@@ -129,9 +129,16 @@ fn main() {
         theme::apply(cx);
         play::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        // Every quit ends here: Cmd-Q, the menu, the last window, the Dock and logout
+        // (applicationWillTerminate). The updater closes before the callback returns: GPUI
+        // gives quit futures only 200 ms.
+        cx.on_app_quit(|_| {
+            peartube::update::stop();
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &Quit, cx| {
             peartube::worker::lock_vault_if_running();
-            peartube::update::stop();
             cx.quit();
         });
         cx.set_menus([Menu { name: "PearTube".into(), items: vec![MenuItem::action("Quit PearTube", Quit)], disabled: false }]);
@@ -162,7 +169,6 @@ fn main() {
                     let _ = win.update(cx, |_, window, _| window.remove_window());
                 }
                 peartube::worker::lock_vault_if_running();
-                peartube::update::stop();
                 cx.quit();
             }
         })

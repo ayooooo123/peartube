@@ -131,8 +131,42 @@ pub enum Event {
     Updated { version: String, app: PathBuf },
     /// This version is older than the drive's minimum: it cannot update in place.
     MinverRequired { minver: String },
-    /// The updater failed; it tries again with the next version.
-    Error { message: String },
+    /// The updater failed; it tries again with the next version. `code` names the kind of
+    /// failure (`ENOTDIR`, `SESSION_CLOSED`, ...); `message` may hold paths and peer data.
+    Error {
+        #[serde(default)]
+        code: Option<String>,
+        message: String,
+    },
+}
+
+impl Event {
+    /// The event as one line of update.log: its name and its numbers, versions and error code
+    /// when they are well formed, never a path or a message.
+    pub fn log_line(&self) -> String {
+        match self {
+            Event::UpdateScheduled { delay } => format!("update-scheduled delay={delay}ms"),
+            Event::Skipped { version } => format!("skipped version={}", safe_version(version)),
+            Event::UpdatingProgress { bytes } => format!("updating-progress bytes={bytes}"),
+            Event::Updated { version, .. } => format!("updated version={}", safe_version(version)),
+            Event::MinverRequired { minver } => format!("minver-required minver={}", safe_version(minver)),
+            Event::Error { code, .. } => {
+                let code = code.as_deref().filter(|code| {
+                    (1..=40).contains(&code.len())
+                        && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                });
+                format!("error code={}", code.unwrap_or("UNKNOWN"))
+            }
+        }
+    }
+}
+
+/// `version` if it looks like a semver version, else a placeholder.
+fn safe_version(version: &str) -> &str {
+    let well_formed = (1..=64).contains(&version.len())
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b));
+    if well_formed { version } else { "INVALID" }
 }
 
 /// Reads one line from the updater. A bundle staged anywhere but under `next`
@@ -141,10 +175,14 @@ pub enum Event {
 fn parse_event(line: &str, next: &Path) -> Event {
     match serde_json::from_str::<Event>(line) {
         Ok(Event::Updated { version, app }) if !is_inside(&app, next) => Event::Error {
+            code: Some("STAGED_OUTSIDE_NEXT".into()),
             message: format!("the updater staged {version} outside {}: {}", next.display(), app.display()),
         },
         Ok(event) => event,
-        Err(err) => Event::Error { message: format!("unreadable updater event {line:?}: {err}") },
+        Err(err) => Event::Error {
+            code: Some("UNREADABLE_EVENT".into()),
+            message: format!("unreadable updater event {line:?}: {err}"),
+        },
     }
 }
 
@@ -213,10 +251,13 @@ impl Drop for Updater {
 /// The updater [`start`] started, until [`stop`]; once stopped, [`start`] starts none.
 struct Running {
     stopped: bool,
+    /// A [`start`] is spawning the worklet: [`stop`] waits for it.
+    starting: bool,
     updater: Option<Updater>,
 }
 
-static RUNNING: Mutex<Running> = Mutex::new(Running { stopped: false, updater: None });
+static RUNNING: Mutex<Running> = Mutex::new(Running { stopped: false, starting: false, updater: None });
+static STARTED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn running() -> std::sync::MutexGuard<'static, Running> {
     RUNNING.lock().unwrap_or_else(|err| err.into_inner())
@@ -230,20 +271,25 @@ pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
     Ok(match plan(UPGRADE_LINK, &exe, data_dir, store_dir) {
         Plan::Off => Status::Off,
         Plan::MoveToApplications => Status::MoveToApplications,
-        Plan::Run(_) if running().stopped => Status::Off,
         Plan::Run(config) => {
-            let (updater, events) = spawn(&config)?;
-            let mut running = running();
-            if running.stopped {
-                // The app quit while the worklet started: close it, outside the lock.
-                drop(running);
-                drop(updater);
-                return Ok(Status::Off);
+            {
+                let mut running = running();
+                if running.stopped {
+                    return Ok(Status::Off);
+                }
+                running.starting = true;
             }
+            let spawned = spawn(&config);
+            let mut running = running();
+            running.starting = false;
+            STARTED.notify_all();
+            let (updater, events) = spawned?;
+            // A quit while the worklet started waits for this, then closes it.
+            let stopped = running.stopped;
             let previous = running.updater.replace(updater);
             drop(running);
             drop(previous);
-            Status::Running { events }
+            if stopped { Status::Off } else { Status::Running { events } }
         }
     })
 }
@@ -255,11 +301,14 @@ pub fn start(_data_dir: &Path, _store_dir: &Path) -> io::Result<Status> {
 }
 
 /// Closes the running updater, if any, as the app quits: see [`Updater::close`].
-/// An updater still starting closes once it has started.
+/// An updater still starting is waited for, then closed.
 pub fn stop() {
     let updater = {
         let mut running = running();
         running.stopped = true;
+        let (mut running, _) = STARTED
+            .wait_timeout_while(running, std::time::Duration::from_secs(5), |running| running.starting)
+            .unwrap_or_else(|err| err.into_inner());
         running.updater.take()
     };
     drop(updater);
@@ -296,7 +345,10 @@ pub fn spawn(config: &Config) -> io::Result<(Updater, mpsc::UnboundedReceiver<Ev
         for line in io::BufReader::new(&*reader).lines() {
             let event = match line {
                 Ok(line) => parse_event(&line, &next),
-                Err(err) => Event::Error { message: format!("unreadable updater output: {err}") },
+                Err(err) => Event::Error {
+                    code: Some("UNREADABLE_OUTPUT".into()),
+                    message: format!("unreadable updater output: {err}"),
+                },
             };
             if tx.unbounded_send(event).is_err() {
                 break;
@@ -410,6 +462,34 @@ mod tests {
         }
         assert!(matches!(parse_event("{\"event\":\"updated\"}", next), Event::Error { .. }));
     }
+
+    #[cfg(feature = "updater")]
+    #[test]
+    fn the_update_log_holds_no_paths_or_messages() {
+        const SENTINEL: &str = "private-sentinel-7f3a";
+        let next = Path::new("/Users/private-sentinel-7f3a/Library/pear-runtime/next");
+        let staged = next.join("7.0/by-arch/darwin-arm64/app/PearTube.app");
+        let lines = [
+            r#"{"event":"updated","version":"0.5.1","app":"/Users/private-sentinel-7f3a/Applications/PearTube.app"}"#.to_owned(),
+            serde_json::json!({ "event": "updated", "version": "0.5.1", "app": staged }).to_string(),
+            r#"{"event":"updated","version":"private-sentinel-7f3a","app":"/x"}"#.to_owned(),
+            r#"{"event":"skipped","version":"0.5.1 /Users/private-sentinel-7f3a"}"#.to_owned(),
+            r#"{"event":"minver-required","minver":"private-sentinel-7f3a"}"#.to_owned(),
+            r#"{"event":"error","code":"ENOTDIR","message":"ENOTDIR: /Users/private-sentinel-7f3a/x"}"#.to_owned(),
+            r#"{"event":"error","code":"private-sentinel-7f3a","message":"x"}"#.to_owned(),
+            r#"{"event":"error","message":"private-sentinel-7f3a"}"#.to_owned(),
+            r#"{"event":"private-sentinel-7f3a"}"#.to_owned(),
+            "not json private-sentinel-7f3a".to_owned(),
+        ];
+        let logged: Vec<String> = lines.iter().map(|line| parse_event(line, next).log_line()).collect();
+        for (line, log) in lines.iter().zip(&logged) {
+            assert!(!log.contains(SENTINEL) && !log.contains('/'), "{line} logged as {log}");
+        }
+        assert_eq!(logged[0], "error code=STAGED_OUTSIDE_NEXT");
+        assert_eq!(logged[1], "updated version=0.5.1");
+        assert_eq!(logged[5], "error code=ENOTDIR");
+        assert_eq!(logged[9], "error code=UNREADABLE_EVENT");
+    }
 }
 
 /// worklet/updater.js in its worklet, as the app runs it.
@@ -497,7 +577,7 @@ mod worklet_tests {
         let (version, app) = loop {
             match events.recv_timeout(Duration::from_secs(60)).expect("the update within a minute") {
                 Event::Updated { version, app } => break (version, app),
-                Event::Error { message } => panic!("the updater failed: {message}"),
+                Event::Error { message, .. } => panic!("the updater failed: {message}"),
                 _ => {}
             }
         };

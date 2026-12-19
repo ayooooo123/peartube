@@ -9919,20 +9919,21 @@ async fn follow_updates(_this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
             return;
         }
         Err(err) => {
-            log_update(data_dir, &format!("the updater did not start: {err}"));
+            // The error's kind only: its text may hold paths.
+            log_update(data_dir, &format!("the updater did not start: {:?}", err.kind()));
             return;
         }
     };
     while let Some(event) = events.next().await {
         if !matches!(event, update::Event::UpdatingProgress { .. }) {
-            log_update(data_dir, &format!("{event:?}"));
+            log_update(data_dir, &event.log_line());
         }
     }
 }
 
 fn log_update(data_dir: &Path, line: &str) {
     if let Err(err) = update::log(data_dir, line) {
-        eprintln!("peartube: update.log: {err}; {line}");
+        eprintln!("peartube: update.log: {:?}; {line}", err.kind());
     }
 }
 

@@ -7373,15 +7373,7 @@ impl PearTube {
         if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove, &mut self.library_writes) {
             self.library_writes.save_likes(&self.liked_songs);
         }
-        for id in &plan.upload {
-            let key = like_account_key(id);
-            if self.library_writes.waits(&key) {
-                continue;
-            }
-            if let Some(value) = self.liked_songs.iter().find(|r| &r.id == id).map(SavedSongRecord::to_like_account_value) {
-                self.library_writes.enqueue(key, Some(value));
-            }
-        }
+        self.library_writes.enqueue_import(&self.liked_songs, &plan.upload);
         self.send_library_writes(cx);
     }
 

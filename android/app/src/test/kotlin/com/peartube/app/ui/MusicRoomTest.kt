@@ -39,6 +39,8 @@ import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ThreadContextElement
@@ -501,9 +503,21 @@ class MusicRoomTest {
         val song = YtmSongItem(videoId = "externalso1", title = "Received Track", artist = name)
         val page = YtmArtistPage(id, name, artUrl = "https://example.org/cover.jpg", topSongs = listOf(song))
         val previous = pages.put(id, System.currentTimeMillis() to page)
+        val scope = AppModel::class.java.getDeclaredField("scope").apply { isAccessible = true }
+        val original = scope.get(model) as CoroutineScope
+        val release = CountDownLatch(1)
+        val gate = object : ThreadContextElement<Unit> {
+            override val key = object : CoroutineContext.Key<ThreadContextElement<Unit>> {}
+            override fun updateThreadContext(context: CoroutineContext) {
+                // Hold even a cache hit before the lookup can return to Main.
+                if (context[ContinuationInterceptor] === Dispatchers.IO) release.await(10, TimeUnit.SECONDS)
+            }
+            override fun restoreThreadContext(context: CoroutineContext, oldState: Unit) = Unit
+        }
         try {
-            // Hold the IO result by keeping the main looper paused until the removal plan is ready.
+            scope.set(model, CoroutineScope(original.coroutineContext + gate))
             model.receiveExternalFollow(id, name)
+            scope.set(model, original)
             fun field(key: String) = model.javaClass.getDeclaredField(key).apply { isAccessible = true }.get(model)
             val hydration = field("artistHydration") as Job
             assertTrue(hydration.isActive)
@@ -518,6 +532,7 @@ class MusicRoomTest {
                     .apply { isAccessible = true }.invoke(model, removal)
             }
             if (removeFirst) remove()
+            release.countDown()
             rule.waitUntil(5_000) {
                 org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
                 hydration.isCompleted
@@ -531,6 +546,8 @@ class MusicRoomTest {
             val queue = field("libraryWrites")!!
             assertEquals(emptySet<String>(), queue.javaClass.getMethod("pendingKeys").invoke(queue))
         } finally {
+            scope.set(model, original)
+            release.countDown()
             if (previous == null) pages.remove(id) else pages[id] = previous
         }
     }

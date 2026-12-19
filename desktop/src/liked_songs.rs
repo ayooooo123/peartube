@@ -445,6 +445,8 @@ pub struct LibraryWrites {
     in_flight: bool,
     retrying: bool,
     seq: u64,
+    #[cfg(test)]
+    persists: std::cell::Cell<usize>,
 }
 
 impl LibraryWrites {
@@ -576,6 +578,33 @@ impl LibraryWrites {
         self.persist();
     }
 
+    /// Queue the device-only likes together, without replacing an outstanding local edit.
+    pub fn enqueue_import(&mut self, songs: &[SavedSongRecord], upload: &[String]) {
+        if upload.is_empty() {
+            return;
+        }
+        let mut available: std::collections::HashMap<_, _> = songs.iter().map(|song| (song.id.as_str(), song)).collect();
+        for write in &self.pending {
+            if let Some(id) = write.key.strip_prefix("like:") {
+                available.remove(id);
+            }
+        }
+        let before = self.seq;
+        for id in upload {
+            if let Some(song) = available.remove(id.as_str()) {
+                self.seq += 1;
+                self.pending.push(LibraryWrite {
+                    key: like_account_key(id),
+                    value: Some(song.to_like_account_value()),
+                    seq: self.seq,
+                });
+            }
+        }
+        if self.seq != before {
+            self.persist();
+        }
+    }
+
     /// The next write to send, unless one is out already. [`Self::finish`] reports how it went.
     pub fn next(&mut self) -> Option<LibraryWrite> {
         if self.in_flight {
@@ -611,6 +640,8 @@ impl LibraryWrites {
 
     fn persist(&self) {
         let Some(path) = &self.path else { return };
+        #[cfg(test)]
+        self.persists.set(self.persists.get() + 1);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -834,6 +865,32 @@ mod tests {
         let restored = LibraryWrites::open_at(root, "aaaa").expect("return");
         assert!(!restored.waits(DAWN));
         assert!(restored.waits("like:key:0"));
+    }
+
+    #[test]
+    fn import_persists_one_snapshot_and_preserves_a_pending_unlike() {
+        let path = writes_file("batch");
+        let mut writes = LibraryWrites::load_at(path.clone());
+        writes.enqueue(DAWN.into(), None);
+        let before = writes.persists.get();
+        let songs: Vec<_> = ["dawn", "dusk", "night"].into_iter().map(|title| SavedSongRecord {
+            id: format!("sig:test band|{title}"),
+            title: title.into(),
+            ..Default::default()
+        }).collect();
+        let upload: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
+        writes.enqueue_import(&songs, &upload);
+        assert_eq!(writes.persists.get(), before + 1);
+        let restored = LibraryWrites::load_at(path);
+        assert_eq!(restored.pending.len(), 3);
+        assert_eq!(restored.pending[0].key, DAWN);
+        assert!(restored.pending[0].value.is_none());
+        for (write, song) in restored.pending[1..].iter().zip(&songs[1..]) {
+            assert_eq!(write.key, like_account_key(&song.id));
+            assert_eq!(write.value, Some(song.to_like_account_value()));
+        }
+        writes.enqueue_import(&songs, &upload);
+        assert_eq!(writes.persists.get(), before + 1);
     }
 
     #[test]

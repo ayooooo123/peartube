@@ -109,7 +109,7 @@ async function replicaBackfilling(
   )
   const backStart = backEntry.blob.blockOffset
   const backEnd = backStart + backEntry.blob.blockLength
-  await (await seeder.blobCore(backEntry.blobs)).clear(backStart + 4, backStart + 8)
+  await (await seeder.blobCore(backEntry.blobs)).clear(backStart + 4, backStart + 32)
 
   const { node: replica, storage } = await open('replica', { tracker: seeder.status().tracker })
   await until(
@@ -248,6 +248,17 @@ test(
     assert.ok(storedAfterOn > 0, 'backfill resumes once switched on again')
   }
 )
+
+test('short playback releases unused pacing credit at 2 Mbps', { timeout: 90_000 }, async (t) => {
+  const rig = await replicaBackfilling(t, { replicateMbps: 2 })
+  const started = rig.windows[0].at
+  await (await fetch(rig.url)).arrayBuffer()
+  await until(() => rig.info().waitingForViewers && !rig.requesting(), 5000, 'viewer pause')
+  // Only four 512 KiB blocks transferred: about 8.4 s of bandwidth, not two 67 s windows.
+  const resumed = await until(() => rig.windows[1], 15_000, 'capped resume').catch(() => null)
+  assert.ok(resumed, 'backfill resumes without paying for cancelled windows')
+  assert.ok(resumed.at - started >= 8000, 'the four transferred blocks still count')
+})
 
 // Before, only the request's start counted: 6 s into one long response, backfill resumed under the playing film.
 test(

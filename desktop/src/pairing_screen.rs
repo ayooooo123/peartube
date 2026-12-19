@@ -1169,7 +1169,7 @@ impl PearTube {
             )
     }
 
-    /// Global modal prompt when linking a device that already has 1+ locally published items.
+    /// Confirm before importing published items or personal likes into another channel.
     pub fn render_migration_modal(
         &self,
         mig: &PendingLocalMigration,
@@ -1247,7 +1247,7 @@ impl PearTube {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("Keeps your local uploads accessible alongside the linked channel and merges followed channels, watch progress, Discover creators, and Soulseek settings into Account Sync."),
+                                    .child("Imports Liked Songs, followed channels, watch progress, Discover creators, and Soulseek settings into Account Sync. Local uploads stay accessible."),
                             )
                             .child(
                                 Button::new("migration-replace")
@@ -1262,7 +1262,7 @@ impl PearTube {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("Switches cleanly to the linked account without merging local uploads."),
+                                    .child("Switches accounts without importing local uploads or Liked Songs. Your likes stay with the previous channel."),
                             ),
                     ),
             )

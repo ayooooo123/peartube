@@ -611,7 +611,7 @@ fun LocalMigrationDialog(
                     lineHeight = 20.sp,
                 )
                 Text(
-                    text = "You can import your local items and personal library state into the linked account, or replace the local channel cleanly.",
+                    text = "Import copies your local items, liked songs and followed artists into the linked account. Replace keeps your likes and follows with the previous channel.",
                     color = Dim,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,

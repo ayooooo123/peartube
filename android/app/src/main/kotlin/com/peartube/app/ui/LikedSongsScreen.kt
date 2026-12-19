@@ -261,7 +261,8 @@ fun LikedSongsContent(
     var facet by rememberSaveable { mutableStateOf(LikedFacet.All) }
     var selectedArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var sortMenu by remember { mutableStateOf(false) }
-    var undoRemoved by remember { mutableStateOf<SavedSongRecord?>(null) }
+    val status by model.status.collectAsState()
+    var undoRemoved by remember(status?.channel) { mutableStateOf<SavedSongRecord?>(null) }
 
     val individuallyLikedIds = remember(likedSongs) {
         likedSongs.map { it.id }.toHashSet()

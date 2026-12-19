@@ -348,14 +348,6 @@ fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
     }
 }
 
-pub fn load_liked_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("liked-songs.json"))
-}
-
-pub fn save_liked_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("liked-songs.json"), items);
-}
-
 pub fn load_recent_songs() -> Vec<SavedSongRecord> {
     load_collection_at(&DATA_DIR.join("recent-songs.json"))
 }
@@ -424,6 +416,7 @@ pub struct LibraryWrite {
 /// one and goes out after the one in flight.
 #[derive(Debug, Default)]
 pub struct LibraryWrites {
+    channel: String,
     path: Option<std::path::PathBuf>,
     pending: Vec<LibraryWrite>,
     in_flight: bool,
@@ -446,8 +439,79 @@ impl LibraryWrites {
         }
     }
 
-    pub fn load() -> Self {
-        Self::load_at(DATA_DIR.join("library-writes.json"))
+    // Bind pre-account files once, before a link can replace the active worker. Never move a
+    // queue into another channel: even an explicit import copies only the current likes.
+    fn open_at(root: &Path, channel: &str) -> std::io::Result<Self> {
+        if channel.is_empty() || !channel.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(std::io::Error::other("invalid library channel"));
+        }
+        let channel = channel.to_ascii_lowercase();
+        let marker = root.join("library-owner");
+        match std::fs::OpenOptions::new().create_new(true).write(true).open(&marker) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(channel.as_bytes())?;
+                file.sync_all()?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let dir = if std::fs::read_to_string(marker)? == channel {
+            root.to_path_buf()
+        } else {
+            root.join("libraries").join(&channel)
+        };
+        let mut writes = Self::load_at(dir.join("library-writes.json"));
+        writes.channel = channel;
+        Ok(writes)
+    }
+
+    pub fn reserve_previous(channel: Option<&str>) -> std::io::Result<()> {
+        if let Some(channel) = channel {
+            Self::open(channel)?;
+        } else {
+            // With no verified prior identity, leave legacy files unclaimed rather than
+            // assigning them to the replacement on its first start.
+            match std::fs::File::create_new(DATA_DIR.join("library-owner")) {
+                Ok(file) => file.sync_all()?,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn open(channel: &str) -> std::io::Result<Self> {
+        Self::open_at(&DATA_DIR, channel)
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn load_likes(&self, import: &[SavedSongRecord]) -> Vec<SavedSongRecord> {
+        let Some(path) = self.path.as_ref() else { return Vec::new() };
+        let mut songs = load_collection_at(&path.with_file_name("liked-songs.json"));
+        if !import.is_empty() {
+            let mut ids: HashSet<_> = songs.iter().map(|r| r.id.clone()).collect();
+            songs.extend(import.iter().filter(|r| ids.insert(r.id.clone()) && !self.waits(&like_account_key(&r.id))).cloned());
+            self.save_likes(&songs);
+        }
+        songs
+    }
+
+    pub fn save_likes(&self, items: &[SavedSongRecord]) {
+        if let Some(path) = self.path.as_ref() {
+            save_collection_at(&path.with_file_name("liked-songs.json"), items);
+        }
     }
 
     /// Whether a write of `key` waits for the account.
@@ -636,6 +700,31 @@ mod tests {
         reloaded.finish(&retry, true);
         assert!(!reloaded.waits(DAWN));
         assert!(reloaded.next().is_none());
+    }
+
+    #[test]
+    fn replacement_isolates_likes_and_pending_writes_even_after_restart() {
+        let path = writes_file("replacement");
+        let root = path.parent().expect("synthetic root");
+        std::fs::create_dir_all(root).expect("create synthetic root");
+        let mut old = LibraryWrites::open_at(root, "aaaa").expect("first channel");
+        let song = SavedSongRecord { id: "vid:old".into(), title: "Dawn".into(), ..Default::default() };
+        old.save_likes(std::slice::from_ref(&song));
+        old.enqueue("like:old-delete".into(), None);
+        let sent = old.next().expect("old write in flight");
+        let new = LibraryWrites::open_at(root, "bbbb").expect("replacement");
+        assert!(new.load_likes(&[]).is_empty());
+        assert!(!new.has_pending());
+        old.finish(&sent, false);
+        let restarted = LibraryWrites::open_at(root, "bbbb").expect("restart");
+        assert!(restarted.load_likes(&[]).is_empty());
+        assert!(!restarted.has_pending());
+        let restored = LibraryWrites::open_at(root, "aaaa").expect("restore old channel");
+        assert!(restored.waits("like:old-delete"));
+        let previous = restored.load_likes(&[]);
+        assert_eq!(previous[0].id, song.id);
+        assert_eq!(restarted.load_likes(&previous)[0].id, song.id);
+        assert!(!restarted.has_pending(), "explicit import never transfers deletes");
     }
 
     #[test]

@@ -110,11 +110,12 @@ function page(storage, acct, clock) {
   const code = [
     slice('const LIKED_KEY', 'function likedTrackPairs'),
     slice('function syncLikedUi', 'function heartBtn'),
-    '({ likedMap, toggleLiked, syncLikedWithAccount })'
+    '({ likedMap, toggleLiked, syncLikedWithAccount, scan(entries) { S.entries = entries; if (typeof migrateLegacyLiked === "function") migrateLegacyLiked() } })'
   ].join('\n')
   const p = vm.runInNewContext(code, ctx)
   return {
     toggle: (e) => p.toggleLiked(e, null, null),
+    scan: p.scan,
     liked: () => Array.from(p.likedMap.keys()).sort(),
     // Each sync runs as if minutes passed since the last, as a page refresh does.
     async sync() {
@@ -135,6 +136,22 @@ async function setup() {
   const storage = new Map()
   return { clock, acct, storage, load: () => page(storage, acct, clock) }
 }
+
+test('legacy title alone never identifies a track; a stored entry key does', async () => {
+  const { storage, acct, load } = await setup()
+  storage.set(
+    'peartube.likedSongs.v1',
+    JSON.stringify([
+      { id: 'song:|dawn', title: 'Dawn' },
+      { id: 'song:|dusk', title: 'Dusk', entryKey: 'k:dusk' }
+    ])
+  )
+  const page = load()
+  page.scan([DAWN, { key: 'other', title: 'Dawn', music: { artist: 'Other' } }, DUSK])
+  await page.sync()
+  assert.deepEqual(acct.ids(), ['key:k:dusk'])
+  assert.deepEqual(load().liked(), ['key:k:dusk', 'song:|dawn'])
+})
 
 test('an artist-less like synced from another device stays one like after a reload', async () => {
   const { acct, load } = await setup()

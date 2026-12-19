@@ -2,7 +2,8 @@
 // with the 30 s stall timeout meant for HTTP hosts, so a first piece that took longer than that to come from peers
 // failed the attempt, and each retry reopened the stream after the engine had paused the torrent and dropped its peers.
 // The table drives the real in-process torrent stream (`openTorrentAcquireStream`, its HTTP branch) against a fake
-// engine and pins what the job shows in each state and that the stream is opened once, with no reconnect.
+// engine and pins what the job shows in each state, and that no open (the first or a Range reopen after a drop)
+// is retried once its peer wait ran out.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -37,6 +38,7 @@ function fakeEngine() {
     const head = () =>
       res.writeHead(200, { 'content-length': String(SIZE), 'accept-ranges': 'bytes' })
     if (session === 'no-metadata') return // no peer sent the metadata: no answer at all
+    if (session === 'partial-drop' && opens.get(session) > 1) return // the Range reopen: the peers are gone
     if (session === 'invalid-magnet') {
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Invalid magnet link' }))
@@ -44,6 +46,10 @@ function fakeEngine() {
     }
     head()
     res.flushHeaders()
+    if (session === 'partial-drop') {
+      res.write(Buffer.alloc(SIZE / 2, 1))
+      setTimeout(() => res.destroy(), 50)
+    }
     if (session === 'slow-first-piece') {
       setTimeout(() => res.write(Buffer.alloc(SIZE / 2, 1)), FIRST_PIECE_AT)
       setTimeout(() => res.end(Buffer.alloc(SIZE / 2, 2)), FIRST_PIECE_AT + 500)
@@ -104,6 +110,14 @@ const rows = [
       note: /^\d+ B\/s from BitTorrent peers$/
     },
     end: { status: 'done', error: null }
+  },
+  {
+    // Half the file, then the connection drops; the Range reopen waits for a peer that never comes.
+    name: 'partial transfer, then no peer',
+    session: 'partial-drop',
+    waiting: { status: 'running', error: null },
+    end: { status: 'failed', error: noPeers },
+    opens: 2
   },
   {
     name: 'invalid magnet',
@@ -174,7 +188,12 @@ test(
     await waitFor(() => rows.every((row) => jobOf(row).status === row.end.status), PEER_WAIT * 3)
     for (const row of rows) {
       assertShows(jobOf(row), row.end, `${row.name} at the end`)
-      assert.equal(opens.get(row.session), 1, `${row.name}: the engine stream is opened once`)
+      const want = row.opens ?? 1
+      assert.equal(
+        opens.get(row.session),
+        want,
+        `${row.name}: the engine stream is opened ${want}x`
+      )
     }
   }
 )

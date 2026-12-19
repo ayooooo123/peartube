@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
+use peartube::pairing::{PairOperation, Pairing, WelcomeMode};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
@@ -212,16 +213,8 @@ pub struct WatchProgress {
     pub year: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WelcomeMode {
-    #[default]
-    Choice,
-    ShowRecoveryPhrase,
-    LinkDevice,
-    RecoveryPhrase,
-}
-
 pub struct PendingLocalMigration {
+    operation: PairOperation,
     pub master_seed: String,
     pub mnemonic: String,
     pub channel_key: String,
@@ -342,7 +335,7 @@ pub struct PearTube {
     pub vault_error: Option<SharedString>,
     pub account_sync: AccountSyncStatus,
     pub pair_status: PairStatus,
-    pub pair_busy: bool,
+    pub pairing: Pairing,
     pub pair_error: Option<SharedString>,
     pub pair_code_input: Entity<InputState>,
     pub recovery_phrase_input: Entity<InputState>,
@@ -953,7 +946,7 @@ impl PearTube {
             vault_error: None,
             account_sync: AccountSyncStatus::default(),
             pair_status: PairStatus::default(),
-            pair_busy: false,
+            pairing: Pairing::default(),
             pair_error: None,
             pair_code_input: inputs.pair_code_input,
             recovery_phrase_input: inputs.recovery_phrase_input,
@@ -6332,10 +6325,7 @@ impl PearTube {
     // ---- Onboarding, Device Pairing & Live Account Sync ----
 
     pub fn begin_new_channel_onboarding(&mut self, cx: &mut Context<Self>) {
-        if self.pair_busy {
-            return;
-        }
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6345,7 +6335,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
+                this.pairing.finish(operation);
                 match res {
                     Ok(draft) if !draft.mnemonic.is_empty() => {
                         this.onboarding_phrase = Some(draft);
@@ -6365,28 +6355,39 @@ impl PearTube {
         .detach();
     }
 
-    pub fn cancel_new_channel_onboarding(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut draft) = self.onboarding_phrase.take() {
-            keychain::zeroize_string(&mut draft.mnemonic);
+    pub(crate) fn back_from_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_busy {
+            return;
         }
-        self.onboarding_phrase_confirmed = false;
-        self.pair_busy = false;
-        self.vault_busy = false;
-        self.welcome_mode = WelcomeMode::Choice;
+        let Some(next) = self.pairing.back(self.welcome_mode) else { return };
+        match self.welcome_mode {
+            WelcomeMode::ShowRecoveryPhrase => {
+                if let Some(mut draft) = self.onboarding_phrase.take() {
+                    keychain::zeroize_string(&mut draft.mnemonic);
+                }
+                self.onboarding_phrase_confirmed = false;
+            }
+            WelcomeMode::LinkDevice => self.pair_status.joining = None,
+            WelcomeMode::RecoveryPhrase => {
+                window.focus(&self.pair_code_input.read(cx).focus_handle(cx), cx);
+            }
+            WelcomeMode::Choice => return,
+        }
+        self.welcome_mode = next;
         self.pair_error = None;
         cx.notify();
     }
 
     pub fn confirm_new_channel_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pair_busy || self.vault_busy || !self.onboarding_phrase_confirmed {
+        if self.vault_busy || !self.onboarding_phrase_confirmed {
             return;
         }
         let Some(draft) = self.onboarding_phrase.as_ref() else {
             return;
         };
+        let Some(operation) = self.pairing.begin() else { return };
         let mut mnemonic = draft.mnemonic.clone();
         let channel_key = draft.channel_key.clone();
-        self.pair_busy = true;
         self.pair_error = None;
 
         let mut boot_settings = self.settings.clone();
@@ -6403,7 +6404,7 @@ impl PearTube {
                     keychain::zeroize_string(&mut mnemonic);
                     keychain::zeroize_string(&mut boot_settings.mnemonic);
                     let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
+                        this.pairing.finish(operation);
                         this.pair_error = Some(err.into());
                         cx.notify();
                     });
@@ -6425,7 +6426,7 @@ impl PearTube {
                         keychain::zeroize_string(&mut old_draft.mnemonic);
                     }
                     this.onboarding_phrase_confirmed = false;
-                    this.pair_busy = false;
+                    this.pairing.finish(operation);
                     this.settings.onboarding_completed = true;
                     keychain::zeroize_string(&mut this.settings.mnemonic);
                     if !linked_channel.is_empty() {
@@ -6440,7 +6441,7 @@ impl PearTube {
                 keychain::zeroize_string(&mut mnemonic);
                 let err = start_res.err().unwrap_or_else(|| "Failed to start node.".into());
                 let _ = this.update(cx, |this, cx| {
-                    this.pair_busy = false;
+                    this.pairing.finish(operation);
                     this.pair_error = Some(err.into());
                     cx.notify();
                 });
@@ -6474,10 +6475,7 @@ impl PearTube {
     }
 
     pub fn start_device_pairing(&mut self, cx: &mut Context<Self>) {
-        if self.pair_busy {
-            return;
-        }
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6488,7 +6486,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
+                this.pairing.finish(operation);
                 match res {
                     Ok(st) => {
                         this.pair_status = st;
@@ -6506,7 +6504,7 @@ impl PearTube {
     }
 
     pub fn cancel_device_pairing(&mut self, cx: &mut Context<Self>) {
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6516,7 +6514,7 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
+                this.pairing.finish(operation);
                 this.pair_ttl_tick = None;
                 match res {
                     Ok(st) => this.pair_status = st,
@@ -6529,10 +6527,7 @@ impl PearTube {
     }
 
     pub fn approve_pairing_request(&mut self, request_id: String, cx: &mut Context<Self>) {
-        if self.pair_busy {
-            return;
-        }
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6543,7 +6538,7 @@ impl PearTube {
             };
             let ok = res.is_ok();
             let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
+                this.pairing.finish(operation);
                 match res {
                     Ok(val) => {
                         let dev = val
@@ -6569,10 +6564,7 @@ impl PearTube {
     }
 
     pub fn deny_pairing_request(&mut self, request_id: String, cx: &mut Context<Self>) {
-        if self.pair_busy {
-            return;
-        }
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6586,7 +6578,7 @@ impl PearTube {
                 Err(_) => None,
             };
             let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
+                this.pairing.finish(operation);
                 if let Some(st) = next_status {
                     this.pair_status = st;
                 }
@@ -6606,7 +6598,7 @@ impl PearTube {
     }
 
     pub fn submit_pair_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pair_busy || self.pending_local_migration.is_some() {
+        if self.pairing.busy() {
             return;
         }
         let raw = self.pair_code_input.read(cx).value().trim().to_string();
@@ -6625,29 +6617,24 @@ impl PearTube {
         turn: Option<peartube::worker::LinkTurn>,
         cx: &mut Context<Self>,
     ) {
-        // A link may arrive during a manual operation. Wait without consuming the link.
-        if self.pair_busy || self.pending_local_migration.is_some() {
-            let (ready, wait) = futures_channel::oneshot::channel();
-            let mut ready = Some(ready);
-            let observer = cx.observe_self(move |this, _| {
-                if !this.pair_busy && this.pending_local_migration.is_none()
-                    && let Some(ready) = ready.take()
-                {
-                    let _ = ready.send(());
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                if wait.await.is_err() {
+        let operation = if turn.is_some() {
+            match self.pairing.begin_link() {
+                Ok(operation) => operation,
+                Err(wait) => {
+                    cx.spawn(async move |this, cx| {
+                        if wait.await.is_ok() {
+                            let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(raw, turn, cx));
+                        }
+                    })
+                    .detach();
                     return;
                 }
-                drop(observer);
-                let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(raw, turn, cx));
-            })
-            .detach();
-            return;
-        }
+            }
+        } else {
+            let Some(operation) = self.pairing.begin() else { return };
+            operation
+        };
         let boot_settings = self.status.is_none().then(|| self.settings.clone());
-        self.pair_busy = true;
         self.pair_error = None;
         cx.notify();
 
@@ -6666,9 +6653,9 @@ impl PearTube {
                 },
                 |result| {
                     this.update(cx, |this, cx| {
-                        this.pair_busy = false;
                         match result {
                             Ok(res) => Some(this.begin_account_link(
+                                operation,
                                 res.master_seed,
                                 res.mnemonic,
                                 res.channel_key,
@@ -6677,8 +6664,10 @@ impl PearTube {
                                 cx,
                             )),
                             Err(err) => {
-                                this.pair_error = Some(err.into());
-                                cx.notify();
+                                if this.pairing.finish(operation) {
+                                    this.pair_error = Some(err.into());
+                                    cx.notify();
+                                }
                                 None
                             }
                         }
@@ -6693,7 +6682,7 @@ impl PearTube {
     }
 
     pub fn submit_recovery_phrase_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pair_busy || self.pending_local_migration.is_some() {
+        if self.pairing.busy() {
             return;
         }
         let raw = self.recovery_phrase_input.read(cx).value().trim().to_string();
@@ -6702,7 +6691,7 @@ impl PearTube {
             cx.notify();
             return;
         }
-        self.pair_busy = true;
+        let Some(operation) = self.pairing.begin() else { return };
         self.pair_error = None;
         cx.notify();
 
@@ -6712,13 +6701,13 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.pair_busy = false;
                 match norm {
                     Ok(s) if !s.mnemonic.is_empty() => {
                         this.recovery_phrase_input
                             .update(cx, |inp, cx| inp.set_value("", window, cx));
                         this.pair_error = None;
                         this.begin_account_link(
+                            operation,
                             String::new(),
                             s.mnemonic,
                             String::new(),
@@ -6729,10 +6718,12 @@ impl PearTube {
                         .detach();
                     }
                     Ok(_) => {
+                        this.pairing.finish(operation);
                         this.pair_error = Some("Recovery phrase must be 12 or 24 English words.".into());
                         cx.notify();
                     }
                     Err(err) => {
+                        this.pairing.finish(operation);
                         this.pair_error = Some(err.into());
                         cx.notify();
                     }
@@ -6757,6 +6748,7 @@ impl PearTube {
     #[allow(clippy::too_many_arguments)]
     fn begin_account_link(
         &mut self,
+        operation: PairOperation,
         master_seed: String,
         mnemonic: String,
         channel_key: String,
@@ -6775,6 +6767,7 @@ impl PearTube {
         if local_count > 0 {
             let (done, answered) = futures_channel::oneshot::channel();
             self.pending_local_migration = Some(PendingLocalMigration {
+                operation,
                 master_seed,
                 mnemonic,
                 channel_key,
@@ -6790,6 +6783,7 @@ impl PearTube {
         }
         // 0 local published items: silently retire empty local channel and merge local data into Account Sync.
         self.complete_account_link(
+            operation,
             master_seed,
             mnemonic,
             channel_key,
@@ -6807,6 +6801,7 @@ impl PearTube {
         };
         let done = mig.done;
         let linking = self.complete_account_link(
+            mig.operation,
             mig.master_seed,
             mig.mnemonic,
             mig.channel_key,
@@ -6825,6 +6820,7 @@ impl PearTube {
 
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
         if let Some(mut mig) = self.pending_local_migration.take() {
+            self.pairing.finish(mig.operation);
             keychain::zeroize_string(&mut mig.master_seed);
             keychain::zeroize_string(&mut mig.mnemonic);
         }
@@ -6834,6 +6830,7 @@ impl PearTube {
     #[allow(clippy::too_many_arguments)]
     fn complete_account_link(
         &mut self,
+        operation: PairOperation,
         mut master_seed: String,
         mut mnemonic: String,
         channel_key: String,
@@ -6843,7 +6840,6 @@ impl PearTube {
         keep_local_channel: bool,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        self.pair_busy = true;
         self.pair_error = None;
         self.settings_link_open = false;
 
@@ -6877,7 +6873,7 @@ impl PearTube {
         if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
             keychain::zeroize_string(&mut master_seed);
             keychain::zeroize_string(&mut mnemonic);
-            self.pair_busy = false;
+            self.pairing.finish(operation);
             self.pair_error = Some(err.into());
             cx.notify();
             return Task::ready(());
@@ -6909,7 +6905,7 @@ impl PearTube {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
+                        this.pairing.finish(operation);
                         this.fail(err, cx);
                     });
                     return;
@@ -7033,7 +7029,6 @@ impl PearTube {
                     let linked_channel = st.channel.clone();
                     let opened_explicit_tracker = !next_settings.tracker.is_empty();
                     let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
                         // Keep `tracker` empty when we opened `trackers/linked/` (e.g. recovery phrase)
                         // so subsequent restarts reopen `trackers/linked/` instead of creating an empty
                         // read-only `trackers/<channel>/` folder.
@@ -7051,12 +7046,16 @@ impl PearTube {
                         this.sync_from_account(cx);
                     });
                     refresh(&this, cx).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.pairing.finish(operation);
+                        cx.notify();
+                    });
                 }
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
                     keychain::zeroize_string(&mut mnemonic);
                     let _ = this.update(cx, |this, cx| {
-                        this.pair_busy = false;
+                        this.pairing.finish(operation);
                         this.fail(err, cx);
                     });
                 }
@@ -10560,7 +10559,7 @@ impl Render for PearTube {
                         .bg(rgb(BG))
                         .px_4()
                         .pt_3()
-                        .child(render_pending_approval_card(req, self.pair_busy, "global-pair", cx))
+                        .child(render_pending_approval_card(req, self.pairing.busy(), "global-pair", cx))
                         .into_any_element()
                 })
         } else {
@@ -10622,23 +10621,7 @@ impl Render for PearTube {
                     } else if this.sources_picker.is_some() {
                         this.close_sources_picker(cx);
                     } else if matches!(this.screen, Screen::Welcome) {
-                        match this.welcome_mode {
-                            WelcomeMode::ShowRecoveryPhrase => this.cancel_new_channel_onboarding(cx),
-                            WelcomeMode::LinkDevice => {
-                                this.pair_busy = false;
-                                this.pair_status.joining = None;
-                                this.welcome_mode = WelcomeMode::Choice;
-                                this.pair_error = None;
-                                cx.notify();
-                            }
-                            WelcomeMode::RecoveryPhrase => {
-                                this.pair_busy = false;
-                                this.welcome_mode = WelcomeMode::LinkDevice;
-                                this.pair_error = None;
-                                cx.notify();
-                            }
-                            WelcomeMode::Choice => {}
-                        }
+                        this.back_from_welcome(window, cx);
                     } else if this.hood_open {
                         this.hood_open = false;
                         cx.notify();

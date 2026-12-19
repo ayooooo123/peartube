@@ -13,9 +13,10 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use peartube::pairing::WelcomeMode;
 use peartube::worker::{PairPendingRequest, PairStatus};
 
-use crate::app::{PearTube, PendingLocalMigration, WelcomeMode};
+use crate::app::{PearTube, PendingLocalMigration};
 use crate::qr::qr_card;
 use crate::theme::{ACCENT, BG, BRAND, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN};
 
@@ -287,9 +288,9 @@ impl PearTube {
                         h_flex().child(
                             Button::new("welcome-start-new")
                                 .primary()
-                                .disabled(self.pair_busy)
+                                .disabled(self.pairing.busy())
                                 .icon(Icon::new(Lucide::Sparkles))
-                                .label(if self.pair_busy {
+                                .label(if self.pairing.busy() {
                                     "Generating recovery phrase…"
                                 } else {
                                     "Start a new channel"
@@ -325,6 +326,7 @@ impl PearTube {
                     .child(
                         h_flex().child(
                             Button::new("welcome-link-existing")
+                                .disabled(self.pairing.busy())
                                 .icon(Icon::new(Lucide::QrCode))
                                 .label("Link to an existing device")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -364,7 +366,7 @@ impl PearTube {
             .map(|d| d.mnemonic.clone())
             .unwrap_or_default();
         let confirmed = self.onboarding_phrase_confirmed;
-        let busy = self.pair_busy || self.vault_busy;
+        let busy = self.pairing.busy() || self.vault_busy;
 
         v_flex()
             .gap_3p5()
@@ -376,10 +378,11 @@ impl PearTube {
                         Button::new("welcome-show-phrase-back")
                             .ghost()
                             .small()
+                            .disabled(busy)
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_new_channel_onboarding(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.back_from_welcome(window, cx);
                             })),
                     )
                     .child(
@@ -606,14 +609,11 @@ impl PearTube {
                         Button::new("welcome-link-back")
                             .ghost()
                             .small()
+                            .disabled(self.pairing.busy() || self.vault_busy)
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pair_busy = false;
-                                this.pair_status.joining = None;
-                                this.welcome_mode = WelcomeMode::Choice;
-                                this.pair_error = None;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.back_from_welcome(window, cx);
                             })),
                     )
                     .child(
@@ -642,6 +642,7 @@ impl PearTube {
                     .gap_2()
                     .child(
                         Button::new("welcome-use-mnemonic-fallback")
+                            .disabled(self.pairing.busy())
                             .ghost()
                             .small()
                             .label("Use 12-word recovery phrase")
@@ -655,8 +656,8 @@ impl PearTube {
                     .child(
                         Button::new("welcome-pair-join-submit")
                             .primary()
-                            .disabled(self.pair_busy)
-                            .label(if self.pair_busy { "Connecting…" } else { "Link Device" })
+                            .disabled(self.pairing.busy())
+                            .label(if self.pairing.busy() { "Connecting…" } else { "Link Device" })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_pair_join(window, cx);
                             })),
@@ -675,14 +676,11 @@ impl PearTube {
                         Button::new("welcome-phrase-back")
                             .ghost()
                             .small()
+                            .disabled(self.pairing.busy() || self.vault_busy)
                             .icon(Icon::new(Lucide::ChevronLeft))
                             .label("Back to Invite Code")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.pair_busy = false;
-                                this.welcome_mode = WelcomeMode::LinkDevice;
-                                this.pair_error = None;
-                                window.focus(&this.pair_code_input.read(cx).focus_handle(cx), cx);
-                                cx.notify();
+                                this.back_from_welcome(window, cx);
                             })),
                     )
                     .child(
@@ -707,8 +705,8 @@ impl PearTube {
                 h_flex().justify_end().child(
                     Button::new("welcome-phrase-submit")
                         .primary()
-                        .disabled(self.pair_busy)
-                        .label(if self.pair_busy { "Restoring…" } else { "Restore Account" })
+                        .disabled(self.pairing.busy())
+                        .label(if self.pairing.busy() { "Restoring…" } else { "Restore Account" })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.submit_recovery_phrase_link(window, cx);
                         })),
@@ -954,11 +952,11 @@ impl PearTube {
                         Button::new("settings-add-device")
                             .small()
                             .primary()
-                            .disabled(self.pair_busy || vault_locked || self.status.is_none())
+                            .disabled(self.pairing.busy() || vault_locked || self.status.is_none())
                             .icon(Icon::new(Lucide::QrCode))
                             .label(if pair.active {
                                 "Refresh Invite QR"
-                            } else if self.pair_busy {
+                            } else if self.pairing.busy() {
                                 "Starting…"
                             } else {
                                 "Link a new device"
@@ -1010,7 +1008,7 @@ impl PearTube {
             .border_1()
             .border_color(rgb(BRAND))
             .when_some(pair.pending_request.as_ref(), |panel, req| {
-                panel.child(render_pending_approval_card(req, self.pair_busy, "settings-pair", cx))
+                panel.child(render_pending_approval_card(req, self.pairing.busy(), "settings-pair", cx))
             })
             .child(
                 h_flex()
@@ -1076,6 +1074,7 @@ impl PearTube {
                                     })
                                     .child(
                                         Button::new("pair-cancel-session")
+                                            .disabled(self.pairing.busy())
                                             .small()
                                             .ghost()
                                             .label("Cancel")
@@ -1128,6 +1127,7 @@ impl PearTube {
                     .gap_2()
                     .child(
                         Button::new("settings-toggle-link-fallback")
+                            .disabled(self.pairing.busy())
                             .ghost()
                             .small()
                             .label(if self.settings_link_fallback {
@@ -1150,8 +1150,8 @@ impl PearTube {
                         Button::new("settings-link-submit")
                             .small()
                             .primary()
-                            .disabled(self.pair_busy)
-                            .label(if self.pair_busy {
+                            .disabled(self.pairing.busy())
+                            .label(if self.pairing.busy() {
                                 "Linking…"
                             } else if self.settings_link_fallback {
                                 "Link with Phrase"
@@ -1237,7 +1237,6 @@ impl PearTube {
                             .child(
                                 Button::new("migration-import")
                                     .primary()
-                                    .disabled(self.pair_busy)
                                     .label("Import into linked channel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.resolve_local_migration(true, cx);
@@ -1252,7 +1251,6 @@ impl PearTube {
                             .child(
                                 Button::new("migration-replace")
                                     .ghost()
-                                    .disabled(self.pair_busy)
                                     .label("Replace local channel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.resolve_local_migration(false, cx);

@@ -24,6 +24,8 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import com.peartube.app.AppModel
+import com.peartube.app.CinemaDiscoverData
+import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.Screen
@@ -245,6 +247,37 @@ class WatchRoomTest {
         assertTrue("Watch's saved marks disagree with Saved:\n" + wrong.joinToString("\n"), wrong.isEmpty())
     }
 
+    @Test fun onlineTitlesFollowTheLibrarysSavedRule() {
+        // Trending titles carry their own card text, so only the trending card can match it.
+        fun trending(imdb: String, title: String) = CinemaDiscoverItem(
+            imdbId = imdb, kind = "movie", title = title, year = "", rating = "", runtime = "", genres = emptyList(),
+            description = "", posterUrl = "", backdropUrl = "", cast = emptyList(),
+        )
+        val model = start()
+        model.cinemaDiscoverData.value = CinemaDiscoverData(
+            genre = "",
+            movies = listOf(trending("tt0000102", "Trending: Movie B"), trending("tt0000999", "Trending: Movie Z")),
+        )
+        rule.waitForIdle()
+        val wrong = mutableListOf<String>()
+        if (!reveal(hasText("Trending: Movie Z"))) wrong += "Watch › Home shows no Trending Movies without Saved"
+
+        model.watchSavedOnly.value = true
+        rule.waitForIdle()
+        // Movie B is saved in the library; the trending Movie B is the same title, so Saved keeps both.
+        if (!reveal(hasText("Movie B"))) wrong += "Saved hides the saved library title Movie B"
+        if (!reveal(hasText("Trending: Movie B"))) wrong += "Saved hides trending Movie B, though the library has it saved"
+        if (reveal(hasText("Trending: Movie Z"))) wrong += "Saved shows trending Movie Z, which nothing here saves"
+        if (exists(hasText(SAVED_EMPTY))) wrong += "Saved says nothing is saved while it lists saved titles"
+
+        // Nothing saved anywhere: Saved hides every trending title and says so.
+        model.entries.value = ENTRIES.map { it.copy(local = false) }
+        rule.waitForIdle()
+        if (reveal(hasText("Trending: Movie B"))) wrong += "Saved shows trending Movie B after the library copy is gone"
+        if (!reveal(hasText(SAVED_EMPTY))) wrong += "Saved lists nothing but shows no empty state"
+        assertTrue("Online titles disagree with Saved:\n" + wrong.joinToString("\n"), wrong.isEmpty())
+    }
+
     @Test fun backFromATitleKeepsSeeAllsOrderAndScroll() {
         // Enough films that See all's grid scrolls.
         val more = (1..12).map { i -> entry("movie-x$i", "imdb:tt00003${"%02d".format(i)}", "Movie X$i", local = false, year = "${1990 + i}") }
@@ -375,6 +408,7 @@ class WatchRoomTest {
         const val SEE_ALL_SERIES = "watch-see-all-series"
         const val SEE_ALL_GRID = "watch-see-all-grid"
         const val SAVED_MARK = "Saved on this device"
+        const val SAVED_EMPTY = "Nothing here is saved on this device."
         const val CHANNEL = "video-channel-a"
 
         fun entry(key: String, id: String, title: String, local: Boolean, pinned: Boolean = false, year: String? = null, source: String = "") =

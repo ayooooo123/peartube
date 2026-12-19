@@ -259,17 +259,28 @@ internal fun watchFacts(item: RecentWatchEntry, saved: Boolean): WatchFacts = Wa
     genres = item.genres.ifEmpty { null },
 )
 
-/** An online shelf item's facts; [genre] is the genre it was fetched for, when it came from a genre query. */
-internal fun watchFacts(item: CatalogBrowseItem, genre: String? = null): WatchFacts = WatchFacts(
+/**
+ * The IMDb ids of the library's films and shows that [savedTitle] accepts. An online title is saved exactly when its
+ * id is among them; with no library match it is not saved.
+ */
+internal fun savedTitleIds(videos: List<LibraryTile>): Set<String> =
+    videos.filter { (it.kind == LibraryKind.Movie || it.kind == LibraryKind.Series) && savedTitle(it) }
+        .mapTo(HashSet()) { it.key.substringAfter(':') }
+
+/**
+ * An online shelf item's facts; [genre] is the genre it was fetched for, when it came from a genre query. Saved
+ * comes from [savedIds] ([savedTitleIds]), not from the engine's own flag, so Saved agrees with the library.
+ */
+internal fun watchFacts(item: CatalogBrowseItem, savedIds: Set<String>, genre: String? = null): WatchFacts = WatchFacts(
     kind = if (item.isSeries) LibraryKind.Series else LibraryKind.Movie,
-    saved = item.savedLocally,
+    saved = item.imdbId.isNotBlank() && item.imdbId in savedIds,
     genres = (item.genres + listOfNotNull(genre)).ifEmpty { null },
 )
 
-/** A trending or popular title's facts. */
-internal fun watchFacts(item: CinemaDiscoverItem): WatchFacts = WatchFacts(
+/** A trending or popular title's facts; saved as for an online shelf item. */
+internal fun watchFacts(item: CinemaDiscoverItem, savedIds: Set<String>): WatchFacts = WatchFacts(
     kind = if (item.kind.equals("series", ignoreCase = true)) LibraryKind.Series else LibraryKind.Movie,
-    saved = false,
+    saved = item.imdbId.isNotBlank() && item.imdbId in savedIds,
     genres = item.genres.ifEmpty { null },
 )
 
@@ -332,18 +343,20 @@ internal fun watchHomeView(
     }
     val startedKeys = started.mapTo(HashSet()) { it.entry.key }
     val savedKeys = videos.filter(::savedTitle).flatMapTo(HashSet()) { tile -> tile.items.map { it.entry.key } }
+    val savedIds = savedTitleIds(videos)
     fun kept(shelf: CatalogShelf) =
-        shelf.copy(items = shelf.items.filter { filter.shows(watchFacts(it)) }).takeIf { it.items.isNotEmpty() }
+        shelf.copy(items = shelf.items.filter { filter.shows(watchFacts(it, savedIds)) }).takeIf { it.items.isNotEmpty() }
     val shelves = when (filter.kind) {
         WatchFilter.Movies -> movieShelves
         WatchFilter.Series -> seriesShelves
         else -> homeShelves
     }.mapNotNull(::kept)
     val online = !privateRouting
-    val trending = if (online && shelves.isEmpty()) cinema?.movies.orEmpty().filter { filter.shows(watchFacts(it)) } else emptyList()
-    val popular = if (online && shelves.isEmpty()) cinema?.series.orEmpty().filter { filter.shows(watchFacts(it)) } else emptyList()
-    val onlineTitlesPass = listOf(LibraryKind.Movie, LibraryKind.Series).any { filter.shows(WatchFacts(it, saved = false, genres = null)) }
-    val genreGrid = if (filter.genre.isEmpty()) emptyList() else genreItems.filter { filter.shows(watchFacts(it, filter.genre)) }
+    val trending = if (online && shelves.isEmpty()) cinema?.movies.orEmpty().filter { filter.shows(watchFacts(it, savedIds)) } else emptyList()
+    val popular = if (online && shelves.isEmpty()) cinema?.series.orEmpty().filter { filter.shows(watchFacts(it, savedIds)) } else emptyList()
+    // Saved online titles can still arrive, so Saved waits for the load like the other filters.
+    val onlineTitlesPass = listOf(LibraryKind.Movie, LibraryKind.Series).any { filter.shows(WatchFacts(it, saved = true, genres = null)) }
+    val genreGrid = if (filter.genre.isEmpty()) emptyList() else genreItems.filter { filter.shows(watchFacts(it, savedIds, filter.genre)) }
     return WatchHomeView(
         started = started,
         featured = featured,

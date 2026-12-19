@@ -151,7 +151,10 @@ function page(storage, acct, clock, channel = 'aaaa') {
       removeItem: (k) => storage.delete(k),
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => {
-        if (storage.full && k.startsWith('peartube.likeEdit.'))
+        if (
+          storage.full &&
+          (k.startsWith('peartube.likeEdit.') || k.startsWith('peartube.likeAck.'))
+        )
           throw new Error('QuotaExceededError')
         storage.set(k, String(v))
       }
@@ -231,6 +234,63 @@ for (const offline of [false, true]) {
     assert.deepEqual(load().liked(), acct.ids())
   })
 }
+
+for (const remove of [true, false]) {
+  for (const full of [true, false]) {
+    test(`confirmed quota edit yields to remote ${remove ? 'unlike' : 'like'} on reload, full=${full}`, async () => {
+      const { acct, load, storage, clock } = await setup()
+      const a = load()
+      a.toggle(DAWN)
+      await flush()
+      if (remove) {
+        a.toggle(DAWN)
+        await flush()
+      }
+      storage.full = true
+      a.toggle(DAWN)
+      await flush()
+      assert.deepEqual(acct.ids(), remove ? ['sig:test band|dawn'] : [])
+      const b = page(new Map(), acct, clock)
+      await b.sync()
+      b.toggle(DAWN)
+      await flush()
+      const expected = remove ? [] : ['sig:test band|dawn']
+      assert.deepEqual(acct.ids(), expected)
+      storage.full = full
+      const restarted = load()
+      await restarted.sync()
+      assert.deepEqual(acct.ids(), expected)
+      assert.deepEqual(restarted.liked(), expected)
+      assert.deepEqual(load().liked(), expected)
+      storage.full = false
+      const recovered = load()
+      await recovered.sync()
+      assert.deepEqual(recovered.liked(), expected)
+      assert.deepEqual(acct.ids(), expected)
+    })
+  }
+}
+
+test('a held quota unlike cannot retire its newer unacknowledged re-like', async () => {
+  const { acct, load, storage } = await setup()
+  const a = load()
+  a.toggle(DAWN)
+  await flush()
+  storage.full = true
+  acct.state.holdDeletes = true
+  a.toggle(DAWN)
+  await flush()
+  acct.state.offlinePuts = true
+  a.toggle(DAWN)
+  acct.release()
+  await flush()
+  assert.deepEqual(acct.ids(), [])
+  const restarted = load()
+  assert.deepEqual(restarted.liked(), ['sig:test band|dawn'])
+  acct.state.offlinePuts = false
+  await restarted.sync()
+  assert.deepEqual(acct.ids(), restarted.liked())
+})
 
 test('a rejected key does not stall other songs, including after restart', async () => {
   const { acct, load } = await setup()

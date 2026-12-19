@@ -3187,9 +3187,6 @@ function clearLikeBackup (id) {
 function persistLikeEdit (id, w, base) {
   try {
     localStorage.setItem(editPrefix() + id, JSON.stringify(w))
-    if (unsavedLikes.get(id)?.w === w && unsavedLikes.get(id).confirmed) {
-      try { localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version })) } catch (err) { /* replay on reload */ }
-    }
     clearLikeBackup(id)
     return true
   } catch (err) {
@@ -3207,6 +3204,19 @@ function persistLikeEdit (id, w, base) {
     return false
   }
 }
+// Replace only this tab's confirmed operation with a snapshot. It can paint the
+// heart after reload, but must never become another account write.
+function confirmLikeBackup (id, base, remote) {
+  const snapshot = { base, remote }
+  unsavedLikes.set(id, snapshot)
+  const key = backupPrefix() + id
+  try {
+    sessionStorage.setItem(key, JSON.stringify(snapshot))
+  } catch (err) {
+    // A larger remote snapshot may not fit. Retire the obsolete intent anyway.
+    try { sessionStorage.removeItem(key) } catch (err) { /* storage disabled */ }
+  }
+}
 // One atomic localStorage write per song. Acknowledgements live separately: an
 // old tab must never remove or overwrite another tab's more recent edit.
 const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
@@ -3217,6 +3227,15 @@ function readLikeEdit (id) {
   const backup = unsavedLikes.get(id)
   if (backup) {
     if (backup.base === w?.version) {
+      if ('remote' in backup) {
+        if (w) {
+          try {
+            localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version, remote: backup.remote }))
+            clearLikeBackup(id)
+          } catch (err) { /* keep the confirmed snapshot in this tab */ }
+        }
+        return
+      }
       if (!persistLikeEdit(id, backup.w, backup.base)) return
       return readLikeEdit(id)
     }
@@ -3247,10 +3266,12 @@ function loadLikeWrites () {
       if (unsavedLikes.has(id)) continue
       const backup = JSON.parse(sessionStorage.getItem(key))
       unsavedLikes.set(id, backup)
-      const w = backup.w
-      likeWrites.set(id, w)
-      likeVersions.set(id, w.version)
-      if (w.value) likedMap.set(id, likedFromAccount(w.value))
+      if (backup.w) {
+        likeWrites.set(id, backup.w)
+        likeVersions.set(id, backup.w.version)
+      } else if (backup.base) likeVersions.set(id, backup.base)
+      const value = backup.w ? backup.w.value : backup.remote
+      if (value) likedMap.set(id, likedFromAccount(value))
       else likedMap.delete(id)
       readLikeEdit(id)
     }
@@ -3274,6 +3295,8 @@ function loadLikeWrites () {
   } catch (err) { /* storage disabled */ }
 }
 function rememberRemoteLike (id, remote) {
+  const backup = unsavedLikes.get(id)
+  if (backup && 'remote' in backup) return confirmLikeBackup(id, backup.base, remote)
   const version = likeVersions.get(id)
   if (!version) return
   try { localStorage.setItem(ackKey(id), JSON.stringify({ version, remote })) } catch (err) { /* storage disabled */ }
@@ -3311,19 +3334,26 @@ async function drainLikeWrites () {
         const send = async () => {
           if (generation !== S.likedGeneration) return
           try { readLikeEdit(id) } catch (err) { /* storage disabled */ }
-          if (likeWrites.get(id) !== w || unsavedLikes.get(id)?.confirmed) return
+          if (likeWrites.get(id) !== w) return
           if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
           else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
           if (generation !== S.likedGeneration) return
           const backup = unsavedLikes.get(id)
           if (backup) {
-            if (backup.w === w) backup.confirmed = true
+            if (backup.w === w && likeWrites.get(id) === w) {
+              likeWrites.delete(id)
+              if (backup.base) likeVersions.set(id, backup.base)
+              else likeVersions.delete(id)
+              confirmLikeBackup(id, backup.base, w.value || null)
+            }
             return
           }
           try {
             localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
             readLikeEdit(id)
-          } catch (err) { /* storage disabled */ }
+          } catch (err) {
+            if (likeWrites.get(id) === w) confirmLikeBackup(id, w.version, w.value || null)
+          }
           if (likeWrites.get(id) === w) likeWrites.delete(id)
         }
         const locks = globalThis.navigator?.locks

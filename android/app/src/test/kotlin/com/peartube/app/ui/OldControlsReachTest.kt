@@ -188,6 +188,8 @@ class OldControlsReachTest {
         val node = when (step) {
             is Step.Bar -> {
                 val bar = barTab(step.label)
+                // A loaded CI runner can draw the first frame late; give the bar a few seconds before judging it.
+                runCatching { rule.waitUntil(BAR_WAIT_MS) { exists(bar) } }
                 assertTrue("$where: the bar has no ${step.label}", exists(bar))
                 rule.onAllNodes(bar).onFirst()
             }
@@ -673,6 +675,8 @@ class OldControlsReachTest {
             "WatchFilter" to listOf("Creators"),
             "LibrarySubTab" to listOf("Music"),
         )
+
+        const val BAR_WAIT_MS = 5_000L
 
         const val TRACKS_WHY = "the sort menu sits in the Tracks tab: on main Listen › Tracks (2 taps), now " +
             "Music › Library › Tracks, one deeper because Listen became Music's Library tab"

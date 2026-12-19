@@ -5,6 +5,7 @@ import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { logger } from '#logger'
+import { PEER_SOURCE_HEADER } from '../acquire-http.js'
 import { purgeDirContentsSafe } from '../node/safe-dir-scan.js'
 import { createDebridClient, resolveWithDebrid } from './debrid.js'
 import { httpJson } from './http-client.js'
@@ -264,6 +265,7 @@ export function openTorrentAcquireStream({ resolved, torrent, headers = {}, cont
             )
             return
           }
+          res.headers[PEER_SOURCE_HEADER] = 'bittorrent'
           resolve(res)
         }
       )
@@ -287,6 +289,7 @@ export function openTorrentAcquireStream({ resolved, torrent, headers = {}, cont
   }
   const len = end - start + 1
   const outHdrs = {
+    [PEER_SOURCE_HEADER]: 'bittorrent',
     'content-length': String(len),
     'accept-ranges': 'bytes',
     ...(m ? { 'content-range': `bytes ${start}-${end}/${total}` } : {})

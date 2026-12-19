@@ -15,6 +15,10 @@ const val DISCOVER_BUFFERING_STALL_STARTUP_MS = 45_000L
 const val DISCOVER_BUFFERING_STALL_SEEK_GRACE_MS = 25_000L
 private const val BUFFERING_STALL_JUMP_DETECT_MS = 4_000L
 
+/** How long a BitTorrent stream waits for its first piece before it says no peer sent it. */
+const val BITTORRENT_START_WAIT_MS = 5 * 60_000L
+private const val NO_TORRENT_PEERS_HINT = "no bittorrent peer"
+
 /**
  * Single-source Discover streams (YouTube virtual WebM / Rumble HLS-TS) have no faster alternate
  * mirror to migrate to, so tolerate normal VPN/CDN buffering pauses and far seeks instead of
@@ -31,7 +35,48 @@ enum class PlaybackFailureKind {
     Connection,
     MediaFormat,
     BufferingStall,
+    /** A torrent waited its whole start budget and no peer sent a piece: opening it again cannot help. */
+    NoPeers,
     Unknown,
+}
+
+/** What a BitTorrent stream does before its first frame. */
+sealed class TorrentStartStep {
+    /** Keep the player open and show [label]. */
+    data class Wait(val label: String) : TorrentStartStep()
+
+    /** The player gave up on a late first piece: open the same stream again at once, still showing [label]. */
+    data class Reopen(val label: String) : TorrentStartStep()
+
+    /** Stop waiting and show [reason]; recovery may switch sources but does not reconnect this torrent. */
+    data class GiveUp(val reason: String) : TorrentStartStep()
+}
+
+private fun formatWaited(ms: Long): String {
+    val s = (ms / 1_000L).coerceAtLeast(0L)
+    return "%d:%02d".format(Locale.ROOT, s / 60L, s % 60L)
+}
+
+/**
+ * The player's read timeouts (10 s a read, 30 s of retries) are shorter than a phone can take to find
+ * BitTorrent peers. A timeout before the first frame means the first piece is late, not that the
+ * stream broke: reopening at once keeps a reader on the torrent, so the engine does not pause it and
+ * drop the peers it found, and the screen keeps one "Finding peers" wait instead of a reconnect loop.
+ */
+fun torrentStartStep(
+    playerError: String?,
+    waitedMs: Long,
+    capMs: Long = BITTORRENT_START_WAIT_MS,
+): TorrentStartStep {
+    if (waitedMs >= capMs) {
+        return TorrentStartStep.GiveUp("No BitTorrent peer sent this video in ${capMs / 60_000L} min.")
+    }
+    val label = "Finding BitTorrent peers… ${formatWaited(waitedMs)}"
+    val raw = playerError?.trim().orEmpty()
+    if (raw.isEmpty()) return TorrentStartStep.Wait(label)
+    val err = raw.lowercase(Locale.ROOT)
+    if (err.contains("timed out") || err.contains("timeout")) return TorrentStartStep.Reopen(label)
+    return TorrentStartStep.GiveUp(raw)
 }
 
 sealed class StreamRecoveryAction {
@@ -112,6 +157,7 @@ private val BUFFERING_STALL_HINTS = listOf(
 fun classifyPlaybackError(error: String?): PlaybackFailureKind {
     val text = error?.trim()?.lowercase(Locale.ROOT).orEmpty()
     if (text.isEmpty()) return PlaybackFailureKind.Unknown
+    if (text.contains(NO_TORRENT_PEERS_HINT)) return PlaybackFailureKind.NoPeers
     if (BUFFERING_STALL_HINTS.any { text.contains(it) }) {
         return PlaybackFailureKind.BufferingStall
     }
@@ -326,6 +372,7 @@ fun nextStreamRecoveryAction(
     }
     val hasAlternateSource = nextCandidate != null || (isExternal && fallbackAttempt < maxFallbackStreams && !searchedForFallbacks && hasSearchTarget)
     val skipCurrentRetries = kind == PlaybackFailureKind.MediaFormat ||
+        kind == PlaybackFailureKind.NoPeers ||
         (kind == PlaybackFailureKind.BufferingStall && hasAlternateSource)
     if (!skipCurrentRetries && retryAttempt < maxConnectionRetries) {
         return StreamRecoveryAction.RetryCurrent(

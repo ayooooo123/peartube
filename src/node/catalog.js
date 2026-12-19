@@ -137,7 +137,9 @@ export function createCatalog(ctx) {
       diskToProbe.push(h)
     }
     for (let i = 0; i < openToProbe.length; i += 16) {
-      await Promise.all(openToProbe.slice(i, i + 16).map((h) => ctx.blobs.blobCore(h)))
+      await Promise.all(
+        openToProbe.slice(i, i + 16).map((h) => ctx.blobs.blobCore(h, { probe: true }))
+      )
     }
     for (let i = 0; i < diskToProbe.length; i += 256) {
       const batch = diskToProbe.slice(i, i + 256)

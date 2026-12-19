@@ -270,7 +270,7 @@ async function offlineOwnerHolder(t) {
     { id: 'imdb:tt7700061', title: 'Offline owner' },
     Readable.from([randomBytes(FILM_BYTES)])
   )
-  return { node, op, reads: () => reads }
+  return { node, op, reads: () => reads, serve }
 }
 
 // Whether this device still holds every block of the file `op` announces.
@@ -489,6 +489,37 @@ const ANNOUNCE_ROWS = [
 for (const row of ANNOUNCE_ROWS) {
   test(`Remove all saved media and an announce: ${row.name}`, (t) => row.run(t))
 }
+
+test('Remove all saved media: an offline publish keeps an unpinned peer copy without a late clear', async (t) => {
+  const { a, film, links } = await twoNodes(t)
+  const { node, reads, serve } = await offlineOwnerHolder(t)
+  links.push(link(a, node))
+  const opened = await node.openUri(film.magnetUrl)
+  await node.pin(opened.entry.key, true)
+  assert.ok(await until(() => heldHere(node, film), 20_000), 'the pin fetched the peer copy')
+  links.pop()()
+
+  const before = reads()
+  const blocked = node
+    .append(
+      { ...aliasOf(film), id: 'imdb:tt7700062', title: 'Peer copy' },
+      { unadmittedWaitMs: 15_000 }
+    )
+    .catch((err) => err)
+  assert.ok(await until(async () => reads() > before, 5_000), 'the publish waits for the owner')
+  const removed = await settle(node.removeSavedMedia({}), 10_000)
+  serve()
+  assert.notEqual(removed, 'still waiting', 'remove finishes behind the offline publisher')
+  assert.equal(removed.clearedBytes, 0, 'the busy copy was skipped')
+  assert.deepEqual(await node.pins(), [], 'the pin was released')
+  // The write releases the gate before admission. Queue behind any delayed clear.
+  const openedCore = await settle(node.blobCore(film.blobs), 5_000)
+  assert.ok(openedCore?.opened, 'the gate reopened before admission')
+  assert.ok(await heldHere(node, film), 'the skipped copy survives the gate opening')
+  await node.clearCache(null)
+  assert.equal(await heldHere(node, film), false, 'a new clear frees the unpinned copy')
+  assert.equal((await blocked).code, 'CHANNEL_NOT_WRITABLE', 'the writer stayed unadmitted')
+})
 
 test('Remove all saved media: a relay stops advertising the pinned copy it frees', async (t) => {
   const { a, b, film, topic, links } = await twoNodes(t, { announceCache: true })

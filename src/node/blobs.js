@@ -198,6 +198,10 @@ export async function createBlobs(ctx) {
     })
     return Promise.race([run, waited])
   }
+  // An offline publisher can hold a peer copy's gate even after Remove unpins it.
+  function withCacheGate(hex, fn) {
+    return withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, fn, 0)
+  }
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
     cachedByDiscovery.delete(blobDisc(hex).hex)
@@ -223,6 +227,7 @@ export async function createBlobs(ctx) {
     try {
       const disc = blobDisc(h)
       if (coreVersion < ctx.storage.coreStorage.version) {
+        if (hexGates.has(h)) return 0
         return await withHexGate(h, async () => {
           if (ctx.life.closing || cachedBlobs.has(h) || blobCores.has(h)) return 0
           const core = ctx.storage.store.get({
@@ -484,6 +489,7 @@ export async function createBlobs(ctx) {
         if (scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))) {
           continue
         }
+        if (hexGates.has(hex)) continue
         const didAdopt = await withHexGate(hex, async () => {
           if (
             ctx.life.closing ||
@@ -1325,6 +1331,8 @@ export async function createBlobs(ctx) {
   }
 
   function blobCore(hex, opts = {}) {
+    // A catalog refresh before cleanup can use existing counters without waiting for a writer.
+    if (opts.probe && hexGates.has(hex)) return Promise.resolve(null)
     return withHexGate(hex, () => openBlobCoreUnlocked(hex, opts))
   }
 
@@ -1848,7 +1856,7 @@ export async function createBlobs(ctx) {
     ) {
       return 0
     }
-    return withHexGate(hex, async () => {
+    return withCacheGate(hex, async () => {
       if (
         ctx.life.closing ||
         ctx.storage.coreStorage.closed ||
@@ -2122,7 +2130,7 @@ export async function createBlobs(ctx) {
         warmFull.delete(tag)
       }
       let clearedRange = null
-      const clearedBytes = await withHexGate(entry.blobs, async () => {
+      const clearedBytes = await withCacheGate(entry.blobs, async () => {
         if (
           ctx.life.closing ||
           ctx.storage.coreStorage.closed ||

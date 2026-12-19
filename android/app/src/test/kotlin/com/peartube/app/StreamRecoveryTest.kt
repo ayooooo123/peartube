@@ -349,4 +349,41 @@ class StreamRecoveryTest {
         val startReason = startupTracker.onSample(19_000L, buffering = true, positionMs = 0L, paused = false, seeking = false, ended = false)
         assertTrue(startReason != null && startReason.contains("Stream stalled"))
     }
+
+    /**
+     * Before its first frame a torrent stream waits in one "Finding peers" state: a late first piece (the
+     * player's read timeout) reopens the same stream in place instead of going to recovery, and only the
+     * end of the start budget or a real error leaves the wait. A torrent no peer served is not retried.
+     */
+    @Test
+    fun aTorrentStreamWaitsForItsFirstPieceInsteadOfReconnecting() {
+        val lateRead = "failed to read for probe: timeout: per read"
+        val dead = "failed to open source: HTTP GET probe http://127.0.0.1:8174/v1/external/stream/t (range): status 404"
+        data class Row(val name: String, val error: String?, val waitedMs: Long, val want: TorrentStartStep)
+        val rows = listOf(
+            Row("peers not found yet", null, 45_000L, TorrentStartStep.Wait("Finding BitTorrent peers… 0:45")),
+            Row("first piece late", lateRead, 40_000L, TorrentStartStep.Reopen("Finding BitTorrent peers… 0:40")),
+            Row("first piece late again", lateRead, 4 * 60_000L + 1_000L, TorrentStartStep.Reopen("Finding BitTorrent peers… 4:01")),
+            Row("stream session gone", dead, 3_000L, TorrentStartStep.GiveUp(dead)),
+            Row("no peer in the budget", null, BITTORRENT_START_WAIT_MS, TorrentStartStep.GiveUp("No BitTorrent peer sent this video in 5 min.")),
+            Row("late piece past the budget", lateRead, BITTORRENT_START_WAIT_MS + 1L, TorrentStartStep.GiveUp("No BitTorrent peer sent this video in 5 min.")),
+        )
+        for (row in rows) assertEquals(row.name, row.want, torrentStartStep(row.error, row.waitedMs))
+
+        val noPeers = (torrentStartStep(null, BITTORRENT_START_WAIT_MS) as TorrentStartStep.GiveUp).reason
+        assertEquals(PlaybackFailureKind.NoPeers, classifyPlaybackError(noPeers))
+        fun recovery(candidates: List<ExternalCandidate>) = nextStreamRecoveryAction(
+            error = noPeers,
+            isExternal = true,
+            retryAttempt = 0,
+            fallbackAttempt = 0,
+            fallbackCandidates = candidates,
+            triedCandidateIds = emptySet(),
+            searchedForFallbacks = true,
+            hasSearchTarget = false,
+        )
+        assertEquals(StreamRecoveryAction.Exhausted, recovery(emptyList()))
+        val next = recovery(listOf(candidate("other")))
+        assertTrue(next is StreamRecoveryAction.FallbackCandidate && next.candidate.id == "other")
+    }
 }

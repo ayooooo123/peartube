@@ -1509,7 +1509,8 @@ export function createCastController({
       token: target.token,
       state: idleCastState(),
       control: null,
-      release: null
+      release: null,
+      stopping: 0
     }
     const handlers = {
       onState: (state) => {
@@ -1524,7 +1525,7 @@ export function createCastController({
         active = null
         session.release()
         emitChange()
-        if (!closing) castAttach({ receiverId }).catch(() => {})
+        if (!closing && !session.stopping) castAttach({ receiverId }).catch(() => {})
       }
     }
     // Each wait below can outlast a stop or a newer cast: after each, a replaced open sends the TV nothing more.
@@ -1747,19 +1748,26 @@ export function createCastController({
 
   async function stopSession(stopPlayback, requireReply) {
     // Retire only work that predates Stop. A newer Play may still be warming when the TV answers.
-    const intent = ++playIntent
+    playIntent++
     const mine = ++attempt
     const session = active
     if (requireReply && !session) throw new Error('No active cast session')
+    const releaseStream = streamRelay.captureRelease()
     if (session && stopPlayback) {
+      session.stopping++
       try {
         await session.control.call('command', commandToWire({ action: 'stop' }, session.token))
       } catch (err) {
-        if (requireReply) throw err
+        if (requireReply) {
+          if (active !== session) releaseStream()
+          throw err
+        }
+      } finally {
+        session.stopping--
       }
     }
+    releaseStream()
     if (mine !== attempt || active !== session) return status()
-    if (intent === playIntent) streamRelay.clear()
     closeActiveTransport()
     emitChange()
     return status()

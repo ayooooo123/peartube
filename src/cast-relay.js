@@ -126,6 +126,13 @@ export function createCastStreamRelay() {
       active = { token, target: new URL(targetUrl) }
       return `http://${host}:${listeningPort}/cast-relay/${token}`
     },
+    // Stop can outlive this stream. Its cleanup must not revoke a replacement.
+    captureRelease() {
+      const stream = active
+      return () => {
+        if (active === stream) active = null
+      }
+    },
     clear() {
       active = null
     },

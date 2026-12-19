@@ -38,6 +38,38 @@ export function asMimeCode(v) {
   throw new Error(`Unsupported artwork mime: ${v}`)
 }
 
+// Finish a key's open, unregister and close in request order. Other keys stay independent.
+export function orderedSubscriptions(subscribe, unsubscribe) {
+  const turns = new Map()
+  async function run(key, operation, value) {
+    const previous = turns.get(key)
+    let release
+    const turn = new Promise((resolve) => {
+      release = resolve
+    })
+    turns.set(key, turn)
+    try {
+      if (previous) await previous
+      return await operation(value)
+    } finally {
+      if (turns.get(key) === turn) turns.delete(key)
+      release()
+    }
+  }
+  return {
+    async addSource(spec, opts) {
+      const parsed = parseMetaSpec(spec, opts)
+      return run(parsed.key, subscribe, parsed)
+    },
+    removeSource(key) {
+      const k = String(key || '')
+        .trim()
+        .toLowerCase()
+      return run(k, unsubscribe, k)
+    }
+  }
+}
+
 export function parseMetaSpec(spec, opts = {}) {
   if (typeof spec === 'string') {
     const raw = spec.trim()

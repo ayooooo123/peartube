@@ -6,6 +6,8 @@ import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createApi } from '../src/http.js'
+import { createNode } from '../src/index.js'
+import { deleteMetaSource } from '../src/meta-http.js'
 import { createMetaMirror } from '../src/meta-mirror.js'
 import { parseMetaSpec } from '../src/node/meta-helpers.js'
 import { createAutoMirrorController, createRelayPersistence } from '../src/relay-helpers.js'
@@ -263,6 +265,80 @@ for (const c of SCANS) {
     assert.equal(r.ctrl.status({ owner: true })?.state, c.state)
   })
 }
+
+for (const refollow of [false, true]) {
+  test(`unfollow during open preserves later ownership: refollow=${refollow}`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'meta-open-'))
+    const node = await createNode({ storage, bootstrap: [] })
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const other = await node.meta.createChannel({ alias: 'unrelated' })
+    const opening = node.meta.addSource(OLD)
+    const removal = node.meta.removeSource(OLD)
+    await opening
+    const next = refollow && node.meta.addSource(OLD, { alias: 'new owner' })
+    const [result] = await Promise.all([removal, next])
+    const list = node.meta.listSources()
+    assert.equal(list.find((s) => s.key === OLD)?.alias, refollow ? 'new owner' : undefined)
+    assert.equal(list.find((s) => s.key === other.key)?.alias, 'unrelated')
+    assert.equal(result.removed, true)
+  })
+}
+
+test('failed pause storage stops the scan, rejects DELETE and allows retry', async () => {
+  let saved = { key: OLD }
+  let writes = 0
+  let lookups = 0
+  let release
+  const pending = new Promise((resolve) => {
+    release = resolve
+  })
+  let started
+  const scanning = new Promise((resolve) => {
+    started = resolve
+  })
+  const node = {
+    search: async () => catalog(3).map((id) => ({ id })),
+    meta: {
+      addSource: writable,
+      removeSource: async () => ({ removed: false }),
+      listSources: () => [],
+      getCard: async () => {
+        lookups++
+        started()
+        return pending
+      }
+    }
+  }
+  const ctrl = createAutoMirrorController({
+    cfg: (key) => ON[key],
+    getStateNode: () => node,
+    isShuttingDown: () => false,
+    readSavedMetaChannel: () => saved,
+    saveMetaChannelKey(key, { paused }) {
+      if (++writes === 1) throw new Error('disk full')
+      saved = { key, paused }
+    }
+  })
+  const unfollow = () =>
+    deleteMetaSource({ node, onMetaSourcesChanged: ctrl.noteMetaSources }, OLD, {
+      requireNode: () => node
+    })
+  ctrl.trigger()
+  await scanning
+  await assert.rejects(unfollow(), /disk full/)
+  release(null)
+  await ctrl.wait()
+  ctrl.trigger()
+  await ctrl.wait()
+  assert.equal(lookups, 1)
+  assert.match(ctrl.status({ owner: true }).error, /retry unfollow/)
+  await unfollow()
+  assert.deepEqual(saved, { key: OLD, paused: true })
+  assert.equal(ctrl.status({ owner: true }).error, '')
+})
 
 test('a Bare relay recovers its saved channel without a global AbortController', async (t) => {
   const r = relay(t, { saved: { key: OLD }, open: writable })

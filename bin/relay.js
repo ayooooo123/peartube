@@ -99,11 +99,7 @@ const {
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
 state.onMetaSourcesChanged = (list, change) => {
-  try {
-    autoMirror.noteMetaSources(list, change)
-  } catch (err) {
-    console.error(JSON.stringify({ msg: 'meta-channel pause update failed', error: reasonOf(err) }))
-  }
+  autoMirror.noteMetaSources(list, change)
   try {
     settings.update({ metaSources: list.map((s) => s.key) })
   } catch (err) {

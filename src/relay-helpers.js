@@ -316,6 +316,7 @@ export function createAutoMirrorController({
     const { signal } = stop
     const saved = readSavedMetaChannel()
     let metaKey = saved?.key || ''
+    if (channelStatus?.state === 'paused' && channelStatus.key === metaKey) return
     if (saved?.paused) {
       channelStatus = { key: metaKey, state: 'paused', error: '' }
       return
@@ -381,14 +382,22 @@ export function createAutoMirrorController({
     if (metaKeyOf(added) === saved.key) followed = true
     else if (metaKeyOf(removed) === saved.key) followed = false
     else return
-    if (followed === !saved.paused) return
-    saveMetaChannelKey(saved.key, { paused: !followed })
     if (followed) {
+      if (!saved.paused && channelStatus?.state !== 'paused') return
+      if (saved.paused) saveMetaChannelKey(saved.key)
       channelStatus = null
       trigger()
-    } else {
-      stop?.abort()
-      channelStatus = { key: saved.key, state: 'paused', error: '' }
+      return
+    }
+    stop?.abort()
+    channelStatus = { key: saved.key, state: 'paused', error: '' }
+    if (!saved.paused) {
+      try {
+        saveMetaChannelKey(saved.key, { paused: true })
+      } catch (err) {
+        channelStatus.error = `Pause not saved; retry unfollow: ${reasonOf(err)}`
+        throw err
+      }
     }
   }
 

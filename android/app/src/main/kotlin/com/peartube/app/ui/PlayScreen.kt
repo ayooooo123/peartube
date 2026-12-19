@@ -368,7 +368,6 @@ fun VideoSessionHost(
                 }
                 model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             }
-            onMiniCutoutProviderChanged(null)
             val opened = handle
             handle = 0L
             host.close()
@@ -2257,6 +2256,7 @@ internal fun MiniPlayerContent(
         // Provide live cutout coordinates read directly in App's draw pass so BlendMode.Clear
         // stays locked to the exact same frame as FloatingVideoMiniPlayer and SurfaceView.
         // Size is read from state too, so the cutout follows every frame of the enlarge animation.
+        // The cutout belongs to the mounted mini player, even while a timeout replaces its native handle.
         DisposableEffect(onCutoutProviderChanged, cornerRadiusPx) {
             onCutoutProviderChanged {
                 val pos = if (initialized) posAnim.value else latestTargetOffset

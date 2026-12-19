@@ -14,6 +14,8 @@ import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
+import { pruneInfoLogs } from './corestore-open.js'
+import { purgeCacheStores } from './store-registry.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -23,6 +25,7 @@ import {
   cleanText,
   decodeOp,
   formatWatchUri,
+  hasWholeBlob,
   isSystemViewKey,
   isUniform512,
   str
@@ -59,6 +62,34 @@ export async function createBlobs(ctx) {
   const ownedBlobs = new Map() // blobsHex -> { length, byteLength }
   const ownedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const cachedBlobs = new Map() // blobsHex -> { length, byteLength, blocks, slices }
+  // Files this channel published that Remove all saved media freed here. A released core stays writable and keeps
+  // its length, and blocks a replay fetches again are cache: the file is this device's own again only once it is
+  // whole. Persisted before the blocks are cleared, so a crash between the two never makes an empty core owned.
+  const releasedPath = join(storage, 'released-owned.json')
+  const releasedOwned = new Set(
+    readJsonState(releasedPath, { onMissing: [], validate: Array.isArray }).filter(
+      (hex) => typeof hex === 'string' && HEX64.test(hex)
+    )
+  )
+  function setReleased(hex, on) {
+    if (releasedOwned.has(hex) === on) return
+    const next = new Set(releasedOwned)
+    if (on) next.add(hex)
+    else next.delete(hex)
+    writeJsonState(releasedPath, [...next], { mode: 0o600 })
+    if (on) releasedOwned.add(hex)
+    else releasedOwned.delete(hex)
+  }
+  // A writable core this device holds as its own: one it wrote and never released.
+  const ownWritable = (core, hex) => core.writable && !releasedOwned.has(hex)
+  // A released core becomes owned again only when every block is back on this device.
+  function ownsWritable(core, hex) {
+    if (!core.writable || core.length <= 0) return false
+    if (!releasedOwned.has(hex)) return true
+    if (core.contiguousLength < core.length) return false
+    setReleased(hex, false)
+    return true
+  }
   // Cache ceiling. Clients own watch history; the peer only knows what it
   // served, so recency comes from this node's own touch points and is persisted
   // beside settings.json. Everything is measured against the same estimate
@@ -115,6 +146,72 @@ export async function createBlobs(ctx) {
       }
     })
   }
+  // Announces and Remove all saved media follow one rule, the same in the Rust engine (src/node/core.rs there):
+  // 1. Remove waits at most REMOVE_GATE_WAIT_MS for a file's gate. A file whose gate stays busy is kept, and its
+  //    ticked entries come back in `unconfirmed`.
+  // 2. Admission never holds the gate. The pending count protects the file until the write lands or fails.
+  // 3. An announce that queued for a file's gate and finds that this device freed the file meanwhile is refused with
+  //    'Blob core was freed on this device before announcement'.
+  // 4. An announce made after the free is accepted: the entry plays from the peers that hold the file.
+  const REMOVE_GATE_WAIT_MS = 5_000
+  // Announces not in the channel yet, by file (rule 2).
+  const queuedAnnounces = new Map()
+  // Times this device freed a file it published, by file, counted when the free ends (rule 3).
+  const ownedFrees = new Map()
+  function withAnnounceGate(hex, fn) {
+    const frees = ownedFrees.get(hex) || 0
+    queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
+    const started = withHexGate(hex, () => {
+      if (retiredOwned.has(hex)) throw new Error('Blob core was retired before announcement')
+      if ((ownedFrees.get(hex) || 0) !== frees) {
+        throw new Error('Blob core was freed on this device before announcement')
+      }
+    }).then(fn)
+    const done = () => {
+      const queued = queuedAnnounces.get(hex) - 1
+      if (queued > 0) queuedAnnounces.set(hex, queued)
+      else queuedAnnounces.delete(hex)
+    }
+    started.then((res) => res?.landing ?? res).then(done, done)
+    return started
+  }
+  // Runs `fn` under the file's gate, or resolves `busy` when the gate stays held for `ms` (rule 1).
+  function withHexGateWithin(hex, ms, fn, busy) {
+    let timedOut = false
+    let timer = null
+    const waited = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolve(busy)
+      }, ms)
+    })
+    const run = withHexGate(hex, () => {
+      clearTimeout(timer)
+      return timedOut ? busy : fn()
+    })
+    return Promise.race([run, waited])
+  }
+  function withCacheGate(hex, fn) {
+    if (queuedAnnounces.has(hex)) return Promise.resolve(0)
+    return withHexGateWithin(
+      hex,
+      REMOVE_GATE_WAIT_MS,
+      () => (queuedAnnounces.has(hex) ? 0 : fn()),
+      0
+    )
+  }
+  async function withWatchGate(hex, record) {
+    const opened = await withHexGateWithin(
+      hex,
+      REMOVE_GATE_WAIT_MS,
+      () => {
+        record()
+        return true
+      },
+      false
+    )
+    if (!opened) throw new Error('File busy; retry opening the watch link')
+  }
   function pruneStaleCacheEntry(hex) {
     cachedBlobs.delete(hex)
     cachedByDiscovery.delete(blobDisc(hex).hex)
@@ -140,6 +237,7 @@ export async function createBlobs(ctx) {
     try {
       const disc = blobDisc(h)
       if (coreVersion < ctx.storage.coreStorage.version) {
+        if (hexGates.has(h)) return 0
         return await withHexGate(h, async () => {
           if (ctx.life.closing || cachedBlobs.has(h) || blobCores.has(h)) return 0
           const core = ctx.storage.store.get({
@@ -149,7 +247,7 @@ export async function createBlobs(ctx) {
           })
           try {
             await core.ready()
-            if (core.writable) return 0
+            if (ownWritable(core, h)) return 0
             const blocks = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(h, core.length, core.byteLength, blocks)
             return blocks > 0 ? 1 : 0
@@ -401,6 +499,7 @@ export async function createBlobs(ctx) {
         if (scopes.some((s) => s === 'search' || s === 'magnet-index' || s.startsWith('meta:'))) {
           continue
         }
+        if (hexGates.has(hex)) continue
         const didAdopt = await withHexGate(hex, async () => {
           if (
             ctx.life.closing ||
@@ -418,7 +517,7 @@ export async function createBlobs(ctx) {
           })
           try {
             await core.ready()
-            if (core.writable || core.length <= 0 || core.byteLength <= 0) return false
+            if (ownWritable(core, hex) || core.length <= 0 || core.byteLength <= 0) return false
             if (core.byteLength / core.length < ORPHAN_MIN_AVG_BLOCK) return false
             const blocks = await core.count(0, core.length)
             if (blocks <= 0) return false
@@ -584,7 +683,7 @@ export async function createBlobs(ctx) {
     while (pinJobs.size < PIN_CONCURRENCY && pinQueue.length > 0 && !ctx.life.closing) {
       const key = pinQueue.shift()
       const p = pins.get(key)
-      if (!p || isOwnedBlob(p.blobs)) continue
+      if (!p || ownedBlobs.has(p.blobs)) continue
       const job = { hex: p.blobs, range: null, stopped: false }
       pinJobs.set(key, job)
       pinningHex.set(job.hex, (pinningHex.get(job.hex) || 0) + 1)
@@ -609,11 +708,11 @@ export async function createBlobs(ctx) {
   async function runPinDownload(p, job) {
     const { blockOffset, blockLength } = p.blob
     if (blockLength <= 0) return true
-    ctx.net.wantContent(p.blobs)
     const core = await blobCore(p.blobs, { sourceKey: p.channel || null })
     if (job.stopped || ctx.life.closing) return true
     const end = blockOffset + blockLength
     if (core.length >= end && (await core.count(blockOffset, end)) >= blockLength) return true
+    ctx.net.wantContent(p.blobs)
     if (core.peers.length === 0) {
       if (!p.channel || !ctx.net.refreshOverlayTopic(`channel:${p.channel}`)) {
         ctx.net.refreshAllOverlayTopics()
@@ -680,7 +779,7 @@ export async function createBlobs(ctx) {
       throw pinError('This item is not in your library any more', 404)
     }
     const size = Math.max(0, Number(entry.size) || 0)
-    if (!isOwnedBlob(entry.blobs) && !pins.has(key)) {
+    if (!ownedBlobs.has(entry.blobs) && !pins.has(key)) {
       const have = await entryCachedBytes(blobCores.get(entry.blobs), entry)
       const need = Math.max(0, size - have)
       const room = cacheFloorBytes() + cachedTotalBytes()
@@ -707,7 +806,7 @@ export async function createBlobs(ctx) {
   const isPinnedKey = (key) => pins.has(key)
   // Bytes of a file this node holds now, without asking any peer.
   async function heldBytes(entry) {
-    return isOwnedBlob(entry.blobs)
+    return ownedBlobs.has(entry.blobs)
       ? entry.size
       : entryCachedBytes(blobCores.get(entry.blobs), entry)
   }
@@ -924,11 +1023,15 @@ export async function createBlobs(ctx) {
     const hex = op.blobs.toLowerCase()
     ctx.replication.registerKey(hex, `channel:${ctx.channel.primaryKey}`)
     if (op.wrappedKey) resolveVideoKey(op, ctx.channel.primaryKey)
-    if (ownedBlobs.has(hex) || slotSet.has(hex)) return true
+    return withHexGate(hex, () => adoptLocked(hex))
+  }
+
+  async function adoptLocked(hex) {
+    if (isOwnedBlob(hex)) return true
     const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
     try {
       await c.ready()
-      if (c.writable && c.length > 0) {
+      if (ownsWritable(c, hex)) {
         registerOwned(hex, { length: c.length, byteLength: c.byteLength })
         ctx.net?.announceContent?.(hex)
         return true
@@ -971,7 +1074,7 @@ export async function createBlobs(ctx) {
           const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex') })
           try {
             await c.ready()
-            if (c.writable && c.length > 0) {
+            if (ownsWritable(c, hex)) {
               registerOwned(hex, { length: c.length, byteLength: c.byteLength })
             }
           } finally {
@@ -1009,12 +1112,16 @@ export async function createBlobs(ctx) {
   }
 
   // Local block counts per core, kept beside Hypercore from its public count() and download/append events.
-  const blockCounts = new WeakMap() // core -> { blocks, slices: Map<'offset:len', blocks>, ready }
+  // `gen` lets the newest count win: one started before a clear must not land after the recount that follows it.
+  const blockCounts = new WeakMap() // core -> { blocks, slices: Map<'offset:len', blocks>, ready, gen }
   async function syncBlockCounter(core) {
     const c = blockCounts.get(core)
     if (!c) return
+    const gen = ++c.gen
+    const blocks = core.length > 0 ? await core.count(0, core.length) : 0
+    if (gen !== c.gen) return
     c.slices.clear()
-    c.blocks = core.length > 0 ? await core.count(0, core.length) : 0
+    c.blocks = blocks
   }
   const localBlocks = (core) => blockCounts.get(core)?.blocks || 0
 
@@ -1132,7 +1239,7 @@ export async function createBlobs(ctx) {
   function ensureBlockCounter(core, hex = null) {
     let c = blockCounts.get(core)
     if (c) return c
-    c = { blocks: 0, slices: new Map(), ready: null }
+    c = { blocks: 0, slices: new Map(), ready: null, gen: 0 }
     blockCounts.set(core, c)
     c.ready = syncBlockCounter(core)
       .then(() => {
@@ -1238,6 +1345,8 @@ export async function createBlobs(ctx) {
   }
 
   function blobCore(hex, opts = {}) {
+    // A catalog refresh before cleanup can use existing counters without waiting for a writer.
+    if (opts.probe && hexGates.has(hex)) return Promise.resolve(null)
     return withHexGate(hex, () => openBlobCoreUnlocked(hex, opts))
   }
 
@@ -1247,12 +1356,18 @@ export async function createBlobs(ctx) {
   const warmRanges = new Map()
   function warm(entry, { full = false } = {}) {
     if (!entry?.blobs || !entry?.blob) return Promise.resolve()
-    if (isOwnedBlob(entry.blobs)) return Promise.resolve()
-    return withHexGate(entry.blobs, async () => {
-      if (ctx.life.closing || isOwnedBlob(entry.blobs)) return
-      ctx.net.wantContent(entry.blobs)
+    if (ownedBlobs.has(entry.blobs)) return Promise.resolve()
+    return withHexGateWithin(entry.blobs, REMOVE_GATE_WAIT_MS, async () => {
+      if (ctx.life.closing || ownedBlobs.has(entry.blobs)) return
       const core = await openBlobCoreUnlocked(entry.blobs)
-      if (ctx.life.closing || core.closed || core.closing || wholeHere(core)) return
+      if (
+        ctx.life.closing ||
+        core.closed ||
+        core.closing ||
+        (await hasBlobLocally(core, entry.blob))
+      )
+        return
+      ctx.net.wantContent(entry.blobs)
       if (core.peers.length === 0) {
         const ch = typeof entry.channel === 'string' ? entry.channel.trim().toLowerCase() : ''
         if (!ch || !ctx.net.refreshOverlayTopic(`channel:${ch}`)) ctx.net.refreshAllOverlayTopics()
@@ -1365,9 +1480,9 @@ export async function createBlobs(ctx) {
     }
   }
 
-  async function clearDownloadedSpans(core, shouldStop = null) {
+  async function clearDownloadedSpans(core, hex, shouldStop = null) {
     if (shouldStop?.()) return false
-    if (core.length > 0) await core.clear(0, core.length)
+    if (core.length > 0) await freeBlocks(core, hex, 0, core.length)
     return true
   }
 
@@ -1413,10 +1528,15 @@ export async function createBlobs(ctx) {
   // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
   // The copy is one RocksDB job of minutes on an SD card, so it has its own lane, never `gcQueue`: a clear meanwhile
   // (a cast starting on a full disk) skips its compaction, which RocksDB would hold behind the copy, and one runs after.
+  // `now` is Clear Cache, which a phone runs too. The copy is one RocksDB call, a suspend waits for it, and the host
+  // gives a suspending app 5 s, so a phone copies at most SUSPENDABLE_COPY_BYTES of saved media; the dead space it
+  // leaves shows in the storage breakdown.
+  const SUSPENDABLE_COPY_BYTES = 256 * 1024 * 1024
   let blobCopy = null
   let compactAfterCopy = false
-  function reclaimBlobGarbage() {
+  function reclaimBlobGarbage({ now = false } = {}) {
     if (
+      !(now || ctx.storage.copiesBlobGarbage) ||
       !ctx.storage.reclaimBlobGarbage ||
       ctx.life.closing ||
       allStreamingHexes().size > 0 ||
@@ -1424,8 +1544,10 @@ export async function createBlobs(ctx) {
     ) {
       return Promise.resolve()
     }
+    const maxCopyBytes =
+      isWorklet && ctx.opts.suspendable !== false ? SUSPENDABLE_COPY_BYTES : Infinity
     blobCopy ||= ctx.storage
-      .reclaimBlobGarbage()
+      .reclaimBlobGarbage({ maxCopyBytes })
       .catch((err) => {
         logger.warn('blob garbage pass failed:', err?.message || err)
       })
@@ -1438,12 +1560,18 @@ export async function createBlobs(ctx) {
     return blobCopy
   }
 
+  async function reclaimDeadBlobSpace() {
+    const beforeBytes = dbDiskBytes()
+    await reclaimBlobGarbage({ now: true })
+    return Math.max(0, beforeBytes - dbDiskBytes())
+  }
+
   // A clear only asks for the copy, so a clear someone waits on frees the wholly dead files and returns; the copy
   // runs after a quiet minute.
   const BLOB_GARBAGE_IDLE_MS = 60_000
   let blobGarbageTimer = null
   function deferBlobGarbagePass() {
-    if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
+    if (!ctx.storage.copiesBlobGarbage || blobGarbageTimer || ctx.life.closing) return
     blobGarbageTimer = setTimeout(() => {
       blobGarbageTimer = null
       if (allStreamingHexes().size > 0 || pairingActive()) return deferBlobGarbagePass()
@@ -1550,7 +1678,7 @@ export async function createBlobs(ctx) {
   async function gcUnreferencedSlotBlob(entry) {
     if (!entry?.blobs || !entry?.blob) return
     let clearedRange = null
-    await withHexGate(entry.blobs, async () => {
+    await withCacheGate(entry.blobs, async () => {
       if (ctx.life.closing) return
       if (ownedBlobs.has(entry.blobs) && !slotSet.has(entry.blobs)) {
         if (await hasLiveBlobReference(entry.blobs, null)) return
@@ -1611,7 +1739,7 @@ export async function createBlobs(ctx) {
       if (await hasRemoteChannelWriters()) return
       const end = Math.min(slot.core.length, entry.blob.blockOffset + entry.blob.blockLength)
       if (end > entry.blob.blockOffset) {
-        await slot.core.clear(entry.blob.blockOffset, end)
+        await freeBlocks(slot.core, entry.blobs, entry.blob.blockOffset, end)
         clearedRange = { hex: entry.blobs, startBlock: entry.blob.blockOffset, endBlock: end }
       }
     })
@@ -1655,14 +1783,14 @@ export async function createBlobs(ctx) {
     const tailGuard =
       blob.blockOffset + blob.blockLength - Math.max(4, Math.ceil((2 * 1024 * 1024) / bs))
     const maxBlocks = Math.max(1, Math.floor((32 * 1024 * 1024) / bs))
-    const cleared = await withHexGate(blobsHex, async () => {
+    const cleared = await withCacheGate(blobsHex, async () => {
       const core = blobCores.get(blobsHex)
       if (
         ctx.life.closing ||
         !core?.opened ||
         core.closed ||
         core.closing ||
-        core.writable ||
+        ownWritable(core, blobsHex) ||
         isOwnedBlob(blobsHex) ||
         isHeld(blobsHex) ||
         pendingKeep.has(blobsHex)
@@ -1704,7 +1832,7 @@ export async function createBlobs(ctx) {
           ) {
             break
           }
-          await core.clear(start, end)
+          await freeBlocks(core, blobsHex, start, end)
           if (firstCleared < 0) firstCleared = start
           lastCleared = end
           nCleared += n
@@ -1714,14 +1842,6 @@ export async function createBlobs(ctx) {
       }
       evictedTo.set(core, Math.min(start, clearTo))
       if (nCleared === 0) return null
-      await syncBlockCounter(core)
-      recordCached(
-        blobsHex,
-        core.length,
-        core.byteLength,
-        localBlocks(core),
-        blockCounts.get(core)?.slices
-      )
       return { nCleared, firstCleared, lastCleared }
     })
     if (!cleared || cleared.nCleared === 0) return 0
@@ -1756,7 +1876,7 @@ export async function createBlobs(ctx) {
     ) {
       return 0
     }
-    return withHexGate(hex, async () => {
+    return withCacheGate(hex, async () => {
       if (
         ctx.life.closing ||
         ctx.storage.coreStorage.closed ||
@@ -1810,7 +1930,7 @@ export async function createBlobs(ctx) {
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
-        if (core.writable || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) {
+        if (ownWritable(core, hex) || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) {
           return 0
         }
         if (core.length === 0) {
@@ -1830,13 +1950,13 @@ export async function createBlobs(ctx) {
           try {
             const didClear = await clearDownloadedSpans(
               core,
+              hex,
               () => ctx.life.closing || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)
             )
             if (!didClear) return 0
           } finally {
             clearingHex.delete(hex)
           }
-          if (isSlot) await syncBlockCounter(core)
         }
         recordCached(hex, core.length, core.byteLength, 0)
         if (!isHeld(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
@@ -2017,7 +2137,7 @@ export async function createBlobs(ctx) {
     return cacheMaxBytes
   }
 
-  async function clearCache(key = null, { keepBlobsHex = null } = {}) {
+  async function clearCache(key = null, { keepBlobsHex = null, copyBlobs = true } = {}) {
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))
@@ -2030,7 +2150,7 @@ export async function createBlobs(ctx) {
         warmFull.delete(tag)
       }
       let clearedRange = null
-      const clearedBytes = await withHexGate(entry.blobs, async () => {
+      const clearedBytes = await withCacheGate(entry.blobs, async () => {
         if (
           ctx.life.closing ||
           ctx.storage.coreStorage.closed ||
@@ -2081,7 +2201,7 @@ export async function createBlobs(ctx) {
         try {
           if (!core.opened) await core.ready()
           if (
-            core.writable ||
+            ownWritable(core, entry.blobs) ||
             isOwnedBlob(entry.blobs) ||
             isHeld(entry.blobs) ||
             pendingKeep.has(entry.blobs)
@@ -2102,12 +2222,11 @@ export async function createBlobs(ctx) {
             const endBlock = Math.min(core.length, startBlock + entry.blob.blockLength)
             clearingHex.add(entry.blobs)
             try {
-              await core.clear(startBlock, endBlock)
+              await freeBlocks(core, entry.blobs, startBlock, endBlock)
             } finally {
               clearingHex.delete(entry.blobs)
             }
             clearedRange = { startBlock, endBlock }
-            if (isSlot) await syncBlockCounter(core)
             const rem = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(entry.blobs, core.length, core.byteLength, rem)
             return bytes
@@ -2163,9 +2282,197 @@ export async function createBlobs(ctx) {
       clearedBytes += await clearBlobHex(hex).catch(() => 0)
     }
     const { reclaimedBytes } = await gcStorage({ full: true })
-    const metaReclaimed = ctx.meta?.clearCaches?.() || 0
+    // The compaction frees only wholly dead `.blob` files. A file that also holds saved media keeps its dead bytes
+    // until its live blobs are copied out: 213 MB of a Pixel 5a's 268 MB file, 846 MB on a Pixel 9. A cast on a
+    // nearly full disk waits on its clear and has no room for the copy, so it passes `copyBlobs: false`.
+    const copiedOut = copyBlobs ? await reclaimDeadBlobSpace() : 0
+    // Local-db writes pin the WAL files after them until that column family flushes.
+    await ctx.localDb?.flush?.().catch((err) => {
+      logger.debug('blobs clear local-db flush failed:', err?.message || err)
+    })
+    const logBytes =
+      pruneInfoLogs(dbDir, { keep: 0 }) +
+      pruneInfoLogs(join(storage, 'account-store', 'db'), { keep: 0 })
+    const metaReclaimed = (ctx.meta?.clearCaches?.() || 0) + purgeCacheStores(storage)
     ctx.update()
-    return { clearedBytes, reclaimedBytes: reclaimedBytes + metaReclaimed }
+    return { clearedBytes, reclaimedBytes: reclaimedBytes + copiedOut + logBytes + metaReclaimed }
+  }
+
+  // Remove all saved media, on this device only: every pin and kept copy goes back to the cache, then Clear Cache
+  // frees it. The library is not touched (no channel op), so each entry stays listed everywhere and fetches again on
+  // play. Files this channel published are kept: this device may hold their only copy, so a file is freed only when
+  // the user ticked (`include`) every entry that plays from it. The unticked ones come back as `onlyCopy`; a ticked
+  // one whose file another unticked entry also plays from is kept and comes back in `shared` with those titles.
+  //
+  // Each file is decided under its gate, the one every local announce crosses before admission:
+  // the entries that play from it are read and the blocks freed in one critical section, so an
+  // entry announced meanwhile is seen and keeps the file. A file is freed only on a complete scan of the channel with
+  // no announce of it pending, under a gate it got within REMOVE_GATE_WAIT_MS; otherwise it is kept, and its ticked
+  // entries come back in `unconfirmed` (kept: could not confirm). See the rule above withAnnounceGate.
+  async function removeSavedMedia({ include = [] } = {}) {
+    const ticked = new Set(include)
+    for (const key of [...pins.keys()]) await pin(key, false)
+    for (const hex of [...kept]) await keepCopy(hex, false)
+    const onlyCopy = []
+    const shared = []
+    const unconfirmed = []
+    let released = 0
+    // `gated` is false for a file whose gate stayed busy (rule 1): it is decided as on an unconfirmed scan.
+    const decide = async (hex, gated) => {
+      if (!ownedBlobs.has(hex) || ctx.life.closing) return 0
+      const scanned = gated && (await ctx.channel.refreshPrimaryCache({ confirm: true }))
+      const rows = await ctx.catalog.entriesOfBlob(hex)
+      if (rows.length === 0) return 0
+      const unticked = rows.filter((r) => !ticked.has(r.key))
+      if (unticked.length === 0) {
+        if (scanned && !queuedAnnounces.has(hex)) return releaseOwnedLocked(hex)
+        for (const r of rows) unconfirmed.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+        return 0
+      }
+      for (const r of unticked) onlyCopy.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+      for (const r of rows) {
+        if (!ticked.has(r.key)) continue
+        shared.push({
+          key: r.key,
+          title: r.title,
+          bytes: r.size || 0,
+          sharedWith: unticked.map((k) => k.title)
+        })
+      }
+      return 0
+    }
+    const busy = Symbol('busy')
+    for (const hex of [...ownedBlobs.keys()]) {
+      if (slotSet.has(hex)) continue
+      const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decide(hex, true), busy)
+      released += out === busy ? await decide(hex, false) : out
+    }
+    // Old installations stored several videos in one signed core. Never release the slot itself.
+    for (const { key: hex, core } of blobSlots) {
+      if (!core.length) continue
+      const decideSlot = async (gated) => {
+        const scanned = gated && (await ctx.channel.refreshPrimaryCache({ confirm: true }))
+        const rows = await ctx.catalog.entriesOfBlob(hex)
+        const copy = ({ key, title, size }) => ({ key, title, bytes: size })
+        // Check the signed byte boundaries before trusting channel-supplied block coordinates.
+        const boundary = async (byte, block) => {
+          if (byte === core.byteLength) return block === core.length
+          if (byte > core.byteLength) return false
+          const at = await core.seek(byte, { wait: false })
+          return at?.[0] === block && at[1] === 0
+        }
+        const ranges = []
+        for (const row of rows) {
+          const { blockOffset: start, blockLength, byteOffset, byteLength } = row.blob
+          const end = start + blockLength
+          // Clearing a span can also discard its Merkle leaves. It no longer needs consent.
+          if (end <= core.length && !(await core.count(start, end))) continue
+          if (
+            end > core.length ||
+            row.size !== byteLength ||
+            !(await boundary(byteOffset, start)) ||
+            !(await boundary(byteOffset + byteLength, end))
+          ) {
+            unconfirmed.push(...rows.map(copy))
+            return 0
+          }
+          ranges.push({ start, end, row })
+        }
+        ranges.sort((a, b) => a.start - b.start)
+        let bytes = 0
+        for (let i = 0; i < ranges.length;) {
+          // A cut may start in the middle of another film. Decide the overlapping group once.
+          const { start } = ranges[i]
+          let end = ranges[i].end
+          const group = [ranges[i++].row]
+          let byteEnd = group[0].blob.byteOffset + group[0].size
+          while (i < ranges.length && ranges[i].start < end) {
+            end = Math.max(end, ranges[i].end)
+            const row = ranges[i++].row
+            byteEnd = Math.max(byteEnd, row.blob.byteOffset + row.size)
+            group.push(row)
+          }
+          const kept = group.filter((r) => !ticked.has(r.key))
+          if (kept.length) {
+            onlyCopy.push(...kept.map(copy))
+            for (const row of group)
+              if (ticked.has(row.key))
+                shared.push({ ...copy(row), sharedWith: kept.map((r) => r.title) })
+            continue
+          }
+          let count = 0
+          if ((await core.count(start, end)) === end - start) {
+            count = byteEnd - group[0].blob.byteOffset
+          } else {
+            for (let block = start; block < end; block++)
+              count += (await core.get(block, { wait: false }))?.byteLength || 0
+          }
+          if (!scanned || queuedAnnounces.has(hex) || ctx.life.closing) {
+            unconfirmed.push(...group.map(copy))
+            continue
+          }
+          try {
+            await freeBlocks(core, hex, start, end)
+          } finally {
+            ownedFrees.set(hex, (ownedFrees.get(hex) || 0) + 1)
+          }
+          bytes += count
+        }
+        return bytes
+      }
+      const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decideSlot(true), busy)
+      released += out === busy ? await decideSlot(false) : out
+    }
+    const { clearedBytes, reclaimedBytes } = await clearCache(null)
+    return { onlyCopy, shared, unconfirmed, clearedBytes: clearedBytes + released, reclaimedBytes }
+  }
+
+  // Frees this device's blocks of a file it published, and stops treating the file as held here, so a play finds
+  // the peers that hold it. The core keeps its length and key, so peers' copies still verify, and the entry plays
+  // again from them. The caller holds the file's gate.
+  async function releaseOwnedLocked(hex) {
+    const meta = ownedBlobs.get(hex)
+    setReleased(hex, true)
+    await dropOwned(hex)
+    const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
+    try {
+      await c.ready()
+      if (c.length > 0) await freeBlocks(c, hex, 0, c.length)
+    } finally {
+      ownedFrees.set(hex, (ownedFrees.get(hex) || 0) + 1)
+      await c.close().catch((err) => {
+        logger.debug('blobs release close failed:', err?.message || err)
+      })
+    }
+    ctx.update()
+    return meta?.byteLength || 0
+  }
+
+  // The one place blocks of a blob core are freed. Freed blocks mean this device no longer holds the whole file, so
+  // it stops announcing the key as complete, even when other films remain in a slot. Remove, Clear Cache,
+  // eviction, slot GC, migration and mirror trims all clear through here.
+  //
+  // The counts every advertiser reads (catalog refresh, relay rotation, seed lists, the ledger) are recounted here from
+  // what is left on disk, for every counted session of the core: the one freed may be a short-lived session while the
+  // open one still counts the freed blocks, and would advertise the file as whole here again.
+  async function freeBlocks(core, hex, start, end) {
+    if (!(end > start)) return
+    await core.clear(start, end)
+    if (!ownedBlobs.has(hex)) ctx.net?.stopAnnouncing?.(hex)
+    let counted = null
+    for (const s of new Set([
+      core,
+      blobCores.get(hex),
+      blobSlots.find((x) => x.key === hex)?.core
+    ])) {
+      if (!s || s.closed || s.closing || !blockCounts.has(s)) continue
+      await syncBlockCounter(s)
+      counted = s
+    }
+    if (counted && cachedBlobs.has(hex)) {
+      const c = blockCounts.get(counted)
+      recordCached(hex, counted.length, counted.byteLength, c.blocks, c.slices)
+    }
   }
 
   // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.
@@ -2420,13 +2727,20 @@ export async function createBlobs(ctx) {
     }
   }
 
+  async function completeSlot(hex) {
+    const core = blobCores.get(hex)
+    return core?.length > 0 && core.has(0, core.length)
+  }
+
   async function publishChannel(metaOrOp, source = null) {
     const op = source
       ? await put(metaOrOp, source)
       : decodeOp(JSON.stringify({ ...metaOrOp, type: 'announce' }))
     if (!isStreamableAnnounce(op)) throw new Error('Invalid channel announce payload')
     await ctx.channel.append(op)
-    if (isOwnedBlob(op.blobs)) ctx.net.announceContent(op.blobs)
+    if (ownedBlobs.has(op.blobs) || (slotSet.has(op.blobs) && (await completeSlot(op.blobs)))) {
+      ctx.net.announceContent(op.blobs)
+    }
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
     return {
       ...op,
@@ -2470,7 +2784,8 @@ export async function createBlobs(ctx) {
         const slice = `${op.id}/${op.blobs}:${op.blob.blockOffset}`
         if (!existing.has(slice)) {
           await ctx.channel.append(op)
-          ctx.net.announceContent(op.blobs)
+          if (!slotSet.has(op.blobs) || (await completeSlot(op.blobs)))
+            ctx.net.announceContent(op.blobs)
           existing.add(slice)
           backfilled++
         }
@@ -2523,9 +2838,7 @@ export async function createBlobs(ctx) {
     const slotMap = new Map(blobSlots.map((s) => [s.key, s]))
     const hasAllBlocks = async (slot, blob) => {
       if (!slot || blob.blockLength <= 0) return blob.byteLength === 0
-      const end = blob.blockOffset + blob.blockLength
-      if (slot.core.length < end) return false
-      return slot.core.has(blob.blockOffset, end)
+      return hasWholeBlob(slot.core, blob)
     }
     const addRef = async (op, fullKey) => {
       if (!slotMap.has(op.blobs)) {
@@ -2661,9 +2974,8 @@ export async function createBlobs(ctx) {
 
       const clearEnd = Math.min(oldSlot.core.length, g.blob.blockOffset + g.blob.blockLength)
       if (clearEnd > g.blob.blockOffset) {
-        await oldSlot.core.clear(g.blob.blockOffset, clearEnd)
+        await freeBlocks(oldSlot.core, oldSlot.key, g.blob.blockOffset, clearEnd)
         ensureBlockCounter(oldSlot.core)
-        syncBlockCounter(oldSlot.core).catch(() => {})
       }
       migrated++
       migratedBytes += g.size
@@ -2693,29 +3005,28 @@ export async function createBlobs(ctx) {
   async function hasBlobLocally(core, blob) {
     if (!core?.opened) return false
     if (wholeHere(core)) return true
-    if (!blob || !(blob.blockLength > 0)) return false
-    const end = blob.blockOffset + blob.blockLength
-    if (core.length < end) return false
-    return await core.has(blob.blockOffset, end).catch(() => false)
+    return hasWholeBlob(core, blob)
   }
 
   async function resolveBlob(key, info) {
     const hex = b4a.toString(key, 'hex')
     const encryptionKey = resolveBlobEncryptionKey(hex)
     if (encryptedBlobs.has(hex) && !encryptionKey) return null
-    ctx.net.wantContent(hex)
+    const slot = slotSet.has(hex)
+    if (!slot) ctx.net.wantContent(hex)
     if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
     let blobLocal = false
-    if (!isOwnedBlob(hex)) {
+    if (!ownedBlobs.has(hex)) {
       const core = await blobCore(hex, { sourceKey: info?.sourceKey || null }).catch(() => null)
       blobLocal = await hasBlobLocally(core, info?.blob)
+      if (slot && !blobLocal) ctx.net.wantContent(hex)
       if (core && core.peers.length === 0 && !blobLocal) ctx.net.refreshAllOverlayTopics()
       const copy =
-        !blobLocal && !info?.head && !encryptionKey && info?.blob
+        !slot && !blobLocal && !info?.head && !encryptionKey && info?.blob
           ? await pickCopy(hex, info.blob).catch(() => null)
           : null
       if (copy) return { key: b4a.from(copy.blobs, 'hex'), blob: copy.blob, active: true }
-    } else if (!ctx.life.closing && ownedBlobs.has(hex) && !info?.head) {
+    } else if (!ctx.life.closing && !info?.head) {
       let rec = httpOwned.get(hex)
       if (!rec) {
         if (httpOwned.size >= 4) {
@@ -2748,7 +3059,7 @@ export async function createBlobs(ctx) {
         warmAhead(rec.core, Math.floor((info?.range?.start || 0) / BLOB_BLOCK_SIZE) - 1, 32)
       }
     }
-    const active = !isOwnedBlob(hex) && !blobLocal
+    const active = !ownedBlobs.has(hex) && !blobLocal
     return encryptionKey ? { key, encryptionKey, active } : { key, active }
   }
 
@@ -3072,6 +3383,7 @@ export async function createBlobs(ctx) {
     blobsKey,
     lastHttpViewAt: () => lastHttpViewAt,
     isOwnedBlob,
+    freeBlocks,
     adoptOwned,
     resolveVideoKey,
     hydrateOwned,
@@ -3096,7 +3408,8 @@ export async function createBlobs(ctx) {
     entryHealth,
     setAlternates,
     keepCopy,
-    withBlobGate: withHexGate,
+    withWatchGate,
+    withAnnounceGate,
     isRetiredOwned: (hex) => retiredOwned.has(hex),
     isKept: (hex) => kept.has(hex),
     isPinnedBlob: (hex) => pinnedByBlob.has(hex),
@@ -3121,6 +3434,7 @@ export async function createBlobs(ctx) {
     enforceCacheCeiling,
     setCacheMaxBytes,
     clearCache,
+    removeSavedMedia,
     put,
     dropStore,
     publish,

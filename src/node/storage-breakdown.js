@@ -3,6 +3,7 @@ import hypercoreCrypto from 'hypercore-crypto'
 import { basename } from 'node:path'
 import { logger } from '#logger'
 import { listDirectSubdirs, safeDirStats, scanDbDir } from './safe-dir-scan.js'
+import { storageCategories, storeEntryLabel } from './store-registry.js'
 
 const HEX_ONLY_RE = /^[0-9a-f]{12,}$/i
 
@@ -17,46 +18,6 @@ const ALLOWED_ACTIVE_FOLDERS = new Set([
   'receiver',
   'peartube',
   'peartube-cast'
-])
-
-// Names the app itself creates in its storage folder (any other name is user-chosen or unknown, so it is redacted).
-const ALLOWED_STORAGE_ENTRIES = new Set([
-  'corestore',
-  'account-store',
-  'meta-art-cache',
-  'meta-card-cache',
-  'meta-detail-cache',
-  'meta-segments-cache',
-  'art-cache',
-  'torrent-cache',
-  'staging',
-  'youtube-work',
-  'soundcloud-work',
-  'rumble-work',
-  'ubit',
-  'plugins',
-  'discover.json',
-  'discover.enc',
-  'cache-lru.json',
-  'kept-copies.json',
-  'pins.json',
-  'identity.json',
-  'settings.json',
-  'jobs.json',
-  'sources.json',
-  'liked.json',
-  'history.json',
-  'catalog-cache.json',
-  'catalog-cache.enc',
-  'magnet-index.json',
-  'media-checked.json',
-  'mirror-watch.json',
-  'meta-tombstones.json',
-  'cast-receivers.json',
-  'external-providers.json',
-  'cast',
-  'tmp',
-  'db'
 ])
 
 const ALLOWED_TRACKER_FOLDERS = new Set([
@@ -122,6 +83,17 @@ function addAutobeeDiscs(discs, bee) {
   }
 }
 
+// This channel's cores, and the metadata channels this node can write: their Corestore namespace holds the only copy
+// of the channel's signing key, so they are user data that no clear removes.
+function collectOwnChannel(ctx) {
+  const discs = new Set()
+  addAutobeeDiscs(discs, ctx.channel?.channel)
+  for (const wc of ctx.channel?.writerCores?.values?.() || []) addCoreDisc(discs, wc)
+  const scopes = new Set()
+  for (const s of ctx.meta?.listSources?.() || []) if (s.writable) scopes.add(`meta:${s.key}`)
+  return { discs, scopes }
+}
+
 export function collectKnownSystemDiscs(ctx) {
   const discs = new Set()
   addAutobeeDiscs(discs, ctx.channel?.channel)
@@ -167,8 +139,11 @@ function sanitizeActiveFolder(name) {
   return 'custom'
 }
 
+// Names the app itself creates in its storage folder (store-registry.js); any other name is user-chosen or unknown,
+// so it is redacted.
 function sanitizeStorageEntryName(name, state) {
-  if (typeof name === 'string' && ALLOWED_STORAGE_ENTRIES.has(name)) return name
+  const label = storeEntryLabel(name)
+  if (label) return label
   state.storageEntry++
   return `entry#${state.storageEntry}`
 }
@@ -222,16 +197,20 @@ function summarizeRocksdbUsage(raw) {
   if (!raw) return null
   let blobBytes = 0
   let sstBytes = 0
+  let blobGarbageBytes = 0
   for (const fam of Object.values(raw.disk?.families || {})) {
     blobBytes += Number(fam?.blobBytes || 0)
     sstBytes += Number(fam?.sstBytes || 0)
+    blobGarbageBytes += Number(fam?.blobGarbageBytes || 0)
   }
   return {
     liveDataBytes: Number(raw.liveDataBytes || 0),
     diskBytes: Number(raw.diskBytes || 0),
     memtableMemoryBytes: Number(raw.memtableMemoryBytes || 0),
     blobBytes,
-    sstBytes
+    sstBytes,
+    blobGarbageBytes,
+    obsoleteSstBytes: Number(raw.disk?.obsoleteSstBytes || 0)
   }
 }
 
@@ -329,7 +308,13 @@ async function probeCoreLocalBytes(ctx, rec) {
   }
 }
 
-async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets, labelState) {
+async function inspectCoreBuckets(
+  ctx,
+  { knownSystemDiscs, ownChannel },
+  activeCatalogBlobs,
+  buckets,
+  labelState
+) {
   const rawCores = []
   for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
     rawCores.push({
@@ -395,9 +380,16 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
   }
 
   let unavailableCount = 0
+  let ownChannelBytes = 0
   for (const rec of records) {
     const localBytes = rec.localBytes || 0
     const bucket = buckets[rec.kind]
+    if (
+      rec.kind === 'channelOrSystem' &&
+      (ownChannel.discs.has(rec.discHex) || rec.scopes.some((s) => ownChannel.scopes.has(s)))
+    ) {
+      ownChannelBytes += localBytes
+    }
     bucket.count++
     if (rec.unavailable) {
       bucket.unavailableCount++
@@ -418,12 +410,16 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       scopes: sanitizeScopeTypes(rec.scopes)
     })
   }
-  return { totalCores: rawCores.length, unavailableCount }
+  return { totalCores: rawCores.length, unavailableCount, ownChannelBytes }
 }
 
-export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir = null } = {}) {
+export async function inspectStorageBreakdown(
+  ctx,
+  { trackersDir = null, castDir = null, stagedCopies = null } = {}
+) {
   const storage = ctx.opts.storage
   const db = scanDbDir(storage)
+  const accountDb = scanDbDir(storage, 'account-store')
   const rocksdb = summarizeRocksdbUsage(
     await ctx.storage.usage().catch((err) => {
       logger.debug('storage-breakdown rocksdb usage failed:', err?.message || err)
@@ -446,16 +442,18 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
 
   let totalCores = 0
   let unavailableCount = 0
+  let ownChannelBytes = 0
   if (!ctx.life.closing && !ctx.storage.coreStorage.closed && ctx.storage.coreStorage.version > 0) {
     const stats = await inspectCoreBuckets(
       ctx,
-      knownSystemDiscs,
+      { knownSystemDiscs, ownChannel: collectOwnChannel(ctx) },
       activeCatalogBlobs,
       buckets,
       labelState
     )
     totalCores = stats.totalCores
     unavailableCount = stats.unavailableCount
+    ownChannelBytes = stats.ownChannelBytes
   }
 
   const accountedLogicalBytes =
@@ -474,11 +472,26 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
   const trackersDirsScan = trackersDir
     ? listDirectSubdirs(trackersDir, storage)
     : { available: true, entries: [] }
+  const categories = storageSubdirsScan.available
+    ? storageCategories({
+        entries: storageSubdirsScan.entries,
+        db,
+        accountDb,
+        rocksdb,
+        buckets,
+        ownChannelBytes,
+        stagedCopies
+      })
+    : null
 
   return {
     activeStorageFolder: sanitizeActiveFolder(basename(storage)),
     db,
+    accountDb,
     rocksdb,
+    // Every byte of the storage folder, by what Settings calls it: they add up to the folder's apparent size.
+    categories,
+    storageBytes: storageSubdirsScan.entries.reduce((a, d) => a + d.bytes, 0),
     summary: {
       corestoreDiskBytes,
       blobFileBytes,

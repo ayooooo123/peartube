@@ -7,20 +7,22 @@ import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
 import { settleChannelFounder } from './founder.js'
+import { viewHeadInfo, viewStillAt } from './sources-view.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
 // joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
 // and starting, listing and playback must not wait that out: the list fills in as it applies, and Autobee's
 // update events redraw it. Writes and garbage collection still wait for the whole update.
-export function applied(bee) {
+// Resolves true when the update finished, false when the time ran out first.
+export function applied(bee, ms = 1000) {
   const update = bee.update()
   update.catch(() => {})
   let timer
   const wait = new Promise((resolve) => {
-    timer = setTimeout(resolve, 1000)
+    timer = setTimeout(resolve, ms, false)
   })
-  return Promise.race([update, wait]).finally(() => clearTimeout(timer))
+  return Promise.race([update.then(() => true), wait]).finally(() => clearTimeout(timer))
 }
 
 export async function createChannel(ctx) {
@@ -275,8 +277,12 @@ export async function createChannel(ctx) {
     )
   })
 
-  async function refreshPrimaryCache({ force = false } = {}) {
-    if (ctx.life.closing) return
+  // Resolves true only for a complete scan of the view as far as this device has it: the update before it finished
+  // and the read stream ran to its end. With `confirm`, an update after the scan must also finish and leave the view
+  // where the scan read it, so nothing landed meanwhile. Remove all saved media frees a file only on such a scan
+  // (src/node/blobs.js removeSavedMedia).
+  async function refreshPrimaryCache({ force = false, confirm = false } = {}) {
+    if (ctx.life.closing) return false
     // The node's own channel is read on every call, exactly as before the pool. Caching this one
     // broke co-writer visibility: Autobee only interrupts for its own updates, so a peer's publish
     // could land with `dirty` still false and nothing would rescan — the owner waited out the whole
@@ -291,18 +297,16 @@ export async function createChannel(ctx) {
           // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
         } catch {}
       }
-      await Promise.race([
-        channel.update().catch(() => {}),
-        new Promise((r) => setTimeout(r, 2_000))
-      ])
-    } else await applied(channel)
+    }
+    const current = await (force ? applied(channel, 2_000).catch(() => false) : applied(channel))
+    const head = viewHeadInfo(channel.view)
     let scan
     try {
       scan = await ctx.sources.scanChannelView(channel.view, primaryKey)
     } catch (err) {
       // A landed view whose blocks nobody serves ends at the read stream's timeout; the last complete scan stands.
       if (err?.code !== 'REQUEST_TIMEOUT') throw err
-      return
+      return false
     }
     const { entriesList, discoveredList } = scan
     // Replace, never merge: the primary is fully applied before every scan, so an announce that is
@@ -312,6 +316,7 @@ export async function createChannel(ctx) {
       channelHasEntries = true
       ctx.sources.scheduleCatalogSave?.('primary')
     }
+    return current && (!confirm || ((await applied(channel)) && viewStillAt(channel.view, head)))
   }
 
   async function currentChannelEpoch() {
@@ -415,18 +420,14 @@ export async function createChannel(ctx) {
     if (op?.type === 'announce' && op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
       return Promise.reject(new Error('synthetic must be true or false'))
     const bounded = Number.isFinite(unadmittedWaitMs)
-    // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
+    // The pending announce protects the file even if admission outlives this caller.
     const started =
-      op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate
-        ? ctx.blobs.withBlobGate(op.blobs, () => {
-            if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
-              throw new Error('Blob core was retired before announcement')
-            }
-            return appendUnlocked(op)
-          })
+      op?.type === 'announce' && op.blobs && ctx.blobs?.withAnnounceGate
+        ? ctx.blobs.withAnnounceGate(op.blobs, () => appendUnlocked(op))
         : appendUnlocked(op)
     const landing = started.then((res) => (res?.landing ? res.landing : res))
-    return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
+    if (!bounded) return landing
+    return boundAdmission(landing, unadmittedWaitMs, () => channel.writable)
   }
 
   async function appendUnlocked(op) {

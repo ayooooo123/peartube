@@ -10,14 +10,13 @@ import hypercoreCrypto from 'hypercore-crypto'
 import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
-import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
+import { HEX64, decodeOp, hasWholeBlob, isSystemViewKey } from '../protocol.js'
 import { LOCAL_DB_CF } from './local-db.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
   entryFingerprint,
-  hasWholeBlob,
   readLegacyIdentity,
   streamCoreRange
 } from './migrate-helpers.js'

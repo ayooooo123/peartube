@@ -30,6 +30,12 @@ export function indexChannelRecords(target, entriesList, discoveredList, { merge
   target.discovered = discoveredList
 }
 
+// Whether the view's head is still the `viewHeadInfo` read earlier: nothing applied since.
+export function viewStillAt(view, head) {
+  const now = viewHeadInfo(view)
+  return now?.key === head?.key && now?.length === head?.length && now?.fork === head?.fork
+}
+
 export function viewHeadInfo(view) {
   const head = view.head()
   if (!head) return null

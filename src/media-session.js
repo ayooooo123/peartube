@@ -6,7 +6,14 @@
 import b4a from 'b4a'
 import c from 'compact-encoding'
 import ByteStream from 'hypercore-byte-stream'
-import { BLOB_BLOCK_SIZE, HEX64, MEDIA_FILE, isUniform512, mediaFormat } from './protocol.js'
+import {
+  BLOB_BLOCK_SIZE,
+  HEX64,
+  MEDIA_FILE,
+  hasWholeBlob,
+  isUniform512,
+  mediaFormat
+} from './protocol.js'
 import { createStallGuard } from './media-stall.js'
 
 // Verified in PR-0 benchmark: 60 KiB fits inside one 64 KiB bare-kit ipcRead buffer,
@@ -303,13 +310,7 @@ export function createMediaSessionManager(opts = {}) {
     const trackPlayhead = !probe && !isTailProbe
 
     const chunkBytes = Math.max(4096, Number(range.chunkBytes) || MEDIA_CHUNK_BYTES)
-    const blobEnd = blob.blockOffset + blob.blockLength
-    const localBlob =
-      core.writable ||
-      !active ||
-      (blob.blockLength > 0 &&
-        core.length >= blobEnd &&
-        (await core.has(blob.blockOffset, blobEnd).catch(() => false)))
+    const localBlob = !active || (await hasWholeBlob(core, blob))
     const needPrefetch = windowBytes > 0 && !localBlob && blob.blockLength > 0
     const span = computeBlockSpan(core, blob, start, length)
     let { startBlock, endBlock } = span

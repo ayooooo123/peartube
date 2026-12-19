@@ -824,7 +824,10 @@ export async function createReceiver({
         freeNow < Math.max(3 * 1024 * 1024 * 1024, (entry.size || 0) + LOW_DISK_STREAM_BYTES))
     ) {
       await node
-        .clearCache?.(null, { keepBlobsHex: freeNow < LOW_DISK_STREAM_BYTES ? null : blobs })
+        .clearCache?.(null, {
+          keepBlobsHex: freeNow < LOW_DISK_STREAM_BYTES ? null : blobs,
+          copyBlobs: false
+        })
         .catch(() => {})
       checkLoad(load)
     }

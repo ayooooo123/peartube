@@ -20,6 +20,15 @@ export const isUniform512 = (blob) =>
         (blob.blockLength - 1) * BLOB_BLOCK_SIZE < blob.byteLength &&
         blob.byteLength <= blob.blockLength * BLOB_BLOCK_SIZE))
   )
+// Whether every block of `blob` is on this device: the one test of local versus remote. Owning or being able to
+// write a core says nothing about it: a file this device released keeps its write key with none of its blocks.
+export async function hasWholeBlob(core, blob) {
+  if (!core || core.length === 0) return false
+  const start = Number(blob?.blockOffset) || 0
+  const len = Number(blob?.blockLength) || 0
+  if (len <= 0 || start < 0 || start + len > core.length) return false
+  return core.has(start, start + len).catch(() => false)
+}
 
 // What an entry is, for every catalog view: an episode (its id ends `:sNNeNN`, per ID) of a series, or a film. A
 // title with an unambiguous trailing year ("Dune (2021)", "Dune 2021") shows the year apart.

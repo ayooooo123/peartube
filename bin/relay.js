@@ -178,7 +178,6 @@ const applyGuard = () => guardCtrl.applyGuard()
 // Opens, reopens and live changes run one at a time through `serial`.
 let lifecycle = Promise.resolve()
 let mirrorStarting = null
-let mirrorHost = null
 // The stop in flight, if any. A restart and a shutdown signal can both ask for one, and they share it.
 let stopping = null
 // Set once a node's close() has failed: that node may still hold the store open.
@@ -363,6 +362,7 @@ async function start() {
   hiverelayEnabled = Boolean(hiverelay.relays || hiverelay.discover)
   // Plugins start after the node answers: the channel backfill and folder scan can take a while on a large library.
   mirrorStarting = createMirrorHost({
+    apiState: state,
     node,
     storage,
     acquirer: state.acquirer,
@@ -382,23 +382,16 @@ async function start() {
     pluginsDir: env.PEARTUBE_PLUGINS_DIR || join(storage, 'plugins'),
     onchange: () => api.notify('update'),
     onstarting: (host) => {
-      // The job lists answer with every provider's jobs from here on, not only after the startup backfill.
-      state.mirror = mirrorHost = host
       // A stop that began while the plugins were still loading closes the host now, before it starts any work. So
       // does a shutdown signal: shutdown may still be waiting for a step in flight, and then no stop has begun yet.
       // ast-grep-ignore: close-error-dropped -- starts close early while closeAll awaits the same shared promise
       if (stopping || shuttingDown) host.close().catch(() => {})
     }
-  }).then(
-    (mirror) => {
-      state.mirror = mirror
-    },
-    (err) => {
-      console.error(
-        JSON.stringify({ msg: 'plugins failed to start', error: err?.message || String(err) })
-      )
-    }
-  )
+  }).catch((err) => {
+    console.error(
+      JSON.stringify({ msg: 'plugins failed to start', error: reasonOf(err.cause || err) })
+    )
+  })
   triggerAutoMirrorMetadata()
   api.notify('update')
 }
@@ -422,15 +415,14 @@ function stop() {
 }
 async function closeAll() {
   // ast-grep-ignore: close-error-dropped -- plugin stop failures must not block closing the node (PR #585)
-  await mirrorHost?.close().catch(() => {})
+  await state.mirror?.close().catch(() => {})
   // Plugins that are still loading have no host to close yet: `onstarting` closes it, and the second close waits
   // for its stops.
   await mirrorStarting
   // ast-grep-ignore: close-error-dropped -- plugin stop failures must not block closing the node (PR #585)
-  await mirrorHost?.close().catch(() => {})
+  await state.mirror?.close().catch(() => {})
   const { node, acquirer, cast } = state
   state.node = state.acquirer = state.cast = state.mirror = null
-  mirrorHost = null
   await autoMirror.wait()
   try {
     await cast?.close()

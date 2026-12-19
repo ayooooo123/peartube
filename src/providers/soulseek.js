@@ -1449,6 +1449,7 @@ export function createSoulseekPlugin({
       if (persistJobs && closed && !job.cancelled) {
         Object.assign(job, { status: 'queued', phase: 'queued', queuePlace: null, speed: 0 })
         saveJobs()
+        if (err?.code === 'MIRROR_STARTUP_FAILED') throw err
         throw Object.assign(new Error('Cancelled'), { status: 502 })
       }
       if (!persistJobs || job.cancelled) cleanupDir(workDir)

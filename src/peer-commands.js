@@ -77,6 +77,11 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
     if (!st) throw new Error('Peer state not started')
     return st
   }
+  const mirror = () => {
+    const st = S()
+    if (st.mirrorError?.code === 'MIRROR_STARTUP_FAILED') throw st.mirrorError
+    return requireFeature(st.mirror, 'Mirror host')
+  }
   const emitNotify = (st, ev = 'update') => {
     if (notify) notify(ev)
     else st.notify?.(ev)
@@ -152,18 +157,14 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
 
     // Plugins, Mirror & Providers
     'plugins.list': async () => ({ plugins: S().mirror ? S().mirror.list() : [] }),
-    'plugins.run': async ({ name, params = {} } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').run(name, params),
+    'plugins.run': async ({ name, params = {} } = {}) => mirror().run(name, params),
     'mirror.run': async (params = {}) => {
       const { plugin = 'http-acquire', ...payload } = params || {}
-      return requireFeature(S().mirror, 'Mirror host').run(plugin, payload)
+      return mirror().run(plugin, payload)
     },
-    'providers.search': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').searchProvider(name, params),
-    'providers.browse': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').browseProvider(name, params),
-    'providers.mirror': async ({ name, ...params } = {}) =>
-      requireFeature(S().mirror, 'Mirror host').mirrorProvider(name, params),
+    'providers.search': async ({ name, ...params } = {}) => mirror().searchProvider(name, params),
+    'providers.browse': async ({ name, ...params } = {}) => mirror().browseProvider(name, params),
+    'providers.mirror': async ({ name, ...params } = {}) => mirror().mirrorProvider(name, params),
 
     // Discover v2
     'discover.creators.list': async () => requireFeature(S().discover, 'Discover').listCreators(),

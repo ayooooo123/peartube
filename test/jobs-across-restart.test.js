@@ -344,6 +344,7 @@ for (const kind of kinds) {
       try {
         await scan.started()
         assert.ok(host, 'the engine takes requests before the scan finishes')
+        assert.equal(typeof host.mirrorProvider, 'function', 'startup exposes provider admission')
         const payload = { ...kind.payload, wait: true }
         if (kind.name === 'soundcloud') {
           const admitted = await host.mirrorProvider(kind.name, kind.payload)
@@ -422,6 +423,101 @@ for (const kind of kinds) {
     })
   }
 }
+
+test(
+  'failed watch startup settles waiters, rejects later saves and recovers each queued job once',
+  { timeout: 15_000 },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-failed-watch-'))
+    const node = await createNode({ storage, bootstrap: [] })
+    const watchDir = join(storage, 'unavailable')
+    writeFileSync(watchDir, 'not a directory')
+    const gate = Promise.withResolvers()
+    const sync = node.syncLocalChannel
+    node.syncLocalChannel = async () => {
+      await gate.promise
+      return sync()
+    }
+    const calls = []
+    const kind = kinds.find((k) => k.name === 'soundcloud')
+    const options = {
+      storage,
+      node,
+      watchDir,
+      pollIntervalMs: 0,
+      mirrorChannel: true,
+      ...kind.options({
+        download: (url, dir) => {
+          calls.push(url)
+          return fileDownload(url, dir)
+        }
+      })
+    }
+    const state = { node }
+    const request = await serveJobs(t, state)
+    const commands = createPeerCommands(() => state)
+    let host
+    const opening = createMirrorHost({
+      ...options,
+      apiState: state,
+      onstarting: (published) => {
+        host = published
+      }
+    }).catch((err) => err)
+    let recovered
+    try {
+      await until(() => host, 'the host is published before backfill')
+      assert.equal(typeof host.mirrorProvider, 'function', 'startup exposes provider admission')
+      const payload = { ...kind.payload, tracks: kind.payload.tracks.slice(0, 1) }
+      const queued = await host.mirrorProvider(kind.name, payload)
+      const waiting = rejection(() =>
+        host.mirrorProvider(kind.name, {
+          ...payload,
+          tracks: kind.payload.tracks.slice(1, 2),
+          album: 'Waiting',
+          wait: true
+        })
+      )
+      const jobs = host.listProviderJobs([kind.name])
+      assert.equal(jobs.length, 2)
+      assert.ok(jobs.some((j) => j.jobId === queued.job.jobId))
+      gate.resolve()
+      const failure = await opening
+      assert.equal(failure.code, 'MIRROR_STARTUP_FAILED')
+      assert.equal(state.mirror, null, 'the failed host is detached')
+      assert.equal((await waiting)?.status, 503)
+      assert.deepEqual(calls, [])
+      assert.throws(() => host.mirrorProvider(kind.name, payload), { status: 503 })
+      const late = await request('providers/soundcloud/mirror', 'POST', payload)
+      assert.equal(late.status, 503)
+      assert.match(late.body.error, /import folder/)
+      assert.equal((await request('jobs')).body.complete, false)
+      await assert.rejects(
+        commands.dispatchControl('providers.mirror', { name: kind.name, ...payload }),
+        { status: 503 }
+      )
+      rmSync(watchDir)
+      recovered = await createMirrorHost({ ...options, apiState: state })
+      assert.equal(state.mirror, recovered)
+      assert.equal(state.mirrorError, null)
+      await until(
+        () => jobs.every((j) => listed(recovered, j.jobId)?.status === 'done'),
+        'both queued jobs finish'
+      )
+      assert.deepEqual(
+        calls,
+        kind.payload.tracks.slice(0, 2).map((track) => track.url)
+      )
+    } finally {
+      gate.resolve()
+      await opening
+      await host?.close()
+      await recovered?.close()
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    }
+  }
+)
 
 async function serveJobs(t, state) {
   const api = createApi(state)

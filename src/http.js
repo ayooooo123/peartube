@@ -411,6 +411,12 @@ export function createApi(state) {
     }
   }
 
+  function requireMirror() {
+    if (state.mirror) return state.mirror
+    if (state.mirrorError?.code === 'MIRROR_STARTUP_FAILED') throw state.mirrorError
+    throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+  }
+
   function requireNode(node) {
     if (!node) throw Object.assign(new Error('Node still starting'), { status: 503 })
     return node
@@ -1010,27 +1016,22 @@ export function createApi(state) {
     }
     const plugMatch = req.method === 'POST' && path.match(/^\/v1\/plugins\/([^/]+)\/run$/)
     if (plugMatch) {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
-      return state.mirror.run(decodeURIComponent(plugMatch[1]), await body(req))
+      return requireMirror().run(decodeURIComponent(plugMatch[1]), await body(req))
     }
     if (req.method === 'POST' && path === '/v1/mirror') {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
       const { plugin = 'http-acquire', ...payload } = await body(req)
-      return state.mirror.run(plugin, payload)
+      return requireMirror().run(plugin, payload)
     }
     const provMatch =
       req.method === 'POST' && path.match(/^\/v1\/providers\/([^/]+)\/(search|browse|mirror)$/)
     if (provMatch) {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+      const mirror = requireMirror()
       const name = decodeURIComponent(provMatch[1])
       const action = provMatch[2]
       const payload = await body(req)
-      if (action === 'search') return state.mirror.searchProvider(name, payload)
-      if (action === 'browse') return state.mirror.browseProvider(name, payload)
-      return state.mirror.mirrorProvider(name, payload)
+      if (action === 'search') return mirror.searchProvider(name, payload)
+      if (action === 'browse') return mirror.browseProvider(name, payload)
+      return mirror.mirrorProvider(name, payload)
     }
 
     if (state.cast && path.startsWith('/v1/cast/')) {

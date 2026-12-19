@@ -274,6 +274,8 @@ export async function createMirrorHost({
   // How long an imported file waits for its channel write before the import moves on (`announceWithin`).
   announceTimeoutMs = 60_000,
   onchange = null,
+  // The API publishes the host while it starts. Withdraw it on failure before rejecting any waiters.
+  apiState = null,
   // Called with the host (the one this call resolves to) before the startup backfill and folder import, so a caller
   // can use it, and list every job, while they run, or close it. A host that is closed inside this call starts neither.
   onstarting = null
@@ -295,6 +297,7 @@ export async function createMirrorHost({
   // Admit jobs immediately, but hold their transfers until the startup scans release the folder.
   // Cancel and shutdown must settle wait:true without waiting for a blocked scan.
   let startupWaiters = new Set()
+  let startupError = null
   function waitForStartup(controller) {
     if (!startupWaiters) return
     if (closed || controller.aborted) throw Object.assign(new Error('Cancelled'), { status: 502 })
@@ -306,7 +309,7 @@ export async function createMirrorHost({
     controller.onabort = () => {
       startupWaiters.delete(ready)
       controller.onabort = null
-      reject(Object.assign(new Error('Cancelled'), { status: 502 }))
+      reject(startupError || Object.assign(new Error('Cancelled'), { status: 502 }))
     }
     startupWaiters.add(ready)
     return promise
@@ -414,6 +417,7 @@ export async function createMirrorHost({
   }
 
   async function run(name, payload = {}) {
+    if (startupError) throw startupError
     const plugin = plugins.get(name)
     if (!plugin) throw Object.assign(new Error(`Unknown mirror plugin: ${name}`), { status: 404 })
     if (typeof plugin.run !== 'function') throw new Error(`Plugin ${name} has no run handler`)
@@ -2075,12 +2079,14 @@ export async function createMirrorHost({
       return p.browse(payload, ctxFor(name))
     },
     mirrorProvider(name, payload) {
+      if (startupError) throw startupError
       const p = plugins.get(name)
       if (!p || typeof p.mirror !== 'function')
         throw Object.assign(new Error(`Unknown provider: ${name}`), { status: 404 })
       return p.mirror(payload, ctxFor(name))
     },
     get jobsReady() {
+      if (startupError) return false
       for (const plugin of plugins.values()) if (plugin.jobsReady === false) return false
       return true
     },
@@ -2124,77 +2130,98 @@ export async function createMirrorHost({
     }
   }
 
-  // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
-  // backfill or a first folder import can take minutes.
-  onstarting?.(host)
-  if (mirrorChannel && !closed) {
-    const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
-    if (writable) await run('channel-backfill').catch(() => {})
-  }
-  if (rechunk && !closed) {
-    run('blob-rechunk').catch(() => {})
-  } else if (!closed) {
-    // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
-    node
-      .rechunkLegacyBlobs?.({ limit: 0 })
-      .then((res) => {
-        if (!rechunkProgress.running)
-          rechunkProgress = { ...rechunkProgress, ...res, running: false }
-      })
-      .catch(() => {})
-  }
-  // The folder import stops between files once the host is closed.
-  const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
-  if (watchDir && canWrite && !closed) {
-    mkdirSync(watchDir, { recursive: true })
-    await run('watch-dir').catch(() => {})
-  }
-  if (
-    canWrite &&
-    existsSync(stagingDir) &&
-    (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
-    !closed
-  ) {
-    await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
-  }
-  // A resumed download can finish before the initial scan releases the folder. Don't spend its
-  // ordinary import timeout waiting for startup; the queued jobs were already visible above.
-  for (const ready of startupWaiters) ready()
-  startupWaiters = null
-  if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
-  if (configuredFeeds.length && !closed) {
-    run('feed-mirror').catch(() => {})
-  }
-  if (replicateEnabled && !closed) {
-    run('p2p-replicate').catch(() => {})
-  }
-  if (hiverelayPlugin.enabled() && !closed) {
-    run('hiverelay-seed').catch(() => {})
-  }
-  if (mediaCheckEnabled && !closed) {
-    run('media-check').catch(() => {})
-  }
+  try {
+    // From here on the host answers, and lists every provider's jobs, while the startup work below runs: a channel
+    // backfill or a first folder import can take minutes.
+    if (apiState) {
+      apiState.mirrorError = null
+      apiState.mirror = host
+    }
+    onstarting?.(host)
+    if (mirrorChannel && !closed) {
+      const writable = typeof node.status === 'function' ? node.status()?.writable !== false : true
+      if (writable) await run('channel-backfill').catch(() => {})
+    }
+    if (rechunk && !closed) {
+      run('blob-rechunk').catch(() => {})
+    } else if (!closed) {
+      // Count legacy blobs without moving any, so the UI can offer the migration only when there is something to migrate.
+      node
+        .rechunkLegacyBlobs?.({ limit: 0 })
+        .then((res) => {
+          if (!rechunkProgress.running)
+            rechunkProgress = { ...rechunkProgress, ...res, running: false }
+        })
+        .catch(() => {})
+    }
+    // The folder import stops between files once the host is closed.
+    const canWrite = typeof node.status === 'function' ? node.status()?.writable !== false : true
+    if (watchDir && canWrite && !closed) {
+      mkdirSync(watchDir, { recursive: true })
+      await run('watch-dir').catch(() => {})
+    }
+    if (
+      canWrite &&
+      existsSync(stagingDir) &&
+      (!watchDir || resolve(watchDir) !== resolve(stagingDir)) &&
+      !closed
+    ) {
+      await scanFolder(stagingDir, ctxFor('watch-dir'), 'staging:').catch(() => {})
+    }
+    // A resumed download can finish before the initial scan releases the folder. Don't spend its
+    // ordinary import timeout waiting for startup; the queued jobs were already visible above.
+    for (const ready of startupWaiters) ready()
+    startupWaiters = null
+    if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
+    if (configuredFeeds.length && !closed) {
+      run('feed-mirror').catch(() => {})
+    }
+    if (replicateEnabled && !closed) {
+      run('p2p-replicate').catch(() => {})
+    }
+    if (hiverelayPlugin.enabled() && !closed) {
+      run('hiverelay-seed').catch(() => {})
+    }
+    if (mediaCheckEnabled && !closed) {
+      run('media-check').catch(() => {})
+    }
 
-  timer =
-    pollIntervalMs > 0 && !closed
-      ? setInterval(async () => {
-          if (closed) return
-          for (const [name, p] of plugins) {
-            if (typeof p.poll !== 'function') continue
-            try {
-              const res = await p.poll(ctxFor(name))
-              if (res) {
+    timer =
+      pollIntervalMs > 0 && !closed
+        ? setInterval(async () => {
+            if (closed) return
+            for (const [name, p] of plugins) {
+              if (typeof p.poll !== 'function') continue
+              try {
+                const res = await p.poll(ctxFor(name))
+                if (res) {
+                  const st = stats.get(name)
+                  st.lastRunAt = Date.now()
+                  st.lastResult = res
+                }
+              } catch (err) {
                 const st = stats.get(name)
-                st.lastRunAt = Date.now()
-                st.lastResult = res
+                st.lastError = err.message
               }
-            } catch (err) {
-              const st = stats.get(name)
-              st.lastError = err.message
             }
-          }
-        }, pollIntervalMs)
-      : null
-  timer?.unref?.()
-  return host
+          }, pollIntervalMs)
+        : null
+    timer?.unref?.()
+    return host
+  } catch (cause) {
+    startupError = Object.assign(
+      new Error('Mirror startup failed. Check the import folder and restart.', { cause }),
+      { status: 503, code: 'MIRROR_STARTUP_FAILED' }
+    )
+    if (apiState?.mirror === host) {
+      apiState.mirror = null
+      apiState.mirrorError = startupError
+    }
+    try {
+      await close()
+    } catch (err) {
+      logger.error('Failed to close mirror after startup error:', err?.message || err)
+    }
+    throw startupError
+  }
 }

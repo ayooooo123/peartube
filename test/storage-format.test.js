@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -10,9 +11,12 @@ import {
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import b4a from 'b4a'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
+import { decryptVaultPayload } from '../src/vault.js'
+import { spawnProductionWorklet } from './worklet-harness.js'
 
 // Shared with peartube-native, whose Rust engine opens the same cases (fixtures/storage-format-reference.json).
 const table = JSON.parse(
@@ -23,13 +27,18 @@ const HEX64 = /^[0-9a-f]{64}$/
 function folder(t, files) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-storage-format-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  for (const [name, text] of Object.entries(files))
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), text, { mode: 0o600 })
+  }
   return dir
 }
 
-// Every file in the folder, by relative path, with its bytes.
+// Every file and folder in the folder, by relative path: each file's bytes and each folder's mtime, which moves when
+// an entry is created and removed again (a probe), so a refused folder shows that nothing wrote there at all.
 function snapshot(dir, base = dir, out = {}) {
+  if (!existsSync(dir)) return out
+  out[`${dir.slice(base.length + 1)}/`] = statSync(dir).mtimeMs
   for (const name of readdirSync(dir).sort()) {
     const path = join(dir, name)
     if (statSync(path).isDirectory()) snapshot(path, base, out)
@@ -42,7 +51,7 @@ const readJson = (dir, name) =>
   existsSync(join(dir, name)) ? JSON.parse(readFileSync(join(dir, name), 'utf8')) : null
 
 for (const c of table.cases) {
-  test(`storage format ${table.storageFormat}: ${c.name}`, (t) => {
+  test(`storage format ${table.storageFormat}: ${c.name}`, async (t) => {
     const dir = folder(t, c.files)
     const before = snapshot(dir)
     const { expect } = c
@@ -65,6 +74,7 @@ for (const c of table.cases) {
       }
     } else {
       const vault = id.ensureVaultPersisted()
+      if (c.accessKey) await id.addAccessKey(c.accessKey)
       id.saveIdentity()
       const saved = readJson(dir, 'identity.json')
       if (expect.channelKey === 'minted') {
@@ -74,6 +84,15 @@ for (const c of table.cases) {
       } else {
         assert.equal(vault.channelKey, expect.channelKey)
         assert.deepEqual(saved, expect.identity)
+      }
+      if (expect.vaultPayload) {
+        const envelope = readJson(dir, 'vault.enc')
+        const key = b4a.from(c.vaultKey, 'hex')
+        assert.deepEqual(
+          decryptVaultPayload(envelope.nonce, envelope.ct, key),
+          expect.vaultPayload,
+          'the re-sealed payload keeps the fields this engine does not read'
+        )
       }
     }
     assert.deepEqual(readJson(dir, table.markerFile), { format: expect.format })
@@ -92,3 +111,46 @@ test('a node refuses a folder a newer engine wrote before it opens a store there
   assert.equal(opened.code, 'STORAGE_FORMAT_TOO_NEW')
   assert.deepEqual(snapshot(dir), before)
 })
+
+// Each way the app opens its folders, run through the production worklet: refused before any pre-open step writes.
+const entries = {
+  start: (worklet, root) =>
+    worklet.call('start', {
+      trackersDir: join(root, 'trackers'),
+      defaultFolder: 'channels-v2',
+      storageDir: join(root, 'node'),
+      settings: { join: false, lan: false, bootstrap: [] }
+    }),
+  receiver: async (worklet, root, c) => {
+    await worklet.call('init', { castStorage: join(root, 'cast') })
+    return worklet.call('receiverStart', {
+      name: 'Storage format TV',
+      settings: { join: false, lan: false, bootstrap: [] },
+      ...(c.peerStorage ? { peerStorage: join(root, c.peerStorage) } : {})
+    })
+  }
+}
+
+for (const c of table.preOpen) {
+  test(
+    `storage format ${table.storageFormat} before open: ${c.name}`,
+    { timeout: 60_000 },
+    async (t) => {
+      const root = folder(t, c.files)
+      const before = c.expect.unchanged.map((rel) => snapshot(join(root, rel)))
+      const worklet = await spawnProductionWorklet()
+      t.after(() => worklet.close())
+      const refused = await entries[c.entry](worklet, root, c).then(
+        () => null,
+        (err) => err
+      )
+      assert.ok(refused, `the ${c.entry} opened a folder it must refuse with ${c.expect.error}`)
+      assert.ok(refused.message.startsWith(`${c.expect.error}: `), refused.message)
+      assert.deepEqual(
+        c.expect.unchanged.map((rel) => snapshot(join(root, rel))),
+        before,
+        'every refused folder keeps every byte and gains no file or folder'
+      )
+    }
+  )
+}

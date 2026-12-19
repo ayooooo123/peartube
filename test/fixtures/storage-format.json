@@ -1,5 +1,5 @@
 {
-  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file.",
+  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder.",
   "storageFormat": 1,
   "markerFile": "storage-format.json",
   "cases": [
@@ -129,6 +129,56 @@
       }
     },
     {
+      "name": "vault.enc from a newer engine whose payload holds a field this engine does not read",
+      "vaultKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "vault.enc": "{\n  \"v\": 1,\n  \"alg\": \"xsalsa20-poly1305\",\n  \"channelKey\": \"add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855\",\n  \"ownerPublicKey\": \"e28ddc6fcadc1965dca0dc5fb24f069c65d65f7a44359a92849a0ca493d74d28\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"sealPublicKey\": \"0f1501c58dd354a6db225f17cf3a47c01acc2ce77e36a82ec9f2304dcb987321\",\n  \"nonce\": \"7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e\",\n  \"ct\": \"a71dfb616af9607cc959f161d52fe487741b9d4541b972d9b93d061a562098040e997d68ca4963f0d0948a9d12c99504a6bc39f25b7ea0ea85b05bb161cb66b9007a15d251a434f5d1b4b2fa566ce3aa86a49631063b1c081389cc0291f9778729eb461fe2af1beacc19cf1b9a5ffcbfe48d7f4ce09bde2868c95f0ae4019c890a06aa1e34341ec45ec86fa75be47ce971b9bf5b138c2e44d10b5852e61d5823230f04f225f08c961453db79d628cb1a3414239a33505713bccb376def0a1ec31d3fa41edd03f57682978d16913905a93e9f7a5dde4bf72d9fba1713531fd7ec01fbcc75cfb615879c09f802e1044705b92be2fa3501d9cf4ed113922bc3137a06acb50035b873d5316292a1b7e5a41a8c0fd6b05f3208d54f1b6fd7f3e34f3e0195d318bfe6146306ec991dfc278af6b45a6d98e1d9938786d8f7ab\",\n  \"slots\": [\n    {\n      \"id\": \"2c73b9c4-09ca-48d4-8319-d622bf9f45cd\",\n      \"kind\": \"keychain\",\n      \"label\": \"Device Keychain\",\n      \"createdAt\": 1797641243180,\n      \"kdf\": \"raw\"\n    }\n  ]\n}\n"
+      },
+      "accessKey": {
+        "channel": "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d",
+        "epoch": 2,
+        "key": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855",
+        "identity": {
+          "masterSeed": "",
+          "founded": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "formerFounded": [
+            "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+          ],
+          "accessKeys": {},
+          "laterField": {
+            "added": "by a newer engine",
+            "list": [
+              1,
+              "two",
+              null
+            ]
+          }
+        },
+        "format": 1,
+        "vaultPayload": {
+          "masterSeed": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "accessKeys": {
+            "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2": "0707070707070707070707070707070707070707070707070707070707070707",
+            "9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d:2": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"
+          },
+          "futureField": {
+            "sealedBy": "a newer engine",
+            "slots": [
+              3,
+              "four",
+              null
+            ]
+          }
+        }
+      }
+    },
+    {
       "name": "vault.enc without its key",
       "files": {
         "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
@@ -203,6 +253,68 @@
       "expect": {
         "result": "refuse",
         "error": "IDENTITY_UNREADABLE"
+      }
+    }
+  ],
+  "preOpen": [
+    {
+      "name": "worklet start in a node/ folder a newer engine wrote",
+      "entry": "start",
+      "files": {
+        "node/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "node/identity.json": "{\n  \"masterSeed\": \"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
+        "node/corestore/CURRENT": "MANIFEST-000004\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "worklet start that would move in an old trackers/ store a newer engine wrote",
+      "entry": "start",
+      "files": {
+        "trackers/f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "trackers/f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6/identity.json": "{\n  \"masterSeed\": \"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n",
+        "trackers/f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6/corestore/CURRENT": "MANIFEST-000004\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "TV receiver whose cast/ peer folder a newer engine wrote, holding the stores a low-disk boot drops",
+      "entry": "receiver",
+      "files": {
+        "cast/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "cast/corestore/CURRENT": "MANIFEST-000004\n",
+        "cast/peer-0/CURRENT": "MANIFEST-000004\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "TV receiver given an external peer folder a newer engine wrote, before the probe writes there",
+      "entry": "receiver",
+      "peerStorage": "usb",
+      "files": {
+        "usb/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "usb/identity.json": "{\n  \"masterSeed\": \"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          "usb"
+        ]
       }
     }
   ]

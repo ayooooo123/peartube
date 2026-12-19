@@ -59,6 +59,13 @@ const IDENTITY_FIELDS = new Set([
   'formerFounded',
   'accessKeys'
 ])
+// The vault.enc payload fields this engine reads, likewise.
+export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
+
+// The fields of a saved record that this engine does not read: a newer engine's, to write back as found.
+export function unknownFields(record, known) {
+  return Object.fromEntries(Object.entries(record || {}).filter(([k]) => !known.has(k)))
+}
 
 function identityUnreadable(detail, cause) {
   const fields = cause ? { cause } : {}
@@ -84,10 +91,7 @@ export function openIdentityFolder(storage, vault, validate) {
   if (!vault.isConfigured() && existsSync(vault.vaultFile)) {
     throw identityUnreadable(`cannot read ${vault.vaultFile}`)
   }
-  const extraFields = Object.fromEntries(
-    Object.entries(saved).filter(([k]) => !IDENTITY_FIELDS.has(k))
-  )
-  return { format, saved, extraFields }
+  return { format, saved, extraFields: unknownFields(saved, IDENTITY_FIELDS) }
 }
 
 // The seed parsed from an unlocked vault payload. No seed this engine reads means a newer engine's payload: the vault
@@ -98,10 +102,14 @@ export function requireVaultSeed(vault, seed) {
   throw identityUnreadable(`${vault.vaultFile} holds no identity this engine can read`)
 }
 
-// Creates the storage folder (0700) when missing and refuses one a newer engine wrote, before anything writes there.
-export function openStorageFolder(storage) {
+// The one way into a storage folder, and the first step of every open: a worklet start (phone, desktop, TV), the TV
+// receiver's node, the cast controller and the relay. A folder a newer engine wrote is refused before anything writes
+// in it. Only then does `prepare` run (a start moving an old store in, a TV freeing disk), and the folder is created
+// (0700) when missing.
+export function openStorageFolder(storage, prepare = null) {
+  assertStorageFormat(storage)
+  prepare?.()
   mkdirSync(storage, { recursive: true, mode: 0o700 })
-  return assertStorageFormat(storage)
 }
 
 // Records this engine's format once the folder opened; the marker only ever moves forward.

@@ -272,6 +272,12 @@ export function createCatalog(ctx) {
     return list.map(entryView)
   }
 
+  // Every listed entry that plays from blob core `hex`, as `search` lists them.
+  async function entriesOfBlob(hex) {
+    const list = await collect()
+    return list.filter((r) => r.entry.blobs === hex).map(entryView)
+  }
+
   // The announces global search may offer (src/search.js): public, from a channel, and held whole by this node, so
   // whoever finds one can read it from this node over the connection the search came on. Whether a file is media is
   // the relay's `media-check` plugin's call, not the catalog's.
@@ -452,9 +458,16 @@ export function createCatalog(ctx) {
     ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
     if (parsed.sourceKey) ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
     const key = `watch/${entry.blobs}:${entry.blob.blockOffset}`
-    // Newest last; an opened link that nothing plays any more leaves once 32 are held.
-    ephemeralWatches.delete(key)
-    ephemeralWatches.set(key, { entry, source: parsed.sourceKey || 'direct', sourceKind: 'watch' })
+    // Newest last; an opened link that nothing plays any more leaves once 32 are held. A reference to the file, so it
+    // lands under the file's gate, as an announce does (src/node/blobs.js removeSavedMedia).
+    await ctx.blobs.withBlobGate(entry.blobs, () => {
+      ephemeralWatches.delete(key)
+      ephemeralWatches.set(key, {
+        entry,
+        source: parsed.sourceKey || 'direct',
+        sourceKind: 'watch'
+      })
+    })
     for (const [k, item] of ephemeralWatches) {
       if (ephemeralWatches.size <= MAX_WATCHES) break
       if (k !== key && !ctx.blobs.blobCores.has(item.entry.blobs)) ephemeralWatches.delete(k)
@@ -493,6 +506,7 @@ export function createCatalog(ctx) {
   return {
     ephemeralWatches,
     search,
+    entriesOfBlob,
     publicEntries,
     discoveredSources,
     findEntry,

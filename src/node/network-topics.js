@@ -325,6 +325,9 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     dropTopic(announced, hex)
     dropTopic(lookups, hex)
   }
+  // Blocks of the title were freed here (src/node/blobs.js freeBlocks): this node stops announcing itself as a
+  // holder. A lookup a reader still runs stays, so a play in progress keeps finding peers.
+  const stopAnnouncing = (hex) => dropTopic(announced, hex)
   // A reader that looked a title up itself has finished with it: the lookup ends. What this node announces stays announced.
   const releaseContent = (hex) => dropTopic(lookups, hex)
   // A complete cached copy seen while the catalog is listed: a relay announces it when a slot is free.
@@ -510,6 +513,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       lookupContent,
       wantContent,
       leaveContent,
+      stopAnnouncing,
       releaseContent,
       offerCopy,
       joinLanTopic,

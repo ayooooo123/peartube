@@ -993,13 +993,13 @@ export async function createMirrorHost({
       for (const [s, e] of merged) {
         const gapEnd = Math.min(s, core.length)
         if (gapEnd > cursor && (await core.count(cursor, gapEnd)) > 0) {
-          await core.clear(cursor, gapEnd)
+          await node.freeBlocks(core, blobsHex, cursor, gapEnd)
           cleared = true
         }
         cursor = Math.max(cursor, e)
       }
       if (cursor < core.length && (await core.count(cursor, core.length)) > 0) {
-        await core.clear(cursor, core.length)
+        await node.freeBlocks(core, blobsHex, cursor, core.length)
         cleared = true
       }
       if (cleared) {

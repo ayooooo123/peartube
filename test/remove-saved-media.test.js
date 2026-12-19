@@ -4,13 +4,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import fs, { mkdtempSync, rmSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
+import Hypercore from 'hypercore'
 import { createNode } from '../src/index.js'
+import { decodeOp } from '../src/protocol.js'
 
 const FILM_BYTES = 3 * 512 * 1024
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
@@ -176,3 +179,211 @@ for (const row of ROWS) {
     )
   })
 }
+
+async function until(fn, ms) {
+  const end = Date.now() + ms
+  for (;;) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() > end) return v
+    await new Promise((r) => setTimeout(r, 100))
+  }
+}
+
+async function twoNodes(t, bOpts = {}) {
+  const dirA = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-a-'))
+  const dirB = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-b-'))
+  const a = await createNode({ storage: dirA, bootstrap: [], worklet: true })
+  const b = await createNode({ storage: dirB, bootstrap: [], worklet: true, ...bOpts })
+  const links = []
+  t.after(async () => {
+    for (const u of links) u()
+    await a.close()
+    await b.close()
+    rmSync(dirA, { recursive: true, force: true })
+    rmSync(dirB, { recursive: true, force: true })
+  })
+  const bytes = randomBytes(FILM_BYTES)
+  const film = await a.publish({ id: 'imdb:tt7700031', title: 'Film' }, Readable.from([bytes]))
+  const topic = hypercoreCrypto.discoveryKey(b4a.from(film.blobs, 'hex'))
+  return { a, b, bytes, film, topic, links }
+}
+
+const advertisedOn = (node, topic) => Boolean(node.swarm.status(topic)?.isServer)
+
+test('Remove all saved media: an entry announced while the remove runs is never left without its file', async (t) => {
+  const { a, film } = await twoNodes(t)
+  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  // Another entry for the same file is announced right after the remove has read the entries and is about to free
+  // the file: it records the file as released first. When the blocks go, no entry other than the ticked one may
+  // play from them.
+  let announced = null
+  const announce = () =>
+    a.publishChannel({
+      type: 'announce',
+      id: 'imdb:tt7700032',
+      title: 'Alias',
+      size: film.size,
+      sha256: film.sha256,
+      blobs: film.blobs,
+      blob: film.blob
+    })
+  const rename = fs.renameSync
+  fs.renameSync = function (from, to) {
+    const out = rename.call(this, from, to)
+    if (!announced && String(to).endsWith('released-owned.json')) announced = announce()
+    return out
+  }
+  syncBuiltinESMExports()
+  const othersAtClear = []
+  const clear = Hypercore.prototype.clear
+  Hypercore.prototype.clear = async function (...args) {
+    if (b4a.toString(this.key, 'hex') === film.blobs) {
+      await a.channel.update()
+      let others = 0
+      for await (const n of a.channel.view.createReadStream()) {
+        const op = decodeOp(n.value)
+        if (op?.type === 'announce' && op.blobs === film.blobs && op.id !== film.id) others++
+      }
+      othersAtClear.push(others)
+    }
+    return clear.apply(this, args)
+  }
+  t.after(() => {
+    fs.renameSync = rename
+    syncBuiltinESMExports()
+    Hypercore.prototype.clear = clear
+  })
+
+  const res = await a.removeSavedMedia({ include: [film.key] })
+  assert.ok(announced, 'the other entry was announced during the remove')
+  const alias = await announced
+  assert.deepEqual(
+    othersAtClear,
+    othersAtClear.map(() => 0),
+    'no other entry plays from the file when it is freed'
+  )
+  const rows = await a.search(null)
+  const filmRow = rows.find((r) => r.key === film.key)
+  const aliasRow = rows.find((r) => r.key === alias.key)
+  assert.ok(aliasRow, 'the other entry is listed')
+  if (res.onlyCopy.length > 0) {
+    assert.deepEqual(
+      res.onlyCopy.map((r) => r.title),
+      ['Alias'],
+      'kept for the other entry'
+    )
+    assert.equal(filmRow.local, true, 'the file stays saved here')
+  }
+})
+
+test('Remove all saved media: a relay stops advertising the pinned copy it frees', async (t) => {
+  const { a, b, film, topic, links } = await twoNodes(t, { announceCache: true })
+  links.push(link(a, b))
+  const opened = await b.openUri(film.magnetUrl)
+  await b.pin(opened.entry.key, true)
+  const whole = await until(
+    async () =>
+      (await b.search(null)).find((r) => r.key === opened.entry.key)?.cachedBytes >= film.size,
+    20_000
+  )
+  assert.ok(whole, 'the relay holds the whole pinned copy')
+  assert.ok(
+    await until(async () => (await b.search(null)) && advertisedOn(b, topic), 10_000),
+    'the relay advertises its whole copy'
+  )
+  links.pop()()
+  assert.equal(typeof b.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  await b.removeSavedMedia({})
+  const row = (await b.search(null)).find((r) => r.key === opened.entry.key)
+  assert.ok(!(row?.cachedBytes > 0), 'the pinned copy is freed')
+  assert.equal(advertisedOn(b, topic), false, 'the freed copy is no longer advertised')
+})
+
+test('Remove all saved media: a replay of a freed file prefetches and recovers from a stalled peer', async (t) => {
+  const { a, b, bytes, film, links } = await twoNodes(t)
+  const peerCore = b.store.get({ key: b4a.from(film.blobs, 'hex') })
+  await peerCore.ready()
+  links.push(link(a, b))
+  await peerCore.download({ start: 0, end: film.blob.blockOffset + film.blob.blockLength }).done()
+  links.pop()()
+  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  await a.removeSavedMedia({ include: [film.key] })
+
+  // Prefetch: a read from the second block downloads its window ahead of the player.
+  const windows = []
+  const download = Hypercore.prototype.download
+  Hypercore.prototype.download = function (range) {
+    if (range?.linear && b4a.toString(this.key, 'hex') === film.blobs) windows.push(range.start)
+    return download.call(this, range)
+  }
+  t.after(() => {
+    Hypercore.prototype.download = download
+  })
+  links.push(link(a, b))
+  const listed = (await a.search(null)).find((r) => r.key === film.key)
+  const from = 512 * 1024
+  const part = await fetch(listed.streamUrl, { headers: { Range: `bytes=${from}-${from + 999}` } })
+  const got1 = Buffer.from(await part.arrayBuffer())
+  assert.ok(b4a.equals(got1, bytes.subarray(from, from + 1000)), 'the range plays')
+  assert.ok(windows.includes(film.blob.blockOffset + 1), 'the read prefetched its window')
+  links.pop()()
+
+  // Stall recovery: the peer goes silent; the read closes that connection and finishes over a fresh one.
+  const { blobSpecEncoding, createMediaSessionManager } = await import('../src/media-session.js')
+  let joins = 0
+  let cutFirst = null
+  const join = () => {
+    joins++
+    let silent = false
+    const s1 = b.store.replicate(true)
+    const s2 = a.store.replicate(false)
+    for (const s of [s1, s2]) s.on('error', () => {})
+    s1.on('data', (d) => {
+      if (!silent) s2.write(d)
+    })
+    s2.pipe(s1)
+    s2.once('close', () => {
+      s1.destroy()
+      if (joins === 1) join()
+    })
+    links.push(() => {
+      s1.destroy()
+      s2.destroy()
+    })
+    cutFirst ??= () => (silent = true)
+  }
+  join()
+  const replay = a.store.get({ key: b4a.from(film.blobs, 'hex') })
+  await replay.ready()
+  await until(() => replay.peers.length > 0, 5_000)
+  cutFirst()
+  const mgr = createMediaSessionManager({
+    getStore: () => a.store.session(),
+    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    stallMs: 300
+  })
+  t.after(() => mgr.abortAll())
+  const session = await mgr.open({
+    kind: 'p2p',
+    key: 'replay',
+    blobs: film.blobs,
+    blobSpec: (await import('compact-encoding')).default.encode(blobSpecEncoding, film.blob),
+    purpose: 'play'
+  })
+  const got = []
+  const read = mgr.readStream(
+    { handle: session.handle, offset: 0, length: bytes.length },
+    async (ch) => {
+      got.push(ch)
+    }
+  )
+  const outcome = await Promise.race([
+    read.then(() => 'done'),
+    new Promise((r) => setTimeout(r, 5_000, 'still waiting'))
+  ])
+  assert.equal(outcome, 'done', 'a read on a silent peer finishes over a fresh connection')
+  assert.equal(joins, 2, 'the silent connection was replaced')
+  assert.equal(sha256(Buffer.concat(got)), sha256(bytes), 'the replay plays whole')
+  await replay.close()
+})

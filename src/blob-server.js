@@ -8,7 +8,7 @@ import HypercoreId from 'hypercore-id-encoding'
 import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
-import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
+import { BLOB_BLOCK_SIZE, hasWholeBlob, isUniform512 } from './protocol.js'
 
 const noop = () => {}
 
@@ -341,7 +341,10 @@ export function createBlobRangeServer(store, opts = {}) {
     }
 
     const needPrefetch =
-      windowBytes > 0 && !core.writable && resolved.active !== false && info.blob.blockLength > 0
+      windowBytes > 0 &&
+      resolved.active !== false &&
+      info.blob.blockLength > 0 &&
+      !(await hasWholeBlob(core, info.blob))
     const uniform512 =
       info.blob.byteOffset === 0 && info.blob.blockLength > 0 && isUniform512(info.blob)
     let bs = BLOB_BLOCK_SIZE

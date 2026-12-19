@@ -144,7 +144,7 @@ test('JS #1: POST /v1/cache/clear rejects malformed, oversized, and unspecified 
 // Finding #2 (peartube-js): Corrupt/unreadable identity.json & receiver.json
 // ---------------------------------------------------------------------------
 
-test('JS #2: corrupt identity.json fails loudly, quarantines bytes, and never overwrites with a new seed', (t) => {
+test('JS #2: corrupt identity.json fails loudly, keeps its bytes in place, and never overwrites with a new seed', (t) => {
   const dir = withTempDir(t, 'id-corrupt')
   const idFile = join(dir, 'identity.json')
   const badBytes = '{"masterSeed":"0123456789abcdef'
@@ -152,47 +152,42 @@ test('JS #2: corrupt identity.json fails loudly, quarantines bytes, and never ov
 
   assert.throws(
     () => createIdentity({ storage: dir }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
-    'corrupt identity.json must throw STATE_FILE_CORRUPT instead of minting a fresh identity'
+    (err) => err.code === 'IDENTITY_UNREADABLE' && err.cause?.code === 'STATE_FILE_CORRUPT',
+    'corrupt identity.json must throw IDENTITY_UNREADABLE instead of minting a fresh identity'
   )
-  assert.equal(existsSync(idFile), false, 'corrupt identity.json must be moved aside')
-  const quarantined = findQuarantined(dir, 'identity.json')
-  assert.equal(quarantined.length, 1, 'corrupt identity.json must be quarantined')
-  assert.equal(readFileSync(join(dir, quarantined[0]), 'utf8'), badBytes)
+  assert.equal(readFileSync(idFile, 'utf8'), badBytes, 'corrupt identity.json stays in place')
+  assert.deepEqual(findQuarantined(dir, 'identity.json'), [])
 
   // Repeat read in the same process must still refuse first-run rotation.
   assert.throws(
     () => createIdentity({ storage: dir }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
-    'second createIdentity after quarantine must still fail loudly'
+    (err) => err.code === 'IDENTITY_UNREADABLE',
+    'second createIdentity must still fail loudly'
   )
   assert.throws(
     () => writeJsonState(idFile, { masterSeed: 'cc'.repeat(32) }),
     (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
-    'direct write after quarantine must remain blocked'
+    'direct write after a failed read must remain blocked'
   )
-  assert.equal(existsSync(idFile), false, 'no replacement identity.json may be written')
+  assert.equal(
+    readFileSync(idFile, 'utf8'),
+    badBytes,
+    'no replacement identity.json may be written'
+  )
 
-  // Fresh process / fresh module restart must ALSO see durable quarantine state and refuse replacement.
+  // A fresh process must refuse the same bytes again.
   const fresh = runSubprocessScript(`
     import assert from 'node:assert/strict'
-    import { existsSync, readFileSync } from 'node:fs'
+    import { readFileSync } from 'node:fs'
     import { join } from 'node:path'
     import { createIdentity } from './src/node/identity.js'
-    import { StateFileError, writeJsonState } from './src/state-file.js'
     const dir = ${JSON.stringify(dir)}
     const idFile = join(dir, 'identity.json')
-    const backup = join(dir, ${JSON.stringify(quarantined[0])})
     assert.throws(
       () => createIdentity({ storage: dir }),
-      (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT'
+      (err) => err.code === 'IDENTITY_UNREADABLE'
     )
-    assert.throws(
-      () => writeJsonState(idFile, { masterSeed: 'dd'.repeat(32) }),
-      (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED'
-    )
-    assert.equal(existsSync(idFile), false)
-    assert.equal(readFileSync(backup, 'utf8'), ${JSON.stringify(badBytes)})
+    assert.equal(readFileSync(idFile, 'utf8'), ${JSON.stringify(badBytes)})
     console.log('FRESH_IDENTITY_BLOCK_OK')
   `)
   assert.equal(
@@ -210,13 +205,10 @@ test('JS #2: identity.json validates persisted key fields while allowing empty s
   writeFileSync(badSeedFile, badSeedRaw, { mode: 0o600 })
   assert.throws(
     () => createIdentity({ storage: badSeedDir }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
-    'invalid nonempty masterSeed must fail validation and quarantine instead of acting absent'
+    (err) => err.code === 'IDENTITY_UNREADABLE',
+    'invalid nonempty masterSeed must fail validation instead of acting absent'
   )
-  assert.equal(existsSync(badSeedFile), false)
-  const qSeed = findQuarantined(badSeedDir, 'identity.json')
-  assert.equal(qSeed.length, 1)
-  assert.equal(readFileSync(join(badSeedDir, qSeed[0]), 'utf8'), badSeedRaw)
+  assert.equal(readFileSync(badSeedFile, 'utf8'), badSeedRaw)
 
   const badMnemonicDir = withTempDir(t, 'id-bad-mnemonic')
   const badMnemonicFile = join(badMnemonicDir, 'identity.json')
@@ -225,8 +217,8 @@ test('JS #2: identity.json validates persisted key fields while allowing empty s
   })
   assert.throws(
     () => createIdentity({ storage: badMnemonicDir }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_CORRUPT',
-    'invalid nonempty mnemonic must fail validation and quarantine'
+    (err) => err.code === 'IDENTITY_UNREADABLE',
+    'invalid nonempty mnemonic must fail validation'
   )
 
   const sentinelDir = withTempDir(t, 'id-sentinel')
@@ -307,8 +299,8 @@ test('JS #2: unreadable identity.json fails loudly without moving or overwriting
 
   assert.throws(
     () => createIdentity({ storage: dir }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_UNREADABLE',
-    'unreadable identity.json must throw STATE_FILE_UNREADABLE'
+    (err) => err.code === 'IDENTITY_UNREADABLE' && err.cause?.code === 'STATE_FILE_UNREADABLE',
+    'unreadable identity.json must throw IDENTITY_UNREADABLE'
   )
   chmodSync(idFile, 0o600)
   assert.equal(readFileSync(idFile, 'utf8'), original, 'unreadable identity.json must stay intact')

@@ -1,0 +1,209 @@
+{
+  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file.",
+  "storageFormat": 1,
+  "markerFile": "storage-format.json",
+  "cases": [
+    {
+      "name": "fresh folder",
+      "files": {},
+      "expect": {
+        "result": "open",
+        "channelKey": "minted",
+        "identity": {
+          "masterSeed": "minted",
+          "founded": "",
+          "formerFounded": [],
+          "accessKeys": {}
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "0.5.0 folder: legacy mnemonic",
+      "files": {
+        "identity.json": "{\n  \"mnemonic\": \"legal winner thank year wave sausage worth useful legal winner thank yellow\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  }\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
+        "identity": {
+          "masterSeed": "bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91",
+          "founded": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "formerFounded": [],
+          "accessKeys": {
+            "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2": "0707070707070707070707070707070707070707070707070707070707070707"
+          }
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "main folder: masterSeed, formerFounded and a field this engine does not know",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
+        "identity": {
+          "masterSeed": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "founded": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "formerFounded": [
+            "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+          ],
+          "accessKeys": {
+            "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2": "0707070707070707070707070707070707070707070707070707070707070707"
+          },
+          "laterField": {
+            "added": "by a newer engine",
+            "list": [
+              1,
+              "two",
+              null
+            ]
+          }
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "marked folder at this engine format",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "storage-format.json": "{\n  \"format\": 1\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
+        "identity": {
+          "masterSeed": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "founded": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "formerFounded": [
+            "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+          ],
+          "accessKeys": {
+            "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2": "0707070707070707070707070707070707070707070707070707070707070707"
+          },
+          "laterField": {
+            "added": "by a newer engine",
+            "list": [
+              1,
+              "two",
+              null
+            ]
+          }
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "vault.enc unlocked with its key",
+      "vaultKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "vault.enc": "{\n  \"v\": 1,\n  \"alg\": \"xsalsa20-poly1305\",\n  \"channelKey\": \"add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855\",\n  \"ownerPublicKey\": \"e28ddc6fcadc1965dca0dc5fb24f069c65d65f7a44359a92849a0ca493d74d28\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"sealPublicKey\": \"0f1501c58dd354a6db225f17cf3a47c01acc2ce77e36a82ec9f2304dcb987321\",\n  \"nonce\": \"d63d3e2ef77a4780b8ec0dd4baca9da763aa4dab5e3a4453\",\n  \"ct\": \"bf82c49e6fef649dbf3d1adc57560040abaa8880d1bb1566342b6a5e78eff12ef0bf411ca4506301e1e96748aa5c5fb5c37ea7e27ebaecd9c118140da02f547de21892140c5eab1028548c767c175718b738269f2226deea2bbc6466b4427b71a9a94438b6fc013bc9c94c2fe7efc69a4ce458e66ce13767671a61b15f3c18594c84b4a6a13763b95699da83975242966caaabc7e646231fc48d3f2bc64b8941996bca2aa1f01d459a816275d06e191978f3cc5f68b07d5f13f23eccb0656b1fcb800973f481f185b869ffdceb6c83aa68b37fce643c01217a466b19a49b61d7b9a71db786b7a566ce7fbbd1296577d2d6de0cd90916245b\",\n  \"slots\": [\n    {\n      \"id\": \"2c73b9c4-09ca-48d4-8319-d622bf9f45cd\",\n      \"kind\": \"keychain\",\n      \"label\": \"Device Keychain\",\n      \"createdAt\": 1797641243180,\n      \"kdf\": \"raw\"\n    }\n  ]\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855",
+        "identity": {
+          "masterSeed": "",
+          "founded": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+          "formerFounded": [
+            "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+            "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+          ],
+          "accessKeys": {},
+          "laterField": {
+            "added": "by a newer engine",
+            "list": [
+              1,
+              "two",
+              null
+            ]
+          }
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "vault.enc without its key",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "vault.enc": "{\n  \"v\": 1,\n  \"alg\": \"xsalsa20-poly1305\",\n  \"channelKey\": \"add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855\",\n  \"ownerPublicKey\": \"e28ddc6fcadc1965dca0dc5fb24f069c65d65f7a44359a92849a0ca493d74d28\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"sealPublicKey\": \"0f1501c58dd354a6db225f17cf3a47c01acc2ce77e36a82ec9f2304dcb987321\",\n  \"nonce\": \"d63d3e2ef77a4780b8ec0dd4baca9da763aa4dab5e3a4453\",\n  \"ct\": \"bf82c49e6fef649dbf3d1adc57560040abaa8880d1bb1566342b6a5e78eff12ef0bf411ca4506301e1e96748aa5c5fb5c37ea7e27ebaecd9c118140da02f547de21892140c5eab1028548c767c175718b738269f2226deea2bbc6466b4427b71a9a94438b6fc013bc9c94c2fe7efc69a4ce458e66ce13767671a61b15f3c18594c84b4a6a13763b95699da83975242966caaabc7e646231fc48d3f2bc64b8941996bca2aa1f01d459a816275d06e191978f3cc5f68b07d5f13f23eccb0656b1fcb800973f481f185b869ffdceb6c83aa68b37fce643c01217a466b19a49b61d7b9a71db786b7a566ce7fbbd1296577d2d6de0cd90916245b\",\n  \"slots\": [\n    {\n      \"id\": \"2c73b9c4-09ca-48d4-8319-d622bf9f45cd\",\n      \"kind\": \"keychain\",\n      \"label\": \"Device Keychain\",\n      \"createdAt\": 1797641243180,\n      \"kdf\": \"raw\"\n    }\n  ]\n}\n"
+      },
+      "expect": {
+        "result": "locked",
+        "format": 1
+      }
+    },
+    {
+      "name": "vault.enc in a vault version this engine cannot read",
+      "vaultKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "vault.enc": "{\n  \"v\": 2,\n  \"alg\": \"xsalsa20-poly1305\",\n  \"channelKey\": \"add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855\",\n  \"ownerPublicKey\": \"e28ddc6fcadc1965dca0dc5fb24f069c65d65f7a44359a92849a0ca493d74d28\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"sealPublicKey\": \"0f1501c58dd354a6db225f17cf3a47c01acc2ce77e36a82ec9f2304dcb987321\",\n  \"nonce\": \"d63d3e2ef77a4780b8ec0dd4baca9da763aa4dab5e3a4453\",\n  \"ct\": \"bf82c49e6fef649dbf3d1adc57560040abaa8880d1bb1566342b6a5e78eff12ef0bf411ca4506301e1e96748aa5c5fb5c37ea7e27ebaecd9c118140da02f547de21892140c5eab1028548c767c175718b738269f2226deea2bbc6466b4427b71a9a94438b6fc013bc9c94c2fe7efc69a4ce458e66ce13767671a61b15f3c18594c84b4a6a13763b95699da83975242966caaabc7e646231fc48d3f2bc64b8941996bca2aa1f01d459a816275d06e191978f3cc5f68b07d5f13f23eccb0656b1fcb800973f481f185b869ffdceb6c83aa68b37fce643c01217a466b19a49b61d7b9a71db786b7a566ce7fbbd1296577d2d6de0cd90916245b\",\n  \"slots\": [\n    {\n      \"id\": \"2c73b9c4-09ca-48d4-8319-d622bf9f45cd\",\n      \"kind\": \"keychain\",\n      \"label\": \"Device Keychain\",\n      \"createdAt\": 1797641243180,\n      \"kdf\": \"raw\"\n    }\n  ]\n}\n"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "IDENTITY_UNREADABLE"
+      }
+    },
+    {
+      "name": "vault.enc whose payload holds no seed this engine reads",
+      "vaultKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {},\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "vault.enc": "{\n  \"v\": 1,\n  \"alg\": \"xsalsa20-poly1305\",\n  \"channelKey\": \"add43c36d76c54332782a1ec8f599d140afd084aa97e68bc21570fda27e05855\",\n  \"ownerPublicKey\": \"e28ddc6fcadc1965dca0dc5fb24f069c65d65f7a44359a92849a0ca493d74d28\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"sealPublicKey\": \"0f1501c58dd354a6db225f17cf3a47c01acc2ce77e36a82ec9f2304dcb987321\",\n  \"nonce\": \"82ebf908d5312173f4891bb38672ac6ff9b23b6e6b6a409b\",\n  \"ct\": \"a910def8367192e4c261a4aa4bf2f1c6ff128f8c3d743158a908bd8d5a1420b455a9eed856dfc6298f95d3a2446e8e787647cd7f8100c601120a72af1c1ee6797084932ca836e5e678752bb9c0a99a6a5c4e41aeef70730de1381e93afcff4797d9753c306a72984c6d50b6dea6cb58726c1909b2a0bc32c9d506ef07785850dd6dfc019faa50ebb5807c3df69\",\n  \"slots\": [\n    {\n      \"id\": \"144319db-c39b-4cfe-b8fe-a75d474ff9af\",\n      \"kind\": \"keychain\",\n      \"label\": \"Device Keychain\",\n      \"createdAt\": 1797641243183,\n      \"kdf\": \"raw\"\n    }\n  ]\n}\n"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "IDENTITY_UNREADABLE"
+      }
+    },
+    {
+      "name": "marker newer than this engine",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "storage-format.json": "{\n  \"format\": 2\n}\n"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "STORAGE_FORMAT_TOO_NEW"
+      }
+    },
+    {
+      "name": "marker this engine cannot read",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n",
+        "storage-format.json": "{\"format\":"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "STORAGE_FORMAT_UNREADABLE"
+      }
+    },
+    {
+      "name": "corrupt identity.json",
+      "files": {
+        "identity.json": "{\"masterSeed\":\"a1a1a1a1a1a1a1a1a1a1"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "IDENTITY_UNREADABLE"
+      }
+    },
+    {
+      "name": "identity.json seed in a shape this engine cannot read",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c\",\n  \"founded\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\",\n  \"formerFounded\": [\n    \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n    \"e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5\"\n  ],\n  \"accessKeys\": {\n    \"f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2\": \"0707070707070707070707070707070707070707070707070707070707070707\"\n  },\n  \"laterField\": {\n    \"added\": \"by a newer engine\",\n    \"list\": [\n      1,\n      \"two\",\n      null\n    ]\n  }\n}\n"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "IDENTITY_UNREADABLE"
+      }
+    }
+  ]
+}

@@ -97,6 +97,34 @@ test('Mac Replace opens B without A’s follows; Import adds only the selected r
   assert.deepEqual(names(restarted.api), ['Creator X', 'Creator Y'])
 })
 
+test('Mac Replace keeps Soulseek login and sharing separate even without any Discover follows', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-soulseek-upgrade-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const legacy = await openSession(t, storage, ACCOUNT_A)
+  const prefs = {
+    slskUser: 'offline-one', slskPass: 'synthetic', slskServer: '127.0.0.1:9',
+    slskShare: true, slskListenPort: 0, slskShareMaxFiles: 42
+  }
+  legacy.api.state.settings.update(prefs)
+  await legacy.close()
+  const b = await openSession(t, storage, ACCOUNT_B, true)
+  const settings = b.api.state.settings
+  for (const [key, value] of Object.entries(prefs)) {
+    assert.ok(settings.get(key) !== value, `${key} inherited from A`)
+  }
+  assert.equal(settings.view().settings.slskPass.set, false)
+  settings.update({ slskUser: 'offline-two', slskServer: '127.0.0.1:9' })
+  await b.close()
+  const back = await openSession(t, storage, ACCOUNT_A, true)
+  for (const [key, value] of Object.entries(prefs)) {
+    assert.ok(back.api.state.settings.get(key) === value, `${key} not restored`)
+  }
+  await back.close()
+  const again = await openSession(t, storage, ACCOUNT_B, true)
+  assert.equal(again.api.state.settings.get('slskUser'), 'offline-two')
+  assert.equal(again.api.state.settings.get('slskShare'), false)
+})
+
 test('a Mac upgrade straight into B reserves the old device list for A before replacing identity', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-discover-upgrade-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))

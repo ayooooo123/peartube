@@ -99,7 +99,8 @@ function libraryStore(c) {
     },
     async sync(node) {
       const local = [...items.values()].map((r) => ({ id: r.id, [c.at]: r[c.at] }))
-      const plan = (await node.accountMergePlan({ [c.plan]: local }))[c.plan] || {}
+      const plan = (await node.accountMergePlan({ [c.plan]: local }))[c.plan]
+      assert.ok(plan, `${c.name} has an account merge plan`)
       for (const id of plan.remove || []) items.delete(id)
       for (const rec of plan.put || []) items.set(rec.id, rec)
       for (const id of plan.upload || []) await node.accountPut(c.prefix + id, items.get(id))
@@ -176,7 +177,7 @@ test(
         const title = 'ﷺ'.repeat(299) + 'x'
         const id = `sig:${artist.normalize('NFKD')}|${title.normalize('NFKD')}`
         const key = 'like:' + id
-        await nodeA.accountPut(key, { title, artist, likedAt: Date.now() })
+        await assert.doesNotReject(nodeA.accountPut(key, { title, artist, likedAt: Date.now() }))
         const plan = await nodeA.accountMergePlan({ likedSongs: [] })
         assert.deepEqual(
           plan.likedSongs.put.map((r) => r.id),

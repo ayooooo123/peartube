@@ -29,7 +29,12 @@ class LibraryIsolationTest {
     private val song = SavedSongRecord("sig:band|dawn", "Dawn", "Band")
     private val artist = FavoriteArtistRecord(name = "Band")
     private val models = mutableListOf<AppModel>()
-    private fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+    private fun Any.field(name: String): Any {
+        val field = javaClass.declaredFields.firstOrNull { it.name == name }
+            ?: throw AssertionError("${javaClass.simpleName} has no $name")
+        field.isAccessible = true
+        return field.get(this) ?: throw AssertionError("$name was not initialized")
+    }
     private fun AppModel.call(name: String, vararg args: Any): Any? {
         val method = javaClass.declaredMethods.single { it.name == name }
         method.isAccessible = true
@@ -63,6 +68,39 @@ class LibraryIsolationTest {
         File(app.filesDir, "library-writes.json").writeText(queue.toString())
     }
 
+    @Test fun importPersistsTheWholeBatchOnceBeforeItsFirstSend() {
+        val model = start(old)
+        val queue = model.field("libraryWrites")
+        val file = File(app.filesDir, "batch.json")
+        val snapshots = linkedSetOf<String>()
+        // Observe the last committed queue before each replacement, then the
+        // final one at dispatch. Never expose a partially imported collection.
+        val observed = object : File(file.path) {
+            override fun getPath(): String {
+                if (file.exists()) snapshots.add(file.readText())
+                return super.getPath()
+            }
+        }
+        queue.javaClass.getDeclaredField("file").apply { isAccessible = true }.set(queue, observed)
+        val records = (1..20).map { song.copy(id = "key:$it", title = "Song $it") }
+        val expected = records.map { "like:${it.id}" }
+        val atSend = ConcurrentLinkedQueue<Pair<Int, List<String>>>()
+        val writer: (String, JSONObject?) -> Boolean = { _, _ ->
+            val persisted = file.readText()
+            snapshots.add(persisted)
+            val rows = JSONArray(persisted)
+            atSend.add(snapshots.size to List(rows.length()) { rows.getJSONObject(it).getString("key") })
+            false
+        }
+        queue.javaClass.getDeclaredField("send").apply { isAccessible = true }.set(queue, writer)
+        model.likedSongs.value = records
+        model.snapshot()
+        val upload = JSONObject().put("upload", JSONArray(records.map { it.id }))
+        model.call("uploadLocalLibraryItems", AccountMergePlan.from(JSONObject().put("likedSongs", upload)))
+        queue.javaClass.getMethod("flush").invoke(queue)
+        assertEquals(1 to expected, atSend.peek())
+    }
+
     @Test fun batchLikesAndUnlikesQueueEveryChangedSongOnce() {
         val model = start(old)
         val queue = model.field("libraryWrites")
@@ -92,7 +130,11 @@ class LibraryIsolationTest {
     private fun enrichedQuickPick(remote: Boolean) {
         val model = start(old)
         model.favoriteArtists.value = listOf(artist)
-        fun snapshotId() = model.snapshot().getJSONArray("followedArtists").getJSONObject(0).getString("id")
+        fun snapshotId(): String {
+            val follows = model.snapshot().optJSONArray("followedArtists")
+            assertEquals(1, follows?.length())
+            return follows!!.getJSONObject(0).getString("id")
+        }
         val original = snapshotId()
         assertEquals("name:band", original)
         val browseId = "UCResolvedBand"

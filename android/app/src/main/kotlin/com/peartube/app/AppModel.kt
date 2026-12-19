@@ -10749,7 +10749,10 @@ class AppModel(private val app: Application) {
         } finally {
             applyingRemoteSync = false
         }
-        uploadLocalLibraryItems(plan)
+        if (uploadLocalLibraryItems(plan)) {
+            // An existing sender may be sleeping between retries. Save even then.
+            withContext(Dispatchers.IO) { session.persistBatch() }
+        }
     }
 
     private fun applyRemoteLibraryPlans(plan: AccountMergePlan) {
@@ -10769,20 +10772,31 @@ class AppModel(private val app: Application) {
     }
 
     /** Writes the likes and follows only this device holds (made before they synced), and any write still waiting. */
-    private fun uploadLocalLibraryItems(plan: AccountMergePlan) {
-        if (linkingLibrary || mergeLibrary !== libraryWrites) return
+    private fun uploadLocalLibraryItems(plan: AccountMergePlan): Boolean {
+        if (linkingLibrary || mergeLibrary !== libraryWrites) return false
+        if (plan.likedSongs.upload.isEmpty() && plan.followedArtists.upload.isEmpty()) {
+            flushLibraryWrites()
+            return false
+        }
         val pending = libraryMergeEdits ?: libraryWrites.pendingKeys()
-        val likedById = likedSongs.value.associateBy { it.id }
-        plan.likedSongs.upload.forEach { id ->
-            val key = LibrarySyncReducer.likeKey(id)
-            if (key !in pending) likedById[id]?.let { libraryWrites.enqueue(key, it.toLikeAccountJson()) }
+        val batch = linkedMapOf<String, JSONObject>()
+        if (plan.likedSongs.upload.isNotEmpty()) {
+            val likedById = likedSongs.value.associateBy { it.id }
+            for (id in plan.likedSongs.upload) {
+                val key = LibrarySyncReducer.likeKey(id)
+                if (key !in pending) likedById[id]?.let { batch[key] = it.toLikeAccountJson() }
+            }
         }
-        val artistsById = favoriteArtists.value.associateBy { it.accountId }
-        plan.followedArtists.upload.forEach { id ->
-            val key = LibrarySyncReducer.artistKey(id)
-            if (key !in pending) artistsById[id]?.let { libraryWrites.enqueue(key, it.toAccountJson()) }
+        if (plan.followedArtists.upload.isNotEmpty()) {
+            val artistsById = favoriteArtists.value.associateBy { it.accountId }
+            for (id in plan.followedArtists.upload) {
+                val key = LibrarySyncReducer.artistKey(id)
+                if (key !in pending) artistsById[id]?.let { batch[key] = it.toAccountJson() }
+            }
         }
+        libraryWrites.enqueueAll(batch)
         flushLibraryWrites()
+        return batch.isNotEmpty()
     }
 
     /**

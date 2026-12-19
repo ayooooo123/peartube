@@ -24,6 +24,7 @@ class LibraryAccountWrites(
     private val lock = Any()
     private val sending = Any()
     private val pending = LinkedHashMap<String, Write>()
+    private var needsSave = false
 
     init {
         runCatching { JSONArray(file.readText()) }.getOrNull()?.let { arr ->
@@ -44,6 +45,16 @@ class LibraryAccountWrites(
             pending[key] = Write(key, value)
             persist()
         }
+    }
+
+    /** Publish the whole import alongside local edits. The IO writer saves it before dispatch. */
+    fun enqueueAll(items: Map<String, JSONObject>) = synchronized(lock) {
+        for ((key, value) in items) pending[key] = Write(key, value)
+        if (items.isNotEmpty()) needsSave = true
+    }
+
+    fun persistBatch() = synchronized(lock) {
+        if (needsSave) persist()
     }
 
     /** Sends the waiting writes in order and stops at the first the account does not take. Returns whether none wait. */
@@ -69,21 +80,25 @@ class LibraryAccountWrites(
             }
             next = first()
         }
-        true
+        synchronized(lock) { pending.isEmpty() }
     }
 
-    private fun first(): Write? = synchronized(lock) { pending.values.firstOrNull() }
+    private fun first(): Write? = synchronized(lock) {
+        if (needsSave) persist()
+        if (needsSave) null else pending.values.firstOrNull()
+    }
 
     private fun persist() {
         val arr = JSONArray()
         for (w in pending.values) arr.put(JSONObject().put("key", w.key).apply { w.value?.let { put("value", it) } })
         val tmp = File(file.path + ".tmp")
-        runCatching {
-            tmp.writeText(arr.toString())
+        val data = arr.toString()
+        needsSave = runCatching {
+            tmp.writeText(data)
             if (!tmp.renameTo(file)) {
-                file.writeText(arr.toString())
+                file.writeText(data)
                 tmp.delete()
             }
-        }
+        }.isFailure
     }
 }

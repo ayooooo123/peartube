@@ -246,6 +246,7 @@ export function createDevicePairing(
               nonceC: b4a.from(req.nonceC),
               channelWriterKeyHex: b4a.toString(req.channelWriterKey, 'hex'),
               accountWriterKeyHex: b4a.toString(req.accountWriterKey, 'hex'),
+              stopTimer: () => clearTimeout(reqTimer),
               resolve: (decision) => {
                 clearTimeout(reqTimer)
                 resolve(decision)
@@ -339,38 +340,49 @@ export function createDevicePairing(
       nonceC: req.nonceC
     })
     const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
+    let encrypted
     try {
-      if (
-        ctx.channel?.channel?.writable &&
-        ctx.channel.primaryKey === accountChannelKey &&
-        req.channelWriterKeyHex &&
-        !/^0+$/.test(req.channelWriterKeyHex) &&
-        req.channelWriterKeyHex !== ctx.channel.primaryKey
-      ) {
-        // A writer change, in the node's order of them: a rename of this writer reads its role
-        // after this grant, or writes before it.
-        await inWriterOrder(() =>
-          ctx.channel.grantWriter(req.channelWriterKeyHex, {
-            role: 'owner',
-            alias: req.deviceName,
-            indexer: true
-          })
-        ).catch(() => {})
-      }
-      const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
+      encrypted = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
         channelKey: accountChannelKey,
         accountKey: idVault.accountKey,
         inviterName: cur.deviceName
       })
-      const resolve = req.resolve
-      cur.pending = null
-      resolve({ approved: true, nonce, ciphertext, error: '' })
-      endActive('Pairing completed')
-      return { approved: true, deviceName: req.deviceName, sasCode: req.sasCode }
     } finally {
       zeroizeBuf(sessionKey)
     }
+    // The request is this approve's from here, before its first await: a cancel, a vault lock, a
+    // close or the request's timer sent behind it no longer deny it, so the device is approved
+    // exactly when its writer is granted and this approve says so.
+    cur.pending = null
+    req.stopTimer()
+    if (
+      ctx.channel?.channel?.writable &&
+      ctx.channel.primaryKey === accountChannelKey &&
+      req.channelWriterKeyHex &&
+      !/^0+$/.test(req.channelWriterKeyHex) &&
+      req.channelWriterKeyHex !== ctx.channel.primaryKey
+    ) {
+      // A writer change, in the node's order of them: a rename of this writer reads its role
+      // after this grant, or writes before it.
+      await inWriterOrder(() =>
+        ctx.channel.grantWriter(req.channelWriterKeyHex, {
+          role: 'owner',
+          alias: req.deviceName,
+          indexer: true
+        })
+      ).catch(() => {})
+    }
+    req.resolve({
+      approved: true,
+      nonce: encrypted.nonce,
+      ciphertext: encrypted.ciphertext,
+      error: ''
+    })
+    // An end that ran during the grant ended this session already; a session started since is not
+    // this approve's to end.
+    if (active === cur) endActive('Pairing completed')
+    return { approved: true, deviceName: req.deviceName, sasCode: req.sasCode }
   }
 
   function deny(requestId, reason = 'denied') {

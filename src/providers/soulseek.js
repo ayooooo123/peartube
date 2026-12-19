@@ -165,6 +165,13 @@ export function listPlaced(dir, name, partDir) {
   rmSync(join(partDir, PART_INTO), { force: true })
 }
 
+// Writes `text`, the sidecar of the placed file `file` (`<file>.json`: the id and title of a clip or film), unless one
+// is there. The write is durable and whole (`writeJsonState`): the note of a move goes only after it (`listPlaced`),
+// and a sidecar that a stop cut would never be written again.
+export function writeSidecar(file, text) {
+  if (!existsSync(`${file}.json`)) writeJsonState(`${file}.json`, JSON.parse(text), { spaces: 0 })
+}
+
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
 // `worklet/worker.js` statically imports `peartube-soulseek-bare` and registers it here at boot.
 let registeredSoulseekAddon = null
@@ -1035,7 +1042,18 @@ export function createSoulseekPlugin({
         try {
           // This file's own planned name is not reserved against itself.
           const others = reserved.filter((_, j) => j !== i)
-          let dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
+          let dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir, (free) => {
+            // A new name goes into the plan before the move: after a stop past the rename, the file at that name
+            // is this download by the identity in the plan, and the next start lists it.
+            const to = p.to
+            p.to = relative(root, free)
+            if (!saveJobs()) {
+              p.to = to
+              throw new Error(
+                'The job list could not be saved, so no file was moved. The download is kept.'
+              )
+            }
+          })
           if (dst) {
             reserved[i] = dst
             p.to = relative(root, dst)
@@ -1047,8 +1065,7 @@ export function createSoulseekPlugin({
             // planned name is this download only when it has the identity in the plan.
             dst = planned
           } else continue
-          if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
-            writeFileSync(`${dst}.json`, p.sidecar)
+          if (typeof p.sidecar === 'string') writeSidecar(dst, p.sidecar)
           listPlaced(dirname(dst), basename(dst), partDir.dir)
         } catch (err) {
           failure ||= err?.message || String(err)
@@ -1238,8 +1255,7 @@ export function createSoulseekPlugin({
     p.to = relative(resolve(root), to)
     setIdentity(p, fileIdentity(to))
     try {
-      if (typeof p.sidecar === 'string' && !existsSync(`${to}.json`))
-        writeFileSync(`${to}.json`, p.sidecar)
+      if (typeof p.sidecar === 'string') writeSidecar(to, p.sidecar)
       listPlaced(dirname(to), basename(to), record.dir)
     } catch (err) {
       logger.warn('soulseek finishing a stopped move failed:', err?.message || err)
@@ -1247,13 +1263,15 @@ export function createSoulseekPlugin({
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
-  // the folder, or a path in `reserved`, takes that name in any case or Unicode form. Returns where it went. Returns
+  // the folder, or a path in `reserved`, takes that name in any case or Unicode form; `renamed` takes that free name
+  // before the move, and a throw keeps the download where it is. Returns where it went. Returns
   // null when `src` is gone: then only the plan's `identity` (`fileIdentity`) shows which file at the planned name is
   // this download. A file at the planned name is never taken as this download for its bytes alone: only a file that
   // this placement moved is the provider's, and only that file can be removed.
-  function placeSaved(src, planned, reserved, partDir) {
+  function placeSaved(src, planned, reserved, partDir, renamed) {
     if (!existsSync(src)) return null
     const dst = freePath(dirname(planned), basename(planned), reserved)
+    if (dst !== planned) renamed(dst)
     mkdirSync(dirname(dst), { recursive: true })
     moveFile(src, dst, partDir)
     return dst
@@ -1601,11 +1619,11 @@ export function createSoulseekPlugin({
             // A copy across file systems is a new file: the plan takes its identity, so a list write that fails below
             // leaves the proof of which file at `to` is this download (the failed job's save writes the plan).
             setIdentity(job.placing[i], fileIdentity(dst))
-            // Noted as it lands: a later move that fails leaves this file out of its download folder, so a restart's
-            // `finishPlacing` skips it and only this note keeps it on the list of files the relay mirrored. The note
-            // of a copy goes only then.
+            // The sidecar, then the list, before the note of a copy goes: once the note is gone, a restart's
+            // `finishPlacing` that finds this file's download gone skips it, so what it would write must be on the
+            // disk already. Noted as it lands: only the list keeps the file on the list of files the relay mirrored.
+            if (sidecar) writeSidecar(dst, sidecar)
             listPlaced(finalAlbumDir, basename(dst), job.partDir.dir)
-            if (sidecar) writeFileSync(`${dst}.json`, sidecar)
           }
         } finally {
           // A temp folder that does not go (the drive went offline) keeps its record, so a restart removes the copy

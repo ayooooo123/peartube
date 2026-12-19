@@ -107,7 +107,7 @@ private fun mediaSize(bytes: Long): String = when {
     bytes >= MEDIA_GB -> "%.1f GB".format(Locale.ROOT, bytes.toDouble() / MEDIA_GB)
     bytes >= 1_000_000L -> "%.1f MB".format(Locale.ROOT, bytes / 1_000_000.0)
     bytes >= 1_000L -> "${(bytes + 500) / 1_000} KB"
-    else -> "$bytes B"
+    else -> "${bytes.coerceAtLeast(0L)} B"
 }
 
 @Composable
@@ -117,7 +117,14 @@ private fun StorageFolders(label: String, folders: List<StorageDirUsage>) {
     for (folder in folders) {
         if (folder.bytes <= 0) continue
         Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(folder.name, modifier = Modifier.weight(1f), color = Ink, fontSize = 12.sp)
+            Text(
+                folder.name,
+                modifier = Modifier.weight(1f),
+                color = Ink,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(mediaSize(folder.bytes), color = Ink, fontSize = 12.sp, style = TabularNumStyle)
         }
     }
@@ -929,9 +936,10 @@ fun SettingsScreen(model: AppModel) {
                                     val choices = listOf(5, 10, 25, 50, 100, 0)
                                     val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
                                     val cachedBytes = status?.cachedBytes ?: 0L
-                                    val ownedBytes = status?.blobBytes ?: 0L
-                                    val pinnedBytes = status?.pinnedBytes ?: 0L
-                                    val savedBytes = ownedBytes + pinnedBytes
+                                    val ownedBytes = (status?.blobBytes ?: 0L).coerceAtLeast(0L)
+                                    // The engine reports the union of pinned and kept copies, excluding owned media.
+                                    val heldBytes = (status?.pinnedBytes ?: 0L).coerceAtLeast(0L)
+                                    val savedBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
                                     val progress = if (cacheMaxGb > 0) {
                                         (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
                                     } else {
@@ -970,7 +978,7 @@ fun SettingsScreen(model: AppModel) {
                                         )
                                     }
                                     Text(
-                                        text = "Your channel: ${mediaSize(ownedBytes)} · Pinned: ${mediaSize(pinnedBytes)}",
+                                        text = "Your channel: ${mediaSize(ownedBytes)} · Pinned and kept: ${mediaSize(heldBytes)}",
                                         color = Dim,
                                         fontSize = 12.sp,
                                     )

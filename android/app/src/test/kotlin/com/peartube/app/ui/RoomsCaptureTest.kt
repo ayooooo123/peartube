@@ -254,7 +254,7 @@ class RoomsCaptureTest {
         activity.setContent { SettingsScreen(model) }
         fun shown(label: String) = rule.onNodeWithText(label, substring = true).performScrollTo().assertIsDisplayed()
         shown("3.5 GB")
-        shown("Your channel: 2.0 GB · Pinned: 1.5 GB")
+        shown("Your channel: 2.0 GB · Pinned and kept: 1.5 GB")
         shown("5.0 GB")
         shown("OF 10 GB")
         val bar = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo))
@@ -270,6 +270,48 @@ class RoomsCaptureTest {
         shown("APP DIRS")
         folder("files", "800 B")
         capture("media-storage-folders")
+    }
+
+    @Test @Config(qualifiers = "w320dp-h800dp-xhdpi")
+    fun longFolderNamesLeaveRoomForTheFullSize() {
+        newActivity()
+        val model = newModel()
+        model.settingsWorkspaceName.value = "Media"
+        val storage = StorageDirUsage("sample-storage-folder-with-a-long-name", 123_000_000L, 2)
+        val app = StorageDirUsage("sample-application-folder-with-a-long-name", 12_000_000_000L, 3)
+        model.storageBreakdown.value = StorageBreakdown(storageSubdirs = listOf(storage), androidDirs = listOf(app))
+        activity.setContent { SettingsScreen(model) }
+        for ((folder, size) in listOf(storage to "123.0 MB", app to "12.0 GB")) {
+            rule.onNode(hasText(folder.name) and hasText(size)).performScrollTo().assertIsDisplayed()
+            for (text in listOf(folder.name, size)) {
+                val layouts = mutableListOf<TextLayoutResult>()
+                rule.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed()
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                assertEquals("$text must stay on one line", 1, layout.lineCount)
+                if (text == size) {
+                    assertTrue("$size must not be truncated", !layout.isLineEllipsized(0))
+                    assertTrue("$size must fit", layout.getLineLeft(0) >= 0 && layout.getLineRight(0) <= layout.size.width)
+                }
+            }
+        }
+        capture("media-storage-narrow")
+    }
+
+    @Test fun mediaStorageClampsNegativeBytesAndSaturatesTheSavedTotal() {
+        newActivity()
+        val model = newModel()
+        model.settingsWorkspaceName.value = "Media"
+        val status = Status.from(JSONObject().put("blobBytes", -1L).put("pinnedBytes", 700L).put("cachedBytes", -1L))
+        model.status.value = status
+        activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("Your channel: 0 B · Pinned and kept: 700 B").assertExists()
+        rule.onNodeWithText("700 B").assertExists()
+        rule.onNodeWithText("0 B").assertExists()
+        model.status.value = status.copy(blobBytes = 800L, pinnedBytes = -1L)
+        rule.onNodeWithText("800 B").assertExists()
+        model.status.value = status.copy(blobBytes = Long.MAX_VALUE, pinnedBytes = 1L)
+        rule.onNodeWithText("9223372036.9 GB").assertExists()
     }
 
     @Test @Config(qualifiers = "w640dp-h360dp-xhdpi")

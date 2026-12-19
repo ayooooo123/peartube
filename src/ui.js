@@ -3125,6 +3125,7 @@ function selectLikedChannel (channel = '') {
   likedMap.clear()
   legacyLiked.clear()
   likeWrites.clear()
+  likeVersions.clear()
   clearTimeout(likeRetry)
   likeDraining = false
   likedMergeEdits = null
@@ -3171,27 +3172,68 @@ const likedFromAccount = r => ({ id: r.id, addedAt: r.likedAt || 0, title: r.tit
 // until the account confirms it. An unlike stays a pending delete until then, so a refresh that still finds the
 // like on the account cannot bring it back; a like made after it replaces it and goes out once the delete is done.
 const LIKE_WRITES_KEY = 'peartube.likedWrites.v1'
-const likeWrites = new Map() // song id -> { op: 'put', value } | { op: 'del' }
+const likeWrites = new Map()
+const likeVersions = new Map()
+// One atomic localStorage write per song. Acknowledgements live separately: an
+// old tab must never remove or overwrite another tab's more recent edit.
+const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
+const ackKey = id => 'peartube.likeAck.v2:' + likedChannel + ':' + id
+function readLikeEdit (id) {
+  const raw = localStorage.getItem(editPrefix() + id)
+  if (!raw) return
+  const w = JSON.parse(raw)
+  const ack = JSON.parse(localStorage.getItem(ackKey(id)) || 'null')
+  const confirmed = ack?.version === w.version
+  if (likeVersions.get(id) !== w.version) {
+    likedMergeEdits?.add(id)
+    likeVersions.set(id, w.version)
+  }
+  // An older request finishing last on an HTTP origin without Web Locks
+  // invalidates confirmation of the current edit. Resend that edit, not the old one.
+  if (confirmed) likeWrites.delete(id)
+  else if (likeWrites.get(id)?.version !== w.version) likeWrites.set(id, w)
+  const value = confirmed && 'remote' in ack ? ack.remote : w.value
+  if (value) likedMap.set(id, likedFromAccount(value))
+  else likedMap.delete(id)
+}
 function loadLikeWrites () {
   try {
-    const raw = JSON.parse(localStorage.getItem(LIKE_WRITES_KEY + likedSuffix) || '[]')
-    for (const w of Array.isArray(raw) ? raw : []) {
-      if (!w || typeof w.id !== 'string' || !w.id) continue
-      if (w.op === 'del') likeWrites.set(w.id, { op: 'del' })
-      else if (w.op === 'put' && w.value) likeWrites.set(w.id, { op: 'put', value: w.value })
+    const old = LIKE_WRITES_KEY + likedSuffix
+    const raw = localStorage.getItem(old)
+    if (raw) {
+      for (const w of JSON.parse(raw)) {
+        if (!w?.id || (w.op !== 'del' && !(w.op === 'put' && w.value))) continue
+        const key = editPrefix() + w.id
+        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({ ...w, version: 'legacy' }))
+      }
+      localStorage.removeItem(old)
     }
-  } catch (err) { /* ignore storage errors */ }
+    const prefix = editPrefix()
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key?.startsWith(prefix)) readLikeEdit(key.slice(prefix.length))
+    }
+  } catch (err) { /* storage disabled */ }
 }
-function saveLikeWrites () {
-  try { localStorage.setItem(LIKE_WRITES_KEY + likedSuffix, JSON.stringify([...likeWrites].map(([id, w]) => ({ id, ...w })))) } catch (err) { /* ignore storage errors */ }
+function rememberRemoteLike (id, remote) {
+  const version = likeVersions.get(id)
+  if (!version) return
+  try { localStorage.setItem(ackKey(id), JSON.stringify({ version, remote })) } catch (err) { /* storage disabled */ }
 }
+globalThis.addEventListener?.('storage', event => {
+  if (!likedChannel || !event.key?.startsWith(editPrefix())) return
+  readLikeEdit(event.key.slice(editPrefix().length))
+  syncLikedUi()
+})
 // A merge may arrive after the account has already acknowledged a newer edit.
 let likedMergeEdits = null
 function writeLike (id, w) {
   if (likedChannel === 'guest') return
   likedMergeEdits?.add(id)
+  w.version = Date.now() + ':' + Math.random()
+  likeVersions.set(id, w.version)
   likeWrites.set(id, w)
-  saveLikeWrites()
+  try { localStorage.setItem(editPrefix() + id, JSON.stringify(w)) } catch (err) { /* keep retrying in memory */ }
   drainLikeWrites()
 }
 let likeDraining = false
@@ -3207,8 +3249,22 @@ async function drainLikeWrites () {
       if (first.done) return
       const [id, w] = first.value
       try {
-        if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
-        else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id) + '&' + owner, { method: 'DELETE' })
+        const send = async () => {
+          if (generation !== S.likedGeneration) return
+          try { readLikeEdit(id) } catch (err) { /* storage disabled */ }
+          if (likeWrites.get(id) !== w) return
+          if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
+          else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id) + '&' + owner, { method: 'DELETE' })
+          if (generation !== S.likedGeneration) return
+          try {
+            localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
+            readLikeEdit(id)
+          } catch (err) { /* storage disabled */ }
+          if (likeWrites.get(id) === w) likeWrites.delete(id)
+        }
+        const locks = globalThis.navigator?.locks
+        if (locks) await locks.request(editPrefix() + id, send)
+        else await send()
         if (generation !== S.likedGeneration) return
       } catch (err) {
         if (generation !== S.likedGeneration) return
@@ -3217,9 +3273,6 @@ async function drainLikeWrites () {
         likeRetry = setTimeout(drainLikeWrites, 30000)
         return
       }
-      // A write made for this song while this one was out replaced it and goes out next.
-      if (likeWrites.get(id) === w) likeWrites.delete(id)
-      saveLikeWrites()
     }
   } finally {
     if (generation === S.likedGeneration) likeDraining = false
@@ -3233,6 +3286,7 @@ async function syncLikedWithAccount () {
   if (!likedChannel || likedChannel === 'guest') return
   const generation = S.likedGeneration
   if (likedMergeEdits || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
+  loadLikeWrites()
   likedMergeEdits = new Set(likeWrites.keys())
   likedSyncAt = Date.now() + 5000
   try {
@@ -3241,10 +3295,15 @@ async function syncLikedWithAccount () {
     const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
     const plan = (await api('/v1/account/merge-plan?libraryChannel=' + encodeURIComponent(likedChannel), { body: { localSnapshot } })).likedSongs || {}
     if (generation !== S.likedGeneration) return
+    loadLikeWrites()
     let changed = false
-    for (const id of plan.remove || []) if (!likedMergeEdits.has(id)) changed = likedMap.delete(id) || changed
+    for (const id of plan.remove || []) if (!likedMergeEdits.has(id)) {
+      rememberRemoteLike(id, null)
+      changed = likedMap.delete(id) || changed
+    }
     for (const r of plan.put || []) {
       if (likedMergeEdits.has(r.id)) continue
+      rememberRemoteLike(r.id, r)
       likedMap.set(r.id, likedFromAccount(r))
       changed = true
     }

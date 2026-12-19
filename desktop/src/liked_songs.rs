@@ -555,11 +555,16 @@ impl LibraryWrites {
     /// Ends the write `next` returned. One the account took leaves the queue, unless a later write of its key
     /// replaced it; that one goes out next.
     pub fn finish(&mut self, sent: &LibraryWrite, ok: bool) {
-        self.in_flight = false;
+        // A failed attempt still owns the slot until its one timer expires.
         if ok {
+            self.in_flight = false;
             self.pending.retain(|w| !(w.key == sent.key && w.seq == sent.seq));
             self.persist();
         }
+    }
+
+    pub fn retry_ready(&mut self) {
+        self.in_flight = false;
     }
 
     fn persist(&self) {
@@ -711,6 +716,35 @@ mod tests {
     }
 
     #[test]
+    fn outage_holds_one_retry_slot_until_recovery_or_replacement() {
+        let path = writes_file("retry-slot");
+        let root = path.parent().expect("root");
+        std::fs::create_dir_all(root).expect("library");
+        let mut writes = LibraryWrites::open_at(root, "aaaa").expect("old");
+        writes.enqueue(DAWN.into(), None);
+        let sent = writes.next().expect("first attempt");
+        writes.finish(&sent, false);
+        for i in 0..24 {
+            writes.enqueue(format!("like:key:{i}"), None);
+            assert!(writes.next().is_none(), "an edit started another retry before the timer fired");
+        }
+        writes.retry_ready();
+        let retry = writes.next().expect("timer releases one retry");
+        assert_eq!(retry.key, DAWN);
+        assert!(writes.next().is_none());
+        writes.finish(&retry, true);
+        let second = writes.next().expect("continue after success");
+        assert_eq!(second.key, "like:key:0");
+        writes.finish(&second, false);
+        let mut replacement = LibraryWrites::open_at(root, "bbbb").expect("new");
+        replacement.enqueue(DUSK.into(), None);
+        assert_eq!(replacement.next().expect("independent session").key, DUSK);
+        let restored = LibraryWrites::open_at(root, "aaaa").expect("return");
+        assert!(!restored.waits(DAWN));
+        assert!(restored.waits("like:key:0"));
+    }
+
+    #[test]
     fn one_toggle_removes_the_pre_upgrade_like_after_restart() {
         let path = writes_file("upgrade");
         let root = path.parent().expect("library root");
@@ -795,6 +829,7 @@ mod tests {
         writes.enqueue(DUSK.into(), None);
         assert!(writes.next().is_none(), "one write is out at a time");
         writes.finish(&first, false);
+        writes.retry_ready();
 
         let mut sent = Vec::new();
         while let Some(w) = writes.next() {

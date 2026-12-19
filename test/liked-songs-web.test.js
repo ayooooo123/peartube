@@ -84,6 +84,7 @@ function account(clock) {
       return plan
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
+      if (state.offlinePuts) throw new Error('offline')
       const key = opts.body.key
       records.set(
         key.slice(5),
@@ -122,6 +123,11 @@ function page(storage, acct, clock, channel = 'aaaa') {
       ctx.S.status = ctx.S.identity
     },
     localStorage: {
+      get length() {
+        return storage.size
+      },
+      key: (i) => [...storage.keys()][i] ?? null,
+      removeItem: (k) => storage.delete(k),
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v))
     },
@@ -366,6 +372,101 @@ test('an artist-less like synced from another device stays one like after a relo
   await reloaded.sync()
   assert.deepEqual(reloaded.liked(), ['vid:AbC_12-xyz9'])
   assert.deepEqual(acct.ids(), ['vid:AbC_12-xyz9'])
+})
+
+test('an upgraded tab replays the old queue once without transferring it to a new channel', async () => {
+  const { acct, load, storage, clock } = await setup()
+  const id = 'sig:test band|dawn'
+  const value = { id, title: 'Dawn', artist: 'Test Band', likedAt: clock.now }
+  acct.records.set(id, value)
+  storage.set('peartube.likedOwner.v1', 'aaaa')
+  storage.set('peartube.likedSongs.v1', JSON.stringify([value]))
+  storage.set('peartube.likedWrites.v1', JSON.stringify([{ id, op: 'del' }]))
+  const b = account(clock)
+  b.records.set(id, value)
+  await page(storage, b, clock, 'bbbb').sync()
+  assert.deepEqual(b.ids(), [id])
+  const a = load()
+  assert.deepEqual(a.liked(), [])
+  await a.sync()
+  assert.deepEqual(acct.ids(), [])
+  acct.records.set(id, { ...value, likedAt: ++clock.now })
+  await load().sync()
+  assert.deepEqual(acct.ids(), [id])
+  assert.deepEqual(load().liked(), [id])
+})
+
+test('a merge held in one tab cannot override a newer acknowledged edit in another', async () => {
+  const { acct, load } = await setup()
+  const a = load()
+  a.toggle(DAWN)
+  await flush()
+  const b = load()
+  await acct.api('/v1/account/item?key=' + encodeURIComponent('like:sig:test band|dawn'), {
+    method: 'DELETE'
+  })
+  acct.state.holdMerge = true
+  const merge = a.sync()
+  await flush()
+  b.toggle(DAWN)
+  b.toggle(DAWN)
+  await flush()
+  acct.release()
+  await merge
+  assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+  assert.deepEqual(a.liked(), acct.ids())
+  assert.deepEqual(load().liked(), acct.ids())
+})
+
+test('two offline tabs remove different songs, then a new tab replays both deletes', async () => {
+  const { acct, load, storage, clock } = await setup()
+  const a = load()
+  a.toggle(DAWN)
+  a.toggle(DUSK)
+  await flush()
+  const b = load()
+  assert.deepEqual(b.liked(), ['sig:test band|dawn', 'sig:test band|dusk'])
+  acct.state.failDeletes = 20
+  a.toggle(DAWN)
+  b.toggle(DUSK)
+  await flush()
+  const other = account(clock)
+  const foreign = page(storage, other, clock, 'bbbb')
+  foreign.toggle(DAWN)
+  await foreign.sync()
+  assert.deepEqual(other.ids(), ['sig:test band|dawn'])
+  const reopened = load()
+  await reopened.sync()
+  assert.deepEqual(reopened.liked(), [])
+  acct.state.failDeletes = 0
+  await reopened.sync()
+  assert.deepEqual(acct.ids(), [])
+  assert.deepEqual(load().liked(), [])
+  assert.deepEqual(other.ids(), ['sig:test band|dawn'])
+})
+
+test('an older tab acknowledging a delete cannot erase a newer offline re-like', async () => {
+  const { acct, load } = await setup()
+  const a = load()
+  a.toggle(DAWN)
+  await flush()
+  acct.state.holdDeletes = true
+  a.toggle(DAWN)
+  await flush()
+  const b = load()
+  assert.deepEqual(b.liked(), [])
+  acct.state.offlinePuts = true
+  b.toggle(DAWN)
+  await flush()
+  acct.state.holdDeletes = false
+  acct.release()
+  await flush()
+  assert.deepEqual(acct.ids(), [])
+  acct.state.offlinePuts = false
+  const reopened = load()
+  await reopened.sync()
+  assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+  assert.deepEqual(reopened.liked(), acct.ids())
 })
 
 test('an unlike whose account delete failed stays unliked across a reload and reaches the account', async () => {

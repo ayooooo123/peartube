@@ -471,6 +471,7 @@ pub struct PearTube {
     /// Likes and unlikes waiting for the account, sent one at a time.
     library_writes: LibraryWrites,
     library_epoch: u64,
+    library_retry: Option<Task<()>>,
     library_gate: Arc<tokio::sync::Mutex<()>>,
     pub recent_songs: Vec<SavedSongRecord>,
     pub liked_filter: Entity<InputState>,
@@ -1078,6 +1079,7 @@ impl PearTube {
             liked_songs: Vec::new(),
             library_writes: LibraryWrites::default(),
             library_epoch: 0,
+            library_retry: None,
             library_gate: Arc::new(tokio::sync::Mutex::new(())),
             recent_songs,
             liked_filter: inputs.liked_filter,
@@ -6862,6 +6864,7 @@ impl PearTube {
             cx.notify();
             return;
         }
+        self.library_retry = None;
         self.library_epoch += 1;
         self.account_syncing = false;
         let gate = self.library_gate.clone();
@@ -7198,6 +7201,7 @@ impl PearTube {
         if self.library_writes.channel().eq_ignore_ascii_case(channel) {
             return;
         }
+        self.library_retry = None;
         self.library_epoch += 1;
         self.liked_undo = None;
         self.library_writes = LibraryWrites::open(channel).unwrap_or_default();
@@ -7392,7 +7396,7 @@ impl PearTube {
     }
 
     /// Sends the next waiting library write; each one the account takes sends the next. One it does not take goes
-    /// out again after a pause (and at each merge).
+    /// out again after one pause, even if edits and merges arrive during the outage.
     fn send_library_writes(&mut self, cx: &mut Context<Self>) {
         if !self.settings.is_onboarded() || self.pair_busy || self.vault.locked {
             return;
@@ -7432,12 +7436,19 @@ impl PearTube {
                 }
                 if ok {
                     this.send_library_writes(cx);
+                } else {
+                    this.library_retry = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(30)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.library_epoch == epoch {
+                                this.library_retry = None;
+                                this.library_writes.retry_ready();
+                                this.send_library_writes(cx);
+                            }
+                        });
+                    }));
                 }
             });
-            if !ok {
-                cx.background_executor().timer(Duration::from_secs(30)).await;
-                let _ = this.update(cx, |this, cx| this.send_library_writes(cx));
-            }
         })
         .detach();
     }

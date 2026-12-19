@@ -198,7 +198,7 @@ internal fun WatchKindPill(word: String) {
     )
 }
 
-private fun Entry.isSwarmVideo(): Boolean = !locked && size > 0 && isStreamableLibraryEntry(this) &&
+internal fun Entry.isSwarmVideo(): Boolean = !locked && size > 0 && isStreamableLibraryEntry(this) &&
     when (sourceKind.lowercase(Locale.ROOT)) {
         "channel", "watch", "peartube-library", "peartube-global" -> true
         "" -> !key.startsWith("ext:") && !key.startsWith("disc:") && !key.startsWith("seed-")

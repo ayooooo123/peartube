@@ -1,7 +1,40 @@
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, HEX64, str } from '../protocol.js'
 
+// How soon a holder that refused a cast's ask as busy is asked again, doubling up to the most. A relay counts searches
+// in 10 s windows (src/search.js).
+const ASK_RETRY_MS = 2000
+const ASK_RETRY_MAX_MS = 30_000
+// A holder still busy after this long is not asked again.
+const ASK_RETRY_FOR_MS = 120_000
+// After a cast stops, an outgoing connection to a holder it dialed that opens within this long is closed: leaving a
+// peer cancels no dial already under way or queued. At most this many stopped holders are watched.
+const LEFT_HOLDER_MS = 120_000
+const MAX_LEFT_HOLDERS = 64
+// Answers after which asking again cannot help: the peer does not serve search, or not to this node.
+const FINAL_ASK_ERRORS = new Set(['off', 'bad query', 'This peer does not answer searches'])
+
 export function createNodeRuntime(ctx) {
+  // Holders a stopped cast dialed: peer hex -> until when. One listener serves them all, so a stop leaves no listener
+  // behind, whether the peer is online or not.
+  const leftHolders = new Map()
+  ctx.net.connListeners.add((conn) => {
+    if (!leftHolders.size || !conn.isInitiator || !conn.remotePublicKey) return
+    const hex = b4a.toString(conn.remotePublicKey, 'hex')
+    const until = leftHolders.get(hex)
+    if (until === undefined) return
+    leftHolders.delete(hex)
+    if (until < Date.now() || ctx.net.swarm.peers?.get(hex)?.explicit) return
+    if (ctx.replication.markStrictIfUnscoped(conn, 'search')) conn.destroy()
+  })
+  function leftHolder(hex) {
+    const now = Date.now()
+    for (const [k, until] of leftHolders) if (until < now) leftHolders.delete(k)
+    leftHolders.delete(hex)
+    leftHolders.set(hex, now + LEFT_HOLDER_MS)
+    if (leftHolders.size > MAX_LEFT_HOLDERS) leftHolders.delete(leftHolders.keys().next().value)
+  }
+
   // Tit-for-tat reciprocity: seeders holding cached/published blocks earn wider inflight windows than empty leechers.
   function applyReciprocity(seededBytes, txBytes, rxBytes, contributingPeers) {
     let tier = 'leecher'
@@ -227,5 +260,77 @@ export function createNodeRuntime(ctx) {
     })
   }
 
-  return { status, seedableCores, joinPeer, leavePeer, connectPeer }
+  // Reads one file (`entry`) from a peer named as holding it, a cast link's `peers`. On each connection to the peer,
+  // this node asks the peer for the file by its id and title (a relay grants the file's core to a peer that asks, even
+  // on a connection it keeps to search), and only then offers that core alone there. The peer is dialed only when no
+  // connection is open (or once that one closes) and no other part of the node has joined it. A connection made for
+  // it is kept to that core like a search connection, so the peer can read nothing else here. Returns the function
+  // that stops: it leaves the peer and closes the connections this made, unless something else uses them by then.
+  function joinHolder(keyHex, entry) {
+    const blobsHex = entry?.blobs
+    if (!str(keyHex, HEX64) || !str(blobsHex, HEX64)) return () => {}
+    const key = b4a.from(keyHex, 'hex')
+    if (b4a.equals(key, ctx.net.swarm.keyPair.publicKey)) return () => {}
+    leftHolders.delete(keyHex)
+    const isPeer = (conn) =>
+      !conn.destroyed && conn.remotePublicKey && b4a.equals(conn.remotePublicKey, key)
+    const made = new Set()
+    let stopped = false
+    let joined = false
+    const join = () => {
+      if (stopped || joined || ctx.net.swarm.peers?.get(keyHex)?.explicit) return
+      joined = true
+      joinPeer(keyHex)
+    }
+    // A relay answers a few searches per peer each window and refuses the rest as 'busy'; it grants the core only on
+    // an answer, so a busy relay is asked again, less often each time, until it answers, says a final no, the cast
+    // ends, or ASK_RETRY_FOR_MS passes.
+    const use = async (conn) => {
+      const giveUpAt = Date.now() + ASK_RETRY_FOR_MS
+      for (let wait = ASK_RETRY_MS; ; wait = Math.min(wait * 2, ASK_RETRY_MAX_MS)) {
+        const err = await ctx.search.askFile(conn, entry).then(
+          () => null,
+          (e) => e
+        )
+        if (stopped || conn.destroyed) return
+        if (!err || FINAL_ASK_ERRORS.has(err.message)) break
+        if (Date.now() + wait > giveUpAt) return
+        await new Promise((resolve) => setTimeout(resolve, wait).unref?.())
+        if (stopped || conn.destroyed) return
+      }
+      ctx.replication.allowCoreOnConn(conn, blobsHex)
+    }
+    const onconn = (conn) => {
+      if (stopped || !isPeer(conn)) return
+      if (joined) {
+        ctx.replication.markStrictIfUnscoped(conn, 'search')
+        made.add(conn)
+        conn.once('close', () => made.delete(conn))
+      }
+      use(conn)
+    }
+    ctx.net.connListeners.add(onconn)
+    const open = [...ctx.net.peerConns].find(isPeer)
+    if (open) {
+      use(open)
+      open.once('close', join)
+    } else {
+      join()
+    }
+    return () => {
+      if (stopped) return
+      stopped = true
+      ctx.net.connListeners.delete(onconn)
+      open?.off('close', join)
+      // Leaving a peer does not close an open connection to it.
+      for (const conn of made) if (ctx.replication.isSearchOnlyConn(conn)) conn.destroy()
+      made.clear()
+      if (!joined) return
+      leavePeer(keyHex)
+      // A dial still under way or queued opens a connection with no scope after this.
+      leftHolder(keyHex)
+    }
+  }
+
+  return { status, seedableCores, joinPeer, leavePeer, connectPeer, joinHolder }
 }

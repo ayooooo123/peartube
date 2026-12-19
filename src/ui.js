@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 
 const ASSET_VER = (() => {
   try {
-    const lock = readFileSync(new URL('../web/assets/peartube_web.lock.sha256', import.meta.url), 'utf8').trim()
+    const lock = readFileSync(new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url), 'utf8').trim()
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
@@ -587,6 +587,7 @@ export const page = `<!doctype html>
   #pBackdrop { position: absolute; inset: -32px; background: center / cover no-repeat; filter: blur(28px) brightness(.36); transform: scale(1.06); opacity: 0; transition: opacity .35s ease; pointer-events: none; }
   #pBackdrop.vis { opacity: 1; }
   #pVideo, #pGlCanvas, #pCanvas { position: relative; z-index: 1; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
+  #pDoviCanvas, #pDoviHdrCanvas { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; }
   #pSubCanvas { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   #pSubText { position: absolute; z-index: 2; left: 8%; right: 8%; bottom: 13%; text-align: center; font-size: clamp(16px, 2.2vw, 28px); font-weight: 600; color: var(--on-media); text-shadow: 0 2px 6px #000, 0 0 3px #000, 1px 1px 0 #000, -1px -1px 0 #000; white-space: pre-wrap; pointer-events: none; }
   @keyframes pSpin { to { transform: rotate(360deg); } }
@@ -1964,6 +1965,8 @@ export const page = `<!doctype html>
   <div class="p-stage" id="pStage">
     <div id="pBackdrop"></div>
     <video id="pVideo" muted playsinline></video>
+    <canvas id="pDoviCanvas"></canvas>
+    <canvas id="pDoviHdrCanvas"></canvas>
     <canvas id="pGlCanvas"></canvas>
     <canvas id="pCanvas"></canvas>
     <canvas id="pSubCanvas"></canvas>
@@ -2224,6 +2227,7 @@ const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
 let cameFrom = ''
+let savedListenDetail = false
 function lastRoom () {
   let last = ''
   try { last = localStorage.getItem(ROOM_KEY) || '' } catch {}
@@ -2271,9 +2275,23 @@ function goPlace (hash, then) {
 }
 function showTab () {
   const place = readPlace()
+  const fromSavedListen = savedMusicView()
   cameFrom = tab
   tab = place.name
+  // At hashchange history.state already belongs to the destination. Carry
+  // the previous detail's origin separately for album ↔ artist links.
+  if (tab === 'album' || tab === 'artist') {
+    savedListenDetail = history.state?.savedListen ?? fromSavedListen
+    if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
+  } else savedListenDetail = false
   placeArg = place.arg
+  if (tab === 'watch') {
+    watchSaved = history.state?.savedWatch ?? watchSaved
+    if (history.state?.savedWatch == null) history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  }
+  if (tab === 'title' && history.state?.savedWatch == null) {
+    history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
+  }
   // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
@@ -2499,6 +2517,7 @@ async function refresh () {
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
@@ -2801,7 +2820,7 @@ function jobItem (j) {
     h('div', { class: 'info' },
       h('div', { class: 'name' }, j.title || 'Untitled'),
       h('div', { class: 'meta' }, h('span', { class: tagClass }, status), j.status === 'done' && j.size ? ' ' + size(j.size) : ''),
-      j.error && j.status === 'failed' ? h('div', { class: 'meta err wrap' }, j.error) : null,
+      j.error && (j.status === 'failed' || j.status === 'announcing') ? h('div', { class: 'meta err wrap' }, j.error) : null,
       moving ? h('div', { class: 'bar-track' }, h('div', { style: 'width:' + (pct == null ? 100 : pct) + '%' })) : null),
     h('div', { class: 'acts' }, h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }) }, active ? 'Cancel' : 'Dismiss')))
 }
@@ -2817,6 +2836,33 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
+// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
+// second publisher's copy holds bytes of both).
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
+// A row holds its own file and the other copies merged into it (an album track saved from two releases).
+const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
+// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
+// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
+// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
+// named apart instead of hiding inside it.
+const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
+// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
+const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
+function keptBytes (st, entries) {
+  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  let listed = 0
+  for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
+  const unlisted = Math.max(0, total - listed)
+  return { total, unlisted }
+}
+function keptText (st, entries) {
+  const k = keptBytes(st, entries)
+  const maxB = Number(st.cacheMaxBytes) || 0
+  return 'Kept ' + size(k.total) +
+    (maxB > 0 ? ' · cache ' + size(Number(st.cachedBytes) || 0) + ' of ' + size(maxB) : '') +
+    (k.unlisted ? ' · ' + size(k.unlisted) + ' in no title' : '')
+}
 const playable = e => Boolean(e?.streamUrl && !e.locked)
 const readableHere = e => playable(e) && !e.private && saved(e)
 const where = e => saved(e) ? 'Saved here' : e.cachedBytes ? 'Partly saved' : 'On the network'
@@ -2853,7 +2899,7 @@ function buildTiles () {
     if (t.kind === 'album') continue
     t.items.sort((a, b) => (a.season - b.season) || (a.episode - b.episode) || (b.e.size - a.e.size))
     t.saved = t.items.filter(i => saved(i.e)).length
-    t.partial = t.items.some(i => !saved(i.e) && i.e.cachedBytes)
+    t.partial = partlyHere(t.items)
   }
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
@@ -2930,7 +2976,7 @@ function mergeAlbums (tiles) {
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
-      partial: rows.some(i => !saved(i.e) && i.e.cachedBytes),
+      partial: partlyHere(rows),
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
@@ -3101,7 +3147,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -4580,13 +4626,23 @@ function renderWatchChannels (all) {
   return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
     h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
 }
+// Selection and queues use held rows. Leave the original tile intact for
+// availability, version counts and the partial-save badge.
+function savedWatchView () {
+  return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
+}
+function watchCandidates (t, selected = null) {
+  // Keep the explicit Sources choice, but filter every other version before
+  // the show queue chooses one file per episode.
+  return savedWatchView() ? { ...t, items: t.items.filter(i => i === selected || rowHeldBytes(i) > 0) } : t
+}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
   const feat = first ? first.t : all.find(t => t.saved === t.items.length) || all[0]
   if (!feat) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const up = first ? { i: first.i } : nextUp(feat)
+  const up = first ? { i: first.i } : nextUp(watchCandidates(feat))
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
@@ -4607,15 +4663,15 @@ function renderWatchHero (all, keep) {
 function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
-  const all = watchSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = watchSaved ? every.filter(heldHere) : every
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(all) : []
+  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
   const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
-    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length)].join('|')
+    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
@@ -4671,7 +4727,12 @@ function renderLibrary (force) {
   }
 }
 function showMore () { libShown += 60; renderLibrary() }
-$('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
+$('watchSaved').onclick = () => {
+  watchSaved = !watchSaved
+  history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  libShown = 60
+  renderLibrary(true)
+}
 
 // ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
@@ -4774,7 +4835,7 @@ function renderTracksTable (rows, label) {
     const secs = trackSecs(infoData.get(e.key))
     const go = () => {
       if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle()
+      if (isCurrent(e)) musicToggle('selection')
       else startQueue(queueEntries, e, label)
     }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
@@ -4811,27 +4872,117 @@ function renderTracksTable (rows, label) {
 function renderListenActs (list, label) {
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
-  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing')
+  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
-    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
+    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle('selection') }, heroIcon('play'), 'Resume')
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
   $('listenActs').replaceChildren(
     firstBtn,
     h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
 }
+function savedMusicView () {
+  return tab === 'listen' ? listenSaved : savedListenDetail
+}
+// Keep full albums for facts and deletion. Every playback action uses the
+// held rows, promoting a held alternate before ranking likes or queuing.
+function heldAlbum (t) {
+  const items = []
+  for (const i of t.items) {
+    if (heldPlayableSong(i.e)) items.push(i)
+    else {
+      const e = i.alts?.find(heldPlayableSong)
+      if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
+    }
+  }
+  return { ...t, items }
+}
+// Catalog ranking may switch publishers between refreshes. A replacement
+// key is valid only for the same public file, never a title or episode alone.
+function publicFileId (e) {
+  if (!e.id || e.private || e.locked || e.epoch || !(e.size > 0) || !/^[a-f0-9]{64}$/.test(e.sha256)) return null
+  return e.id + '/' + e.sha256 + '/' + e.size
+}
+let catalogFrom = null
+const catalogByKey = new Map()
+let catalogByFile = null
+function catalogFiles () {
+  if (catalogFrom !== S.entries) {
+    catalogByKey.clear()
+    for (const e of S.entries) catalogByKey.set(e.key, e)
+    catalogByFile = null
+    catalogFrom = S.entries
+  }
+  return catalogByKey
+}
+function currentFile (entry) {
+  const exact = catalogFiles().get(entry.key)
+  if (exact) return exact.id === entry.id && exact.sha256 === entry.sha256 && exact.size === entry.size && Boolean(exact.private) === Boolean(entry.private) ? exact : null
+  return publicFile(publicFileId(entry))
+}
+function publicFile (id) {
+  if (!id) return null
+  if (!catalogByFile) {
+    catalogByFile = new Map()
+    for (const e of S.entries) {
+      const file = publicFileId(e)
+      if (file && playable(e)) catalogByFile.set(file, e)
+    }
+  }
+  return catalogByFile.get(id)
+}
+// Catalog membership survives eviction. Availability only selects which
+// copy can play, never whether two keys identify the same song.
+let songRowsFrom = null
+const songRows = new Map()
+function songRowFor (key) {
+  if (songRowsFrom !== S.entries) {
+    songRows.clear()
+    for (const t of libraryTiles()) {
+      if (t.kind !== 'album') continue
+      for (const row of t.items) {
+        songRows.set(row.e.key, row)
+        for (const copy of row.alts) songRows.set(copy.key, row)
+      }
+    }
+    songRowsFrom = S.entries
+  }
+  return songRows.get(key)
+}
+function songCopy (song, eligible) {
+  const key = currentFile(song)?.key
+  if (!key) return
+  const row = songRowFor(key)
+  if (!row) return
+  if (row.e.key !== key) {
+    const original = row.alts.find(e => e.key === key)
+    if (original && eligible(original)) return original
+  }
+  return eligible(row.e) ? row.e : row.alts.find(eligible)
+}
+const heldSong = song => songCopy(song, heldPlayableSong)
+function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
+function canResumeMusic () {
+  const current = queue[queueIndex]
+  if (!savedMusicView()) return true
+  if (!current || npState === 'error') return false
+  if (npState === 'done') return queue.every(song => song.savedOnly)
+  return Boolean(heldSong(current))
+}
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
-  const all = listenSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all)
+  const songs = listenSaved ? all.map(heldAlbum) : all
+  const tracks = albumTracksList(songs)
+  const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+    ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
@@ -5017,6 +5168,32 @@ function sendGlobal (ask, again) {
     say('globalMsg', err.message, true)
   })
 }
+function playRelayEntry (entry) {
+  if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
+  if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
+  const chosen = currentFile(entry) || entry
+  if (!playable(chosen) || !publicFileId(chosen)) return toast('This episode is not available to play.')
+  // Sources authorizes this version once, not network playback on later visits
+  // to the occurrence. Keep manual additions and the original traversal rules.
+  const current = videoQueue[videoQueueIdx]
+  if (matchesVideoScope(current, savedWatchView()) && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
+    openPlayer(chosen, 0, Boolean(current.savedOnly))
+    return
+  }
+  const show = findShowTileForEntry(chosen)
+  if (show) {
+    const listed = show.items.find(i => i.e.key === chosen.key)
+    if (listed) return startShowQueue(watchCandidates(show, listed), listed, false, 0, true)
+    // Opening a relay link can finish before its watch key reaches the
+    // catalog. Add only this choice to a private copy of the queue candidates.
+    const ep = /:s([0-9]+)e([0-9]+)$/i.exec(chosen.id)
+    const item = { e: chosen, season: ep ? Number(ep[1]) : chosen.season, episode: ep ? Number(ep[2]) : chosen.episode }
+    const candidates = watchCandidates(show)
+    return startShowQueue({ ...show, items: [...candidates.items, item] }, item, false, 0, true)
+  }
+  clearVideoQueue()
+  openPlayer(chosen, 0)
+}
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
   $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
@@ -5027,7 +5204,7 @@ function renderGlobal (rows) {
       h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
         const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
         refresh()
-        play(r.entry, 0)
+        playRelayEntry(r.entry)
       }, 'globalMsg') }, 'Play'),
       copyBtn('Copy link', row.magnetUrl)))))
 }
@@ -7229,40 +7406,45 @@ function isSeriesEpisodeEntry (e) {
   if (typeof e.id === 'string' && /^imdb:tt[0-9]+:s[0-9]+e[0-9]+/i.test(e.id)) return true
   return e.season != null && e.episode != null
 }
-function startClipQueue (e, startAt) {
-  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+function startClipQueue (e, startAt, savedOnly) {
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
   const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
   const nextItems = []
   for (const t of rotated) {
-    const it = t.items.find(i => playable(i.e))
+    const it = t.items.find(i => playable(i.e) && (!savedOnly || rowHeldBytes(i) > 0))
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
-  if (!nextItems.length) return false
+  if (!nextItems.length && !savedOnly) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
-function play (e, at, fromQueue = false) {
+function matchesVideoScope (item, savedOnly) {
+  return item?.kind === 'entry' && Boolean(item.savedOnly) === savedOnly
+}
+function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const existingIdx = videoQueue.findIndex(q => q && q.kind === 'entry' && q.entry && (q.entry.key === e.key || (e.id && q.id === e.id)))
+      const matches = q => matchesVideoScope(q, savedOnly) && currentFile(q.entry)?.key === e.key
+      const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
+        if (savedOnly) return playVideoQueueAt(existingIdx, at)
         videoQueueIdx = existingIdx
         updateVideoQueueControls()
         prewarmNextVideo()
       } else {
         const showTile = findShowTileForEntry(e)
         if (showTile) {
-          const startItem = showTile.items.find(i => i.e.key === e.key || (e.id && i.e.id === e.id)) || { e, season: e.season, episode: e.episode }
-          startShowQueue(showTile, startItem, false, at)
+          const startItem = showTile.items.find(i => i.e.key === e.key) || { e, season: e.season, episode: e.episode }
+          startShowQueue(watchCandidates(showTile), startItem, false, at)
           return
         }
         clearVideoQueue()
@@ -7270,11 +7452,12 @@ function play (e, at, fromQueue = false) {
     } else if (isMovieEntry(e)) {
       clearVideoQueue()
     } else {
+      if (startClipQueue(e, at, savedOnly)) return
+      if (savedOnly) return toast('This file is no longer saved here.')
       clearVideoQueue()
-      if (startClipQueue(e, at)) return
     }
   }
-  openPlayer(e, at == null ? resumeAtFor(e) : at)
+  openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
 }
 function downloadHref (e, nameOverride) {
   if (!e || !e.streamUrl) return ''
@@ -7384,7 +7567,7 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
       !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
-      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo(videoEntry(e, e.title || text, text)) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
@@ -7450,7 +7633,7 @@ function trackRow (i, t, common) {
   const d = infoData.get(e.key)
   infoEntries.set(e.key, e)
   if (!d && readableHere(e)) loadInfo(e.key)
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   const btn = h('button', { class: 'track-play', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 'tn' }, String(i.episode)))
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   const dl = e.streamUrl ? h('a', { class: 'track-dl', href: downloadHref(e, (trackNo(e) ? trackNo(e) + ' ' : '') + trackName(e) + ' — ' + t.title), download: '', title: 'Download', 'aria-label': 'Download ' + trackName(e) }) : null
@@ -7545,7 +7728,18 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key
+// Pausing the current audio never starts a file, even if refresh evicted a later song.
+const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
+// The unfiltered row can name the original even after playback switched to
+// its held copy. Only keys folded into that same catalog row can match.
+function matchesCurrentSong (key) {
+  const song = queue[queueIndex]
+  if (!song) return false
+  if (song.key === key) return true
+  const row = songRowFor(currentFile(song)?.key)
+  return Boolean(row && songRowFor(key) === row)
+}
+const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -7624,18 +7818,26 @@ const canQueue = e => playable(e) && e.season != null && e.episode != null && !S
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
+// Save the restriction per occurrence, including additions to mixed queues.
+function queuedSongs (list) {
+  const songs = list.filter(canQueue)
+  if (savedMusicView()) {
+    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
+  }
+  return songs
+}
 function startQueue (list, start, title, verb = 'Playing') {
-  const q = list.filter(canQueue)
+  const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  const i = Math.max(0, q.indexOf(start))
+  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
-  const added = list.filter(canQueue)
+  const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
     // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
@@ -7661,9 +7863,19 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
-function playAt (i, announce, offset = 0) {
-  const e = queue[i]
-  if (!e) return
+function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
+  const song = queue[i]
+  if (!song?.savedOnly && !resumeSaved) return song
+  // An explicit unrestricted resume may use the same file from the network
+  // once. Keep savedOnly on the occurrence for future traversal and replay.
+  const current = heldSong(song) || (allowNetwork && songCopy(song, canQueue))
+  if (!current) return null
+  if (current.key === song.key && current.streamUrl === song.streamUrl) return song
+  queueRevision++
+  return (queue[i] = { ...current, savedOnly: true })
+}
+function playAt (i, announce, offset = 0, e = resolveQueuedSong(i)) {
+  if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
   heldForVideo = false
@@ -7675,7 +7887,8 @@ function playAt (i, announce, offset = 0) {
   const a = musicAudio()
   a.preload = 'auto'
   a.src = resolveStreamUrl(e.streamUrl)
-  if (offset > 0) a.currentTime = offset
+  // A second selection can arrive before metadata clears the previous pending seek.
+  a.currentTime = offset
   a.play().catch(err => {
     if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() }
   })
@@ -7684,12 +7897,21 @@ function playAt (i, announce, offset = 0) {
   saveMusic(true)
   paintBar()
 }
-function musicToggle () {
+function musicToggle (intent) {
   const a = audioEl
   if (!a || !queue.length) return
-  if (npState === 'done') playAt(0, nowLine('Playing', 0))
-  else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
-  else if (a.paused) {
+  if (npState === 'done') {
+    for (let i = 0; i < queue.length; i++) {
+      if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
+    }
+    return toast('No songs in this queue are still saved here.')
+  } else if (a.paused || npState === 'error' || !a.getAttribute('src')) {
+    const previous = queue[queueIndex]
+    const saved = savedMusicView()
+    const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
+    if (!current) return toast('This song is no longer saved here.')
+    if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
+    if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -7711,13 +7933,21 @@ function skipMusic (i) {
   paintBar()
 }
 function musicNext () {
-  if (queueIndex + 1 < queue.length) skipMusic(queueIndex + 1)
-  else if (repeatList && queue.length) skipMusic(0)
+  const end = repeatList ? queueIndex + queue.length : queue.length - 1
+  for (let n = queueIndex + 1; n <= end; n++) {
+    const i = n % queue.length
+    if (resolveQueuedSong(i)) { skipMusic(i); return true }
+  }
+  return false
 }
 function musicPrev () {
   if (!queue.length) return
   if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else skipMusic(queueIndex - 1)
+  else {
+    for (let i = queueIndex - 1; i >= 0; i--) {
+      if (resolveQueuedSong(i)) { skipMusic(i); break }
+    }
+  }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
@@ -7752,7 +7982,7 @@ function removeUpcoming (i, clear) {
 }
 function trackEnded () {
   if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (queueIndex + 1 < queue.length || repeatList) { musicNext(); return }
+  if (musicNext()) return
   npState = 'done'
   toast('Finished “' + albumName(queueTitle) + '”')
   saveMusic(true)
@@ -7777,7 +8007,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -7788,17 +8018,23 @@ function restoreMusic () {
   musicRestored = true
   const m = musicStore
   if (queue.length || !Array.isArray(m.keys) || !Number.isInteger(m.i)) return
-  const byKey = new Map(S.entries.filter(canQueue).map(e => [e.key, e]))
-  const cur = byKey.get(m.keys[m.i])
+  const byKey = catalogFiles()
+  function restoredSong (n) {
+    const file = m.files?.[n]
+    const exact = byKey.get(m.keys[n])
+    const song = !file || (exact && publicFileId(exact) === file) ? exact : publicFile(file)
+    return canQueue(song) ? song : null
+  }
+  const cur = restoredSong(m.i)
   if (!cur) return
   queue = []
   queueBoundary = 0
   for (let n = 0; n < m.keys.length; n++) {
-    const e = byKey.get(m.keys[n])
+    const e = n === m.i ? cur : restoredSong(n)
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
-    queue.push(e)
+    queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
   queueRevision++
   queueTitle = m.title || cur.title
@@ -7975,7 +8211,7 @@ function paintRows () {
   const cur = queue[queueIndex]
   const playing = Boolean(cur && audioEl && !audioEl.paused)
   for (const row of document.querySelectorAll('[data-track]')) {
-    const now = Boolean(cur) && row.dataset.track === cur.key
+    const now = matchesCurrentSong(row.dataset.track)
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
     if (btn) {
@@ -7990,7 +8226,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')
@@ -8016,7 +8252,10 @@ const transportIcon = {
   Shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h2c4 0 6 12 11 12h4m-3-3 3 3-3 3M3 18h2c2 0 3-2 5-5m3-4c1-2 2-3 4-3h3m-3-3 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   Repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h14M8 22l-4-4 4-4m13-1v2a3 3 0 0 1-3 3H4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>'
 }
-const tileOf = e => e && libraryTiles().find(t => t.kind === 'album' && t.items.some(i => i.e.key === e.key || i.alts.some(a => a.key === e.key)))
+function tileOf (e) {
+  const row = e && songRowFor(currentFile(e)?.key)
+  return row && libraryTiles().find(t => t.kind === 'album' && t.items.includes(row))
+}
 const transportAction = { Prev: musicPrev, Next: musicNext, Play: musicToggle, Shuffle: shuffleUpcoming, Repeat: () => { repeatList = !repeatList; saveMusic(true); paintBar() } }
 function transportButton (prefix, name) {
   const label = name === 'Prev' ? 'Previous' : name
@@ -8365,7 +8604,7 @@ async function readInfo (key, read) {
   }
   const pv = $('detailBody').querySelector('[data-prov]')
   const pt = pv && libraryTiles().find(x => x.key === pv.dataset.prov)
-  if (pt && pt.kind !== 'album' && pt.items.some(i => i.e.key === key)) paintProvenanceBlock(pv, pt)
+  if (pt && pv.dataset.entry === key) paintProvenanceBlock(pv, pt, e)
   queueLengthReady(key)
 }
 function pollInfo () {
@@ -8401,6 +8640,8 @@ function computeDetailSignature () {
   const base = [
     tab,
     placeArg,
+    history.state?.savedWatch,
+    history.state?.savedListen,
     S.loaded ? 1 : 0,
     needsToken ? 1 : 0,
     S.status && S.status.privateRouting ? 1 : 0,
@@ -8410,7 +8651,7 @@ function computeDetailSignature () {
   if (tab === 'artist') {
     const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
       .sort((a, b) => a.album.localeCompare(b.album))
-    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, i.e.cachedBytes || 0, i.e.local ? 1 : 0, i.e.locked ? 1 : 0])]))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, heldBytes(i.e), i.e.local ? 1 : 0, i.e.locked ? 1 : 0, i.alts?.map(e => [e.key, heldBytes(e)])])]))
     return JSON.stringify(base)
   }
   const t = libraryTiles().find(x => x.key === placeArg)
@@ -8425,7 +8666,7 @@ function computeDetailSignature () {
     return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
-    ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
+    ? relatedAlbums(t).map(x => x.key).sort()
     : []
   base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
@@ -8458,16 +8699,17 @@ function renderDetail (force = false) {
 }
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
-function provenanceData (t) {
+function provenanceData (t, selected) {
   const items = t.items || []
-  const totalBytes = items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = totalBytes ? size(totalBytes) : ''
-  const firstEntry = items[0] ? items[0].e : null
-  const from = firstEntry ? sourceName(firstEntry.source) : ''
+  // Albums describe the whole release. Video details describe the file
+  // behind Play, with availability still counted across the entire title.
+  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
+  const sizeText = bytes ? size(bytes) : ''
+  const from = sourceName(selected ? selected.source : items[0]?.e.source)
   const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
   const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
-  const scAll = items.length > 0 && items.every(i => isSc(i.e))
-  const allLocal = items.length > 0 && items.every(i => i.e.local)
+  const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
+  const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
   let summary = ''
   let originRow = ''
   if (ytAll) {
@@ -8480,6 +8722,11 @@ function provenanceData (t) {
     const ytCount = items.filter(i => isYt(i.e)).length
     summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
     originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+  } else if (selected) {
+    const here = saved(selected)
+    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
+    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
     if (from) {
       summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
@@ -8510,8 +8757,8 @@ function provenanceData (t) {
   } else if (t.kind === 'album') {
     const common = commonQuality(t)
     formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (firstEntry) {
-    const cached = infoData.get(firstEntry.key)
+  } else if (selected) {
+    const cached = infoData.get(selected.key)
     const m = cached && cached.media
     const v = m && m.video && m.video[0]
     const a = m && m.audio && m.audio[0]
@@ -8527,8 +8774,8 @@ function provenanceData (t) {
     ]
   }
 }
-function paintProvenanceBlock (wrap, t) {
-  const data = provenanceData(t)
+function paintProvenanceBlock (wrap, t, selected) {
+  const data = provenanceData(t, selected)
   const label = wrap.querySelector('.prov-text')
   if (label) label.textContent = data.summary
   const panel = wrap.querySelector('.prov-panel')
@@ -8538,8 +8785,8 @@ function paintProvenanceBlock (wrap, t) {
       h('span', { class: 'pv' }, v))))
   }
 }
-function provenanceBlock (t) {
-  const data = provenanceData(t)
+function provenanceBlock (t, selected) {
+  const data = provenanceData(t, selected)
   const panel = h('div', { class: 'prov-panel', hidden: true },
     ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
       h('span', { class: 'pk' }, k),
@@ -8554,7 +8801,7 @@ function provenanceBlock (t) {
       btn.setAttribute('aria-expanded', String(next))
     }
   }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
-  return h('div', { class: 'prov-wrap', 'data-prov': t.key }, btn, panel)
+  return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
 // is one line of facts; how it sounds and where it is sit under it, quieter.
@@ -8569,13 +8816,17 @@ function albumQuietLine (t) {
   const rest = [bytes ? size(bytes) : '', tileState(t)[0], t.releases > 1 ? 'from ' + t.releases + ' releases' : ''].filter(Boolean).join(' · ')
   return [h('span', { 'data-av': t.key }, verdict), h('span', null, (verdict && rest ? ' · ' : '') + rest)]
 }
+function relatedAlbums (t) {
+  return libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist) && (!savedMusicView() || heldHere(x)))
+}
 function renderAlbumPage (box, t) {
   $('placeName').textContent = t.album
-  const list = albumTracks(t)
-  const common = commonQuality(t)
-  const discs = [...new Set(t.items.map(i => i.season))].sort((a, b) => a - b)
+  const songs = savedMusicView() ? heldAlbum(t) : t
+  const list = albumTracks(songs)
+  const common = commonQuality(songs)
+  const discs = [...new Set(songs.items.map(i => i.season))].sort((a, b) => a - b)
   const also = albumAlso(t)
-  const more = t.artist ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)) : []
+  const more = t.artist ? relatedAlbums(t) : []
   box.replaceChildren(h('div', { class: 'page' },
     h('div', { class: 'page-art' }, albumArt(t, 'xl')),
     h('div', { class: 'page-head' },
@@ -8589,14 +8840,14 @@ function renderAlbumPage (box, t) {
       allYt(t) ? h('div', { class: 'tag-row' }, h('span', { class: 'tag' }, 'Lossy')) : null,
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
-      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
+      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
       list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
-        h('div', { class: 'rows tracks' }, t.items.filter(i => i.season === d).map(i => trackRow(i, t, common)))]).flat(),
+        h('div', { class: 'rows tracks' }, songs.items.filter(i => i.season === d).map(i => trackRow(i, songs, common)))]).flat(),
       more.length ? h('h3', { class: 'sec-head' }, 'More by ' + t.artist) : null,
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
@@ -8606,12 +8857,13 @@ function renderAlbumPage (box, t) {
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
-  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || ''))
+  const savedOnly = savedMusicView()
+  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || '') && (!savedOnly || heldHere(t)))
     .sort((a, b) => a.album.localeCompare(b.album))
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albums.flatMap(t => t.items.map(i => ({ t, i })))
+  const pairs = (savedOnly ? albums.map(heldAlbum) : albums).flatMap(t => t.items.map(i => ({ t, i })))
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },
@@ -8637,10 +8889,10 @@ function renderArtistPage (box, name) {
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
-  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) })
+  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) })
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   btn.append(h('span', { class: 'track-name' }, trackName(e)))
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   return h('div', { class: 'row-item', 'data-track': e.key, 'data-name': trackName(e) },
     rowHit('Play ' + trackName(e), go),
     btn,
@@ -8699,16 +8951,20 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at, fromQueue = false) {
+async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!e) return
   if (!fromQueue) primeAudioGesture()
-  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at, fromQueue)
+  if (savedOnly) {
+    const current = fromQueue ? e : heldVideoEntry(e)
+    if (!current) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue, true)
+  }
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at, fromQueue)
+  return play(e, at, fromQueue, false)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -8741,10 +8997,15 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const up = nextUp(t)
+  const candidates = watchCandidates(t)
+  if (!candidates.items.length) {
+    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+    return
+  }
+  const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
-  const from = sourceName(t.items[0].e.source)
+  const from = sourceName(e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
@@ -8759,13 +9020,13 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
         : null,
       srcTarget
         ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
@@ -8774,8 +9035,8 @@ function renderTitlePage (box, t) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
-    provenanceBlock(t),
-    h('div', { class: 'page-body' }, titleBody(t)))
+    provenanceBlock(t, e),
+    h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
@@ -9502,7 +9763,7 @@ function renderNetFlow (st) {
     netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
     netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
     netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
 function createP2pStatsPanel () {
@@ -9604,9 +9865,7 @@ function createP2pStatsPanel () {
           h('span', { class: 'p2p-band-bytes' }, bytesTxt))
       }))
 
-      const cached = Number(curSt.cachedBytes) || 0
-      const maxB = Number(curSt.cacheMaxBytes) || 0
-      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
@@ -9700,9 +9959,7 @@ function renderNetworkViz () {
             h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
-        const cached = Number(curSt.cachedBytes) || 0
-        const maxB = Number(curSt.cacheMaxBytes) || 0
-        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+        keptEl.textContent = keptText(curSt, S.entries)
       }
     }
   }
@@ -10628,22 +10885,12 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       h('div', { class: 'meta' }, meta)),
     h('div', { class: 'acts' },
       h('button', { class: 'btn primary', onclick: ev => {
-        if (!isGlobal && e.streamUrl) {
-          return act(ev.currentTarget, async () => {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-          }, msgId)
-        }
         return act(ev.currentTarget, async () => {
-          if (e.streamUrl) {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-            return
-          }
-          const o = await api('/v1/open', { body: { uri: e.magnetUrl } })
-          refresh()
+          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
+          if (!e.streamUrl) refresh()
           if (onPlayResolve) await onPlayResolve()
-          play(o.entry, 0)
+          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
+          else play(entry, 0)
         }, msgId)
       } }, 'Play')))
 }
@@ -10709,6 +10956,16 @@ function renderCatalogItemRow (item) {
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+// The same file can appear twice, once from Saved here and once from Find.
+// Keep the choice on the occurrence, not the file or the current page.
+function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
+  return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
+}
+function heldVideoEntry (entry) {
+  const current = currentFile(entry)
+  return playable(current) && heldBytes(current) > 0 ? current : null
+}
+
 let videoQueue = []
 let videoQueueIdx = -1
 let videoQueueShuffle = false
@@ -10722,6 +10979,7 @@ function cancelVideoAutoAdvance () {
 }
 
 function clearVideoQueue () {
+  checkingVideo = null
   cancelVideoAutoAdvance()
   videoQueue = []
   videoQueueIdx = -1
@@ -10746,6 +11004,9 @@ function startVideoAutoAdvance (p, nextTitle) {
       cancelVideoAutoAdvance()
       return
     }
+    // Keep the remaining seconds while a choice is being checked. Success
+    // cancels this timer; only the latest failed choice can release it.
+    if (checkingVideo) return
     secsLeft -= 1
     if (secsLeft <= 0) {
       cancelVideoAutoAdvance()
@@ -10756,13 +11017,26 @@ function startVideoAutoAdvance (p, nextTitle) {
   }, 1000)
 }
 
+// Skip evicted Saved occurrences without wrapping, removing them or changing
+// the current index. A later refresh can make the same occurrence playable.
+function availableVideoIndex (idx, step) {
+  for (; idx >= 0 && idx < videoQueue.length; idx += step) {
+    const item = videoQueue[idx]
+    if (!item.savedOnly || heldVideoEntry(item.entry)) return idx
+  }
+  return -1
+}
+function nextQueuedVideo () {
+  return videoQueueIdx < 0 ? null : videoQueue[availableVideoIndex(videoQueueIdx + 1, 1)]
+}
+
 function updateVideoQueueControls () {
   const nextBtn = $('pNextBtn')
   const qBtn = $('pQueueBtn')
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  const next = nextQueuedVideo()
   if (nextBtn) {
-    nextBtn.hidden = !hasNext
-    if (hasNext) nextBtn.title = 'Next: ' + (videoQueue[videoQueueIdx + 1].title || '')
+    nextBtn.hidden = !next
+    if (next) nextBtn.title = 'Next: ' + (next.title || '')
   }
   if (qBtn) {
     qBtn.hidden = videoQueue.length < 2
@@ -10773,22 +11047,52 @@ function updateVideoQueueControls () {
 }
 
 function prewarmNextVideo () {
-  if (videoQueueIdx < 0 || videoQueueIdx + 1 >= videoQueue.length) return
-  const next = videoQueue[videoQueueIdx + 1]
+  const next = nextQueuedVideo()
   if (next && next.kind === 'external' && next.item) {
     api('/v1/external/prewarm', { body: next.item }).catch(() => {})
   }
 }
 
-async function playVideoQueueAt (idx, at = null) {
+let checkingVideo = null
+async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
+  const list = staged ? staged.list : videoQueue
+  if (idx < 0 || idx >= list.length) return
+  checkingVideo = null
+  if (list[idx].savedOnly && !staged?.direct) {
+    const selection = list[idx]
+    // The full player defers rendering, not availability checks. Never use
+    // an old response after another selection, queue edit or player close.
+    const active = videoQueue
+    const playing = player
+    const request = api('/v1/entries').catch(() => null)
+    checkingVideo = request
+    const entries = await request
+    if (request !== checkingVideo) return
+    checkingVideo = null
+    if (playing !== player || active !== videoQueue || selection !== list[idx]) return
+    if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
+    S.entries = entries.results
+    updateVideoQueueControls()
+    if (step) {
+      idx = availableVideoIndex(idx, step)
+      if (idx < 0) return
+    }
+  }
+  const q = list[idx]
+  const entry = q.savedOnly && !staged?.direct ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   cancelVideoAutoAdvance()
-  if (idx < 0 || idx >= videoQueue.length) return
+  if (staged) {
+    videoQueue = list
+    videoQueueShuffle = Boolean(staged.shuffle)
+    videoQueueLabel = staged.label || ''
+  }
   videoQueueIdx = idx
-  const q = videoQueue[idx]
   updateVideoQueueControls()
   prewarmNextVideo()
-  if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true)
+  if (q.kind === 'entry' && entry) {
+    if (staged?.direct) play(entry, at, true, Boolean(q.savedOnly))
+    else await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -10806,13 +11110,13 @@ async function playVideoQueueAt (idx, at = null) {
 function startVideoQueue (items, startIdx = 0, opts = {}) {
   const list = (items || []).filter(Boolean)
   if (!list.length) return
-  videoQueue = list
-  videoQueueShuffle = Boolean(opts.shuffle)
-  videoQueueLabel = opts.label || ''
-  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
+  return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
-function startShowQueue (t, startItem, doShuffle, startAt) {
+function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
+    return toast('This episode is not available to play.')
+  }
   const startSeason = startItem && startItem.season != null
     ? Number(startItem.season)
     : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
@@ -10843,20 +11147,15 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     seenEp.add(epKey)
     deduped.push(i)
   }
-  const ordered = deduped.map(i => ({
-    kind: 'entry',
-    entry: i.e,
-    title: t.title + ' · ' + epCode(i),
-    sub: epWords(i),
-    id: i.e.id
-  }))
+  const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
   if (doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
     return
   }
-  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key || (startItem.e.id && x.id === startItem.e.id))) : 0
-  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
+  const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
+  if (idx < 0) return toast('This episode is not available to play.')
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
@@ -10906,7 +11205,7 @@ function enqueueVideo (item, playNext = false) {
   if (!item) return
   if (!player || videoQueueIdx < 0 || !videoQueue.length) {
     if (player && playerEntry) {
-      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueue = [videoEntry(playerEntry, playerEntry.title, 'Now playing', player.savedOnly), item]
       videoQueueIdx = 0
       updateVideoQueueControls()
       prewarmNextVideo()
@@ -10923,10 +11222,9 @@ function enqueueVideo (item, playNext = false) {
   toast((playNext ? 'Playing next: ' : 'Queued: ') + (item.title || item.id))
 }
 
-function playNextQueuedVideo () {
-  if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-    playVideoQueueAt(videoQueueIdx + 1, 0)
-  }
+function playNextQueuedVideo (step = 1) {
+  if (videoQueueIdx < 0 || (step !== 1 && step !== -1)) return
+  return playVideoQueueAt(videoQueueIdx + step, 0, step)
 }
 
 function shuffleUpcomingVideos () {
@@ -10953,7 +11251,11 @@ function renderVideoQueueDialog () {
         h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
         h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
       h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); playVideoQueueAt(i, 0) } }, 'Play') : null,
+        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
+          // Finish popping the dialog before replacing the player's history entry.
+          await closeOverlay('ui')
+          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
+        } }, 'Play') : null,
         !isNow ? h('button', { class: 'btn quiet', onclick: () => {
           videoQueue.splice(i, 1)
           if (i < videoQueueIdx) videoQueueIdx -= 1
@@ -11538,6 +11840,547 @@ function getYuvGl () {
   return yuvGl
 }
 
+// Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
+// IPT-PQ-c2 codes. The worker hands the stream to MSE as plain HEVC tagged BT.601 full range and sends each frame's
+// RPU parameters (layout: web/src/dovi_p5.rs). This pass inverts the carrier matrix to recover the codes, then follows
+// libplacebo 7.360 (pl_shader_dovi_reshape, the DV decode in pl_shader_decode_color, and pl_shader_color_map_ex with
+// bt2390 tone mapping in IPT) to SDR BT.709 sRGB through WebGL2, or on an HDR screen through WebGPU to extended linear
+// BT.709 (1 = 203 nits, Chromium's SDR white for PQ video) with highlights mapped into DOVI_HDR_PEAK nits.
+// doviP5Shade is the same math in JS for tests.
+const DOVI_P5_HEADER = 28
+// HDR target peak: the common HDR10 mastering peak. Displays with less headroom clip above their own peak.
+const DOVI_HDR_PEAK = 1000
+const DOVI_P5_COMP = 234
+const DOVI_P5_LEN = DOVI_P5_HEADER + 3 * DOVI_P5_COMP
+const DOVI_PQ_M1 = 2610 / 16384
+const DOVI_PQ_M2 = 2523 / 4096 * 128
+const DOVI_PQ_C1 = 3424 / 4096
+const DOVI_PQ_C2 = 2413 / 4096 * 32
+const DOVI_PQ_C3 = 2392 / 4096 * 32
+// Row-major 3x3 matrices. DOVI_LMS2RGB is libplacebo's dovi_lms2rgb; the IPT matrices are pl_ipt_lms2ipt and
+// pl_ipt_ipt2lms; RGB2020_LMS is pl_ipt_rgb2lms(BT.2020) and LMS_RGB709 is pl_ipt_lms2rgb(BT.709).
+const DOVI_LMS2RGB = [3.06441879, -2.16597676, 0.10155818, -0.65612108, 1.78554118, -0.12943749, 0.01736321, -0.04725154, 1.03004253]
+const DOVI_RGB2020_LMS = [0.412036387, 0.523911912, 0.0640549816, 0.166660219, 0.720395213, 0.112946123, 0.0241123586, 0.0754749628, 0.900407937]
+const DOVI_LMS_RGB709 = [6.17353266, -5.32089882, 0.147354885, -1.32403191, 2.56026977, -0.236238618, -0.0115983879, -0.264921447, 1.27652634]
+const DOVI_LMS2IPT = [0.4, 0.4, 0.2, 4.455, -4.851, 0.396, 0.8056, 0.3572, -1.1628]
+const DOVI_IPT2LMS = [1, 0.0975689, 0.205226, 1, -0.113876, 0.133217, 1, 0.0326151, -0.676887]
+// Carrier tag: BT.601 full range. Chromium's decoded RGB has chroma centred at 128/255, not 512/1023 (measured in
+// Brave); inverting with 512/1023 shifts every pixel by about 1.5 10-bit chroma codes.
+const DOVI_CARRIER_KR = 0.299
+const DOVI_CARRIER_KB = 0.114
+const DOVI_CARRIER_MID = 128 / 255
+
+function doviPqEotf (x) {
+  const p = Math.pow(Math.max(x, 0), 1 / DOVI_PQ_M2)
+  return Math.pow(Math.max(p - DOVI_PQ_C1, 0) / (DOVI_PQ_C2 - DOVI_PQ_C3 * p), 1 / DOVI_PQ_M1)
+}
+function doviPqOetf (y) {
+  const p = Math.pow(Math.max(y, 0), DOVI_PQ_M1)
+  return Math.pow((DOVI_PQ_C1 + DOVI_PQ_C2 * p) / (1 + DOVI_PQ_C3 * p), DOVI_PQ_M2)
+}
+function doviMul (m, v) {
+  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+function doviMatMul (a, b) {
+  const o = new Array(9)
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+  return o
+}
+
+// Worker message layout (f64): [setCount, frameCount, setCount x DOVI_P5_LEN params, frameCount x (ptsSecs, setIndex)].
+function doviP5Parse (buf) {
+  if (!buf || buf.byteLength < 16 || buf.byteLength % 8) return null
+  const f = new Float64Array(buf)
+  const nSets = f[0]
+  const nFrames = f[1]
+  if (!(nSets > 0) || !(nFrames > 0) || f.length !== 2 + nSets * DOVI_P5_LEN + nFrames * 2) return null
+  const sets = []
+  for (let i = 0; i < nSets; i++) sets.push(Float32Array.from(f.subarray(2 + i * DOVI_P5_LEN, 2 + (i + 1) * DOVI_P5_LEN)))
+  const frames = []
+  const at = 2 + nSets * DOVI_P5_LEN
+  for (let j = 0; j < nFrames; j++) {
+    const set = sets[f[at + j * 2 + 1]]
+    if (set) frames.push({ pts: f[at + j * 2], set })
+  }
+  return frames
+}
+
+// Shader inputs for one parameter set: reshape tables, colour matrices, and bt2390 constants (pl_tone_map_params_infer).
+// hdr targets DOVI_HDR_PEAK nits with HDR black; otherwise SDR 203 nits at 1000:1 contrast.
+function doviP5Uniforms (params, hdr) {
+  const piv = new Float32Array(24).fill(1e9)
+  const rng = new Float32Array(6)
+  const coef = new Float32Array(96)
+  const mmr = new Float32Array(576)
+  for (let c = 0; c < 3; c++) {
+    const b = DOVI_P5_HEADER + c * DOVI_P5_COMP
+    const n = params[b]
+    if (n >= 2) {
+      for (let i = 1; i < n - 1; i++) piv[c * 8 + i - 1] = params[b + i + 1]
+      rng[c * 2] = params[b + 1]
+      rng[c * 2 + 1] = params[b + n]
+      coef.set(params.subarray(b + 10, b + 42), c * 32)
+      mmr.set(params.subarray(b + 42, b + 234), c * 192)
+    } else {
+      rng[c * 2 + 1] = 1
+      coef[c * 32 + 1] = 1
+    }
+  }
+  const pq = nits => doviPqOetf(nits / 10000)
+  const inMin = pq(1e-6)
+  let inMax = params[23] > 0 ? params[23] : params[22]
+  if (!(inMax > 0)) inMax = 1
+  let outMax = pq(hdr ? DOVI_HDR_PEAK : 203)
+  const outMin = hdr ? inMin : pq(0.203)
+  inMax = Math.max(inMax, Math.min(outMax, pq(100)))
+  outMax = Math.min(outMax, inMax)
+  const span = inMax - inMin
+  const minL = (outMin - inMin) / span
+  const maxL = (outMax - inMin) / span
+  const bp = minL > 0 ? Math.min(1 / minL, 4) : 4
+  const gain = maxL < 1 ? 1 / (1 + minL / maxL * Math.pow(1 - maxL, bp)) : 1
+  return {
+    piv,
+    rng,
+    coef,
+    mmr,
+    nl: Array.from(params.subarray(0, 9)),
+    off: Array.from(params.subarray(9, 12)),
+    lms2rgb: doviMatMul(DOVI_LMS2RGB, Array.from(params.subarray(12, 21))),
+    scale: params[25] || 1,
+    tone: [inMin, inMax, outMin, outMax],
+    knee: [minL, maxL, 2 * maxL - 1, bp],
+    gain,
+    hdr: Boolean(hdr)
+  }
+}
+
+function doviP5ToneMap (u, x) {
+  const [inMin, inMax, outMin, outMax] = u.tone
+  const [minL, maxL, ks, bp] = u.knee
+  x = (Math.min(Math.max(x, inMin), inMax) - inMin) / (inMax - inMin)
+  if (ks < 1 && x >= ks) {
+    const t = (x - ks) / (1 - ks)
+    const t2 = t * t
+    const t3 = t2 * t
+    x = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL
+  }
+  if (x < 1) {
+    x += minL * Math.pow(1 - x, bp)
+    x = u.gain * (x - minL) + minL
+  }
+  return Math.min(Math.max(x * (inMax - inMin) + inMin, outMin), outMax)
+}
+
+function doviP5Reshape (u, c, sig) {
+  const s = sig[c]
+  let i = 0
+  for (let k = 0; k < 8; k++) if (s >= u.piv[c * 8 + k]) i++
+  const k = c * 32 + i * 4
+  let v
+  if (u.coef[k + 3] === 0) {
+    v = (u.coef[k + 2] * s + u.coef[k + 1]) * s + u.coef[k]
+  } else {
+    const m = c * 192 + u.coef[k + 1] * 4
+    const x = [sig[0] * sig[1], sig[0] * sig[2], sig[1] * sig[2], sig[0] * sig[1] * sig[2]]
+    v = u.coef[k]
+    for (let o = 0; o < u.coef[k + 3]; o++) {
+      const at = m + o * 8
+      const p = o + 1
+      for (let j = 0; j < 3; j++) v += u.mmr[at + j] * Math.pow(sig[j], p)
+      for (let j = 0; j < 4; j++) v += u.mmr[at + 4 + j] * Math.pow(x[j], p)
+    }
+  }
+  return Math.min(Math.max(v, u.rng[c * 2]), u.rng[c * 2 + 1])
+}
+
+// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1), or with u.hdr to extended linear
+// BT.709. Mirrors DOVI_P5_FS and DOVI_P5_WGSL line by line.
+function doviP5Shade (u, rgb) {
+  const y = DOVI_CARRIER_KR * rgb[0] + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB) * rgb[1] + DOVI_CARRIER_KB * rgb[2]
+  const code = [y, (rgb[2] - y) / (2 - 2 * DOVI_CARRIER_KB) + DOVI_CARRIER_MID, (rgb[0] - y) / (2 - 2 * DOVI_CARRIER_KR) + DOVI_CARRIER_MID]
+  const sig = code.map(v => Math.min(Math.max(v * u.scale, 0), 1))
+  const shaped = [doviP5Reshape(u, 0, sig), doviP5Reshape(u, 1, sig), doviP5Reshape(u, 2, sig)]
+  const lms = doviMul(u.nl, shaped.map((v, i) => v - u.off[i])).map(doviPqEotf)
+  const lin = doviMul(u.lms2rgb, lms).map(v => Math.max(v, 0) * 10000 / 203)
+  const ipt = doviMul(DOVI_LMS2IPT, doviMul(DOVI_RGB2020_LMS, lin).map(v => doviPqOetf(v * 203 / 10000)))
+  const i0 = ipt[0]
+  const i1 = doviP5ToneMap(u, i0)
+  const h0 = ((i0 - 6) * i0 + 9) * i0
+  const h1 = ((i1 - 6) * i1 + 9) * i1
+  const k = Math.min(i0 / i1, h1 / h0)
+  const lms2 = doviMul(DOVI_IPT2LMS, [i1, ipt[1] * k, ipt[2] * k]).map(v => doviPqEotf(v) * 10000 / 203)
+  const out = doviMul(DOVI_LMS_RGB709, lms2)
+  if (u.hdr) return out
+  return out.map(v => {
+    v = Math.max((v - 0.001) / 0.999, 0)
+    return Math.min(v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055, 1)
+  })
+}
+
+const doviGlMat = m => 'mat3(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_FS = [
+  '#version 300 es',
+  'precision highp float;in vec2 v_uv;out vec4 o;uniform sampler2D u_tex;uniform float u_scale;',
+  'uniform vec4 u_piv[6];uniform vec2 u_rng[3];uniform vec4 u_coef[24];uniform vec4 u_mmr[144];',
+  'uniform mat3 u_nl;uniform vec3 u_off;uniform mat3 u_lms2rgb;uniform vec4 u_tone;uniform vec4 u_knee;uniform float u_gain;',
+  'const float M1=' + DOVI_PQ_M1.toFixed(10) + ',M2=' + DOVI_PQ_M2.toFixed(10) + ',C1=' + DOVI_PQ_C1.toFixed(10) + ',C2=' + DOVI_PQ_C2.toFixed(10) + ',C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'vec3 eotf(vec3 x){x=pow(max(x,0.0),vec3(1.0/M2));return pow(max(x-C1,0.0)/(C2-C3*x),vec3(1.0/M1));}',
+  'vec3 oetf(vec3 y){y=pow(max(y,0.0),vec3(M1));return pow((C1+C2*y)/(1.0+C3*y),vec3(M2));}',
+  'float reshape(int c,vec3 sig){float s=sig[c];',
+  'int i=int(dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c])),vec4(1.0))+dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c+1])),vec4(1.0)));',
+  'vec4 k=u_coef[c*8+i];float v;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{int m=c*48+int(k.y);vec4 x=vec4(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u_mmr[m].xyz,sig)+dot(u_mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u_mmr[m+2].xyz,sig*sig)+dot(u_mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u_mmr[m+4].xyz,sig*sig*sig)+dot(u_mmr[m+5],x*x*x);}}',
+  'return clamp(v,u_rng[c].x,u_rng[c].y);}',
+  'float tone(float x){x=(clamp(x,u_tone.x,u_tone.y)-u_tone.x)/(u_tone.y-u_tone.x);float ks=u_knee.z;',
+  'if(ks<1.0&&x>=ks){float t=(x-ks)/(1.0-ks);float t2=t*t;float t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u_knee.y;}',
+  'if(x<1.0){x+=u_knee.x*pow(1.0-x,u_knee.w);x=u_gain*(x-u_knee.x)+u_knee.x;}',
+  'return clamp(x*(u_tone.y-u_tone.x)+u_tone.x,u_tone.z,u_tone.w);}',
+  'void main(){vec3 c=texture(u_tex,v_uv).rgb;',
+  'float y=dot(c,vec3(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'vec3 sig=clamp(vec3(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u_scale,0.0,1.0);',
+  'vec3 lms=eotf(u_nl*(vec3(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u_off));',
+  'vec3 lin=max(u_lms2rgb*lms,0.0)*(10000.0/203.0);',
+  'vec3 ipt=' + doviGlMat(DOVI_LMS2IPT) + '*oetf(' + doviGlMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'float i0=ipt.x;float i1=tone(i0);vec2 h=vec2(i0,i1);h=((h-6.0)*h+9.0)*h;ipt.yz*=min(i0/i1,h.y/h.x);ipt.x=i1;',
+  'vec3 rgb=' + doviGlMat(DOVI_LMS_RGB709) + '*(eotf(' + doviGlMat(DOVI_IPT2LMS) + '*ipt)*(10000.0/203.0));',
+  'rgb=max((rgb-0.001)/0.999,0.0);',
+  'o=vec4(min(mix(12.92*rgb,1.055*pow(rgb,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),rgb)),1.0),1.0);}'
+].join(String.fromCharCode(10))
+
+// The HDR pass in WGSL: DOVI_P5_FS up to the tone map, then extended linear BT.709 out. Uniforms: doviP5Pack.
+const doviWgslMat = m => 'mat3x3f(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_WGSL = [
+  'struct P{piv:array<vec4f,6>,rng:array<vec4f,3>,coef:array<vec4f,24>,mmr:array<vec4f,144>,nl:mat3x3f,lms2rgb:mat3x3f,off:vec4f,tone:vec4f,knee:vec4f,misc:vec4f};',
+  '@group(0) @binding(0) var smp:sampler;@group(0) @binding(1) var tex:texture_external;@group(0) @binding(2) var<uniform> u:P;',
+  'struct V{@builtin(position) pos:vec4f,@location(0) uv:vec2f};',
+  '@vertex fn vs(@builtin(vertex_index) i:u32)->V{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));var o:V;o.pos=vec4f(p*2.0-1.0,0.0,1.0);o.uv=vec2f(p.x,1.0-p.y);return o;}',
+  'const M1=' + DOVI_PQ_M1.toFixed(10) + ';const M2=' + DOVI_PQ_M2.toFixed(10) + ';const C1=' + DOVI_PQ_C1.toFixed(10) + ';const C2=' + DOVI_PQ_C2.toFixed(10) + ';const C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'fn eotf(x:vec3f)->vec3f{let p=pow(max(x,vec3f(0.0)),vec3f(1.0/M2));return pow(max(p-C1,vec3f(0.0))/(C2-C3*p),vec3f(1.0/M1));}',
+  'fn oetf(y:vec3f)->vec3f{let p=pow(max(y,vec3f(0.0)),vec3f(M1));return pow((C1+C2*p)/(1.0+C3*p),vec3f(M2));}',
+  'fn reshape(c:i32,sig:vec3f)->f32{let s=sig[c];let one=vec4f(1.0);let z=vec4f(0.0);',
+  'let i=i32(dot(select(z,one,vec4f(s)>=u.piv[2*c]),one)+dot(select(z,one,vec4f(s)>=u.piv[2*c+1]),one));',
+  'let k=u.coef[c*8+i];var v:f32;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{let m=c*48+i32(k.y);let x=vec4f(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u.mmr[m].xyz,sig)+dot(u.mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u.mmr[m+2].xyz,sig*sig)+dot(u.mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u.mmr[m+4].xyz,sig*sig*sig)+dot(u.mmr[m+5],x*x*x);}}',
+  'return clamp(v,u.rng[c].x,u.rng[c].y);}',
+  'fn tone(x0:f32)->f32{var x=(clamp(x0,u.tone.x,u.tone.y)-u.tone.x)/(u.tone.y-u.tone.x);let ks=u.knee.z;',
+  'if(ks<1.0&&x>=ks){let t=(x-ks)/(1.0-ks);let t2=t*t;let t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u.knee.y;}',
+  'if(x<1.0){x+=u.knee.x*pow(1.0-x,u.knee.w);x=u.misc.y*(x-u.knee.x)+u.knee.x;}',
+  'return clamp(x*(u.tone.y-u.tone.x)+u.tone.x,u.tone.z,u.tone.w);}',
+  '@fragment fn fs(f:V)->@location(0) vec4f{let c=textureSampleBaseClampToEdge(tex,smp,f.uv).rgb;',
+  'let y=dot(c,vec3f(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'let sig=clamp(vec3f(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u.misc.x,vec3f(0.0),vec3f(1.0));',
+  'let lms=eotf(u.nl*(vec3f(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u.off.xyz));',
+  'let lin=max(u.lms2rgb*lms,vec3f(0.0))*(10000.0/203.0);',
+  'let ipt=' + doviWgslMat(DOVI_LMS2IPT) + '*oetf(' + doviWgslMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'let i0=ipt.x;let i1=tone(i0);var h=vec2f(i0,i1);h=((h-6.0)*h+9.0)*h;',
+  'let rgb=' + doviWgslMat(DOVI_LMS_RGB709) + '*(eotf(' + doviWgslMat(DOVI_IPT2LMS) + '*vec3f(i1,ipt.yz*min(i0/i1,h.y/h.x)))*(10000.0/203.0));',
+  'return vec4f(rgb,1.0);}'
+].join(String.fromCharCode(10))
+const DOVI_P5_WGSL_FLOATS = 748
+// doviP5Uniforms in the DOVI_P5_WGSL struct layout: vec4 arrays, mat3x3f as three padded columns.
+function doviP5Pack (u) {
+  const f = new Float32Array(DOVI_P5_WGSL_FLOATS)
+  f.set(u.piv, 0)
+  for (let c = 0; c < 3; c++) f.set(u.rng.subarray(c * 2, c * 2 + 2), 24 + c * 4)
+  f.set(u.coef, 36)
+  f.set(u.mmr, 132)
+  for (let j = 0; j < 3; j++) {
+    for (let r = 0; r < 3; r++) {
+      f[708 + j * 4 + r] = u.nl[r * 3 + j]
+      f[720 + j * 4 + r] = u.lms2rgb[r * 3 + j]
+    }
+  }
+  f.set(u.off, 732)
+  f.set(u.tone, 736)
+  f.set(u.knee, 740)
+  f[744] = u.scale
+  f[745] = u.gain
+  return f
+}
+
+// Parameter sets by presentation time, from the worker's per-segment messages.
+function createDoviP5Frames (video) {
+  let frames = []
+  return {
+    ingest (buf) {
+      const add = doviP5Parse(buf)
+      if (!add || add.length === 0) return
+      add.sort((a, b) => a.pts - b.pts)
+      const lo = add[0].pts - 0.0005
+      const hi = add[add.length - 1].pts + 0.0005
+      const keepFrom = (video.currentTime || 0) - 30
+      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
+      frames.sort((a, b) => a.pts - b.pts)
+    },
+    // The set of the last frame at or before t (1 ms slack for rounding of the 90 kHz clock).
+    pick (t) {
+      let lo = 0
+      let hi = frames.length - 1
+      if (hi < 0 || t < frames[0].pts - 0.001) return null
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (frames[mid].pts <= t + 0.001) lo = mid
+        else hi = mid - 1
+      }
+      return frames[lo].set
+    }
+  }
+}
+
+// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU with extended range on an HDR
+// screen, WebGL2 SDR otherwise or when WebGPU fails. It switches when the window moves between SDR and HDR screens.
+// onFail(err) runs once if the pass cannot draw any more (no WebGL2, or its context is lost).
+function createDoviP5 (video, onFail) {
+  if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
+  const frames = createDoviP5Frames(video)
+  const hdrQuery = window.matchMedia('(dynamic-range: high)')
+  let out = null
+  let gen = 0
+  let cb = 0
+  let lastTime = -1
+  let stopped = false
+  const fail = err => { if (!stopped) onFail(err) }
+  const draw = t => {
+    const set = frames.pick(t)
+    if (!set || !out || !out.draw(set)) return false
+    lastTime = t
+    return true
+  }
+  const use = r => {
+    out?.stop()
+    out = r
+    if (lastTime >= 0) draw(lastTime)
+  }
+  const useGl = () => use(createDoviP5Gl(video, $('pDoviCanvas'), () => fail(new Error('WebGL context lost'))))
+  const choose = () => {
+    const g = ++gen
+    if (!hdrQuery.matches || !navigator.gpu) {
+      if (!out || out.hdr) useGl()
+      return
+    }
+    // WebGPU trouble (setup or a lost device) costs HDR only: the pass carries on in SDR.
+    const toSdr = err => {
+      if (stopped || g !== gen) return
+      gen++
+      console.warn('[peartube] dolby vision HDR pass, using SDR', err)
+      try { useGl() } catch (e) { fail(e) }
+    }
+    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => {
+      if (!r) return
+      if (stopped || g !== gen) r.stop()
+      else use(r)
+    }, toSdr)
+  }
+  const onFrame = (now, meta) => {
+    cb = video.requestVideoFrameCallback(onFrame)
+    draw(meta.mediaTime)
+  }
+  // On an SDR screen a missing WebGL2 throws here, so the caller hears about it at once.
+  choose()
+  const onRange = () => { try { choose() } catch (e) { fail(e) } }
+  hdrQuery.addEventListener('change', onRange)
+  cb = video.requestVideoFrameCallback(onFrame)
+  return {
+    ingest (buf) { frames.ingest(buf) },
+    stop () {
+      stopped = true
+      gen++
+      hdrQuery.removeEventListener('change', onRange)
+      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
+      out?.stop()
+      out = null
+    }
+  }
+}
+
+// HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
+// Every player shares the canvas, so the setup touches it only while current() says it still belongs to the pass
+// that asked; a setup that a stop or a newer setup replaced resolves to null and leaves the canvas alone.
+async function createDoviP5Gpu (video, canvas, onLost, current) {
+  const adapter = await navigator.gpu.requestAdapter()
+  if (!adapter) throw new Error('no WebGPU adapter')
+  const device = await adapter.requestDevice()
+  let stopped = false
+  let ctx = null
+  try {
+    const module = device.createShaderModule({ code: DOVI_P5_WGSL })
+    const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
+    if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
+    const pipeline = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' }
+    })
+    if (!current()) {
+      stopped = true
+      device.destroy()
+      return null
+    }
+    ctx = canvas.getContext('webgpu')
+    if (!ctx) throw new Error('no WebGPU canvas context')
+    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
+    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
+    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
+    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    const packed = new WeakMap()
+    let bound = null
+    device.lost.then(info => { if (!stopped) onLost(new Error('WebGPU device lost: ' + info.message)) })
+    return {
+      hdr: true,
+      draw (set) {
+        const w = video.videoWidth
+        const h = video.videoHeight
+        if (!w || !h) return false
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+        let f = packed.get(set)
+        if (!f) { f = doviP5Pack(doviP5Uniforms(set, true)); packed.set(set, f) }
+        if (f !== bound) { device.queue.writeBuffer(ubuf, 0, f); bound = f }
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: sampler },
+            { binding: 1, resource: device.importExternalTexture({ source: video }) },
+            { binding: 2, resource: { buffer: ubuf } }
+          ]
+        })
+        const enc = device.createCommandEncoder()
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, bindGroup)
+        pass.draw(3)
+        pass.end()
+        device.queue.submit([enc.finish()])
+        canvas.style.display = 'block'
+        return true
+      },
+      stop () {
+        stopped = true
+        canvas.style.display = 'none'
+        ctx.unconfigure()
+        device.destroy()
+      }
+    }
+  } catch (err) {
+    stopped = true
+    ctx?.unconfigure()
+    device.destroy()
+    throw err
+  }
+}
+
+// SDR renderer: DOVI_P5_FS on a WebGL2 canvas, the frame uploaded as RGBA16F.
+function createDoviP5Gl (video, canvas, onLost) {
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
+  if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
+  const compile = (type, src) => {
+    const s = gl.createShader(type)
+    gl.shaderSource(s, src)
+    gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('dovi shader: ' + gl.getShaderInfoLog(s))
+    return s
+  }
+  const prog = gl.createProgram()
+  const shaders = [
+    compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'),
+    compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)
+  ]
+  for (const s of shaders) gl.attachShader(prog, s)
+  gl.linkProgram(prog)
+  // The linked program keeps the code; the shader objects are not needed after the link.
+  for (const s of shaders) { gl.detachShader(prog, s); gl.deleteShader(s) }
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
+  gl.useProgram(prog)
+  const quad = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+  const aPos = gl.getAttribLocation(prog, 'a_pos')
+  gl.enableVertexAttribArray(aPos)
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+  const tex = gl.createTexture()
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  const loc = {}
+  for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
+  gl.uniform1i(loc.u_tex, 0)
+  const uniformsOf = new WeakMap()
+  let bound = null
+  const bind = set => {
+    let u = uniformsOf.get(set)
+    if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
+    if (u === bound) return
+    bound = u
+    gl.uniform1f(loc.u_scale, u.scale)
+    gl.uniform4fv(loc.u_piv, u.piv)
+    gl.uniform2fv(loc.u_rng, u.rng)
+    gl.uniform4fv(loc.u_coef, u.coef)
+    gl.uniform4fv(loc.u_mmr, u.mmr)
+    gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
+    gl.uniform3fv(loc.u_off, u.off)
+    gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
+    gl.uniform4fv(loc.u_tone, u.tone)
+    gl.uniform4fv(loc.u_knee, u.knee)
+    gl.uniform1f(loc.u_gain, u.gain)
+  }
+  const lost = () => onLost()
+  canvas.addEventListener('webglcontextlost', lost, { once: true })
+  return {
+    draw (set) {
+      const w = video.videoWidth
+      const h = video.videoHeight
+      if (!w || !h) return false
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+      gl.viewport(0, 0, w, h)
+      bind(set)
+      // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      canvas.style.display = 'block'
+      return true
+    },
+    stop () {
+      canvas.removeEventListener('webglcontextlost', lost)
+      bound = null
+      canvas.style.display = 'none'
+      gl.deleteTexture(tex)
+      gl.deleteBuffer(quad)
+      gl.deleteProgram(prog)
+    }
+  }
+}
+function stopDoviP5 (p) {
+  if (!p?.doviP5) return
+  p.doviP5.stop()
+  p.doviP5 = null
+}
+// Without the pass the carrier plays with wrong colours: say so once instead of retrying every segment.
+function failDoviP5 (p, err) {
+  stopDoviP5(p)
+  if (p.doviP5Failed) return
+  p.doviP5Failed = true
+  console.warn('[peartube] dolby vision pass', err)
+  p.updateBadge?.()
+  tellDoviP5Failure(p)
+}
+// Start-up statuses replace the toast, so it waits until playback runs; the next parameters message retries.
+function tellDoviP5Failure (p) {
+  if (!p.doviP5Failed || p.doviP5Told || !p.primed) return
+  p.doviP5Told = true
+  showStatus('Dolby Vision colours are not available in this browser', true)
+}
+
 function audioOutTime (ctx) {
   if (!ctx) return 0
   const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null
@@ -11692,10 +12535,15 @@ function updateSkipPrompt (p, now) {
   }
   const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
     (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
-  const nextTitle = hasNext ? (videoQueue[videoQueueIdx + 1].title || 'Next episode') : ''
   let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
-  if (!prompt) prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, hasNext, nextTitle)
+  if (!prompt && videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+    prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, true, '')
+    if (prompt) {
+      const next = nextQueuedVideo()
+      if (next) prompt.nextTitle = next.title || 'Next episode'
+      else prompt = null
+    }
+  }
   if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
   p.activeSkipPrompt = prompt
   const nextKey = prompt ? prompt.key : ''
@@ -12822,6 +13670,7 @@ function closePlayer (opts = {}) {
   p.mseNewStart = null
   p.mseNewEnd = null
   p.mseInFlightItem = null
+  stopDoviP5(p)
   for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   p.subCues.length = 0
   p.lastSubBmp = null
@@ -12930,7 +13779,8 @@ function prewarmEntry (e) {
   } catch (err) { void err }
 }
 
-function openPlayer (entry, at = 0) {
+function openPlayer (entry, at = 0, savedOnly = false) {
+  checkingVideo = null
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
@@ -12969,6 +13819,7 @@ function openPlayer (entry, at = 0) {
   const MS = window.MediaSource || window.ManagedMediaSource
   const supportedMseCodecs = []
   let mseAudioSupported = false
+  let nativeDoviP5 = false
   if (MS && typeof MS.isTypeSupported === 'function') {
     for (const [pref, probe] of [
       ['avc1', 'video/mp4; codecs="avc1.640028"'],
@@ -12980,12 +13831,15 @@ function openPlayer (entry, at = 0) {
       try { if (MS.isTypeSupported(probe)) supportedMseCodecs.push(pref) } catch {}
     }
     try { mseAudioSupported = Boolean(MS.isTypeSupported('audio/mp4; codecs="flac"')) } catch {}
+    // Safari decodes Dolby Vision profile 5 in MediaSource and ManagedMediaSource; it keeps the native dvcC path.
+    try { nativeDoviP5 = Boolean(MS.isTypeSupported('video/mp4; codecs="dvh1.05.06"')) } catch {}
   }
   const autoStart = {
     time: Math.max(0, Number(at) || 0),
     preferMse: Boolean(MS),
     preferMseAudio: mseAudioSupported,
     mseCodecs: supportedMseCodecs,
+    nativeDoviP5,
     allowWebCodecs: true,
     subStream: -1
   }
@@ -13096,6 +13950,7 @@ function openPlayer (entry, at = 0) {
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
+    savedOnly,
     startAt: initialAt,
     streamUrl,
     worker,
@@ -14722,6 +15577,7 @@ function openPlayer (entry, at = 0) {
     video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     video.style.display = 'none'
+    stopDoviP5(p)
     ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
@@ -14750,6 +15606,7 @@ function openPlayer (entry, at = 0) {
       parts.push(vt.codec + tag)
     }
     if (at) parts.push(at.codec)
+    if (p.doviP5Failed) parts.push('Dolby Vision colours off')
     $('pBadge').textContent = parts.join(' \\u00b7 ')
   }
   p.updateBadge = updateBadge
@@ -14849,6 +15706,7 @@ function openPlayer (entry, at = 0) {
         setupMse(p.startAt)
       } else {
         video.style.display = 'none'
+        stopDoviP5(p)
         if (p.msUrl) {
           video.pause()
           video.muted = true
@@ -14895,8 +15753,27 @@ function openPlayer (entry, at = 0) {
       p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       updateBadge()
       seekTo(currentMediaTime(), { forceFull: true })
+    } else if (m.type === 'doviP5') {
+      tellDoviP5Failure(p)
+      if (!p.doviP5 && !p.doviP5Failed) {
+        try {
+          p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) })
+        } catch (err) {
+          failDoviP5(p, err)
+        }
+      }
+      p.doviP5AwaitParams = false
+      p.doviP5?.ingest(m.buf)
     } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
-      if (m.type === 'mseInit') p.mseInitSentStream = p.videoStream
+      if (m.type === 'mseInit') {
+        p.mseInitSentStream = p.videoStream
+        // The worker sends Dolby Vision parameters before every profile 5 segment; a segment without them after a
+        // new init means the stream is not profile 5.
+        p.doviP5AwaitParams = true
+      } else if (p.doviP5AwaitParams) {
+        p.doviP5AwaitParams = false
+        stopDoviP5(p)
+      }
       if (m.type === 'mseSeg') {
         if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
@@ -15257,10 +16134,8 @@ function openPlayer (entry, at = 0) {
         hideSkipPrompt()
         hideStatus()
         showPlayerChrome()
-        if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-          const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
-          startVideoAutoAdvance(p, nextTitle)
-        }
+        const next = nextQueuedVideo()
+        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
       }
     }
 

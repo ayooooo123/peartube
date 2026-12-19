@@ -6,12 +6,12 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
-import android.view.OrientationEventListener
 import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -60,10 +61,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,6 +114,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import com.peartube.shared.clock
 import com.peartube.shared.prettyCodec
@@ -139,7 +143,10 @@ import com.peartube.app.discoverBufferingStallTracker
 import com.peartube.app.Entry
 import com.peartube.app.LocalStreamProxy
 import com.peartube.app.MiniCorner
-import com.peartube.app.Screen
+import com.peartube.app.ActiveExternalPlayback
+import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.Room
+import com.peartube.app.extractImdbId
 import com.peartube.app.SkipPrompt
 import com.peartube.app.VideoControlBridge
 import com.peartube.app.VideoDisplayMode
@@ -165,7 +172,6 @@ import com.peartube.app.p2pSummary
 import com.peartube.app.ChapterSegment
 import com.peartube.app.StoryboardFrameSource
 import com.peartube.app.chapterSegments
-import com.peartube.app.shownChapterIndex
 import com.peartube.app.player.Chapter
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
@@ -185,10 +191,8 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -219,6 +223,7 @@ fun VideoSessionHost(
     playbackId: Long = 0L,
     mode: VideoDisplayMode = VideoDisplayMode.Fullscreen,
     miniBottomClearance: Dp = 92.dp,
+    soundOnlyInBar: Boolean = false,
     onMiniCutoutProviderChanged: ((() -> MiniCutoutRect?)?) -> Unit = {},
     vaultLocked: Boolean = false,
 ) {
@@ -247,8 +252,7 @@ fun VideoSessionHost(
     var scrubbing by remember { mutableStateOf(false) }
     var controls by remember { mutableStateOf(true) }
     var touches by remember { mutableIntStateOf(0) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var infoOpen by remember { mutableStateOf(false) }
+    var panel by remember(mode) { mutableStateOf<VideoPanel?>(null) }
     var queueSheetOpen by remember { mutableStateOf(false) }
     var upNextPrompt by remember(liveEntry.key) { mutableStateOf<VideoQueueItem?>(null) }
     var upNextSecondsLeft by remember(liveEntry.key) { mutableIntStateOf(5) }
@@ -651,8 +655,8 @@ fun VideoSessionHost(
         }
     }
 
-    LaunchedEffect(controls, state.playing, touches, scrubbing, menuOpen, infoOpen, queueSheetOpen, upNextPrompt, mode) {
-        if (mode == VideoDisplayMode.Fullscreen && controls && state.playing && !scrubbing && !menuOpen && !infoOpen && !queueSheetOpen && upNextPrompt == null) {
+    LaunchedEffect(controls, state.playing, touches, scrubbing, panel, queueSheetOpen, upNextPrompt, mode) {
+        if (mode == VideoDisplayMode.Fullscreen && controls && state.playing && !scrubbing && panel == null && !queueSheetOpen && upNextPrompt == null) {
             delay(3_000)
             controls = false
         }
@@ -731,10 +735,10 @@ fun VideoSessionHost(
         externalPlayBusy,
         hasFirstFrame,
         scrubbing,
-        infoOpen,
+        panel,
         queueSheetOpen,
     ) {
-        if (!hasFirstFrame || scrubbing || infoOpen || queueSheetOpen || upNextPrompt != null ||
+        if (!hasFirstFrame || scrubbing || panel != null || queueSheetOpen || upNextPrompt != null ||
             error != null || recovering || externalPlayBusy
         ) {
             null
@@ -791,8 +795,7 @@ fun VideoSessionHost(
         model.closeVideo()
     }
     fun minimize() {
-        infoOpen = false
-        menuOpen = false
+        panel = null
         queueSheetOpen = false
         upNextPrompt = null
         landscapeMode = false
@@ -833,6 +836,7 @@ fun VideoSessionHost(
                 mode = mode,
                 inSystemPip = activity.isInPictureInPictureMode,
                 vaultLocked = vaultLocked,
+                inNavBar = soundOnlyInBar,
             )
         ) {
             BackgroundAudioBar(
@@ -885,30 +889,65 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 3: Fullscreen cinema
+    // The phone's video page and landscape cinema share the same player and sheet stack.
+    val cinema = landscape || isTv
+    fun openPanel(next: VideoPanel) {
+        show()
+        panel = next
+    }
+    fun cast() {
+        panel = null
+        model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
+        model.openTvsPickerForEntry(liveEntry, state.positionMs)
+    }
+    fun soundOnly() {
+        panel = null
+        landscapeMode = false
+        model.enterBackgroundAudioMode()
+    }
     BackHandler {
-        if (queueSheetOpen) queueSheetOpen = false
-        else if (upNextPrompt != null) upNextPrompt = null
-        else if (infoOpen) infoOpen = false
-        else if (!isTv && landscapeMode) landscapeMode = false
-        else leave()
+        when {
+            queueSheetOpen -> queueSheetOpen = false
+            panel != null -> panel = panel?.parent
+            upNextPrompt != null -> upNextPrompt = null
+            isTv -> leave()
+            landscapeMode -> toggleOrientation()
+            else -> minimize()
+        }
     }
 
-    val audio = state.tracks.filter { it.kind == "audio" }
-    val subtitles = state.tracks.filter { it.kind == "subtitle" }
-    val audioOptions = if (audio.size > 1) audio.map { Option(it.label, it.stream, it.stream == state.audio) } else emptyList()
+    val audioOptions = remember(state.tracks, state.audio) {
+        state.tracks.filter { it.kind == "audio" }.map { it.option(state.audio) }
+    }
+    val subtitles = remember(state.tracks) { state.tracks.filter { it.kind == "subtitle" } }
     // Subtitles in the stream come first; an external video's caption tracks fill in when it has none.
     val externalCaptions = subtitles.isEmpty() && captions.tracks.isNotEmpty()
-    val subtitleOptions = when {
-        subtitles.isNotEmpty() ->
-            listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
-                subtitles.map { Option(it.label, it.stream, it.stream == state.subtitle) }
-        externalCaptions -> {
-            val selected = captions.selected
-            listOf(Option("Off", -1, selected == null)) +
-                captions.tracks.mapIndexed { idx, track -> Option(captionLabel(track), idx, track == selected) }
+    val subtitleOptions = remember(subtitles, state.subtitle, captions.tracks, captions.selected) {
+        when {
+            subtitles.isNotEmpty() ->
+                listOf(Option("Off", -1, subtitles.none { it.stream == state.subtitle })) +
+                    subtitles.map { it.option(state.subtitle) }
+            externalCaptions -> {
+                val selected = captions.selected
+                listOf(Option("Off", -1, selected == null)) +
+                    captions.tracks.mapIndexed { idx, track -> Option(captionLabel(track), idx, track == selected) }
+            }
+            else -> emptyList()
         }
-        else -> emptyList()
+    }
+    val hasChapters = normalizedChapters.size >= 2 && length > 0L
+    val metadata = remember(liveEntry, activeExternal, length) {
+        val ext = activeExternal
+        listOfNotNull(
+            when {
+                ext?.isDiscoverVideo == true -> ext.discoverCreatorName.ifBlank { ext.discoverSource }
+                liveEntry.isEpisode -> liveEntry.episodeLabel
+                ext?.season != null && ext.episode != null -> "S${ext.season}E${ext.episode}"
+                else -> "Film"
+            }.takeIf { it.isNotBlank() },
+            liveEntry.year ?: ext?.year?.toString(),
+            length.takeIf { it > 0L }?.let { clock(it) },
+        ).joinToString(" · ")
     }
     val selectAudio: (Int) -> Unit = { if (handle != 0L) NativePlayer.selectAudio(handle, it) }
     val selectSubtitle: (Int) -> Unit = if (externalCaptions) {
@@ -937,7 +976,18 @@ fun VideoSessionHost(
     }
     val latestShown by rememberUpdatedState(shown)
     val latestScrubbing by rememberUpdatedState(scrubbing)
-    val latestInfoOpen by rememberUpdatedState(infoOpen)
+    val latestPanelOpen by rememberUpdatedState(panel != null)
+    val queueActions: @Composable () -> Unit = {
+        if (videoQueue.hasNext) {
+            VideoChip(SkipNextIcon, "Next", enabled = !externalPlayBusy, onClick = ::advanceToNext)
+        }
+        if (videoQueue.items.size > 1) {
+            VideoChip(
+                if (videoQueue.shuffleMode) ShuffleIcon else QueueMusicIcon, "Up Next",
+                value = videoQueue.upNextCount.takeIf { it > 0 }?.toString(),
+            ) { show(); queueSheetOpen = true }
+        }
+    }
 
     val overlay: @Composable () -> Unit = {
         Box(
@@ -973,8 +1023,7 @@ fun VideoSessionHost(
                         },
                         onLongPress = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            infoOpen = !latestInfoOpen
-                            show()
+                            openPanel(VideoPanel.Details)
                         },
                     )
                 }
@@ -989,7 +1038,7 @@ fun VideoSessionHost(
                             velocityTracker.resetTracking()
                         },
                         onDragEnd = {
-                            if (!isTv && !latestScrubbing && !latestInfoOpen && !minimizedThisDrag) {
+                            if (!isTv && !latestScrubbing && !latestPanelOpen && !minimizedThisDrag) {
                                 val vy = velocityTracker.calculateVelocity().y
                                 if (shouldDismissSwipeDown(dragDownPx, vy, minimizeSwipeThresholdPx, minimizeFlingVelocityPx, minimizeMinFlingPx)) {
                                     minimizedThisDrag = true
@@ -1001,7 +1050,7 @@ fun VideoSessionHost(
                         },
                         onDragCancel = { dragDownPx = 0f },
                         onVerticalDrag = { change, dragAmount ->
-                            if (!isTv && !latestScrubbing && !latestInfoOpen && !minimizedThisDrag) {
+                            if (!isTv && !latestScrubbing && !latestPanelOpen && !minimizedThisDrag) {
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 dragDownPx = (dragDownPx + dragAmount).coerceAtLeast(0f)
                                 if (dragDownPx > minimizeSwipeThresholdPx) {
@@ -1053,294 +1102,108 @@ fun VideoSessionHost(
             if (externalCaptions) {
                 ExternalCaptionLine(captions, shown, raised = controls || !state.playing)
             }
-            AnimatedVisibility(controls || !state.playing || !hasFirstFrame || infoOpen, enter = fadeIn(), exit = fadeOut()) {
-                Box(Modifier.fillMaxSize().background(Scrim)) {
+            AnimatedVisibility(controls || !state.playing || !hasFirstFrame || panel != null, enter = fadeIn(), exit = fadeOut()) {
+                Box(Modifier.fillMaxSize().background(Scrim).windowInsetsPadding(WindowInsets.displayCutout)) {
                     Row(
                         Modifier.align(Alignment.TopStart).fillMaxWidth()
-                            .statusBarsPadding()
-                            .windowInsetsPadding(WindowInsets.displayCutout)
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = if (cinema) 20.dp else 8.dp, vertical = if (cinema) 14.dp else 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OverlayButton(BackIcon, "Back", ::leave)
-                        if (!isTv) {
-                            OverlayButton(MinimizeIcon, "Minimize", ::minimize)
+                        when {
+                            isTv -> OverlayButton(BackIcon, "Back", ::leave)
+                            cinema -> OverlayButton(MinimizeIcon, "Leave full screen", ::toggleOrientation)
+                            else -> OverlayButton(MinimizeIcon, "Make small. Keeps playing", ::minimize)
                         }
-                        Text(
-                            entry.title, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp),
-                        )
-                        val externalSession = activeExternal
-                        if (externalSession != null && externalSession.qualityVariants.size > 1) {
-                            val qualityOptions = externalSession.qualityVariants.mapIndexed { idx, (q, _) ->
-                                Option(
-                                    label = q.displayLabel,
-                                    stream = idx,
-                                    selected = q.id.equals(externalSession.selectedQualityId, ignoreCase = true),
-                                )
+                        if (cinema) {
+                            Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
+                                Text(liveEntry.title, color = Ink, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(metadata, color = Ink.copy(alpha = .75f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                            val activeQualityLabel = externalSession.qualityVariants
-                                .firstOrNull { (q, _) -> q.id.equals(externalSession.selectedQualityId, ignoreCase = true) }
-                                ?.first?.id?.ifBlank { "HD" }
-                                ?: "Quality"
-                            TrackPicker(
-                                options = qualityOptions,
-                                onSelect = { idx ->
-                                    val chosen = externalSession.qualityVariants.getOrNull(idx) ?: return@TrackPicker
-                                    if (!chosen.first.id.equals(externalSession.selectedQualityId, ignoreCase = true)) {
-                                        model.switchExternalVideoQuality(
-                                            variantEntry = chosen.second,
-                                            qualityId = chosen.first.id,
-                                            preservePositionMs = state.positionMs,
-                                        )
-                                    }
-                                },
-                                onOpen = { menuOpen = it },
-                            ) { open ->
-                                Box(
-                                    modifier = Modifier
-                                        .padding(horizontal = 4.dp)
-                                        .clip(PillShape)
-                                        .background(FloatingDockBg)
-                                        .border(StrokeHairline, OverVideoEdge, PillShape)
-                                        .clickable { show(); open() }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        text = activeQualityLabel,
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                            if (subtitleOptions.isNotEmpty()) OverlayButton(SubtitlesIcon, "Subtitles", { openPanel(VideoPanel.Subtitles) })
+                            if (audioOptions.isNotEmpty()) OverlayButton(AudioIcon, "Audio", { openPanel(VideoPanel.Audio) })
                         }
-                        if (externalSession != null && externalSession.canSaveToPearTube) {
-                            val isLocalTorrent = externalSession.provider.equals("bittorrent", ignoreCase = true)
-                            val isDiscoverVideo = externalSession.discoverUrl.isNotBlank()
-                            val saveLabel = when {
-                                externalSession.saved -> "Saved"
-                                externalSaveBusy -> "Saving…"
-                                !landscape -> "Save"
-                                !isDiscoverVideo && externalSession.homeRelayConfigured && !isLocalTorrent -> "Save to Home Relay"
-                                else -> "Save to PearTube"
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .padding(horizontal = 4.dp)
-                                    .clip(PillShape)
-                                    .background(if (externalSession.saved) Accent.copy(alpha = 0.24f) else FloatingDockBg)
-                                    .border(
-                                        width = StrokeHairline,
-                                        color = if (externalSession.saved) Accent.copy(alpha = 0.65f) else OverVideoEdge,
-                                        shape = PillShape,
-                                    )
-                                    .clickable(enabled = !externalSaveBusy && !externalSession.saved) {
-                                        show()
-                                        model.saveActiveExternalStream()
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                if (externalSaveBusy) {
-                                    CircularProgressIndicator(
-                                        color = Color.White,
-                                        strokeWidth = 1.75.dp,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = if (externalSession.saved) CheckIcon else DownloadIcon,
-                                        contentDescription = null,
-                                        tint = if (externalSession.saved) Accent else Color.White,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                                Text(
-                                    text = saveLabel,
-                                    color = if (externalSession.saved) Accent else Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if (subtitleOptions.isNotEmpty()) {
-                            TrackPicker(subtitleOptions, selectSubtitle, { menuOpen = it }) { open -> OverlayButton(SubtitlesIcon, "Subtitles", open) }
-                        }
-                        if (audioOptions.isNotEmpty()) {
-                            TrackPicker(audioOptions, selectAudio, { menuOpen = it }) { open -> OverlayButton(AudioIcon, "Audio", open) }
-                        }
-                        OverlayButton(InfoIcon, "Content info", { infoOpen = !infoOpen; show() })
-                        OverlayButton(TvIcon, "Play on a TV", {
-                            model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
-                            model.openTvsPickerForEntry(liveEntry, state.positionMs)
-                        })
+                        OverlayButton(CastIcon, "Play on a TV", ::cast)
+                        OverlayButton(SettingsIcon, "Video settings", { openPanel(VideoPanel.Settings) })
                     }
                     if (hasFirstFrame) {
                         Row(
-                            Modifier.align(Alignment.Center),
-                            horizontalArrangement = Arrangement.spacedBy(if (landscape) 56.dp else 36.dp),
+                            Modifier.align(Alignment.Center).offset(y = if (cinema) 0.dp else (-6).dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (cinema) 48.dp else 26.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            OverlayButton(ReplayIcon, "Back 10 seconds", { seekTo(shown - 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10")
+                            OverlayButton(ReplayIcon, "Back 10 seconds", { seekTo(shown - 10_000) }, iconSize = 30.dp, badge = "10")
+                            val playSize = if (cinema) 64.dp else 56.dp
                             if (busy) {
-                                Spacer(Modifier.size(64.dp))
+                                Spacer(Modifier.size(playSize))
                             } else {
                                 OverlayButton(
                                     if (state.playing) PauseIcon else PlayIcon, if (state.playing) "Pause" else "Play", ::playPause,
-                                    size = 64.dp, iconSize = 38.dp, filled = true,
+                                    size = playSize, iconSize = 30.dp, filled = true,
                                 )
                             }
-                            OverlayButton(ReplayIcon, "Forward 10 seconds", { seekTo(shown + 10_000) }, size = 52.dp, iconSize = 34.dp, badge = "10", mirrored = true)
+                            OverlayButton(ReplayIcon, "Forward 10 seconds", { seekTo(shown + 10_000) }, iconSize = 30.dp, badge = "10", mirrored = true)
                         }
                     }
                     Column(
                         Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .navigationBarsPadding()
-                            .windowInsetsPadding(WindowInsets.displayCutout)
-                            .padding(horizontal = 24.dp, vertical = 12.dp),
+                            .padding(horizontal = if (cinema) 22.dp else 12.dp),
                     ) {
-                        val hasActionPills = normalizedChapters.size >= 2 || videoQueue.hasNext || videoQueue.items.size > 1
-                        val stackActionPills = hasActionPills && !landscape && !isTv
-                        val renderActionPills: @Composable () -> Unit = {
-                            if (normalizedChapters.size >= 2) {
-                                val chIdx = shownChapterIndex(normalizedChapters, shown)
-                                val chaptersLabel = if (landscape) {
-                                    "Chapters · ${chIdx + 1} of ${normalizedChapters.size}"
-                                } else {
-                                    "Ch. ${chIdx + 1}/${normalizedChapters.size}"
+                        if (cinema) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (subtitleOptions.isNotEmpty()) {
+                                    VideoChip(SubtitlesIcon, "Subtitles", subtitleOptions.firstOrNull { it.selected && it.stream >= 0 }?.label) {
+                                        openPanel(VideoPanel.Subtitles)
+                                    }
                                 }
-                                Text(
-                                    chaptersLabel,
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(FloatingDockBg)
-                                        .border(StrokeHairline, OverVideoEdge, PillShape)
-                                        .clickable { infoOpen = true }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-                            if (videoQueue.hasNext) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(FloatingDockBg)
-                                        .border(StrokeHairline, OverVideoEdge, PillShape)
-                                        .semantics { contentDescription = "Next" }
-                                        .clickable(enabled = !externalPlayBusy) { advanceToNext() }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(SkipNextIcon, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                                    Text("Next", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                                }
-                            }
-                            if (videoQueue.items.size > 1) {
-                                val upNextLabel = when {
-                                    videoQueue.upNextCount > 0 && !landscape -> "Queue · ${videoQueue.upNextCount}"
-                                    videoQueue.upNextCount > 0 -> "Up Next · ${videoQueue.upNextCount}"
-                                    else -> "Up Next"
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .clip(PillShape)
-                                        .background(if (videoQueue.shuffleMode) Brand.copy(alpha = 0.24f) else FloatingDockBg)
-                                        .border(
-                                            width = StrokeHairline,
-                                            color = if (videoQueue.shuffleMode) Brand.copy(alpha = 0.65f) else OverVideoEdge,
-                                            shape = PillShape,
-                                        )
-                                        .semantics { contentDescription = "Up Next" }
-                                        .clickable {
-                                            show()
-                                            queueSheetOpen = true
-                                        }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = if (videoQueue.shuffleMode) ShuffleIcon else QueueMusicIcon,
-                                        contentDescription = null,
-                                        tint = if (videoQueue.shuffleMode) BrandRing else Color.White,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Text(
-                                        text = upNextLabel,
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
+                                if (audioOptions.isNotEmpty()) VideoChip(AudioIcon, "Audio") { openPanel(VideoPanel.Audio) }
+                                if (hasChapters) VideoChip(MenuIcon, "Chapters") { openPanel(VideoPanel.Chapters) }
+                                queueActions()
                             }
                         }
-                        if (stackActionPills) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(bottom = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                renderActionPills()
-                            }
+                        val timeline: @Composable () -> Unit = {
+                            SeekBar(
+                                fraction = if (length > 0) shown.toFloat() / length else 0f,
+                                enabled = handle != 0L && length > 0,
+                                segments = chapterSegs,
+                                onScrub = {
+                                    scrubbing = true
+                                    show()
+                                    target = (it.coerceIn(0f, 1f) * length).toLong()
+                                },
+                                onCommit = {
+                                    scrubbing = false
+                                    seekTo((it.coerceIn(0f, 1f) * length).toLong())
+                                },
+                                height = if (cinema) 44.dp else 28.dp,
+                            )
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = clockText,
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip,
-                                modifier = Modifier.weight(1f).padding(start = 4.dp),
+                                if (cinema && length > 0) clock(shown) else clockText,
+                                color = Ink, fontSize = 12.sp, maxLines = 1,
                             )
-                            if (!stackActionPills) {
-                                renderActionPills()
+                            if (cinema) {
+                                Box(Modifier.weight(1f)) { timeline() }
+                                if (length > 0) Text(clock(length), color = Ink, fontSize = 12.sp)
+                            } else {
+                                if (hasChapters) VideoChip(null, "Chapters") { openPanel(VideoPanel.Chapters) }
+                                Spacer(Modifier.weight(1f))
                             }
                             if (!isTv) {
                                 OverlayButton(
-                                    if (landscape) FullscreenExitIcon else FullscreenIcon,
-                                    "Toggle orientation",
+                                    if (cinema) FullscreenExitIcon else FullscreenIcon,
+                                    if (cinema) "Leave full screen" else "Full screen",
                                     ::toggleOrientation,
                                 )
                             }
                         }
-                        SeekBar(
-                            fraction = if (length > 0) shown.toFloat() / length else 0f,
-                            enabled = handle != 0L && length > 0,
-                            segments = chapterSegs,
-                            onScrub = {
-                                scrubbing = true
-                                controls = true
-                                touches++
-                                target = (it.coerceIn(0f, 1f) * length).toLong()
-                            },
-                            onCommit = {
-                                scrubbing = false
-                                seekTo((it.coerceIn(0f, 1f) * length).toLong())
-                            },
-                        )
+                        if (!cinema) timeline()
                     }
                 }
             }
@@ -1393,27 +1256,68 @@ fun VideoSessionHost(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
-        Slot(
-            host,
-            Modifier.fillMaxSize(),
-            onBoundsInWindow = { bounds ->
-                if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
-                    val fitted = fitVideoRectInSlot(
-                        slotLeft = bounds.left,
-                        slotTop = bounds.top,
-                        slotWidth = bounds.width(),
-                        slotHeight = bounds.height(),
-                        aspectRatio = model.videoAspectRatio.value,
-                    )
-                    model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
-                }
-            },
-        )
-        AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
-            Box(Modifier.fillMaxSize().background(Color.Black))
+    val external = activeExternal
+    val saveLabel = when {
+        external?.canSaveToPearTube != true -> null
+        external.saved -> "Saved"
+        externalSaveBusy -> "Saving…"
+        !external.isDiscoverVideo && external.homeRelayConfigured && !external.provider.equals("bittorrent", true) -> "Save to Home Relay"
+        else -> "Save to PearTube"
+    }
+    val canSave = !externalSaveBusy && external?.saved == false
+    val activePanel = panel
+    val skip: @Composable (Modifier) -> Unit = { modifier ->
+        AnimatedVisibility(
+            visible = activeSkipPrompt != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(180)),
+            modifier = modifier,
+        ) {
+            activeSkipPrompt?.let { prompt ->
+                SkipPromptPill(
+                    prompt = prompt,
+                    onAction = {
+                        dismissedSkipKeys = dismissedSkipKeys + prompt.key
+                        if (prompt.actionIsNext) advanceToNext() else prompt.targetMs?.let { seekTo(it) }
+                    },
+                    onDismiss = { dismissedSkipKeys = dismissedSkipKeys + prompt.key },
+                )
+            }
         }
-        overlay()
+    }
+    Box(Modifier.fillMaxSize()) {
+        Column(if (activePanel != null) Modifier.clearAndSetSemantics {} else Modifier) {
+            val slot = if (cinema) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+            Box(slot) {
+                Slot(host, Modifier.fillMaxSize()) { bounds ->
+                    if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {
+                        val fitted = fitVideoRectInSlot(
+                            slotLeft = bounds.left,
+                            slotTop = bounds.top,
+                            slotWidth = bounds.width(),
+                            slotHeight = bounds.height(),
+                            aspectRatio = model.videoAspectRatio.value,
+                        )
+                        model.updateVideoSourceRect(Rect(fitted.left, fitted.top, fitted.right, fitted.bottom))
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(!hasFirstFrame && error == null, enter = fadeIn(tween(0)), exit = fadeOut(tween(180))) {
+                    Box(Modifier.fillMaxSize().background(Color.Black))
+                }
+                overlay()
+            }
+            if (!cinema) {
+                VideoPageDetails(
+                    model, liveEntry, external, metadata, state, saveLabel, canSave,
+                    onList = { minimize(); model.selectRoom(Room.Watch, tab = 1) },
+                    onCast = ::cast,
+                    onDetails = { openPanel(VideoPanel.Details) },
+                    onMinimize = ::minimize,
+                    queueActions = queueActions,
+                    skip = skip,
+                )
+            }
+        }
         if (externalPlayBusy) {
             Row(
                 modifier = Modifier
@@ -1448,36 +1352,11 @@ fun VideoSessionHost(
                     .padding(start = 20.dp, end = 20.dp, bottom = 96.dp),
             )
         }
-        AnimatedVisibility(
-            visible = activeSkipPrompt != null,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .windowInsetsPadding(WindowInsets.displayCutout)
-                .padding(
-                    start = 20.dp,
-                    end = 20.dp,
-                    bottom = if (controls) 96.dp else 28.dp,
-                ),
-        ) {
-            activeSkipPrompt?.let { prompt ->
-                SkipPromptPill(
-                    prompt = prompt,
-                    onAction = {
-                        dismissedSkipKeys = dismissedSkipKeys + prompt.key
-                        if (prompt.actionIsNext) {
-                            advanceToNext()
-                        } else {
-                            prompt.targetMs?.let { seekTo(it) }
-                        }
-                    },
-                    onDismiss = {
-                        dismissedSkipKeys = dismissedSkipKeys + prompt.key
-                    },
-                )
-            }
+        if (cinema) {
+            skip(
+                Modifier.align(Alignment.BottomEnd).navigationBarsPadding().windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(start = 20.dp, end = 20.dp, bottom = if (controls || !state.playing) 96.dp else 28.dp),
+            )
         }
         if (recovering && videoRecovery.statusText.isNotBlank()) {
             Row(
@@ -1561,43 +1440,85 @@ fun VideoSessionHost(
                 }
             }
         }
-        if (infoOpen) {
-            PlayerInfoPanel(
-                model = model,
-                entry = liveEntry,
-                state = state,
-                chapters = normalizedChapters,
-                landscape = landscape,
-                onSelectAudio = selectAudio,
-                onSeek = ::seekTo,
-                onClose = { infoOpen = false },
-                onSwitch = { next, preserveTime ->
-                    model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
-                    val ext = activeExternal
-                    val matchedQuality = ext?.qualityVariants?.firstOrNull { (_, v) -> v.key == next.key }
-                    if (matchedQuality != null) {
-                        model.switchExternalVideoQuality(
-                            variantEntry = matchedQuality.second,
-                            qualityId = matchedQuality.first.id,
-                            preservePositionMs = if (preserveTime) state.positionMs else null,
-                        )
-                    } else {
-                        val queuedIdx = if (!preserveTime) {
-                            videoQueue.items.indexOfFirst { it.entry?.key == next.key }
-                        } else {
-                            -1
+        if (activePanel != null) {
+            val qualities = external?.qualityVariants.orEmpty()
+            val formats = remember(entries, liveEntry.id, liveEntry.sourceKind) {
+                if (liveEntry.sourceKind == "external") emptyList()
+                else entries.filter { it.id == liveEntry.id && !it.locked }.distinctBy { it.key }
+            }
+            fun closePanel() { panel = null }
+            fun save() { closePanel(); model.saveActiveExternalStream() }
+            VideoSheet(activePanel, cinema, onBack = { panel = activePanel.parent }, onClose = ::closePanel) {
+                when (activePanel) {
+                    VideoPanel.Settings -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                        if (subtitleOptions.isNotEmpty()) {
+                            VideoRow("Subtitles", SubtitlesIcon, subtitleOptions.firstOrNull { it.selected }?.label) { openPanel(VideoPanel.Subtitles) }
                         }
-                        if (queuedIdx >= 0) {
-                            model.jumpVideoQueue(queuedIdx)
-                        } else if (!preserveTime && next.isEpisode) {
-                            model.playEntry(next, startPositionMs = null)
-                        } else {
-                            model.openVideo(next, if (preserveTime) state.positionMs else null)
+                        if (audioOptions.isNotEmpty()) {
+                            VideoRow("Audio", AudioIcon, audioOptions.firstOrNull { it.selected }?.label) { openPanel(VideoPanel.Audio) }
+                        }
+                        if (qualities.size > 1) {
+                            VideoRow("Quality", WatchRoomIcon, qualities.firstOrNull { it.first.id.equals(external?.selectedQualityId, true) }?.first?.displayLabel) {
+                                openPanel(VideoPanel.Quality)
+                            }
+                        }
+                        if (formats.size > 1) VideoRow("Version", CopyIcon, formatBytes(liveEntry.size)) { openPanel(VideoPanel.Version) }
+                        if (!isTv) VideoRow("Play as sound only", HeadphonesIcon, onClick = ::soundOnly)
+                        VideoRow("Play on a TV", CastIcon, onClick = ::cast)
+                        if (hasChapters) VideoRow("Chapters", MenuIcon) { openPanel(VideoPanel.Chapters) }
+                        if (saveLabel != null) VideoRow(saveLabel, DownloadIcon, enabled = canSave, onClick = ::save)
+                        VideoRow("Video details", InfoIcon) { openPanel(VideoPanel.Details) }
+                    }
+                    VideoPanel.Chapters -> {
+                        val watchHistory by model.watchHistory.collectAsState()
+                        val frames = remember(external?.discoverStoryboard) { StoryboardFrameSource(external?.discoverStoryboard) }
+                        ChapterList(
+                            normalizedChapters, shown, state.durationMs,
+                            maxOf(watchHistory[liveEntry.key]?.furthestMs ?: 0L, state.positionMs),
+                            frames, status?.apiUrl,
+                        ) { closePanel(); seekTo(it) }
+                    }
+                    VideoPanel.Details -> PlayerInfoPanel(
+                        model, liveEntry, state, normalizedChapters, ::seekTo,
+                        onChapters = { openPanel(VideoPanel.Chapters) },
+                        onEpisode = { next ->
+                            closePanel()
+                            model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
+                            val queued = videoQueue.items.indexOfFirst { it.entry?.key == next.key }
+                            if (queued >= 0) model.jumpVideoQueue(queued) else model.playEntry(next)
+                        },
+                    )
+                    VideoPanel.Subtitles -> TrackPicker(subtitleOptions) { closePanel(); selectSubtitle(it) }
+                    VideoPanel.Audio -> TrackPicker(audioOptions, if (isTv) null else ::soundOnly) { closePanel(); selectAudio(it) }
+                    VideoPanel.Quality -> {
+                        val options = remember(qualities, external?.selectedQualityId) {
+                            qualities.mapIndexed { idx, (quality, _) ->
+                                val codec = quality.codec.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                Option(quality.displayLabel + codec, idx, quality.id.equals(external?.selectedQualityId, true))
+                            }
+                        }
+                        TrackPicker(options) { idx ->
+                            closePanel()
+                            val (quality, variant) = qualities[idx]
+                            if (!options[idx].selected) model.switchExternalVideoQuality(variant, quality.id, state.positionMs)
                         }
                     }
-                },
-                modifier = Modifier.align(if (landscape) Alignment.CenterEnd else Alignment.BottomCenter),
-            )
+                    VideoPanel.Version -> {
+                        val options = remember(formats, liveEntry.key) {
+                            formats.mapIndexed { idx, format ->
+                                Option("${formatBytes(format.size)} · ${if (isSaved(format)) "Saved" else "Stream"}", idx, format.key == liveEntry.key)
+                            }
+                        }
+                        TrackPicker(options) { idx ->
+                            closePanel()
+                            if (!options[idx].selected) {
+                                model.recordWatchProgress(liveEntry, state.positionMs, state.durationMs)
+                                model.openVideo(formats[idx], state.positionMs)
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (queueSheetOpen) {
             VideoQueueSheet(
@@ -2670,17 +2591,13 @@ private fun PlayerInfoPanel(
     entry: Entry,
     state: PlayerState,
     chapters: List<Chapter>,
-    landscape: Boolean,
-    onSelectAudio: (Int) -> Unit,
     onSeek: (Long) -> Unit,
-    onClose: () -> Unit,
-    onSwitch: (Entry, Boolean) -> Unit,
-    modifier: Modifier = Modifier,
+    onChapters: () -> Unit,
+    onEpisode: (Entry) -> Unit,
 ) {
     val entries by model.entries.collectAsState()
     val status by model.status.collectAsState()
     val activeExternal by model.activeExternalPlayback.collectAsState()
-    val qualityVariants = activeExternal?.qualityVariants.orEmpty()
     val watchHistory by model.watchHistory.collectAsState()
     val frameSource = remember(activeExternal?.discoverStoryboard) { StoryboardFrameSource(activeExternal?.discoverStoryboard) }
     val furthestMs = maxOf(watchHistory[entry.key]?.furthestMs ?: 0L, state.positionMs)
@@ -2690,14 +2607,13 @@ private fun PlayerInfoPanel(
             .distinctBy { it.id }
             .sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
     }
-    val formats = entries.filter { it.id == entry.id }.distinctBy { it.key }
     val seasons = episodes.mapNotNull { it.seasonLabel }.distinct()
     var season by remember(entry.id) { mutableStateOf(entry.seasonLabel ?: "") }
 
     val videoTrack = state.tracks.firstOrNull { it.kind == "video" }
     val audioTracks = state.tracks.filter { it.kind == "audio" }
     val subTracks = state.tracks.filter { it.kind == "subtitle" }
-    val activeAudio = audioTracks.firstOrNull { it.stream == state.audio } ?: audioTracks.firstOrNull()
+    val activeAudio = audioTracks.firstOrNull { it.stream == state.audio }
     val activeSub = subTracks.firstOrNull { it.stream == state.subtitle }
 
     val resBadge = resolutionTier(state.videoWidth, state.videoHeight)
@@ -2770,25 +2686,12 @@ private fun PlayerInfoPanel(
     }
 
     Column(
-        modifier
-            .windowInsetsPadding(WindowInsets.displayCutout)
-            .padding(14.dp)
-            .widthIn(max = 400.dp)
-            .fillMaxWidth()
-            .heightIn(max = if (landscape) 440.dp else 540.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(OverlayPanelBg)
-            .border(StrokeHairline, OverVideoEdge, RoundedCornerShape(22.dp))
-            .verticalScroll(rememberScrollState())
-            .padding(18.dp),
+        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Row(verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(entry.title, color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(subtitleLabel, color = Dim, fontSize = 12.sp)
-            }
-            CinemaIcon(CloseIcon, "Close content info", Ink, onClose)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(entry.title, color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(subtitleLabel, color = Dim, fontSize = 12.sp)
         }
         if (badges.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2860,74 +2763,8 @@ private fun PlayerInfoPanel(
             frameSource = frameSource,
             apiUrl = status?.apiUrl,
             onSeek = onSeek,
+            onSeeAll = onChapters,
         )
-        if (qualityVariants.size > 1) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("QUALITY", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                qualityVariants.forEach { (opt, variantEntry) ->
-                    val selected = variantEntry.key == entry.key ||
-                        opt.id.equals(activeExternal?.selectedQualityId, ignoreCase = true)
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) Brand.copy(alpha = .20f) else Color.White.copy(alpha = 0.04f))
-                            .clickable { if (!selected) onSwitch(variantEntry, true) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val subtitle = opt.codec.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                        Text(
-                            "${opt.displayLabel}$subtitle",
-                            color = if (selected) Brand else Ink,
-                            fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (selected) Icon(CheckIcon, "Selected quality", tint = Brand, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-        }
-        if (audioTracks.size > 1) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("AUDIO TRACKS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    audioTracks.forEach { t ->
-                        val sel = t.stream == activeAudio?.stream
-                        FilterChip(
-                            selected = sel,
-                            onClick = { onSelectAudio(t.stream) },
-                            label = { Text("${(t.language ?: t.title ?: "Track ${t.stream}").uppercase(Locale.ROOT)} · ${prettyCodec(t.codec)}", fontSize = 12.sp) },
-                        )
-                    }
-                }
-            }
-        }
-        if (formats.size > 1) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("VERSIONS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                formats.forEach { format ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (format.key == entry.key) Brand.copy(alpha = .20f) else Color.White.copy(alpha = 0.04f))
-                            .clickable { if (format.key != entry.key) onSwitch(format, true) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "${formatBytes(format.size)} · ${if (format.local) "Saved" else "Stream"}",
-                            color = if (format.key == entry.key) Brand else Ink,
-                            fontSize = 13.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (format.key == entry.key) Icon(CheckIcon, "Selected format", tint = Brand, modifier = Modifier.size(16.dp))
-                    }
-                }
-            }
-        }
         if (episodes.size > 1) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("EPISODES", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -2943,7 +2780,7 @@ private fun PlayerInfoPanel(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (episode.id == entry.id) Brand.copy(alpha = .20f) else Color.White.copy(alpha = 0.04f))
-                                .clickable { if (episode.id != entry.id) onSwitch(episode, false) }
+                                .clickable { if (episode.id != entry.id) onEpisode(episode) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -2994,19 +2831,19 @@ private fun OverlayButton(
     icon: ImageVector,
     description: String,
     onClick: () -> Unit,
-    size: Dp = 48.dp,
-    iconSize: Dp = 26.dp,
+    size: Dp = 44.dp,
+    iconSize: Dp = 22.dp,
     filled: Boolean = false,
     badge: String? = null,
     mirrored: Boolean = false,
 ) {
     Box(
         Modifier.size(size).clip(CircleShape)
-            .background(if (filled) Color.Black.copy(alpha = 0.45f) else Color.Transparent)
+            .background(if (filled) Pearl else Bg.copy(alpha = .55f))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, description, tint = Color.White, modifier = Modifier.size(iconSize).graphicsLayer { if (mirrored) scaleX = -1f })
+        Icon(icon, description, tint = if (filled) PearlInk else Color.White, modifier = Modifier.size(iconSize).graphicsLayer { if (mirrored) scaleX = -1f })
         // The replay arrow's circle sits a little below the middle of its box.
         badge?.let { Text(it, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp)) }
     }
@@ -3020,13 +2857,14 @@ private fun SeekBar(
     segments: List<ChapterSegment>,
     onScrub: (Float) -> Unit,
     onCommit: (Float) -> Unit,
+    height: Dp,
 ) {
     val scrub by rememberUpdatedState(onScrub)
     val commit by rememberUpdatedState(onCommit)
     var active by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableStateOf(0f) }
     Canvas(
-        Modifier.fillMaxWidth().height(44.dp)
+        Modifier.fillMaxWidth().height(height)
             .semantics { contentDescription = "Seek" }
             .pointerInput(enabled) {
                 if (!enabled) return@pointerInput
@@ -3081,40 +2919,225 @@ private fun SeekBar(
     }
 }
 
-private data class Option(val label: String, val stream: Int, val selected: Boolean)
-
-/** A menu of tracks, opened from [anchor]; the current one is ticked. */
 @Composable
-private fun TrackPicker(options: List<Option>, onSelect: (Int) -> Unit, onOpen: (Boolean) -> Unit, anchor: @Composable (open: () -> Unit) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    val notify by rememberUpdatedState(onOpen)
-    val set = { value: Boolean ->
-        open = value
-        notify(value)
+private fun VideoPageDetails(
+    model: AppModel,
+    entry: Entry,
+    external: ActiveExternalPlayback?,
+    metadata: String,
+    state: PlayerState,
+    saveLabel: String?,
+    canSave: Boolean,
+    onList: () -> Unit,
+    onCast: () -> Unit,
+    onDetails: () -> Unit,
+    onMinimize: () -> Unit,
+    queueActions: @Composable () -> Unit,
+    skip: @Composable (Modifier) -> Unit,
+) {
+    val context = LocalContext.current
+    val link = remember(entry, external) {
+        if (entry.isPrivate || entry.locked) null
+        else external?.discoverUrl?.takeIf { it.isNotBlank() } ?: entry.magnetUrl.takeIf { it.isNotBlank() }
     }
-    // Turning the phone swaps the chips below the picture for the fullscreen top bar; a picker
-    // that leaves with its menu up must not keep the controls from hiding.
-    DisposableEffect(Unit) { onDispose { if (open) notify(false) } }
-    Box {
-        anchor { set(true) }
-        DropdownMenu(expanded = open, onDismissRequest = { set(false) }) {
-            options.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option.label, color = Ink) },
-                    leadingIcon = {
-                        if (option.selected) Icon(CheckIcon, "Selected", tint = Brand) else Spacer(Modifier.size(24.dp))
+    val specs = remember(state.videoWidth, state.videoHeight, state.videoDynamicRange, state.tracks, entry.size) {
+        listOfNotNull(
+            resolutionTier(state.videoWidth, state.videoHeight),
+            state.videoDynamicRange,
+            state.tracks.firstOrNull { it.kind == "video" }?.codec?.let(::prettyCodec),
+            entry.size.takeIf { it > 0L }?.let(::formatBytes),
+        ).joinToString(" · ")
+    }
+    val imdb = remember(entry.id, external?.imdbId) { extractImdbId(external?.imdbId) ?: extractImdbId(entry.id) }
+    val similar by produceState(emptyList<CatalogBrowseItem>(), imdb) {
+        if (imdb != null && !entry.isPrivate && external?.isDiscoverVideo != true) {
+            value = model.loadSimilarTitles(
+                imdb, if (entry.isEpisode || external?.mediaType == "series") "series" else "movie",
+                entry.title, emptyList(), entry.year?.toIntOrNull() ?: external?.year,
+            )
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().background(Bg).navigationBarsPadding().verticalScroll(rememberScrollState())
+            .padding(vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            entry.title, modifier = Modifier.padding(horizontal = 16.dp), color = Ink,
+            fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp,
+        )
+        if (metadata.isNotBlank()) Text(metadata, modifier = Modifier.padding(horizontal = 16.dp), color = Dim, fontSize = 13.sp)
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (entry.sourceKind != "external") {
+                QuietActionButton("My list", onList, icon = CheckIcon)
+                if (!isSaved(entry)) {
+                    QuietActionButton(
+                        if (entry.pinned) "Downloading…" else "Download", { model.pinEntry(entry) },
+                        icon = DownloadIcon, enabled = !entry.pinned,
+                    )
+                }
+            }
+            if (saveLabel != null) {
+                QuietActionButton(saveLabel, { model.saveActiveExternalStream() }, icon = DownloadIcon, enabled = canSave)
+            }
+            QuietActionButton("Cast", onCast, icon = CastIcon)
+            if (link != null) {
+                QuietActionButton("Share", {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
+                    context.startActivity(Intent.createChooser(send, null))
+                }, icon = ShareIcon)
+            }
+            queueActions()
+        }
+        Row(
+            Modifier.padding(horizontal = 16.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(CardBg)
+                .semantics { contentDescription = "Content info" }.clickable(onClick = onDetails)
+                .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (entry.isSwarmVideo()) RipenessLabel(ripenessOf(entry))
+            Text(specs.ifBlank { "Video details" }, color = Ink, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            Icon(InfoIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+        }
+        skip(Modifier.padding(horizontal = 16.dp))
+        if (similar.isNotEmpty()) {
+            SimilarTitlesShelf(similar, loading = false, onOpenItem = {
+                onMinimize()
+                model.openCinemaDetail(it.toCinemaDiscoverItem())
+            })
+        }
+    }
+}
+
+@Composable
+private fun VideoChip(
+    icon: ImageVector?,
+    label: String,
+    value: String? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.clip(PillShape).background(Bg.copy(alpha = .55f))
+            .border(StrokeHairline, OverVideoEdge, PillShape).clickable(enabled = enabled, onClick = onClick)
+            .heightIn(min = 44.dp).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (icon != null) Icon(icon, null, tint = Ink, modifier = Modifier.size(17.dp))
+        Text(label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        if (value != null) Text(value, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
+    }
+}
+
+private enum class VideoPanel(val title: String, val parent: VideoPanel? = null) {
+    Settings("Video settings"),
+    Subtitles("Subtitles", Settings),
+    Audio("Audio", Settings),
+    Quality("Quality", Settings),
+    Version("Version", Settings),
+    Chapters("Chapters"),
+    Details("Video details"),
+}
+
+@Composable
+private fun VideoSheet(
+    panel: VideoPanel,
+    cinema: Boolean,
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().background(Bg.copy(alpha = .55f)).pointerInput(Unit) { detectTapGestures { onClose() } })
+        val sheet = Modifier.align(if (cinema) Alignment.CenterEnd else Alignment.BottomCenter)
+            .windowInsetsPadding(WindowInsets.displayCutout).navigationBarsPadding().padding(10.dp)
+        Surface(
+            modifier = (if (cinema) sheet.fillMaxHeight().width(372.dp) else sheet.fillMaxWidth())
+                .semantics { paneTitle = panel.title },
+            shape = RoundedCornerShape(if (cinema) 22.dp else 26.dp),
+            color = CardElevated,
+            shadowElevation = 14.dp,
+        ) {
+            Column(Modifier.padding(horizontal = if (cinema) 14.dp else 18.dp, vertical = 10.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().pointerInput(cinema) {
+                        var distance = 0f
+                        detectDragGestures(
+                            onDragStart = { distance = 0f },
+                            onDragEnd = { if (distance > 48.dp.toPx()) onClose() },
+                        ) { _, drag -> distance += if (cinema) drag.x else drag.y }
                     },
-                    onClick = {
-                        set(false)
-                        onSelect(option.stream)
-                    },
-                )
+                ) {
+                    if (!cinema) {
+                        Box(
+                            Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp)
+                                .size(40.dp, 5.dp).clip(PillShape).background(Line),
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (panel.parent != null) CinemaIcon(BackIcon, "Back to video settings", Ink, onBack)
+                        Text(panel.title, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        CinemaIcon(CloseIcon, "Close", Ink, onClose)
+                    }
+                }
+                key(panel) { content() }
             }
         }
     }
 }
 
+@Composable
+private fun VideoRow(
+    label: String,
+    icon: ImageVector? = null,
+    value: String? = null,
+    checked: Boolean? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .semantics { if (checked != null) selected = checked }
+            .clickable(enabled = enabled, onClick = onClick).heightIn(min = 48.dp).padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (icon != null) Icon(icon, null, tint = Dim, modifier = Modifier.size(20.dp))
+        Text(
+            label, color = if (!enabled) Dim else if (checked == true) Brand else Ink,
+            fontWeight = FontWeight.Medium, fontSize = 15.sp, modifier = Modifier.weight(1f),
+        )
+        if (!value.isNullOrBlank()) Text(value, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp))
+        if (checked == true) Icon(CheckIcon, null, tint = Brand, modifier = Modifier.size(20.dp))
+    }
+}
 
+private data class Option(val label: String, val stream: Int, val selected: Boolean)
+
+private fun Track.option(active: Int?): Option {
+    val lang = language?.takeIf { it.isNotBlank() && it != "und" }?.let {
+        Locale.forLanguageTag(it).displayLanguage.ifBlank { it }
+    }
+    val name = title?.takeIf { it.isNotBlank() }
+    val label = listOfNotNull(name, lang?.takeUnless { it.equals(name, true) }).joinToString(" · ").ifBlank { "Track $stream" }
+    return Option(if (codec.isBlank()) label else "$label · ${prettyCodec(codec)}", stream, stream == active)
+}
+
+@Composable
+private fun TrackPicker(options: List<Option>, onSoundOnly: (() -> Unit)? = null, onSelect: (Int) -> Unit) {
+    LazyColumn(Modifier.fillMaxWidth()) {
+        itemsIndexed(options) { _, option ->
+            VideoRow(option.label, checked = option.selected) { onSelect(option.stream) }
+        }
+        if (onSoundOnly != null) item { VideoRow("Play as sound only", HeadphonesIcon, onClick = onSoundOnly) }
+    }
+}
 
 internal tailrec fun Context.activity(): Activity = when (this) {
     is Activity -> this

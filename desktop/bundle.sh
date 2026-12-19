@@ -24,6 +24,13 @@
 # darwin` once; the rust engine needs sync-native.py's fetch (unless
 # --native-prebuilt / PEARTUBE_NATIVE_PREBUILT is set), which cargo runs
 # as part of the build.
+#
+# PEARTUBE_UPGRADE_LINK=pear://<drive> builds PearTube.app (not the receiver)
+# with the Pear OTA updater, which follows that drive (desktop/src/update.rs):
+# with either engine, its worklet and addon frameworks, which need `npm ci` and
+# bare-kit.sh as the js engine does. Without a link the app has no updater.
+# PEARTUBE_UPGRADE_BOOTSTRAP=<host:port,...> points the updater at a local
+# testnet, for test builds only: --zip refuses it.
 set -eu
 orig_pwd="$PWD"
 cd "$(dirname "$0")"
@@ -84,6 +91,10 @@ if [ -n "$native_prebuilt" ] && [ "$engine" != "js" ] && [ ! -e "$native_prebuil
   echo "--native-prebuilt path not found: $native_prebuilt" >&2
   exit 2
 fi
+if [ -n "${PEARTUBE_UPGRADE_BOOTSTRAP:-}" ] && [ "$action" = "--zip" ]; then
+  echo "PEARTUBE_UPGRADE_BOOTSTRAP is for test builds: a release (--zip) follows the public DHT" >&2
+  exit 2
+fi
 if [ "$engine" = "both" ]; then
   [ "$action" != "--open" ] || { echo "--open cannot open both engines at once" >&2; exit 2; }
   rec_arg=""
@@ -119,6 +130,18 @@ us=$(printf '\037')
 rustflags="-C${us}llvm-args=-vectorize-loops${us}-C${us}llvm-args=-vectorize-slp${us}-C${us}force-unwind-tables=no${us}-C${us}link-arg=-Wl,-dead_strip,-x${us}-C${us}link-arg=-mmacosx-version-min=13.0${us}--remap-path-prefix=$HOME/.cargo/git/checkouts/=${us}--remap-path-prefix=$HOME/.cargo/registry/src/=${us}--remap-path-prefix=$HOME=~"
 rust_static=0
 [ "$engine" = "rust" ] && [ -n "$static_stack" ] && rust_static=1
+updater=0
+[ -n "${PEARTUBE_UPGRADE_LINK:-}" ] && [ "$receiver" = "0" ] && updater=1
+with_updater=""
+[ "$updater" = "1" ] && with_updater=",updater"
+# The worklets bare-kit runs, whose addon frameworks build.rs links into
+# target/bare-addons/<worklets>/<host>: the js engine's and the updater's.
+case "$engine$updater" in
+  js0) worklets="worker" ;;
+  js1) worklets="worker+updater" ;;
+  rust1) worklets="updater" ;;
+  *) worklets="" ;;
+esac
 
 built_bin="target/$triple/release/$exe"
 if [ "$engine" = "rust" ]; then
@@ -132,13 +155,13 @@ if [ "$engine" = "rust" ]; then
     if [ "$rust_static" = "1" ]; then
       env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
         cargo +nightly build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
-        --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
+        --target "$triple" --bin "$exe" --no-default-features --features "engine-rust-static$with_updater" \
         -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
         --config 'profile.release.build-override.opt-level=0' \
         --config 'profile.release.build-override.strip="none"'
     else
       env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_NATIVE_PREBUILT="$native_prebuilt" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
-        cargo +nightly build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
+        cargo +nightly build --release --target "$triple" --bin "$exe" --no-default-features --features "engine-rust$with_updater" \
         -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size \
         --config 'profile.release.build-override.opt-level=0' \
         --config 'profile.release.build-override.strip="none"'
@@ -146,18 +169,18 @@ if [ "$engine" = "rust" ]; then
   elif [ "$rust_static" = "1" ]; then
     env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_DESKTOP_DIR="$PWD" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
       cargo build --release --manifest-path "$manifest" --target-dir "$PWD/target/static" \
-      --target "$triple" --bin "$exe" --no-default-features --features engine-rust-static \
+      --target "$triple" --bin "$exe" --no-default-features --features "engine-rust-static$with_updater" \
       --config 'profile.release.build-override.opt-level=0' \
       --config 'profile.release.build-override.strip="none"'
   else
     env -u MACOSX_DEPLOYMENT_TARGET PEARTUBE_NATIVE_PREBUILT="$native_prebuilt" CARGO_ENCODED_RUSTFLAGS="$rustflags" \
-      cargo build --release --target "$triple" --bin "$exe" --no-default-features --features engine-rust \
+      cargo build --release --target "$triple" --bin "$exe" --no-default-features --features "engine-rust$with_updater" \
       --config 'profile.release.build-override.opt-level=0' \
       --config 'profile.release.build-override.strip="none"'
   fi
 else
   env -u MACOSX_DEPLOYMENT_TARGET CARGO_ENCODED_RUSTFLAGS="$rustflags" \
-    cargo build --release --target "$triple" --bin "$exe" \
+    cargo build --release --target "$triple" --bin "$exe" --features "engine-js$with_updater" \
     --config 'profile.release.build-override.opt-level=0' \
     --config 'profile.release.build-override.strip="none"'
 fi
@@ -167,16 +190,15 @@ app="$stage/$exe.app"
 rm -rf "$stage"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
 cp "$built_bin" "$app/Contents/MacOS/"
-if [ "$engine" = "rust" ]; then
-  if [ "$rust_static" = "0" ]; then
-    # build.rs staged the library the build linked (pinned, local checkout, or prebuilt).
-    lib="target/native/$host/libpeartube_native_ffi.dylib"
-    [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
-    cp "$lib" "$app/Contents/Frameworks/"
-  fi
-else
+if [ "$engine" = "rust" ] && [ "$rust_static" = "0" ]; then
+  # build.rs staged the library the build linked (pinned, local checkout, or prebuilt).
+  lib="target/native/$host/libpeartube_native_ffi.dylib"
+  [ -f "$lib" ] || { echo "$lib is missing: the rust build staged no library" >&2; exit 1; }
+  cp "$lib" "$app/Contents/Frameworks/"
+fi
+if [ -n "$worklets" ]; then
   # bare-kit-rust links libbare_kit.a statically; only linked addon frameworks sit in Contents/Frameworks.
-  cp -R "target/bare-addons/$host/"*.framework "$app/Contents/Frameworks/"
+  cp -R "target/bare-addons/$worklets/$host/"*.framework "$app/Contents/Frameworks/"
 fi
 # The bundle loads its frameworks from Contents/Frameworks only: drop the
 # build's absolute rpaths, as the binary records them.
@@ -214,11 +236,10 @@ $url_types
 </dict>
 </plist>
 EOF
-if [ "$engine" = "rust" ]; then
-  if [ "$rust_static" = "0" ]; then
-    codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/libpeartube_native_ffi.dylib"
-  fi
-else
+if [ "$engine" = "rust" ] && [ "$rust_static" = "0" ]; then
+  codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/libpeartube_native_ffi.dylib"
+fi
+if [ -n "$worklets" ]; then
   codesign --force --sign - --timestamp=none "$app/Contents/Frameworks/"*.framework
 fi
 codesign --force --sign - --timestamp=none "$app"

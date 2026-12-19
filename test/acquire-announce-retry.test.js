@@ -2,10 +2,11 @@
 // next() skipped the job until that time, and nothing in the new process ever woke it again (network.test.js hung).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
+import { joinedWrites } from '../src/announce-within.js'
 
 // One acquirer with one slot over the given saved jobs. `put` and `append` wait until the test settles them, so each
 // run ends where the test says; Date is mocked, so each announce backoff ends where the test says.
@@ -24,7 +25,16 @@ function oneSlot(t, records) {
         status,
         created: 1_000_000,
         ...(status === 'announcing'
-          ? { announce: { type: 'announce', id: jobId, size: 1, sha256: '2'.repeat(64) } }
+          ? {
+              announce: {
+                type: 'announce',
+                id: jobId,
+                size: 1,
+                sha256: '2'.repeat(64),
+                blobs: '6'.repeat(64),
+                blob: { blockOffset: i }
+              }
+            }
           : { source: { url: `https://example.invalid/${jobId}.mp4` } })
       }))
     )
@@ -41,9 +51,21 @@ function oneSlot(t, records) {
     append: (op) => wait(`append ${op.id}`),
     put: (meta) => wait(`put ${meta.title}`)
   }
-  const acq = createAcquirer(node, jobsFile, { concurrency: 1, retryDelay: 0 })
+  const done = []
+  const acq = createAcquirer(node, jobsFile, {
+    concurrency: 1,
+    retryDelay: 0,
+    onDone: (job) => done.push(job.jobId)
+  })
   t.after(() => acq.close())
   const settle = () => new Promise((resolve) => setImmediate(resolve))
+  // Lands the write that waits on `key`.
+  const land = async (key) => {
+    assert.ok(pending.has(key), `${key} runs: ${calls.join(', ')}`)
+    pending.get(key).resolve()
+    pending.delete(key)
+    for (let i = 0; i < 5; i++) await settle()
+  }
   // Ends the run that waits on `key` with an error, then lets the acquirer pick the next job.
   const fail = async (key) => {
     assert.ok(pending.has(key), `${key} runs: ${calls.join(', ')}`)
@@ -51,7 +73,7 @@ function oneSlot(t, records) {
     pending.delete(key)
     for (let i = 0; i < 5; i++) await settle()
   }
-  return { calls, fail, settle, tick: (ms) => t.mock.timers.tick(ms) }
+  return { acq, calls, done, fail, land, settle, tick: (ms) => t.mock.timers.tick(ms) }
 }
 
 test('two stalled announces that take turns leave the one slot to a queued download', async (t) => {
@@ -221,6 +243,222 @@ test('a channel write that never returns ends each attempt with a reason and fin
     await new Promise((resolve) => setTimeout(resolve, 300))
     assert.deepEqual(done, ['stalled-job'])
     assert.deepEqual(appended, [announce])
+  } finally {
+    acq.close()
+  }
+})
+
+// One saved job left `announcing` whose channel write the test lands or fails. Cancel did nothing for it: the job sat
+// in the list for good while its write hung (Pixel 9 Pro, four songs).
+function announcingJob(t, { jobId, existing = null }) {
+  const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-announce-cancel-')), 'jobs.json')
+  const announce = {
+    type: 'announce',
+    id: `imdb:tt99000${jobId.length}`,
+    title: jobId,
+    size: 1,
+    sha256: '3'.repeat(64),
+    blobs: (existing ? '4' : '5').repeat(64)
+  }
+  writeFileSync(
+    jobsFile,
+    JSON.stringify([
+      {
+        jobId,
+        id: announce.id,
+        title: jobId,
+        plugin: 'http-acquire',
+        channel: true,
+        status: 'announcing',
+        created: Date.now(),
+        store: 'video:' + 'a'.repeat(32),
+        ...(existing ? { existing } : {}),
+        announce,
+        source: null
+      }
+    ])
+  )
+  const calls = []
+  let write = null
+  const node = {
+    closing: false,
+    append: () =>
+      new Promise((resolve, reject) => {
+        write = { resolve, reject }
+      }),
+    dropStore: async (name) => calls.push(`drop ${name}`),
+    keepCopy: async (hex, on) => calls.push(`keep ${hex.slice(0, 4)} ${on}`)
+  }
+  const done = []
+  const acq = createAcquirer(node, jobsFile, {
+    concurrency: 1,
+    onDone: (job) => done.push(job.jobId)
+  })
+  t.after(() => acq.close())
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const saved = () => JSON.parse(readFileSync(jobsFile, 'utf8')).map((j) => j.jobId)
+  return { acq, calls, done, saved, settle, write: () => write }
+}
+
+test('Cancel removes an announcing job whose write hangs, and a late landing does not bring it back', async (t) => {
+  const { acq, calls, done, saved, settle, write } = announcingJob(t, { jobId: 'hung' })
+  await settle()
+  assert.ok(write(), 'the announce runs')
+  const removed = acq.cancel('hung')
+  assert.equal(removed?.status, 'removed')
+  assert.equal(removed.jobId, 'hung')
+  assert.deepEqual(acq.list(), [])
+  assert.deepEqual(saved(), [])
+  write().resolve()
+  await settle()
+  assert.equal(acq.get('hung'), null, 'the landed write does not bring the job back')
+  assert.deepEqual(saved(), [])
+  assert.deepEqual(done, [])
+  assert.deepEqual(calls, [], 'a landed announce keeps its file: the library holds it')
+})
+
+// Autobee may hold a write it refused for now (src/node/channel.js `append`) and land it later; the library then
+// refers to the job's core, so a cancelled announce keeps its file and its kept copy.
+test('Cancel of an announcing job whose write fails keeps its file and kept copy and stays gone', async (t) => {
+  const existing = { key: null, size: 1, sha256: '3'.repeat(64), blobs: '4'.repeat(64), blob: {} }
+  const { acq, calls, done, saved, settle, write } = announcingJob(t, {
+    jobId: 'failing',
+    existing
+  })
+  await settle()
+  assert.equal(acq.cancel('failing')?.status, 'removed')
+  write().reject(Object.assign(new Error('refused'), { code: 'CHANNEL_NOT_WRITABLE' }))
+  await settle()
+  acq.kick()
+  await settle()
+  assert.deepEqual(calls, [])
+  assert.deepEqual(acq.list(), [])
+  assert.deepEqual(saved(), [])
+  assert.deepEqual(done, [])
+})
+
+// Run() can wait minutes for a cancelled job's write to settle; the slot it held went to nobody until then.
+test('Cancel of an announcing job whose write hangs gives its slot to a queued download at once', async (t) => {
+  const { acq, calls, settle } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'b', status: 'queued' }
+  ])
+  await settle()
+  assert.deepEqual(calls, ['append a'])
+  assert.equal(acq.cancel('a')?.status, 'removed')
+  for (let i = 0; i < 5; i++) await settle()
+  assert.deepEqual(calls, ['append a', 'put b'])
+})
+
+// A write refused for now still waits in Autobee and lands once the device is granted. A retry that appended the op
+// again each time (every ~35 s) left copies that all landed after the grant.
+test('a retry after a write was refused for now joins that write, and the write still finishes the job', async () => {
+  const appended = []
+  const landed = []
+  let land = null
+  const write = joinedWrites(
+    (op) => {
+      appended.push(op)
+      const landing = new Promise((resolve) => {
+        land = resolve
+      })
+      return Promise.reject(
+        Object.assign(new Error('not admitted'), { code: 'CHANNEL_NOT_WRITABLE', landing })
+      )
+    },
+    1_000,
+    (key) => landed.push(key)
+  )
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  assert.equal(appended.length, 1, 'the retry did not append the op again')
+  land()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(landed, ['job'])
+  await assert.rejects(write('job', { id: 'x' }), { code: 'CHANNEL_NOT_WRITABLE' })
+  assert.equal(appended.length, 2, 'a write after the landing is a new one')
+})
+
+// repointBlob replaced the job object while `running` kept the old one: Cancel then freed no slot, and the old job's
+// late write finished the job that Cancel had removed.
+test('Cancel after the announcing job was repointed frees its slot, and its late write does not finish it', async (t) => {
+  const { acq, calls, done, land, settle } = oneSlot(t, [
+    { jobId: 'a', status: 'announcing' },
+    { jobId: 'b', status: 'queued' }
+  ])
+  await settle()
+  assert.deepEqual(calls, ['append a'])
+  const target = { blobs: '7'.repeat(64), blob: { blockOffset: 0 } }
+  assert.equal(acq.repointBlob(`${'6'.repeat(64)}:0`, target), 1)
+  assert.equal(acq.cancel('a')?.status, 'removed')
+  for (let i = 0; i < 5; i++) await settle()
+  assert.deepEqual(calls, ['append a', 'put b'])
+  await land('append a')
+  assert.deepEqual(done, [], 'the removed job did not finish')
+  assert.equal(acq.get('a'), null)
+})
+
+// A repair of a finished job whose write was refused for now (CHANNEL_NOT_WRITABLE) appended the announce again on
+// each unlock or resume while the first write still waited, and every copy landed once the device was granted.
+test('a repair joins the announce write that an earlier repair left pending, and its landing finishes the job once', async () => {
+  const jobsFile = join(mkdtempSync(join(tmpdir(), 'peartube-announce-repair-')), 'jobs.json')
+  const announce = {
+    type: 'announce',
+    id: 'imdb:tt9900077',
+    title: 'Repair',
+    size: 1,
+    sha256: '8'.repeat(64),
+    blobs: '8'.repeat(64)
+  }
+  writeFileSync(
+    jobsFile,
+    JSON.stringify([
+      {
+        jobId: 'repair',
+        id: announce.id,
+        title: announce.title,
+        plugin: 'http-acquire',
+        channel: true,
+        status: 'done',
+        created: Date.now(),
+        announce,
+        source: null
+      }
+    ])
+  )
+  const appended = []
+  let land = null
+  const node = {
+    closing: false,
+    search: async () => [],
+    adoptOwned: async () => true,
+    append: (op) => {
+      appended.push(op)
+      const landing = new Promise((resolve) => {
+        land = resolve
+      })
+      const err = new Error('not admitted')
+      return Promise.reject(Object.assign(err, { code: 'CHANNEL_NOT_WRITABLE', landing }))
+    }
+  }
+  const done = []
+  const acq = createAcquirer(node, jobsFile, { onDone: (job) => done.push(job.jobId) })
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  try {
+    await settle()
+    acq.kick()
+    await settle()
+    assert.equal(appended.length, 1, 'the second repair did not append the announce again')
+    land()
+    await settle()
+    assert.deepEqual(done, ['repair'])
+    acq.kick()
+    await settle()
+    assert.equal(appended.length, 1, 'a verified job is not repaired again')
   } finally {
     acq.close()
   }

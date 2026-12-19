@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,7 +36,6 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,6 +45,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,9 +66,16 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
-import com.peartube.app.CastReceiver
+import com.peartube.app.BottomCompanion
+import com.peartube.app.CastSeekHold
+import com.peartube.app.CastTone
 import com.peartube.app.LanTvCastSession
 import com.peartube.app.LanTvRemoteLogic
+import com.peartube.app.castReceiverRowStatus
+import com.peartube.app.castSkipTarget
+import com.peartube.app.castStateLabel
+import com.peartube.app.lanTvBarStatus
+import com.peartube.app.linkedCastBadge
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -88,6 +94,8 @@ fun TvsDialog(model: AppModel) {
     val castReconnecting by model.castReconnecting.collectAsState()
     val lastCastSession by model.lastCastSession.collectAsState()
     val pending by model.pendingCast.collectAsState()
+    val localVideo by model.activeVideo.collectAsState()
+    var showReceivers by rememberSaveable { mutableStateOf(false) }
     val ccDevices by model.chromecastDevices.collectAsState()
     val ccStatus by model.chromecastStatus.collectAsState()
     val ccScanning by model.chromecastScanning.collectAsState()
@@ -99,8 +107,14 @@ fun TvsDialog(model: AppModel) {
     val lanTvPreviews by model.lanTvPreviews.collectAsState()
     var scanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
-    var forgetTarget by remember { mutableStateOf<CastReceiver?>(null) }
-    var discardPrompt by remember { mutableStateOf(false) }
+    // A receiver whose Forget pill was tapped once; the second tap forgets it. Inline, so no dialog covers the list.
+    var forgetArmedId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(forgetArmedId) {
+        if (forgetArmedId != null) {
+            delay(4_000)
+            forgetArmedId = null
+        }
+    }
 
     LaunchedEffect(Unit) {
         model.discoverChromecasts(force = false)
@@ -113,23 +127,14 @@ fun TvsDialog(model: AppModel) {
         }
     }
 
-    fun requestClose() {
-        if (pairCode.isNotBlank()) discardPrompt = true else model.cancelCast()
-    }
+    fun requestClose() = model.cancelCast()
 
     ModalBottomSheet(
         onDismissRequest = ::requestClose,
-        modifier = Modifier.statusBarsPadding(),
-        containerColor = Bg,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 10.dp, bottom = 6.dp)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(PillShape)
-                    .background(Line),
-            )
-        },
+        modifier = Modifier.statusBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp),
+        containerColor = CardElevated,
+        shape = RoundedCornerShape(26.dp),
+        dragHandle = { EntrySheetHandle() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         if (scanner) {
@@ -143,78 +148,33 @@ fun TvsDialog(model: AppModel) {
         } else {
             val reconnecting = cast.session == null && castReconnecting
             val session = cast.session ?: lastCastSession.takeIf { reconnecting }
+            val hasRemote = session != null || lanTvSession != null || ccStatus.active
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(if (showReceivers || hasRemote) 14.dp else 0.dp),
             ) {
-                // Sheet header
                 item(key = "cast-header") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = pending?.let { "Play on a TV" } ?: "Cast & TVs",
-                                color = Ink,
-                                fontSize = 22.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.3).sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            pending?.let {
-                                Text(
-                                    text = it.title,
-                                    color = Dim,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .cardSurface(CircleShape)
-                                .clickable { requestClose() },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(CloseIcon, contentDescription = "Close TVs", tint = Ink, modifier = Modifier.size(18.dp))
+                    EntrySheetHeader(if (hasRemote && pending == null) "Cast & TVs" else "Play on", "Close TVs", ::requestClose)
+                    pending?.title?.takeIf { it.isNotBlank() }?.let {
+                        Text(it, color = Dim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (pending != null || (!hasRemote && localVideo != null)) {
+                    item(key = "cast-this-phone") {
+                        CastDestination("This phone", WatchRoomIcon) {
+                            if (pending != null) model.playPendingOnThisPhone() else requestClose()
                         }
                     }
                 }
-
-                // Quick "This phone" option when invoked from a playback picker
-                if (pending != null) {
-                    item(key = "cast-this-phone") {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .cardSurface(CardShape)
-                                .clickable { model.playPendingOnThisPhone() }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Pearl.copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(18.dp))
-                            }
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text("This phone", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text("Play locally on this screen", color = Dim, fontSize = 12.sp, maxLines = 1)
-                            }
-                            Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+                // A connected or reconnecting remote always opens directly, never behind the picker.
+                if (!hasRemote && !ccBusy && ccError == null) {
+                    item(key = "cast-find") {
+                        CastDestination(if (showReceivers) "Hide TVs" else "Find a TV", TvIcon) {
+                            showReceivers = !showReceivers
                         }
                     }
+                    if (!showReceivers) return@LazyColumn
                 }
 
                 val lanMatchesCast = LanTvRemoteLogic.isSameTv(session, lanTvSession)
@@ -224,12 +184,13 @@ fun TvsDialog(model: AppModel) {
                     val state = session.state
                     val duration = state.durationMs ?: 0L
                     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
+                    val label = castStateLabel(state, session.receiverName, reconnecting)
                     item(key = "cast-active-peartube") {
                         CastRemoteConsoleCard(
-                            statusDotColor = if (reconnecting) Warn else Accent,
+                            statusDotColor = label.tone.color(),
                             statusText = if (reconnecting) "RECONNECTING · ${session.receiverName}" else "PEARTUBE TV · ${session.receiverName}",
-                            modeBadge = if (reconnecting) "Reconnecting" else "P2P Direct",
-                            modeBadgeColor = if (reconnecting) Warn else Accent,
+                            modeBadge = label.badge,
+                            modeBadgeColor = label.tone.color(),
                             title = title,
                             errorText = state.error,
                             positionMs = state.positionMs,
@@ -239,14 +200,12 @@ fun TvsDialog(model: AppModel) {
                             onSeekMs = { targetMs ->
                                 model.sendCastControl(JSONObject().put("action", "seek").put("positionMs", targetMs))
                             },
-                            onSkipBack = {
-                                model.sendCastControl(JSONObject().put("action", "skip").put("deltaMs", -10_000))
+                            // The receiver applies a skip to its own position, so repeated taps add up there.
+                            onSkip = { deltaMs, _ ->
+                                model.sendCastControl(JSONObject().put("action", "skip").put("deltaMs", deltaMs))
                             },
                             onTogglePlay = {
                                 model.sendCastControl(JSONObject().put("action", "togglePlay"))
-                            },
-                            onSkipForward = {
-                                model.sendCastControl(JSONObject().put("action", "skip").put("deltaMs", 10_000))
                             },
                             onStop = { model.stopCasting() },
                             footer = {
@@ -278,11 +237,7 @@ fun TvsDialog(model: AppModel) {
 
                 // Connected PearTube TV Remote Console (unified with active P2P cast session when on the same TV)
                 lanTvSession?.let { tvSession ->
-                    val linkedCastMode = if (lanMatchesCast) {
-                        if (reconnecting) "Reconnecting" else "P2P Direct"
-                    } else {
-                        null
-                    }
+                    val linkedCastMode = linkedCastBadge(session, lanMatchesCast, reconnecting)
                     item(key = "cast-active-tv-remote") {
                         TvRemoteConsoleCard(
                             session = tvSession,
@@ -347,18 +302,13 @@ fun TvsDialog(model: AppModel) {
                             onSeekMs = { targetMs ->
                                 model.controlChromecast("seek", targetMs.toDouble() / 1000.0)
                             },
-                            onSkipBack = {
-                                model.controlChromecast("seek", (ccStatus.currentTime - 15.0).coerceAtLeast(0.0))
+                            // Chromecast seeks are absolute: the target starts from the shown (held) position, so a
+                            // second tap before the next status poll adds to the first instead of repeating it.
+                            onSkip = { _, targetMs ->
+                                model.controlChromecast("seek", targetMs.toDouble() / 1000.0)
                             },
                             onTogglePlay = {
                                 model.controlChromecast(if (ccPlaying) "pause" else "play")
-                            },
-                            onSkipForward = {
-                                val target = ccStatus.currentTime + 15.0
-                                model.controlChromecast(
-                                    "seek",
-                                    if (ccStatus.duration > 0.0) target.coerceAtMost(ccStatus.duration) else target,
-                                )
                             },
                             onStop = { model.stopChromecast() },
                         )
@@ -625,21 +575,16 @@ fun TvsDialog(model: AppModel) {
                         val isRemoteConnected = lanMatch != null && lanTvSession?.device?.id == lanMatch.id
                         val lanPreview = if (isRemoteConnected) lanTvSession else lanMatch?.let { lanTvPreviews[it.id] }
                         val isPlayingHere = session?.receiverId == receiver.id || lanPreview?.hasMedia == true
-                        val statusText = when {
-                            !receiver.current -> "Needs an update"
-                            lanPreview?.hasMedia == true && lanPreview.title.isNotBlank() ->
-                                "${if (lanPreview.playing) "Playing" else "Paused"} · ${lanPreview.title}"
-                            session?.receiverId == receiver.id -> "Playing"
-                            isRemoteConnected -> "Remote connected"
-                            !receiver.paired && receiver.auth != "open" -> "Needs pair code"
-                            else -> "Ready"
-                        }
-                        val statusColor = when {
-                            statusText == "Needs an update" -> Danger
-                            statusText == "Needs pair code" -> Warn
-                            isPlayingHere || isRemoteConnected -> Accent
-                            else -> Accent
-                        }
+                        val rowStatus = castReceiverRowStatus(
+                            current = receiver.current,
+                            lanPreview = lanPreview,
+                            castState = session?.takeIf { it.receiverId == receiver.id }?.state,
+                            reconnecting = reconnecting,
+                            remoteConnected = isRemoteConnected,
+                            needsPairCode = !receiver.paired && receiver.auth != "open",
+                        )
+                        val statusText = rowStatus.text
+                        val statusColor = rowStatus.tone.color()
                         val canSelect = receiver.current && (receiver.paired || receiver.auth == "open")
                         Row(
                             Modifier
@@ -708,16 +653,24 @@ fun TvsDialog(model: AppModel) {
                                 }
                             }
                             if (receiver.paired) {
+                                val armed = forgetArmedId == receiver.id
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
-                                        .background(CardBg)
-                                        .clickable { forgetTarget = receiver }
+                                        .background(if (armed) Danger.copy(alpha = 0.14f) else CardBg)
+                                        .clickable {
+                                            if (armed) {
+                                                forgetArmedId = null
+                                                model.removeCastReceiver(receiver.id)
+                                            } else {
+                                                forgetArmedId = receiver.id
+                                            }
+                                        }
                                         .padding(horizontal = 11.dp, vertical = 6.dp),
                                 ) {
                                     Text(
-                                        text = "Forget",
-                                        color = Dim,
+                                        text = if (armed) "Tap to forget" else "Forget",
+                                        color = if (armed) Danger else Dim,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -790,50 +743,24 @@ fun TvsDialog(model: AppModel) {
             }
         }
     }
+}
 
-    forgetTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { forgetTarget = null },
-            containerColor = CardElevated,
-            title = { Text("Forget ${target.name}?", color = Ink) },
-            text = { Text("Pairing again needs the code on the TV.", color = Dim) },
-            confirmButton = {
-                TextButton(onClick = {
-                    model.removeCastReceiver(target.id)
-                    forgetTarget = null
-                }) {
-                    Text("Forget", color = Danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { forgetTarget = null }) {
-                    Text("Cancel", color = Ink)
-                }
-            },
-        )
+@Composable
+private fun CastDestination(label: String, icon: ImageVector, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 60.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+        Text(label, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     }
+}
 
-    if (discardPrompt) {
-        AlertDialog(
-            onDismissRequest = { discardPrompt = false },
-            containerColor = CardElevated,
-            title = { Text("Discard what you typed?", color = Ink) },
-            confirmButton = {
-                TextButton(onClick = {
-                    discardPrompt = false
-                    pairCode = ""
-                    model.cancelCast()
-                }) {
-                    Text("Discard", color = Danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { discardPrompt = false }) {
-                    Text("Keep editing", color = Ink)
-                }
-            },
-        )
-    }
+internal fun CastTone.color(): Color = when (this) {
+    CastTone.Live -> Accent
+    CastTone.Waiting -> Warn
+    CastTone.Failed -> Danger
 }
 
 @Composable
@@ -849,22 +776,41 @@ private fun CastRemoteConsoleCard(
     playing: Boolean,
     skipSeconds: Int,
     onSeekMs: (Long) -> Unit,
-    onSkipBack: () -> Unit,
+    onSkip: (deltaMs: Long, targetMs: Long) -> Unit,
     onTogglePlay: () -> Unit,
-    onSkipForward: () -> Unit,
     onStop: () -> Unit,
     footer: (@Composable () -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
     var scrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var seekHold by remember { mutableStateOf<CastSeekHold?>(null) }
+    LaunchedEffect(positionMs, seekHold) {
+        val hold = seekHold ?: return@LaunchedEffect
+        if (hold.settled(positionMs, System.currentTimeMillis())) {
+            seekHold = null
+        } else {
+            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+            seekHold = null
+        }
+    }
+    val shownPosMs = seekHold?.targetMs ?: positionMs
+    fun seekTo(targetMs: Long) {
+        seekHold = CastSeekHold(targetMs, System.currentTimeMillis())
+        onSeekMs(targetMs)
+    }
+    fun skip(deltaMs: Long) {
+        val target = castSkipTarget(shownPosMs, deltaMs, durationMs)
+        seekHold = CastSeekHold(target, System.currentTimeMillis())
+        onSkip(deltaMs, target)
+    }
     val liveFraction = if (durationMs > 0L) {
-        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        (shownPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
     val displayFraction = if (scrubbing) scrubFraction else liveFraction
-    val displayPosMs = if (scrubbing && durationMs > 0L) (scrubFraction * durationMs).toLong() else positionMs
+    val displayPosMs = if (scrubbing && durationMs > 0L) (scrubFraction * durationMs).toLong() else shownPosMs
 
     Column(
         modifier = Modifier
@@ -968,7 +914,7 @@ private fun CastRemoteConsoleCard(
                 onScrubChange = { f -> scrubFraction = f },
                 onScrubEnd = { f ->
                     scrubbing = false
-                    if (durationMs > 0L) onSeekMs((f * durationMs).toLong().coerceIn(0L, durationMs))
+                    if (durationMs > 0L) seekTo((f * durationMs).toLong().coerceIn(0L, durationMs))
                 },
             )
             Row(
@@ -1007,7 +953,7 @@ private fun CastRemoteConsoleCard(
                     .background(CardBg)
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSkipBack()
+                        skip(-skipSeconds * 1_000L)
                     }
                     .padding(horizontal = 18.dp),
                 contentAlignment = Alignment.Center,
@@ -1053,7 +999,7 @@ private fun CastRemoteConsoleCard(
                     .background(CardBg)
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSkipForward()
+                        skip(skipSeconds * 1_000L)
                     }
                     .padding(horizontal = 18.dp),
                 contentAlignment = Alignment.Center,
@@ -1228,8 +1174,19 @@ private fun TvRemoteConsoleCard(
     val haptic = LocalHapticFeedback.current
     var tvSearchQuery by remember(session.device.id) { mutableStateOf("") }
     var scrubMs by remember(session.title) { mutableStateOf<Long?>(null) }
+    // The seek command answers asynchronously, and the TV may report its old position first: hold the target.
+    var seekHold by remember(session.title) { mutableStateOf<CastSeekHold?>(null) }
+    LaunchedEffect(session.positionMs, seekHold) {
+        val hold = seekHold ?: return@LaunchedEffect
+        if (hold.settled(session.positionMs, System.currentTimeMillis())) {
+            seekHold = null
+        } else {
+            delay((hold.startedMs + CastSeekHold.HOLD_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+            seekHold = null
+        }
+    }
 
-    val displayPosMs = scrubMs ?: session.positionMs
+    val displayPosMs = scrubMs ?: seekHold?.targetMs ?: session.positionMs
     val tabs = session.tabs.ifEmpty { listOf("home", "library", "discover", "search", "providers", "account") }
     val audioTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("audio", ignoreCase = true) } }
     val subtitleTracks = remember(session.tracks) { session.tracks.filter { it.kind.equals("subtitle", ignoreCase = true) } }
@@ -1373,6 +1330,7 @@ private fun TvRemoteConsoleCard(
                             },
                             onScrubEnd = { frac ->
                                 val targetMs = (frac.coerceIn(0f, 1f) * session.durationMs).toLong()
+                                seekHold = CastSeekHold(targetMs, System.currentTimeMillis())
                                 scrubMs = null
                                 onCommand("seek", targetMs, null, null, null, null)
                             },
@@ -1415,6 +1373,10 @@ private fun TvRemoteConsoleCard(
                             label = "-10s",
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                seekHold = CastSeekHold(
+                                    castSkipTarget(displayPosMs, -10_000L, session.durationMs),
+                                    System.currentTimeMillis(),
+                                )
                                 onCommand("skip", null, -10_000L, null, null, null)
                             },
                         )
@@ -1446,6 +1408,10 @@ private fun TvRemoteConsoleCard(
                             label = "+10s",
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                seekHold = CastSeekHold(
+                                    castSkipTarget(displayPosMs, 10_000L, session.durationMs),
+                                    System.currentTimeMillis(),
+                                )
                                 onCommand("skip", null, 10_000L, null, null, null)
                             },
                         )
@@ -1863,17 +1829,12 @@ private fun TvRemoteActionButton(
 }
 
 @Composable
-fun CastRemoteBar(model: AppModel) {
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
-    val ccStatus by model.chromecastStatus.collectAsState()
-    val lanTvSession by model.lanTvSession.collectAsState()
+fun CastRemoteBar(model: AppModel, companion: BottomCompanion.Cast) {
     val density = LocalDensity.current
     val upThresholdPx = remember(density) { with(density) { 40.dp.toPx() } }
 
-    val activeLan = lanTvSession
-    if (cast.session == null && !ccStatus.active && activeLan != null) {
+    if (companion is BottomCompanion.LanTv) {
+        val activeLan = companion.session
         val hasMedia = activeLan.hasMedia
         val ratio = if (activeLan.durationMs > 0L) {
             (activeLan.positionMs.toFloat() / activeLan.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1881,11 +1842,7 @@ fun CastRemoteBar(model: AppModel) {
             0f
         }
         val title = if (hasMedia && activeLan.title.isNotBlank()) activeLan.title else activeLan.device.name
-        val subtitle = when {
-            hasMedia && activeLan.playing -> "Playing on ${activeLan.device.name} · Tap for Remote"
-            hasMedia -> "Paused on ${activeLan.device.name} · Tap for Remote"
-            else -> "TV Remote connected · ${activeLan.device.platformLabel}"
-        }
+        val barStatus = lanTvBarStatus(activeLan, companion.unreachable)
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1908,7 +1865,7 @@ fun CastRemoteBar(model: AppModel) {
                     .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(TvIcon, null, tint = Accent, modifier = Modifier.size(20.dp))
+                Icon(TvIcon, null, tint = barStatus.tone.color(), modifier = Modifier.size(20.dp))
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = title,
@@ -1919,8 +1876,8 @@ fun CastRemoteBar(model: AppModel) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = subtitle,
-                        color = Accent,
+                        text = barStatus.text,
+                        color = barStatus.tone.color(),
                         fontSize = 11.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1947,8 +1904,9 @@ fun CastRemoteBar(model: AppModel) {
         return
     }
 
-    if (cast.session == null && ccStatus.active) {
-        val devName = ccStatus.device?.name?.ifBlank { "Chromecast" } ?: "Chromecast"
+    if (companion is BottomCompanion.Chromecast) {
+        val ccStatus = companion.status
+        val devName = companion.receiverName
         val title = ccStatus.title.ifBlank { devName }
         val curMs = (ccStatus.currentTime.coerceAtLeast(0.0) * 1000.0).toLong()
         val durMs = (ccStatus.duration.coerceAtLeast(0.0) * 1000.0).toLong()
@@ -2052,10 +2010,11 @@ fun CastRemoteBar(model: AppModel) {
         return
     }
 
-    val reconnecting = cast.session == null && castReconnecting
-    val session = cast.session ?: lastCastSession.takeIf { reconnecting } ?: return
+    val session = (companion as BottomCompanion.P2pCast).session
+    val reconnecting = companion.reconnecting
     val state = session.state
     val title = state.entry?.title?.ifBlank { session.receiverName } ?: session.receiverName
+    val label = castStateLabel(state, session.receiverName, reconnecting)
     Column(
         Modifier
             .fillMaxWidth()
@@ -2091,7 +2050,7 @@ fun CastRemoteBar(model: AppModel) {
                 .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(TvIcon, null, tint = if (reconnecting) Warn else Accent, modifier = Modifier.size(20.dp))
+            Icon(TvIcon, null, tint = label.tone.color(), modifier = Modifier.size(20.dp))
             Column(Modifier.weight(1f).padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
                     text = title,
@@ -2102,12 +2061,8 @@ fun CastRemoteBar(model: AppModel) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = when {
-                        reconnecting -> "Reconnecting to ${session.receiverName}…"
-                        state.playing -> "Casting to ${session.receiverName}"
-                        else -> "Paused on ${session.receiverName}"
-                    },
-                    color = if (reconnecting) Warn else Accent,
+                    text = label.line,
+                    color = label.tone.color(),
                     fontSize = 11.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

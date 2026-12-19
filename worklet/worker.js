@@ -17,7 +17,7 @@ import os from 'bare-os'
 import runtime from 'bare-stow-runtime'
 import Suspendify from 'suspendify'
 import { logger } from '#logger'
-import { createNode, followedSources, idleStatus } from '../src/index.js'
+import { createNode, diagnosticsReport, followedSources, idleStatus } from '../src/index.js'
 import { parseUri } from '../src/protocol.js'
 import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { openPeerApi } from '../src/peer-api.js'
@@ -26,17 +26,17 @@ import { createPeerCommands } from '../src/peer-commands.js'
 import { createLan, interfaceAdapter, lanAddress } from '../src/lan.js'
 import {
   createCastController,
+  openReceiverStorage,
   receiverKeyPair,
-  reclaimLowDiskReceiverStorage,
   resolvePeerStorage
 } from '../src/cast.js'
 import {
-  adoptLegacyNodeStore,
   createDebouncedUpdate,
   createQueue,
   ipv4s,
   noteFor,
   openOrRecoverPeerApi,
+  openStartStorage,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
@@ -124,6 +124,9 @@ let lanWanted = false
 let lanHost = null
 let lanError = null
 let lanNote = null
+// Every node this worklet opens. The Android TV app starts it with `--receiver` (ReceiverWorker.kt) and never suspends
+// it, so each of its nodes (guest, linked or the receiver's own) may free partly dead blob files with copies of minutes.
+const workletNode = { worklet: true, suspendable: Bare.argv?.includes('--receiver') !== true }
 let suspended = false
 
 function currentDeviceIp() {
@@ -238,7 +241,7 @@ async function openReceiverNode(receiverOpts = null) {
     }
   }
   const peerDir = await resolvePeerStorage(castPeerStorage, castStorage)
-  reclaimLowDiskReceiverStorage(peerDir)
+  openReceiverStorage(peerDir)
   const {
     settings = null,
     normalizedSettings = null,
@@ -265,7 +268,7 @@ async function openReceiverNode(receiverOpts = null) {
       vaultKey: vaultKey || null,
       guest: Boolean(guest),
       onchange: update,
-      worklet: true,
+      ...workletNode,
       streamServer: !isHrpcClient(),
       keyPair: receiverKeyPair(castStorage),
       ...extra
@@ -376,9 +379,8 @@ const methods = {
       lastDefaultFolder = defaultFolder || null
       await close()
       // A guest start stays a guest: the host chose it because node/ held no account.
-      if (!keepCurrentStorage && !guest) {
-        adoptLegacyNodeStore(storageDir, { ...opts, masterSeed: masterSeed || opts.masterSeed })
-      }
+      const adopt = !keepCurrentStorage && !guest
+      openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,
@@ -398,7 +400,7 @@ const methods = {
         p2pOnlyMetadata: opts.p2pOnlyMetadata,
         seedFullMetadata: opts.seedFullMetadata,
         keyPair: useReceiverKey && castStorage ? receiverKeyPair(castStorage) : null,
-        worklet: true,
+        ...workletNode,
         streamServer: !isHrpcClient(),
         onchange: update
       })
@@ -426,6 +428,8 @@ const methods = {
       requireChannel,
       previous: node ? { sources: node.listSources() } : lastSettings
     }),
+  // Settings > Share diagnostics. Never waits on `serial`, so it answers while a start or a call hangs there.
+  diagnostics: async () => diagnosticsReport(peerApi?.state || { node }, { nodeOwner, suspended }),
   // The app asks for status the moment Settings opens, which can be before a queued start has
   // finished: answer with an empty node rather than throwing into the UI.
   status: async () => {

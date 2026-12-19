@@ -289,6 +289,11 @@ interface TvFinishingCommitGate {
 
 object TvFirstRunLogic {
     const val FINISHING_TIMEOUT_MS: Long = 60_000L
+
+    // The node reopen gets this many watchdog periods (30 min). It waits for a running blob copy, which rewrites only live
+    // blobs (src/node/storage.js reclaimBlobGarbage): a full default 10 GiB cache, at the Pi's measured 8.3 MB/s write
+    // speed, takes about 25 min.
+    const val REOPEN_TIMEOUT_PERIODS: Int = 30
     const val QR_WARNING_THRESHOLD_SEC: Int = 30
     const val QR_ANNOUNCE_ONE_MIN_SEC: Int = 60
     const val QR_ANNOUNCE_THIRTY_SEC: Int = 30
@@ -1217,10 +1222,7 @@ class TvCandidateLinkingController(
         when (event.type.lowercase(Locale.ROOT)) {
             "reopening", "verifying", "refreshing" ->
                 startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
-            "linked" -> {
-                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
-                finalizeCandidateLink(attemptId = attemptId, sessionId = sessionId, event = event)
-            }
+            "linked" -> finalizeCandidateLink(attemptId = attemptId, sessionId = sessionId, event = event)
             "failed" -> {
                 finishingTimeoutJob?.cancel()
                 finishingTimeoutJob = null
@@ -1258,11 +1260,25 @@ class TvCandidateLinkingController(
         finalizeLinkJob = null
     }
 
-    private fun startFinishingTimeoutWatchdog(attemptId: Long, sessionId: String) {
+    private val awaitReopenTimeout: suspend () -> Unit = {
+        repeat(TvFirstRunLogic.REOPEN_TIMEOUT_PERIODS) { awaitFinishingTimeout() }
+    }
+
+    private fun stopFinishingTimeoutWatchdog() {
+        finishingTimeoutJob?.cancel()
+        finishingTimeoutJob = null
+    }
+
+    private fun startFinishingTimeoutWatchdog(
+        attemptId: Long,
+        sessionId: String,
+        awaitTimeout: suspend () -> Unit = awaitFinishingTimeout,
+        step: String = "timeout",
+    ) {
         if (finishingTimeoutJob?.isActive == true) return
         finishingTimeoutJob = scope.launch {
             try {
-                awaitFinishingTimeout()
+                awaitTimeout()
                 val wonTimeout = synchronized(settlementLock) {
                     if (!isSessionActive(attemptId, sessionId)) return@synchronized false
                     val cur = stateFlow.value
@@ -1274,7 +1290,7 @@ class TvCandidateLinkingController(
                     // so any late progress/linked event is unconditionally ignored, and never fabricate rolledBack = true.
                     stateFlow.value = TvFirstRunLogic.onFinishingFailed(
                         state = cur,
-                        step = "timeout",
+                        step = step,
                         reason = "timeout",
                         rolledBack = false,
                         timedOut = true,
@@ -1315,14 +1331,20 @@ class TvCandidateLinkingController(
                 var reopenedStatus: Status? = null
                 if (needsReopen) {
                     reopened = true
+                    // The 60 s watchdog times the network pairing. Closing the node waits for a running blob copy
+                    // (src/node/blobs.js), which can take many minutes, so the reopen has its own longer deadline.
+                    stopFinishingTimeoutWatchdog()
+                    startFinishingTimeoutWatchdog(attemptId, sessionId, awaitReopenTimeout, step = "reopening")
                     reopenedStatus = host.reopenLinkedNode(
                         settings = nextSettings,
                         deviceName = host.defaultDeviceName(),
                         keepCurrentStorage = true,
                         skipAutoMigrate = true,
                     ).first
+                    stopFinishingTimeoutWatchdog()
                 }
                 if (!isSessionActive(attemptId, sessionId)) return@launch
+                startFinishingTimeoutWatchdog(attemptId = attemptId, sessionId = sessionId)
 
                 // Fetch actual post-reopen status, identity, account sync status, and library entries.
                 val latestStatus = host.fetchStatus()

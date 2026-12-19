@@ -38,6 +38,18 @@ async function sha256StateApi() {
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
 
+// Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
+// peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
+// (Hypercore sends a peer's first ranges in the same batch), and no peer is longer than the local core, which
+// would mean the length that whole peers are counted against is still being fetched.
+export function rangesKnown(core, found) {
+  const peers = core.peers
+  return (
+    peers.every((p) => p.remoteSynced === true && p.remoteLength <= core.length) &&
+    found.every((key) => peers.some((p) => b4a.equals(p.remotePublicKey, key)))
+  )
+}
+
 export async function createBlobs(ctx) {
   const { storage, worklet: isWorklet } = ctx.opts
 
@@ -783,8 +795,22 @@ export async function createBlobs(ctx) {
   const registerMediaSessions = (mgr) => {
     mediaSessions = mgr
   }
+  // Readers outside the blob server and the media sessions (the cast receiver's HTTP route) count here, so the cache
+  // ceiling, clears and the blob garbage pass see every film being read.
+  const openReads = new Map() // hex -> open reads
+  function trackRead(hex) {
+    openReads.set(hex, (openReads.get(hex) || 0) + 1)
+    let open = true
+    return () => {
+      if (!open) return
+      open = false
+      const left = openReads.get(hex) - 1
+      if (left > 0) openReads.set(hex, left)
+      else openReads.delete(hex)
+    }
+  }
   const allStreamingHexes = () => {
-    const out = new Set()
+    const out = new Set(openReads.keys())
     for (const h of server?.streamingHexes?.() || []) out.add(h)
     for (const h of mediaSessions?.streamingHexes?.() || []) out.add(h)
     return out
@@ -1281,7 +1307,7 @@ export async function createBlobs(ctx) {
     })
   }
 
-  async function entryCachedBytes(core, entry) {
+  async function entryCachedBytes(core, entry, usage) {
     if (!entry?.blob) return 0
     const { blockOffset, blockLength } = entry.blob
     if (blockLength <= 0) return 0
@@ -1299,6 +1325,7 @@ export async function createBlobs(ctx) {
         c.slices.set(tag, blocks)
       }
       if (blocks <= 0) return 0
+      if (usage) usage.blocks = blocks
       return blocks >= blockLength
         ? entry.size
         : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))
@@ -1323,6 +1350,7 @@ export async function createBlobs(ctx) {
       meta.slices.set(tag, blocks)
     }
     if (blocks <= 0) return 0
+    if (usage) usage.blocks = blocks
     return blocks >= blockLength
       ? entry.size
       : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))
@@ -1366,19 +1394,72 @@ export async function createBlobs(ctx) {
       if (ctx.life.closing || ctx.storage.coreStorage.closed) return emptyGcResult()
       const beforeBytes = dbDiskBytes()
       await ctx.storage.coreStorage.flush().catch(() => {})
-      if (!ctx.life.closing && !ctx.storage.coreStorage.closed) {
+      if (blobCopy) compactAfterCopy = true
+      else if (!ctx.life.closing && !ctx.storage.coreStorage.closed) {
         await ctx.storage.coreStorage.compact({
           exclusive: false,
           blobGarbageCollectionPolicy: 2,
           bottommostLevelCompaction: full && !streaming ? 2 : 0
         })
       }
+      deferBlobGarbagePass()
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }
     const next = gcQueue.then(run, run)
     gcQueue = next.catch(emptyGcResult)
     return next
+  }
+
+  // A TV receiver copies no blobs in automatic compactions (src/node/storage.js), so a clear's leftovers in partly dead
+  // `.blob` files go here, never while a film streams: the copy would compete with its reads on an SD card.
+  // The copy is one RocksDB job of minutes on an SD card, so it has its own lane, never `gcQueue`: a clear meanwhile
+  // (a cast starting on a full disk) skips its compaction, which RocksDB would hold behind the copy, and one runs after.
+  let blobCopy = null
+  let compactAfterCopy = false
+  function reclaimBlobGarbage() {
+    if (
+      !ctx.storage.reclaimBlobGarbage ||
+      ctx.life.closing ||
+      allStreamingHexes().size > 0 ||
+      pairingActive()
+    ) {
+      return Promise.resolve()
+    }
+    blobCopy ||= ctx.storage
+      .reclaimBlobGarbage()
+      .catch((err) => {
+        logger.warn('blob garbage pass failed:', err?.message || err)
+      })
+      .finally(() => {
+        blobCopy = null
+        if (!compactAfterCopy) return
+        compactAfterCopy = false
+        gcStorage().catch(() => {})
+      })
+    return blobCopy
+  }
+
+  // A clear only asks for the copy, so a clear someone waits on frees the wholly dead files and returns; the copy
+  // runs after a quiet minute.
+  const BLOB_GARBAGE_IDLE_MS = 60_000
+  let blobGarbageTimer = null
+  function deferBlobGarbagePass() {
+    if (!ctx.storage.reclaimBlobGarbage || blobGarbageTimer || ctx.life.closing) return
+    blobGarbageTimer = setTimeout(() => {
+      blobGarbageTimer = null
+      if (allStreamingHexes().size > 0 || pairingActive()) return deferBlobGarbagePass()
+      reclaimBlobGarbage()
+    }, BLOB_GARBAGE_IDLE_MS)
+    blobGarbageTimer.unref?.()
+  }
+
+  // No copy starts while a TV pairs: linking reopens the node, and RocksDB closes only once a running copy ends. The
+  // TV pauses its link watchdog during that reopen (TvFirstRunState.kt finalizeCandidateLink), so a copy that is already
+  // running makes the link slower but never fails it.
+  function pairingActive() {
+    const st = ctx.pairing?.status()
+    return Boolean(st?.active || st?.joining || st?.accepting)
   }
 
   // Targeted RocksDB range compaction for a single cleared core/block span: forces BlobDB GC strictly
@@ -1413,7 +1494,8 @@ export async function createBlobs(ctx) {
       )
       const beforeBytes = dbDiskBytes()
       await cs.flush().catch(() => {})
-      if (!ctx.life.closing && !cs.closed) {
+      if (blobCopy) compactAfterCopy = true
+      else if (!ctx.life.closing && !cs.closed) {
         const hasLocalBlobs = ownedBlobs.size > 0 || blobSlots.some((s) => localBlocks(s.core) > 0)
         await cs.db.compactRange(
           startKey,
@@ -1432,6 +1514,7 @@ export async function createBlobs(ctx) {
               }
         )
       }
+      deferBlobGarbagePass()
       const afterBytes = dbDiskBytes()
       return { beforeBytes, afterBytes, reclaimedBytes: Math.max(0, beforeBytes - afterBytes) }
     }
@@ -2101,9 +2184,12 @@ export async function createBlobs(ctx) {
       private: isPrivate = false,
       epoch: explicitEpoch = null,
       store: storeName = null,
-      music = null
+      music = null,
+      synthetic = false
     } = meta
     if (!str(id, ID)) throw new Error(`Invalid id ${id}`)
+    // Checked here, not in decodeOp: replicated apply must index the same ops as older nodes do.
+    if (typeof synthetic !== 'boolean') throw new Error('synthetic must be true or false')
     const wantPrivate = Boolean(isPrivate || explicitEpoch)
     let videoKey = null
     let ep = 0
@@ -2290,6 +2376,7 @@ export async function createBlobs(ctx) {
         blobs: keyHex,
         blob,
         ...(music ? { music: cleanMusic(music) } : {}),
+        ...(synthetic === true ? { synthetic: true } : {}),
         ...(videoKey ? { epoch: ep, wrappedKey } : {})
       }
     } catch (err) {
@@ -2849,9 +2936,10 @@ export async function createBlobs(ctx) {
 
   // How well a file can stream here now, read only from what this node already has open: no lookup, no announce, no
   // message to any peer. A core no one opened (no viewer, no player, no peer's request) reports `open: false`.
-  // Display only: Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer
-  // with every block) is read the way `status()` reads `inflight`, and nothing decides on it. When another copy is
-  // serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they count the whole slot.
+  // Hypercore documents `core.peers` but not its peers' fields, so `remoteContiguousLength` (a peer with every
+  // block) is read the way `status()` reads `inflight`. The catalog trusts `wholePeers` only with `rangesKnown`.
+  // When another copy is serving (`usingOtherCopy`), the numbers are that copy's. On a legacy shared slot they
+  // count the whole slot.
   function entryHealth(entry) {
     if (!entry?.blobs || !entry?.blob) {
       return {
@@ -2895,6 +2983,9 @@ export async function createBlobs(ctx) {
       peers: peers.length,
       wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
         .length,
+      // Both read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
+      discoverySettled: ctx.net.isDiscoverySettled(serving),
+      rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
       lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
       ...readMeter(serving)
     }
@@ -2918,6 +3009,8 @@ export async function createBlobs(ctx) {
       }
       clearTimeout(ceilingTimer)
       ceilingTimer = null
+      clearTimeout(blobGarbageTimer)
+      blobGarbageTimer = null
       clearTimeout(cacheBootTimer)
       cacheBootTimer = null
       clearTimeout(pinBootTimer)
@@ -2957,6 +3050,7 @@ export async function createBlobs(ctx) {
       warmRanges.clear()
       warmFull.clear()
       await gcQueue.catch(() => {})
+      await blobCopy
     })()
     return closingPromise
   }
@@ -3016,10 +3110,12 @@ export async function createBlobs(ctx) {
     adoptOrphanCores,
     orphanScanStats: () => orphanScanStats,
     gcStorage,
+    reclaimBlobGarbage,
     compactClearedRange,
     gcUnreferencedSlotBlob,
     evictBehind,
     streamProgress: allStreamProgress,
+    trackRead,
     cachedTotalBytes,
     get cacheMaxBytes() {
       return cacheMaxBytes

@@ -9,19 +9,25 @@ import { safeEqual } from './protocol.js'
 
 const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges']
 
-export function isLoopbackHost (host) {
-  const clean = String(host || '').trim().replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
+export function isLoopbackHost(host) {
+  const clean = String(host || '')
+    .trim()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .toLowerCase()
   if (!clean) return false
   if (clean === 'localhost' || clean === '::1' || clean === '0.0.0.0') return true
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)
 }
 
-export function isHttpStreamUrl (raw) {
-  const lower = String(raw || '').trim().toLowerCase()
+export function isHttpStreamUrl(raw) {
+  const lower = String(raw || '')
+    .trim()
+    .toLowerCase()
   return lower.startsWith('http://') || lower.startsWith('https://')
 }
 
-export function urlIsLoopback (raw) {
+export function urlIsLoopback(raw) {
   try {
     const parsed = new URL(String(raw || '').trim())
     return isLoopbackHost(parsed.hostname)
@@ -30,47 +36,54 @@ export function urlIsLoopback (raw) {
   }
 }
 
-function sendText (res, status, text) {
+function sendText(res, status, text) {
   if (res.headersSent) return res.end()
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
   res.end(text)
 }
 
-function proxyRequest (req, res, target) {
+function proxyRequest(req, res, target) {
   const headers = {}
   if (req.headers.range) headers.range = req.headers.range
-  const upReq = httpRequest({
-    hostname: target.hostname,
-    port: target.port || (target.protocol === 'https:' ? 443 : 80),
-    path: `${target.pathname}${target.search}`,
-    method: req.method,
-    headers
-  }, upRes => {
-    const outHeaders = {}
-    for (const name of FORWARD_HEADERS) {
-      if (upRes.headers[name] !== undefined) outHeaders[name] = upRes.headers[name]
+  const upReq = httpRequest(
+    {
+      hostname: target.hostname,
+      port: target.port || (target.protocol === 'https:' ? 443 : 80),
+      path: `${target.pathname}${target.search}`,
+      method: req.method,
+      headers
+    },
+    (upRes) => {
+      const outHeaders = {}
+      for (const name of FORWARD_HEADERS) {
+        if (upRes.headers[name] !== undefined) outHeaders[name] = upRes.headers[name]
+      }
+      res.writeHead(upRes.statusCode || 502, outHeaders)
+      if (req.method === 'HEAD') {
+        upRes.destroy()
+        res.end()
+        return
+      }
+      upRes.pipe(res)
+      upRes.on('error', () => {
+        if (!res.destroyed) res.destroy()
+      })
     }
-    res.writeHead(upRes.statusCode || 502, outHeaders)
-    if (req.method === 'HEAD') {
-      upRes.destroy()
-      res.end()
-      return
-    }
-    upRes.pipe(res)
-    upRes.on('error', () => { if (!res.destroyed) res.destroy() })
-  })
+  )
   upReq.setTimeout(20_000, () => upReq.destroy(new Error('Upstream timeout')))
   upReq.on('error', () => sendText(res, 502, 'Upstream stream unreachable'))
-  res.on('close', () => { if (!upReq.destroyed) upReq.destroy() })
+  res.on('close', () => {
+    if (!upReq.destroyed) upReq.destroy()
+  })
   upReq.end()
 }
 
-export function createCastStreamRelay () {
+export function createCastStreamRelay() {
   let server = null
   let port = 0
   let active = null
 
-  function handleRequest (req, res) {
+  function handleRequest(req, res) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       return sendText(res, 405, 'Method not allowed')
     }
@@ -83,7 +96,7 @@ export function createCastStreamRelay () {
     proxyRequest(req, res, active.target)
   }
 
-  async function ensureListening () {
+  async function ensureListening() {
     if (server && port > 0) return port
     const srv = createServer(handleRequest)
     await new Promise((resolve, reject) => {
@@ -99,7 +112,7 @@ export function createCastStreamRelay () {
   }
 
   return {
-    async expose (targetUrl, lanHost) {
+    async expose(targetUrl, lanHost) {
       if (!isHttpStreamUrl(targetUrl) || !urlIsLoopback(targetUrl)) {
         throw new Error('Only local loopback stream URLs can be relayed.')
       }
@@ -112,17 +125,25 @@ export function createCastStreamRelay () {
       active = { token, target: new URL(targetUrl) }
       return `http://${host}:${listeningPort}/cast-relay/${token}`
     },
-    clear () {
+    clear() {
       active = null
     },
-    async close () {
+    // Ends the stream `url` names, unless a newer expose already replaced it.
+    release(url) {
+      if (active && String(url || '').endsWith(`/cast-relay/${active.token}`)) active = null
+    },
+    async close() {
       active = null
       const srv = server
       server = null
       port = 0
       if (!srv) return
-      await new Promise(resolve => {
-        try { srv.close(() => resolve()) } catch { resolve() }
+      await new Promise((resolve) => {
+        try {
+          srv.close(() => resolve())
+        } catch {
+          resolve()
+        }
       })
     }
   }

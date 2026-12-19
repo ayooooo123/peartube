@@ -21,13 +21,14 @@ import {
   readLegacyIdentity,
   streamCoreRange
 } from './migrate-helpers.js'
+import { readsStorageFormat } from './storage-format.js'
 import { logger } from '#logger'
 
 const MIGRATION_MARKER_VERSION = 2
 // discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
 const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
-async function discoverCandidateChannels(store, foundedHex, primaryKey) {
+async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   const found = []
   const seen = new Set()
   const add = (nsName, keyHex) => {
@@ -36,7 +37,8 @@ async function discoverCandidateChannels(store, foundedHex, primaryKey) {
     found.push({ nsName, keyHex })
   }
 
-  if (HEX64.test(foundedHex) && foundedHex !== primaryKey) {
+  for (const foundedHex of foundedKeys) {
+    if (!HEX64.test(foundedHex) || foundedHex === primaryKey || seen.has(foundedHex)) continue
     for (const nsName of ['tracker', `channel:${foundedHex}`]) {
       const ns = store.namespace(nsName)
       const core = ns.get({ key: b4a.from(foundedHex, 'hex'), active: false })
@@ -107,7 +109,7 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
   let skipped = 0
   let hadFailure = false
   const errors = []
-  const founded = ctx.identity.foundedKey()
+  const founded = [ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
   let candidates = []
   try {
     candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
@@ -251,15 +253,20 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
 
 // `complete`: every owned entry of the folder now lives in the current store, so the folder holds nothing the
 // user would lose. `locked` counts private entries that were not copied. `holdsActive`: the folder still holds the
-// current channel itself (it was never copied, it is the same channel), so it must stay.
+// current channel itself (it was never copied, it is the same channel), so it must stay. A folder whose own format
+// this engine cannot read (a newer engine's, or an unreadable marker) is kept as found, like another account's
+// folder: never scanned, marked or deleted.
 async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, force) {
+  if (!readsStorageFormat(legacyDir)) {
+    return { copied: 0, skipped: 0, locked: 0, complete: false, hadFailure: false, errors: [] }
+  }
   let copied = 0
   let skipped = 0
   let locked = 0
   let holdsActive = false
   const marker = join(legacyDir, `.migrated-to-${ctx.channel.primaryKey.slice(0, 16)}`)
-  // Only trust versioned markers written after failure-safe verification. Pre-fix unversioned
-  // markers from origin/main could be written after incomplete copies and must trigger a fresh scan.
+  // Only trust versioned markers that record `unmigrated: 0`. Unversioned markers and older native v2
+  // markers could be written after incomplete copies, so they trigger a fresh scan and get rewritten.
   let prev = null
   if (!force) {
     try {
@@ -273,7 +280,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     prev.to === ctx.channel.primaryKey &&
     typeof prev.holdsActive === 'boolean' &&
     Number.isSafeInteger(prev.locked) &&
-    prev.locked >= 0
+    prev.locked >= 0 &&
+    prev.unmigrated === 0
   ) {
     return {
       copied,
@@ -290,7 +298,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     return { copied, skipped, locked, complete: false, hadFailure: false, errors: [] }
   }
 
-  const { founded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
+  const { founded, formerFounded, errors: foundedErrors } = readLegacyIdentity(legacyDir)
   const coreStorage = new CoreStorage(
     csDir,
     ctx.opts.worklet
@@ -308,7 +316,11 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       { auth: false, head: true, hints: false }
     )
     holdsActive = Number(activeInfo?.head?.length) > 0
-    const candidates = await discoverCandidateChannels(oldStore, founded, ctx.channel.primaryKey)
+    const candidates = await discoverCandidateChannels(
+      oldStore,
+      [founded, ...formerFounded],
+      ctx.channel.primaryKey
+    )
     for (const { nsName, keyHex } of candidates) {
       if (ctx.life.closing) {
         hadFailure = true
@@ -329,15 +341,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       unmigrated += res.unmigrated
       if (res.errors.length) errors.push(...res.errors)
       if (res.hadFailure || res.incomplete) hadFailure = true
-      if (
-        !ctx.life.closing &&
-        !res.hadFailure &&
-        !res.incomplete &&
-        res.locked === 0 &&
-        res.unmigrated === 0
-      ) {
-        migratedChannels.add(keyHex)
-      }
+      const clean = !res.hadFailure && !res.incomplete && res.locked === 0 && res.unmigrated === 0
+      if (!ctx.life.closing && clean) migratedChannels.add(keyHex)
     }
   } finally {
     await oldStore.close().catch((err) => {
@@ -356,7 +361,8 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
           at: Date.now(),
           copied,
           locked,
-          holdsActive
+          holdsActive,
+          unmigrated
         },
         { mode: 0o600 }
       )

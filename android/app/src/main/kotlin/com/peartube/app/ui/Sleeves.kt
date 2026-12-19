@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -277,18 +278,21 @@ fun AlbumSleeve(
         artUrl?.takeIf { it.isNotBlank() }
             ?: if (!albumName.isNullOrBlank()) ExternalDiscoveryApi.cachedAlbumArtUrl(artist.orEmpty(), albumName) else null
     }
-    val coverBitmap by produceState<ImageBitmap?>(
-        initialValue = initialUrl?.let { ExternalImageCache.get(it) }
-            ?: ThumbHash.previewBitmapFor(artUrl, initialUrl, thumbKey),
-        keys = arrayOf<Any?>(artUrl, artist, albumName, metaEpoch),
-    ) {
-        val url = artUrl?.takeIf { it.isNotBlank() }
-            ?: if (!albumName.isNullOrBlank()) ExternalDiscoveryApi.resolveAlbumArtUrl(artist.orEmpty(), albumName) else null
-        if (value == null) {
-            ThumbHash.previewBitmapFor(url, artUrl, thumbKey)?.let { value = it }
-        }
-        if (!url.isNullOrBlank()) {
-            ExternalImageCache.load(url)?.let { value = it }
+    // Restarting a producer alone retains its previous bitmap until a new load succeeds.
+    val coverBitmap by key(seed, artUrl, artist, albumName, initialUrl) {
+        produceState<ImageBitmap?>(
+            initialValue = initialUrl?.let { ExternalImageCache.get(it) }
+                ?: ThumbHash.previewBitmapFor(artUrl, initialUrl, thumbKey),
+            key1 = metaEpoch,
+        ) {
+            val url = artUrl?.takeIf { it.isNotBlank() }
+                ?: if (!albumName.isNullOrBlank()) ExternalDiscoveryApi.resolveAlbumArtUrl(artist.orEmpty(), albumName) else null
+            if (value == null) {
+                ThumbHash.previewBitmapFor(url, artUrl, thumbKey)?.let { value = it }
+            }
+            if (!url.isNullOrBlank()) {
+                ExternalImageCache.load(url)?.let { value = it }
+            }
         }
     }
 

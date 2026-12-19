@@ -40,7 +40,7 @@ function toBase64Url(buf) {
   return b4a.toString(buf, 'base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-function topicToken(topic) {
+export function topicToken(topic) {
   return toBase64Url(createHash('sha256').update(TOPIC_PREFIX).update(topic).digest())
 }
 
@@ -473,8 +473,11 @@ class LanDiscovery extends EventEmitter {
   _onService(service) {
     if (this.destroyed || this.suspended) return
     const rec = parseRecord(service)
+    if (!rec || rec.peerKeyHex === this.peerKeyHex) return
+    // What a peer looks up, even when its own address is unseen: a relay that holds it advertises it, and the peer dials.
+    this.emit('remote-tokens', rec.tokens)
     const host = serviceIPv4(service)
-    if (!rec || !host || rec.peerKeyHex === this.peerKeyHex) return
+    if (!host) return
     const id = rec.peerKeyHex
     let state = this._peerShards.get(id)
     if (!state || state.generation !== rec.generation) {

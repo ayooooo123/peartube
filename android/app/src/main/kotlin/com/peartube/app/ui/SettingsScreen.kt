@@ -2,19 +2,19 @@ package com.peartube.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,10 +54,13 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -66,26 +70,60 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
-import com.peartube.app.BuildConfig
+import com.peartube.app.Diagnostics
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
+import com.peartube.app.StorageDirUsage
+import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
-import com.peartube.shared.BuildProvenance
-import com.peartube.shared.formatBytes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-private enum class SettingsWorkspace(val label: String) {
-    Streaming("Streaming"),
-    Account("Account"),
-    Network("Network"),
-    Media("Media"),
+private enum class SettingsWorkspace(val label: String, val hint: String, val icon: ImageVector) {
+    Playback("Playback", "Bottom bar and MIDI sound", MusicNoteIcon),
+    Media("Storage", "Saved media and cache", DownloadIcon),
+    Streaming("Sources", "Where PearTube looks for things", SearchIcon),
+    Account("Sharing", "Your devices and your library", TvIcon),
+    Network("Relays", "Advanced. Routing and privacy", SettingsIcon),
+    Support("About & support", "Build details and diagnostics", InfoIcon),
+}
+
+@Composable
+private fun SettingsSection(
+    section: SettingsWorkspace,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClick = onToggle)
+            .heightIn(min = 60.dp)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(section.icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(section.label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(section.hint, color = Dim, fontSize = 13.sp)
+        }
+        Icon(if (expanded) ChevronUpIcon else MinimizeIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+    }
+    if (expanded) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            content()
+        }
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 }
 
 private enum class SettingsTray {
@@ -96,6 +134,36 @@ private enum class SettingsTray {
     RelayMode,
 }
 
+private const val MEDIA_GB = 1_000_000_000L
+
+private fun mediaSize(bytes: Long): String = when {
+    bytes >= MEDIA_GB -> "%.1f GB".format(Locale.ROOT, bytes.toDouble() / MEDIA_GB)
+    bytes >= 1_000_000L -> "%.1f MB".format(Locale.ROOT, bytes / 1_000_000.0)
+    bytes >= 1_000L -> "${(bytes + 500) / 1_000} KB"
+    else -> "${bytes.coerceAtLeast(0L)} B"
+}
+
+@Composable
+private fun StorageFolders(label: String, folders: List<StorageDirUsage>) {
+    if (folders.none { it.bytes > 0 }) return
+    Text(label, color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+    for (folder in folders) {
+        if (folder.bytes <= 0) continue
+        Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                folder.name,
+                modifier = Modifier.weight(1f),
+                color = Ink,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(mediaSize(folder.bytes), color = Ink, fontSize = 12.sp, style = TabularNumStyle)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(model: AppModel) {
     val settings by model.settings.collectAsState()
@@ -107,6 +175,8 @@ fun SettingsScreen(model: AppModel) {
     val workspace = remember(workspaceName) {
         SettingsWorkspace.entries.firstOrNull { it.name == workspaceName } ?: SettingsWorkspace.Streaming
     }
+    var expanded by rememberSaveable(workspace) { mutableStateOf(listOf(workspace)) }
+    val scroll = rememberScrollState()
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
 
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
@@ -123,8 +193,9 @@ fun SettingsScreen(model: AppModel) {
     val relayScope = rememberCoroutineScope()
     val apiBase = status?.apiUrl?.trim().orEmpty()
 
-    LaunchedEffect(activeTray, workspace, apiBase) {
-        if ((activeTray != SettingsTray.RelayMode && workspace != SettingsWorkspace.Network) || apiBase.isEmpty()) return@LaunchedEffect
+    val showingNetwork = SettingsWorkspace.Network in expanded
+    LaunchedEffect(activeTray, showingNetwork, apiBase) {
+        if ((activeTray != SettingsTray.RelayMode && !showingNetwork) || apiBase.isEmpty()) return@LaunchedEffect
         relayBusy = true
         LoopbackApi { apiBase }.getRelaySettings()
             .onSuccess { relayDraft = it }
@@ -242,39 +313,19 @@ fun SettingsScreen(model: AppModel) {
             .navigationBarsPadding(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Clean Minimal Header: Circular Back + Settings + Subtle Status/Bar Pill
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .semantics { contentDescription = "Back" }
-                        .tactilePress { model.popScreen() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
-                }
-                Text(
-                    text = "Settings",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp,
-                    color = Ink,
-                    modifier = Modifier.weight(1f),
-                )
+                CinemaIcon(ChevronLeftIcon, "Back", Ink) { model.popScreen() }
                 Row(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(CardBg)
                         .tactilePress {
-                            model.settingsWorkspaceName.value = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
+                            expanded = listOf(if (peers > 0L) SettingsWorkspace.Network else SettingsWorkspace.Playback)
+                            scope.launch { scroll.scrollTo(0) }
                         }
                         .padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -297,31 +348,21 @@ fun SettingsScreen(model: AppModel) {
                 }
             }
 
-            // Gliding 4-Workspace Rail (sole bright Pearl rail on the screen)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 16.dp),
-            ) {
-                val workspaces = SettingsWorkspace.entries
-                GlidingSegmentedRail(
-                    labels = workspaces.map { it.label },
-                    selectedIndex = workspaces.indexOf(workspace).coerceAtLeast(0),
-                    onSelect = { model.settingsWorkspaceName.value = workspaces[it].name },
-                    height = 42.dp,
-                )
-            }
-
-            // Airy Workspace Canvas (20dp margins, 28dp section cadence directly on OLED Bg)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(horizontal = 20.dp)
                     .padding(top = 6.dp, bottom = if (hasPendingNodeChanges) 96.dp else 36.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp),
             ) {
+                Text(
+                    text = "Settings",
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                    color = Ink,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
                 problem?.let { err ->
                     Text(
                         text = err,
@@ -335,18 +376,49 @@ fun SettingsScreen(model: AppModel) {
                     )
                 }
 
-                AnimatedContent(
-                    targetState = workspace,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
-                    label = "settingsWorkspace",
-                ) { currentTab ->
-                    Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                for (currentTab in SettingsWorkspace.entries) {
+                    val open = currentTab in expanded
+                    SettingsSection(currentTab, open, onToggle = {
+                        expanded = if (open) expanded - currentTab else expanded + currentTab
+                    }) {
                         when (currentTab) {
                             SettingsWorkspace.Streaming -> {
-                                ExternalStreamingSettingsSection(model = model)
+                                SourceSettings(model, onAdded = {
+                                    if (SettingsWorkspace.Account !in expanded) expanded = expanded + SettingsWorkspace.Account
+                                }) {
+                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
+                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
+                                    Column(Modifier.fillMaxWidth().cardSurface(CardShape)) {
+                                        GroupedTrayRow(
+                                            title = "Channel Keys",
+                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
+                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.ChannelKeys },
+                                        )
+                                        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = ListDivider)
+                                        GroupedTrayRow(
+                                            title = "Soulseek Network",
+                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
+                                            statusDot = if (isSlskConnected) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                        )
+                                    }
+                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    ExternalStreamingSettingsSection(model = model)
+                                }
                             }
 
                             SettingsWorkspace.Account -> {
+                                Column(Modifier.padding(start = 32.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (identity == null) Text("Device list unavailable", color = Dim, fontSize = 13.sp)
+                                    QuietActionButton(
+                                        text = if (pairBusy) "Preparing…" else "Link a device",
+                                        icon = AddIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.startAddDevice() },
+                                    )
+                                }
                                 // 01 · VAULT SECURITY PLATE (Mullvad / Opal architectural plate)
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     val vaultAccent = when {
@@ -601,82 +673,45 @@ fun SettingsScreen(model: AppModel) {
                                         onClick = { model.openLinkTvSheet() },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HeroPrimaryButton(
-                                            text = if (pairBusy) "Preparing…" else "Link Device",
-                                            icon = DevicesIcon,
-                                            enabled = !pairBusy,
-                                            shape = PillShape,
-                                            onClick = { model.startAddDevice() },
-                                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .heightIn(min = 44.dp)
-                                                .cardSurface(PillShape)
-                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Icon(QrCodeScannerIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                                                Text(
-                                                    "Join Device",
-                                                    color = Ink,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
+                                    QuietActionButton(
+                                        text = "Join Device",
+                                        icon = QrCodeScannerIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.openLinkDeviceSheet() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                 }
 
-                                // 03 · CHANNELS & SOULSEEK (Single Unified Hairline Plate)
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    EngravedSectionHeader(
-                                        index = "03",
-                                        title = "Channels & Music",
-                                        statusText = if (settings.sources.isNotEmpty()) "${settings.sources.size} FOLLOWED" else null,
-                                        statusColor = Accent,
-                                    )
-                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
-                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .cardSurface(CardShape),
-                                    ) {
-                                        GroupedTrayRow(
-                                            title = "Channel Keys",
-                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
-                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.ChannelKeys },
-                                        )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = ListDivider,
-                                        )
-                                        GroupedTrayRow(
-                                            title = "Soulseek Network",
-                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
-                                            statusDot = if (isSlskConnected) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = ShareImportMode.entries.map { it.label },
+                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
+                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
+                                            subtle = true,
                                         )
                                     }
-                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
-                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = PodcastImportFormat.entries.map { it.label },
+                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
+                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
+                                            subtle = true,
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsWorkspace.Network -> {
+                                QuietActionButton(
+                                    text = "Add a relay",
+                                    icon = AddIcon,
+                                    onClick = { activeTray = SettingsTray.RelaysBootstrap },
+                                    modifier = Modifier.padding(start = 32.dp),
+                                )
                                 // 01 · MULLVAD / WARP DIRECT-CONTROL ROUTING MATRIX
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     EngravedSectionHeader(
@@ -853,45 +888,6 @@ fun SettingsScreen(model: AppModel) {
                             }
 
                             SettingsWorkspace.Media -> {
-                                // 01 · BOTTOM BAR LAB (Live 3-Style Switcher for Optical Loupe, Hi-Fi Monolith & Kinetic Pendulum)
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    val styles = NavbarStyle.entries
-                                    val activeStyle = NavbarLabState.style
-                                    EngravedSectionHeader(
-                                        index = "01",
-                                        title = "Bottom Bar Lab",
-                                        statusText = activeStyle.shortLabel,
-                                        statusColor = BrandHover,
-                                    )
-                                    GlidingSegmentedRail(
-                                        labels = styles.map { it.shortLabel },
-                                        selectedIndex = styles.indexOf(activeStyle).coerceAtLeast(0),
-                                        onSelect = { idx ->
-                                            val chosen = styles[idx]
-                                            NavbarLabState.style = chosen
-                                            model.setNavbarStyleName(chosen.name)
-                                        },
-                                        height = 42.dp,
-                                        subtle = true,
-                                    )
-                                    Text(
-                                        text = activeStyle.summary,
-                                        color = Dim,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 17.5.sp,
-                                    )
-                                    if (activeStyle == NavbarStyle.KineticPendulum) {
-                                        HardwareToggleLine(
-                                            title = "Anchor Pendulum on right thumb",
-                                            checked = NavbarLabState.pendulumOnRight,
-                                            onToggle = { onRight ->
-                                                NavbarLabState.pendulumOnRight = onRight
-                                                model.setPendulumOnRight(onRight)
-                                            },
-                                        )
-                                    }
-                                }
-
                                 // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     LaunchedEffect(Unit) {
@@ -901,9 +897,12 @@ fun SettingsScreen(model: AppModel) {
                                     val choices = listOf(5, 10, 25, 50, 100, 0)
                                     val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
                                     val cachedBytes = status?.cachedBytes ?: 0L
-                                    val savedBytes = (status?.blobBytes ?: 0L) + (status?.pinnedBytes ?: 0L)
+                                    val ownedBytes = (status?.blobBytes ?: 0L).coerceAtLeast(0L)
+                                    // The engine reports the union of pinned and kept copies, excluding owned media.
+                                    val heldBytes = (status?.pinnedBytes ?: 0L).coerceAtLeast(0L)
+                                    val savedBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
                                     val progress = if (cacheMaxGb > 0) {
-                                        (cachedBytes.toFloat() / (cacheMaxGb.toLong() * 1_000_000_000L).toFloat()).coerceIn(0f, 1f)
+                                        (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
                                     } else {
                                         0f
                                     }
@@ -924,7 +923,7 @@ fun SettingsScreen(model: AppModel) {
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (savedBytes > 0L) formatBytes(savedBytes) else "0 B",
+                                            text = mediaSize(savedBytes),
                                             color = Ink,
                                             fontSize = 24.sp,
                                             fontWeight = FontWeight.Bold,
@@ -939,6 +938,11 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier.padding(bottom = 4.dp),
                                         )
                                     }
+                                    Text(
+                                        text = "Your channel: ${mediaSize(ownedBytes)} · Pinned and kept: ${mediaSize(heldBytes)}",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                    )
                                     if (pinnedItems.isNotEmpty()) {
                                         val shownPins = pinnedItems.sortedByDescending { it.at }.take(30)
                                         Column(
@@ -964,9 +968,9 @@ fun SettingsScreen(model: AppModel) {
                                                         )
                                                         Text(
                                                             text = if (pin.size > 0L && pin.localBytes < pin.size) {
-                                                                "${formatBytes(pin.localBytes)} of ${formatBytes(pin.size)} · Downloading…"
+                                                                "${mediaSize(pin.localBytes)} of ${mediaSize(pin.size)} · Downloading…"
                                                             } else {
-                                                                formatBytes(pin.size.coerceAtLeast(pin.localBytes))
+                                                                mediaSize(pin.size.coerceAtLeast(pin.localBytes))
                                                             },
                                                             color = Dim,
                                                             fontSize = 11.sp,
@@ -1009,7 +1013,7 @@ fun SettingsScreen(model: AppModel) {
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = if (cachedBytes > 0L) formatBytes(cachedBytes) else "0 B",
+                                            text = mediaSize(cachedBytes),
                                             color = Ink,
                                             fontSize = 36.sp,
                                             fontWeight = FontWeight.Bold,
@@ -1027,6 +1031,7 @@ fun SettingsScreen(model: AppModel) {
                                     DiscreteLedBar(
                                         fraction = progress,
                                         segments = 24,
+                                        modifier = if (cacheMaxGb > 0) Modifier.progressSemantics(progress) else Modifier,
                                         activeColor = BrandHover,
                                         warnColor = Warn,
                                         barHeight = 8.dp,
@@ -1048,10 +1053,10 @@ fun SettingsScreen(model: AppModel) {
                                         fontSize = 12.5.sp,
                                         lineHeight = 17.5.sp,
                                     )
-                                    Row(
+                                    FlowRow(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         if (model.supportsStorageBreakdown) {
                                             Box(
@@ -1117,7 +1122,7 @@ fun SettingsScreen(model: AppModel) {
                                     stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
                                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Text(
-                                                text = "Downloaded files · ${formatBytes(staged.bytes)}",
+                                                text = "Downloaded files · ${mediaSize(staged.bytes)}",
                                                 color = Ink,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Medium,
@@ -1125,7 +1130,7 @@ fun SettingsScreen(model: AppModel) {
                                             )
                                             if (staged.copyBytes > 0L) {
                                                 StagedFilesRow(
-                                                    text = "${formatBytes(staged.copyBytes)} also stored in full in your library.",
+                                                    text = "${mediaSize(staged.copyBytes)} also stored in full in your library.",
                                                     action = "Delete Copies",
                                                     onClick = { model.dropStagedCopies() },
                                                 )
@@ -1133,7 +1138,7 @@ fun SettingsScreen(model: AppModel) {
                                             val kept = staged.bytes - staged.copyBytes
                                             if (kept > 0L) {
                                                 Text(
-                                                    text = "${formatBytes(kept)} kept because no complete library copy was found on this device.",
+                                                    text = "${mediaSize(kept)} kept because no complete library copy was found on this device.",
                                                     color = Dim,
                                                     fontSize = 12.sp,
                                                     lineHeight = 16.sp,
@@ -1159,73 +1164,75 @@ fun SettingsScreen(model: AppModel) {
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             Text(
-                                                text = "DB ${formatBytes(report.corestoreDiskBytes)} · .blob ${formatBytes(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${formatBytes(report.sstBytes)} · WAL ${formatBytes(report.walBytes)}",
+                                                text = "DB ${mediaSize(report.corestoreDiskBytes)} · .blob ${mediaSize(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${mediaSize(report.sstBytes)} · WAL ${mediaSize(report.walBytes)}",
                                                 color = Ink,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
                                                 Text(
-                                                    text = "RocksDB live ${formatBytes(report.rocksdbLiveBytes)} · dead est ${formatBytes(report.rocksdbDeadEstimateBytes)}",
+                                                    text = "RocksDB live ${mediaSize(report.rocksdbLiveBytes)} · dead est ${mediaSize(report.rocksdbDeadEstimateBytes)}",
                                                     color = Dim,
                                                     fontSize = 11.5.sp,
                                                     fontFamily = FontFamily.Monospace,
                                                 )
                                             }
                                             Text(
-                                                text = "CORES (${report.totalCores}): owned ${formatBytes(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${formatBytes(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${formatBytes(report.kept.localBytes)} · pinned ${formatBytes(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
+                                                text = "CORES (${report.totalCores}): owned ${mediaSize(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${mediaSize(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${mediaSize(report.kept.localBytes)} · pinned ${mediaSize(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
                                                 color = Ink,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
                                             val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
                                             Text(
-                                                text = "LRU unindexed ${formatBytes(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${formatBytes(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${formatBytes(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
+                                                text = "LRU unindexed ${mediaSize(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${mediaSize(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${mediaSize(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
                                                 color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
-                                            if (report.androidDirs.isNotEmpty()) {
-                                                Text(
-                                                    text = "APP DIRS: " + report.androidDirs.filter { it.bytes > 0L }.joinToString(" · ") {
-                                                        "${it.name} ${formatBytes(it.bytes)}"
-                                                    },
-                                                    color = Dim,
-                                                    fontSize = 11.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                )
-                                            }
+                                            StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
+                                            StorageFolders("APP DIRS", report.androidDirs)
                                         }
                                     }
                                 }
+                            }
 
-                                // 03 · SMART SHARING & IMPORTS
-                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = ShareImportMode.entries.map { it.label },
-                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
-                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
-                                            subtle = true,
-                                        )
-                                    }
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = PodcastImportFormat.entries.map { it.label },
-                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
-                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
-                                            subtle = true,
+                            SettingsWorkspace.Playback -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    val styles = NavbarStyle.entries
+                                    val activeStyle = NavbarLabState.style
+                                    EngravedSectionHeader(
+                                        index = "01",
+                                        title = "Bottom Bar Lab",
+                                        statusText = activeStyle.shortLabel,
+                                        statusColor = BrandHover,
+                                    )
+                                    GlidingSegmentedRail(
+                                        labels = styles.map { it.shortLabel },
+                                        selectedIndex = styles.indexOf(activeStyle).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            val chosen = styles[idx]
+                                            NavbarLabState.style = chosen
+                                            model.setNavbarStyleName(chosen.name)
+                                        },
+                                        height = 42.dp,
+                                        subtle = true,
+                                    )
+                                    Text(activeStyle.summary, color = Dim, fontSize = 12.5.sp, lineHeight = 17.5.sp)
+                                    if (activeStyle == NavbarStyle.KineticPendulum) {
+                                        HardwareToggleLine(
+                                            title = "Anchor Pendulum on right thumb",
+                                            checked = NavbarLabState.pendulumOnRight,
+                                            onToggle = { onRight ->
+                                                NavbarLabState.pendulumOnRight = onRight
+                                                model.setPendulumOnRight(onRight)
+                                            },
                                         )
                                     }
                                 }
-
-                                // 04 · PLAYBACK & MIDI SOUNDFONT CARTRIDGE
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     EngravedSectionHeader(
-                                        index = "04",
+                                        index = "02",
                                         title = "Playback & MIDI",
                                         statusText = if (bankSelected) "SF2 LOADED" else "DEFAULT SYNTH",
                                         statusColor = if (bankSelected) Accent else Dim,
@@ -1267,11 +1274,13 @@ fun SettingsScreen(model: AppModel) {
                                     }
                                 }
                             }
+                            SettingsWorkspace.Support -> {
+                                AboutThisBuildRow()
+                                DiagnosticsRow(model)
+                            }
                         }
                     }
                 }
-
-                AboutThisBuildRow()
             }
         }
 
@@ -1505,17 +1514,7 @@ fun SettingsScreen(model: AppModel) {
 /** Which build this is: version, source commit, engine and build type. A tap copies it as one line for bug reports. */
 @Composable
 private fun AboutThisBuildRow() {
-    val build = remember {
-        BuildProvenance(
-            versionName = BuildConfig.VERSION_NAME,
-            versionCode = BuildConfig.VERSION_CODE,
-            sourceCommit = BuildConfig.SOURCE_COMMIT,
-            sourceModified = BuildConfig.SOURCE_MODIFIED,
-            engine = BuildConfig.ENGINE,
-            nativeCommit = BuildConfig.NATIVE_COMMIT,
-            buildType = BuildConfig.BUILD_TYPE,
-        )
-    }
+    val build = remember { appBuildProvenance() }
     val copyText = rememberCopyText()
     var copied by remember { mutableStateOf(false) }
     Column(
@@ -1537,6 +1536,58 @@ private fun AboutThisBuildRow() {
             }
         }
         Text(if (copied) "Copied" else "Tap to copy for a bug report", color = Dim, fontSize = 11.5.sp)
+    }
+}
+
+/** Copy / Share diagnostics: a redacted log for bug reports that still works when the engine is stuck. */
+@Composable
+private fun DiagnosticsRow(model: AppModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val copyText = rememberCopyText()
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun export(then: (String) -> Unit) {
+        busy = true
+        note = null
+        scope.launch {
+            try {
+                then(model.diagnosticsExport())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                note = "PearTube couldn't build the diagnostics."
+            } finally {
+                busy = false
+            }
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("Diagnostics", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            note ?: "The engine log, the last crash and this build, for a bug report. No keys, phrases or addresses.",
+            color = Dim,
+            fontSize = 11.5.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                "Copy diagnostics" to { text: String -> copyText(text); note = "Copied" },
+                "Share diagnostics" to { text: String -> note = Diagnostics.share(context, text) },
+            ).forEach { (label, then) ->
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .tactilePress(enabled = !busy) { export(then) }
+                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                ) {
+                    Text(if (busy) "…" else label, color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 

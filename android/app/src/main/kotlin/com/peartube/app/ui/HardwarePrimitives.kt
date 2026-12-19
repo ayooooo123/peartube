@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -81,7 +82,7 @@ enum class NavbarStyle(
     OpticalLoupe(
         label = "Optical Loupe",
         shortLabel = "Loupe",
-        summary = "Single 60dp fused glass bar when playing + detached P2P utility puck + elastic thumb-scrub lens.",
+        summary = "Single 68dp fused glass bar when playing + detached P2P utility puck + lifted thumb-scrub lens.",
     ),
     HiFiMonolith(
         label = "Hi-Fi Monolith",
@@ -101,6 +102,21 @@ object NavbarLabState {
 }
 
 internal val TabularNumStyle = TextStyle(fontFeatureSettings = "tnum")
+
+/** True when the system's "Remove animations" is on (animator duration scale 0). */
+@Composable
+internal fun rememberReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            android.provider.Settings.Global.getFloat(
+                context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}
 
 /**
  * Tactile spring compression + haptic detent press modifier inspired by Opal & iOS Control Center.

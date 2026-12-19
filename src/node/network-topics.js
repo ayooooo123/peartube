@@ -1,6 +1,7 @@
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { HEX64, str } from '../protocol.js'
+import { topicToken } from '../lan.js'
 import { logger } from '#logger'
 
 function topicError(err) {
@@ -195,6 +196,65 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
+  // A blob's discovery settles once the latest lookup round for its own topic finishes and the swarm flushes the
+  // connections it found. The verdict holds only while every peer that the round found is still connected, also a
+  // peer that left before the flush ended: a seeder that left makes the verdict stale until a later round settles
+  // again. The seeder count is not known yet either: each found peer must still open the core and send its ranges
+  // (`rangesKnown` in blobs.js checks that against `discoveredPeers`). Reading this never touches the DHT, and a
+  // catalog listing never writes it.
+  function isDiscoverySettled(hex) {
+    const held = lookups.get(hex)
+    if (held?.settled !== true) return false
+    const connected = new Set(discoveredPeers(hex).map(keyHex))
+    return held.found.every((key) => connected.has(key))
+  }
+  // The connected peers that the swarm found on this blob's topic. Hyperswarm records every topic it found a
+  // peer on.
+  function discoveredPeers(hex) {
+    const held = lookups.get(hex)
+    if (!held) return []
+    const found = []
+    for (const conn of swarm.connections) {
+      const info = swarm.peers.get(b4a.toString(conn.remotePublicKey, 'hex'))
+      if (info?.topics.some((t) => b4a.equals(t, held.topic))) found.push(conn.remotePublicKey)
+    }
+    return found
+  }
+  const keyHex = (key) => b4a.toString(key, 'hex')
+  // A round counts every peer that is connected on its topic at any moment while it runs. Hyperswarm can add a
+  // topic to the record of a peer that is already connected, so network.js notes each swarm connection that it
+  // keeps when it connects and again when it disconnects.
+  function notePeer(conn, info) {
+    if (!info) return
+    for (const held of lookups.values()) {
+      if (held.seen && info.topics.some((t) => b4a.equals(t, held.topic)))
+        held.seen.add(keyHex(conn.remotePublicKey))
+    }
+  }
+  // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
+  // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
+  // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
+  // 'discovering' until a later round for the same topic succeeds. A suspended swarm runs no query at all.
+  // Each round clears the last verdict, and only the latest round may settle: an older round that finishes late
+  // says nothing about the peers now.
+  function lookupRound(hex, held) {
+    const round = (held.round || 0) + 1
+    held.round = round
+    held.settled = false
+    held.seen = new Set(discoveredPeers(hex).map(keyHex))
+    const latest = () => lookups.get(hex) === held && held.round === round
+    held.session
+      .refresh()
+      .then(async (found) => {
+        if (found === false || swarm.suspended || !latest()) return
+        await swarm.flush()
+        if (!latest()) return
+        for (const key of discoveredPeers(hex)) held.seen.add(keyHex(key))
+        held.found = [...held.seen]
+        held.settled = true
+      })
+      .catch(topicError)
+  }
   const usable = (hex) => !isPrivate && !ctx.life.closing && str(hex, HEX64)
   const holdsAll = (hex) => {
     const meta = ctx.blobs.cachedBlobs.get(hex)
@@ -246,13 +306,15 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     if (touch(lookups, hex)) {
       if (now - (lastLookupRefresh.get(hex) || 0) >= 5_000) {
         lastLookupRefresh.set(hex, now)
-        lookups.get(hex)?.session.refresh?.().catch(topicError)
+        lookupRound(hex, lookups.get(hex))
       }
       return
     }
     if (lookups.size >= MAX_LOOKUPS) dropTopic(lookups, lookups.keys().next().value)
     lastLookupRefresh.set(hex, now)
-    lookups.set(hex, joinTopic(hex, { server: false, client: true }))
+    const held = joinTopic(hex, { server: false, client: true })
+    lookups.set(hex, held)
+    lookupRound(hex, held)
   }
   // A title about to be read: find its peers, unless this node holds all of it.
   function wantContent(hex) {
@@ -329,8 +391,94 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       ctx.channel.channel
         .update()
         .then(() => (ctx.life.closing ? null : ctx.blobs.hydrateOwned()))
+        .then(scheduleLanDrain)
         .catch(topicError)
     }
+    // The LAN browses before the cache hydrates (src/index.js), so a first drain can find nothing held and stop.
+    scheduleLanDrain()
+  }
+
+  // A LAN peer looks a file up that this node holds whole but does not announce (past MAX_ANNOUNCED, waiting for its
+  // turn in the rotation): announce it now, so the peer finds this node on the LAN and the DHT. A LAN record does not
+  // say whether a token is a lookup or an announce, so other relays' announces match too: these announces take their
+  // own LAN_SLOTS, oldest out first, and at most one new file every LAN_GAP_MS, so they never churn the rotation.
+  // Tokens seen in the gap wait in lanDemand, as mDNS may not repeat a record for a minute.
+  const LAN_SLOTS = 8
+  const LAN_GAP_MS = 5_000
+  const LAN_DEMAND_MAX = 1024
+  const LAN_DEMAND_TTL_MS = 5 * 60_000
+  const lanAnnounced = new Set() // blobsHex announced for a LAN peer, oldest first
+  const lanDemand = new Map() // LAN token -> when a peer last advertised it, oldest first
+  let lastLanAnnounce = 0
+  let lanTimer = null
+  ctx.undo.push(() => clearTimeout(lanTimer))
+  const lanTokens = new Map() // blobsHex -> its LAN token
+  function lanToken(hex) {
+    let tok = lanTokens.get(hex)
+    if (!tok) {
+      if (lanTokens.size >= 8192) lanTokens.clear()
+      tok = topicToken(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')))
+      lanTokens.set(hex, tok)
+    }
+    return tok
+  }
+  function lanWanted(wanted) {
+    for (const hex of ctx.blobs.ownedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex))) return hex
+    }
+    if (!announceCache) return null
+    for (const hex of ctx.blobs.cachedBlobs.keys()) {
+      if (!announced.has(hex) && wanted.has(lanToken(hex)) && holdsAll(hex)) return hex
+    }
+    return null
+  }
+  function onLanWants(tokens) {
+    if (!Array.isArray(tokens) || ctx.life.closing) return
+    const now = Date.now()
+    for (const tok of tokens) {
+      if (typeof tok !== 'string') continue
+      lanDemand.delete(tok)
+      lanDemand.set(tok, now)
+    }
+    while (lanDemand.size > LAN_DEMAND_MAX) lanDemand.delete(lanDemand.keys().next().value)
+    scheduleLanDrain()
+  }
+  function scheduleLanDrain() {
+    if (lanTimer || !lanDemand.size || ctx.life.closing) return
+    lanTimer = setTimeout(drainLanDemand, Math.max(0, lastLanAnnounce + LAN_GAP_MS - Date.now()))
+    lanTimer.unref?.()
+  }
+  // Announces one wanted file this node holds, then waits LAN_GAP_MS for the next. Nothing held: it stops until a
+  // record brings new tokens.
+  function drainLanDemand() {
+    lanTimer = null
+    if (ctx.life.closing || ctx.life.suspended) return
+    const now = Date.now()
+    for (const [tok, at] of lanDemand) {
+      if (now - at <= LAN_DEMAND_TTL_MS) break
+      lanDemand.delete(tok)
+    }
+    const hex = lanWanted(new Set(lanDemand.keys()))
+    if (!hex) return
+    lanDemand.delete(lanToken(hex))
+    lastLanAnnounce = now
+    for (const old of lanAnnounced) {
+      if (!announced.has(old)) lanAnnounced.delete(old)
+    }
+    if (lanAnnounced.size >= LAN_SLOTS) {
+      const oldest = lanAnnounced.values().next().value
+      lanAnnounced.delete(oldest)
+      dropTopic(announced, oldest)
+    }
+    // The slot freed above, or the least recently served title when the pool is not full yet.
+    announceContent(hex)
+    if (announced.has(hex)) lanAnnounced.add(hex)
+    scheduleLanDrain()
+  }
+
+  // Before the LAN starts browsing: the first records arrive while it opens.
+  function attachLan(next) {
+    next.on('remote-tokens', onLanWants)
   }
 
   function joinLan(next) {
@@ -339,11 +487,15 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       next.join(held.topic)
   }
   return {
+    attachLan,
     joinLan,
+    notePeer,
     api: {
       syncDiscovery,
       start,
       isStarted: () => started,
+      isDiscoverySettled,
+      discoveredPeers,
       discoveries,
       joinOverlayTopic,
       refreshOverlayTopic,

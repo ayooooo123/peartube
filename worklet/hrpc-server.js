@@ -4,9 +4,30 @@
 // routes control commands across worker lifecycle methods and `src/peer-commands.js`.
 import b4a from 'b4a'
 import { Duplex } from 'streamx'
+import { logger } from '#logger'
 import HRPC from '../spec/ipc-hrpc/index.js'
 
 const wellFormed = (_key, value) => (typeof value === 'string' ? value.toWellFormed() : value)
+
+const SLOW_CALL_MS = 15_000
+
+// A hung call leaves no error behind, so one still running after SLOW_CALL_MS is named; a failed one with its reason.
+// Params are never logged: they carry seeds, vault keys and settings.
+async function traced(method, fn) {
+  const slow = setTimeout(
+    () => logger.event('warn', 'rpc', 'call still running', { method, ms: SLOW_CALL_MS }),
+    SLOW_CALL_MS
+  )
+  slow.unref?.()
+  try {
+    return await fn()
+  } catch (err) {
+    logger.event('warn', 'rpc', 'call failed', { method, error: err })
+    throw err
+  } finally {
+    clearTimeout(slow)
+  }
+}
 
 // Bare / QuickJS-NG worklets do not expose a global AbortController. Provide a
 // minimal AbortController-compatible fallback so HRPC streaming cancellation
@@ -127,18 +148,20 @@ export function attachHrpcServer(stream, handlers) {
     return await peer.getArt(req)
   })
 
-  hrpc.onControlCall(async (req) => {
+  hrpc.onControlCall((req) => {
     const method = req?.method || ''
-    const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
-    let result
-    if (Object.prototype.hasOwnProperty.call(workerMethods, method)) {
-      result = (await workerMethods[method](params)) ?? null
-    } else {
-      const peer = getPeerCommands()
-      if (!peer || !peer.has(method)) throw new Error(`Unknown method ${method}`)
-      result = (await peer.dispatchControl(method, params)) ?? null
-    }
-    return { resultJson: JSON.stringify(result, wellFormed) }
+    return traced(method, async () => {
+      const params = req?.paramsJson ? JSON.parse(req.paramsJson) : {}
+      let result
+      if (Object.prototype.hasOwnProperty.call(workerMethods, method)) {
+        result = (await workerMethods[method](params)) ?? null
+      } else {
+        const peer = getPeerCommands()
+        if (!peer || !peer.has(method)) throw new Error(`Unknown method ${method}`)
+        result = (await peer.dispatchControl(method, params)) ?? null
+      }
+      return { resultJson: JSON.stringify(result, wellFormed) }
+    })
   })
 
   hrpc.onControlStream(async (outStream) => {
@@ -167,6 +190,7 @@ export function attachHrpcServer(stream, handlers) {
       )
       if (!outStream.destroyed) outStream.end()
     } catch (err) {
+      if (!ac.signal.aborted) logger.event('warn', 'rpc', 'stream failed', { method, error: err })
       if (!outStream.destroyed) outStream.destroy(err)
     } finally {
       outStream.removeListener('close', abort)
@@ -242,8 +266,11 @@ export function createProtocolBridge(channel, handlers) {
         return
       }
       const method = workerMethods[msg.method]
-      if (!method) throw new Error(`Unknown method ${msg.method}`)
-      emitMessage({ id: msg.id, result: (await method(msg.params || {})) ?? null })
+      const result = await traced(msg.method, () => {
+        if (!method) throw new Error(`Unknown method ${msg.method}`)
+        return method(msg.params || {})
+      })
+      emitMessage({ id: msg.id, result: result ?? null })
     } catch (err) {
       emitMessage({ id: msg.id, error: err?.message || String(err) })
     }

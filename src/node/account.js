@@ -23,6 +23,7 @@ import {
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
+import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
@@ -214,10 +215,15 @@ export async function createAccountSync(ctx) {
     }
 
     if (cancelled()) return
-    const isExistingFounder = hasLocal && localHex === targetAccKey
+    // A Create retried over an account first opened by key founded it there; that core never stores its signer.
+    const isExistingFounder =
+      (hasLocal && localHex === targetAccKey) || (await storeSignsGenesis(ns, targetAccKey))
     // Connecting to a home relay or third-party content tracker does NOT mean joining another
     // device's personal Account Autobee (which is keyed by idVault.accountKey).
-    const joiningOwnChannel = Boolean(ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey)
+    // "Create channel" (`found`) names its own channel as the tracker and founds the account too.
+    const joiningOwnChannel = Boolean(
+      !ctx.opts.found && ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey
+    )
     const isNewFounder =
       !hasLocal &&
       !joinOpt &&
@@ -241,7 +247,7 @@ export async function createAccountSync(ctx) {
     await accountBee.ready()
     if (cancelled()) return
 
-    if (useFounder && accountBee.local.length === 0 && accountBee.bootstrap.writable && idVault) {
+    if (useFounder && accountBee.local.length === 0 && localSignsGenesis(accountBee) && idVault) {
       await accountBee.append(
         b4a.from(JSON.stringify({ type: 'init', owner: idVault.ownerPublicKey }))
       )

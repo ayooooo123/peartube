@@ -1,5 +1,9 @@
 import b4a from 'b4a'
-import { cleanText } from './protocol.js'
+import { logger } from '#logger'
+import { attachLogFile } from './diagnostics.js'
+export { diagnosticsReport } from './diagnostics.js'
+export { openStorageFolder } from './node/storage-format.js'
+import { cleanText, parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
@@ -93,6 +97,8 @@ async function openNode(
     accountKey = null,
     accountAuthKey = null,
     join: joinOpt = false,
+    // "Create channel": open the phrase's channel as its genesis writer (src/node/channel.js).
+    found: foundOpt = false,
     guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
@@ -112,6 +118,9 @@ async function openNode(
     keyPair = null,
     // Set by the apps' worklet (worklet/worker.js): small request windows for phones' UDP buffers.
     worklet: isWorklet = false,
+    // False where the host never suspends the node (the Android TV receiver): it may run RocksDB jobs of minutes,
+    // which a phone's suspend (5 s on iOS) would wait for.
+    suspendable = true,
     metaSources = [],
     p2pOnlyMetadata = false,
     seedFullMetadata = false,
@@ -122,6 +131,8 @@ async function openNode(
     tombstoneMax = null,
     shareMagnetIndex = true,
     magnetIndexIdleMs = undefined,
+    // Test harnesses only: list announces that a fixture writer marked `synthetic`.
+    includeSynthetic = false,
     onchange = null
   },
   undo
@@ -137,6 +148,7 @@ async function openNode(
     accountKey,
     accountAuthKey,
     join: joinOpt,
+    found: Boolean(foundOpt),
     guest: Boolean(guestOpt),
     sources: initialSources,
     allowedPeers,
@@ -153,6 +165,7 @@ async function openNode(
     announceCache,
     keyPair,
     worklet: isWorklet,
+    suspendable,
     metaSources,
     p2pOnlyMetadata,
     seedFullMetadata,
@@ -161,6 +174,7 @@ async function openNode(
     detailCacheMax,
     detailCacheMaxBytes,
     tombstoneMax,
+    includeSynthetic: includeSynthetic === true,
     onchange
   }
 
@@ -182,12 +196,8 @@ async function openNode(
   undo.push(() => guards.destroy())
 
   ctx.offlineBoot.enter()
-  ctx.storage = await createStorage(ctx)
-  ctx.localDb = createLocalDb(ctx)
-  await ctx.localDb.ready()
-  undo.push(() => ctx.localDb.close())
-  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
-  undo.push(() => ctx.coreWatch?.())
+  // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open before any store
+  // is created or opened in the folder.
   ctx.identity = createIdentity({
     storage,
     mnemonic: mnemonicOpt,
@@ -197,16 +207,26 @@ async function openNode(
     guest: Boolean(guestOpt),
     onUpdate: () => ctx.update()
   })
+  ctx.storage = await createStorage(ctx)
+  attachLogFile(storage)
+  logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })
+  ctx.localDb = createLocalDb(ctx)
+  await ctx.localDb.ready()
+  undo.push(() => ctx.localDb.close())
+  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
+  undo.push(() => ctx.coreWatch?.())
   ctx.replication = createReplication(ctx)
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)
   ctx.net = await createNetwork(ctx)
+  logger.event('info', 'node', 'network up')
   ctx.telemetry = createTelemetry(ctx)
   ctx.account = await createAccountSync(ctx)
   undo.push(() => ctx.account.close())
   ctx.sources = await createSources(ctx)
   ctx.offlineBoot.exit()
   ctx.meta = await createMeta(ctx)
+  logger.event('info', 'node', 'open')
 
   async function finalizeClaim(nextVault, alias) {
     if (nextVault.channelKey !== ctx.channel.primaryKey) {
@@ -323,7 +343,8 @@ async function openNode(
     ctx.magnetIndex.close()
   })
 
-  const { status, seedableCores, joinPeer, leavePeer, connectPeer } = createNodeRuntime(ctx)
+  const { status, seedableCores, joinPeer, leavePeer, connectPeer, joinHolder } =
+    createNodeRuntime(ctx)
   ctx.status = status
 
   const { suspend, resume, close } = createLifecycle(ctx)
@@ -338,6 +359,7 @@ async function openNode(
     offlineReady: () => ctx.offlineBoot.ready(),
     onlineReady: () => ctx.onlineBoot.ready(),
     findEntry: ctx.catalog.findEntry,
+    sourceOf: ctx.catalog.sourceOf,
     blobCore: ctx.blobs.blobCore,
     seedableCores,
     privateRouting: ctx.net.isPrivate(),
@@ -360,6 +382,7 @@ async function openNode(
     evictBehind: ctx.blobs.evictBehind,
     // hex -> the byte each video's player last read, over HTTP or the media session.
     streamProgress: ctx.blobs.streamProgress,
+    trackRead: ctx.blobs.trackRead,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
     channel: ctx.channel.channel,
     swarm: ctx.net.swarm,
@@ -370,8 +393,16 @@ async function openNode(
     },
     search: ctx.catalog.search,
     // Global search (src/search.js): ask relays this node does not follow, and, on a relay, answer them.
-    searchGlobal: ctx.search.searchGlobal,
+    // A relay that lists fixture media marks those links; only a node that opts in keeps them.
+    searchGlobal: async (query) => {
+      const rows = await ctx.search.searchGlobal(query)
+      return includeSynthetic === true
+        ? rows
+        : rows.filter((row) => !parseUri(row.magnetUrl).entry.synthetic)
+    },
     serveSearch: ctx.search.serve,
+    searchHolders: ctx.search.holdersOf,
+    joinHolder,
     publishMagnets: ctx.magnetIndex.publishMagnets,
     searchMagnets: ctx.magnetIndex.searchMagnets,
     serveMagnetIndex: ctx.magnetIndex.serve,
@@ -468,6 +499,7 @@ async function openNode(
     setCacheMaxBytes: ctx.blobs.setCacheMaxBytes,
     enforceCacheCeiling: ctx.blobs.enforceCacheCeiling,
     gcStorage: ctx.blobs.gcStorage,
+    reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
     storageBreakdown: ctx.storage.breakdown,

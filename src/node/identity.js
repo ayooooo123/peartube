@@ -11,8 +11,9 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
+import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
 
 // The master seed of a recovery phrase as 64 hex. The seed buffer is wiped before it returns.
 export function seedHexFromMnemonic(phrase) {
@@ -59,6 +60,10 @@ function validatePersistedIdentity(val) {
     const clean = val.founded.trim().toLowerCase()
     if (clean && !HEX64.test(clean)) return false
   }
+  if (val.formerFounded !== undefined) {
+    if (!Array.isArray(val.formerFounded)) return false
+    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
   if (val.accessKeys !== undefined) {
     if (
       val.accessKeys === null ||
@@ -91,10 +96,10 @@ export function createIdentity({
   const unlockListeners = new Set()
   const setupListeners = new Set()
 
-  const savedIdentity = readJsonState(identityFile, {
-    onMissing: () => ({}),
-    validate: validatePersistedIdentity
-  })
+  // Refuses a folder a newer engine wrote, or an identity it cannot read, before anything here writes.
+  // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
+  const folder = openIdentityFolder(storage, vault, validatePersistedIdentity)
+  const { format, saved, extraFields } = folder
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -109,24 +114,28 @@ export function createIdentity({
   let idVault = null
   const vaultMeta = vault.metadata()
   let foundedKey = ''
-  if (typeof savedIdentity.founded === 'string' && HEX64.test(savedIdentity.founded)) {
-    foundedKey = savedIdentity.founded
+  if (typeof saved.founded === 'string' && HEX64.test(saved.founded)) {
+    foundedKey = saved.founded
   } else if (vaultMeta?.founded && HEX64.test(vaultMeta.founded)) {
     foundedKey = vaultMeta.founded
   }
+  // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
+  let formerFounded = new Set(saved.formerFounded || [])
+  const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 
   if (vault.isConfigured()) {
     if (vaultKey) {
       try {
         const unlocked = vault.unlock({ vmkHex: vaultKey })
-        currentSeedHex = parseOptionalSeed(unlocked, false)
-        if (currentSeedHex) idVault = deriveIdentityFromSeed(currentSeedHex)
+        currentSeedHex = requireVaultSeed(vault, parseOptionalSeed(unlocked, false))
+        idVault = deriveIdentityFromSeed(currentSeedHex)
         loadAccessMap(unlocked.accessKeys)
         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-        if (unlocked.mnemonic && currentSeedHex) dirty = true
+        if (unlocked.mnemonic) dirty = true
       } catch (err) {
-        if (!bestEffortVaultKey) throw err
+        // A vault this engine cannot read is refused, never skipped like a wrong key.
+        if (!bestEffortVaultKey || err.code === 'IDENTITY_UNREADABLE') throw err
       }
     }
     if (masterSeedOpt || mnemonicOpt) {
@@ -139,22 +148,22 @@ export function createIdentity({
       }
     }
   } else {
-    loadAccessMap(savedIdentity.accessKeys)
-    if (masterSeedOpt || mnemonicOpt) {
-      currentSeedHex = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-    } else {
-      currentSeedHex = parseOptionalSeed(savedIdentity, false)
-    }
+    loadAccessMap(saved.accessKeys)
+    currentSeedHex =
+      masterSeedOpt || mnemonicOpt
+        ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
+        : parseOptionalSeed(saved, false)
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-    const savedSeed = parseOptionalSeed({ masterSeed: savedIdentity.masterSeed }, false)
+    const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
     // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
     dirty = Boolean(
-      (currentSeedHex && currentSeedHex !== savedSeed) || (savedIdentity.mnemonic && currentSeedHex)
+      (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
   }
+  markStorageFormat(storage, format)
 
   function writePlaintextIdentity(payload) {
-    writeJsonState(identityFile, payload, { mode: 0o600 })
+    writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
@@ -170,13 +179,13 @@ export function createIdentity({
           sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
         }
       )
-      writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
       dirty = false
       return
     }
     const payload = {
       masterSeed: currentSeedHex || '',
-      founded: foundedKey || '',
+      ...founderRecord(),
       accessKeys: Object.fromEntries(accessKeys)
     }
     writePlaintextIdentity(payload)
@@ -240,7 +249,7 @@ export function createIdentity({
       vmkHex: opts.vmkHex || '',
       slot
     })
-    writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+    writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
     dirty = false
     for (const fn of setupListeners) {
       try {
@@ -254,12 +263,13 @@ export function createIdentity({
 
   function unlockVault(creds = {}) {
     const payload = vault.unlock(creds)
+    const nextSeed = requireVaultSeed(vault, parseOptionalSeed(payload, false))
     if (idVault) idVault.zeroize()
-    currentSeedHex = parseOptionalSeed(payload, false)
-    idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+    currentSeedHex = nextSeed
+    idVault = deriveIdentityFromSeed(currentSeedHex)
     loadAccessMap(payload.accessKeys)
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-    if (payload.mnemonic && currentSeedHex) {
+    if (payload.mnemonic) {
       try {
         saveIdentity()
         // ast-grep-ignore: js-no-empty-catch -- best-effort migration of legacy vault payload on unlock
@@ -389,6 +399,7 @@ export function createIdentity({
     const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
+    const prevFormerFounded = new Set(formerFounded)
     let settled = false
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
@@ -410,6 +421,7 @@ export function createIdentity({
             idVault = null
           }
           foundedKey = prevFounded
+          formerFounded = prevFormerFounded
           const lockedNow = vault.isLocked()
           if (lockedNow) {
             // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
@@ -483,11 +495,13 @@ export function createIdentity({
     ensureVaultPersisted,
     beginSeedSwitch,
     foundedKey: () => foundedKey,
+    formerFoundedKeys: () => [...formerFounded],
     markFounded: (key) => {
-      if (foundedKey !== key) {
-        foundedKey = key
-        dirty = true
-      }
+      if (foundedKey === key) return
+      if (foundedKey) formerFounded.add(foundedKey)
+      formerFounded.delete(key)
+      foundedKey = key
+      dirty = true
     },
     isDirty: () => dirty,
     isVaultConfigured: () => vault.isConfigured(),

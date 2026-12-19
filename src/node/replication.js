@@ -128,13 +128,13 @@ export function createReplication(ctx) {
     )
   }
 
+  // Returns whether the connection had no scope, and so is now kept to `scopeId`.
   function markStrictIfUnscoped(conn, scopeId) {
     const state = conns.get(conn)
-    if (!state || state.closed) return
-    if (state.scopes.size === 0) {
-      state.strict = true
-      state.scopes.add(scopeId)
-    }
+    if (!state || state.closed || state.scopes.size > 0) return false
+    state.strict = true
+    state.scopes.add(scopeId)
+    return true
   }
 
   function registerCore(core, scopeId) {

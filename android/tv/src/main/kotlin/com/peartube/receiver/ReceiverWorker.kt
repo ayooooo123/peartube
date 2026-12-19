@@ -767,7 +767,8 @@ class ReceiverWorker(private val appContext: Context) {
                     val bundle = appContext.assets.open("worker.bundle").use { it.readBytes() }
                     val w = Worklet(appContext)
                     val pipe = Ipc(w)
-                    w.start("/worker.bundle", bundle)
+                    // The worker opens every node as one the host never suspends (worklet/worker.js).
+                    w.start("/worker.bundle", bundle, listOf("--receiver"))
                     val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
                     scope.launch { stowPipe.exited(w.wait()) }
                     stowPipe.ready()

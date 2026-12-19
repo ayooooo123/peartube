@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { register } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -139,7 +139,7 @@ let spawnQueue = Promise.resolve()
  * Loads a fresh isolated instance of the REAL production `worklet/worker.js` module
  * over an in-process binary HRPC Duplex pipe pair.
  */
-function spawnProductionWorklet() {
+function spawnProductionWorklet({ argv = [] } = {}) {
   const next = spawnQueue.then(async () => {
     requireFirstRunHelpers()
     ensureWorkerLoader()
@@ -152,6 +152,7 @@ function spawnProductionWorklet() {
     const prevAttach = globalThis.__peartubeStowAttach
     globalThis.Bare = {
       IPC: serverStream,
+      argv,
       on() {
         return this
       },
@@ -813,5 +814,54 @@ test(
     assert.equal(existsSync(join(legacyPeerSeedDir, 'identity.json')), false)
     const extCfg = await peerSeedTv.call('external.config.get')
     assert.equal(extCfg.debrid?.[0]?.name, 'LegacyRD')
+  }
+)
+
+// The cutoff RocksDB logged when it opened the node's store: 0 copies no live blobs in automatic compactions.
+function blobGcCutoff(storageDir) {
+  const log = readFileSync(join(storageDir, 'corestore', 'db', 'LOG'), 'utf8')
+  return log.match(/blob_garbage_collection_age_cutoff: ([0-9.]+)/)?.[1]
+}
+
+test(
+  '6. Production worklet/worker.js started as the TV receiver opens its guest and linked nodes as never suspended',
+  { timeout: 45_000 },
+  async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'pt-tv-e2e-unsuspended-'))
+    const settings = { join: false, lan: false, bootstrap: [] }
+    let tv = null
+    let phone = null
+    t.after(async () => {
+      await Promise.allSettled([tv?.close(), phone?.close()])
+      rmSync(root, { recursive: true, force: true })
+    })
+
+    // As ReceiverWorker.kt starts the worklet, then starts the node before the receiver reuses it.
+    tv = await spawnProductionWorklet({ argv: ['--receiver'] })
+    const guest = await tv.call('start', {
+      trackersDir: join(root, 'tv'),
+      defaultFolder: 'channels-v2',
+      settings,
+      guest: true
+    })
+    assert.equal(blobGcCutoff(guest.storageDir), '0.000000', 'the guest TV node')
+    const linked = await tv.call('start', {
+      trackersDir: join(root, 'tv'),
+      defaultFolder: 'channels-v2',
+      settings,
+      guest: false,
+      storageDir: join(root, 'tv', 'linked')
+    })
+    assert.equal(blobGcCutoff(linked.storageDir), '0.000000', 'the linked TV node')
+
+    // A phone suspends its worklet, so its node keeps hypercore-storage's default.
+    phone = await spawnProductionWorklet()
+    const own = await phone.call('start', {
+      trackersDir: join(root, 'phone'),
+      defaultFolder: 'channels-v2',
+      settings,
+      guest: false
+    })
+    assert.equal(blobGcCutoff(own.storageDir), '0.250000', 'the phone node')
   }
 )

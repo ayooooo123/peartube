@@ -29,7 +29,10 @@ data class TileItem(
     val episode: Int? = null,
     val copies: Int = 1,
     val alts: List<Entry> = emptyList(),
-)
+) {
+    /** A track answers to its own entry key and the key of every copy merged into it. */
+    fun matches(key: String?): Boolean = key != null && (entry.key == key || alts.any { it.key == key })
+}
 
 data class LibraryTile(
     val key: String,
@@ -40,6 +43,8 @@ data class LibraryTile(
     val album: String = "",
     val releases: Int = 1,
     val keys: List<String> = emptyList(),
+    /** The keys of every release merged into this album; [key] is the first. */
+    val releaseKeys: List<String> = emptyList(),
     val items: List<TileItem> = emptyList(),
     val saved: Int = 0,
     val partial: Boolean = false,
@@ -51,6 +56,13 @@ data class LibraryTile(
     val isYoutubeOnly: Boolean get() = kind == LibraryKind.Album && items.isNotEmpty() && items.all { isYt(it.entry) }
     val monogramText: String get() = monogram(if (kind == LibraryKind.Album) album.ifBlank { title } else title)
     val year: String? get() = items.firstNotNullOfOrNull { it.entry.year }
+
+    /**
+     * The one identity rule for a tile: its key, any release merged into it, or any copy's entry key,
+     * including copies that moved into a track's alts.
+     */
+    fun matches(key: String): Boolean =
+        this.key == key || key in releaseKeys || key in keys || items.any { it.matches(key) }
 }
 
 data class ArtistGroup(
@@ -99,22 +111,61 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
-    fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key }
-    fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
+    // Keep persisted ids intact. Untagged tracks use entry keys, so a different winning
+    // copy can change the id a heart asks about without changing the song.
+    private val likeAliases by lazy {
+        buildMap<String, Set<String>> {
+            for (row in allTracks) {
+                if (row.item.alts.isEmpty()) continue
+                val id = canonicalSongId(row.name, row.artist, row.entry.key)
+                if (!id.startsWith("key:")) continue
+                val ids = row.item.alts.mapTo(mutableSetOf(id)) { "key:${it.key.trim()}" }
+                for (alias in ids) put(alias, ids)
+            }
+        }
+    }
+
+    // Each copy points to the same set. Keep stored keys intact until the catalog is available.
+    fun songIdentity(id: String): String =
+        if (id.startsWith("key:")) likeAliases[id]?.first() ?: id else id
+
+    fun distinctSongs(songs: List<SavedSongRecord>): List<SavedSongRecord> {
+        if (songs.size < 2 || songs.none { it.id.startsWith("key:") } || likeAliases.isEmpty()) return songs
+        return songs.distinctBy { songIdentity(it.id) }
+    }
+
+    fun addLikeId(ids: MutableSet<String>, id: String): Boolean {
+        if (!ids.add(id)) return false
+        if (id.startsWith("key:")) likeAliases[id]?.let(ids::addAll)
+        return true
+    }
+
+    fun likedIds(records: List<SavedSongRecord>): MutableSet<String> =
+        HashSet<String>(records.size).also { ids -> records.forEach { addLikeId(ids, it.id) } }
+
+    fun isLiked(records: List<SavedSongRecord>, id: String): Boolean {
+        val aliases = if (id.startsWith("key:")) likeAliases[id] else null
+        return records.any { it.id == id || aliases?.contains(it.id) == true }
+    }
+
+    /** The tile [key] names, whether it is the tile's key, a merged release's key or a copy's entry key. */
+    fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
+    fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
+    /** The library artist with songs under [name], if any: the one membership rule for follows. */
+    fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))
     fun albumsByArtist(artistName: String, excludeKey: String? = null): List<LibraryTile> {
-        val folded = fold(artistName)
-        if (folded.isEmpty()) return emptyList()
-        return albums.filter { fold(it.artist) == folded && it.key != excludeKey }
+        val key = libraryArtistKey(artistName)
+        return albums.filter { libraryArtistKey(it.artist) == key && (excludeKey == null || !it.matches(excludeKey)) }
     }
     fun findAlbumByMeta(title: String, artist: String = ""): LibraryTile? {
         val foldedTitle = fold(title)
         if (foldedTitle.isEmpty()) return null
-        val foldedArtist = fold(artist)
+        val artistKey = artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
         val matches = albums.filter { tile ->
             val tileTitle = fold(tile.album.ifBlank { tile.title })
             val titleMatch = tileTitle == foldedTitle
-            val artistMatch = foldedArtist.isEmpty() || fold(tile.artist) == foldedArtist
+            val artistMatch = artistKey == null || libraryArtistKey(tile.artist) == artistKey
             titleMatch && artistMatch
         }
         if (matches.isEmpty()) return null
@@ -122,8 +173,6 @@ data class LibraryCatalog(
             compareBy<LibraryTile>({ it.allSaved }, { it.saved }, { it.items.size }),
         )
     }
-    fun tileForEntry(entryKey: String): LibraryTile? =
-        tiles.firstOrNull { t -> t.keys.contains(entryKey) || t.items.any { it.entry.key == entryKey || it.alts.any { a -> a.key == entryKey } } }
 
     companion object {
         val Empty = LibraryCatalog(
@@ -201,8 +250,17 @@ fun isSaved(e: Entry): Boolean = e.local
  */
 fun isStreamableLibraryEntry(e: Entry): Boolean {
     if (e.key.isBlank()) return false
+    // A swarm we actually probed that reports no seeders and no complete local copy is genuinely
+    // unplayable: hide it and let the external/Discover fallback take over. While the swarm is still
+    // 'discovering' (or an older engine sent no field), keep the structural rule so a cold boot never
+    // flickers the library empty.
+    if (e.swarmState.equals("settled", ignoreCase = true) && e.playable == false) return false
     val isP2pSource = e.sourceKind.equals("channel", ignoreCase = true) ||
-        e.sourceKind.equals("watch", ignoreCase = true)
+        e.sourceKind.equals("watch", ignoreCase = true) ||
+        // Relay catalog entries surfaced by global search are swarm announces too; treat them like a
+        // channel so the settled/seeders rule applies. Magnet and indexer hits stay external candidates.
+        e.sourceKind.equals("peartube-library", ignoreCase = true) ||
+        e.sourceKind.equals("peartube-global", ignoreCase = true)
     if (isP2pSource && e.size <= 0L) return false
     if (e.streamUrl.isNotBlank()) return true
     if (e.sourceKind.equals("external", ignoreCase = true) ||
@@ -595,6 +653,7 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
             album = album,
             releases = parts.count { p -> !p.items.all { isYt(it.entry) } },
             keys = parts.flatMap { p -> p.items.map { it.entry.key } },
+            releaseKeys = parts.map { it.key },
             items = rows,
             saved = rows.count { isSaved(it.entry) },
             partial = rows.any { !isSaved(it.entry) && it.entry.cachedBytes > 0L },
@@ -606,8 +665,7 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
     // 6-slot per-artist hue wheel so up to six sibling albums never share a hue.
     val byArtist = LinkedHashMap<String, MutableList<Int>>()
     for (idx in merged.indices) {
-        val k = fold(merged[idx].artist)
-        byArtist.getOrPut(k) { mutableListOf() }.add(idx)
+        byArtist.getOrPut(libraryArtistKey(merged[idx].artist)) { mutableListOf() }.add(idx)
     }
     for (indices in byArtist.values) {
         val used = HashSet<Int>()
@@ -627,14 +685,28 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
     return merged
 }
 
+private const val UNKNOWN_ARTIST = "Unknown artist"
+private val unknownArtistFolded = fold(UNKNOWN_ARTIST)
+const val UNKNOWN_ARTIST_KEY = "unknown"
+
+/**
+ * The key the catalog groups an artist under; a blank artist and its display name, Unknown artist, share one.
+ * Every artist lookup or comparison by name goes through it.
+ */
+fun libraryArtistKey(name: String): String =
+    fold(name).let { if (it.isEmpty() || it == unknownArtistFolded) UNKNOWN_ARTIST_KEY else it }
+
+/** Library artist names worth searching for: every artist but the untagged group. */
+fun LibraryCatalog.namedArtists(): List<String> = artists.filter { it.key != UNKNOWN_ARTIST_KEY }.map { it.name }
+
 fun buildArtists(albums: List<LibraryTile>): List<ArtistGroup> {
     val byArtist = LinkedHashMap<String, MutableList<LibraryTile>>()
     for (album in albums) {
-        val artistKey = fold(album.artist).ifEmpty { "unknown" }
+        val artistKey = libraryArtistKey(album.artist)
         byArtist.getOrPut(artistKey) { mutableListOf() }.add(album)
     }
     return byArtist.entries.map { (key, list) ->
-        val displayName = list.firstNotNullOfOrNull { it.artist.takeIf { a -> a.isNotBlank() } } ?: "Unknown artist"
+        val displayName = list.firstNotNullOfOrNull { it.artist.takeIf { a -> a.isNotBlank() } } ?: UNKNOWN_ARTIST
         val sortedAlbums = list.sortedBy { it.album.lowercase(Locale.ROOT) }
         val tracks = sortedAlbums.flatMap { alb -> alb.items.map { TrackRow(alb, it) } }
         ArtistGroup(

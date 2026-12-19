@@ -15,6 +15,7 @@ import {
 import { isStoryboardSheetToken } from './discover-storyboard.js'
 import { withoutSubtitles } from './discover-video.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
+import { diagnosticsReport } from './diagnostics.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
 const MAX_BODY = 64 * 1024
@@ -45,6 +46,7 @@ const CORS = {
 const ownerPath = (path) =>
   path === '/v1/settings' ||
   path === '/v1/restart' ||
+  path === '/v1/diagnostics' ||
   path.startsWith('/v1/identity') ||
   path.startsWith('/v1/vault') ||
   path.startsWith('/v1/account') ||
@@ -454,6 +456,7 @@ export function createApi(state) {
       const st = node ? { ...node.status(), ...state.extraStatus?.() } : state.fallbackStatus
       return { ...st, tokenRequired: Boolean(state.apiToken), settingsOpen }
     }
+    if (req.method === 'GET' && path === '/v1/diagnostics') return diagnosticsReport(state)
     if (state.settings && (path === '/v1/settings' || path === '/v1/restart')) {
       if (req.method === 'GET' && path === '/v1/settings') return state.settings.view()
       // Changes apply before the reply: live ones in place, the rest by reopening the node in this process.

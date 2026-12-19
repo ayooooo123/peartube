@@ -203,8 +203,29 @@ internal object TrackMatchVerifier {
 
     private val TOKEN_SPLIT_RE = Regex("""[^a-z0-9]+""")
 
-    /** Unicode White_Space, the set that Rust `split_whitespace` uses. */
-    private val WHITESPACE_RE = Regex("""(?U)\s+""")
+    /**
+     * Unicode White_Space, the set that Rust `split_whitespace` uses. A char test, not a regex: Android's ICU
+     * regex rejects the `(?U)` flag and throws at class init.
+     */
+    private fun isWhiteSpace(c: Char): Boolean = when (c) {
+        in '\u0009'..'\u000D', ' ', '\u0085', '\u00A0', '\u1680', in '\u2000'..'\u200A',
+        '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+        else -> false
+    }
+
+    /** Splits on White_Space, drops empty pieces, and joins with one space. */
+    private fun collapseWhiteSpace(raw: CharSequence): String = buildString(raw.length) {
+        var gap = false
+        for (c in raw) {
+            if (isWhiteSpace(c)) {
+                gap = isNotEmpty()
+            } else {
+                if (gap) append(' ')
+                gap = false
+                append(c)
+            }
+        }
+    }
 
     /** Lowercases A-Z only, so a non-ASCII letter never becomes an ASCII token letter. */
     private fun asciiLower(raw: String): String = buildString(raw.length) {
@@ -234,7 +255,7 @@ internal object TrackMatchVerifier {
             out.append(open)
             i++
         }
-        return WHITESPACE_RE.split(out).filter { it.isNotEmpty() }.joinToString(" ")
+        return collapseWhiteSpace(out)
     }
 
     internal fun cleanTitleForQuery(rawTitle: String): String = stripEditionParens(rawTitle)

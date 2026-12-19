@@ -19,18 +19,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +69,7 @@ internal fun PhoneChapterNav(
     frameSource: ChapterFrameSource,
     apiUrl: String?,
     onSeek: (Long) -> Unit,
+    onSeeAll: () -> Unit,
 ) {
     if (chapters.size < 2) return
     // The Now card names the current chapter, else the next to start, else the last; it never claims a
@@ -80,14 +77,10 @@ internal fun PhoneChapterNav(
     val idx = shownChapterIndex(chapters, positionMs)
     val live = currentChapterIndex(chapters, positionMs)
     val mode = chapterNowMode(chapters, positionMs)
-    var sheetOpen by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("CHAPTERS", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         ChapterNowCard(chapters, idx, mode, positionMs, durationMs, frameSource, apiUrl, onSeek)
-        ChapterFilmstrip(chapters, idx, live, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = true }
-    }
-    if (sheetOpen) {
-        ChapterListSheet(chapters, idx, live, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek) { sheetOpen = false }
+        ChapterFilmstrip(chapters, idx, live, positionMs, durationMs, furthestMs, frameSource, apiUrl, onSeek, onSeeAll)
     }
 }
 
@@ -209,82 +202,73 @@ private fun ChapterFilmstrip(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChapterListSheet(
+internal fun ChapterList(
     chapters: List<Chapter>,
-    idx: Int,
-    live: Int,
     positionMs: Long,
     durationMs: Long?,
     furthestMs: Long,
     frameSource: ChapterFrameSource,
     apiUrl: String?,
     onSeek: (Long) -> Unit,
-    onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    if (chapters.size < 2) return
+    val idx = shownChapterIndex(chapters, positionMs)
+    val live = currentChapterIndex(chapters, positionMs)
     var watchedLead = 0
     while (watchedLead < idx && isChapterWatched(chapters[watchedLead], furthestMs, durationMs)) watchedLead++
     var unfolded by remember { mutableStateOf(false) }
     val fold = watchedLead >= 2 && !unfolded
     val longest = chapters.maxOf { chapterEndMs(it, durationMs) - it.startMs }.coerceAtLeast(1L)
     val total = durationMs ?: chapterEndMs(chapters.last(), null)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = OverlayPanelBg) {
-        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Text(
+                "${chapters.size} chapters · ${lengthWords(total)} · ${clock((total - positionMs).coerceAtLeast(0L))} left",
+                color = Dim,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+        }
+        if (fold) {
             item {
-                Column(Modifier.padding(bottom = 4.dp)) {
-                    Text("Chapters", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        "${chapters.size} chapters · ${lengthWords(total)} · ${clock((total - positionMs).coerceAtLeast(0L))} left",
-                        color = Dim,
-                        fontSize = 12.sp,
-                    )
-                }
-            }
-            if (fold) {
-                item {
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = 0.05f)).padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Chapters 1–$watchedLead watched", color = Dim, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { unfolded = true }) { Text("Show", color = Ink) }
-                    }
-                }
-            }
-            itemsIndexed(chapters) { i, ch ->
-                if (fold && i < watchedLead) return@itemsIndexed
-                val current = i == live
-                val watched = !current && isChapterWatched(ch, furthestMs, durationMs)
-                val len = chapterEndMs(ch, durationMs) - ch.startMs
                 Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (current) Brand.copy(alpha = 0.16f) else Color.Transparent)
-                        .clickable {
-                            onSeek(ch.startMs)
-                            onDismiss()
-                        }
-                        .padding(6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = 0.05f)).padding(horizontal = 12.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ChapterFrameTile(ch, i, frameSource.frameFor(ch, durationMs), apiUrl, watched, Modifier.width(96.dp))
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        ChapterTitle(ch, i, dim = watched)
-                        Text(
-                            if (current) "Playing · ${leftLabel(ch, positionMs, durationMs)}" else "${clock(ch.startMs)} · ${clock(len)}",
-                            color = if (current) Ink else Dim,
-                            fontSize = 11.sp,
-                        )
-                        Box(Modifier.fillMaxWidth(len.toFloat() / longest).height(3.dp).clip(RoundedCornerShape(2.dp)).background(if (current) Brand else Line))
-                    }
+                    Text("Chapters 1–$watchedLead watched", color = Dim, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { unfolded = true }) { Text("Show", color = Ink) }
                 }
             }
-            item { Box(Modifier.height(24.dp)) }
         }
+        itemsIndexed(chapters) { i, ch ->
+            if (fold && i < watchedLead) return@itemsIndexed
+            val current = i == live
+            val watched = !current && isChapterWatched(ch, furthestMs, durationMs)
+            val len = chapterEndMs(ch, durationMs) - ch.startMs
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (current) Brand.copy(alpha = 0.16f) else Color.Transparent)
+                    .clickable { onSeek(ch.startMs) }
+                    .padding(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ChapterFrameTile(ch, i, frameSource.frameFor(ch, durationMs), apiUrl, watched, Modifier.width(96.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    ChapterTitle(ch, i, dim = watched)
+                    Text(
+                        if (current) "Playing · ${leftLabel(ch, positionMs, durationMs)}" else "${clock(ch.startMs)} · ${clock(len)}",
+                        color = if (current) Ink else Dim,
+                        fontSize = 11.sp,
+                    )
+                    Box(Modifier.fillMaxWidth(len.toFloat() / longest).height(3.dp).clip(RoundedCornerShape(2.dp)).background(if (current) Brand else Line))
+                }
+            }
+        }
+        item { Box(Modifier.height(24.dp)) }
     }
 }
 

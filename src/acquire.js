@@ -65,10 +65,7 @@ export function createAcquirer(
   }
   let jobs = []
   try {
-    jobs = readJsonState(file, {
-      onMissing: () => [],
-      validate: validateJobList
-    })
+    jobs = readJsonState(file, { onMissing: () => [], validate: validateJobList })
   } catch (err) {
     logger.error('acquire jobs load failed:', err?.message || err)
   }
@@ -136,13 +133,15 @@ export function createAcquirer(
     onDone?.(publicJob(job), job.announce)
   }
 
-  // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run.
+  // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run. A
+  // repair (repairUnannounced) has no run, so its write is always finished here.
   const announce = joinedWrites(
     (op) => node.append(op, UNADMITTED_WAIT),
     announceTimeout,
     (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
-      if (!job || closed || running.has(job) || job.status !== 'announcing') return
+      if (!job || closed || running.has(job)) return
+      if (job.status !== 'announcing' && (job.status !== 'done' || job.announcedVerified)) return
       markAnnounced(job)
       safeSave('late announce')
     }
@@ -170,6 +169,7 @@ export function createAcquirer(
       // An announce that failed keeps its reason on show until a retry lands.
       if (!job.announce) job.error = null
       save()
+      logger.event('info', 'acquire', 'job started', { jobId: job.jobId, status: job.status })
       if (!job.announce && job.existing) {
         const op = await copyExisting(job, controller)
         if (closed) throw new Error('Closed')
@@ -310,7 +310,9 @@ export function createAcquirer(
         save()
       }
       await announce(job.jobId, job.announce)
-      markAnnounced(job)
+      // Cancelled while its write ran: the job left the list, and a late landing must not bring it back.
+      if (job.status !== 'removed') markAnnounced(job)
+      logger.event('info', 'acquire', 'job done', { jobId: job.jobId, status: job.status })
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
       job.error = err.message
@@ -327,6 +329,9 @@ export function createAcquirer(
         // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
         if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
       }
+      const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
+      const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }
+      logger.event(level, 'acquire', 'job failed', { jobId: job.jobId, ...failure })
       // A job that will never run again must not leave a half-written core sitting on the array, nor a copy kept.
       if (job.status === 'cancelled' || (job.status === 'failed' && !job.source)) {
         if (job.store) node.dropStore?.(job.store)?.catch?.(() => {})
@@ -403,15 +408,8 @@ export function createAcquirer(
           ? job.announce.size || 0
           : await node.heldBytes?.(job.announce).catch(() => 0)
         if (!(held >= (job.announce.size || 0))) continue
-        try {
-          await node.append(job.announce, UNADMITTED_WAIT)
-          job.announcedVerified = true
-          save()
-          onDone?.(publicJob(job), job.announce)
-        } catch {
-          // Retry on next unlock/kick if vault is locked or channel not yet writable.
-          continue
-        }
+        // Joins a write still pending from an earlier pass; a failure is retried on the next unlock or kick.
+        await announce(job.jobId, job.announce).catch(() => {})
       }
     } finally {
       repairing = false
@@ -475,11 +473,16 @@ export function createAcquirer(
     const nextJobs = [...jobs, job]
     save(nextJobs)
     jobs = nextJobs
+    logger.event('info', 'acquire', 'job queued', { jobId: job.jobId, plugin })
     next()
     return publicJob(job)
   }
 
-  // Cancels a queued or running job; a finished, failed or cancelled one is dismissed from the list.
+  // Cancels a queued or running job; a finished, failed, cancelled or announcing one is dismissed from the list.
+  // An announcing job gives up its slot at once and keeps its finished file: its write may be held by Autobee and
+  // land later, and the library then refers to that core (its Remove reclaims it).
+  // shortcut: a file whose write never lands stays on disk unreferenced; add a sweep of owned cores no entry names
+  // if such orphans add up.
   function cancel(jobId) {
     const job = jobs.find((j) => j.jobId === jobId)
     if (!job) return null
@@ -503,30 +506,28 @@ export function createAcquirer(
       }
       controller?.abort()
       if (!controller) drop()
-    } else if (job.status !== 'announcing') {
+      logger.event('info', 'acquire', 'job cancelled', { jobId, was: prevStatus })
+    } else {
       const nextJobs = jobs.filter((j) => j !== job)
       save(nextJobs)
       jobs = nextJobs
       job.status = 'removed'
       drop()
+      if (running.delete(job) && !node.closing && !closed) next()
     }
     return publicJob(job)
   }
 
+  // Repoints the job objects themselves: `running`, a run and a pending write keep referring to them.
   function repointBlob(oldTag, target) {
-    let updated = 0
-    const nextJobs = jobs.map((job) => {
-      if (job.announce && `${job.announce.blobs}:${job.announce.blob?.blockOffset}` === oldTag) {
-        updated++
-        return { ...job, announce: { ...job.announce, blobs: target.blobs, blob: target.blob } }
-      }
-      return job
-    })
-    if (updated > 0) {
-      save(nextJobs)
-      jobs = nextJobs
-    }
-    return updated
+    const hit = (job) =>
+      job.announce && `${job.announce.blobs}:${job.announce.blob?.blockOffset}` === oldTag
+    const moved = (job) => ({ ...job.announce, blobs: target.blobs, blob: target.blob })
+    const matches = jobs.filter(hit)
+    if (matches.length === 0) return 0
+    save(jobs.map((job) => (hit(job) ? { ...job, announce: moved(job) } : job)))
+    for (const job of matches) job.announce = moved(job)
+    return matches.length
   }
 
   next()

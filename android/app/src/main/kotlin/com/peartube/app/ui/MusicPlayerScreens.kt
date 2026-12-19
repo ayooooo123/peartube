@@ -1,5 +1,6 @@
 package com.peartube.app.ui
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -42,11 +42,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -71,14 +72,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -87,14 +87,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,19 +108,19 @@ import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
+import com.peartube.app.MusicState
 import com.peartube.app.RepeatMode
 import com.peartube.app.StreamSaveState
 import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
-import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.isDownloading
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
 import com.peartube.app.isSc
 import com.peartube.app.isYt
-import com.peartube.app.plural
 import com.peartube.app.resolveStreamSaveState
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
@@ -130,10 +131,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class MusicSheetTab {
-    NowPlaying,
-    UpNext,
-}
+private enum class MusicPanel { UpNext, Song, Details, Lyrics }
 
 internal enum class ArtworkSwipeOutcome {
     None,
@@ -310,9 +308,9 @@ fun MiniPlayerDock(
     val savedKeys by model.streamingSavedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack ?: return
-    val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs) {
+    val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs, catalog) {
         val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-        id.isNotBlank() && likedSongs.any { it.id == id }
+        id.isNotBlank() && catalog.isLiked(likedSongs, id)
     }
     val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
         resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
@@ -582,12 +580,7 @@ fun MiniPlayerDock(
 
 private val SheetTopRoundedShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
 
-/**
- * Flagship Apple Music / VisionOS-grade obsidian glass music player sheet with 120fps
- * coordinate-stable swipe-down dismiss over the live browsing UI, segmented Now Playing | Up Next
- * switcher, editorial typography, audio quality badge, and pearl controls.
- */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MusicPlayerFullScreen(
     model: AppModel,
@@ -595,6 +588,7 @@ fun MusicPlayerFullScreen(
     onOpenArtist: (String) -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenFractionChanged: (Float) -> Unit = {},
+    lyricsByTrackKey: Map<String, String> = emptyMap(),
 ) {
     val state by model.musicState.collectAsState()
     val catalog by model.catalog.collectAsState()
@@ -604,16 +598,19 @@ fun MusicPlayerFullScreen(
     val savedKeys by model.streamingSavedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack
-    val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs) {
+    val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs, catalog) {
         if (track == null) false
         else {
             val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
-            id.isNotBlank() && likedSongs.any { it.id == id }
+            id.isNotBlank() && catalog.isLiked(likedSongs, id)
         }
     }
-    var scrub by remember { mutableStateOf<Float?>(null) }
-    var activeTab by remember { mutableStateOf(MusicSheetTab.NowPlaying) }
-    var showTrackInfo by remember { mutableStateOf(false) }
+    var scrub by remember(track?.key) { mutableStateOf<Float?>(null) }
+    var panel by remember { mutableStateOf<MusicPanel?>(null) }
+    val lyrics = track?.let { lyricsByTrackKey[it.key] }?.takeIf { it.isNotBlank() }
+    LaunchedEffect(track?.key, lyrics) {
+        if (panel != MusicPanel.UpNext || track == null) panel = null
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val fullHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -658,7 +655,7 @@ fun MusicPlayerFullScreen(
             }
         }
 
-        fun animateDismiss(velocityY: Float = 0f, afterDismiss: (() -> Unit)? = null) {
+        fun animateDismiss(velocityY: Float = 0f) {
             if (dismissing) return
             dismissing = true
             sheetAnimJob?.cancel()
@@ -676,7 +673,6 @@ fun MusicPlayerFullScreen(
                     setSheetOffset(value)
                 }
                 latestOnOpenFractionChanged(0f)
-                afterDismiss?.invoke()
                 latestOnClose()
             }
         }
@@ -834,7 +830,6 @@ fun MusicPlayerFullScreen(
 
             val durationMs = state.durationMs ?: 0L
             val shownPos = scrub?.toLong() ?: state.positionMs
-            val ordered = state.orderedTracks
             val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
                 resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
             }
@@ -869,8 +864,23 @@ fun MusicPlayerFullScreen(
                 animationSpec = tween(260),
                 label = "artworkScale",
             )
-            val glowHue = ((track.hue % 360) + 360) % 360
-            val topGlow = Color.hsl(glowHue.toFloat(), 0.56f, 0.24f, alpha = 0.34f)
+            fun openArtist() {
+                onClose()
+                if (track.isExternalStream) model.openExternalArtist(name = track.artist)
+                else onOpenArtist(libraryArtistKey(track.artist))
+            }
+
+            fun openAlbum() {
+                onClose()
+                if (track.isExternalStream || track.albumKey.isBlank()) {
+                    model.openExternalAlbum(
+                        browseId = track.albumBrowseId,
+                        title = track.album.ifBlank { track.title },
+                        artist = track.artist,
+                        artUrl = track.artUrl,
+                    )
+                } else onOpenAlbum(track.albumKey)
+            }
 
             Box(
                 modifier = Modifier
@@ -883,97 +893,37 @@ fun MusicPlayerFullScreen(
                     }
                     .background(Bg),
             ) {
-                // Subtle ambient obsidian gradient tinted by the active sleeve hue
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to topGlow,
-                                0.42f to Bg,
-                                1.0f to Bg,
-                            ),
-                        ),
-                )
-
+                // On short screens or with large text, scroll rather than clipping the controls.
+                val stageSize = (this@BoxWithConstraints.maxHeight - 410.dp).coerceIn(160.dp, 460.dp)
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
-                        .navigationBarsPadding(),
-                ) {
-                    // Grabber handle + header
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp, bottom = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 36.dp, height = 4.dp)
-                                .clip(PillShape)
-                                .background(GlassBorder),
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CinemaIcon(MinimizeIcon, "Close player", Ink, onClick = { animateDismiss() })
-                    Box(
-                        modifier = Modifier.weight(1f),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(20.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            PlayerTabPill(
-                                label = "Now Playing",
-                                selected = activeTab == MusicSheetTab.NowPlaying,
-                                onClick = { activeTab = MusicSheetTab.NowPlaying },
-                            )
-                            PlayerTabPill(
-                                label = "Up Next (${ordered.size})",
-                                selected = activeTab == MusicSheetTab.UpNext,
-                                onClick = { activeTab = MusicSheetTab.UpNext },
-                            )
-                        }
-                    }
-                    CinemaIcon(
-                        icon = InfoIcon,
-                        description = "Track info",
-                        tint = if (showTrackInfo) Ink else Dim,
-                        onClick = { showTrackInfo = true },
-                    )
-                }
-            }
-
-            if (activeTab == MusicSheetTab.NowPlaying) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp)
-                        .padding(top = 4.dp, bottom = 10.dp),
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        // Law 2 & Wave 1 #1: Locked square stage so transport controls never jump between
-                        // 1:1 album sleeves and 16:9 video frames; opticalFrame hugs only the artwork rect.
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        CinemaIcon(MinimizeIcon, "Close player", Ink) { animateDismiss() }
+                        val source = state.sourceLabel.ifBlank { track.album }
+                        Text(
+                            text = if (source.isBlank()) "Now playing" else "Playing from $source",
+                            modifier = Modifier.weight(1f),
+                            color = Dim,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        CinemaIcon(MoreVertIcon, "More for ${track.title}", Ink) { panel = MusicPanel.Song }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    // A locked square keeps transport in place between sleeves and widescreen artwork.
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Box(
                             modifier = Modifier
-                                .sizeIn(maxWidth = 312.dp, maxHeight = 312.dp)
+                                .sizeIn(maxWidth = stageSize, maxHeight = stageSize)
                                 .aspectRatio(1f, matchHeightConstraintsFirst = true)
                                 .semantics { contentDescription = "Artwork stage" }
                                 .testTag("player.artwork_stage"),
@@ -1044,10 +994,11 @@ fun MusicPlayerFullScreen(
                                         translationX = artworkDragPx.floatValue * 0.45f
                                     }
                                     .combinedClickable(
-                                        onClick = {},
+                                        onClick = { panel = MusicPanel.Song },
+                                        onLongClickLabel = "Song menu",
                                         onLongClick = {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            showTrackInfo = true
+                                            panel = MusicPanel.Song
                                         },
                                     ),
                                 contentAlignment = Alignment.Center,
@@ -1069,255 +1020,35 @@ fun MusicPlayerFullScreen(
                         )
                     }
 
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Spacer(Modifier.width(44.dp))
-                            Text(
-                                text = track.title,
-                                color = Ink,
-                                fontSize = 20.sp,
-                                lineHeight = 24.sp,
-                                fontFamily = FontFamily.SansSerif,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.5).sp,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            LikeSongButton(
-                                liked = trackLiked,
-                                onToggle = { model.toggleLikeTrack(track) },
-                                touchSize = 44.dp,
-                                iconSize = 22.dp,
-                            )
-                        }
+                    Text(
+                        text = track.title,
+                        modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+                        color = Ink,
+                        fontSize = 24.sp,
+                        lineHeight = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.5).sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val ripeness = if (track.isExternalStream) null else musicRipeness(track.entry)
+                    Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (track.artist.isNotBlank()) {
                             Text(
                                 text = track.artist,
                                 color = BrandHover,
-                                fontSize = 14.sp,
-                                lineHeight = 18.sp,
-                                fontWeight = FontWeight.Medium,
-                                textAlign = TextAlign.Center,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onClose()
-                                        if (track.isExternalStream) {
-                                            model.openExternalArtist(name = track.artist)
-                                        } else {
-                                            onOpenArtist(fold(track.artist))
-                                        }
-                                    },
+                                modifier = Modifier.weight(1f, fill = false).clickable(onClick = ::openArtist).padding(vertical = 10.dp),
                             )
                         }
-                        if (track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
-                            val albumLabel = track.album.ifBlank { track.title }
-                            Text(
-                                text = albumLabel,
-                                color = Dim,
-                                fontSize = 12.5.sp,
-                                lineHeight = 16.sp,
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onClose()
-                                        if (track.isExternalStream || track.albumKey.isBlank()) {
-                                            model.openExternalAlbum(
-                                                browseId = track.albumBrowseId,
-                                                title = albumLabel,
-                                                artist = track.artist,
-                                                artUrl = track.artUrl,
-                                            )
-                                        } else {
-                                            onOpenAlbum(track.albumKey)
-                                        }
-                                    },
-                            )
-                        }
-
-                        // Quiet inline source status + Save to Library + Copy link actions
-                        val copyLink = track.copyableSourceLink()
-                        if (track.isExternalStream || copyLink != null) {
-                            val copyMusicText = rememberCopyText()
-                            FlowRow(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                itemVerticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (track.isExternalStream) {
-                                    if (saveState == StreamSaveState.Saved) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = CheckIcon,
-                                                contentDescription = null,
-                                                tint = Accent,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Text(
-                                                text = "Saved in library",
-                                                color = Accent,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    } else {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(BrandHover),
-                                            )
-                                            Text(
-                                                text = track.externalStreamSource.orEmpty().ifBlank { "Streaming" },
-                                                color = Dim,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        if (saveState == StreamSaveState.Saving) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(13.dp),
-                                                    color = Pearl,
-                                                    strokeWidth = 1.8.dp,
-                                                )
-                                                Text(
-                                                    text = "Saving…",
-                                                    color = Ink,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                )
-                                            }
-                                        } else {
-                                            Row(
-                                                modifier = Modifier
-                                                    .heightIn(min = 32.dp)
-                                                    .clip(PillShape)
-                                                    .background(CardElevated)
-                                                    .clickable { model.saveStreamingTrackToLibrary(track) }
-                                                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                            ) {
-                                                Icon(
-                                                    imageVector = AddIcon,
-                                                    contentDescription = null,
-                                                    tint = Pearl,
-                                                    modifier = Modifier.size(14.dp),
-                                                )
-                                                Text(
-                                                    text = "Save to Library",
-                                                    color = Pearl,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                if (copyLink != null) {
-                                    if (TrackItem.isOpenableSourceLink(copyLink)) {
-                                        val uriHandler = LocalUriHandler.current
-                                        Row(
-                                            modifier = Modifier
-                                                .heightIn(min = 32.dp)
-                                                .clip(PillShape)
-                                                .background(CardElevated)
-                                                .clickable {
-                                                    runCatching { uriHandler.openUri(copyLink) }.onFailure {
-                                                        copyMusicText(copyLink)
-                                                        model.notice.value = "Stream link copied"
-                                                    }
-                                                }
-                                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = LinkIcon,
-                                                contentDescription = "Open stream source",
-                                                tint = Ink,
-                                                modifier = Modifier.size(13.dp),
-                                            )
-                                            Text(
-                                                text = "Open source",
-                                                color = Ink,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier
-                                            .heightIn(min = 32.dp)
-                                            .clip(PillShape)
-                                            .background(CardElevated)
-                                            .clickable {
-                                                copyMusicText(copyLink)
-                                                model.notice.value = "Stream link copied"
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = CopyIcon,
-                                            contentDescription = "Copy stream link",
-                                            tint = Ink,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                        Text(
-                                            text = "Copy link",
-                                            color = Ink,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
+                        if (ripeness != null) {
+                            if (track.artist.isNotBlank()) Text(" · ", color = Dim)
+                            RipenessLabel(ripeness, color = Ink, fontSize = 14.sp)
                         }
                     }
-
                     state.error?.let { err ->
                         Text(
                             text = err,
@@ -1402,28 +1133,15 @@ fun MusicPlayerFullScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    // Balanced transport controls with 58dp circular Pearl Play/Pause
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(26.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CinemaIcon(
-                            icon = ShuffleIcon,
-                            description = "Shuffle",
-                            tint = if (state.shuffle) Brand else Dim,
-                            onClick = { model.music.toggleShuffle() },
-                        )
-                        CinemaIcon(
-                            icon = SkipPreviousIcon,
-                            description = "Previous",
-                            tint = Ink,
-                            onClick = { model.music.previous() },
-                        )
+                        CompactCinemaIcon(SkipPreviousIcon, "Previous", Ink, 44.dp, 28.dp) { model.music.previous() }
                         Box(
                             modifier = Modifier
-                                .size(58.dp)
-                                .shadow(12.dp, CircleShape)
+                                .size(72.dp)
                                 .clip(CircleShape)
                                 .background(Pearl)
                                 .clickable { model.music.togglePlayPause() },
@@ -1431,599 +1149,314 @@ fun MusicPlayerFullScreen(
                         ) {
                             if (state.buffering && state.playing) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(24.dp),
+                                    modifier = Modifier.size(44.dp),
                                     color = PearlInk,
                                     strokeWidth = 2.5.dp,
                                 )
-                            } else {
-                                Icon(
-                                    imageVector = if (state.playing) PauseIcon else PlayIcon,
-                                    contentDescription = if (state.playing) "Pause" else "Play",
-                                    tint = PearlInk,
-                                    modifier = Modifier.size(28.dp),
-                                )
                             }
+                            Icon(
+                                imageVector = if (state.playing) PauseIcon else PlayIcon,
+                                contentDescription = if (state.playing) "Pause" else "Play",
+                                tint = PearlInk,
+                                modifier = Modifier.size(28.dp),
+                            )
                         }
-                        CinemaIcon(
-                            icon = SkipNextIcon,
-                            description = "Next",
-                            tint = Ink,
-                            onClick = { model.music.next() },
-                        )
-                        CinemaIcon(
-                            icon = if (state.repeat == RepeatMode.One) RepeatOneIcon else RepeatIcon,
-                            description = "Repeat",
-                            tint = if (state.repeat == RepeatMode.Off) Dim else Brand,
-                            onClick = { model.music.cycleRepeat() },
-                        )
+                        CompactCinemaIcon(SkipNextIcon, "Next", Ink, 44.dp, 28.dp) { model.music.next() }
                     }
-
-                    // Bare monochrome thumb-zone utility row (Not for me [Global Radio], Autoplay, Queue, Cast, Stop)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (state.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { model.dislikeCurrentRadioTrack() }
-                                    .padding(vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = CloseIcon,
-                                    contentDescription = "Not for me",
-                                    tint = Dim,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                                Text(
-                                    text = "Not for me",
-                                    color = Dim,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                )
-                            }
+                        CinemaIcon(CastIcon, "Cast to TV", Ink) { model.openCastSheetForMusic() }
+                        LikeSongButton(liked = trackLiked, onToggle = { model.toggleLikeTrack(track) }, unlikedTint = Ink)
+                        if (lyrics != null) {
+                            CinemaIcon(SubtitlesIcon, "Lyrics", Ink) { panel = MusicPanel.Lyrics }
                         }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { model.music.toggleAutoplay() }
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = InfinityIcon,
-                                contentDescription = "Toggle Autoplay",
-                                tint = if (state.autoplay) BrandHover else Dim,
-                                modifier = Modifier.size(19.dp),
-                            )
-                            Text(
-                                text = "Autoplay",
-                                color = if (state.autoplay) BrandHover else Dim,
-                                fontSize = 11.sp,
-                                fontWeight = if (state.autoplay) FontWeight.SemiBold else FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { activeTab = MusicSheetTab.UpNext }
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(QueueMusicIcon, "Up Next queue", tint = Ink, modifier = Modifier.size(19.dp))
-                            Text(
-                                text = if (ordered.size > 1) "Queue · ${ordered.size}" else "Queue",
-                                color = Ink,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                            )
-                        }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { model.openCastSheetForMusic() }
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(CastIcon, "Cast to TV", tint = Ink, modifier = Modifier.size(19.dp))
-                            Text("Cast", color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    animateDismiss { model.music.stopMusic() }
-                                }
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(CloseIcon, "Stop playback", tint = Dim, modifier = Modifier.size(19.dp))
-                            Text("Stop", color = Dim, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        }
+                        CinemaIcon(QueueMusicIcon, "Up next", Ink) { panel = MusicPanel.UpNext }
                     }
                 }
-            } else {
-                // Full-height Up Next tab with RiPlay-style infinite Autoplay header
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Up Next · ${plural(ordered.size, "track", "tracks")}",
-                            color = Ink,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val queueSub = when {
-                            state.autoplayLoading -> "Finding similar tracks…"
-                            state.autoplay -> "Infinite radio on"
-                            state.sourceLabel.isNotBlank() -> "Playing from ${state.sourceLabel}"
-                            else -> "Autoplay off"
-                        }
-                        Text(
-                            text = queueSub,
-                            color = if (state.autoplay) BrandHover else Dim,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier
-                            .height(32.dp)
-                            .clip(PillShape)
-                            .background(if (state.autoplay) Pearl else CardElevated)
-                            .clickable { model.music.toggleAutoplay() }
-                            .padding(horizontal = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        if (state.autoplayLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(12.dp),
-                                color = if (state.autoplay) PearlInk else BrandHover,
-                                strokeWidth = 1.6.dp,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = InfinityIcon,
-                                contentDescription = "Autoplay",
-                                tint = if (state.autoplay) PearlInk else Dim,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        Text(
-                            text = if (state.autoplay) "On" else "Off",
-                            color = if (state.autoplay) PearlInk else Dim,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                    if (state.upNextCount > 0) {
-                        TextButton(onClick = { model.music.clearUpNext() }) {
-                            Text("Clear", color = Dim, fontSize = 13.sp)
-                        }
-                    }
-                }
-                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
+            }
 
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    itemsIndexed(ordered, key = { orderIdx, item -> "$orderIdx-${item.key}" }) { orderIdx, item ->
-                        val isPast = orderIdx < state.index
-                        val isCurrent = orderIdx == state.index
-                        val rowShape = RoundedCornerShape(14.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(rowShape)
-                                .background(if (isCurrent) Brand.copy(alpha = 0.14f) else Color.Transparent)
-                                .clickable { model.music.jumpTo(orderIdx) }
-                                .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                AlbumSleeve(
-                                    hue = item.hue,
-                                    seed = item.seed,
-                                    monogramText = item.monogramText,
-                                    artist = item.artist,
-                                    albumName = item.album.ifBlank { item.title },
-                                    artUrl = item.artUrl.takeIf { it.isNotBlank() },
-                                    cornerRadius = 8.dp,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.size(40.dp),
-                                )
-                                if (isCurrent) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(Bg.copy(alpha = 0.55f)),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = if (state.playing) PauseIcon else PlayIcon,
-                                            contentDescription = "Now playing",
-                                            tint = Pearl,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                }
+            val active = panel ?: return@Box
+            MusicPlayerSheet(onDismiss = { panel = null }) {
+                if (active == MusicPanel.UpNext) {
+                    UpNextSheet(model, state, onMinimize = {
+                        panel = null
+                        animateDismiss()
+                    })
+                } else {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        SongHeader(track)
+                        when (active) {
+                            MusicPanel.Details -> SongDetails(track, audioDetails)
+                            MusicPanel.Lyrics -> if (lyrics != null) {
+                                Text(lyrics, color = Ink, fontSize = 20.sp, lineHeight = 30.sp)
                             }
-                            Spacer(Modifier.width(12.dp))
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    text = item.title,
-                                    color = when {
-                                        isCurrent -> BrandHover
-                                        isPast -> Dim.copy(alpha = 0.65f)
-                                        else -> Ink
-                                    },
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val sub = listOfNotNull(
-                                    item.artist.takeIf { it.isNotBlank() },
-                                    item.album.takeIf { it.isNotBlank() },
-                                    if (isCurrent) durationMs.takeIf { it > 0L }?.let { clock(it) }
-                                    else item.entry.size.takeIf { it > 0L }?.let { formatBytes(it) },
-                                ).joinToString(" · ")
-                                if (sub.isNotEmpty()) {
-                                    Text(
-                                        text = sub,
-                                        color = if (isPast) Dim.copy(alpha = 0.5f) else Dim,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                            if (orderIdx > state.index) {
-                                IconButton(
-                                    onClick = { model.music.removeFromQueue(orderIdx) },
-                                    modifier = Modifier.size(40.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = CloseIcon,
-                                        contentDescription = "Remove from Up Next",
-                                        tint = Dim,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
+                            else -> SongMenu(
+                                model, track, audioDetails, saveState,
+                                isRadio = state.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL,
+                                onDismiss = { panel = null },
+                                onDetails = { panel = MusicPanel.Details },
+                                onOpenArtist = ::openArtist,
+                                onOpenAlbum = ::openAlbum,
+                                onClose = onClose,
+                            )
                         }
-                    }
-                }
-
-                // Thumb-zone footer on Up Next so switching back to Now Playing or minimizing never requires top reach
-                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 40.dp)
-                            .clip(PillShape)
-                            .background(CardBg)
-                            .clickable { activeTab = MusicSheetTab.NowPlaying }
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    ) {
-                        Icon(MusicNoteIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                        Text("Now Playing", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 40.dp)
-                            .clip(PillShape)
-                            .background(CardBg)
-                            .clickable { animateDismiss() }
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    ) {
-                        Icon(MinimizeIcon, null, tint = Dim, modifier = Modifier.size(16.dp))
-                        Text("Minimize", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
-    }
-
-    if (showTrackInfo) {
-        TrackInfoSheet(
-            track = track,
-            details = audioDetails,
-            saveState = saveState,
-            onDismiss = { showTrackInfo = false },
-            onStartRadio = {
-                showTrackInfo = false
-                model.startSongRadio(track)
-            },
-            onSaveToLibrary = {
-                showTrackInfo = false
-                model.saveStreamingTrackToLibrary(track)
-            },
-            onOpenAlbum = {
-                showTrackInfo = false
-                onClose()
-                if (track.isExternalStream || track.albumKey.isBlank()) {
-                    model.openExternalAlbum(
-                        browseId = track.albumBrowseId,
-                        title = track.album.ifBlank { track.title },
-                        artist = track.artist,
-                        artUrl = track.artUrl,
-                    )
-                } else {
-                    onOpenAlbum(track.albumKey)
-                }
-            },
-            onOpenArtist = {
-                showTrackInfo = false
-                onClose()
-                if (track.isExternalStream) {
-                    model.openExternalArtist(name = track.artist)
-                } else {
-                    onOpenArtist(fold(track.artist))
-                }
-            },
-            onFindLossless = {
-                showTrackInfo = false
-                onClose()
-                val query = listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" ")
-                model.openSoulseekSearch(query)
-            },
-        )
-    }
-    }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TrackInfoSheet(
-    track: TrackItem,
-    details: TrackAudioDetails,
-    saveState: StreamSaveState,
-    onDismiss: () -> Unit,
-    onStartRadio: () -> Unit,
-    onSaveToLibrary: () -> Unit,
-    onOpenAlbum: () -> Unit,
-    onOpenArtist: () -> Unit,
-    onFindLossless: () -> Unit,
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+private fun MusicPlayerSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = CardBg,
-        contentColor = Ink,
-        dragHandle = {
-            Box(
-                modifier = Modifier
-                    .padding(top = 12.dp, bottom = 8.dp)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(PillShape)
-                    .background(GlassBorder),
-            )
-        },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Color.Transparent,
+        scrimColor = Bg.copy(alpha = 0.65f),
+        dragHandle = null,
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(bottom = 10.dp)
+                .clip(RoundedCornerShape(26.dp)).background(CardElevated)
+                .padding(horizontal = 18.dp).padding(bottom = 16.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Box(
+                Modifier.align(Alignment.CenterHorizontally).clickable(onClick = onDismiss)
+                    .semantics { contentDescription = "Close sheet" }.padding(horizontal = 24.dp, vertical = 10.dp),
             ) {
-                AlbumSleeve(
-                    hue = track.hue,
-                    seed = track.seed,
-                    monogramText = track.monogramText,
-                    artist = track.artist,
-                    albumName = track.album.ifBlank { track.title },
-                    artUrl = track.artUrl.takeIf { it.isNotBlank() },
-                    cornerRadius = 10.dp,
-                    fontSize = 18.sp,
-                    modifier = Modifier.size(52.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = track.title,
-                        color = Ink,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val subtitle = listOfNotNull(
-                        track.artist.takeIf { it.isNotBlank() },
-                        track.album.takeIf { it.isNotBlank() && !it.equals(track.title, ignoreCase = true) },
-                    ).joinToString(" · ")
-                    if (subtitle.isNotEmpty()) {
-                        Text(
-                            text = subtitle,
-                            color = Dim,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                Box(Modifier.size(40.dp, 5.dp).clip(PillShape).background(GlassBorder))
             }
+            content()
+        }
+    }
+}
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .cardSurface(RoundedCornerShape(16.dp))
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TrackInfoRow(
-                    label = "Format",
-                    value = details.formatLabel,
-                    valueColor = if (details.isLossless) Accent else Ink,
-                )
-                details.outputLabel?.let { out ->
-                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
-                    TrackInfoRow(label = "Output", value = out)
+@Composable
+private fun UpNextSheet(model: AppModel, state: MusicState, onMinimize: () -> Unit) {
+    val ordered = remember(state.queue, state.order) { state.orderedTracks }
+    LazyColumn(Modifier.fillMaxWidth()) {
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("UP NEXT", color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                Spacer(Modifier.weight(1f))
+                if (state.upNextCount > 0) {
+                    TextButton(onClick = { model.music.clearUpNext() }) { Text("Clear", color = Ink) }
                 }
-                HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
-                TrackInfoRow(label = "Source", value = details.sourceLabel)
-                val sheetSourceLink = track.copyableSourceLink()
-                if (sheetSourceLink != null) {
-                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
-                    TrackInfoRow(
-                        label = "Source link",
-                        value = sheetSourceLink,
-                        valueColor = Accent,
-                    )
-                }
-                details.durationLabel?.let { dur ->
-                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
-                    TrackInfoRow(label = "Duration", value = dur)
-                }
-                details.sizeLabel?.let { size ->
-                    HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
-                    TrackInfoRow(label = "File size", value = size)
-                }
+                CinemaIcon(MinimizeIcon, "Minimize", Dim, onClick = onMinimize)
             }
-
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TrackInfoActionChip(
-                    label = "Start Radio",
-                    icon = RadioIcon,
-                    primary = false,
-                    onClick = onStartRadio,
-                )
-                if (track.isExternalStream) {
-                    when (saveState) {
-                        StreamSaveState.Saved -> TrackInfoActionChip(
-                            label = "Saved in library",
-                            icon = CheckIcon,
-                            primary = false,
-                            onClick = onDismiss,
-                        )
-                        StreamSaveState.Saving -> TrackInfoActionChip(
-                            label = "Saving…",
-                            icon = AddIcon,
-                            primary = false,
-                            onClick = {},
-                        )
-                        StreamSaveState.Unsaved -> TrackInfoActionChip(
-                            label = "Save to Library",
-                            icon = AddIcon,
-                            primary = true,
-                            onClick = onSaveToLibrary,
-                        )
-                    }
-                }
-                val infoCopyLink = track.copyableSourceLink()
-                if (infoCopyLink != null) {
-                    val copyTrackLink = rememberCopyText()
-                    if (TrackItem.isOpenableSourceLink(infoCopyLink)) {
-                        val uriHandler = LocalUriHandler.current
-                        TrackInfoActionChip(
-                            label = "Open source",
-                            icon = LinkIcon,
-                            primary = false,
-                            onClick = {
-                                runCatching { uriHandler.openUri(infoCopyLink) }.onFailure {
-                                    copyTrackLink(infoCopyLink)
-                                }
-                                onDismiss()
-                            },
-                        )
-                    }
-                    TrackInfoActionChip(
-                        label = "Copy link",
-                        icon = CopyIcon,
-                        primary = false,
-                        onClick = {
-                            copyTrackLink(infoCopyLink)
-                            onDismiss()
-                        },
-                    )
-                }
-                if (details.canFindLossless) {
-                    TrackInfoActionChip(
-                        label = "Find Lossless",
-                        icon = SearchIcon,
-                        primary = !track.isExternalStream,
-                        onClick = onFindLossless,
-                    )
-                }
-                if (track.albumKey.isNotBlank() || track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
-                    TrackInfoActionChip(
-                        label = "Go to Album",
-                        icon = MusicNoteIcon,
-                        primary = false,
-                        onClick = onOpenAlbum,
-                    )
-                }
-                if (track.artist.isNotBlank()) {
-                    TrackInfoActionChip(
-                        label = "Go to Artist",
-                        icon = SparklesIcon,
-                        primary = false,
-                        onClick = onOpenArtist,
-                    )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                QueueMode("Shuffle", ShuffleIcon, if (state.shuffle) "On" else "Off") { model.music.toggleShuffle() }
+                QueueMode("Repeat", if (state.repeat == RepeatMode.One) RepeatOneIcon else RepeatIcon, state.repeat.name) {
+                    model.music.cycleRepeat()
                 }
             }
         }
+        itemsIndexed(ordered, key = { index, item -> "$index-${item.key}" }) { index, item ->
+            val current = index == state.index
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .clickable { model.music.jumpTo(index) }.padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    PlayerSleeve(item)
+                    if (current) {
+                        Icon(
+                            if (state.playing) PauseIcon else PlayIcon, "Now playing", tint = Pearl,
+                            modifier = Modifier.size(40.dp).background(Bg.copy(alpha = 0.55f), RoundedCornerShape(8.dp)).padding(10.dp),
+                        )
+                    }
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        item.title,
+                        color = when {
+                            current -> BrandHover
+                            index < state.index -> Dim
+                            else -> Ink
+                        },
+                        fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    val sub = listOfNotNull(
+                        item.artist.takeIf { it.isNotBlank() },
+                        item.album.takeIf { it.isNotBlank() },
+                        if (current) state.durationMs?.takeIf { it > 0L }?.let { clock(it) }
+                        else item.entry.size.takeIf { it > 0L }?.let { formatBytes(it) },
+                    ).joinToString(" · ")
+                    if (sub.isNotEmpty()) Text(sub, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (index > state.index) {
+                    IconButton(onClick = { model.music.removeFromQueue(index) }) {
+                        Icon(CloseIcon, "Remove ${item.title}", tint = Dim, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+        item {
+            Row(
+                Modifier.fillMaxWidth().clickable { model.music.toggleAutoplay() }.padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Autoplay", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (state.autoplayLoading) "Finding similar tracks…" else "Keep going with similar songs",
+                        color = Dim, fontSize = 13.sp,
+                    )
+                }
+                if (state.autoplayLoading) {
+                    CircularProgressIndicator(Modifier.padding(end = 10.dp).size(16.dp), color = BrandHover, strokeWidth = 2.dp)
+                }
+                HardwareSwitch(state.autoplay, { model.music.toggleAutoplay() }, modifier = Modifier.semantics {
+                    contentDescription = "Toggle Autoplay"
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueMode(label: String, icon: ImageVector, mode: String, onClick: () -> Unit) {
+    val color = if (mode == "Off") Ink else BrandHover
+    Row(
+        Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp)).background(GlassBorder)
+            .semantics { stateDescription = mode }.clickable(onClick = onClick).padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(18.dp))
+        Text(label, color = color, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun PlayerSleeve(track: TrackItem) {
+    AlbumSleeve(
+        hue = track.hue, seed = track.seed, monogramText = track.monogramText, artist = track.artist,
+        albumName = track.album.ifBlank { track.title }, artUrl = track.artUrl.takeIf { it.isNotBlank() },
+        cornerRadius = 8.dp, fontSize = 14.sp, modifier = Modifier.size(40.dp),
+    )
+}
+
+@Composable
+private fun SongHeader(track: TrackItem) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        PlayerSleeve(track)
+        Column(Modifier.weight(1f)) {
+            Text(track.title, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val subtitle = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · ")
+            if (subtitle.isNotEmpty()) Text(subtitle, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SongMenu(
+    model: AppModel,
+    track: TrackItem,
+    details: TrackAudioDetails,
+    saveState: StreamSaveState,
+    isRadio: Boolean,
+    onDismiss: () -> Unit,
+    onDetails: () -> Unit,
+    onOpenArtist: () -> Unit,
+    onOpenAlbum: () -> Unit,
+    onClose: () -> Unit,
+) {
+    SongAction(SkipNextIcon, "Play next") { onDismiss(); model.music.playNext(listOf(track)) }
+    SongAction(QueueMusicIcon, "Add to queue") { onDismiss(); model.music.playLast(listOf(track)) }
+    SongAction(RadioIcon, "Start radio") { onDismiss(); model.startSongRadio(track) }
+    if (track.isExternalStream) {
+        when (saveState) {
+            StreamSaveState.Saved -> SongAction(CheckIcon, "Saved in library")
+            StreamSaveState.Saving -> SongAction(DownloadIcon, "Saving…")
+            StreamSaveState.Unsaved -> SongAction(AddIcon, "Save to Library") {
+                onDismiss()
+                model.saveStreamingTrackToLibrary(track)
+            }
+        }
+    } else if (isSwarmSong(track.entry)) {
+        when {
+            isSaved(track.entry) -> SongAction(CheckIcon, "Saved on device")
+            isDownloading(track.entry) -> SongAction(DownloadIcon, downloadingLabel(listOf(track.entry)))
+            else -> SongAction(DownloadIcon, "Download") { onDismiss(); model.pinEntries(listOf(track.entry), on = true) }
+        }
+    }
+    if (details.canFindLossless) {
+        SongAction(SearchIcon, "Find lossless") {
+            onClose()
+            model.openSoulseekSearch(listOf(track.artist, track.title).filter { it.isNotBlank() }.joinToString(" "))
+        }
+    }
+    if (track.albumKey.isNotBlank() || track.album.isNotBlank() || track.albumBrowseId.isNotBlank()) {
+        SongAction(MusicNoteIcon, "Go to album", onOpenAlbum)
+    }
+    if (track.artist.isNotBlank()) SongAction(MusicNoteIcon, "Go to artist", onOpenArtist)
+    if (isRadio) SongAction(CloseIcon, "Not for me") { onDismiss(); model.dislikeCurrentRadioTrack() }
+    val copyLink = track.copyableSourceLink()
+    if (copyLink != null) {
+        var expanded by remember(copyLink) { mutableStateOf(false) }
+        SongAction(ShareIcon, "Share or copy link") { expanded = !expanded }
+        if (expanded) {
+            val copyText = rememberCopyText()
+            val context = LocalContext.current
+            fun copy() {
+                copyText(copyLink)
+                model.notice.value = "Stream link copied"
+            }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (TrackItem.isOpenableSourceLink(copyLink)) {
+                    val handler = LocalUriHandler.current
+                    TextButton(onClick = {
+                        onDismiss()
+                        runCatching { handler.openUri(copyLink) }.onFailure { copy() }
+                    }) { Text("Open source", color = Ink) }
+                }
+                TextButton(onClick = {
+                    onDismiss()
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, copyLink)
+                    context.startActivity(Intent.createChooser(send, "Share link"))
+                }) { Text("Share link", color = Ink) }
+                TextButton(onClick = { onDismiss(); copy() }) { Text("Copy link", color = Ink) }
+            }
+        }
+    }
+    SongAction(InfoIcon, "Song details", onDetails)
+}
+
+@Composable
+private fun SongAction(icon: ImageVector, label: String, onClick: (() -> Unit)? = null) {
+    val tint = if (onClick == null) Dim else Ink
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 50.dp).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(18.dp))
+        Text(label, color = tint, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun SongDetails(track: TrackItem, details: TrackAudioDetails) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TrackInfoRow("Format", details.formatLabel, if (details.isLossless) Accent else Ink)
+        details.outputLabel?.let { TrackInfoRow("Output", it) }
+        TrackInfoRow("Source", details.sourceLabel)
+        track.copyableSourceLink()?.let { TrackInfoRow("Source link", it, Accent) }
+        details.durationLabel?.let { TrackInfoRow("Duration", it) }
+        details.sizeLabel?.let { TrackInfoRow("File size", it) }
     }
 }
 
@@ -2054,39 +1487,6 @@ private fun TrackInfoRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
-        )
-    }
-}
-
-@Composable
-private fun TrackInfoActionChip(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    primary: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(36.dp)
-            .clip(PillShape)
-            .background(if (primary) Pearl else CardElevated)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (primary) PearlInk else Ink,
-            modifier = Modifier.size(15.dp),
-        )
-        Text(
-            text = label,
-            color = if (primary) PearlInk else Ink,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
         )
     }
 }
@@ -2381,32 +1781,3 @@ private fun SignalWeaveScrubber(
     }
 }
 
-@Composable
-private fun PlayerTabPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Pearl else Dim,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-        Box(
-            modifier = Modifier
-                .width(24.dp)
-                .height(2.dp)
-                .clip(PillShape)
-                .background(if (selected) Pearl else Color.Transparent),
-        )
-    }
-}

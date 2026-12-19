@@ -36,6 +36,10 @@ class Worker(context: Context) {
     }
 
     private val storeDir = context.noBackupFilesDir
+
+    /** The JS engine's node folder; its diagnostics.log is read directly when the engine does not answer. */
+    val nodeDir: File get() = File(storeDir, "node")
+
     private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 64)
     val events: SharedFlow<Event> = _events
 
@@ -100,7 +104,7 @@ class Worker(context: Context) {
         val settingsJson = settings.toJson()
         if (found) settingsJson.put("found", true)
         val params = JSONObject()
-            .put("storageDir", File(storeDir, "node").path)
+            .put("storageDir", nodeDir.path)
             .put("settings", settingsJson)
         if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
@@ -286,6 +290,9 @@ class Worker(context: Context) {
         val res = call("clearCache", JSONObject().put("key", key ?: JSONObject.NULL)) as? JSONObject
         return (res?.optLong("clearedBytes", 0L) ?: 0L) to (res?.optLong("reclaimedBytes", 0L) ?: 0L)
     }
+
+    /** The engine's redacted log and state (src/diagnostics.js). Callers bound it: a stuck engine never answers. */
+    suspend fun diagnostics(): JSONObject = call("diagnostics", JSONObject()) as? JSONObject ?: JSONObject()
 
     suspend fun storageBreakdown(): JSONObject {
         check(supportsStorageBreakdown) { "Storage inspection is only available on the JS engine" }

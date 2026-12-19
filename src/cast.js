@@ -3,7 +3,7 @@
 // (src/cast-control.js). The film reaches it over the same connection and the swarm. Pairing secrets stay outside
 // Corestore, so they never reach replicating strangers.
 import { createServer } from 'node:http'
-import { mkdirSync, readdirSync, rmSync, statfsSync } from 'node:fs'
+import { mkdirSync, readdirSync, rmSync, statfsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
 import os from 'node:os'
@@ -16,6 +16,7 @@ import {
   HEX64,
   RECEIVER_PORT,
   cleanName,
+  cleanText,
   formatReceiverUri,
   formatWatchUri,
   parseUri,
@@ -44,6 +45,7 @@ import {
   subscribeToWire
 } from './cast-control.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { assertStorageFormat, openStorageFolder } from './node/storage-format.js'
 import { logger } from '#logger'
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -53,6 +55,7 @@ const CAST_SERVICE_TYPE = 'peartube-cast'
 const CAST_LAN_TOPIC = hypercoreCrypto.hash(b4a.from('peartube-cast/v2'))
 // The mDNS TXT `v` of a receiver this version can cast to. Senders list any other as not current and never dial it.
 const CAST_TXT_VERSION = '3'
+const MAX_LINK = 2048 // the most of a load's link the wire carries (`commandToWire`, src/cast-control.js)
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, HEAD, POST, DELETE, OPTIONS',
@@ -74,6 +77,9 @@ const STREAM_RESERVE_BYTES = 1024 * 1024 * 1024
 const STREAM_FLOOR_BYTES = 256 * 1024 * 1024
 const DEFAULT_STREAM_BYTES_PER_SEC = 8 * 1024 * 1024
 const EVICT_EVERY_MS = 15_000
+// A load the TV shows no sign of playing for this long ends: no state report from its player and no read of its film.
+// The TV's players and the desktop's video player report at least every 1.2 s, paused too.
+const LOAD_IDLE_MS = 120_000
 
 // Checks how much free flesh the filesystem still has for non-root UIDs before RocksDB gags on ENOSPC.
 function freeDiskBytes(dir) {
@@ -83,6 +89,12 @@ function freeDiskBytes(dir) {
   } catch {
     return Infinity
   }
+}
+
+// The TV receiver's peer folder, through the one storage gate: a folder a newer engine wrote is refused before the
+// low-disk purge (or anything else) writes in it.
+export function openReceiverStorage(storage) {
+  openStorageFolder(storage, () => reclaimLowDiskReceiverStorage(storage))
 }
 
 // Purges stale receiver Corestores on boot when a tiny TV disk is choked, keeping pairing identity untouched.
@@ -104,9 +116,19 @@ export function reclaimLowDiskReceiverStorage(storage) {
 
 const probedPeerDirs = new Map()
 
+function isFolder(path) {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 // Probes an external SSD/USB path with a real RocksDB Corestore lock+append before trusting it with P2P blocks.
+// A folder a newer engine wrote is refused before the probe writes in it; a path that is not a folder falls back.
 export async function resolvePeerStorage(candidate, fallback) {
   if (!candidate || candidate === fallback) return fallback
+  if (isFolder(candidate)) assertStorageFormat(candidate)
   if (probedPeerDirs.has(candidate)) return probedPeerDirs.get(candidate) ? candidate : fallback
   const probeDir = join(candidate, '.rocksdb-probe')
   let ok = false
@@ -133,6 +155,23 @@ export async function resolvePeerStorage(candidate, fallback) {
   return ok ? candidate : fallback
 }
 
+// A cast load's watch link, cut to what the wire carries. The title gives way first, a whole character at a time, so
+// the channel and its kind stay; relay peer hints go only when the link is still too long without a title.
+function castWatchLink(raw, source, peers) {
+  let link = formatWatchUri(raw, source, 'channel', peers)
+  let over = link.length - MAX_LINK
+  if (over <= 0) return link
+  const title = [...cleanText(raw.title, raw.id)]
+  while (over > 0 && title.length) over -= encodeURIComponent(title.pop()).length
+  const cut = { ...raw, title: title.join('') }
+  link = formatWatchUri(cut, source, 'channel', peers)
+  while (peers.length && link.length > MAX_LINK) {
+    peers = peers.slice(0, -1)
+    link = formatWatchUri(cut, source, 'channel', peers)
+  }
+  return link
+}
+
 export function normalizePairCode(raw) {
   return String(raw || '')
     .replace(/[^a-zA-Z0-9]/g, '')
@@ -144,6 +183,20 @@ function generatePairCode() {
   let out = ''
   for (let i = 0; i < 6; i++) out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length]
   return out
+}
+
+// What a cast load link carries, for the sender's log: its kind, the first 8 hex digits of its media key and the names
+// of its query parameters, with the number of peer hints. Never a value: a key, a source or a peer is a capability, and
+// a stream URL can name a host.
+export function describeCastLink(link) {
+  const s = String(link || '')
+  if (/^https?:\/\//i.test(s)) return 'http stream'
+  const m = /^peartube:\/\/(\w+)\/([0-9a-f]{8})?[^?]*(?:\?(.*))?$/i.exec(s)
+  if (!m) return 'unknown link'
+  const params = [...new URLSearchParams(m[3] || '')].map(([k, v]) =>
+    k === 'peers' ? `peers(${v.split(',').filter(Boolean).length})` : k
+  )
+  return `${m[1]} ${m[2] ? m[2].toLowerCase() + '…' : '?'} params=${params.join(',') || 'none'}`
 }
 
 function randomHex(bytes = 16) {
@@ -228,7 +281,7 @@ function writeJsonAtomic(file, data) {
 
 // A receiver's saved identity: its name, the seed of the key senders pair with, and its pairing secrets.
 function loadIdentity(storage, name = '') {
-  mkdirSync(storage, { recursive: true, mode: 0o700 })
+  openStorageFolder(storage)
   const file = join(storage, 'receiver.json')
   let identity = readJsonState(file, {
     onMissing: () => null,
@@ -365,7 +418,7 @@ async function holdIfThin(media, reader) {
 // downloads from the read position to the end of the file on every request (the player asks for `bytes=N-`), so a
 // 77 GB film filled a Pi's SD card; the receiver's read-ahead (`steerReadAhead`) keeps one sliding window instead.
 // Each open response is a reader whose position the window follows.
-function serveWindowedStream(media, req, res, onReader) {
+function serveWindowedStream(media, req, res, onReader, trackRead) {
   const total = media.blob.byteLength
   const parsed = parseHttpRange(req.headers.range, total)
   if (parsed.invalid) {
@@ -402,9 +455,12 @@ function serveWindowedStream(media, req, res, onReader) {
     length: end - start + 1,
     prefetch: false
   })
+  // The node counts this read, so a clear or a blob garbage pass does not compete with the film for the disk.
+  const untrack = trackRead?.(media.coreKeyHex)
   const finish = () => {
     reader.closed = true
     media.readers.delete(reader)
+    untrack?.()
     rs.destroy()
   }
   const resume = () => {
@@ -439,6 +495,7 @@ function serveWindowedStream(media, req, res, onReader) {
   })
   rs.once('end', () => {
     media.readers.delete(reader)
+    untrack?.()
     res.end()
   })
   rs.once('error', () => {
@@ -464,7 +521,9 @@ export async function createReceiver({
   // No pairing for senders in the same room: any sender on a LAN link may cast.
   openAuth = false,
   onCommand = null,
-  onChange = null
+  onChange = null,
+  // How long a load lasts that the TV shows no sign of playing.
+  loadIdleMs = LOAD_IDLE_MS
 }) {
   if (!node) throw new Error('A receiver needs a node')
   const identity = loadIdentity(storage, name)
@@ -479,6 +538,10 @@ export async function createReceiver({
   let state = idleCastState()
   let activeMedia = null
   let adHandle = null
+  let holders = [] // stops reading from the peers the loaded link names as holding the film
+  let loads = 0 // counts loads and stops, so a load that another one or a stop overtook dials no one
+  let loadSeq = 0 // the command seq of the load now playing; the player's reports that end it name it
+  let loadSeenAt = 0 // when the TV last showed it plays the current load
   // Wrong pairing codes, counted apart for LAN links and all others: a stranger across the internet cannot lock out
   // pairing in the room.
   const pairFailures = { lan: [], far: [], peers: new Map() }
@@ -582,6 +645,13 @@ export async function createReceiver({
     steering = true
     try {
       const now = Date.now()
+      // A player reading the film, over HTTP or the media session, plays the load.
+      if (activeMedia) {
+        const read = `${activeMedia.servedBytes}:${node.streamProgress?.().get(activeMedia.coreKeyHex)}`
+        if (read !== activeMedia.lastRead) loadSeenAt = now
+        activeMedia.lastRead = read
+      }
+      if (loadSeq && now - loadSeenAt > loadIdleMs) endLoad()
       for (const media of streams.values()) {
         const seconds = Math.max(0.25, (now - media.rateAt) / 1000)
         media.readRate =
@@ -710,8 +780,26 @@ export async function createReceiver({
     return state
   }
 
-  async function prepareMediaLoad(cmd) {
+  // Ends what the current load reads: the peers its link names as holders (with their busy-relay retries) and its
+  // read-ahead. Every place that ends or replaces the load calls this.
+  function endLoad() {
+    for (const leave of holders) leave()
+    holders = []
+    loadSeq = 0
     activeMedia = null
+  }
+
+  // A load that a newer load, a stop or close overtook while it waited goes no further: it must not install its film
+  // or start the player after them.
+  function checkLoad(load) {
+    if (load !== loads || closing) {
+      throw Object.assign(new Error('A newer load or stop replaced this one'), { status: 409 })
+    }
+  }
+
+  async function prepareMediaLoad(cmd) {
+    const load = ++loads
+    endLoad()
     // Bounded as it travels (src/cast-control.js): this entry goes into every later state push.
     const entry = boundedEntry(
       cmd.entry
@@ -738,7 +826,7 @@ export async function createReceiver({
           status: 400
         })
       }
-      return { entry, mode: 'http', streamUrl: magnet }
+      return { load, entry, mode: 'http', streamUrl: magnet }
     }
     // The film comes over the swarm this node is on, public or private as the node is set: a cast never switches it.
     const watch = magnet.startsWith('peartube://watch/') ? parseUri(magnet) : null
@@ -755,10 +843,16 @@ export async function createReceiver({
       await node
         .clearCache?.(null, { keepBlobsHex: freeNow < LOW_DISK_STREAM_BYTES ? null : blobs })
         .catch(() => {})
+      checkLoad(load)
     }
     lastLoadedBlobs = blobs
     const opened = await node.openUri(cmd.magnetUrl)
+    checkLoad(load)
+    // A link without a channel names the relays that answered the sender's global search with this film; they hold
+    // it whole. Read from until the next load, a stop or close, and only for this file.
+    holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
     const core = await node.blobCore(blobs)
+    checkLoad(load)
     const token = randomHex(16)
     activeMedia = {
       token,
@@ -780,6 +874,7 @@ export async function createReceiver({
     // that only speaks HTTP reads the windowed route (bounded read-ahead), not the node's blob server, which would
     // download to the end of the film.
     return {
+      load,
       entry,
       mode: node.privateRouting ? 'private-p2p' : 'p2p',
       streamUrl: `http://127.0.0.1:${actualPort}/cast/v1/p2p/${token}`,
@@ -800,6 +895,7 @@ export async function createReceiver({
         activeMedia?.blob,
         prepared.entry.size
       )
+      checkLoad(prepared.load)
       const stNode = node.status()
       const p2pPeers = stNode.peers + stNode.lanPeers
       updateState({
@@ -819,8 +915,10 @@ export async function createReceiver({
         subtitle: null,
         error: null
       })
+      loadSeq = ++commandSeq
+      loadSeenAt = Date.now()
       const fullCmd = {
-        seq: ++commandSeq,
+        seq: loadSeq,
         action: 'load',
         entry: prepared.entry,
         mode: prepared.mode,
@@ -834,7 +932,8 @@ export async function createReceiver({
 
     if (action === 'stop') {
       // Keep seededBlobs downloading & seeding in Corestore so this TV remains a normal swarm peer!
-      activeMedia = null
+      loads++
+      endLoad()
       const fullCmd = { seq: ++commandSeq, action: 'stop' }
       if (onCommand) await onCommand(fullCmd, { updateState, getState: () => state })
       return updateState(idleCastState())
@@ -886,7 +985,7 @@ export async function createReceiver({
         (req.method === 'GET' || req.method === 'HEAD') &&
         p.match(/^\/cast\/v1\/p2p\/([0-9a-f]{32})$/)
       const media = streamMatch && streams.get(streamMatch[1])
-      if (media) return serveWindowedStream(media, req, res, steerStreams)
+      if (media) return serveWindowedStream(media, req, res, steerStreams, node.trackRead)
       // Playback telemetry for a tool on this device (android/capture-network.mjs through `adb forward`).
       if (req.method === 'GET' && p === '/cast/v1/info') {
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -1068,6 +1167,13 @@ export async function createReceiver({
     state: () => state,
     reportState(patch) {
       if (!patch || typeof patch !== 'object') return state
+      // The player stopped (idle) or could not start (failed). A report that names its load by `seq` ends only that
+      // load: it frees the peers read for it and stops reading ahead, and a report for an older load changes nothing.
+      // One without `seq`, from an older player, acts as before.
+      const ends = Boolean(patch.idle || patch.failed)
+      if (patch.seq != null && Number(patch.seq) !== loadSeq) return state
+      loadSeenAt = Date.now()
+      if (ends && patch.seq != null) endLoad()
       if (patch.idle) {
         activeMedia = null
         return updateState(idleCastState())
@@ -1120,7 +1226,7 @@ export async function createReceiver({
       clearInterval(readAheadTimer)
       for (const media of streams.values()) media.window?.range.destroy()
       streams.clear()
-      activeMedia = null
+      endLoad()
       const prevAd = adHandle
       adHandle = null
       if (prevAd) await Promise.resolve(prevAd.stop?.()).catch(() => {})
@@ -1143,7 +1249,7 @@ export function createCastController({
   adapter = null,
   onchange = null
 }) {
-  mkdirSync(storage, { recursive: true, mode: 0o700 })
+  openStorageFolder(storage)
   const savedFile = join(storage, 'cast-receivers.json')
   const saved = new Map() // receiver id -> { id, name, publicKey, token }
   try {
@@ -1425,14 +1531,41 @@ export function createCastController({
     return session
   }
 
+  // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
+  // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
+  // slow to answer never holds up another one.
+  const opening = new Map()
+  function startSession(receiverId, command, timeoutMs) {
+    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done)
+    const mine = { done, attempt }
+    opening.set(receiverId, mine)
+    const settle = () => {
+      if (opening.get(receiverId) === mine) opening.delete(receiverId)
+    }
+    done.then(settle, settle)
+    return done
+  }
+
   // Opens a session with a receiver and sends it `command`: a load, or a status read to take over a TV that plays.
-  async function startSession(receiverId, command, timeoutMs) {
+  async function openAndSend(receiverId, command, timeoutMs, older) {
     const target = receiverTarget(receiverId)
     if (!target.token && target.auth !== 'open') {
       throw new Error(`Pair with ${target.name} using its 6-character TV code before casting`)
     }
     closeActiveTransport()
     const mine = attempt
+    // The older one has lost to this one: it closes its channel once its open or command settles.
+    await older?.catch(() => {})
+    if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+    const wire = commandToWire(command, target.token)
+    // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
+    if (wire.action === 'load') {
+      const trimmed = wire.magnetUrl.length < String(command.magnetUrl || '').length
+      logger.info(
+        'cast load link:',
+        describeCastLink(wire.magnetUrl) + (trimmed ? ' (trimmed)' : '')
+      )
+    }
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
@@ -1440,9 +1573,7 @@ export function createCastController({
       try {
         session = await openSession(receiverId, target)
         await session.control.call('subscribe', subscribeToWire(target.token))
-        session.state = stateFromWire(
-          await session.control.call('command', commandToWire(command, target.token), timeoutMs)
-        )
+        session.state = stateFromWire(await session.control.call('command', wire, timeoutMs))
         claim(mine, session)
         emitChange()
         return status()
@@ -1464,9 +1595,13 @@ export function createCastController({
     if (!key) throw new Error('Entry key or watch URI required to cast')
     const raw = await node.findEntry(key)
     if (!raw) throw new Error(`Entry not found: ${key}`)
+    // A search across all sources, so every copy of the file stays in its failover group. The search lists one key per
+    // file, and another channel's key can win over this one (a followed channel's, for an opened watch link); the link
+    // still names this key's own channel, where the TV finds the file.
     const list = await node.search(raw.id)
     const item = list.find((e) => e.key === key) || {
       key,
+      source: node.sourceOf(key),
       id: raw.id,
       title: raw.title,
       size: raw.size,
@@ -1518,7 +1653,8 @@ export function createCastController({
           20_000
         )
       } catch (err) {
-        streamRelay.clear()
+        // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
+        streamRelay.release(magnetUrl)
         throw err
       }
     }
@@ -1527,6 +1663,13 @@ export function createCastController({
     // does not leaves the download to the TV: no second 4K stream onto a phone's Wi-Fi.
     if (item.local || (item.cachedBytes || 0) > 0) await node.warm(raw)
     streamRelay.clear()
+    // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
+    // answered the search with it, as many as fit in the link the wire carries.
+    const source = item.source || ''
+    const peers = HEX64.test(source)
+      ? []
+      : node.searchHolders?.(`${raw.blobs}:${raw.blob.blockOffset}`) || []
+    const magnetUrl = castWatchLink(raw, source, peers)
     return startSession(
       receiverId,
       {
@@ -1538,16 +1681,18 @@ export function createCastController({
           size: item.size,
           sha256: item.sha256
         },
-        // With its channel, so the TV joins that channel's swarm.
-        magnetUrl: formatWatchUri(raw, item.source || '', 'channel'),
+        magnetUrl,
         startPositionMs: startPos
       },
       20_000
     )
   }
 
-  // Reconnects as a remote control to a TV receiver that is already playing on its own.
+  // Reconnects as a remote control to a TV receiver that is already playing on its own. While a TV is slow to answer,
+  // the app may ask again from several places; those asks share the one in flight, so none replaces it before it opens.
   function castAttach({ receiverId }) {
+    const inFlight = opening.get(receiverId)
+    if (inFlight?.attempt === attempt) return inFlight.done
     return startSession(receiverId, { action: 'status' }, 10_000)
   }
 

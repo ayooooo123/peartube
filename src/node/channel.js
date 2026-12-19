@@ -3,8 +3,10 @@ import b4a from 'b4a'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
+import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
+import { settleChannelFounder } from './founder.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -126,6 +128,7 @@ export async function createChannel(ctx) {
     wakeup
   })
   ctx.undo.push(() => channel.close())
+  logger.event('info', 'channel', 'opening', { founding: Boolean(founderKeyPair), guest: isGuest })
   await channel.ready()
   if (typeof channel.isIndexer !== 'boolean') {
     Object.defineProperty(channel, 'isIndexer', {
@@ -135,9 +138,11 @@ export async function createChannel(ctx) {
   }
   await refreshLocalIndexer()
   channel.on('writable', () => {
+    logger.event('info', 'channel', 'writable')
     refreshLocalIndexer().catch(() => {})
   })
   channel.on('unwritable', () => {
+    logger.event('warn', 'channel', 'unwritable')
     localIndexer = false
   })
 
@@ -146,28 +151,12 @@ export async function createChannel(ctx) {
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
-  if (!isGuest) {
-    if (channel.bootstrap.writable && !ctx.identity.foundedKey())
-      ctx.identity.markFounded(primaryKey)
-    if (ctx.identity.isDirty()) {
-      try {
-        ctx.identity.saveIdentity()
-        // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
-      } catch {}
-    }
-    if (!targetKey && channel.local.length === 0 && channel.bootstrap.writable) {
-      await channel.append(
-        b4a.from(
-          JSON.stringify({
-            type: 'init',
-            owner: ctx.identity.idVault?.ownerPublicKey || undefined,
-            epoch: 1
-          })
-        )
-      )
-      await channel.updated()
-    }
-  }
+  if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
+  logger.event('info', 'channel', 'open', {
+    writable: channel.writable,
+    founder: ctx.identity.foundedKey() === primaryKey,
+    localLength: channel.local.length
+  })
   const hasLocalOps = !isGuest && channel.local.length > 1
   let usePrimaryChannel =
     !isGuest &&
@@ -239,11 +228,14 @@ export async function createChannel(ctx) {
     const claimVault = ctx.identity.idVault
     if (!channel.writable && claimVault && claimVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
-      await append({
+      // Not awaited: the claim lands only once this device's view holds the owner record (src/apply.js), which can
+      // take a peer, and opening the node must not wait for one.
+      logger.event('info', 'channel', 'claim sent')
+      append({
         type: 'claim',
         sig: claimVault.signClaim(primaryKey, writerHex),
         alias: ''
-      }).catch(() => {})
+      }).catch((err) => logger.event('warn', 'channel', 'claim failed', { error: err }))
     }
   }
 
@@ -278,7 +270,9 @@ export async function createChannel(ctx) {
   }
   await ensureOwnerAndClaim()
   const unsubUnlock = ctx.identity.onVaultUnlock?.(() => {
-    ensureOwnerAndClaim().catch(() => {})
+    ensureOwnerAndClaim().catch((err) =>
+      logger.warn('channel owner/claim failed:', err?.message || err)
+    )
   })
 
   async function refreshPrimaryCache({ force = false } = {}) {
@@ -414,41 +408,61 @@ export async function createChannel(ctx) {
     ctx.update()
   }
 
-  // `unadmittedWaitMs` bounds the wait of a write that this device can neither make nor claim (see appendUnlocked).
-  // Only a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
-  async function append(op, { unadmittedWaitMs = Infinity } = {}) {
-    if (op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate) {
-      return ctx.blobs.withBlobGate(op.blobs, () => {
-        if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
-          throw new Error('Blob core was retired before announcement')
-        }
-        return appendUnlocked(op, unadmittedWaitMs)
-      })
-    }
-    return appendUnlocked(op, unadmittedWaitMs)
+  // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
+  // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
+  function append(op, { unadmittedWaitMs = Infinity } = {}) {
+    // Checked when this node writes, not in decodeOp: replicated apply must index the same ops as older nodes do.
+    if (op?.type === 'announce' && op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
+      return Promise.reject(new Error('synthetic must be true or false'))
+    const bounded = Number.isFinite(unadmittedWaitMs)
+    // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
+    const started =
+      op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate
+        ? ctx.blobs.withBlobGate(op.blobs, () => {
+            if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
+              throw new Error('Blob core was retired before announcement')
+            }
+            return appendUnlocked(op)
+          })
+        : appendUnlocked(op)
+    const landing = started.then((res) => (res?.landing ? res.landing : res))
+    return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
   }
 
-  async function appendUnlocked(op, unadmittedWaitMs) {
+  async function appendUnlocked(op) {
     usePrimaryChannel = true
-    ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
+    // The claim at open runs before the network exists; its start() joins this topic then, as usePrimaryChannel is set.
+    ctx.net?.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
-    const ownerRec =
-      !channel.writable && ctx.identity.idVault
-        ? await channel.view.get(b4a.from('meta/owner'))
-        : null
     const idVault = ctx.identity.idVault
+    // Read only when the vault is another channel's: this channel's vault can claim without it, and a joiner that no
+    // peer has served the record yet would wait here with nothing written. No read timeout: a slow owner record must
+    // not end the write. A bounded caller's wait covers this read too.
+    let ownerRec = null
+    if (!channel.writable && idVault && idVault.channelKey !== primaryKey) {
+      ownerRec = await channel.view.get(b4a.from('meta/owner'))
+      // A lock or a seed switch during the read zeroized this vault's secret keys, while its public key still matches
+      // the record: signing then would send a claim of a cleared key.
+      if (ctx.identity.idVault !== idVault) {
+        throw new Error(
+          ctx.identity.isVaultLocked() ? 'Vault is locked' : 'Vault changed during the write'
+        )
+      }
+    }
     const canClaim = Boolean(
       idVault &&
       (idVault.channelKey === primaryKey ||
         (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
     )
-    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without a claim, Autobase
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without either, Autobase
     // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
-    // large tracker can take minutes to apply it). With `unadmittedWaitMs`, the caller gets CHANNEL_NOT_WRITABLE
-    // after that wait, and the held write still lands if a grant comes later.
+    // large tracker can take minutes to apply it). A claim is no promise: apply checks it against the owner key in
+    // this device's view and refuses it while that record is missing there or names another owner, so a claimer
+    // waits too.
     const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
     if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    const giveUpAt = unadmitted ? Date.now() + unadmittedWaitMs : Infinity
+    if (!channel.writable)
+      logger.event('info', 'channel', 'unadmitted', { op: op.type, canClaim, owner: !!ownerRec })
     const payload =
       !channel.writable && canClaim && idVault && op.type !== 'claim'
         ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
@@ -459,17 +473,16 @@ export async function createChannel(ctx) {
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
+    return { landing: landed(op, before) }
+  }
+
+  async function landed(op, before) {
     await channel.updated()
     while (channel.local.length <= before) {
-      if (ctx.life.closing) throw new Error('Node closed before the write was durable')
-      if (Date.now() >= giveUpAt) {
-        throw Object.assign(
-          new Error(
-            'This device cannot add to this channel: it is not a writer, cannot claim it, and no grant has arrived. Link the device to the channel again.'
-          ),
-          { code: 'CHANNEL_NOT_WRITABLE' }
-        )
-      }
+      // A failed open closes the channel before the network's undo sets `closing`, and update() on a closed channel
+      // resolves without advancing: without the channel check, the claim at open polled on after the node was gone.
+      if (ctx.life.closing || channel.closing)
+        throw new Error('Node closed before the write was durable')
       await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }

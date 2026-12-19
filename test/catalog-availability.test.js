@@ -301,6 +301,26 @@ test('a film that failed over between two copies owns the bytes held of both', a
       blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
     }
   })
+  const first = copy(1, SIZE)
+  const alias = copy(1, SIZE)
+  alias.entry.id = 'imdb:tt0133094'
+  const other = copy(1, SIZE)
+  other.entry.id = 'imdb:tt0133095'
+  other.entry.blob.blockOffset = 55
+  for (const [specs, titles, bytes] of [
+    [[first], 1, SIZE],
+    [[first, first], 1, SIZE],
+    [[first, alias], 2, SIZE],
+    [[first, alias, other], 3, 2 * SIZE]
+  ]) {
+    const rows = await createCatalog(makeAvailabilityCtx(specs).ctx).search()
+    assert.equal(rows.length, titles)
+    assert.ok(rows.every((r) => r.cachedBytes === SIZE))
+    assert.equal(
+      rows.reduce((n, r) => n + (r.listedBytes ?? r.cachedBytes), 0),
+      bytes
+    )
+  }
   // It played the first publisher's copy for 1 MB, then failed over to the second.
   const { ctx } = makeAvailabilityCtx([copy(1, 1_000_000), copy(2, 3_000_000)])
   const results = await createCatalog(ctx).search()

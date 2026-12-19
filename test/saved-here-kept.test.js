@@ -144,6 +144,13 @@ test('an album whose only bytes here are in another copy reads as partly saved',
   )
 })
 
+test('two titles sharing one file both appear without hiding a 512 KiB orphan', () => {
+  const h = helpers()
+  const entries = [file({ cachedBytes: 28e6 }), file({ cachedBytes: 28e6, listedBytes: 0 })]
+  assert.ok(entries.every((e) => h.heldHere(tile(e))))
+  assert.equal(h.keptBytes({ cachedBytes: 28e6 + 524288 }, entries).unlisted, 524288)
+})
+
 test('Saved here and Kept agree over a library holding every kind at once', () => {
   const h = helpers()
   const tiles = Object.values(KINDS).flatMap((c) => c.tiles)

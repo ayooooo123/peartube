@@ -188,7 +188,7 @@ export function createCatalog(ctx) {
     // Per title (`id/sha256`), the bytes held here of each copy. Every copy of a title held here is the title's: after
     // a failover the node holds bytes of both copies, and the listing keeps one of them.
     const heldCopies = new Map() // `id/sha256` -> Map<`blobsHex/blockOffset`, bytes>
-    const copyOf = new Map() // listed record -> its `blobsHex/blockOffset`
+    const range = (entry) => `${entry.blobs}/${entry.blob.blockOffset}/${entry.blob.blockLength}`
     const rank = (r) => {
       const p = r.key.split('/')
       return [
@@ -246,11 +246,12 @@ export function createCatalog(ctx) {
         sourceKind
       }
       const fk = `${rec.id}/${rec.sha256}`
-      const copy = `${entry.blobs}/${entry.blob.blockOffset}`
-      if (!heldCopies.has(fk)) heldCopies.set(fk, new Map())
-      const held = heldCopies.get(fk)
-      held.set(copy, Math.max(held.get(copy) || 0, Math.min(cached, entry.size)))
-      copyOf.set(rec, copy)
+      if (cached > 0) {
+        const copy = range(entry)
+        if (!heldCopies.has(fk)) heldCopies.set(fk, new Map())
+        const held = heldCopies.get(fk)
+        held.set(copy, Math.max(held.get(copy) || 0, Math.min(cached, entry.size)))
+      }
       if (!files.has(fk) || better(rec, files.get(fk))) files.set(fk, rec)
       if (!isPrivateEntry && !entry.epoch && str(entry.sha256, HEX64)) {
         const ck = `${entry.sha256}:${entry.size}`
@@ -263,11 +264,22 @@ export function createCatalog(ctx) {
     for (const group of copies.values()) {
       if (group.size > 1) ctx.blobs.setAlternates([...group.values()])
     }
-    for (const [fk, rec] of files) {
+    // A mirror can publish one range under several IDs. All belong in Saved here,
+    // but only the first contributes those bytes to the library total.
+    const counted = new Set()
+    for (const [fk, held] of heldCopies) {
+      const rec = files.get(fk)
+      const own = range(rec.entry)
       let copyBytes = 0
-      for (const [copy, bytes] of heldCopies.get(fk))
-        if (copy !== copyOf.get(rec)) copyBytes += bytes
+      let listedBytes = 0
+      for (const [copy, bytes] of held) {
+        if (copy !== own) copyBytes += bytes
+        if (!counted.has(copy)) listedBytes += bytes
+        counted.add(copy)
+      }
       if (copyBytes > 0) rec.copyBytes = copyBytes
+      if (listedBytes !== Math.min(rec.cachedBytes, rec.size) + copyBytes)
+        rec.listedBytes = listedBytes
     }
 
     return [...files.values()]

@@ -2836,7 +2836,7 @@ const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
   const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
   let listed = 0
-  for (const e of entries) listed += heldBytes(e)
+  for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
   const unlisted = Math.max(0, total - listed)
   return { total, unlisted }
 }

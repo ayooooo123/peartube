@@ -1040,12 +1040,16 @@ export async function createBlobs(ctx) {
   }
 
   // Local block counts per core, kept beside Hypercore from its public count() and download/append events.
-  const blockCounts = new WeakMap() // core -> { blocks, slices: Map<'offset:len', blocks>, ready }
+  // `gen` lets the newest count win: one started before a clear must not land after the recount that follows it.
+  const blockCounts = new WeakMap() // core -> { blocks, slices: Map<'offset:len', blocks>, ready, gen }
   async function syncBlockCounter(core) {
     const c = blockCounts.get(core)
     if (!c) return
+    const gen = ++c.gen
+    const blocks = core.length > 0 ? await core.count(0, core.length) : 0
+    if (gen !== c.gen) return
     c.slices.clear()
-    c.blocks = core.length > 0 ? await core.count(0, core.length) : 0
+    c.blocks = blocks
   }
   const localBlocks = (core) => blockCounts.get(core)?.blocks || 0
 
@@ -1163,7 +1167,7 @@ export async function createBlobs(ctx) {
   function ensureBlockCounter(core, hex = null) {
     let c = blockCounts.get(core)
     if (c) return c
-    c = { blocks: 0, slices: new Map(), ready: null }
+    c = { blocks: 0, slices: new Map(), ready: null, gen: 0 }
     blockCounts.set(core, c)
     c.ready = syncBlockCounter(core)
       .then(() => {
@@ -1758,14 +1762,6 @@ export async function createBlobs(ctx) {
       }
       evictedTo.set(core, Math.min(start, clearTo))
       if (nCleared === 0) return null
-      await syncBlockCounter(core)
-      recordCached(
-        blobsHex,
-        core.length,
-        core.byteLength,
-        localBlocks(core),
-        blockCounts.get(core)?.slices
-      )
       return { nCleared, firstCleared, lastCleared }
     })
     if (!cleared || cleared.nCleared === 0) return 0
@@ -1881,7 +1877,6 @@ export async function createBlobs(ctx) {
           } finally {
             clearingHex.delete(hex)
           }
-          if (isSlot) await syncBlockCounter(core)
         }
         recordCached(hex, core.length, core.byteLength, 0)
         if (!isHeld(hex) && !pendingKeep.has(hex) && lastUsedAt.delete(hex)) scheduleLruFlush()
@@ -2152,7 +2147,6 @@ export async function createBlobs(ctx) {
               clearingHex.delete(entry.blobs)
             }
             clearedRange = { startBlock, endBlock }
-            if (isSlot) await syncBlockCounter(core)
             const rem = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(entry.blobs, core.length, core.byteLength, rem)
             return bytes
@@ -2289,10 +2283,28 @@ export async function createBlobs(ctx) {
   // The one place blocks of a blob core are freed. Freed blocks mean this device no longer holds the whole file, so
   // it stops announcing it as a holder unless the file is its own (a published slot's span). Remove, Clear Cache,
   // eviction, slot GC, migration and mirror trims all clear through here.
+  //
+  // The counts every advertiser reads (catalog refresh, relay rotation, seed lists, the ledger) are recounted here from
+  // what is left on disk, for every counted session of the core: the one freed may be a short-lived session while the
+  // open one still counts the freed blocks, and would advertise the file as whole here again.
   async function freeBlocks(core, hex, start, end) {
     if (!(end > start)) return
     await core.clear(start, end)
     if (!isOwnedBlob(hex)) ctx.net?.stopAnnouncing?.(hex)
+    let counted = null
+    for (const s of new Set([
+      core,
+      blobCores.get(hex),
+      blobSlots.find((x) => x.key === hex)?.core
+    ])) {
+      if (!s || s.closed || s.closing || !blockCounts.has(s)) continue
+      await syncBlockCounter(s)
+      counted = s
+    }
+    if (counted && cachedBlobs.has(hex)) {
+      const c = blockCounts.get(counted)
+      recordCached(hex, counted.length, counted.byteLength, c.blocks, c.slices)
+    }
   }
 
   // Mints a dedicated 512 KiB-piece Hypercore per video (`blockOffset: 0`) and closes the write session at rest so Corestore wakes it lazily on demand.
@@ -2788,7 +2800,6 @@ export async function createBlobs(ctx) {
       if (clearEnd > g.blob.blockOffset) {
         await freeBlocks(oldSlot.core, oldSlot.key, g.blob.blockOffset, clearEnd)
         ensureBlockCounter(oldSlot.core)
-        syncBlockCounter(oldSlot.core).catch(() => {})
       }
       migrated++
       migratedBytes += g.size

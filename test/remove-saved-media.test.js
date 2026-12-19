@@ -190,10 +190,10 @@ async function until(fn, ms) {
   }
 }
 
-async function twoNodes(t, bOpts = {}) {
+async function twoNodes(t, bOpts = {}, aOpts = {}) {
   const dirA = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-a-'))
   const dirB = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-b-'))
-  const a = await createNode({ storage: dirA, bootstrap: [], worklet: true })
+  const a = await createNode({ storage: dirA, bootstrap: [], worklet: true, ...aOpts })
   const b = await createNode({ storage: dirB, bootstrap: [], worklet: true, ...bOpts })
   const links = []
   t.after(async () => {
@@ -299,6 +299,61 @@ test('Remove all saved media: a relay stops advertising the pinned copy it frees
   assert.ok(!(row?.cachedBytes > 0), 'the pinned copy is freed')
   assert.equal(advertisedOn(b, topic), false, 'the freed copy is no longer advertised')
 })
+
+// A file this device frees while a session of it is open: every place that tells peers the file is here reads what is
+// left on disk, not a count the open session kept from before the free. A `freed` row asks right after the blocks are
+// freed, while the open session still stands and the file's gate is held; a `done` row asks once the remove returns,
+// after the catalog refresh Clear Cache runs while that session is still open.
+const FREED_WHILE_OPEN = [
+  {
+    name: 'a catalog refresh does not offer it',
+    at: 'done',
+    ask: async (a, film, topic) => {
+      await a.search(null)
+      return advertisedOn(a, topic)
+    },
+    expect: false
+  },
+  {
+    name: 'the seed list for relays does not carry it',
+    at: 'freed',
+    ask: (a, film) => a.seedableCores({ includeCached: true }).some((c) => c.key === film.blobs),
+    expect: false
+  }
+]
+for (const row of FREED_WHILE_OPEN) {
+  test(`Remove all saved media, freed while open: ${row.name}`, async (t) => {
+    const { a, film, topic } = await twoNodes(t, {}, { announceCache: true })
+    const open = await a.blobCore(film.blobs)
+    const isFilm = (core) => Boolean(core.key) && b4a.toString(core.key, 'hex') === film.blobs
+    let freed = false
+    let asked = false
+    let answer
+    const clear = Hypercore.prototype.clear
+    const close = Hypercore.prototype.close
+    Hypercore.prototype.clear = async function (...args) {
+      const out = await clear.apply(this, args)
+      if (isFilm(this)) freed = true
+      return out
+    }
+    // The short-lived session that freed the blocks closes; the open one stays.
+    Hypercore.prototype.close = async function (...args) {
+      if (row.at === 'freed' && freed && !asked && this !== open && isFilm(this)) {
+        asked = true
+        answer = row.ask(a, film, topic)
+      }
+      return close.apply(this, args)
+    }
+    t.after(() => {
+      Hypercore.prototype.clear = clear
+      Hypercore.prototype.close = close
+    })
+    await a.removeSavedMedia({ include: [film.key] })
+    assert.ok(freed, 'the file was freed')
+    if (row.at === 'done') answer = await row.ask(a, film, topic)
+    assert.equal(answer, row.expect, 'told peers from what is left on disk')
+  })
+}
 
 test('Remove all saved media: a replay of a freed file prefetches and recovers from a stalled peer', async (t) => {
   const { a, b, bytes, film, links } = await twoNodes(t)

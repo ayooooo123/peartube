@@ -148,7 +148,6 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
           skipped++
           continue
         }
-        ctx.net.announceContent(op.blobs)
         const nextOp = {
           type: 'announce',
           id: op.id,

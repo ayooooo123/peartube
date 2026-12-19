@@ -423,7 +423,7 @@ export async function createChannel(ctx) {
     // The pending announce protects the file even if admission outlives this caller.
     const started =
       op?.type === 'announce' && op.blobs && ctx.blobs?.withAnnounceGate
-        ? ctx.blobs.withAnnounceGate(op.blobs, () => appendUnlocked(op))
+        ? ctx.blobs.withAnnounceGate(op.blobs, () => appendUnlocked(op), op.blob)
         : appendUnlocked(op)
     const landing = started.then((res) => (res?.landing ? res.landing : res))
     if (!bounded) return landing

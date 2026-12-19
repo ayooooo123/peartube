@@ -158,7 +158,7 @@ export async function createBlobs(ctx) {
   const queuedAnnounces = new Map()
   // Times this device freed a file it published, by file, counted when the free ends (rule 3).
   const ownedFrees = new Map()
-  function withAnnounceGate(hex, fn) {
+  function withAnnounceGate(hex, fn, blob) {
     const frees = ownedFrees.get(hex) || 0
     queuedAnnounces.set(hex, (queuedAnnounces.get(hex) || 0) + 1)
     const started = withHexGate(hex, () => {
@@ -166,6 +166,9 @@ export async function createBlobs(ctx) {
       if ((ownedFrees.get(hex) || 0) !== frees) {
         throw new Error('Blob core was freed on this device before announcement')
       }
+      // An earlier release did not include this new reference.
+      if (blob && slotSet.has(hex) && releasedSlots[hex]?.length)
+        updateReleasedSlot(hex, blob.blockOffset, blob.blockOffset + blob.blockLength, false)
     }).then(fn)
     const done = () => {
       const queued = queuedAnnounces.get(hex) - 1
@@ -696,7 +699,10 @@ export async function createBlobs(ctx) {
           if (!job.stopped) retryPinLater(key)
         })
         .finally(() => {
-          if (pinJobs.get(key) === job) pinJobs.delete(key)
+          if (pinJobs.get(key) === job) {
+            pinJobs.delete(key)
+            if (job.stopped && pins.has(key)) queuePinDownload(key)
+          }
           const n = (pinningHex.get(job.hex) || 1) - 1
           if (n > 0) pinningHex.set(job.hex, n)
           else pinningHex.delete(job.hex)
@@ -717,7 +723,7 @@ export async function createBlobs(ctx) {
       if (!p.channel || !ctx.net.refreshOverlayTopic(`channel:${p.channel}`)) {
         ctx.net.refreshAllOverlayTopics()
       }
-      if (!(await waitForPeer(core, PIN_PEER_WAIT_MS))) return false
+      if (!(await waitForPeer(core, PIN_PEER_WAIT_MS, job))) return false
     }
     if (job.stopped || ctx.life.closing) return true
     let lastProgressAt = Date.now()
@@ -756,6 +762,7 @@ export async function createBlobs(ctx) {
     const job = pinJobs.get(key)
     if (!job) return
     job.stopped = true
+    job.cancelWait?.()
     job.range?.destroy()
   }
   function pinError(message, status) {
@@ -1018,6 +1025,63 @@ export async function createBlobs(ctx) {
   const isOwnedBlob = (hex) => ownedBlobs.has(hex) || slotSet.has(hex)
   const blobsKey = blobSlots[0].key
 
+  // Only previously released intervals are cache. Slot length, writer ownership and holes
+  // cannot distinguish an offline film from a replay. Commit consent before freeing blocks.
+  const slotPath = join(storage, 'released-slots.json')
+  const releasedSlots = readJsonState(slotPath, {
+    onMissing: {},
+    validate: (v) => v && typeof v === 'object' && !Array.isArray(v)
+  })
+  for (const { key, core } of blobSlots) {
+    const ranges = releasedSlots[key]
+    if (
+      !Array.isArray(ranges) ||
+      !ranges.every(
+        (span) =>
+          Array.isArray(span) &&
+          span.length === 2 &&
+          Number.isSafeInteger(span[0]) &&
+          Number.isSafeInteger(span[1]) &&
+          span[0] >= 0 &&
+          span[0] < span[1] &&
+          span[1] <= core.length
+      )
+    )
+      delete releasedSlots[key]
+  }
+  function updateReleasedSlot(hex, start, end, release) {
+    const prev = releasedSlots[hex] || []
+    const ranges = prev.filter(([a, b]) => a >= end || b <= start)
+    if (release) ranges.push([start, end])
+    else if (ranges.length === prev.length) return
+    writeJsonState(slotPath, { ...releasedSlots, [hex]: ranges }, { mode: 0o600 })
+    releasedSlots[hex] = ranges
+  }
+  const cacheCandidate = (hex) =>
+    !isOwnedBlob(hex) || (slotSet.has(hex) && !!releasedSlots[hex]?.length)
+  async function slotReplayBytes(hex, clear = false, blob = null) {
+    const core = blobCores.get(hex)
+    let bytes = 0
+    for (const [a, b] of releasedSlots[hex] || []) {
+      const start = blob ? Math.max(a, blob.blockOffset) : a
+      const end = blob ? Math.min(b, blob.blockOffset + blob.blockLength) : b
+      if (start >= end) continue
+      const present = await core.count(a, b)
+      // A completely restored film is owned again, even if its pin has just been removed.
+      if (!present || present === b - a) continue
+      const blocks = start === a && end === b ? present : await core.count(start, end)
+      if (!blocks) continue
+      const size = Math.max(1, Math.round((blocks * core.byteLength) / core.length))
+      if (clear) {
+        if (ctx.life.closing || queuedAnnounces.has(hex) || isHeld(hex) || pendingKeep.has(hex))
+          break
+        await freeBlocks(core, hex, start, end)
+      }
+      bytes += size
+    }
+    return bytes
+  }
+
   async function adoptOwned(op) {
     if (!op?.blobs || !HEX64.test(op.blobs)) return false
     const hex = op.blobs.toLowerCase()
@@ -1027,7 +1091,10 @@ export async function createBlobs(ctx) {
   }
 
   async function adoptLocked(hex) {
-    if (isOwnedBlob(hex)) return true
+    if (isOwnedBlob(hex)) {
+      if (await canAnnounce(hex)) ctx.net?.announceContent?.(hex)
+      return true
+    }
     const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
     try {
       await c.ready()
@@ -1869,7 +1936,7 @@ export async function createBlobs(ctx) {
     if (
       !hex ||
       ctx.life.closing ||
-      isOwnedBlob(hex) ||
+      !cacheCandidate(hex) ||
       isHeld(hex) ||
       pendingKeep.has(hex) ||
       hex === keepBlobsHex
@@ -1880,7 +1947,7 @@ export async function createBlobs(ctx) {
       if (
         ctx.life.closing ||
         ctx.storage.coreStorage.closed ||
-        isOwnedBlob(hex) ||
+        !cacheCandidate(hex) ||
         isHeld(hex) ||
         pendingKeep.has(hex) ||
         hex === keepBlobsHex
@@ -1889,7 +1956,8 @@ export async function createBlobs(ctx) {
       }
       if (maxTouchSeq && (lastTouchedSeq.get(hex) || 0) > maxTouchSeq) return 0
       if (checkActive && isBlobActive(hex)) return 0
-      if (!slotSet.has(hex) && blobCores.has(hex)) {
+      if (slotSet.has(hex)) return slotReplayBytes(hex, true)
+      if (blobCores.has(hex)) {
         const openCore = blobCores.get(hex)
         blobCores.delete(hex)
         await openCore.close().catch(() => {})
@@ -1904,8 +1972,7 @@ export async function createBlobs(ctx) {
       ) {
         return 0
       }
-      const isSlot = slotSet.has(hex)
-      if (!isSlot) {
+      {
         const info = await lookupCoreInfo(hex)
         if (info === undefined) return 0
         if (info === null) {
@@ -1920,13 +1987,11 @@ export async function createBlobs(ctx) {
           return 0
         }
       }
-      const core = isSlot
-        ? blobCores.get(hex)
-        : ctx.storage.store.get({
-            key: b4a.from(hex, 'hex'),
-            active: false,
-            createIfMissing: false
-          })
+      const core = ctx.storage.store.get({
+        key: b4a.from(hex, 'hex'),
+        active: false,
+        createIfMissing: false
+      })
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
@@ -1937,9 +2002,7 @@ export async function createBlobs(ctx) {
           pruneStaleCacheEntry(hex)
           return 0
         }
-        const blocks = isSlot
-          ? (await ensureBlockCounter(core, hex).ready, localBlocks(core))
-          : await core.count(0, core.length)
+        const blocks = await core.count(0, core.length)
         if (ctx.life.closing || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) return 0
         if (blocks > 0) {
           clearedBytes = Math.min(
@@ -1968,7 +2031,7 @@ export async function createBlobs(ctx) {
         }
         throw err
       } finally {
-        if (!isSlot) await core.close().catch(() => {})
+        await core.close().catch(() => {})
       }
     })
   }
@@ -2023,6 +2086,8 @@ export async function createBlobs(ctx) {
       })
       const budget = cacheMaxBytes
       let total = cachedTotalBytes()
+      for (const hex of slotSet)
+        if (releasedSlots[hex] && !isHeld(hex)) total += await slotReplayBytes(hex)
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
       // when the budget is larger (or unlimited), and give space back to downloads when they need it.
       const spare = cacheFloorBytes()
@@ -2049,7 +2114,7 @@ export async function createBlobs(ctx) {
       const victims = [...new Set([...blobCores.keys(), ...cachedBlobs.keys()])]
         .filter(
           (hex) =>
-            hex && !isOwnedBlob(hex) && !isHeld(hex) && hex !== playing && !streaming.has(hex)
+            hex && cacheCandidate(hex) && !isHeld(hex) && hex !== playing && !streaming.has(hex)
         )
         .filter((hex) => {
           for (const tag of warmRanges.keys()) if (tag.startsWith(`${hex}:`)) return false
@@ -2140,7 +2205,7 @@ export async function createBlobs(ctx) {
   async function clearCache(key = null, { keepBlobsHex = null, copyBlobs = true } = {}) {
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
-      if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))
+      if (!entry?.blobs || !entry?.blob || !cacheCandidate(entry.blobs) || isHeld(entry.blobs))
         return { clearedBytes: 0, reclaimedBytes: 0 }
       await abortAllStreams(entry.blobs)
       const tag = `${entry.blobs}:${entry.blob.blockOffset}`
@@ -2148,6 +2213,12 @@ export async function createBlobs(ctx) {
         for (const r of warmRanges.get(tag)) r.destroy()
         warmRanges.delete(tag)
         warmFull.delete(tag)
+      }
+      if (slotSet.has(entry.blobs)) {
+        const clearedBytes = await withCacheGate(entry.blobs, () =>
+          slotReplayBytes(entry.blobs, true, entry.blob)
+        )
+        return { clearedBytes, reclaimedBytes: 0 }
       }
       let clearedRange = null
       const clearedBytes = await withCacheGate(entry.blobs, async () => {
@@ -2160,7 +2231,7 @@ export async function createBlobs(ctx) {
         ) {
           return 0
         }
-        if (!slotSet.has(entry.blobs) && blobCores.has(entry.blobs)) {
+        if (blobCores.has(entry.blobs)) {
           const openCore = blobCores.get(entry.blobs)
           blobCores.delete(entry.blobs)
           await openCore.close().catch((err) => {
@@ -2175,8 +2246,7 @@ export async function createBlobs(ctx) {
         ) {
           return 0
         }
-        const isSlot = slotSet.has(entry.blobs)
-        if (!isSlot) {
+        {
           const info = await lookupCoreInfo(entry.blobs)
           if (info === undefined) return 0
           if (info === null) {
@@ -2191,13 +2261,11 @@ export async function createBlobs(ctx) {
             return 0
           }
         }
-        const core = isSlot
-          ? blobCores.get(entry.blobs)
-          : ctx.storage.store.get({
-              key: b4a.from(entry.blobs, 'hex'),
-              active: false,
-              createIfMissing: false
-            })
+        const core = ctx.storage.store.get({
+          key: b4a.from(entry.blobs, 'hex'),
+          active: false,
+          createIfMissing: false
+        })
         try {
           if (!core.opened) await core.ready()
           if (
@@ -2239,11 +2307,9 @@ export async function createBlobs(ctx) {
           }
           throw err
         } finally {
-          if (!isSlot) {
-            await core.close().catch((err) => {
-              logger.debug('blobs clear core close failed:', err?.message || err)
-            })
-          }
+          await core.close().catch((err) => {
+            logger.debug('blobs clear core close failed:', err?.message || err)
+          })
         }
       })
       let reclaimedBytes = 0
@@ -2411,6 +2477,7 @@ export async function createBlobs(ctx) {
             unconfirmed.push(...group.map(copy))
             continue
           }
+          updateReleasedSlot(hex, start, end, true)
           try {
             await freeBlocks(core, hex, start, end)
           } finally {
@@ -2727,7 +2794,8 @@ export async function createBlobs(ctx) {
     }
   }
 
-  async function completeSlot(hex) {
+  async function canAnnounce(hex) {
+    if (!slotSet.has(hex)) return ownedBlobs.has(hex)
     const core = blobCores.get(hex)
     return core?.length > 0 && core.has(0, core.length)
   }
@@ -2738,7 +2806,7 @@ export async function createBlobs(ctx) {
       : decodeOp(JSON.stringify({ ...metaOrOp, type: 'announce' }))
     if (!isStreamableAnnounce(op)) throw new Error('Invalid channel announce payload')
     await ctx.channel.append(op)
-    if (ownedBlobs.has(op.blobs) || (slotSet.has(op.blobs) && (await completeSlot(op.blobs)))) {
+    if (await canAnnounce(op.blobs)) {
       ctx.net.announceContent(op.blobs)
     }
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
@@ -2784,7 +2852,7 @@ export async function createBlobs(ctx) {
         const slice = `${op.id}/${op.blobs}:${op.blob.blockOffset}`
         if (!existing.has(slice)) {
           await ctx.channel.append(op)
-          if (!slotSet.has(op.blobs) || (await completeSlot(op.blobs)))
+          if (!slotSet.has(op.blobs) || (await canAnnounce(op.blobs)))
             ctx.net.announceContent(op.blobs)
           existing.add(slice)
           backfilled++
@@ -3165,18 +3233,20 @@ export async function createBlobs(ctx) {
       })
     ]).finally(() => clearTimeout(timer))
   }
-  function waitForPeer(core, ms) {
+  function waitForPeer(core, ms, job = null) {
     if (core.peers.length > 0) return Promise.resolve(true)
     return new Promise((resolve) => {
       const done = (ok) => {
         clearTimeout(timer)
         core.off('peer-add', onAdd)
         core.off('close', onClose)
+        if (job) job.cancelWait = null
         resolve(ok)
       }
       const onAdd = () => done(true)
       const onClose = () => done(false)
       const timer = setTimeout(() => done(false), ms)
+      if (job) job.cancelWait = onClose
       core.on('peer-add', onAdd)
       core.on('close', onClose)
     })
@@ -3223,9 +3293,9 @@ export async function createBlobs(ctx) {
     for (const alt of others.slice(0, 3)) {
       const pair = `${tag}>${alt.blobs}`
       if (encryptedBlobs.has(alt.blobs) || refused.has(pair)) continue
-      ctx.net.wantContent(alt.blobs)
       const altCore = await blobCore(alt.blobs).catch(() => null)
       if (!altCore) continue
+      if (!slotSet.has(alt.blobs) || !(await canAnnounce(alt.blobs))) ctx.net.wantContent(alt.blobs)
       const same =
         wholeHere(altCore) || (await waitForPeer(altCore, PEER_WAIT_MS))
           ? await sameBytes(core, blob, altCore, alt.blob).catch(() => null)

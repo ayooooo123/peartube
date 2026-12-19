@@ -327,6 +327,171 @@ test('Remove all saved media: legacy slot consent is per range, including overla
   assert.equal(await slot.count(fresh.blockOffset, slot.length), 3)
 })
 
+async function legacyFilm(node, id, bytes, name = 'blobs') {
+  const core = node.store.get({ name })
+  await core.ready()
+  try {
+    const blob = await new Hyperblobs(core, { blockSize: 65536 }).put(bytes)
+    return await node.publishChannel({
+      type: 'announce',
+      id,
+      title: id,
+      blobs: core.key.toString('hex'),
+      blob,
+      size: bytes.length,
+      sha256: sha256(bytes)
+    })
+  } finally {
+    await core.close()
+  }
+}
+
+test('Legacy recovery: partial replay obeys entry, global and automatic cleanup after restart', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-replay-'))
+  let node = await createNode({ storage: dir, bootstrap: [], worklet: true })
+  const { b, links } = await twoNodes(t)
+  t.after(async () => {
+    await node.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const kept = randomBytes(65536)
+  const film = await legacyFilm(node, 'imdb:tt0088763', randomBytes(3 * 65536))
+  const other = await legacyFilm(node, 'imdb:tt0133093', kept)
+  const key = b4a.from(film.blobs, 'hex')
+  const copy = b.store.get({ key })
+  await copy.ready()
+  let core = await node.blobCore(film.blobs)
+  links.push(link(node, b))
+  await copy.download({ start: 0, end: 3 }).done()
+  await node.removeSavedMedia({ include: [film.key] })
+  await core.download({ start: 1, end: 2 }).done()
+  assert.equal(await core.count(0, 3), 1)
+  links.pop()()
+  await node.close()
+  node = await createNode({ storage: dir, bootstrap: [], worklet: true })
+  core = await node.blobCore(film.blobs)
+  await node.clearCache(other.key)
+  assert.equal(await core.count(0, 3), 1)
+  await node.clearCache(null)
+  assert.equal(await core.count(0, 3), 0, 'clear after restart frees only the partial replay')
+  for (const entry of [true, false]) {
+    links.push(link(node, b))
+    await core.download({ start: 0, end: 1 }).done()
+    links.pop()()
+    assert.equal(await core.count(0, 3), 1)
+    if (entry) await node.clearCache(film.key)
+    else {
+      node.setCacheMaxBytes(1)
+      await node.enforceCacheCeiling({ keepHex: 'ff'.repeat(32) })
+    }
+    assert.equal(await core.count(0, 3), 0, 'entry clear and automatic eviction reclaim a replay')
+    assert.equal(sha256(await core.get(3, { wait: false })), sha256(kept))
+  }
+  links.push(link(node, b))
+  await core.download({ start: 0, end: 1 }).done()
+  links.pop()()
+  await node.publishChannel({
+    type: 'announce',
+    id: 'imdb:tt7654444',
+    title: 'Retained excerpt',
+    blobs: film.blobs,
+    blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 65536 },
+    size: 65536,
+    sha256: sha256(await core.get(0, { wait: false }))
+  })
+  await node.clearCache(null)
+  assert.equal(await core.count(0, 1), 1, 'a later overlapping cut never inherited release consent')
+})
+
+test('Legacy recovery: a stopped offline pin cannot swallow its replacement', async (t) => {
+  const { a, b, links } = await twoNodes(t)
+  const bytes = randomBytes(3 * 65536)
+  const film = await legacyFilm(a, 'imdb:tt0088763', bytes)
+  const slot = await a.blobCore(film.blobs)
+  const copy = b.store.get({ key: slot.key })
+  await copy.ready()
+  links.push(link(a, b))
+  await copy.download({ start: 0, end: 3 }).done()
+  links.pop()()
+  await a.removeSavedMedia({ include: [film.key] })
+  assert.ok(await until(() => !slot.peers.length, 3000))
+  const on = slot.on
+  let waiting = false,
+    downloads = 0
+  slot.on = function (name, cb) {
+    if (name === 'peer-add') waiting = true
+    return on.call(this, name, cb)
+  }
+  const download = slot.download
+  slot.download = function (...args) {
+    downloads++
+    return download.apply(this, args)
+  }
+  t.after(() => {
+    slot.on = on
+    slot.download = download
+  })
+  await a.pin(film.key, true)
+  assert.ok(await until(() => waiting, 2000), 'the original pin is waiting for its peer')
+  await a.removeSavedMedia({})
+  await a.pin(film.key, true)
+  links.push(link(a, b))
+  assert.ok(
+    await until(async () => (await slot.count(0, 3)) === 3, 4000),
+    'the replacement pin finishes'
+  )
+  assert.equal(downloads, 1, 'only one generation downloads')
+  links.pop()()
+  await a.removeSavedMedia({})
+  assert.equal(await slot.count(0, 3), 3, 'a fully restored film needs fresh consent')
+  const res = await fetch(film.streamUrl, { signal: AbortSignal.timeout(3000) })
+  assert.equal(sha256(Buffer.from(await res.arrayBuffer())), sha256(bytes))
+})
+
+test('Legacy recovery: migration never advertises a partial slot', async (t) => {
+  for (const remove of [false, true]) {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-guest-'))
+    let node = await createNode({ storage, guest: true, bootstrap: [] })
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const a = await legacyFilm(node, 'imdb:tt0088763', randomBytes(3 * 65536))
+    await legacyFilm(node, 'imdb:tt0133093', randomBytes(65536))
+    if (remove) await node.removeSavedMedia({ include: [a.key] })
+    node.ensureVault()
+    await node.close()
+    node = await createNode({ storage, guest: false, join: false, bootstrap: [] })
+    const migrated = await node.migrateLocalLibrary({ cleanupGhosts: true })
+    assert.equal(migrated.zeroCopy, 2)
+    assert.equal(
+      advertisedOn(node, hypercoreCrypto.discoveryKey(b4a.from(a.blobs, 'hex'))),
+      !remove,
+      'migration offers only the complete slot'
+    )
+  }
+})
+
+test('Legacy recovery: the complete duplicate serves without a lookup and the cleared one needs peers', async (t) => {
+  const { a } = await twoNodes(t)
+  const bytes = randomBytes(3 * 65536)
+  const slot = await legacyFilm(a, 'imdb:tt0088763', bytes)
+  const listed = await legacyFilm(a, 'imdb:tt0133093', bytes, 'listed-copy')
+  const key = b4a.from(listed.blobs, 'hex')
+  const core = a.store.get({ key })
+  await core.ready()
+  await core.clear(0, 2)
+  await a.search(null)
+  const topic = hypercoreCrypto.discoveryKey(b4a.from(slot.blobs, 'hex'))
+  assert.equal((await a.resolveBlob(key, { blob: listed.blob })).key.toString('hex'), slot.blobs)
+  assert.equal(advertisedOn(a, topic), true, 'complete verified duplicate remains available')
+  await a.removeSavedMedia({ include: [slot.key] })
+  assert.equal((await a.resolveBlob(key, { blob: listed.blob })).key.toString('hex'), listed.blobs)
+  assert.equal(advertisedOn(a, topic), false)
+  assert.ok(a.swarm.status(topic)?.isClient)
+  await core.close()
+})
+
 async function twoNodes(t, bOpts = {}, aOpts = {}, size = FILM_BYTES) {
   const dirA = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-a-'))
   const dirB = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-b-'))

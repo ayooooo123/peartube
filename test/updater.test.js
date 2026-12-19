@@ -63,10 +63,12 @@ async function setup(t) {
           return updater.close()
         },
         // The first `name` event, or the first error.
-        next(name) {
+        next(name, matches = () => true) {
           return new Promise((resolve) => {
             const check = () => {
-              const event = events.find((e) => e.event === name || e.event === 'error')
+              const event = events.find(
+                (e) => (e.event === name && matches(e)) || e.event === 'error'
+              )
               if (!event) return
               checks.delete(check)
               resolve(event)
@@ -200,7 +202,9 @@ test(
     await drive.stall()
     const updater = await follow('0.5.0')
 
-    // The update starts as the updater opens: wait for it to reach the missing blocks.
+    const scheduled = await updater.next('update-scheduled')
+    assert.equal(scheduled.event, 'update-scheduled', scheduled.message)
+    // Let the zero-delay boot check request the missing index.
     await new Promise((resolve) => setTimeout(resolve, 1000))
     assert.equal(
       updater.events.some((e) => e.event !== 'update-scheduled'),
@@ -221,13 +225,9 @@ test(
     await drive.stall({ payload: 16 })
     const updater = await follow('0.5.0')
 
-    await new Promise((resolve) => {
-      const check = () =>
-        updater.events.some((e) => e.event === 'updating-progress' && e.bytes > 0)
-          ? resolve()
-          : setTimeout(check, 20)
-      check()
-    })
+    const progress = await updater.next('updating-progress', (e) => e.bytes >= 1024 * 1024)
+    assert.equal(progress.event, 'updating-progress', progress.message)
+    assert.ok(progress.bytes < 4 * 1024 * 1024)
     await new Promise((resolve) => setTimeout(resolve, 500))
     assert.equal(
       updater.events.some((e) => e.event === 'updated' || e.event === 'error'),

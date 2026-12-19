@@ -151,22 +151,29 @@ impl Event {
             Event::Updated { version, .. } => format!("updated version={}", safe_version(version)),
             Event::MinverRequired { minver } => format!("minver-required minver={}", safe_version(minver)),
             Event::Error { code, .. } => {
-                let code = code.as_deref().filter(|code| {
-                    (1..=40).contains(&code.len())
-                        && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                });
-                format!("error code={}", code.unwrap_or("UNKNOWN"))
+                let category = match code.as_deref() {
+                    Some(code @ ("ENOTDIR" | "EACCES" | "ENOSPC" | "ENOENT" | "SESSION_CLOSED"
+                        | "STAGED_OUTSIDE_NEXT" | "UNREADABLE_EVENT" | "UNREADABLE_OUTPUT")) => code,
+                    _ => "UNKNOWN",
+                };
+                format!("error code={category}")
             }
         }
     }
 }
 
-/// `version` if it looks like a semver version, else a placeholder.
+/// Only log the numeric release, never publisher-supplied build or prerelease text.
 fn safe_version(version: &str) -> &str {
-    let well_formed = (1..=64).contains(&version.len())
-        && version.starts_with(|c: char| c.is_ascii_digit())
-        && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b));
-    if well_formed { version } else { "INVALID" }
+    let release = version.split(['-', '+']).next().unwrap_or_default();
+    let mut parts = release.split('.');
+    for _ in 0..3 {
+        if !parts.next().is_some_and(|part| {
+            (1..=10).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return "INVALID";
+        }
+    }
+    if parts.next().is_none() { release } else { "INVALID" }
 }
 
 /// Reads one line from the updater. A bundle staged anywhere but under `next`
@@ -251,13 +258,10 @@ impl Drop for Updater {
 /// The updater [`start`] started, until [`stop`]; once stopped, [`start`] starts none.
 struct Running {
     stopped: bool,
-    /// A [`start`] is spawning the worklet: [`stop`] waits for it.
-    starting: bool,
     updater: Option<Updater>,
 }
 
-static RUNNING: Mutex<Running> = Mutex::new(Running { stopped: false, starting: false, updater: None });
-static STARTED: std::sync::Condvar = std::sync::Condvar::new();
+static RUNNING: Mutex<Running> = Mutex::new(Running { stopped: false, updater: None });
 
 fn running() -> std::sync::MutexGuard<'static, Running> {
     RUNNING.lock().unwrap_or_else(|err| err.into_inner())
@@ -272,24 +276,14 @@ pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
         Plan::Off => Status::Off,
         Plan::MoveToApplications => Status::MoveToApplications,
         Plan::Run(config) => {
-            {
-                let mut running = running();
-                if running.stopped {
-                    return Ok(Status::Off);
-                }
-                running.starting = true;
-            }
-            let spawned = spawn(&config);
+            // Serialize startup and registration with stop so quit cannot miss a worklet.
             let mut running = running();
-            running.starting = false;
-            STARTED.notify_all();
-            let (updater, events) = spawned?;
-            // A quit while the worklet started waits for this, then closes it.
-            let stopped = running.stopped;
-            let previous = running.updater.replace(updater);
-            drop(running);
-            drop(previous);
-            if stopped { Status::Off } else { Status::Running { events } }
+            if running.stopped || running.updater.is_some() {
+                return Ok(Status::Off);
+            }
+            let (updater, events) = spawn(&config)?;
+            running.updater = Some(updater);
+            Status::Running { events }
         }
     })
 }
@@ -306,9 +300,6 @@ pub fn stop() {
     let updater = {
         let mut running = running();
         running.stopped = true;
-        let (mut running, _) = STARTED
-            .wait_timeout_while(running, std::time::Duration::from_secs(5), |running| running.starting)
-            .unwrap_or_else(|err| err.into_inner());
         running.updater.take()
     };
     drop(updater);
@@ -489,6 +480,9 @@ mod tests {
         assert_eq!(logged[1], "updated version=0.5.1");
         assert_eq!(logged[5], "error code=ENOTDIR");
         assert_eq!(logged[9], "error code=UNREADABLE_EVENT");
+        assert_eq!(safe_version("0.5.1+private-sentinel-7f3a"), "0.5.1");
+        let private = Event::Error { code: Some("PRIVATE_SENTINEL".into()), message: SENTINEL.into() };
+        assert_eq!(private.log_line(), "error code=UNKNOWN");
     }
 }
 

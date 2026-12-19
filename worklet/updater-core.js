@@ -90,11 +90,18 @@ export async function startUpdater(
 // wait for blocks that may never come. Closing its store session cancels those reads, so
 // the update fails at once and the updater closes; then the swarm and the store.
 async function close(swarm, updater, session, store) {
-  const closingUpdater = updater === null ? null : updater.close()
-  await session.close()
-  if (closingUpdater !== null) await closingUpdater
-  if (swarm !== null) await swarm.destroy()
-  await store.close()
+  try {
+    const results = await Promise.allSettled([updater?.close(), session.close()])
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
+  } finally {
+    try {
+      await swarm?.destroy()
+    } finally {
+      await store.close()
+    }
+  }
 }
 
 /** @returns {string | undefined} the error's code, when it is a string */

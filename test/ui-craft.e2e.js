@@ -16,6 +16,8 @@ import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 import { page } from '../src/ui.js'
 import { createSettings } from '../src/settings.js'
+import { createCatalog } from '../src/node/catalog.js'
+import { makeAvailabilityCtx } from './catalog-availability-fixture.js'
 
 const TOKEN = randomBytes(16).toString('hex')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -280,6 +282,41 @@ async function withLibrary(results, run, resolved = results[0], audio) {
   }
 }
 
+// The catalog exposes just the best publisher. A download can change that
+// representative while a previously selected occurrence stays in the queue.
+async function publisherSwitch(file) {
+  const specs = [1, 2].map((n) => ({
+    cached: n === 1 ? 20 : 10,
+    entry: {
+      type: 'announce',
+      id: file.id,
+      title: file.title,
+      size: 100,
+      sha256: file.sha256,
+      blobs: String(n).repeat(64),
+      blob: { blockOffset: 0, blockLength: 10, byteOffset: 0, byteLength: 100 }
+    }
+  }))
+  const { ctx } = makeAvailabilityCtx(specs)
+  for (const [i, s] of specs.entries())
+    ctx.blobs.cachedBlobs.set(s.entry.blobs, { blocks: i ? 1 : 2, length: 10, byteLength: 100 })
+  ctx.blobs.entryCachedBytes = async (_, entry) =>
+    ctx.blobs.cachedBlobs.get(entry.blobs).blocks * 10
+  const catalog = createCatalog(ctx)
+  const [before] = await catalog.search()
+  ctx.blobs.cachedBlobs.get(specs[1].entry.blobs).blocks = 6
+  const [after] = await catalog.search()
+  assert.notEqual(before.key, after.key)
+  assert.deepEqual([before.cachedBytes, after.cachedBytes], [20, 60])
+  return [before, after].map((row, i) => ({
+    ...file,
+    key: row.key,
+    size: row.size,
+    cachedBytes: row.cachedBytes,
+    streamUrl: i ? file.streamUrl + '-new' : file.streamUrl
+  }))
+}
+
 let queueAudio
 for (const action of [
   'next',
@@ -301,6 +338,8 @@ for (const action of [
   'replacement missing',
   'replacement distinct',
   'replacement stale seek',
+  'publisher row',
+  'publisher album',
   'replacement leave row',
   'replacement leave album',
   'replacement leave transport',
@@ -344,6 +383,8 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/audio/' + key
     }))
+    const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[2]))
+    if (publisher) results[2] = publisher[0]
     const replacement = action.startsWith('replacement ')
     const network = action.includes('network ')
     const smaller = action.includes('smaller')
@@ -379,7 +420,7 @@ for (const action of [
           await evaluate(`$('listenSaved').click()`)
         await evaluate(`document.querySelector('#albums .album-open').click()`)
         await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
-        const resumeLast = action.startsWith('resume ') || transition || replacement
+        const resumeLast = action.startsWith('resume ') || transition || replacement || publisher
         const last = action === 'previous' || action === 'repeat' || resumeLast || replay
         await evaluate(
           `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
@@ -436,6 +477,27 @@ for (const action of [
           await waitFor('audioEl.seekable.length && audioEl.seekable.end(0) > 77', 'seekable FLAC')
           await evaluate('audioEl.currentTime = 77')
           await waitFor('!audioEl.seeking && audioEl.currentTime >= 77', 'paused at 77 seconds')
+        }
+        if (publisher) {
+          await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
+          results[2] = publisher[1]
+          await evaluate('refresh()')
+          await waitFor(`S.entries[2].cachedBytes === 60`, 'new publisher')
+          await evaluate(
+            action.endsWith(' row')
+              ? `document.querySelectorAll('#detailBody .track-play')[2].click()`
+              : `document.querySelector('#detailBody [data-album]').click()`
+          )
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/Coda-new')
+          await waitFor('audioEl.readyState >= 2 && !audioEl.seeking', 'publisher loaded')
+          assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+          assert.deepEqual(await evaluate('queue.map(e=>e.key)'), [
+            'Dawn',
+            'Beacon',
+            publisher[1].key,
+            'Dawn'
+          ])
+          return
         }
         if (replacement) {
           await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
@@ -701,7 +763,13 @@ for (const action of [
   'unavailable',
   'direct forward',
   'direct backward',
-  'direct available'
+  'direct available',
+  'publisher direct',
+  'publisher automatic',
+  'publisher hash',
+  'publisher size',
+  'publisher locked',
+  'publisher private'
 ]) {
   test(`Saved episode traversal: ${action}`, async () => {
     const results = ['first', 'middle', 'last'].map((key, i) => ({
@@ -715,6 +783,8 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/video/' + key
     }))
+    const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[1]))
+    if (publisher) results[1] = publisher[0]
     await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
       await send('Page.navigate', { url: base + '#watch' })
       await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
@@ -727,6 +797,27 @@ for (const action of [
       await evaluate(`$('pMiniBtn').click()`)
       results[1].cachedBytes = 0
       if (action === 'unavailable') results[2].cachedBytes = 0
+      if (publisher) {
+        const kind = action.split(' ')[1]
+        results[1] = publisher[1]
+        if (kind === 'hash') results[1].sha256 = 'f'.repeat(64)
+        if (kind === 'size') results[1].size++
+        if (kind === 'locked' || kind === 'private') results[1][kind] = true
+        await evaluate('refresh()')
+        await waitFor('S.entries[1].cachedBytes === 60', 'publisher switched')
+        if (kind === 'automatic') {
+          await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+          await waitFor('!videoAutoTimer', 'automatic publisher selection')
+        } else await evaluate('playVideoQueueAt(1)')
+        const allowed = kind === 'direct' || kind === 'automatic'
+        assert.equal(
+          await evaluate('playerEntry.streamUrl'),
+          allowed ? '/video/middle-new' : '/video/first'
+        )
+        assert.equal(await evaluate('videoQueueIdx'), allowed ? 1 : 0)
+        assert.equal(externalPlays.length, 0)
+        return
+      }
       await evaluate('refresh()')
       await waitFor('S.entries[1].cachedBytes === 0', 'middle evicted')
       if (action.startsWith('direct')) {

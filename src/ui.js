@@ -4894,6 +4894,35 @@ function heldAlbum (t) {
   }
   return { ...t, items }
 }
+// Catalog ranking may switch publishers between refreshes. A replacement
+// key is valid only for the same public file, never a title or episode alone.
+function publicFileId (e) {
+  if (!e.id || e.private || e.locked || e.epoch || !(e.size > 0) || !/^[a-f0-9]{64}$/.test(e.sha256)) return null
+  return e.id + '/' + e.sha256 + '/' + e.size
+}
+let catalogFrom = null
+const catalogByKey = new Map()
+let catalogByFile = null
+function currentFile (entry) {
+  if (catalogFrom !== S.entries) {
+    catalogByKey.clear()
+    for (const e of S.entries) catalogByKey.set(e.key, e)
+    catalogByFile = null
+    catalogFrom = S.entries
+  }
+  const exact = catalogByKey.get(entry.key)
+  if (exact) return exact.id === entry.id && exact.sha256 === entry.sha256 && exact.size === entry.size && Boolean(exact.private) === Boolean(entry.private) ? exact : null
+  const id = publicFileId(entry)
+  if (!id) return null
+  if (!catalogByFile) {
+    catalogByFile = new Map()
+    for (const e of S.entries) {
+      const file = publicFileId(e)
+      if (file && playable(e)) catalogByFile.set(file, e)
+    }
+  }
+  return catalogByFile.get(id)
+}
 // Catalog membership survives eviction. Availability only selects which
 // copy can play, never whether two keys identify the same song.
 let songRowsFrom = null
@@ -4912,7 +4941,9 @@ function songRowFor (key) {
   }
   return songRows.get(key)
 }
-function songCopy (key, eligible) {
+function songCopy (song, eligible) {
+  const key = currentFile(song)?.key
+  if (!key) return
   const row = songRowFor(key)
   if (!row) return
   if (row.e.key !== key) {
@@ -4921,14 +4952,14 @@ function songCopy (key, eligible) {
   }
   return eligible(row.e) ? row.e : row.alts.find(eligible)
 }
-const heldSong = key => songCopy(key, heldPlayableSong)
+const heldSong = song => songCopy(song, heldPlayableSong)
 function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
 function canResumeMusic () {
   const current = queue[queueIndex]
   if (!savedMusicView()) return true
   if (!current || npState === 'error') return false
   if (npState === 'done') return queue.every(song => song.savedOnly)
-  return Boolean(heldSong(current.key))
+  return Boolean(heldSong(current))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -7367,7 +7398,7 @@ function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const matches = q => q?.kind === 'entry' && q.entry.key === e.key && Boolean(q.savedOnly) === savedOnly
+      const matches = q => q?.kind === 'entry' && Boolean(q.savedOnly) === savedOnly && currentFile(q.entry)?.key === e.key
       const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
         videoQueueIdx = existingIdx
@@ -7668,7 +7699,7 @@ function matchesCurrentSong (key) {
   const song = queue[queueIndex]
   if (!song) return false
   if (song.key === key) return true
-  const row = songRowFor(song.key)
+  const row = songRowFor(currentFile(song)?.key)
   return Boolean(row && songRowFor(key) === row)
 }
 const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
@@ -7800,7 +7831,7 @@ function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
   if (!song?.savedOnly && !resumeSaved) return song
   // An explicit unrestricted resume may use the same file from the network
   // once. Keep savedOnly on the occurrence for future traversal and replay.
-  const current = heldSong(song.key) || (allowNetwork && songCopy(song.key, canQueue))
+  const current = heldSong(song) || (allowNetwork && songCopy(song, canQueue))
   if (!current) return null
   if (current.key === song.key && current.streamUrl === song.streamUrl) return song
   queueRevision++
@@ -8178,7 +8209,10 @@ const transportIcon = {
   Shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h2c4 0 6 12 11 12h4m-3-3 3 3-3 3M3 18h2c2 0 3-2 5-5m3-4c1-2 2-3 4-3h3m-3-3 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   Repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h14M8 22l-4-4 4-4m13-1v2a3 3 0 0 1-3 3H4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>'
 }
-const tileOf = e => e && libraryTiles().find(t => t.kind === 'album' && t.items.some(i => i.e.key === e.key || i.alts.some(a => a.key === e.key)))
+function tileOf (e) {
+  const row = e && songRowFor(currentFile(e)?.key)
+  return row && libraryTiles().find(t => t.kind === 'album' && t.items.includes(row))
+}
 const transportAction = { Prev: musicPrev, Next: musicNext, Play: musicToggle, Shuffle: shuffleUpcoming, Repeat: () => { repeatList = !repeatList; saveMusic(true); paintBar() } }
 function transportButton (prefix, name) {
   const label = name === 'Prev' ? 'Previous' : name
@@ -10888,15 +10922,9 @@ function renderCatalogItemRow (item) {
 function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
   return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
 }
-let heldVideoFrom = null
-const heldVideos = new Map()
 function heldVideoEntry (entry) {
-  if (heldVideoFrom !== S.entries) {
-    heldVideos.clear()
-    for (const e of S.entries) if (heldBytes(e) > 0 && playable(e)) heldVideos.set(e.key, e)
-    heldVideoFrom = S.entries
-  }
-  return heldVideos.get(entry.key)
+  const current = currentFile(entry)
+  return playable(current) && heldBytes(current) > 0 ? current : null
 }
 
 let videoQueue = []

@@ -77,6 +77,24 @@ const PART_INTO = 'into'
 const placingError = (failure) =>
   `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
 
+// A cross-volume copy changes inode. Record its content before publishing the copy.
+function copyDigest(path) {
+  const hash = createHash('sha256')
+  const buf = b4a.alloc(64 * 1024)
+  const fd = openSync(path, 'r')
+  try {
+    let offset = 0
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, offset)
+      if (!n) return hash.digest('hex')
+      hash.update(buf.subarray(0, n))
+      offset += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+}
+
 // A plain file's identity on disk, `dev:ino` in decimal as the native engine writes it; a rename keeps it, so a
 // placement that finds it at the planned name knows the file there is its download. Undefined off Unix (as natively),
 // for anything but a plain file, and for a number past 2^53 that bare-fs and Node's non-bigint stat cannot hold exactly.
@@ -174,7 +192,12 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   free()
   writeFileSync(
     into,
-    JSON.stringify({ from: resolve(from), to: resolve(to), size: statSync(part).size })
+    JSON.stringify({
+      from: resolve(from),
+      to: resolve(to),
+      size: statSync(part).size,
+      sha256: copyDigest(part)
+    })
   )
   rename(part, to)
   rmSync(from, { force: true })
@@ -1279,6 +1302,10 @@ export function createSoulseekPlugin({
     )
     if (!p || !to.startsWith(resolve(root) + sep)) return
     try {
+      // Old notes need the original download as proof. Keep both paths and the note on mismatch.
+      const source = found(() => copyDigest(note.from))
+      const expected = note.sha256 ?? source
+      if (!expected || (source && source !== expected) || copyDigest(to) !== expected) return
       rmSync(note.from, { force: true })
     } catch (err) {
       logger.warn('soulseek source removal failed:', err?.message || err)

@@ -1181,6 +1181,43 @@ test('a mirror between file systems copies through a temp folder that it makes a
   await second.stop()
 })
 
+test('a stopped copy never takes a same-size replacement as its own', async (t) => {
+  for (const replaced of [true, false]) {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-copy-identity-'))
+    t.after(() => rmSync(storage, { recursive: true, force: true }))
+    const root = join(storage, 'staging')
+    const dir = join(root, '.slsk-part-Ab1234')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'owner'), 'token')
+    const name = '01 - One.flac'
+    const job = jobFixture(storage, {
+      id: 'copy',
+      files: { [name]: track(1) },
+      placing: [{ from: name, to: name, root }],
+      partDir: { dir, token: 'token' }
+    })
+    writeJobs(storage, [job.entry])
+    const from = join(job.workDir, name)
+    const to = join(root, name)
+    assert.throws(
+      () =>
+        moveIntoPlace(from, to, dir, (src, dst) => {
+          crossDeviceRename(src, dst)
+          throw new Error('stop after rename')
+        }),
+      /stop after rename/
+    )
+    if (replaced) writeFileSync(to, track(2))
+    await plugin(storage).stop()
+    assert.equal(shaAt(to), sha(track(replaced ? 2 : 1)))
+    const list = join(root, MIRRORED_LIST)
+    const names = existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
+    assert.equal(names.includes(name), !replaced)
+    if (replaced) assert.equal(shaAt(from), sha(track(1)))
+    else assert.equal(existsSync(from), false)
+  }
+})
+
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned
 // name is a new file that the saved plan does not know. Its note stays until the file is on the list of mirrored files,
 // so the restart lists it, and removal can delete it.

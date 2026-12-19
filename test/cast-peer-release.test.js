@@ -15,24 +15,49 @@ import { pairedToWire, serveControl, stateToWire } from '../src/cast-control.js'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const TV = randomBytes(32).toString('hex')
 
+const FILM = {
+  id: 'film',
+  title: 'Film',
+  size: 10,
+  sha256: '',
+  blobs: randomBytes(32).toString('hex'),
+  blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 10 }
+}
+
 // A node whose peer joins are counted by owner, as src/node/peer-refs.js keeps them, and whose connections reach a
-// TV that answers with `answer`. The `faulted`-th connection (1-based) meets `fault`.
-function fakeNode(t, { fault, faulted, answer }) {
+// TV that answers with `answer` and logs each command it gets in `commands`. The `faulted`-th connection (1-based)
+// meets `fault`. `at(point, n)` runs at each wait of a cast: finding and warming the film, the dial, the TV serving
+// the channel and the TV answering the subscribe.
+function fakeNode(t, { fault, faulted, answer = (n, reply) => reply(), at = async () => {} }) {
   const owners = new Set()
   const conns = []
+  const commands = []
   let dials = 0
   const node = {
     joined: () => owners.size,
     dials: () => dials,
     conns,
+    commands,
     joinLanTopic() {},
     isLanConnection: () => false,
+    async findEntry() {
+      await at('resolve', faulted)
+      return FILM
+    },
+    async search() {
+      return [{ ...FILM, key: 'film-key', source: '', local: true }]
+    },
+    async warm() {
+      await at('warm', faulted)
+    },
+    searchHolders: () => [],
     leavePeer(key, { owner }) {
       owners.delete(`${key}/${owner}`)
     },
     async connectPeer(key, { owner }) {
       const n = ++dials
       owners.add(`${key}/${owner}`)
+      await at('connect', n)
       // As the node's own connectPeer: a peer that never connects is left before the dial rejects.
       if (n === faulted && fault === 'connect timeout') {
         await sleep(20)
@@ -51,16 +76,24 @@ function fakeNode(t, { fault, faulted, answer }) {
       conns.push(a)
       // A TV that serves no cast channel: the open waits out its 10 s timeout.
       if (n !== faulted || fault !== 'open times out') {
-        serveControl(b, {
-          handlers: {
-            pair: () =>
-              answer(n, () =>
-                pairedToWire({ deviceId: 'tv', name: 'TV', publicKey: TV, token: 't' })
-              ),
-            subscribe: () => stateToWire(idleCastState()),
-            command: () => answer(n, () => stateToWire(idleCastState()))
-          }
-        })
+        const serve = () =>
+          serveControl(b, {
+            handlers: {
+              pair: () =>
+                answer(n, () =>
+                  pairedToWire({ deviceId: 'tv', name: 'TV', publicKey: TV, token: 't' })
+                ),
+              subscribe: async () => {
+                await at('subscribe', n)
+                return stateToWire(idleCastState())
+              },
+              command: (wire) => {
+                commands.push({ n, action: wire.action })
+                return answer(n, () => stateToWire(idleCastState()))
+              }
+            }
+          })
+        at('open', n).then(serve)
       }
       return a
     }
@@ -132,3 +165,72 @@ describe(
     }
   }
 )
+
+// Each wait of a cast, an attach and a reattach, and how to reach the faulted channel past it. A stop at any of them
+// must keep the TV from getting a command: no load starts playback on a TV the user already stopped.
+const STOP_SITES = {
+  cast: {
+    faulted: 1,
+    points: ['ensure node', 'resolve', 'warm', 'connect', 'open', 'subscribe'],
+    run: (cast) => cast.castPlay({ receiverId: 'tv', key: 'film-key' })
+  },
+  attach: {
+    faulted: 1,
+    points: ['ensure node', 'connect', 'open', 'subscribe'],
+    run: (cast) => cast.castAttach({ receiverId: 'tv' })
+  },
+  reattach: {
+    faulted: 2,
+    points: ['connect', 'open', 'subscribe'],
+    run: async (cast, node) => {
+      await cast.castAttach({ receiverId: 'tv' })
+      node.conns[0].destroy()
+    }
+  }
+}
+
+describe('a stop during an open sends the TV no command', { concurrency: true }, () => {
+  for (const [site, { faulted, points, run }] of Object.entries(STOP_SITES)) {
+    for (const point of points) {
+      test(`${site} × stop during ${point}`, async (t) => {
+        const storage = mkdtempSync(join(tmpdir(), 'peartube-cast-stop-'))
+        t.after(() => rmSync(storage, { recursive: true, force: true }))
+        writeFileSync(
+          join(storage, 'cast-receivers.json'),
+          JSON.stringify([{ id: 'tv', name: 'TV', publicKey: TV, token: 't' }])
+        )
+        let started = false
+        let stopped = false
+        const cast = createCastController({
+          storage,
+          getNode: () => (started ? node : null),
+          ensureNode: async () => {
+            await at('ensure node', faulted)
+            started = true
+            return node
+          }
+        })
+        t.after(() => cast.close())
+        const at = async (where, n) => {
+          if (where !== point || n !== faulted || stopped) return
+          stopped = true
+          await cast.castStop()
+        }
+        const node = fakeNode(t, { faulted, at })
+        // A reattach needs a node that already runs.
+        if (site === 'reattach') started = true
+
+        await run(cast, node).catch(() => {})
+        for (let i = 0; i < 150 && !stopped; i++) await sleep(20)
+        await sleep(300)
+        assert.ok(stopped, `${site}: the stop came during ${point}`)
+        assert.deepEqual(
+          node.commands.filter((c) => c.n === faulted),
+          [],
+          `${site} × stop during ${point}: the TV got a command after the stop`
+        )
+        assert.equal(cast.status().session, null, `${site} × stop during ${point}: a session plays`)
+      })
+    }
+  }
+})

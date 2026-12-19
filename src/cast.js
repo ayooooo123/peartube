@@ -1489,6 +1489,8 @@ export function createCastController({
   // Each cast or attach owns the session only while no newer cast, attach or stop came after it: those take
   // seconds, and one that finishes after it was replaced must not install its connection.
   let attempt = 0
+  // Stops so far: a cast still resolving its film when one comes opens nothing.
+  let stops = 0
   function closeActiveTransport() {
     attempt++
     // Not active by the time its channel closes: that close must not take the remote back.
@@ -1525,23 +1527,30 @@ export function createCastController({
         if (!closing) castAttach({ receiverId }).catch(() => {})
       }
     }
+    // Each wait below can outlast a stop or a newer cast: after each, a replaced open sends the TV nothing more.
     return withReceiver(target, handlers, async (control, keep) => {
       session.control = control
       session.transport = control.transport
+      stillCurrent(mine)
       await control.call('subscribe', subscribeToWire(target.token))
+      stillCurrent(mine)
       session.state = stateFromWire(await control.call('command', wire, timeoutMs))
-      if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+      stillCurrent(mine)
       session.release = keep()
       active = session
     })
+  }
+
+  function stillCurrent(mine) {
+    if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
   }
 
   // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
   // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
   // slow to answer never holds up another one.
   const opening = new Map()
-  function startSession(receiverId, command, timeoutMs) {
-    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done)
+  function startSession(receiverId, command, timeoutMs, asked = stops) {
+    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done, asked)
     const mine = { done, attempt }
     opening.set(receiverId, mine)
     const settle = () => {
@@ -1552,7 +1561,9 @@ export function createCastController({
   }
 
   // Opens a session with a receiver and sends it `command`: a load, or a status read to take over a TV that plays.
-  async function openAndSend(receiverId, command, timeoutMs, older) {
+  // `asked` is the stop count when the cast was asked for: a stop since then ends it before it opens anything.
+  async function openAndSend(receiverId, command, timeoutMs, older, asked) {
+    if (asked !== stops) throw new Error('A newer cast or stop replaced this one')
     const target = receiverTarget(receiverId)
     if (!target.token && target.auth !== 'open') {
       throw new Error(`Pair with ${target.name} using its 6-character TV code before casting`)
@@ -1561,7 +1572,7 @@ export function createCastController({
     const mine = attempt
     // The older one has lost to this one: it closes its channel once its open or command settles.
     await older?.catch(() => {})
-    if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+    stillCurrent(mine)
     const wire = commandToWire(command, target.token)
     // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
     if (wire.action === 'load') {
@@ -1621,6 +1632,7 @@ export function createCastController({
     size = 0,
     startPositionMs = 0
   }) {
+    const asked = stops
     const node = getNode() || (ensureNode ? await ensureNode() : null)
     if (!node) throw new Error('P2P node is not started')
     const startPos = Math.max(0, Number(startPositionMs) || 0)
@@ -1650,7 +1662,8 @@ export function createCastController({
             magnetUrl,
             startPositionMs: startPos
           },
-          20_000
+          20_000,
+          asked
         )
       } catch (err) {
         // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
@@ -1684,7 +1697,8 @@ export function createCastController({
         magnetUrl,
         startPositionMs: startPos
       },
-      20_000
+      20_000,
+      asked
     )
   }
 
@@ -1703,6 +1717,7 @@ export function createCastController({
       await session.control.call('command', commandToWire(cmd, session.token))
     )
     if (cmd.action === 'stop' && active === session) {
+      stops++
       streamRelay.clear()
       closeActiveTransport()
     }
@@ -1711,7 +1726,9 @@ export function createCastController({
   }
 
   async function castStop({ stopPlayback = true } = {}) {
-    // Also retires a cast still negotiating, so it can't take over after this stop.
+    // Also retires a cast still negotiating, at once: it sends the TV nothing after this stop.
+    stops++
+    attempt++
     if (active && stopPlayback) await castControl({ action: 'stop' }).catch(() => {})
     streamRelay.clear()
     closeActiveTransport()
@@ -1778,6 +1795,7 @@ export function createCastController({
     status,
     async close() {
       closing = true
+      stops++
       await streamRelay.close().catch(() => {})
       closeActiveTransport()
       const prevBrowse = browseHandle

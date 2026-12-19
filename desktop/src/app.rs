@@ -10569,7 +10569,16 @@ impl Render for PearTube {
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);
             self.close_minimized_video(window, cx);
-            return self.render_vault_lock_gate(cx).into_any_element();
+            let strip = if self.update_state.strip_visible(true, matches!(self.screen, Screen::Play(_))) {
+                self.render_update_strip(cx)
+            } else {
+                None
+            };
+            return v_flex()
+                .size_full()
+                .when_some(strip, |gate, strip| gate.child(strip))
+                .child(self.render_vault_lock_gate(cx))
+                .into_any_element();
         }
         if let Some((entry, pos)) = self.pending_watch.take() {
             self.activate_entry(entry, Some(pos), window, cx);
@@ -10623,7 +10632,11 @@ impl Render for PearTube {
         } else {
             None
         };
-        let update_strip = if is_video { None } else { self.render_update_strip(cx) };
+        let update_strip = if self.update_state.strip_visible(false, is_video) {
+            self.render_update_strip(cx)
+        } else {
+            None
+        };
         let video_mini_bar = if is_list {
             self.minimized_video
                 .as_ref()

@@ -449,12 +449,18 @@ pub enum State {
 }
 
 impl State {
+    /// Recovery must not depend on unlocking the engine, even if a player is behind the gate.
+    pub fn strip_visible(&self, locked: bool, video: bool) -> bool {
+        (locked || !video) && !matches!(self, Self::Idle)
+    }
+
     /// What to tell once the updater reports `event`. A staged update stays on offer until a
     /// newer one replaces it, whatever the updater reports about the versions after it.
     pub fn after(self, event: Event) -> Self {
         match (self, event) {
             (_, Event::Updated { version, app }) => Self::Ready(Apply { version, app, ..Apply::default() }),
             (ready @ Self::Ready(_), _) => ready,
+            (kept @ Self::NotUndone { .. }, Event::Error { .. }) => kept,
             (_, Event::Skipped { version }) => Self::Rejected { version },
             (_, Event::MinverRequired { minver }) => Self::TooOld { minver },
             (_, Event::Error { .. }) => Self::Failed,
@@ -485,7 +491,7 @@ pub fn confirm(data_dir: &Path) -> io::Result<Option<Apply>> {
     match load_json_state::<Apply>(&apply).map_err(io::Error::other)? {
         Some(update) if update.version == VERSION => {
             fs::remove_file(&apply)?;
-            remove_dir_all_if_exists(&runtime.join(PREVIOUS))?;
+            cleanup_previous(data_dir);
             Ok(Some(update))
         }
         _ => Ok(None),
@@ -505,28 +511,32 @@ pub fn confirm(data_dir: &Path) -> io::Result<Option<Apply>> {
 ///   in, was undone, or was rolled back, and its record and `previous` go ([`finish_rollback`]
 ///   for a rollback).
 pub fn check_installed(data_dir: &Path, exe: &Path) -> io::Result<()> {
+    check_installed_as(data_dir, exe, VERSION)
+}
+
+fn check_installed_as(data_dir: &Path, exe: &Path, running: &str) -> io::Result<()> {
     let runtime = data_dir.join("pear-runtime");
-    let previous = runtime.join(PREVIOUS);
     let update = read_apply(&runtime.join(APPLY))?;
-    if update.is_none() && !previous.try_exists()? {
+    if update.is_none() && !runtime.join(PREVIOUS).exists() {
         return Ok(());
     }
+    let named = installed_version(exe)?;
     if helper_runs(data_dir)? {
-        return match update {
-            Some(update) if store_refused(&update, exe)? => Err(other_version()),
-            _ => Ok(()),
-        };
+        if named.as_deref().is_some_and(|v| v != running)
+            || update.as_ref().is_some_and(|u| store_refused(u, running))
+        {
+            return Err(other_version());
+        }
+        return Ok(());
+    }
+    // A replacement attempt can overwrite apply.json without ever replacing the bad bundle.
+    // Leave its recovery copy alone until a verified replacement is ready to install.
+    if named.as_deref().is_some_and(|v| v != running) {
+        log_or_print(data_dir, "installed version mismatch: the engine will not open the store");
+        return Ok(());
     }
     match update {
-        Some(update) if runs_update(exe, &update)? => {
-            if store_refused(&update, exe)? {
-                log_or_print(
-                    data_dir,
-                    &format!("{} is installed but runs another version: it does not open the store", safe_version(&update.version)),
-                );
-            }
-            Ok(())
-        }
+        Some(update) if named.as_deref() == Some(update.version.as_str()) => Ok(()),
         Some(update) if update.rolling_back => {
             if let Err(err) = finish_rollback(data_dir) {
                 let line =
@@ -535,34 +545,33 @@ pub fn check_installed(data_dir: &Path, exe: &Path) -> io::Result<()> {
             }
             Ok(())
         }
-        Some(_) => {
-            fs::remove_file(runtime.join(APPLY))?;
-            remove_dir_all_if_exists(&previous)
+        other => {
+            if other.is_some() {
+                fs::remove_file(runtime.join(APPLY))?;
+            }
+            cleanup_previous(data_dir);
+            Ok(())
         }
-        None => remove_dir_all_if_exists(&previous),
     }
 }
 
-/// Whether the app `exe` must not open the engine's store for `update`, which never opened it
-/// and is not this version: the helper swapped it in, or it is the update's own bundle (its
-/// Info.plist names the update's version). Rolling back is the helper's to do, and a bundle that
-/// runs another version than it names cannot confirm.
-fn store_refused(update: &Apply, exe: &Path) -> io::Result<bool> {
-    if update.opened || update.version == VERSION {
-        return Ok(false);
+// Only after confirmation or reconciliation. Installation still requires an empty destination.
+fn cleanup_previous(data_dir: &Path) {
+    if let Err(err) = remove_dir_all_if_exists(&data_dir.join("pear-runtime").join(PREVIOUS)) {
+        log_or_print(data_dir, &format!("previous bundle cleanup deferred ({:?})", err.kind()));
     }
-    Ok(update.installed && !update.rolling_back || runs_update(exe, update)?)
 }
 
-/// Whether `exe` runs from the update's bundle: its Info.plist names the update's version, as
-/// the helper checked before it swapped the bundle in ([`staged_bundle`]). The previous
-/// version's names another. An executable outside a bundle (`cargo run`) is no update's.
-fn runs_update(exe: &Path, update: &Apply) -> io::Result<bool> {
-    let Some(app) = bundle_of(exe) else { return Ok(false) };
-    Ok(bundle_version(app)?.as_deref() == Some(update.version.as_str()))
+fn store_refused(update: &Apply, running: &str) -> bool {
+    update.installed && !update.rolling_back && !update.opened && update.version != running
 }
 
-/// The version that the bundle `app`'s Info.plist names.
+// The signed bundle is independent of apply.json, which confirmation can remove before Worker starts.
+fn installed_version(exe: &Path) -> io::Result<Option<String>> {
+    let Some(app) = bundle_of(exe) else { return Ok(None) };
+    Ok(Some(bundle_version(app)?.ok_or_else(other_version)?))
+}
+
 fn bundle_version(app: &Path) -> io::Result<Option<String>> {
     let plist = fs::read_to_string(app.join("Contents/Info.plist"))?;
     Ok(plist_string(&plist, "CFBundleShortVersionString").map(str::to_string))
@@ -629,11 +638,18 @@ fn durable(step: &'static str) {
 /// Refuses a bundle that must not open the store ([`store_refused`]). worker.rs calls it before
 /// it starts the engine.
 pub fn opening_store(data_dir: &Path, exe: &Path) -> io::Result<()> {
+    opening_store_as(data_dir, exe, VERSION)
+}
+
+fn opening_store_as(data_dir: &Path, exe: &Path, running: &str) -> io::Result<()> {
+    if installed_version(exe)?.as_deref().is_some_and(|v| v != running) {
+        return Err(other_version());
+    }
     let path = data_dir.join("pear-runtime").join(APPLY);
     match read_apply(&path)? {
-        Some(update) if store_refused(&update, exe)? => Err(other_version()),
+        Some(update) if store_refused(&update, running) => Err(other_version()),
         // A rollback that never swapped this version out is over: it opens the store, and stays.
-        Some(update) if update.version == VERSION && !update.opened => {
+        Some(update) if update.version == running && !update.opened => {
             save_apply(&path, &Apply { opened: true, rolling_back: false, ..update })
         }
         _ => Ok(()),
@@ -1188,7 +1204,7 @@ mod apply_tests {
     fn restarting(dir: &Path, data: &Path, version: &str, update: &str) -> (PathBuf, u64) {
         let started = dir.join("started");
         let installed = dir.join("Applications").join(BUNDLE_NAME);
-        let exe = script_app(&installed, "0.4.0", &format!("echo previous >> '{}'", started.display()));
+        let exe = script_app(&installed, "0.4.0", &format!("# previous build\necho previous >> '{}'", started.display()));
         let staged = staged_in(data);
         script_app(&staged, version, &format!("echo update >> '{}'\n{update}", started.display()));
         let attempt = record(data, &Apply { version: version.into(), app: staged, ..Apply::default() })
@@ -1196,15 +1212,25 @@ mod apply_tests {
         (exe, attempt)
     }
 
+    // The old fixture simulates a different build; the staged program runs this test binary.
+    fn fixture_version(exe: &Path) -> &'static str {
+        if fs::read_to_string(exe).unwrap().lines().nth(1) == Some("# previous build") {
+            "0.4.0"
+        } else {
+            VERSION
+        }
+    }
+
     /// The start of the app `exe`, as far as the engine's store: main.rs's check, then the
     /// engine's ([`opening_store`]), then the engine opens its store, which `<store>/opened`
     /// marks with a line of the version that `exe`'s bundle names. Then it confirms the update
     /// if `confirms`, and quits.
     fn engine_starts(data: &Path, exe: &Path, store: &Path, confirms: bool) -> io::Result<()> {
-        check_installed(data, exe)?;
-        opening_store(data, exe)?;
+        let running = fixture_version(exe);
+        check_installed_as(data, exe, running)?;
+        opening_store_as(data, exe, running)?;
         fs::create_dir_all(store)?;
-        let named = bundle_of(exe).map(bundle_version).transpose()?.flatten().unwrap_or_default();
+        let named = installed_version(exe)?.unwrap_or_default();
         let mut opened = fs::OpenOptions::new().create(true).append(true).open(store.join("opened"))?;
         io::Write::write_all(&mut opened, format!("{named}\n").as_bytes())?;
         if confirms {
@@ -1351,9 +1377,8 @@ mod apply_tests {
         save_apply(&apply, &Apply { rolling_back: true, ..update }).expect("record the rollback");
         swap(&runtime.join(PREVIOUS).join(BUNDLE_NAME), app).expect("put the previous version back");
         assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
-        // The previous version starts and finishes the rollback; it runs this test binary's
-        // version, which is not the one it rolled back from.
-        check_installed(&data, &exe).expect("start the previous version");
+        // The previous version starts and finishes the rollback.
+        check_installed_as(&data, &exe, "0.4.0").expect("start the previous version");
         let rejected = read_apply(&runtime.join(REJECTED)).expect("read rejected.json");
         assert_eq!(rejected.map(|update| update.version).as_deref(), Some("0.5.1"));
         assert!(!apply.exists());
@@ -1432,7 +1457,7 @@ mod apply_tests {
             for step in INSTALL_STEPS.iter().chain(after) {
                 crashes.push(Crash { flow, stop: Some(step), fails: None });
             }
-            for fails in [(0, Fail::Sync), (1, Fail::Sync), (0, Fail::Write)] {
+            for fails in [(0, Fail::Sync), (1, Fail::Sync), (0, Fail::Write), (1, Fail::Write)] {
                 crashes.push(Crash { flow, stop: None, fails: Some(fails) });
             }
             for step in ["undo: move the previous version out", "undo: swap the bundles back"] {
@@ -1481,7 +1506,7 @@ mod apply_tests {
             Flow::Kept => VERSION.to_string(),
         };
         let app = dir.join("Applications").join(BUNDLE_NAME);
-        let exe = script_app(&app, "0.4.0", &engine(&data, &store, true));
+        let exe = script_app(&app, "0.4.0", &format!("# previous build\n{}", engine(&data, &store, true)));
         let staged = staged_in(&data);
         script_app(&staged, &named, &engine(&data, &store, false));
         let attempt =
@@ -1496,12 +1521,17 @@ mod apply_tests {
         CRASH_AFTER.with(|stop| stop.set(None));
         crate::state_file::tests::fail_none();
         assert_eq!(helped.is_err(), crash.stop.is_some(), "the helper stops where it should: {helped:?}");
-        let ran = usize::from(crash.new_version_starts()) + usize::from(helped.is_ok());
+        let decision_failed = matches!(crash.fails, Some((1, crate::state_file::tests::Fail::Write)));
+        if decision_failed {
+            assert!(matches!(helped, Ok(Err(_))), "a failed decision cannot trigger another launch");
+        }
+        let ran = usize::from(crash.new_version_starts()) + usize::from(helped.is_ok() && !decision_failed);
         assert_eq!(exits(&store, ran).lines().count(), ran, "the app the helper started quits");
 
         let start = |seen: &mut Vec<_>| {
-            check_installed(&data, &exe).expect("the app starts");
-            let opened = opening_store(&data, &exe).is_ok();
+            let running = fixture_version(&exe);
+            check_installed_as(&data, &exe, running).expect("the app starts");
+            let opened = opening_store_as(&data, &exe, running).is_ok();
             if opened {
                 engine_starts(&data, &exe, &store, true).expect("the engine starts");
             }
@@ -1593,7 +1623,7 @@ mod apply_tests {
         assert!(fs::read_to_string(&exe).expect("the app").contains("previous"));
         assert_eq!(started(&dir, "update\nprevious\n"), "update\nprevious\n");
         // It starts as the app was, and its engine opens the store; the record waits.
-        check_installed(&data, &exe).expect("start the previous version");
+        check_installed_as(&data, &exe, "0.4.0").expect("start the previous version");
         engine_starts(&data, &exe, &dir.join("store"), false).expect("open the store");
         let update = read_apply(&runtime.join(APPLY)).expect("read apply.json");
         assert!(update.as_ref().is_some_and(|update| update.rolling_back && !update.opened), "{update:?}");
@@ -1601,7 +1631,7 @@ mod apply_tests {
         assert!(logged.contains("could not finish rolling back from 0.5.1"), "{logged}");
         // Once rejected.json can be written, the next start records it.
         fs::remove_dir_all(runtime.join(REJECTED)).expect("unblock rejected.json");
-        check_installed(&data, &exe).expect("start again");
+        check_installed_as(&data, &exe, "0.4.0").expect("start again");
         let rejected = read_apply(&runtime.join(REJECTED)).expect("read rejected.json");
         assert_eq!(rejected.map(|update| update.version).as_deref(), Some("0.5.1"));
         assert!(!runtime.join(APPLY).exists());
@@ -1946,11 +1976,11 @@ mod apply_tests {
         let runtime = dir.join("pear-runtime");
         let apply = runtime.join(APPLY);
         fs::create_dir_all(runtime.join(PREVIOUS).join(BUNDLE_NAME)).expect("keep a previous bundle");
-        // The installed bundle, which names no version that the updater restarts into.
+        // The installed bundle runs this version.
         let app = dir.join("Applications").join(BUNDLE_NAME);
         let exe = app.join("Contents/MacOS/PearTube");
         fs::create_dir_all(exe.parent().expect("the MacOS folder")).expect("install the app");
-        let plist = "<plist><dict><key>CFBundleShortVersionString</key><string>0.4.0</string></dict></plist>";
+        let plist = format!("<plist><dict><key>CFBundleShortVersionString</key><string>{VERSION}</string></dict></plist>");
         fs::write(app.join("Contents/Info.plist"), plist).expect("write Info.plist");
         let staged = runtime.join("next/9.0").join(BUNDLE_NAME);
         // While the helper runs:
@@ -2005,6 +2035,91 @@ mod apply_tests {
         let too_old = State::Idle.after(Event::MinverRequired { minver: "0.6.0".into() });
         assert_eq!(too_old, State::TooOld { minver: "0.6.0".into() });
         assert_eq!(State::Idle.after(Event::Error { code: None, message: "offline".into() }), State::Failed);
+    }
+
+    #[test]
+    fn a_failed_second_update_cannot_let_the_wrong_executable_open_the_store() {
+        let _serial = serial();
+        let dir = temp_dir("second-attempt");
+        let data = dir.join("data");
+        let (exe, first) = restarting(&dir, &data, "9.0.1", "exit 1");
+        install(&data, bundle_of(&exe).unwrap(), &exe, first).unwrap();
+        check_installed(&data, &exe).unwrap();
+        assert!(opening_store(&data, &exe).is_err());
+        let next = Apply { version: "9.0.2".into(), app: staged_in(&data), ..Apply::default() };
+        let second = record(&data, &next).unwrap();
+        assert!(finish_update(&data, &exe, second).is_err());
+        assert_eq!(started(&dir, "update\n"), "update\n");
+        for _ in 0..2 {
+            check_installed(&data, &exe).unwrap();
+            confirm(&data).unwrap();
+            assert!(opening_store(&data, &exe).is_err(), "pending attempt replaced the guard");
+            assert!(data.join("pear-runtime/previous").join(BUNDLE_NAME).is_dir());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_undeletable_previous_bundle_does_not_block_repeated_starts() {
+        let _serial = serial();
+        let dir = temp_dir("cleanup");
+        let data = dir.join("data");
+        let runtime = data.join("pear-runtime");
+        let nested = runtime.join(PREVIOUS).join(BUNDLE_NAME).join("Contents/protected");
+        fs::create_dir_all(&nested).unwrap();
+        let sentinel = nested.join("resource");
+        fs::write(&sentinel, b"saved").unwrap();
+        let exe = script_app(&dir.join(BUNDLE_NAME), VERSION, "exit 0");
+        let update = Apply { version: VERSION.into(), installed: true, kept: true, ..Apply::default() };
+        save_apply(&runtime.join(APPLY), &update).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+        let confirmed = confirm(&data);
+        let starts = [check_installed(&data, &exe), check_installed(&data, &exe)];
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"saved");
+        assert!(starts.iter().all(Result::is_ok), "{starts:?}");
+        assert_eq!(confirmed.unwrap(), Some(update));
+        opening_store(&data, &exe).unwrap();
+        check_installed(&data, &exe).unwrap();
+        assert!(!runtime.join(PREVIOUS).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn locked_vault_offers_a_staged_restart_even_over_video() {
+        let ready = State::Idle.after(Event::Updated { version: "9.1.0".into(), app: "/next/app".into() });
+        assert!(ready.strip_visible(true, false));
+        assert!(ready.strip_visible(true, true));
+        assert!(!ready.strip_visible(false, true));
+        assert!(!State::Idle.strip_visible(true, false));
+    }
+
+    #[test]
+    fn a_kept_notice_survives_an_async_startup_error() {
+        let kept = Apply { version: VERSION.into(), kept: true, opened: true, ..Apply::default() };
+        let state = State::at_start(Some(kept), true);
+        let error = Event::Error { code: None, message: "startup failed".into() };
+        assert_eq!(state.after(error), State::NotUndone { version: VERSION.into() });
+    }
+
+    #[test]
+    fn confirmation_before_worker_start_does_not_bypass_the_bundle_check() {
+        let _serial = serial();
+        let dir = temp_dir("early-confirm");
+        let data = dir.join("data");
+        let exe = script_app(&dir.join(BUNDLE_NAME), "9.0.1", "exit 0");
+        let apply = data.join("pear-runtime").join(APPLY);
+        let pending = Apply { version: VERSION.into(), installed: true, ..Apply::default() };
+        save_apply(&apply, &pending).unwrap();
+        assert_eq!(confirm(&data).unwrap(), Some(pending.clone()));
+        assert!(!apply.exists());
+        assert!(opening_store(&data, &exe).is_err());
+        opening_store(&data, &dir.join("target/debug/peartube")).unwrap();
+        let valid = script_app(&dir.join("valid").join(BUNDLE_NAME), VERSION, "exit 0");
+        save_apply(&apply, &pending).unwrap();
+        assert_eq!(confirm(&data).unwrap(), Some(pending));
+        opening_store(&data, &valid).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

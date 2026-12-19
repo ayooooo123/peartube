@@ -425,7 +425,13 @@ fun App(model: AppModel, player: PlayerHost) {
                                                     bottomPadding = floatingBottomInset,
                                                 )
                                             } else {
-                                                CreatorsFollowing(model, topPadding = effectiveTop, bottomPadding = floatingBottomInset)
+                                                CreatorsFollowing(
+                                                    model = model,
+                                                    catalog = catalog,
+                                                    onOpenTitle = onOpenTitle,
+                                                    topPadding = effectiveTop,
+                                                    bottomPadding = floatingBottomInset,
+                                                )
                                             }
                                             Room.Search -> SearchScreen(
                                                 model = model,

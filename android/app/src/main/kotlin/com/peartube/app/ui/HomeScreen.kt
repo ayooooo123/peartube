@@ -71,6 +71,7 @@ import com.peartube.app.AppModel
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalImageCache
+import com.peartube.app.FollowedChannel
 import com.peartube.app.HomeScope
 import com.peartube.app.ListenTab
 import com.peartube.app.LibraryCatalog
@@ -231,15 +232,14 @@ fun HomeScreen(
         becauseYouWatchedShelves.take(3)
     }
     // Wave 2 #4: The Porch — one equal slot per followed channel ordered by latest drop, zero probes.
-    val allPorchRows = remember(catalog.tiles, entries, status, settings) {
-        buildPorchRows(catalog, entries, status, settings)
-    }
-    val scopedPorchRows = remember(allPorchRows, scope) {
-        when (scope) {
-            HomeScope.Music -> allPorchRows.filter { it.featuredTile.kind == LibraryKind.Album }
-            HomeScope.Watch -> allPorchRows.filter { it.featuredTile.kind != LibraryKind.Album }
-            else -> allPorchRows
+    val followedChannels by model.followedChannels.collectAsState()
+    val scopedPorchRows = remember(catalog.tiles, entries, followedChannels, scope) {
+        val kind = when (scope) {
+            HomeScope.Music -> PorchKind.Music
+            HomeScope.Watch -> PorchKind.Video
+            else -> PorchKind.Any
         }
+        buildPorchRows(catalog, entries, followedChannels, kind)
     }
     val films = remember(catalog.movies, catalog.series) {
         (catalog.movies + catalog.series).sortedBy { it.title.lowercase() }
@@ -2022,35 +2022,32 @@ internal data class PorchPersonRow(
     val latestOrder: Int,
 )
 
+/** Which items a Porch row features: Music › Home shows each channel's latest album, Creators its latest video. */
+internal enum class PorchKind {
+    Any, Music, Video;
+
+    fun includes(tileKind: LibraryKind): Boolean = when (this) {
+        Any -> true
+        Music -> tileKind == LibraryKind.Album
+        Video -> tileKind != LibraryKind.Album
+    }
+}
+
 /**
  * Wave 2 #4 — The Porch (`From People You Follow`):
- * Every followed channel with catalog entries receives exactly one equal slot ordered by latest drop.
- * Zero per-file probes; pure derivation from synced channel metadata & catalog tiles.
+ * Every followed native channel ([FollowedChannels], the one list of follows) with catalog entries of [kind]
+ * receives exactly one equal slot, showing its latest item of that kind, ordered by latest drop. A channel with both
+ * music and videos shows in both rooms. Zero per-file probes; pure derivation from the follows & catalog tiles.
  */
 internal fun buildPorchRows(
     catalog: LibraryCatalog,
     entries: List<Entry>,
-    status: Status?,
-    settings: Settings,
+    followed: List<FollowedChannel>,
+    kind: PorchKind = PorchKind.Any,
 ): List<PorchPersonRow> {
     if (catalog.tiles.isEmpty()) return emptyList()
 
-    val ownKeys = HashSet<String>()
-    status?.channel?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.tracker?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.sources.orEmpty()
-        .filter { it.primary && it.key.isNotBlank() }
-        .forEach { ownKeys.add(it.key.trim().lowercase(Locale.ROOT)) }
-
-    val aliasByKey = LinkedHashMap<String, String>()
-    for (s in settings.sources) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
-    for (s in status?.sources.orEmpty()) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
+    val nameByKey = followed.filter { it.nativeKey.isNotEmpty() }.associate { it.nativeKey to it.name }
 
     val entryOrderByKey = HashMap<String, Int>(entries.size)
     entries.forEachIndexed { idx, e -> entryOrderByKey[e.key] = idx }
@@ -2059,7 +2056,7 @@ internal fun buildPorchRows(
     for (tile in catalog.tiles) {
         val sourcesForTile = tile.items
             .map { it.entry.source.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() && it !in ownKeys }
+            .filter { it in nameByKey }
             .distinct()
         for (src in sourcesForTile) {
             tilesBySource.getOrPut(src) { mutableListOf() }.add(tile)
@@ -2067,11 +2064,13 @@ internal fun buildPorchRows(
     }
     if (tilesBySource.isEmpty()) return emptyList()
 
-    return tilesBySource.entries.map { (srcKey, tiles) ->
-        val name = aliasByKey[srcKey]?.takeIf { it.isNotBlank() } ?: "Channel ${srcKey.take(6)}"
-        var bestTile = tiles.first()
+    return tilesBySource.entries.mapNotNull { (srcKey, tiles) ->
+        val name = nameByKey.getValue(srcKey)
+        val kindTiles = tiles.filter { kind.includes(it.kind) }
+        if (kindTiles.isEmpty()) return@mapNotNull null
+        var bestTile = kindTiles.first()
         var bestOrder = -1
-        for (t in tiles) {
+        for (t in kindTiles) {
             val tileOrder = t.items
                 .filter { it.entry.source.trim().lowercase(Locale.ROOT) == srcKey }
                 .maxOfOrNull { entryOrderByKey[it.entry.key] ?: -1 }

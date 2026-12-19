@@ -94,6 +94,9 @@ import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.CreatorSuggestion
 import com.peartube.app.CreatorsFeedBundle
 import com.peartube.app.CreatorsFeedFilter
+import com.peartube.app.FollowedChannel
+import com.peartube.app.FollowsLoad
+import com.peartube.app.followsLoad
 import com.peartube.app.CreatorsShelfLogic
 import com.peartube.app.CreatorsVideoShelf
 import com.peartube.app.DiscoverCreator
@@ -801,10 +804,12 @@ fun CreatorsFeed(
     val status by model.status.collectAsState()
     val settings by model.settings.collectAsState()
     val entries by model.entries.collectAsState()
-    // Followed channels whose latest item is a video; channels whose latest is an album stay on Music › Home.
-    val videoChannels = remember(catalog.tiles, entries, status, settings) {
-        buildPorchRows(catalog, entries, status, settings).filter { it.featuredTile.kind != LibraryKind.Album }
+    val followed by model.followedChannels.collectAsState()
+    // Each followed channel with videos, featuring its latest video; its music shows on Music › Home.
+    val videoChannels = remember(catalog.tiles, entries, followed) {
+        buildPorchRows(catalog, entries, followed, PorchKind.Video)
     }
+    val latestTiles = remember(catalog.tiles, entries, followed) { latestTilesByChannel(catalog, entries, followed) }
     val discoverCreators by model.discoverCreators.collectAsState()
     val discoverFeed by model.discoverFeed.collectAsState()
     val discoverLoading by model.discoverLoading.collectAsState()
@@ -830,6 +835,8 @@ fun CreatorsFeed(
             followBusy = discoverFollowBusy,
             sourceFilter = discoverSourceFilter,
             featured = if (settings.privateRouting) emptyList() else featuredCreators,
+            followed = followed,
+            openFollowed = { openFollowedChannel(model, it, latestTiles, onOpenTitle) },
             videoChannels = videoChannels,
             onOpenTitle = onOpenTitle,
             bottomPadding = bottomPadding,
@@ -850,11 +857,55 @@ fun CreatorsFeed(
     }
 }
 
-/** Creators › Following: every followed channel; a tap opens the channel page. */
+/** Each followed native channel's latest item of any kind, keyed by native key. */
+internal fun latestTilesByChannel(
+    catalog: LibraryCatalog,
+    entries: List<Entry>,
+    followed: List<FollowedChannel>,
+): Map<String, LibraryTile> = buildPorchRows(catalog, entries, followed).associate { it.sourceKey to it.featuredTile }
+
+/**
+ * Opens a followed channel: a native channel's latest item (an album opens the album page, a video its title page);
+ * an external creator its channel page; a native channel with nothing synced yet says so.
+ */
+internal fun openFollowedChannel(
+    model: AppModel,
+    channel: FollowedChannel,
+    latestTiles: Map<String, LibraryTile>,
+    onOpenTitle: (String) -> Unit,
+) {
+    val tile = latestTiles[channel.nativeKey]
+    val creator = channel.creator
+    when {
+        tile?.kind == LibraryKind.Album -> model.pushScreen(Screen.AlbumDetail(tile.key))
+        tile != null -> onOpenTitle(tile.key)
+        channel.nativeKey.isEmpty() && creator != null -> model.openCreatorChannel(
+            url = creator.url,
+            source = creator.source,
+            name = creator.displayName,
+            creatorId = creator.id,
+        )
+        else -> model.notice.value = "Nothing from ${channel.name} has synced yet"
+    }
+}
+
+/** Creators › Following: every followed channel, native and external ([AppModel.followedChannels]); a tap opens it. */
 @Composable
-fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp = 24.dp) {
+fun CreatorsFollowing(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    onOpenTitle: (String) -> Unit,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 24.dp,
+) {
     val status by model.status.collectAsState()
-    val creators by model.discoverCreators.collectAsState()
+    val entries by model.entries.collectAsState()
+    val creators by model.followedChannels.collectAsState()
+    val latestTiles = remember(catalog.tiles, entries, creators) { latestTilesByChannel(catalog, entries, creators) }
+    val loaded by model.discoverCreatorsLoaded.collectAsState()
+    val loading by model.discoverCreatorsLoading.collectAsState()
+    val error by model.discoverError.collectAsState()
+    val load = followsLoad(loaded, loading, error, effectiveLoopbackApiUrl(status?.apiUrl) != null)
     val followBusy by model.discoverFollowBusy.collectAsState()
     var showFollowDialog by remember { mutableStateOf(false) }
     val apiBase = effectiveLoopbackApiUrl(status?.apiUrl ?: model.loopbackApi.baseUrl())
@@ -873,9 +924,16 @@ fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp 
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (creators.isEmpty()) "You follow no channels yet" else "${creators.size} channels",
+                    text = when {
+                        creators.isNotEmpty() -> "${creators.size} channels"
+                        load == FollowsLoad.Loaded -> "You follow no channels yet"
+                        load == FollowsLoad.Loading -> "Loading followed channels…"
+                        load == FollowsLoad.Offline -> "Followed channels load when PearTube is connected"
+                        else -> "Couldn't load followed channels"
+                    },
                     color = Dim,
                     fontSize = 13.sp,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 Row(
                     modifier = Modifier
@@ -891,18 +949,41 @@ fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp 
                 }
             }
         }
-        items(creators, key = { "following-${it.id.ifBlank { it.url }}" }) { creator ->
+        if (load != FollowsLoad.Loaded && creators.isNotEmpty()) {
+            item(key = "following-load") {
+                Text(
+                    text = when (load) {
+                        FollowsLoad.Loading -> "Loading channels you follow on other platforms…"
+                        FollowsLoad.Offline -> "Channels you follow on other platforms load when PearTube is connected"
+                        else -> "Couldn't load channels you follow on other platforms"
+                    },
+                    color = Dim,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                )
+            }
+        }
+        if (load == FollowsLoad.Error) {
+            item(key = "following-retry") {
+                Text(
+                    text = "Retry",
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                        .clip(PillShape)
+                        .background(CardElevated)
+                        .clickable { model.loadDiscoverCreators(autoLoadFeed = false) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
+        items(creators, key = { "following-${it.source}-${it.nativeKey.ifBlank { it.creator?.id?.ifBlank { it.creator.url } ?: it.name }}" }) { creator ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        model.openCreatorChannel(
-                            url = creator.url,
-                            source = creator.source,
-                            name = creator.displayName,
-                            creatorId = creator.id,
-                        )
-                    }
+                    .clickable { openFollowedChannel(model, creator, latestTiles, onOpenTitle) }
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -910,13 +991,13 @@ fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp 
                 LoopbackAvatar(
                     apiUrl = apiBase,
                     path = creator.avatar,
-                    name = creator.displayName,
+                    name = creator.name,
                     source = creator.source,
                     modifier = Modifier.size(48.dp).clip(CircleShape),
                 )
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = creator.displayName,
+                        text = creator.name,
                         color = Ink,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -924,7 +1005,7 @@ fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp 
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = creator.handle.ifBlank { creator.source },
+                        text = creator.handle.ifBlank { CreatorsShelfLogic.platformLabel(creator.source) },
                         color = Dim,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -959,6 +1040,8 @@ private fun WatchCreatorsBrowser(
     followBusy: Boolean,
     sourceFilter: String,
     featured: List<CreatorSuggestion>,
+    followed: List<FollowedChannel>,
+    openFollowed: (FollowedChannel) -> Unit,
     videoChannels: List<PorchPersonRow>,
     onOpenTitle: (String) -> Unit,
     bottomPadding: Dp,
@@ -1162,13 +1245,13 @@ private fun WatchCreatorsBrowser(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = if (creators.isEmpty()) "Channels" else "Following",
+                                text = if (followed.isEmpty()) "Channels" else "Following",
                                 color = Ink,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.2).sp,
                             )
-                            if (creators.isNotEmpty()) {
+                            if (followed.isNotEmpty()) {
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
@@ -1176,7 +1259,7 @@ private fun WatchCreatorsBrowser(
                                         .padding(horizontal = 8.dp, vertical = 2.dp),
                                 ) {
                                     Text(
-                                        text = creators.size.toString(),
+                                        text = followed.size.toString(),
                                         color = Dim,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1218,24 +1301,17 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
-                    if (creators.isNotEmpty()) {
+                    if (followed.isNotEmpty()) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            items(creators, key = { "fc-${it.id.ifBlank { it.url }}" }) { creator ->
+                            items(followed, key = { "fc-${it.source}-${it.nativeKey.ifBlank { it.creator?.id?.ifBlank { it.creator.url } ?: it.name }}" }) { creator ->
                                 val ringTint = sourceAccentColor(creator.source).copy(alpha = 0.55f)
                                 Column(
                                     modifier = Modifier
                                         .width(68.dp)
-                                        .clickable {
-                                            model.openCreatorChannel(
-                                                url = creator.url,
-                                                source = creator.source,
-                                                name = creator.displayName,
-                                                creatorId = creator.id,
-                                            )
-                                        },
+                                        .clickable { openFollowed(creator) },
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
@@ -1250,13 +1326,13 @@ private fun WatchCreatorsBrowser(
                                         LoopbackAvatar(
                                             apiUrl = apiBase,
                                             path = creator.avatar,
-                                            name = creator.displayName,
+                                            name = creator.name,
                                             source = creator.source,
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }
                                     Text(
-                                        text = creator.displayName,
+                                        text = creator.name,
                                         color = Ink,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
@@ -1472,7 +1548,9 @@ private fun WatchCreatorsBrowser(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = if (privateRouting) {
+                            text = if (privateRouting && followed.isNotEmpty()) {
+                                "The channels you follow have no videos here yet; their music is on Music › Home."
+                            } else if (privateRouting) {
                                 "Follow a YouTube, Rumble, Odysee, or PeerTube channel to build your feed."
                             } else {
                                 "Try switching platform or topic, or pull down to refresh."
@@ -1570,7 +1648,7 @@ private fun WatchCreatorsBrowser(
                 item(key = "watch-creators-discover-channels") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(
-                            title = if (creators.isEmpty()) "Discover channels" else "More channels to follow",
+                            title = if (followed.isEmpty()) "Discover channels" else "More channels to follow",
                             horizontalPadding = 16.dp,
                         )
                         LazyRow(

@@ -147,7 +147,7 @@ class SignatureCraftTest {
             ),
         )
 
-        val rows = buildPorchRows(catalog, entries, status, Settings())
+        val rows = buildPorchRows(catalog, entries, FollowedChannels.of(Settings(), status, emptyList()))
         assertEquals(2, rows.size)
         // Maya's second album is last in entries -> Maya appears first, with exactly 1 slot summarizing 2 albums
         assertEquals("Maya", rows[0].name)

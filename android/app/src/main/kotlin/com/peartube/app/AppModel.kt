@@ -1335,6 +1335,14 @@ class AppModel(private val app: Application) {
     val metaError = MutableStateFlow<String?>(null)
     val metaMessage = MutableStateFlow<String?>(null)
     val discoverCreators = MutableStateFlow<List<DiscoverCreator>>(emptyList())
+    /** The followed-creator list is being fetched, or has been fetched once ([FollowsLoad]). */
+    val discoverCreatorsLoading = MutableStateFlow(false)
+    val discoverCreatorsLoaded = MutableStateFlow(false)
+
+    /** The one list of followed channels (native and external); every surface that shows follows reads it. */
+    val followedChannels: StateFlow<List<FollowedChannel>> = combine(settings, status, discoverCreators) { s, st, c ->
+        FollowedChannels.of(s, st, c)
+    }.stateIn(scope, SharingStarted.Eagerly, FollowedChannels.of(settings.value, status.value, discoverCreators.value))
     val discoverFeed = MutableStateFlow(DiscoverFeed())
     val discoverBrowse = MutableStateFlow<DiscoverBrowseResult?>(null)
     val discoverLoading = MutableStateFlow(false)
@@ -7432,6 +7440,7 @@ class AppModel(private val app: Application) {
         }
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
+        discoverCreatorsLoaded.value = false
         _recentWatches.value = emptyList()
         _becauseYouWatchedShelves.value = emptyList()
         becauseYouWatchedJob?.cancel()
@@ -8690,10 +8699,14 @@ class AppModel(private val app: Application) {
 
     fun loadDiscoverCreators(autoLoadFeed: Boolean = false) {
         if (effectiveLoopbackApiUrl(status.value?.apiUrl) == null) return
+        discoverCreatorsLoading.value = true
         scope.launch {
-            loopbackApi.listDiscoverCreators().fold(
+            val result = loopbackApi.listDiscoverCreators()
+            discoverCreatorsLoading.value = false
+            result.fold(
                 onSuccess = { list ->
                     discoverCreators.value = list
+                    discoverCreatorsLoaded.value = true
                     discoverError.value = null
                     if (autoLoadFeed && list.isNotEmpty()) {
                         loadDiscoverFeed(refresh = false)
@@ -8725,6 +8738,7 @@ class AppModel(private val app: Application) {
                 onSuccess = { feed ->
                     discoverFeed.value = feed
                     discoverCreators.value = feed.creators
+                    discoverCreatorsLoaded.value = true
                     discoverLoading.value = false
                 },
                 onFailure = { err ->
@@ -8889,6 +8903,7 @@ class AppModel(private val app: Application) {
             ).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
+                    discoverCreatorsLoaded.value = true
                     discoverFollowBusy.value = false
                     res.creator?.let { creator ->
                         val srcName = creator.source.ifBlank { source.orEmpty().lowercase(Locale.ROOT) }.ifBlank { "web" }
@@ -8951,6 +8966,7 @@ class AppModel(private val app: Application) {
             loopbackApi.unfollowDiscoverCreator(clean).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
+                    discoverCreatorsLoaded.value = true
                     syncExternalFollowState(res.creators)
                     if (existingCreator != null && existingCreator.source.isNotBlank()) {
                         val canonKey = DiscoverAccountKeyLogic.canonicalKey(
@@ -10597,6 +10613,7 @@ class AppModel(private val app: Application) {
                 handle = creator.handle.ifBlank { null },
             ).onSuccess { res ->
                 discoverCreators.value = res.creators
+                discoverCreatorsLoaded.value = true
                 anyChanged = true
             }
         }
@@ -10608,6 +10625,7 @@ class AppModel(private val app: Application) {
             if (matchedId.isBlank()) continue
             loopbackApi.unfollowDiscoverCreator(matchedId).onSuccess { res ->
                 discoverCreators.value = res.creators
+                discoverCreatorsLoaded.value = true
                 anyChanged = true
             }
         }

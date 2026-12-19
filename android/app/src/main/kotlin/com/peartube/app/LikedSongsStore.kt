@@ -380,6 +380,9 @@ class SongCollectionFileStore(private val file: File) {
     }
 }
 
+/** YouTube Music songs kept per followed artist; a library artist's own songs are not capped. */
+const val BACKFILLED_ARTIST_SONG_LIMIT = 300
+
 /** A followed/favorited artist with a cached snapshot of their songs for instant Liked Songs blending. */
 data class FavoriteArtistRecord(
     val browseId: String = "",
@@ -410,7 +413,7 @@ data class FavoriteArtistRecord(
         .put(
             "songs",
             JSONArray().apply {
-                songs.take(300).forEach { put(it.toJson()) }
+                songs.forEach { put(it.toJson()) }
             },
         )
 
@@ -477,7 +480,7 @@ object FavoriteArtistReducer {
                     browseId = existing.browseId.ifBlank { browseId.trim() },
                     artUrl = artUrl.trim().ifBlank { existing.artUrl },
                     subscribers = subscribers.trim().ifBlank { existing.subscribers },
-                    songs = if (songs.isNotEmpty()) songs.distinctBy { it.id }.take(300) else existing.songs,
+                    songs = if (songs.isNotEmpty()) songs.distinctBy { it.id }.take(BACKFILLED_ARTIST_SONG_LIMIT) else existing.songs,
                 )
             }
         }

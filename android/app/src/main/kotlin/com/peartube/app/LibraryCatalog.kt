@@ -103,7 +103,7 @@ data class LibraryCatalog(
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
     /** The library artist with songs under [name], if any: the one membership rule for follows. */
-    fun libraryArtist(name: String): ArtistGroup? = artistByKey(fold(name))
+    fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))
     fun albumsByArtist(artistName: String, excludeKey: String? = null): List<LibraryTile> {
         val folded = fold(artistName)
         if (folded.isEmpty()) return emptyList()
@@ -638,14 +638,20 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
     return merged
 }
 
+private const val UNKNOWN_ARTIST = "Unknown artist"
+private val unknownArtistFolded = fold(UNKNOWN_ARTIST)
+
+/** The key the catalog groups an artist under; a blank artist and its display name, Unknown artist, share one. */
+fun libraryArtistKey(name: String): String = fold(name).let { if (it.isEmpty() || it == unknownArtistFolded) "unknown" else it }
+
 fun buildArtists(albums: List<LibraryTile>): List<ArtistGroup> {
     val byArtist = LinkedHashMap<String, MutableList<LibraryTile>>()
     for (album in albums) {
-        val artistKey = fold(album.artist).ifEmpty { "unknown" }
+        val artistKey = libraryArtistKey(album.artist)
         byArtist.getOrPut(artistKey) { mutableListOf() }.add(album)
     }
     return byArtist.entries.map { (key, list) ->
-        val displayName = list.firstNotNullOfOrNull { it.artist.takeIf { a -> a.isNotBlank() } } ?: "Unknown artist"
+        val displayName = list.firstNotNullOfOrNull { it.artist.takeIf { a -> a.isNotBlank() } } ?: UNKNOWN_ARTIST
         val sortedAlbums = list.sortedBy { it.album.lowercase(Locale.ROOT) }
         val tracks = sortedAlbums.flatMap { alb -> alb.items.map { TrackRow(alb, it) } }
         ArtistGroup(

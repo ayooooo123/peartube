@@ -71,6 +71,7 @@ import com.peartube.app.AppModel
 import com.peartube.app.ArtistGroup
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.Entry
 import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
@@ -179,7 +180,7 @@ internal fun albumMetaLine(album: LibraryTile, durationSec: Double?): String = l
 internal fun bandChannelKeys(catalog: LibraryCatalog, followed: List<FollowedChannel>, artistKey: String): Set<String> =
     followed.map { it.nativeKey.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.filter { key ->
         val albums = catalog.albums.filter { album -> album.items.any { it.entry.source.trim().lowercase(Locale.ROOT) == key } }
-        albums.isNotEmpty() && albums.all { fold(it.artist) == artistKey }
+        albums.isNotEmpty() && albums.all { libraryArtistKey(it.artist) == artistKey }
     }.toSet()
 
 /** The artist page's "Music videos and live": the videos the band's own channels hold. */

@@ -1673,10 +1673,12 @@ class AppModel(private val app: Application) {
         if (cleanName.isEmpty()) return false
         // A library artist's songs are its library tracks; only other artists are looked up on YouTube Music.
         val libraryArtist = catalog.value.libraryArtist(cleanName)
+        // Distinct ids, as the store reloads them.
         val savedSongs = if (songs.isEmpty() && libraryArtist != null) {
-            libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }
+            libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
         } else {
-            songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }
+            songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }.distinctBy { it.id }
+                .take(BACKFILLED_ARTIST_SONG_LIMIT)
         }
         val record = FavoriteArtistRecord(
             browseId = browseId.trim(),

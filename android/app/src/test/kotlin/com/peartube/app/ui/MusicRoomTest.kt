@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performClick
 import com.peartube.app.AppModel
 import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistFileStore
 import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
 import com.peartube.app.ListenTab
@@ -90,6 +91,16 @@ class MusicRoomTest {
         activity.setContent { App(model, host) }
         rule.waitForIdle()
         return model
+    }
+
+    // Waits for a background save without touching it (an AtomicFile read mid-write restores the backup).
+    private fun awaitSave(file: File, done: (String) -> Boolean) {
+        val backup = File(file.path + ".bak")
+        val deadline = System.currentTimeMillis() + 5_000
+        while (!(!backup.exists() && file.exists() && done(file.readText())) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50)
+        }
+        Thread.sleep(200) // a late racing save would land here
     }
 
     private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
@@ -234,14 +245,8 @@ class MusicRoomTest {
         val keys = (1..9).map { "a-$it" }
         val model = start { model -> model.entries.value = keys.map { song(it, "Song $it") } }
         val file = File(activity.filesDir, "liked-songs.json")
-        // Waits for the background save without touching it (an AtomicFile read mid-write restores the backup),
-        // then reads the file once as the next launch would.
         fun reloaded(expected: Int): Int {
-            val backup = File(file.path + ".bak")
-            fun saved() = !backup.exists() && file.exists() && SongCollectionReducer.decode(file.readText()).size == expected
-            val deadline = System.currentTimeMillis() + 5_000
-            while (!saved() && System.currentTimeMillis() < deadline) Thread.sleep(50)
-            Thread.sleep(200) // a late racing save would land here
+            awaitSave(file) { SongCollectionReducer.decode(it).size == expected }
             return SongCollectionFileStore(file).load().size
         }
         model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
@@ -252,6 +257,30 @@ class MusicRoomTest {
 
         press(hasContentDescription("Unlike album"))
         assertEquals("no like survives an album unlike", 0, reloaded(0))
+    }
+
+    @Test fun followingUnknownArtistOpensItsLibraryPage() {
+        // Untagged songs group under the catalog key "unknown" and read "Unknown artist".
+        val model = start { it.entries.value = listOf(song("a-1", "Song", artist = "")) }
+        model.pushScreen(Screen.ArtistDetail("unknown"))
+        rule.waitForIdle()
+        press(hasText("Follow"))
+        assertEquals("its library song is followed", 1, model.favoriteArtists.value.single().songs.size)
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        press(hasText("Unknown artist"))
+        assertEquals(Screen.ArtistDetail("unknown"), model.screen.value)
+    }
+
+    @Test fun aFollowedLibraryArtistKeepsEverySongAfterARestart() {
+        val model = start { model -> model.entries.value = (1..301).map { song("a-$it", "Song $it").copy(episode = it) } }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        press(hasText("Follow"))
+        assertEquals("every library song is followed", 301, model.favoriteArtists.value.single().songs.size)
+        val file = File(activity.filesDir, "favorite-artists.json")
+        awaitSave(file) { FavoriteArtistReducer.decode(it).isNotEmpty() }
+        assertEquals("every library song survives a restart", 301, FavoriteArtistFileStore(file).load().single().songs.size)
     }
 
     @Test fun followingALibraryArtistDoesNotSearchYouTubeMusicByName() {

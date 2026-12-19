@@ -19,6 +19,8 @@ import {
   derivePairKeys,
   parsePairInvite
 } from '../src/pairing.js'
+import { createQueue } from '../worklet/helpers.js'
+import { createNodeMethods } from '../worklet/node-methods.js'
 
 const PHRASE_OWNER =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
@@ -308,7 +310,7 @@ function fakeDevice() {
   const vault = { locked: false, listeners: new Set() }
   const ctx = {
     identity: {
-      idVault: { channelKey: 'c'.repeat(64), masterSeedHex: 'd'.repeat(64) },
+      idVault: { channelKey: 'c'.repeat(64), masterSeedHex: () => 'd'.repeat(64) },
       isVaultLocked: () => vault.locked,
       onVaultLock: (fn) => {
         vault.listeners.add(fn)
@@ -683,30 +685,35 @@ async function runLateAcceptCell(cell) {
 // connects to its TV: the TV is reached only after that end. The handshake went on and showed
 // its code, so a cancelled or locked phone asked the user to compare codes for a pairing no one
 // wanted any more.
+//
+// The `AcceptThen…` cells send the accept through the worker and the end right behind it, with no
+// wait for discovery or the LAN hold.
 async function runEndedAcceptCell(cell) {
   const found = new Findings()
   const phone = fakeDevice()
   const tv = fakeDevice()
-  let listeners = phone.connListeners.size
-  if (cell === 'CloseWhileConnecting') {
-    // A closed pairing holds no listeners of its own: what a closed idle device keeps is the mark.
-    const idle = fakeDevice()
-    idle.pairing.close()
-    listeners = idle.connListeners.size
-  }
+  const listeners = listenersAfter(cell, phone)
   const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
 
-  const accepting = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 30_000 })
-  accepting.catch(() => {})
+  let accepting = null
   let reason = 'node_closed'
-  if (cell === 'CancelWhileConnecting') {
-    phone.pairing.cancel('cancelled')
-    reason = 'cancelled'
-  } else if (cell === 'VaultLockWhileConnecting') {
-    phone.lockVault()
-    reason = 'vault_locked'
+  if (cell.startsWith('AcceptThen')) {
+    const worker = workerOf(phone)
+    accepting = worker.methods.pairAccept({ uri: qr, phoneName: 'Phone', timeoutMs: 30_000 })
+    accepting.catch(() => {})
+    reason = endRightBehind(cell, worker)
   } else {
-    phone.pairing.close()
+    accepting = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 30_000 })
+    accepting.catch(() => {})
+    if (cell === 'CancelWhileConnecting') {
+      phone.pairing.cancel('cancelled')
+      reason = 'cancelled'
+    } else if (cell === 'VaultLockWhileConnecting') {
+      phone.lockVault()
+      reason = 'vault_locked'
+    } else {
+      phone.pairing.close()
+    }
   }
 
   const linked = await link(phone, tv)
@@ -725,6 +732,157 @@ async function runEndedAcceptCell(cell) {
   return found
 }
 
+// The worker around a device, as `worklet/worker.js` runs it: each method waits for `current()`
+// first (worker.js `current`), and the close runs in `serial` (worker.js `close`), which drops the
+// node first; the node then closes its network before its pairing (src/node/lifecycle.js).
+function workerOf(device) {
+  const serial = createQueue()
+  let node = {
+    pairCancel: device.pairing.cancel,
+    pairApprove: device.pairing.approve,
+    pairJoin: device.pairing.join,
+    pairAccept: device.pairing.accept,
+    lockVault: () => {
+      device.lockVault()
+      return { locked: true }
+    },
+    close: async () => {
+      await Promise.resolve() // the network's close
+      device.pairing.close()
+    }
+  }
+  const current = async () => {
+    await serial.idle()
+    if (!node) throw new Error('Not started')
+    return node
+  }
+  return {
+    methods: createNodeMethods({ current, send: () => {}, update: () => {} }),
+    close: () =>
+      serial(async () => {
+        const open = node
+        node = null
+        await open?.close()
+      })
+  }
+}
+
+// Sends the cell's end through `worker` right behind the call it sent: the reason an accept it
+// ended fails with.
+function endRightBehind(cell, worker) {
+  if (cell.endsWith('Cancel')) {
+    worker.methods.pairCancel({ reason: 'cancelled' }).catch(() => {})
+    return 'cancelled'
+  }
+  if (cell.endsWith('VaultLock')) {
+    worker.methods.vaultLock().catch(() => {})
+    return 'vault_locked'
+  }
+  worker.close().catch(() => {})
+  return 'node_closed'
+}
+
+// The connection listeners `device` keeps once the cell's end ran. A closed pairing holds no
+// listeners of its own: what a closed idle device keeps is the mark.
+function listenersAfter(cell, device) {
+  if (!cell.endsWith('Close') && cell !== 'CloseWhileConnecting') return device.connListeners.size
+  const idle = fakeDevice()
+  idle.pairing.close()
+  return idle.connListeners.size
+}
+
+// The TV took a delivery: only its deliver handler moves it to these stages or fails at these steps.
+const DELIVER_STAGES = new Set(['reopening', 'verifying', 'refreshing', 'linked'])
+const DELIVER_STEPS = new Set(['decrypt', 'verify', 'vault', 'switch'])
+function tookDelivery(event) {
+  return (
+    DELIVER_STAGES.has(event.type) || (event.type === 'failed' && DELIVER_STEPS.has(event.step))
+  )
+}
+
+// An approve of the TV whose code the phone shows, sent through the worker with a cancel, a vault
+// lock or the close right behind it: the approve was sent first, so its delivery reaches the TV,
+// and the end then leaves the phone showing no code and holding nothing.
+async function runApproveThenEndCell(cell) {
+  const found = new Findings()
+  const phone = fakeDevice()
+  const tv = fakeDevice()
+  const listeners = listenersAfter(cell, phone)
+  const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
+  const linked = await link(phone, tv)
+  const accepted = await settled(
+    phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 30_000 })
+  )
+  found.check(
+    'P1',
+    !accepted.error && showsCodeOf(phone, tv),
+    `the phone does not show the TV code: ${accepted.error}`
+  )
+
+  const tvEvents = []
+  tv.pairing.onEvent((event) => tvEvents.push(event))
+  const worker = workerOf(phone)
+  const approving = worker.methods.pairApprove({ requestId: '' })
+  approving.catch(() => {})
+  endRightBehind(cell, worker)
+  const approved = await settled(approving)
+  found.check('P1', approved.error !== 'still running', 'the approve still runs after the end')
+  found.check(
+    'P1',
+    await eventually(() => tvEvents.some(tookDelivery)),
+    `the approve sent before the end did not reach the TV: ${JSON.stringify(approved)}`
+  )
+  found.check('P1', !phone.pairing.status().accepting, 'the phone shows a code after the end')
+
+  await released(phone, [tv.key], listeners, found)
+  linked.close()
+  phone.pairing.close()
+  tv.pairing.close()
+  return found
+}
+
+// A pairing request sent through the worker with a cancel, a vault lock or the close right behind
+// it. Those end the sessions this device hosts and its TV accepts, not its requests
+// (src/node/pairing.js `cancel`, `onVaultLock`, `close`): the request goes on, shows the code its
+// inviter holds, and releases what it held once its inviter denies it.
+async function runJoinThenEndCell(cell) {
+  const found = new Findings()
+  const device = fakeDevice()
+  const inviter = fakeDevice()
+  const listeners = listenersAfter(cell, device)
+  const uri = inviter.pairing.start({ deviceName: 'Inviter' }).uri
+
+  const worker = workerOf(device)
+  const joining = worker.methods.pairJoin({
+    uri,
+    deviceName: 'Device',
+    timeoutMs: 60_000,
+    applyNow: false
+  })
+  joining.catch(() => {})
+  endRightBehind(cell, worker)
+
+  const linked = await link(device, inviter)
+  found.check(
+    'P1',
+    await showsRequestOf(device, inviter),
+    'the request sent before the end does not show its code'
+  )
+  found.check('P4', holdsOnlyDevice(inviter, device), 'the inviter holds another device request')
+  denyHeld(inviter)
+  const end = await settled(joining)
+  found.check(
+    'P1',
+    Boolean(end.error) && end.error !== 'still running',
+    `the denied request did not end: ${JSON.stringify(end)}`
+  )
+  await released(device, [inviter.key], listeners, found)
+  linked.close()
+  device.pairing.close()
+  inviter.pairing.close()
+  return found
+}
+
 test('overlapping pairing attempts keep the pairing invariants', async (t) => {
   const alive = setInterval(() => {}, 1_000)
   t.after(() => clearInterval(alive))
@@ -740,7 +898,16 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
     'ASucceedsLateAfterBFinishes',
     'CancelWhileConnecting',
     'VaultLockWhileConnecting',
-    'CloseWhileConnecting'
+    'CloseWhileConnecting',
+    'AcceptThenCancel',
+    'AcceptThenVaultLock',
+    'AcceptThenClose',
+    'ApproveThenCancel',
+    'ApproveThenVaultLock',
+    'ApproveThenClose',
+    'JoinThenCancel',
+    'JoinThenVaultLock',
+    'JoinThenClose'
   ]
   const rows = [`${'cell'.padEnd(28)} P1  P2  P3  P4`]
   const failures = []
@@ -750,9 +917,13 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
         ? await runAcceptCell()
         : cell.startsWith('ASucceedsLate')
           ? await runLateAcceptCell(cell)
-          : cell.endsWith('WhileConnecting')
+          : cell.endsWith('WhileConnecting') || cell.startsWith('AcceptThen')
             ? await runEndedAcceptCell(cell)
-            : await runJoinCell(cell)
+            : cell.startsWith('ApproveThen')
+              ? await runApproveThenEndCell(cell)
+              : cell.startsWith('JoinThen')
+                ? await runJoinThenEndCell(cell)
+                : await runJoinCell(cell)
     const mark = (invariant) => (found.broke(invariant) ? 'X ' : 'ok')
     rows.push(`${cell.padEnd(28)} ${mark('P1')}  ${mark('P2')}  ${mark('P3')}  ${mark('P4')}`)
     for (const [invariant, what] of found.list) failures.push(`${cell} ${invariant}: ${what}`)

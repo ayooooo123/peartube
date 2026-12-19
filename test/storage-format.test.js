@@ -17,6 +17,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { getHeapSnapshot } from 'node:v8'
 import b4a from 'b4a'
+import { createExternalStore } from '../src/external/store.js'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
 import { decryptVaultPayload } from '../src/vault.js'
@@ -26,14 +27,15 @@ const TABLE = new URL('./fixtures/storage-format.json', import.meta.url)
 const HARNESS = new URL('./worklet-harness.js', import.meta.url)
 const table = existsSync(TABLE)
   ? JSON.parse(readFileSync(TABLE, 'utf8'))
-  : { storageFormat: 1, cases: [], preOpen: [] }
+  : { storageFormat: 1, cases: [], preOpen: [], legacy: { rows: [] }, providers: [] }
 const HEX64 = /^[0-9a-f]{64}$/
 
 // A checkout without the table runs none of its cases: that fails here, not as a smaller passing suite.
 test('the shared storage-format table and the production-worklet harness are present', () => {
   assert.ok(existsSync(TABLE), 'test/fixtures/storage-format.json holds the folder cases')
   assert.ok(existsSync(HARNESS), 'test/worklet-harness.js runs the production worklet')
-  assert.ok(table.cases.length > 0 && table.preOpen.length > 0)
+  assert.ok(table.cases.length > 0 && table.preOpen.length > 0 && table.legacy.rows.length > 0)
+  assert.ok(table.providers.length > 0)
 })
 
 function folder(t, files) {
@@ -150,6 +152,31 @@ test('a node refuses a folder a newer engine wrote before it opens a store there
   assert.equal(opened.code, 'STORAGE_FORMAT_TOO_NEW')
   assert.deepEqual(snapshot(dir), before)
 })
+
+for (const row of table.providers) {
+  test(`provider recovery into cast: ${row.name}`, (t) => {
+    const root = folder(t, {
+      'node/external-providers.json': JSON.stringify({
+        debrid: [{ id: 'one', type: 'torbox', apiKey: 'fixture' }]
+      })
+    })
+    const cast = join(root, 'cast')
+    mkdirSync(cast)
+    for (const [file, text] of Object.entries(row.files)) writeFileSync(join(cast, file), text)
+    const before = snapshot(cast)
+    createExternalStore(cast, { legacyStorageDirs: [join(root, 'node')] })
+    if (row.allowed) {
+      const saved = JSON.parse(readFileSync(join(cast, 'external-providers.json'), 'utf8'))
+      assert.equal(saved.debrid[0].id, 'one')
+    } else {
+      assert.deepEqual(
+        snapshot(cast),
+        before,
+        'provider recovery must not change a refused cast folder'
+      )
+    }
+  })
+}
 
 // Android passes every old store folder to reclaimLegacyStorage, node/ or not; each folder's own marker decides.
 for (const row of table.legacy.rows) {

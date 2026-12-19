@@ -392,6 +392,17 @@
       }
     }
   ],
+  "providers": [
+    { "name": "newer", "files": { "storage-format.json": "{\"format\":2}" }, "allowed": false },
+    { "name": "unreadable", "files": { "storage-format.json": "{" }, "allowed": false },
+    {
+      "name": "newer with an invalid provider file",
+      "files": { "storage-format.json": "{\"format\":2}", "external-providers.json": "{" },
+      "allowed": false
+    },
+    { "name": "supported", "files": { "storage-format.json": "{\"format\":1}" }, "allowed": true },
+    { "name": "unmarked", "files": {}, "allowed": true }
+  ],
   "legacy": {
     "about": "Android passes old store folders (trackers/<folder> and other top-level folders with a corestore/) to reclaimLegacyStorage even when node/ exists. A node opened with masterSeed `account` reclaims each row's folder (`files`, plus an empty corestore/). `migrated`: the folder already holds a completed migration marker (`.migrated-to-` and the first 16 hex of the node's channel key) with `migrationMarker` and `to` set to that key. `removed`: the reclaim deletes the folder. `kept`: the folder keeps every byte and gains no file or folder: it is not scanned, marked or deleted.",
     "account": "3333333333333333333333333333333333333333333333333333333333333333",

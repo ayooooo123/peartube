@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use peartube::settings::Settings;
-use peartube::worker::worker;
+use peartube::worker::launch;
 
 const RATE: f64 = 2_000_000.0;
 const MIB: f64 = 1_048_576.0;
@@ -97,7 +97,8 @@ fn main() {
         println!("{}", serde_json::json!({ "phase": "floor", "cpuS": round(cpu - cpu0), "cpuPct": round((cpu - cpu0) / 120.0 * 100.0), "rssMB": round(rss as f64 / 1024.0) }));
         std::process::exit(0);
     }
-    let worker = worker().expect("start the engine");
+    let launch = futures_executor::block_on(launch());
+    let worker = launch.worker().expect("start the engine");
     futures_executor::block_on(async {
         let phase_start = |name: &str| {
             peak.take();
@@ -141,6 +142,7 @@ fn main() {
             })
         });
         let status = worker.start(&settings).await.expect("start the node");
+        drop(launch);
         // Both engines must reach the same complete listing (the relay's entry count) before idle, or one would
         // still be syncing while the other idles.
         let (mut list, mut searches, mut stable, mut complete_at) = (Vec::new(), 0u32, Instant::now(), None);

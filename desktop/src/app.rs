@@ -2237,11 +2237,22 @@ impl PearTube {
     }
 
     pub fn start(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.start_engine(settings, None, cx);
+    }
+
+    /// Starts the engine. At launch `follow` passes its launch turn: every `worker()` caller (a launch link, a refresh)
+    /// waits until this start has returned, so none reaches a moved but not yet started engine.
+    fn start_engine(&mut self, settings: Settings, launch: Option<peartube::worker::Launch>, cx: &mut Context<Self>) {
         self.start = Some(cx.spawn(async move |this, cx| {
-            let started = match worker().await {
+            let w = match &launch {
+                Some(launch) => launch.worker(),
+                None => worker().await,
+            };
+            let started = match w {
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
+            drop(launch);
             match started {
                 Ok(()) => {
                     refresh(&this, cx).await;
@@ -9801,7 +9812,8 @@ fn local_device_name() -> String {
 }
 
 async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
-    let w = match worker().await {
+    let launch = peartube::worker::launch().await;
+    let w = match launch.worker() {
         Ok(w) => w,
         Err(err) => {
             let _ = this.update(cx, |this, cx| this.fail(err, cx));
@@ -9811,7 +9823,7 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let mut events = w.subscribe();
     let _ = this.update(cx, |this, cx| {
         if this.settings.is_onboarded() {
-            this.start(this.settings.clone(), cx);
+            this.start_engine(this.settings.clone(), Some(launch), cx);
         }
     });
     while let Some(mut event) = events.next().await {

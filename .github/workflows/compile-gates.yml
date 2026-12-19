@@ -167,6 +167,8 @@ jobs:
       - run: sh desktop/bundle.sh --receiver --engine js
       - name: Run G3 desktop state-file loader unit tests
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
+      - name: Compile the desktop examples (smoke and engine_bench back test/desktop.e2e.js)
+        run: cargo check --manifest-path desktop/Cargo.toml --examples
 
   desktop:
     needs: [changes, desktop-build]

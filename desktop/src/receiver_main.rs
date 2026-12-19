@@ -424,7 +424,9 @@ impl TvReceiverApp {
     ) {
         peartube::worker::library_ready().await;
         let _ = this.update(cx, |_, cx| cx.notify());
-        let w = match worker().await {
+        // Every `worker()` caller (a pairing link, a refresh) waits until this boot has started the node and receiver.
+        let launch = peartube::worker::launch().await;
+        let w = match launch.worker() {
             Ok(w) => w,
             Err(err) => {
                 let _ = this.update(cx, |this, cx| {
@@ -467,6 +469,7 @@ impl TvReceiverApp {
                 }
             }
         }
+        drop(launch);
 
         while let Some(ev) = events.next().await {
             let stop = matches!(ev, WorkerEvent::Exited);

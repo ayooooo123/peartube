@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+#[cfg(not(feature = "engine-rust"))]
 use std::time::Duration;
 
 use bare_rpc::{BoxFuture, CancelSignal, Options as RpcOptions, OutgoingStream, RemoteError, Rpc};
@@ -1074,18 +1075,42 @@ static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
     res
 });
 
-/// The P2P worker. While the library moves out of Caches it waits, without blocking the calling thread, and hands the
-/// worker out once the move has finished; the engine never opens a half-moved folder and no caller fails for it.
+/// The P2P worker, once the app has launched: the library move has finished and the launch's engine start (see
+/// `launch`) has returned. Waits without blocking the calling thread, so no caller (a launch link, a refresh) ever sees
+/// a half-moved folder or an engine that is moved but not yet started.
 pub async fn worker() -> Result<&'static Worker, String> {
     begin_library_move();
-    LIBRARY.engine(|| WORKER.as_ref().map_err(Clone::clone)).await
+    LAUNCHER.ready().await;
+    WORKER.as_ref().map_err(Clone::clone)
 }
 
-/// `worker()` for threads that may block (the local API server, media readers, downloads); never the UI thread. During
-/// the library move it blocks until the move has finished.
+/// `worker()` for threads that may block (the local API server, media readers, downloads); never the UI thread. Until
+/// the app has launched it blocks.
 pub fn worker_blocking() -> Result<&'static Worker, String> {
     begin_library_move();
+    LAUNCHER.ready_blocking();
     WORKER.as_ref().map_err(Clone::clone)
+}
+
+/// The app's launch turn: the worker after the library move, ahead of every `worker()` caller. The launch starts the
+/// engine (or decides there is nothing to start) and drops this; only then do `worker()` callers get the worker. Each
+/// app takes it once at startup; a later call waits for the first launch and holds nobody back.
+pub struct Launch {
+    worker: Result<&'static Worker, String>,
+    _turn: LaunchTurn<'static>,
+}
+
+impl Launch {
+    pub fn worker(&self) -> Result<&'static Worker, String> {
+        self.worker.clone()
+    }
+}
+
+/// Waits for the library move, then hands out the launch turn.
+pub async fn launch() -> Launch {
+    begin_library_move();
+    let turn = LAUNCHER.launch().await;
+    Launch { worker: WORKER.as_ref().map_err(Clone::clone), _turn: turn }
 }
 
 /// Immediately sends `vaultLock` to the running worker (without spawning a new worker if none was started).
@@ -1093,7 +1118,7 @@ pub fn lock_vault_if_running() {
     if !WORKER_STARTED.load(Ordering::SeqCst) {
         return;
     }
-    if let Ok(w) = worker_blocking() {
+    if let Ok(w) = WORKER.as_ref() {
         w.lock_vault_now();
     }
 }
@@ -1708,25 +1733,39 @@ static STORAGE: LazyLock<Storage> = LazyLock::new(|| {
     }
 });
 
-/// Holds every engine caller until the library move has finished: callers wait in arrival order and never fail.
-struct MoveGate {
-    moved: AtomicBool,
+/// Opens once; until then callers wait, in arrival order, without failing.
+struct Gate {
+    open: AtomicBool,
     waiters: parking_lot::Mutex<Vec<futures_channel::oneshot::Sender<()>>>,
+    blocked: parking_lot::Condvar,
 }
 
-impl MoveGate {
+impl Gate {
     const fn new() -> Self {
-        Self { moved: AtomicBool::new(false), waiters: parking_lot::const_mutex(Vec::new()) }
+        Self {
+            open: AtomicBool::new(false),
+            waiters: parking_lot::const_mutex(Vec::new()),
+            blocked: parking_lot::Condvar::new(),
+        }
     }
 
     fn is_open(&self) -> bool {
-        self.moved.load(Ordering::SeqCst)
+        self.open.load(Ordering::SeqCst)
     }
 
     fn open(&self) {
-        self.moved.store(true, Ordering::SeqCst);
-        for waiter in self.waiters.lock().drain(..) {
+        self.open.store(true, Ordering::SeqCst);
+        let mut waiters = self.waiters.lock();
+        for waiter in waiters.drain(..) {
             let _ = waiter.send(());
+        }
+        self.blocked.notify_all();
+    }
+
+    fn opened_blocking(&self) {
+        let mut waiters = self.waiters.lock();
+        while !self.is_open() {
+            self.blocked.wait(&mut waiters);
         }
     }
 
@@ -1742,15 +1781,54 @@ impl MoveGate {
         };
         let _ = done.await;
     }
+}
 
-    /// `engine()` once the move has finished.
-    async fn engine<T>(&self, engine: impl FnOnce() -> T) -> T {
-        self.opened().await;
-        engine()
+/// The order every engine caller waits for: the library move, then the launch's engine start.
+struct Launcher {
+    moved: Gate,
+    started: Gate,
+    claimed: AtomicBool,
+}
+
+/// Held by the launch; dropping it (start returned, failed, or nothing to start) lets every waiting caller in.
+struct LaunchTurn<'a> {
+    started: Option<&'a Gate>,
+}
+
+impl Drop for LaunchTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            started.open();
+        }
     }
 }
 
-static LIBRARY: MoveGate = MoveGate::new();
+impl Launcher {
+    const fn new() -> Self {
+        Self { moved: Gate::new(), started: Gate::new(), claimed: AtomicBool::new(false) }
+    }
+
+    async fn launch(&self) -> LaunchTurn<'_> {
+        self.moved.opened().await;
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            self.started.opened().await;
+            return LaunchTurn { started: None };
+        }
+        LaunchTurn { started: Some(&self.started) }
+    }
+
+    async fn ready(&self) {
+        self.moved.opened().await;
+        self.started.opened().await;
+    }
+
+    fn ready_blocking(&self) {
+        self.moved.opened_blocking();
+        self.started.opened_blocking();
+    }
+}
+
+static LAUNCHER: Launcher = Launcher::new();
 
 fn storage() -> &'static Storage {
     &STORAGE
@@ -1772,18 +1850,18 @@ pub fn begin_library_move() {
 
 fn finish_library_move() {
     LazyLock::force(&STORAGE);
-    LIBRARY.open();
+    LAUNCHER.moved.open();
 }
 
 /// `true` until the library move has finished; the apps show a "moving your library" state meanwhile.
 pub fn library_moving() -> bool {
-    !LIBRARY.is_open()
+    !LAUNCHER.moved.is_open()
 }
 
 /// Resolves once the library move has finished, without blocking the calling thread.
 pub async fn library_ready() {
     begin_library_move();
-    LIBRARY.opened().await;
+    LAUNCHER.moved.opened().await;
 }
 
 /// The folder to open after a move attempt: the new one unless the old one still holds data the move left behind.
@@ -2201,60 +2279,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Every startup and link entry point reaches the engine through `worker()`, which is `MoveGate::engine`. With the
-    /// move held open, each must wait rather than fail, then get the engine after release, in arrival order.
+    /// Every startup and link entry point gets the engine through `launch()` (the Mac app's `follow`, the receiver's
+    /// `run_worker_loop`) or `worker()` (links and everything else). With the move held open and the launch's start
+    /// RPC in flight, a fake engine that answers "Not started" like `worklet/worker.js` records the order: the start
+    /// comes first and every link runs after it, in arrival order.
     #[test]
-    fn startup_and_links_wait_for_the_library_move_and_none_fails() {
+    fn launch_links_run_after_the_engine_starts() {
         use futures_util::task::LocalSpawnExt;
-        use std::{cell::RefCell, rc::Rc};
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
         #[derive(Clone, Copy)]
-        enum When {
-            Held,
-            Released,
+        enum Caller {
+            /// The Mac app: `follow` takes the launch turn and starts the engine.
+            Follow,
+            /// The receiver: `run_worker_loop` takes the launch turn, starts the node, then the receiver.
+            ReceiverBoot,
+            /// A launch link: `open_uri_or_key` / `open_global_uri` awaits `worker()`, then opens it.
+            Link(&'static str),
         }
-        use When::*;
-        let cases: [(&str, &[(&'static str, When)]); 8] = [
-            ("Mac startup (follow)", &[("follow", Held)]),
-            ("receiver boot (run_worker_loop)", &[("run_worker_loop", Held)]),
-            ("launch link before startup", &[("open_uri_or_key", Held), ("follow", Held)]),
-            ("launch link during startup", &[("follow", Held), ("start", Held), ("open_uri_or_key", Held)]),
-            ("two links keep their order", &[("follow", Held), ("link 1", Held), ("link 2", Held)]),
-            ("receiver boot and pairing link", &[("run_worker_loop", Held), ("pair link", Held)]),
-            ("link after the move", &[("follow", Held), ("open_uri_or_key", Released)]),
-            ("startup after the move", &[("follow", Released)]),
+        #[derive(Default)]
+        struct Engine {
+            started: Cell<bool>,
+            log: RefCell<Vec<String>>,
+        }
+        impl Engine {
+            async fn start(&self, rpc: futures_channel::oneshot::Receiver<bool>) {
+                let ok = rpc.await.unwrap_or(false);
+                self.started.set(ok);
+                self.log.borrow_mut().push(if ok { "start" } else { "start failed" }.to_string());
+            }
+            fn open_uri(&self, link: &str) {
+                let line =
+                    if self.started.get() { format!("open {link}") } else { format!("open {link}: Not started") };
+                self.log.borrow_mut().push(line);
+            }
+        }
+        use Caller::*;
+        let cases: [(&str, &[Caller], bool, &[&str]); 6] = [
+            ("Mac: link before startup", &[Link("watch"), Follow], true, &["start", "open watch"]),
+            ("Mac: link after startup", &[Follow, Link("watch")], true, &["start", "open watch"]),
+            ("Mac: two links keep their order", &[Follow, Link("watch"), Link("access")], true, &[
+                "start",
+                "open watch",
+                "open access",
+            ]),
+            ("receiver: pairing link before boot", &[Link("pair"), ReceiverBoot], true, &[
+                "start",
+                "receiver_start",
+                "open pair",
+            ]),
+            ("receiver: link after boot", &[ReceiverBoot, Link("pair")], true, &["start", "receiver_start", "open pair"]),
+            ("Mac: a failed start still lets the link through", &[Follow, Link("watch")], false, &[
+                "start failed",
+                "open watch: Not started",
+            ]),
         ];
-        for (name, callers) in cases {
-            let gate = Rc::new(MoveGate::new());
-            let handled = Rc::new(RefCell::new(Vec::<String>::new()));
+        for (name, callers, start_ok, expected) in cases {
+            let launcher = Rc::new(Launcher::new());
+            let engine = Rc::new(Engine::default());
+            let (rpc_tx, rpc_rx) = futures_channel::oneshot::channel();
+            let rpc = Rc::new(RefCell::new(Some(rpc_rx)));
             let mut pool = futures_executor::LocalPool::new();
             let spawner = pool.spawner();
-            let ask = |who: &'static str| {
-                let (gate, handled) = (gate.clone(), handled.clone());
+            for caller in callers.iter().copied() {
+                let (launcher, engine, rpc) = (launcher.clone(), engine.clone(), rpc.clone());
                 let task = async move {
-                    let got = gate.engine(|| Ok::<_, String>("engine")).await;
-                    handled.borrow_mut().push(match got {
-                        Ok(_) => who.to_string(),
-                        Err(err) => format!("{who} failed: {err}"),
-                    });
+                    match caller {
+                        Follow | ReceiverBoot => {
+                            let turn = launcher.launch().await;
+                            let Some(rpc) = rpc.borrow_mut().take() else { return };
+                            engine.start(rpc).await;
+                            if let ReceiverBoot = caller {
+                                engine.log.borrow_mut().push("receiver_start".to_string());
+                            }
+                            drop(turn);
+                        }
+                        Link(link) => {
+                            launcher.ready().await;
+                            engine.open_uri(link);
+                        }
+                    }
                 };
-                assert!(spawner.spawn_local(task).is_ok(), "{name}: spawn {who}");
-            };
-            for (who, when) in callers {
-                if let Held = when {
-                    ask(*who);
-                }
+                assert!(spawner.spawn_local(task).is_ok(), "{name}: spawn");
             }
             pool.run_until_stalled();
-            assert_eq!(*handled.borrow(), Vec::<String>::new(), "{name}: nothing is handled while the move is held");
-            gate.open();
-            for (who, when) in callers {
-                if let Released = when {
-                    ask(*who);
-                }
-            }
+            assert_eq!(*engine.log.borrow(), Vec::<String>::new(), "{name}: nothing runs while the move is held");
+            launcher.moved.open();
             pool.run_until_stalled();
-            let expected: Vec<String> = callers.iter().map(|(who, _)| who.to_string()).collect();
-            assert_eq!(*handled.borrow(), expected, "{name}: every caller gets the engine after release, in order");
+            assert_eq!(*engine.log.borrow(), Vec::<String>::new(), "{name}: no link runs while the start is in flight");
+            assert!(rpc_tx.send(start_ok).is_ok(), "{name}: the launch is waiting on its start");
+            pool.run_until_stalled();
+            assert_eq!(*engine.log.borrow(), expected.to_vec(), "{name}: the start comes first, then every link");
         }
     }
 

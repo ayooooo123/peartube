@@ -111,6 +111,51 @@
       "id": "sig:queen|don t stop me now"
     },
     {
+      "case": "cyrillic composed ё keeps its mark, in the decomposed form",
+      "title": "Прованс",
+      "artist": "\u0401лка",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:\u0435\u0308лка|прованс"
+    },
+    {
+      "case": "cyrillic е with a combining diaeresis is the same song as composed ё",
+      "title": "Прованс",
+      "artist": "\u0415\u0308лка",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:\u0435\u0308лка|прованс"
+    },
+    {
+      "case": "latin decomposed accents fold like composed ones",
+      "title": "De\u0301ja\u0300 Vu",
+      "artist": "Beyonce\u0301",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:beyonce|deja vu"
+    },
+    {
+      "case": "a latin letter with no decomposition keeps its form",
+      "title": "Eple",
+      "artist": "R\u00f8yksopp",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:r\u00f8yksopp|eple"
+    },
+    {
+      "case": "full-width letters fold to their plain form",
+      "title": "\uFF37\uFF41\uFF54\uFF45\uFF52\uFF4C\uFF4F\uFF4F",
+      "artist": "\uFF21\uFF22\uFF22\uFF21",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:abba|waterloo"
+    },
+    {
       "case": "nothing to name the song",
       "title": "  ",
       "artist": "Test Band",

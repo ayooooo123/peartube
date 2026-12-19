@@ -1,4 +1,3 @@
-import { isBootstrapNode } from './app-settings.js'
 import {
   normalizeDiscoverValue,
   planDiscoverCreators,
@@ -11,8 +10,19 @@ import {
   normalizeLibraryValue,
   planLibrarySet
 } from './account-library.js'
+import {
+  normalizeDeviceValue,
+  normalizeNetworkPrefsValue,
+  normalizeShelfValue,
+  normalizeSoulseekValue,
+  normalizeTsMs,
+  uniqueBootstrapList,
+  uniqueHex64List
+} from './account-settings.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
+
+export { normalizeTsMs }
 
 const MAX_KEY_LEN = 512
 const MAX_QUEUE_KEYS = 500
@@ -23,41 +33,12 @@ function clampNonNegInt(v, fallback = 0) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
 }
 
-function uniqueFiltered(arr, mapFn, keepFn) {
-  if (!Array.isArray(arr)) return []
-  const out = []
-  const seen = new Set()
-  for (const raw of arr) {
-    const s = mapFn(raw)
-    if (!s || !keepFn(s) || seen.has(s)) continue
-    seen.add(s)
-    out.push(s)
-  }
-  return out
-}
-
-const uniqueHex64List = (arr) =>
-  uniqueFiltered(
-    arr,
-    (r) => (typeof r === 'string' ? r.trim().toLowerCase() : ''),
-    (s) => HEX64.test(s)
-  )
-const uniqueBootstrapList = (arr) =>
-  uniqueFiltered(arr, (r) => (typeof r === 'string' ? r.trim() : ''), isBootstrapNode)
-
 function arraysEqual(a, b) {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false
   }
   return true
-}
-
-export function normalizeTsMs(ts, fallbackMs = 0) {
-  const n = Number(ts)
-  if (!Number.isFinite(n) || n <= 0) return fallbackMs
-  if (n >= 1e9 && n < 1e11) return Math.floor(n * 1000)
-  return Math.floor(n)
 }
 
 export function canonicalizeAccountKey(logicalKey) {
@@ -194,67 +175,6 @@ function normalizeAccessValue(key, obj, now) {
     key: keyHex,
     passUri: formatAccessUri(channel, epoch, keyHex),
     updatedAt: normalizeTsMs(obj.updatedAt ?? obj.addedAt, now)
-  }
-}
-
-function normalizeSoulseekValue(obj, now) {
-  const username = cleanText(obj.username ?? obj.user ?? '').trim()
-  const password =
-    typeof obj.password === 'string' && obj.password.length > 0 ? obj.password : undefined
-  const server = typeof obj.server === 'string' ? obj.server.trim() : ''
-  const sharePublicMusic = Boolean(obj.sharePublicMusic ?? obj.share)
-  return {
-    username,
-    ...(password !== undefined ? { password } : {}),
-    server,
-    sharePublicMusic,
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
-function normalizeShelfValue(keyPeer, obj, now) {
-  const peer = cleanText(obj.peer || keyPeer).trim() || keyPeer
-  const out = {
-    peer,
-    label: cleanText(obj.label || peer),
-    visitedAt: normalizeTsMs(obj.visitedAt ?? obj.updatedAt, now)
-  }
-  if (
-    obj.trackCount !== undefined &&
-    obj.trackCount !== null &&
-    Number.isFinite(Number(obj.trackCount)) &&
-    Number(obj.trackCount) >= 0
-  ) {
-    out.trackCount = Math.floor(Number(obj.trackCount))
-  }
-  if (
-    obj.folderCount !== undefined &&
-    obj.folderCount !== null &&
-    Number.isFinite(Number(obj.folderCount)) &&
-    Number(obj.folderCount) >= 0
-  ) {
-    out.folderCount = Math.floor(Number(obj.folderCount))
-  }
-  return out
-}
-
-function normalizeNetworkPrefsValue(obj, now) {
-  return {
-    privateRouting: Boolean(obj.privateRouting),
-    relayThrough: uniqueHex64List(obj.relayThrough),
-    bootstrap: uniqueBootstrapList(obj.bootstrap),
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
-function normalizeDeviceValue(writerHex, obj, now) {
-  const acc =
-    typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
-  return {
-    key: writerHex,
-    name: cleanText(obj.name || ''),
-    ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}),
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
   }
 }
 

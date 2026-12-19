@@ -77,6 +77,7 @@ import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.plural
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -305,13 +306,14 @@ fun LikedSongsContent(
 
     val visibleSongs = remember(effectiveSongs, filterQuery, sort, facet, selectedArtist, libraryKeys, librarySigs) {
         val needle = fold(filterQuery)
+        val selectedKey = selectedArtist?.let(::libraryArtistKey)
         val filtered = effectiveSongs.filter { song ->
             val matchesFacet = when (facet) {
                 LikedFacet.All -> true
                 LikedFacet.Library -> isInLibrary(song)
                 LikedFacet.Streaming -> !isInLibrary(song)
             }
-            val matchesArtist = selectedArtist == null || song.artist.equals(selectedArtist, ignoreCase = true)
+            val matchesArtist = selectedKey == null || libraryArtistKey(song.artist) == selectedKey
             val matchesQuery = needle.isEmpty() ||
                 fold(song.title).contains(needle) ||
                 fold(song.artist).contains(needle) ||

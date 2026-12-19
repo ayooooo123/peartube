@@ -99,7 +99,6 @@ import com.peartube.app.buildArtists
 import com.peartube.app.MUSIC_MOODS
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
-import com.peartube.app.fold
 import com.peartube.app.isDownloading
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
@@ -1005,10 +1004,7 @@ fun ListenScreen(
                                     onPlayLast = { model.music.playLast(listOf(row.toTrackItem()), row.albumName) },
                                     onStartRadio = { model.startSongRadio(row.toTrackItem()) },
                                     onOpenAlbum = { onOpenAlbum(row.album.key) },
-                                    onOpenArtist = {
-                                        val key = fold(row.artist)
-                                        if (key.isNotEmpty()) onOpenArtist(key)
-                                    },
+                                    onOpenArtist = { onOpenArtist(libraryArtistKey(row.artist)) },
                                     onLongClick = {
                                         model.openTrackMenu(
                                             TrackMenuTarget(
@@ -1322,7 +1318,7 @@ fun AlbumDetailScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
                                     .clip(PillShape)
-                                    .clickable { onOpenArtist(fold(album.artist)) }
+                                    .clickable { onOpenArtist(libraryArtistKey(album.artist)) }
                                     .padding(horizontal = 10.dp, vertical = 2.dp),
                             )
                         }

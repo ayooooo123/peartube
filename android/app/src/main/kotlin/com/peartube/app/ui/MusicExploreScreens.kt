@@ -73,6 +73,7 @@ import com.peartube.app.YtmArtistSummary
 import com.peartube.app.YtmSongItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.trackName
@@ -224,7 +225,7 @@ fun ExternalArtistDetailScreen(
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
     val topGlow = Color.hsl(hue.toFloat(), 0.52f, 0.24f, alpha = 0.36f)
     val localAlbums = remember(catalog.albums, displayName) {
-        catalog.albumsByArtist(displayName)
+        if (displayName.isBlank()) emptyList() else catalog.albumsByArtist(displayName)
     }
     val ownedTrackSignatures = remember(catalog.allTracks) {
         catalog.allTracks.map { "${fold(it.artist)}|${fold(it.name)}" }.toHashSet()
@@ -1451,7 +1452,7 @@ fun TrackDetailActionSheet(
             ?: effectiveAlbum.takeIf { it.isNotBlank() }?.let { alb ->
                 catalog.albums.firstOrNull {
                     fold(it.album.ifBlank { it.title }) == fold(alb) &&
-                        (effectiveArtist.isBlank() || fold(it.artist) == fold(effectiveArtist))
+                        (effectiveArtist.isBlank() || libraryArtistKey(it.artist) == libraryArtistKey(effectiveArtist))
                 }
             }
     }
@@ -1481,9 +1482,9 @@ fun TrackDetailActionSheet(
                 artUrl = "",
             )
         } else {
-            val localKey = fold(effectiveArtist)
-            if (localKey.isNotEmpty() && catalog.artistByKey(localKey) != null) {
-                onOpenLocalArtist(localKey)
+            val local = effectiveArtist.takeIf { it.isNotBlank() }?.let(catalog::libraryArtist)
+            if (local != null) {
+                onOpenLocalArtist(local.key)
             } else {
                 model.openExternalArtist(name = effectiveArtist)
             }

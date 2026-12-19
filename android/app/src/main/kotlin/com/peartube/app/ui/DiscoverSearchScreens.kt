@@ -136,6 +136,7 @@ import com.peartube.app.YouTubeCandidate
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
+import com.peartube.app.namedArtists
 import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
@@ -532,7 +533,7 @@ fun DiscoverScreen(
     val apiUrl = status?.apiUrl
     val discovered = status?.discoveredSources.orEmpty()
     val artistNames = remember(catalog.artists) {
-        catalog.artists.map { it.name }.filter { it.isNotBlank() && it != "Unknown artist" }
+        catalog.namedArtists()
     }
     val libraryIds = remember(entries) {
         entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
@@ -4068,9 +4069,7 @@ fun SearchScreen(
     }
 
     val sampleArtists = remember(catalog.artists, catalog.movies, catalog.series) {
-        val artists = catalog.artists
-            .map { it.name }
-            .filter { it.isNotBlank() && it != "Unknown artist" }
+        val artists = catalog.namedArtists()
         val titles = (catalog.movies + catalog.series)
             .map { it.title }
             .filter { it.isNotBlank() }

@@ -113,7 +113,7 @@ import com.peartube.app.ThumbHash
 import com.peartube.app.TrackItem
 import com.peartube.app.canonicalSongId
 import com.peartube.app.downloadingLabel
-import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.isDownloading
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
@@ -1116,7 +1116,7 @@ fun MusicPlayerFullScreen(
                                         if (track.isExternalStream) {
                                             model.openExternalArtist(name = track.artist)
                                         } else {
-                                            onOpenArtist(fold(track.artist))
+                                            onOpenArtist(libraryArtistKey(track.artist))
                                         }
                                     },
                             )
@@ -1805,7 +1805,7 @@ fun MusicPlayerFullScreen(
                 if (track.isExternalStream) {
                     model.openExternalArtist(name = track.artist)
                 } else {
-                    onOpenArtist(fold(track.artist))
+                    onOpenArtist(libraryArtistKey(track.artist))
                 }
             },
             onFindLossless = {

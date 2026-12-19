@@ -105,18 +105,17 @@ data class LibraryCatalog(
     /** The library artist with songs under [name], if any: the one membership rule for follows. */
     fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))
     fun albumsByArtist(artistName: String, excludeKey: String? = null): List<LibraryTile> {
-        val folded = fold(artistName)
-        if (folded.isEmpty()) return emptyList()
-        return albums.filter { fold(it.artist) == folded && it.key != excludeKey }
+        val key = libraryArtistKey(artistName)
+        return albums.filter { libraryArtistKey(it.artist) == key && it.key != excludeKey }
     }
     fun findAlbumByMeta(title: String, artist: String = ""): LibraryTile? {
         val foldedTitle = fold(title)
         if (foldedTitle.isEmpty()) return null
-        val foldedArtist = fold(artist)
+        val artistKey = artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
         val matches = albums.filter { tile ->
             val tileTitle = fold(tile.album.ifBlank { tile.title })
             val titleMatch = tileTitle == foldedTitle
-            val artistMatch = foldedArtist.isEmpty() || fold(tile.artist) == foldedArtist
+            val artistMatch = artistKey == null || libraryArtistKey(tile.artist) == artistKey
             titleMatch && artistMatch
         }
         if (matches.isEmpty()) return null
@@ -617,8 +616,7 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
     // 6-slot per-artist hue wheel so up to six sibling albums never share a hue.
     val byArtist = LinkedHashMap<String, MutableList<Int>>()
     for (idx in merged.indices) {
-        val k = fold(merged[idx].artist)
-        byArtist.getOrPut(k) { mutableListOf() }.add(idx)
+        byArtist.getOrPut(libraryArtistKey(merged[idx].artist)) { mutableListOf() }.add(idx)
     }
     for (indices in byArtist.values) {
         val used = HashSet<Int>()
@@ -640,9 +638,17 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
 
 private const val UNKNOWN_ARTIST = "Unknown artist"
 private val unknownArtistFolded = fold(UNKNOWN_ARTIST)
+const val UNKNOWN_ARTIST_KEY = "unknown"
 
-/** The key the catalog groups an artist under; a blank artist and its display name, Unknown artist, share one. */
-fun libraryArtistKey(name: String): String = fold(name).let { if (it.isEmpty() || it == unknownArtistFolded) "unknown" else it }
+/**
+ * The key the catalog groups an artist under; a blank artist and its display name, Unknown artist, share one.
+ * Every artist lookup or comparison by name goes through it.
+ */
+fun libraryArtistKey(name: String): String =
+    fold(name).let { if (it.isEmpty() || it == unknownArtistFolded) UNKNOWN_ARTIST_KEY else it }
+
+/** Library artist names worth searching for: every artist but the untagged group. */
+fun LibraryCatalog.namedArtists(): List<String> = artists.filter { it.key != UNKNOWN_ARTIST_KEY }.map { it.name }
 
 fun buildArtists(albums: List<LibraryTile>): List<ArtistGroup> {
     val byArtist = LinkedHashMap<String, MutableList<LibraryTile>>()

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -24,6 +25,7 @@ import com.peartube.app.SongCollectionReducer
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
+import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -281,6 +283,43 @@ class MusicRoomTest {
         val file = File(activity.filesDir, "favorite-artists.json")
         awaitSave(file) { FavoriteArtistReducer.decode(it).isNotEmpty() }
         assertEquals("every library song survives a restart", 301, FavoriteArtistFileStore(file).load().single().songs.size)
+    }
+
+    @Test fun anUnknownArtistAlbumLinkOpensItsLibraryPage() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song", artist = "Unknown artist")) }
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        press(hasText("Unknown artist") and hasClickAction())
+        assertEquals(Screen.ArtistDetail("unknown"), model.screen.value)
+        assertFalse("the page finds the artist", exists(hasText("Artist not found.")))
+    }
+
+    @Test fun aLibraryFollowKeepsItsSongsWhenTheSameNameExternalPageOpens() {
+        val model = start { it.entries.value = listOf(song("a-1", "First Song"), song("a-2", "Second Song")) }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        press(hasText("Follow"))
+        val library = listOf("First Song", "Second Song")
+        fun titles(record: FavoriteArtistRecord) = record.songs.map { it.title }.sorted()
+        // What the external Artist A page reports once its discography loads.
+        model.updateFavoriteArtistDiscography(
+            browseId = "artist-x",
+            name = "Artist A",
+            songs = (1..3).map { YtmSongItem(videoId = "externalso$it", title = "External $it", artist = "Artist A") },
+        )
+        assertEquals("the library songs stay", library, titles(model.favoriteArtists.value.single()))
+
+        val file = File(activity.filesDir, "favorite-artists.json")
+        awaitSave(file) { text -> FavoriteArtistReducer.decode(text).singleOrNull()?.let(::titles) == library }
+        val reloaded = FavoriteArtistFileStore(file).load()
+        assertEquals("the library songs survive a restart", library, titles(reloaded.single()))
+        val external = listOf(SavedSongRecord(id = "externalso1", title = "External 1", artist = "Artist A"))
+        val revisited = FavoriteArtistReducer.updateArtistMetadata(reloaded, "artist-x", "Artist A", external)
+        assertEquals("and stay after a restart", library, titles(revisited.single()))
+
+        // A follow saved before sources existed keeps main's YouTube Music refresh.
+        val legacy = listOf(FavoriteArtistRecord.fromJson(JSONObject().put("name", "Artist Q"))!!)
+        assertEquals(listOf("External 1"), titles(FavoriteArtistReducer.updateArtistMetadata(legacy, "", "Artist Q", external).single()))
     }
 
     @Test fun followingALibraryArtistDoesNotSearchYouTubeMusicByName() {

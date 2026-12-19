@@ -383,6 +383,9 @@ class SongCollectionFileStore(private val file: File) {
 /** YouTube Music songs kept per followed artist; a library artist's own songs are not capped. */
 const val BACKFILLED_ARTIST_SONG_LIMIT = 300
 
+/** Where a follow's songs come from: the library's own tracks, or YouTube Music (files without a source). */
+enum class FollowSource(val id: String) { Library("library"), External("external") }
+
 /** A followed/favorited artist with a cached snapshot of their songs for instant Liked Songs blending. */
 data class FavoriteArtistRecord(
     val browseId: String = "",
@@ -391,6 +394,7 @@ data class FavoriteArtistRecord(
     val subscribers: String = "",
     val favoritedAtMs: Long = 0L,
     val songs: List<SavedSongRecord> = emptyList(),
+    val source: FollowSource = FollowSource.External,
 ) {
     val stableKey: String
         get() = browseId.trim().ifEmpty { "name:${fold(name)}" }
@@ -410,6 +414,7 @@ data class FavoriteArtistRecord(
         .put("artUrl", artUrl)
         .put("subscribers", subscribers)
         .put("favoritedAtMs", favoritedAtMs)
+        .put("source", source.id)
         .put(
             "songs",
             JSONArray().apply {
@@ -438,6 +443,7 @@ data class FavoriteArtistRecord(
                 subscribers = json.optString("subscribers").trim(),
                 favoritedAtMs = json.optLong("favoritedAtMs", 0L),
                 songs = parsedSongs,
+                source = if (json.optString("source") == FollowSource.Library.id) FollowSource.Library else FollowSource.External,
             )
         }
     }
@@ -472,7 +478,8 @@ object FavoriteArtistReducer {
     ): List<FavoriteArtistRecord> {
         var changed = false
         val updated = current.map { existing ->
-            if (!existing.matches(browseId, name)) {
+            // A library follow keeps its library songs; YouTube Music never writes over it.
+            if (!existing.matches(browseId, name) || existing.source == FollowSource.Library) {
                 existing
             } else {
                 changed = true

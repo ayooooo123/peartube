@@ -1674,7 +1674,8 @@ class AppModel(private val app: Application) {
         // A library artist's songs are its library tracks; only other artists are looked up on YouTube Music.
         val libraryArtist = catalog.value.libraryArtist(cleanName)
         // Distinct ids, as the store reloads them.
-        val savedSongs = if (songs.isEmpty() && libraryArtist != null) {
+        val fromLibrary = songs.isEmpty() && libraryArtist != null
+        val savedSongs = if (fromLibrary) {
             libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
         } else {
             songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }.distinctBy { it.id }
@@ -1686,6 +1687,7 @@ class AppModel(private val app: Application) {
             artUrl = artUrl.trim(),
             subscribers = subscribers.trim(),
             songs = savedSongs,
+            source = if (fromLibrary) FollowSource.Library else FollowSource.External,
         )
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         favoriteArtists.value = updated
@@ -3812,9 +3814,9 @@ class AppModel(private val app: Application) {
         if (out.isEmpty()) {
             val libraryTracks = catalog.value.allTracks
             if (libraryTracks.isNotEmpty()) {
-                val seedArtistFold = fold(seed.artist)
-                val sameArtist = libraryTracks.filter { seedArtistFold.isNotEmpty() && fold(it.artist) == seedArtistFold }
-                val others = libraryTracks.filter { seedArtistFold.isEmpty() || fold(it.artist) != seedArtistFold }.shuffled()
+                val seedKey = seed.artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
+                val sameArtist = libraryTracks.filter { seedKey != null && libraryArtistKey(it.artist) == seedKey }
+                val others = libraryTracks.filter { seedKey == null || libraryArtistKey(it.artist) != seedKey }.shuffled()
                 val fallback = ArrayList<TrackItem>()
                 (sameArtist.shuffled() + others).take(12).forEach { row ->
                     fallback.add(trackItemFromRow(row))
@@ -3911,6 +3913,7 @@ class AppModel(private val app: Application) {
     ) {
         val cleanName = artistName.trim()
         if (cleanName.isEmpty() && browseId.isBlank()) return
+        val artistKey = cleanName.takeIf { it.isNotEmpty() }?.let(::libraryArtistKey)
         val label = "${cleanName.ifBlank { "Artist" }} · Radio"
         radioStartJob?.cancel()
         radioBackgroundJob?.cancel()
@@ -3946,7 +3949,7 @@ class AppModel(private val app: Application) {
                 var stationItems = radioTrackItemsFromSuggestions(picks, streamSource = label)
                 if (stationItems.isEmpty()) {
                     val topSeed = songsPool.firstOrNull { it.videoId.length == 11 }
-                    val localSeed = catalog.value.allTracks.firstOrNull { fold(it.artist) == fold(cleanName) }
+                    val localSeed = artistKey?.let { key -> catalog.value.allTracks.firstOrNull { libraryArtistKey(it.artist) == key } }
                     val seedItem = topSeed?.let {
                         SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName)?.toPlayableTrackItem(catalog.value)
                     } ?: localSeed?.let { trackItemFromRow(it) }
@@ -3964,7 +3967,7 @@ class AppModel(private val app: Application) {
                 }
                 if (stationItems.isEmpty()) {
                     val localArtistTracks = catalog.value.allTracks
-                        .filter { fold(it.artist) == fold(cleanName) }
+                        .filter { artistKey != null && libraryArtistKey(it.artist) == artistKey }
                         .shuffled()
                         .map { trackItemFromRow(it) }
                     stationItems = localArtistTracks
@@ -4150,12 +4153,12 @@ class AppModel(private val app: Application) {
     }
 
     private fun nextTrackNumberForAlbum(artist: String, album: String): Int {
-        val fArtist = fold(artist)
+        val artistKey = artist.takeIf { it.isNotBlank() }?.let(::libraryArtistKey)
         val fAlbum = fold(album)
         if (fAlbum.isEmpty()) return 1
         val existing = catalog.value.albums.firstOrNull { tile ->
             fold(tile.album.ifBlank { tile.title }) == fAlbum &&
-                (fArtist.isEmpty() || fold(tile.artist) == fArtist)
+                (artistKey == null || libraryArtistKey(tile.artist) == artistKey)
         } ?: return 1
         val maxEp = existing.items.mapNotNull { it.episode }.maxOrNull() ?: existing.items.size
         return (maxEp + 1).coerceIn(1, 999)
@@ -9859,9 +9862,7 @@ class AppModel(private val app: Application) {
         musicDiscoverJob?.cancel()
         musicDiscoverLoading.value = true
         musicDiscoverError.value = null
-        val seeds = catalog.value.artists
-            .map { it.name }
-            .filter { it.isNotBlank() && it != "Unknown artist" }
+        val seeds = catalog.value.namedArtists()
         musicDiscoverJob = scope.launch {
             try {
                 val data = ExternalDiscoveryApi.discoverMusic(

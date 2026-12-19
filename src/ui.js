@@ -2277,6 +2277,9 @@ function showTab () {
   cameFrom = tab
   tab = place.name
   placeArg = place.arg
+  if (tab === 'title' && history.state?.savedWatch == null) {
+    history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
+  }
   // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
@@ -4865,7 +4868,11 @@ function renderMusic (force) {
   const artists = view === 'artists' ? artistList(all) : []
   // Keep the full album for its partial-save badge, but build every song list
   // and queue from held rows before choosing the preferred copy of a like.
-  const songs = listenSaved ? all.map(t => ({ ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) })) : all
+  const songs = listenSaved ? all.map(t => ({ ...t, items: t.items.filter(i => rowHeldBytes(i) > 0).map(i => {
+    if (heldBytes(i.e)) return i
+    const e = i.alts.find(a => heldBytes(a) > 0)
+    return { ...i, e, alts: i.alts.map(a => a === e ? i.e : a) }
+  }) })) : all
   const tracks = albumTracksList(songs)
   const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
@@ -7273,7 +7280,7 @@ function isSeriesEpisodeEntry (e) {
   return e.season != null && e.episode != null
 }
 function startClipQueue (e, startAt) {
-  const savedOnly = watchSaved && (tab === 'watch' || tab === 'title') && heldBytes(e) > 0
+  const savedOnly = (tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch) && heldBytes(e) > 0
   const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
@@ -8445,6 +8452,7 @@ function computeDetailSignature () {
   const base = [
     tab,
     placeArg,
+    history.state?.savedWatch,
     S.loaded ? 1 : 0,
     needsToken ? 1 : 0,
     S.status && S.status.privateRouting ? 1 : 0,
@@ -8785,7 +8793,7 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const candidates = watchSaved && heldHere(t) ? watchCandidates(t) : t
+  const candidates = history.state?.savedWatch && heldHere(t) ? watchCandidates(t) : t
   const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)

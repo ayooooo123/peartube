@@ -243,7 +243,11 @@ async function withLibrary(results, run) {
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
-    res.end(path === '/' ? page : JSON.stringify({ results, sources: [], jobs: [], plugins: [] }))
+    res.end(
+      path === '/'
+        ? page
+        : JSON.stringify({ results, sources: [], jobs: [], plugins: [], settings: {} })
+    )
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   let browser
@@ -284,6 +288,69 @@ for (const show of [false, true]) {
     })
   }
 }
+
+for (const liked of [false, true]) {
+  test(`Saved here plays the held alternate in ${liked ? 'Liked' : 'Tracks'}`, async () => {
+    const results = ['remote', 'held'].map((key, i) => ({
+      key,
+      title: 'Band - Album S01E01',
+      music: { artist: 'Band', album: 'Album', title: 'Song' },
+      id: 'mb:' + key + ':s01e01',
+      seriesKey: key,
+      season: 1,
+      episode: 1,
+      sha256: String(i).repeat(64),
+      size: i ? 100 : 200,
+      cachedBytes: i ? 50 : 0,
+      streamUrl: '/audio/' + key
+    }))
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+      await send('Page.navigate', { url: base + '#listen/tracks' })
+      await waitFor(`document.querySelectorAll('#albums [data-track]').length === 1`, 'merged song')
+      if (liked) {
+        await evaluate(
+          `document.querySelector('#albums .heart-btn').click(); $('listenLiked').click()`
+        )
+        await waitFor(`$('listenLiked').getAttribute('aria-pressed') === 'true'`, 'Liked')
+      }
+      await evaluate(`$('listenSaved').click()`)
+      const url = await evaluate(
+        `(() => { $('listenActs').querySelector('.primary').click(); return musicAudio().src })()`
+      )
+      assert.equal(url, base + 'audio/held')
+    })
+  })
+}
+
+test('Saved here limits Watch details but not the same series opened from Find', async () => {
+  const results = ['remote', 'held'].map((key, i) => ({
+    key,
+    title: 'Episodes',
+    id: 'imdb:tt0133093:s01e0' + (i + 1),
+    season: 1,
+    episode: i + 1,
+    size: 100,
+    cachedBytes: i ? 100 : 0,
+    streamUrl: '/video/' + key,
+    sha256: String(i).repeat(64)
+  }))
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#watch' })
+    await waitFor(`document.querySelector('#watchHero a')`, 'hero')
+    await evaluate(`$('watchSaved').click(); document.querySelector('#watchHero a').click()`)
+    const rows = `document.querySelectorAll('#detailBody .page-body .row-item').length`
+    await waitFor(`tab === 'title' && ${rows}`, 'Watch series')
+    assert.equal(await evaluate(rows), 1)
+    await evaluate(`location.hash = '#search/Episodes'`)
+    await waitFor(
+      `tab === 'search' && document.querySelector('#findLib [data-tile]')`,
+      'Find series'
+    )
+    await evaluate(`document.querySelector('#findLib [data-tile]').click()`)
+    await waitFor(`tab === 'title' && ${rows}`, 'Find details')
+    assert.equal(await evaluate(rows), 2)
+  })
+})
 
 test('Saved here filters Tracks, Liked and Play all within a partial album', async () => {
   const results = ['Held', 'Remote'].map((name, i) => ({

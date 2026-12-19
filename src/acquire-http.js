@@ -10,20 +10,20 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 const INTERNAL_STREAM_PREFIX = 'http://peartube.internal/external/stream/'
 // The in-process torrent stream a local save reads (src/external/manager.js `openAcquireStream`).
-export const isInternalStreamUrl = (url) =>
+const isInternalStreamUrl = (url) =>
   typeof url === 'string' && url.startsWith(INTERNAL_STREAM_PREFIX)
 
 // Set on a response whose bytes come from BitTorrent peers (src/external/proxy.js, embedded-torrent.js).
 export const PEER_SOURCE_HEADER = 'x-peartube-source'
-export const servesFromPeers = (res) => res?.headers?.[PEER_SOURCE_HEADER] === 'bittorrent'
+const servesFromPeers = (res) => res?.headers?.[PEER_SOURCE_HEADER] === 'bittorrent'
 
 // A quiet BitTorrent source is still finding peers or a piece, not a dead connection. Dropping its reader lets the
 // engine pause the torrent and lose the peers it found, so a save waits this long for data before it gives up.
-export const PEER_WAIT_TIMEOUT = 10 * 60_000
+const PEER_WAIT_TIMEOUT = 10 * 60_000
 const PEER_QUIET_MS = 5_000
 const RATE_SECONDS = 5
 
-export function formatWait(ms) {
+function formatWait(ms) {
   const s = Math.max(0, Math.floor(ms / 1000))
   if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
@@ -43,7 +43,7 @@ const noPeersError = (ms) =>
   })
 
 // What a save from BitTorrent peers shows: how long it has waited for them, or how fast they send.
-export class PeerMeter {
+class PeerMeter {
   constructor(now = Date.now()) {
     this.startedAt = now
     this.lastByteAt = 0
@@ -136,6 +136,23 @@ export function createResumableHttp({
   isClosed,
   peerWaitTimeout = PEER_WAIT_TIMEOUT
 }) {
+  // Running jobs that read from BitTorrent peers; what they show is worked out when a client asks.
+  const meters = new Map()
+  const peerMeters = {
+    // The engine answers the in-process torrent stream only once peers sent its metadata, so that wait shows from
+    // the open ([res] null); any other source counts once its answer ([res]) says the bytes come from peers.
+    track(job, url, res = null) {
+      const fromPeers = res ? servesFromPeers(res) : openInternalStream && isInternalStreamUrl(url)
+      if (fromPeers && !meters.has(job)) meters.set(job, new PeerMeter())
+    },
+    delete: (job) => meters.delete(job),
+    // [shown]: the job as clients see it (`publicJob`), plus the phase, note and speed of a running peer read.
+    view(job, shown) {
+      const meter = job.status === 'running' ? meters.get(job) : null
+      return meter ? { ...shown, ...meter.view() } : shown
+    }
+  }
+
   // The engine answers once it has the torrent's metadata: no peer, no answer, so the wait has the peer leash.
   function openPeerStream(url, headers, controller) {
     return new Promise((resolve, reject) => {
@@ -253,17 +270,9 @@ export function createResumableHttp({
   }
 
   // Re-stitches stalled or dropped mid-film HTTP streams via Range: bytes=offset- so node.put never purges partial cores.
-  // A BitTorrent source ([peers], its PeerMeter) keeps its reader through quiet stretches up to the peer leash.
-  function readResumable({
-    job,
-    url,
-    baseHeaders,
-    first,
-    total,
-    controller,
-    startOffset = 0,
-    peers = null
-  }) {
+  // A BitTorrent source (a job with a PeerMeter) keeps its reader through quiet stretches up to the peer leash.
+  function readResumable({ job, url, baseHeaders, first, total, controller, startOffset = 0 }) {
+    const peers = meters.get(job) || null
     const etag =
       typeof first.headers.etag === 'string' && !first.headers.etag.startsWith('W/')
         ? first.headers.etag
@@ -277,7 +286,8 @@ export function createResumableHttp({
         let lastErr = null
         // Range resumes may force upstream (e.g. Usenet skipReader) to chew through several MiB before emitting byte 1;
         // widen the pre-first-byte leash on each retry, then snap right back to stallTimeout once bytes start flowing.
-        const seekTimeout = () => (peers ? peerWaitTimeout : stallTimeout * Math.min(reconnects + 2, 6))
+        const seekTimeout = () =>
+          peers ? peerWaitTimeout : stallTimeout * Math.min(reconnects + 2, 6)
         const flowTimeout = peers ? peerWaitTimeout : stallTimeout
         for (;;) {
           if (controller.aborted || isClosed()) {
@@ -350,5 +360,5 @@ export function createResumableHttp({
     )
   }
 
-  return { openSource, readResumable }
+  return { openSource, readResumable, peerMeters }
 }

@@ -25,7 +25,7 @@ use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
 use peartube::pairing::{PairOperation, Pairing, WelcomeMode};
-use peartube::settings::{AccountMigration, ImportSnapshot, PendingMigration, Settings, SourceSpec};
+use peartube::settings::{AccountMigration, ImportPayload, ImportSnapshot, PendingMigration, Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
 use peartube::worker::{
@@ -6932,13 +6932,16 @@ impl PearTube {
         // must never query whichever account the worker subsequently opened.
         let saved = self.settings.pending_migration.as_ref().and_then(|p| p.snapshot.clone());
         let vaulted = self.vault.configured;
-        let original = (!retry).then(|| (self.api_client(), AccountImport {
-            sources: self.settings.sources.clone(),
-            meta: self.settings.meta_sources.clone(),
-            watch: self.watch_history.clone(),
-            shelves: self.visited_shelves.clone(),
-            creators: Vec::new(),
-            soulseek: None,
+        let original = (!retry).then(|| (self.api_client(), ImportPayload {
+            source: self.status.as_ref().map(|s| s.channel.clone()).unwrap_or_default(),
+            library: AccountImport {
+                sources: self.settings.sources.clone(),
+                meta: self.settings.meta_sources.clone(),
+                watch: self.watch_history.clone(),
+                shelves: self.visited_shelves.clone(),
+                creators: Vec::new(),
+                soulseek: None,
+            },
         }));
         let gate = self.library_gate.clone();
         cx.spawn(async move |this, cx| {
@@ -6947,10 +6950,10 @@ impl PearTube {
             let prepared = run_blocking(move || -> Result<_, String> {
                 if let Some((client, mut data)) = original {
                     let client = client.ok_or("Wait for your original library to open, then retry the import.")?;
-                    data.creators = client.list_discover_creators()?;
+                    data.library.creators = client.list_discover_creators()?;
                     let soulseek = client.get_soulseek_settings()?;
                     if !soulseek.user.is_empty() {
-                        data.soulseek = Some((soulseek.user, soulseek.share));
+                        data.library.soulseek = Some((soulseek.user, soulseek.share));
                     }
                     let snapshot = ImportSnapshot::capture(&data, vaulted)?;
                     Ok((data, snapshot))
@@ -6962,8 +6965,13 @@ impl PearTube {
 
             let next = this.update(cx, |this, cx| {
                 let ready = prepared.and_then(|inputs| {
-                    if !retry && (this.settings.sources != inputs.0.sources
-                        || this.settings.meta_sources != inputs.0.meta
+                    let source = &inputs.0.source;
+                    if source.len() != 64 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("The original account channel is unavailable. Choose Replace to continue without importing.".to_string());
+                    }
+                    if !retry && (this.status.as_ref().map(|s| &s.channel) != Some(source)
+                        || this.settings.sources != inputs.0.library.sources
+                        || this.settings.meta_sources != inputs.0.library.meta
                         || this.vault.configured != vaulted || this.vault.locked)
                     {
                         return Err("Your original library changed. Retry with your latest changes.".to_string());
@@ -7001,11 +7009,13 @@ impl PearTube {
         account_key: String,
         inviter_name: String,
         migration: AccountMigration,
-        inputs: Option<(AccountImport, ImportSnapshot)>,
+        inputs: Option<(ImportPayload<AccountImport>, ImportSnapshot)>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let old_channel = self.settings.pending_migration.as_ref()
-            .map(|pending| pending.source.clone())
+        // A vaulted cold retry has no status and no plaintext source. Only the
+        // original snapshot identifies which channel the user chose to import.
+        let old_channel = inputs.as_ref().map(|(data, _)| data.source.clone())
+            .or_else(|| self.settings.pending_migration.as_ref().map(|p| p.source.clone()))
             .or_else(|| self.status.as_ref().map(|s| s.channel.clone()))
             .unwrap_or_default();
 
@@ -7013,7 +7023,12 @@ impl PearTube {
         // require explicit credentials. A failed first write leaves A running.
         let (import, snapshot) = inputs.unzip();
         if self.settings.is_onboarded() || (self.settings.link_pending && self.settings.migration_for_link(0, &channel_key).is_none()) {
-            let intent = PendingMigration { choice: migration, source: old_channel.clone(), target: channel_key.clone(), snapshot };
+            let source = if matches!(snapshot, Some(ImportSnapshot::Sealed { .. })) {
+                String::new()
+            } else {
+                old_channel.clone()
+            };
+            let intent = PendingMigration { choice: migration, source, target: channel_key.clone(), snapshot };
             let staged = library_folder(&DATA_DIR, &old_channel)
                 .map_err(|err| err.to_string())
                 .and_then(|_| self.settings.begin_account_switch(self.vault.configured, intent));
@@ -7118,7 +7133,7 @@ impl PearTube {
                     let report = w.migrate_local_library(&source).await?;
                     peartube::pairing::verify_upload_import(&report, &source)?;
                 }
-                if let Some(data) = import {
+                if let Some(ImportPayload { library: data, .. }) = import {
                     let now_ms = now_epoch_ms();
                     for src in data.sources {
                         let k = src.key.to_ascii_lowercase();

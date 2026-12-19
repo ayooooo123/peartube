@@ -112,7 +112,7 @@ export async function recoverExternalLegacyDirs({
   lastDefaultFolder,
   extraLegacyDirs = []
 }) {
-  if (!peerApi) return false
+  if (!peerApi || peerApi.allowLegacyRecovery === false) return false
   const externalStorage = castStorage || castPeerStorage
   if (!externalStorage) return false
   const dirs = externalLegacyDirs(externalStorage, lastTrackersDir, lastDefaultFolder, [
@@ -127,26 +127,20 @@ export async function recoverExternalLegacyDirs({
   }
 }
 
-// createNode can replace identity.json on a seed/phrase start. Bind any
-// pre-upgrade list to its original owner first; never infer one afterward.
+// Reserve the entire legacy peer tree before createNode can replace identity.json.
+// An empty owner keeps orphaned files inaccessible, including future providers.
 export function preserveDiscoverOwner(storage) {
   const file = join(storage, 'discover-owner.json')
   if (existsSync(file)) return
-  if (!existsSync(join(storage, 'discover.json')) && !existsSync(join(storage, 'discover.enc'))) {
-    // Pre-scope settings may exist even when this account never followed a creator.
-    const prefs = readJsonState(join(storage, 'settings.json'), { quarantine: false })
-    if (!Object.keys(prefs || {}).some((key) => /^slsk[A-Za-z]+$/.test(key))) return
-  }
   const { channelKey, seed, founded, errors } = readLegacyIdentity(storage)
-  if (errors.length) throw new Error('Cannot identify the previous Discover account')
+  if (errors.length) throw new Error('Cannot identify the previous peer account')
   const owner = channelKey || (seed ? channelKeyOf(seed) : founded)
-  // An unowned list stays untouched, not available to the next account.
   writeJsonState(file, { owner }, { mode: 0o600 })
 }
 
-function discoverStorageFor(storage, node) {
+function accountStorageFor(storage, node) {
   const channel = node.status().channel.toLowerCase()
-  if (!HEX64.test(channel)) throw new Error('Missing Discover account identity')
+  if (!HEX64.test(channel)) throw new Error('Missing peer account identity')
   const legacy = readJsonState(join(storage, 'discover-owner.json'), { quarantine: false })
   if (legacy?.owner === channel) return storage
   return join(storage, 'discover', channel)
@@ -177,6 +171,7 @@ export async function openOrRecoverPeerApi({
     [storage, castPeerStorage, ...extraLegacyDirs]
   )
   if (peerApi) {
+    if (peerApi.allowLegacyRecovery === false) return peerApi
     try {
       await peerApi.state?.external?.recoverFromLegacyStorage?.(legacyExternalStorageDirs)
     } catch (err) {
@@ -187,7 +182,7 @@ export async function openOrRecoverPeerApi({
   return openPeerApi({
     node,
     storage,
-    discoverStorage: accountScopedDiscover ? discoverStorageFor(storage, node) : storage,
+    accountStorage: accountScopedDiscover ? accountStorageFor(storage, node) : storage,
     externalStorage,
     legacyExternalStorageDirs,
     preferredPort: API_PORT,

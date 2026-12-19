@@ -267,10 +267,7 @@ function urlLabel(raw) {
   }
 }
 
-export function createSettings(storage, env = {}, soulseekOwner = '') {
-  // Keep the entire private settings patch atomic. Only the pre-upgrade owner
-  // (or a device-scoped host) reads and writes the original unqualified keys.
-  const storedKey = (key) => soulseekOwner && key.startsWith('slsk') ? `${key}:${soulseekOwner}` : key
+export function createSettings(storage, env = {}) {
   const file = join(storage, 'settings.json')
   let saved = readJsonState(file, {
     onMissing: () => ({}),
@@ -290,8 +287,7 @@ export function createSettings(storage, env = {}, soulseekOwner = '') {
   }
   function read(key, from) {
     const spec = SPEC[key]
-    const name = storedKey(key)
-    if (Object.hasOwn(from, name)) return from[name]
+    if (Object.hasOwn(from, key)) return from[key]
     if (envSet(key)) return parseEnv(spec, env[spec.env])
     return spec.def
   }
@@ -309,7 +305,7 @@ export function createSettings(storage, env = {}, soulseekOwner = '') {
     for (const [key, spec] of Object.entries(SPEC)) {
       let value = get(key)
       let source = 'default'
-      if (Object.hasOwn(saved, storedKey(key))) source = 'file'
+      if (Object.hasOwn(saved, key)) source = 'file'
       else if (envSet(key)) source = 'env'
       const out = {
         type: spec.type,
@@ -343,7 +339,7 @@ export function createSettings(storage, env = {}, soulseekOwner = '') {
       if (!spec) throw bad(key, 'unknown setting')
       const before = JSON.stringify(read(key, next))
       if (raw === null) {
-        delete next[storedKey(key)]
+        delete next[key]
       } else {
         let value = raw
         // `#n` keeps a stored URL whose view was redacted.
@@ -357,7 +353,7 @@ export function createSettings(storage, env = {}, soulseekOwner = '') {
             )
             .filter((v) => v !== undefined)
         }
-        next[storedKey(key)] = validate(key, spec, value)
+        next[key] = validate(key, spec, value)
       }
       if (JSON.stringify(read(key, next)) !== before) changed.push(key)
     }
@@ -385,7 +381,7 @@ export function createSettings(storage, env = {}, soulseekOwner = '') {
 
   // A value the running relay already uses (the channel it founded): saved so the next start keeps it, no restart flagged.
   function remember(key, value) {
-    if (Object.hasOwn(saved, storedKey(key))) return
+    if (Object.hasOwn(saved, key)) return
     update({ [key]: value })
     applied[key] = JSON.stringify(get(key))
   }

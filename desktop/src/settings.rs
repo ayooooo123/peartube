@@ -36,6 +36,14 @@ pub struct PendingMigration {
     pub snapshot: Option<ImportSnapshot>,
 }
 
+// Seal the original upload channel together with the original library. The
+// pending marker cannot carry this identifier across a vaulted restart.
+#[derive(Serialize, Deserialize)]
+pub struct ImportPayload<T> {
+    pub source: String,
+    pub library: T,
+}
+
 // The snapshot and consent share one atomic settings write. Never put
 // plaintext activity from a configured vault into settings.json.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,15 +66,19 @@ impl ImportSnapshot {
         Ok(aead::LessSafeKey::new(key.into()))
     }
 
-    pub fn capture(data: &impl Serialize, vaulted: bool) -> Result<Self, String> {
+    pub fn capture(data: &ImportPayload<impl Serialize>, vaulted: bool) -> Result<Self, String> {
+        Self::capture_with_key(data, vaulted.then(Self::key).transpose()?)
+    }
+
+    fn capture_with_key(data: &ImportPayload<impl Serialize>, key: Option<aead::LessSafeKey>) -> Result<Self, String> {
         let json = serde_json::to_string(data).map_err(|e| e.to_string())?;
-        if !vaulted {
+        let Some(key) = key else {
             return Ok(Self::Local(json));
-        }
+        };
         let mut nonce = [0; 12];
         SystemRandom::new().fill(&mut nonce).map_err(|_| "Cannot protect the account import")?;
         let mut ciphertext = json.into_bytes();
-        Self::key()?.seal_in_place_append_tag(
+        key.seal_in_place_append_tag(
             aead::Nonce::assume_unique_for_key(nonce),
             aead::Aad::empty(),
             &mut ciphertext,
@@ -74,12 +86,19 @@ impl ImportSnapshot {
         Ok(Self::Sealed { nonce, ciphertext })
     }
 
-    pub fn restore<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+    pub fn restore<T: serde::de::DeserializeOwned>(&self) -> Result<ImportPayload<T>, String> {
+        self.restore_with_key(Self::key)
+    }
+
+    fn restore_with_key<T: serde::de::DeserializeOwned>(
+        &self,
+        key: impl FnOnce() -> Result<aead::LessSafeKey, String>,
+    ) -> Result<ImportPayload<T>, String> {
         match self {
             Self::Local(json) => serde_json::from_str(json),
             Self::Sealed { nonce, ciphertext } => {
                 let mut bytes = ciphertext.clone();
-                let plaintext = Self::key()?.open_in_place(
+                let plaintext = key()?.open_in_place(
                     aead::Nonce::assume_unique_for_key(*nonce),
                     aead::Aad::empty(),
                     &mut bytes,
@@ -207,13 +226,11 @@ impl Settings {
         self.save_for_vault(false)
     }
 
-    /// Saves settings to disk. When `vault_configured` is true, strips all sensitive/synced fields
-    /// (`mnemonic`, `sources`, `meta_sources`, `relay_through`, `bootstrap`) so the encrypted Private
-    /// Account Autobee (`account-store/`) is the single source of truth on disk.
-    pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
-        let to_write = if vault_configured {
-            let mut stripped = self.clone();
-            stripped.mnemonic.clear();
+    /// Keep vault-backed activity out of the plaintext settings file.
+    fn for_disk(&self, vault_configured: bool) -> Result<Self, String> {
+        let mut stripped = self.clone();
+        stripped.mnemonic.clear();
+        if vault_configured {
             stripped.sources.clear();
             stripped.meta_sources.clear();
             stripped.relay_through.clear();
@@ -225,12 +242,12 @@ impl Settings {
                 }
                 pending.source.clear();
             }
-            stripped
-        } else {
-            let mut clean = self.clone();
-            clean.mnemonic.clear();
-            clean
-        };
+        }
+        Ok(stripped)
+    }
+
+    pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
+        let to_write = self.for_disk(vault_configured)?;
         let file = DATA_DIR.join("settings.json");
         let tmp = file.with_extension("json.tmp");
         std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
@@ -343,6 +360,31 @@ mod tests {
     }
 
     #[test]
+    fn vaulted_import_retries_the_original_upload_channel_after_restart() {
+        let key = || aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &[7; 32]).unwrap());
+        let source = "a".repeat(64);
+        let data = ImportPayload { source: source.clone(), library: ["creator-a"] };
+        let pending = Settings {
+            link_pending: true,
+            pending_migration: Some(PendingMigration {
+                source: source.clone(), target: "b".repeat(64), choice: AccountMigration::Import,
+                snapshot: Some(ImportSnapshot::capture_with_key(&data, Some(key())).unwrap()),
+            }),
+            ..Settings::default()
+        };
+        let disk = serde_json::to_string(&pending.for_disk(true).unwrap()).unwrap();
+        assert!(!disk.contains(&source));
+        assert!(!disk.contains("creator-a"));
+        let restarted: Settings = serde_json::from_str(&disk).unwrap();
+        let intent = restarted.pending_migration.unwrap();
+        assert!(intent.source.is_empty());
+        let retry = intent.snapshot.unwrap().restore_with_key::<Vec<String>>(|| Ok(key())).unwrap();
+        assert_eq!(retry.library, ["creator-a"]);
+        let report = serde_json::json!({"failed":0, "importedChannel":source});
+        crate::pairing::verify_upload_import(&report, &retry.source).unwrap();
+    }
+
+    #[test]
     fn an_empty_catalog_after_restart_does_not_change_migration_consent() {
         let mut settings = Settings { link_pending: true, ..Settings::default() };
         assert_eq!(settings.migration_for_link(0, "b"), None, "ask again for legacy pending links");
@@ -351,7 +393,9 @@ mod tests {
                 choice,
                 source: "a".into(),
                 target: "b".into(),
-                snapshot: Some(ImportSnapshot::capture(&["creator-a"], false).unwrap()),
+                snapshot: Some(ImportSnapshot::capture(&ImportPayload {
+                    source: "a".into(), library: ["creator-a"],
+                }, false).unwrap()),
             });
             let restarted: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
             assert_eq!(restarted.migration_for_link(0, "b"), Some(choice));

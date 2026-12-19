@@ -4,11 +4,12 @@
 // change event and the next open. Seeds are synthetic; no network.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
+import { createExternalStore } from '../src/external/store.js'
 import * as worklet from '../worklet/helpers.js'
 
 const ACCOUNT_A = 'a1'.repeat(32)
@@ -24,7 +25,7 @@ const names = (api) =>
 
 // One app session: the worklet opens a node for the account, then the peer API on the same device folder.
 // Every session also closes in `t.after`, so a failed assertion does not leave a node open.
-async function openSession(t, storage, masterSeed, accountScopedDiscover = false) {
+async function openSession(t, storage, masterSeed, accountScopedDiscover = false, castStorage) {
   if (accountScopedDiscover) worklet.preserveDiscoverOwner?.(storage)
   const node = await createNode({ storage, bootstrap: [], masterSeed, streamServer: false })
   let changes = 0
@@ -33,6 +34,7 @@ async function openSession(t, storage, masterSeed, accountScopedDiscover = false
     node,
     storage,
     accountScopedDiscover,
+    castStorage,
     listen: false,
     onchange: () => {
       changes++
@@ -97,13 +99,82 @@ test('Mac Replace opens B without A’s follows; Import adds only the selected r
   assert.deepEqual(names(restarted.api), ['Creator X', 'Creator Y'])
 })
 
+test('Mac Replace rejects outgoing external provider keys at start and late cast recovery', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-provider-upgrade-'))
+  const castStorage = mkdtempSync(join(tmpdir(), 'pt-provider-cast-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  t.after(() => rmSync(castStorage, { recursive: true, force: true }))
+  const a = await openSession(t, storage, ACCOUNT_A)
+  await a.close()
+  createExternalStore(castStorage).update({
+    debrid: [{ id: 'provider-A', type: 'torbox', apiKey: 'synthetic' }]
+  })
+  const b = await openSession(t, storage, ACCOUNT_B, true, castStorage)
+  assert.deepEqual(b.api.external.getConfig().debrid, [])
+  await worklet.recoverExternalLegacyDirs({
+    peerApi: b.api,
+    castStorage: storage,
+    castPeerStorage: castStorage
+  })
+  assert.deepEqual(b.api.external.getConfig().debrid, [])
+  await b.close()
+  const again = await openSession(t, storage, ACCOUNT_A, true, castStorage)
+  assert.equal(again.api.external.getConfig().debrid[0].hasApiKey, true)
+})
+
+test('Mac Replace never opens another account’s saved transfers or provider settings', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-transfer-upgrade-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const legacy = await openSession(t, storage, ACCOUNT_A)
+  legacy.api.settings.update({ metaSources: ['ab'.repeat(32)], acquireConcurrency: 7 })
+  await legacy.close()
+  writeFileSync(
+    join(storage, 'jobs.json'),
+    JSON.stringify([{ jobId: 'acquire-A', status: 'failed' }])
+  )
+  writeFileSync(
+    join(storage, 'soulseek-jobs.json'),
+    JSON.stringify({
+      version: 1,
+      jobs: [
+        {
+          id: 'album-A',
+          status: 'queued',
+          request: { username: 'synthetic' },
+          items: [{ filename: 'folder/song.flac', base: 'song.flac' }]
+        }
+      ]
+    })
+  )
+  for (const seed of [ACCOUNT_B, ACCOUNT_A, ACCOUNT_B]) {
+    const session = await openSession(t, storage, seed, true)
+    const mine = seed === ACCOUNT_A
+    const mirror = await session.api.ready
+    assert.deepEqual(
+      session.api.acquirer.list().map((j) => j.jobId),
+      mine ? ['acquire-A'] : []
+    )
+    assert.deepEqual(
+      mirror.listProviderJobs().map((j) => j.jobId),
+      mine ? ['album-A'] : []
+    )
+    assert.equal(session.api.settings.get('acquireConcurrency') === 7, mine)
+    assert.deepEqual(session.api.settings.get('metaSources'), mine ? ['ab'.repeat(32)] : [])
+    await session.close()
+  }
+})
+
 test('Mac Replace keeps Soulseek login and sharing separate even without any Discover follows', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-soulseek-upgrade-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const legacy = await openSession(t, storage, ACCOUNT_A)
   const prefs = {
-    slskUser: 'offline-one', slskPass: 'synthetic', slskServer: '127.0.0.1:9',
-    slskShare: true, slskListenPort: 0, slskShareMaxFiles: 42
+    slskUser: 'offline-one',
+    slskPass: 'synthetic',
+    slskServer: '127.0.0.1:9',
+    slskShare: true,
+    slskListenPort: 0,
+    slskShareMaxFiles: 42
   }
   legacy.api.state.settings.update(prefs)
   await legacy.close()

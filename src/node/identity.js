@@ -50,20 +50,16 @@ const validPasses = (keys) =>
 
 function validatePersistedIdentity(val) {
   if (!isRecord(val)) return false
-  if (val.masterSeed !== undefined) {
-    if (typeof val.masterSeed !== 'string') return false
-    const clean = val.masterSeed.trim().toLowerCase()
+  for (const value of [val.masterSeed, val.founded]) {
+    if (value === undefined) continue
+    if (typeof value !== 'string') return false
+    const clean = value.trim().toLowerCase()
     if (clean && !HEX64.test(clean)) return false
   }
   if (val.mnemonic !== undefined) {
     if (typeof val.mnemonic !== 'string') return false
     const clean = normalizeMnemonic(val.mnemonic)
     if (clean && !validateMnemonic(clean)) return false
-  }
-  if (val.founded !== undefined) {
-    if (typeof val.founded !== 'string') return false
-    const clean = val.founded.trim().toLowerCase()
-    if (clean && !HEX64.test(clean)) return false
   }
   if (val.formerFounded !== undefined) {
     if (!Array.isArray(val.formerFounded)) return false
@@ -72,7 +68,10 @@ function validatePersistedIdentity(val) {
   if (val.accessKeys !== undefined && !validPasses(val.accessKeys)) return false
   const parked = val.accessByAccount
   if (parked === undefined) return true
-  return isRecord(parked) && Object.entries(parked).every(([id, keys]) => HEX64.test(id) && validPasses(keys))
+  return (
+    isRecord(parked) &&
+    Object.entries(parked).every(([id, keys]) => HEX64.test(id) && validPasses(keys))
+  )
 }
 
 export function createIdentity({

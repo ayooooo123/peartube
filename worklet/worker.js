@@ -550,7 +550,10 @@ function start({ ipc: channel }, ready) {
     onHostEvent: (msg) => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
-  const transferTimer = setInterval(transferUpdates(() => (suspended ? null : node), update), 2000)
+  const transferTimer = setInterval(
+    transferUpdates(() => (suspended ? null : node), update),
+    2000
+  )
   ready()
   return async function stop() {
     clearInterval(lanTimer)

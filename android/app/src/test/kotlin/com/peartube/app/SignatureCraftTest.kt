@@ -4,7 +4,7 @@ import com.peartube.app.ui.FineJogMode
 import com.peartube.app.ui.applyScrubDelta
 import com.peartube.app.ui.buildAlbumProvenance
 import com.peartube.app.ui.buildExternalAlbumProvenance
-import com.peartube.app.ui.buildPorchRows
+import com.peartube.app.ui.PorchPersonRow
 import com.peartube.app.ui.buildVideoProvenance
 import com.peartube.app.ui.computeBufferedFraction
 import com.peartube.app.ui.resolveFineJogMode
@@ -147,7 +147,7 @@ class SignatureCraftTest {
             ),
         )
 
-        val rows = buildPorchRows(catalog, entries, FollowedChannels.of(Settings(), status, emptyList()))
+        val rows = porchRows(catalog, entries, status)
         assertEquals(2, rows.size)
         // Maya's second album is last in entries -> Maya appears first, with exactly 1 slot summarizing 2 albums
         assertEquals("Maya", rows[0].name)
@@ -208,5 +208,26 @@ class SignatureCraftTest {
         val extSummary = buildExternalAlbumProvenance("YouTube Music", totalTracks = 10, ownedCount = 3)
         assertEquals("3 saved · 7 YouTube ▾", extSummary.truthLine)
         assertFalse(extSummary.mediaDeferred)
+    }
+
+    /**
+     * `buildPorchRows` for [status]'s follows. It takes the follow list on rooms branches and status plus settings on
+     * main; it is called by name so this file compiles on both.
+     */
+    private fun porchRows(catalog: LibraryCatalog, entries: List<Entry>, status: Status): List<PorchPersonRow> {
+        val build = Class.forName("com.peartube.app.ui.HomeScreenKt").declaredMethods
+            .first { it.name == "buildPorchRows" }
+            .apply { isAccessible = true }
+        val args = if (build.parameterTypes[2] == Status::class.java) {
+            arrayOf(catalog, entries, status, Settings())
+        } else {
+            val follows = Class.forName("com.peartube.app.FollowedChannels")
+            val followed = follows.getMethod("of", Settings::class.java, Status::class.java, List::class.java)
+                .invoke(follows.getField("INSTANCE").get(null), Settings(), status, emptyList<Any>())
+            val any = build.parameterTypes[3].enumConstants.first { (it as Enum<*>).name == "Any" }
+            arrayOf(catalog, entries, followed, any)
+        }
+        @Suppress("UNCHECKED_CAST")
+        return build.invoke(null, *args) as List<PorchPersonRow>
     }
 }

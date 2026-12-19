@@ -169,6 +169,8 @@ jobs:
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
       - name: Run the Mac updater tests (its worklet against a local testnet)
         run: "cargo test --manifest-path desktop/Cargo.toml --lib --features updater update::"
+      - name: Compile the desktop examples (smoke and engine_bench back test/desktop.e2e.js)
+        run: cargo check --manifest-path desktop/Cargo.toml --examples
 
   desktop:
     needs: [changes, desktop-build]

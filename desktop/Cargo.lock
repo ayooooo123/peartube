@@ -5505,6 +5505,7 @@ dependencies = [
  "bytes",
  "codecs",
  "compact-encoding-rs",
+ "dirs 6.0.0",
  "futures-channel",
  "futures-executor",
  "futures-util",

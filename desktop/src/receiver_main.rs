@@ -46,7 +46,7 @@ use peartube::playback_continuity::{
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
-    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
+    VideoPlay, VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
     build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
@@ -156,7 +156,6 @@ pub(crate) struct TvReceiverApp {
     pub(crate) search_cat_series: Vec<CatalogBrowseItem>,
     pub(crate) search_global_hits: Vec<GlobalHit>,
     pub(crate) search_ext_result: Option<peartube::external_api::ExternalSearchResult>,
-    pub(crate) play_busy: bool,
     pub(crate) poster_cache: HashMap<String, Arc<RenderImage>>,
     pub(crate) poster_pending: HashSet<String>,
     pub(crate) poster_failed: HashSet<String>,
@@ -208,7 +207,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) video_queue_index: Option<usize>,
     pub(crate) video_queue_shuffle: bool,
     pub(crate) video_queue_label: String,
-    pub(crate) video_queue_play_seq: u64,
+    video_play: VideoPlay,
     pub(crate) dismissed_skip_keys: HashSet<String>,
     pub(crate) play_mode: String,
     pub(crate) player: Option<Arc<Player>>,
@@ -341,12 +340,11 @@ impl TvReceiverApp {
             search_cat_series: Vec::new(),
             search_global_hits: Vec::new(),
             search_ext_result: None,
-            play_busy: false,
             video_queue: Vec::new(),
             video_queue_index: None,
             video_queue_shuffle: false,
             video_queue_label: String::new(),
-            video_queue_play_seq: 0,
+            video_play: VideoPlay::default(),
             dismissed_skip_keys: HashSet::new(),
             poster_cache: HashMap::new(),
             poster_pending: HashSet::new(),
@@ -422,7 +420,11 @@ impl TvReceiverApp {
         settings: Settings,
         cx: &mut AsyncWindowContext,
     ) {
-        let w = match worker() {
+        peartube::worker::library_ready().await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+        // Every `worker()` caller (a pairing link, a refresh) waits until this boot has started the node and receiver.
+        let launch = peartube::worker::launch().await;
+        let w = match launch.worker() {
             Ok(w) => w,
             Err(err) => {
                 let _ = this.update(cx, |this, cx| {
@@ -465,6 +467,7 @@ impl TvReceiverApp {
                 }
             }
         }
+        drop(launch);
 
         while let Some(ev) = events.next().await {
             let stop = matches!(ev, WorkerEvent::Exited);
@@ -703,7 +706,7 @@ impl TvReceiverApp {
 
     pub(crate) fn refresh_library(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let st = w.status().await.ok();
             let list = w.search(None).await.ok();
             let _ = this.update(cx, |this, cx| {
@@ -730,7 +733,7 @@ impl TvReceiverApp {
 
     pub(crate) fn refresh_account_meta(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let id = w.identity(false).await.ok();
             let vault = w.vault_status().await.ok();
             let sync = w.account_sync_status().await.ok();
@@ -844,7 +847,7 @@ impl TvReceiverApp {
         cx.spawn(async move |this, cx| {
             let q_glob = q.clone();
             let glob_fut = async move {
-                match worker() {
+                match worker().await {
                     Ok(w) => w.search_global(&q_glob).await.unwrap_or_default(),
                     Err(_) => Vec::new(),
                 }
@@ -877,18 +880,27 @@ impl TvReceiverApp {
         .detach();
     }
 
+    /// "Opening…": a play is opening or the link queue holds any link, waiting or running.
+    pub(crate) fn opening(&self) -> bool {
+        self.video_play.opening(&peartube::worker::LINKS)
+    }
+
+    /// Opens a link. Links run one at a time in arrival order (`LINKS`), so the newest link always lands last.
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.play_busy = true;
         self.error = None;
+        let turn = peartube::worker::LINKS.join();
+        let seq = self.video_play.begin_lookup();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let res = match worker() {
+            let turn = turn.await;
+            let res = match worker().await {
                 Ok(w) => w.open_uri(&uri).await,
                 Err(err) => Err(err),
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.play_busy = false;
+            let _ = this.update_in(cx, move |this, window, cx| {
                 match res {
+                    // Every link reaches the engine in order, but it must not replace a newer play.
+                    _ if !this.video_play.finish_lookup(seq) => {}
                     Ok(open) => {
                         if let Some(entry) = open.entry {
                             this.play_standalone_entry(entry, 0, None, window, cx);
@@ -899,6 +911,8 @@ impl TvReceiverApp {
                         this.set_error(err, cx);
                     }
                 }
+                // Counted out before the redraw, so "Opening…" clears once the last queued link is done.
+                drop(turn);
                 cx.notify();
             });
         })
@@ -936,7 +950,7 @@ impl TvReceiverApp {
         if let Some((tt, s, e)) = ep_expand
             && self.video_queue.len() <= 1
         {
-            let seq = self.video_queue_play_seq;
+            let seq = self.video_play.sequence();
             self.expand_series_queue_from_catalog(tt, (s, e), None, seq, cx);
         }
     }
@@ -953,23 +967,20 @@ impl TvReceiverApp {
             self.set_error("Local peer API is still starting.", cx);
             return;
         };
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
-        self.play_busy = true;
+        let seq = self.video_play.begin_lookup();
         self.clear_error(cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_play(&req)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.video_queue_play_seq != seq {
+                if !this.video_play.finish_lookup(seq) {
                     return;
                 }
-                this.play_busy = false;
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.overlay = None;
-                        this.play_local_entry(entry, start_ms, ext_ctx, window, cx);
+                        this.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
                         this.prewarm_next_queued_video(cx);
                     }
                     Err(err) => {
@@ -989,18 +1000,21 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.api_client() else { return };
-        if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
-            p.resolving_id = Some(candidate_id.clone());
+        let seq = if let Some(TvOverlay::SourcesPicker(p)) = &mut self.overlay {
             p.error = None;
-        }
-        self.play_busy = true;
+            self.video_play.begin_source(candidate_id.clone())
+        } else {
+            self.video_play.begin_lookup()
+        };
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.external_resolve(&candidate_id)?.into_playable(&meta, &client)).await;
             let outcome = res.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
-                this.play_busy = false;
+                if !this.video_play.finish_lookup(seq) {
+                    return;
+                }
                 match outcome {
                     Ok((entry, ext_ctx)) => {
                         this.overlay = None;
@@ -1008,7 +1022,6 @@ impl TvReceiverApp {
                     }
                     Err(err) => {
                         if let Some(TvOverlay::SourcesPicker(p)) = &mut this.overlay {
-                            p.resolving_id = None;
                             p.error = Some(err.into());
                             cx.notify();
                         } else {
@@ -1027,7 +1040,6 @@ impl TvReceiverApp {
             TvOverlay::SourcesPicker(Box::new(TvSourcesPickerState {
                 meta,
                 loading: true,
-                resolving_id: None,
                 saving_id: None,
                 result: None,
                 error: None,
@@ -1155,6 +1167,19 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.video_play.select();
+        self.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
+    }
+
+    // Already selected: keep the sequence used by an in-flight series expansion.
+    fn play_ready_entry(
+        &mut self,
+        entry: Entry,
+        start_ms: u64,
+        ext_ctx: Option<ExternalPlayContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mode = if entry.source_kind == "external" {
             format!("external:{}", entry.source)
         } else if entry.local {
@@ -1163,8 +1188,8 @@ impl TvReceiverApp {
             "p2p".into()
         };
         let url = entry.stream_url.clone();
+        self.stop_playback(window);
         self.active_entry = Some(entry);
-        self.cast_entry = None;
         self.open_video_player(
             VideoOpenArgs {
                 url,
@@ -1192,7 +1217,7 @@ impl TvReceiverApp {
         self.video_queue_index = None;
         self.video_queue_shuffle = false;
         self.video_queue_label.clear();
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.video_play.select();
     }
 
     fn prewarm_next_queued_video(&self, cx: &mut Context<Self>) {
@@ -1245,7 +1270,7 @@ impl TvReceiverApp {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                if this.video_play.sequence() != seq || items.len() <= this.video_queue.len() {
                     return;
                 }
                 if let Some(entry) = current_entry
@@ -1272,8 +1297,7 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.video_play.select();
         let ep_pos = entry
             .season
             .zip(entry.episode)
@@ -1313,7 +1337,7 @@ impl TvReceiverApp {
             self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
         }
 
-        self.play_local_entry(entry, start_ms, ext_ctx, window, cx);
+        self.play_ready_entry(entry, start_ms, ext_ctx, window, cx);
         self.prewarm_next_queued_video(cx);
     }
 
@@ -1413,7 +1437,6 @@ impl TvReceiverApp {
         let pos = start_ms.unwrap_or(0);
         match item.source {
             VideoQueueSource::Library(entry) => {
-                self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
                 self.play_local_entry(entry, pos, None, window, cx);
                 self.prewarm_next_queued_video(cx);
             }
@@ -1465,7 +1488,6 @@ impl TvReceiverApp {
         cx: &mut Context<Self>,
     ) {
         self.music.pause_for_video();
-        self.stop_playback(window);
         self.playback_origin = args.origin;
         self.play_mode = args.mode;
         self.external_ctx = args.ext_ctx;
@@ -1502,13 +1524,19 @@ impl TvReceiverApp {
                         let _ = tx.unbounded_send(event);
                     })
                 };
-                self.player = Some(Arc::new(player));
+                let player = Arc::new(player);
+                let source = Arc::downgrade(&player);
+                self.player = Some(player);
                 self.video = Some(video);
                 cx.spawn_in(window, async move |this, cx| {
                     while let Some(ev) = events.next().await {
                         let ended = matches!(ev, Event::Ended);
                         if this
                             .update_in(cx, |this, window, cx| {
+                                // A replaced player can still have an Ended event in its channel.
+                                if this.player.as_ref().is_none_or(|p| Arc::as_ptr(p) != source.as_ptr()) {
+                                    return;
+                                }
                                 this.report_now(cx);
                                 if ended {
                                     this.finish_ended(window, cx);
@@ -1562,7 +1590,7 @@ impl TvReceiverApp {
             let Some(url) = cmd.stream_url.or(cmd.http_stream_url) else { return };
             self.overlay = None;
             self.reset_video_queue_state();
-            self.active_entry = None;
+            self.stop_playback(window);
             self.cast_entry = cmd.entry;
             window.focus(&self.focus, cx);
             let mode = cmd.mode.unwrap_or_else(|| "http".into());
@@ -1610,9 +1638,7 @@ impl TvReceiverApp {
     }
 
     fn finish_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if should_report_cast_state(self.playback_origin)
-            && let Ok(w) = worker()
-        {
+        if should_report_cast_state(self.playback_origin) {
             let payload = json!({
                 "positionMs": self.state.duration.unwrap_or(self.state.position).as_millis() as u64,
                 "durationMs": self.state.duration.map(|d| d.as_millis() as u64),
@@ -1620,7 +1646,13 @@ impl TvReceiverApp {
                 "buffering": false,
                 "ended": true,
             });
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
+            report_state(payload, cx);
+        }
+        // Ended belongs to the outgoing player, not the user's pending replacement.
+        if self.video_play.replacement_pending() {
+            self.stop_playback(window);
+            cx.notify();
+            return;
         }
         if self.playback_origin == PlaybackOrigin::LocalOrExternal
             && self.play_next_in_video_queue(window, cx)
@@ -1636,9 +1668,9 @@ impl TvReceiverApp {
         let was_cast = should_report_cast_state(self.playback_origin);
         self.reset_video_queue_state();
         self.stop_playback(window);
-        if was_cast && let Ok(w) = worker() {
+        if was_cast {
             let payload = json!({ "idle": true, "playing": false, "buffering": false, "ended": true, "positionMs": 0 });
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
+            report_state(payload, cx);
         }
         cx.notify();
     }
@@ -1726,7 +1758,7 @@ impl TvReceiverApp {
             let key = entry.key.clone();
             cx.background_executor()
                 .spawn(async move {
-                    if let Ok(w) = worker() {
+                    if let Ok(w) = worker().await {
                         let _ = w
                             .account_put(
                                 &format!("watch:{key}"),
@@ -1775,9 +1807,7 @@ impl TvReceiverApp {
             "audioOutput": st.audio_output,
             "droppedFrames": st.dropped_frames,
         });
-        if let Ok(w) = worker() {
-            cx.background_executor().spawn(async move { let _ = w.receiver_report_state(payload).await; }).detach();
-        }
+        report_state(payload, cx);
     }
 
     fn on_seek(&mut self, _: &Entity<SliderState>, event: &SliderEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2013,7 +2043,7 @@ impl TvReceiverApp {
         self.open_overlay(TvOverlay::PairApprove, cx);
         let name = self.receiver_name.clone();
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_start(json!({ "deviceName": name })).await,
                 Err(e) => Err(e),
             };
@@ -2032,7 +2062,7 @@ impl TvReceiverApp {
     pub(crate) fn cancel_add_device(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
         cx.background_executor().spawn(async move {
-            if let Ok(w) = worker() {
+            if let Ok(w) = worker().await {
                 let _ = w.pair_cancel().await;
             }
         }).detach();
@@ -2043,7 +2073,7 @@ impl TvReceiverApp {
         self.pair_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.pair_approve(&request_id).await,
                 Err(e) => Err(e),
             };
@@ -2068,7 +2098,7 @@ impl TvReceiverApp {
         self.pair_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = match worker() {
+            let _ = match worker().await {
                 Ok(w) => w.pair_deny(&request_id).await,
                 Err(e) => Err(e),
             };
@@ -2096,7 +2126,7 @@ impl TvReceiverApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if need_node && let Err(err) = w.start_with_options(&boot_settings, None, None, true).await {
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
@@ -2149,7 +2179,7 @@ impl TvReceiverApp {
         self.pair_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let res = match worker() {
+            let res = match worker().await {
                 Ok(w) => w.normalize_settings(json!({ "mnemonic": raw }), false).await,
                 Err(e) => Err(e),
             };
@@ -2202,7 +2232,7 @@ impl TvReceiverApp {
         let vault_key = self.cached_vault_key.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let mut boot = next.clone();
             if creds.master_seed.is_empty() && !creds.mnemonic.is_empty() {
                 boot.mnemonic = creds.mnemonic.clone();
@@ -2246,7 +2276,7 @@ impl TvReceiverApp {
         self.vault_error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let res: Result<(VaultStatus, Option<String>), String> = if setup_mode {
                 w.vault_setup(json!({ "kind": "passphrase", "label": "TV Passphrase", "passphrase": pass }))
                     .await
@@ -2285,7 +2315,7 @@ impl TvReceiverApp {
             vp.clear();
         }
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && let Ok(vs) = w.vault_lock().await
             {
                 let _ = this.update(cx, |this, cx| {
@@ -2304,7 +2334,7 @@ impl TvReceiverApp {
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             let status = w.account_sync_status().await.ok();
             let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
                 w.account_state().await.ok()
@@ -2353,7 +2383,7 @@ impl TvReceiverApp {
         }
         if !sources_to_add.is_empty() {
             cx.spawn(async move |this, cx| {
-                if let Ok(w) = worker() {
+                if let Ok(w) = worker().await {
                     for (k, a) in sources_to_add {
                         let _ = w.add_source(&k, &a).await;
                     }
@@ -2369,7 +2399,7 @@ impl TvReceiverApp {
 
     pub(crate) fn revoke_writer(&mut self, writer: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && w.revoke_writer(&writer, false).await.is_ok()
             {
                 let _ = this.update(cx, |this, cx| this.refresh_account_meta(cx));
@@ -2403,7 +2433,7 @@ impl TvReceiverApp {
         self.clear_notice(cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker().await else { return };
             if has_account {
                 match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
                     Ok(st) => {
@@ -2493,7 +2523,7 @@ impl TvReceiverApp {
 
     pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
+            if let Ok(w) = worker().await
                 && w.clear_cache(None).await.is_ok()
             {
                 let _ = this.update(cx, |this, cx| {
@@ -3427,7 +3457,7 @@ impl TvReceiverApp {
                             .items_center()
                             .gap_2()
                             .when(show_next, |row| {
-                                row.child(Button::new("tv-hud-next").ghost().small().disabled(self.play_busy).label(next_btn_label).on_click(cx.listener(|this, _, window, cx| {
+                                row.child(Button::new("tv-hud-next").ghost().small().disabled(self.opening()).label(next_btn_label).on_click(cx.listener(|this, _, window, cx| {
                                     this.hud_until = Instant::now() + SHOW_HUD;
                                     this.play_next_in_video_queue(window, cx);
                                 })))
@@ -3526,6 +3556,17 @@ impl Render for TvReceiverApp {
                 v_flex()
                     .size_full()
                     .child(self.render_top_bar(cx))
+                    .when(peartube::worker::library_moving(), |col| {
+                        col.child(
+                            div()
+                                .px_6()
+                                .py_2()
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .bg(hsla(142. / 360., 0.5, 0.2, 0.45))
+                                .child("Moving your library out of the Caches folder. This happens once; the receiver starts when it is done."),
+                        )
+                    })
                     .when_some(self.error.clone(), |col, msg| {
                         col.child(
                             h_flex()
@@ -3601,12 +3642,24 @@ fn hold_single_instance() -> Option<std::fs::File> {
     }
 }
 
+/// Reports playback state to the cast sender once the engine is up; during the library move it waits, not drops.
+fn report_state(payload: Value, cx: &App) {
+    cx.background_executor()
+        .spawn(async move {
+            if let Ok(w) = worker().await {
+                let _ = w.receiver_report_state(payload).await;
+            }
+        })
+        .detach();
+}
+
 fn main() {
     set_app_dir_name("PearTubeReceiver");
     let _instance_lock = match hold_single_instance() {
         Some(lock) => lock,
         None => return,
     };
+    peartube::worker::begin_library_move();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

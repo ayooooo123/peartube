@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use peartube::playback::CODECS;
 use peartube::settings::Settings;
-use peartube::worker::{Event, worker};
+use peartube::worker::{Event, launch};
 use sha2::{Digest, Sha256};
 
 static STAGE: AtomicU8 = AtomicU8::new(0);
@@ -39,11 +39,13 @@ fn main() {
         println!("{}", serde_json::json!({ "stage": "timeout", "waitingFor": waiting }));
         std::process::exit(1);
     });
-    let worker = worker().expect("start the engine");
+    let launch = futures_executor::block_on(launch());
+    let worker = launch.worker().expect("start the engine");
     let mut events = worker.subscribe();
     futures_executor::block_on(async {
         let started = Instant::now();
         let status = worker.start(&Settings::load()).await.expect("start the node");
+        drop(launch);
         let entry = loop {
             if let Some(entry) = worker.search(Some(&id)).await.expect("search").into_iter().next() {
                 break entry;

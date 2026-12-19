@@ -86,6 +86,43 @@ class LibraryIsolationTest {
         }
     }
 
+    @Test fun remoteUnfollowRemovesAnEnrichedQuickPickAfterRestart() = enrichedQuickPick(remote = true)
+    @Test fun localUnfollowDeletesOnlyTheOriginalQuickPickKeyAfterRestart() = enrichedQuickPick(remote = false)
+
+    private fun enrichedQuickPick(remote: Boolean) {
+        val model = start(old)
+        model.favoriteArtists.value = listOf(artist)
+        fun snapshotId() = model.snapshot().getJSONArray("followedArtists").getJSONObject(0).getString("id")
+        val original = snapshotId()
+        assertEquals("name:band", original)
+        val browseId = "UCResolvedBand"
+        model.updateFavoriteArtistDiscography(browseId, artist.name, emptyList(), artUrl = "https://example.org/band.jpg")
+        val restored = FavoriteArtistReducer.decode(FavoriteArtistReducer.encode(model.favoriteArtists.value))
+        assertEquals(browseId, restored.single().browseId)
+        model.favoriteArtists.value = restored
+        val enriched = snapshotId()
+        if (remote) {
+            val removal = JSONObject().put("remove", JSONArray().put(original))
+            model.call("applyRemoteLibraryPlans", AccountMergePlan.from(JSONObject().put("followedArtists", removal)))
+            assertTrue("the original tombstone removes the enriched artist", model.favoriteArtists.value.isEmpty())
+            assertTrue(model.keys().isEmpty())
+        } else {
+            val queue = model.field("libraryWrites")
+            val sent = ConcurrentLinkedQueue<Pair<String, JSONObject?>>()
+            val writer: (String, JSONObject?) -> Boolean = { key, value ->
+                sent.add(key to value)
+                true
+            }
+            queue.javaClass.getDeclaredField("send").apply { isAccessible = true }.set(queue, writer)
+            model.toggleFavoriteArtist(FollowSource.External, browseId, artist.name)
+            queue.javaClass.getMethod("flush").invoke(queue)
+            assertEquals(listOf("artist:$original" to null), sent.toList())
+            assertTrue(model.keys().isEmpty())
+        }
+        assertEquals(original, enriched)
+        assertEquals(0, model.snapshot().getJSONArray("followedArtists").length())
+    }
+
     @Test fun failedBurstHasOneRetryAndSwitchCancelsIt() {
         val model = start(old)
         assertEquals(0, model.snapshot().optJSONArray("likedSongs")?.length())

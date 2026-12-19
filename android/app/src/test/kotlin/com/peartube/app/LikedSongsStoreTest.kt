@@ -245,9 +245,10 @@ class LikedSongsStoreTest {
     fun accountArtistPlanKeepsCachedSongsAndMatchesByNameAfterBrowseIdBackfill() {
         val song = SavedSongRecord(id = "sig:delete|payback", title = "Payback", artist = "Delete")
         val nameOnly = FavoriteArtistRecord(browseId = "", name = "Délete", favoritedAtMs = 10L, songs = listOf(song))
-        val withBrowseId = nameOnly.copy(browseId = "UCA2FXEWJelEn11VtIVlpnJA")
-        val local = withBrowseId.copy(source = FollowSource.Library)
-        val namesake = withBrowseId.copy(browseId = withBrowseId.browseId.lowercase())
+        val withBrowseId = FavoriteArtistRecord(name = nameOnly.name, browseId = "UCA2FXEWJelEn11VtIVlpnJA")
+        val local = FavoriteArtistRecord(name = nameOnly.name, source = FollowSource.Library)
+        val namesake = FavoriteArtistRecord(name = nameOnly.name, browseId = withBrowseId.browseId.lowercase())
+        assertEquals(Library.accountId(nameOnly), Library.accountId(nameOnly.copy(browseId = withBrowseId.browseId)))
         assertEquals(4, listOf(nameOnly, withBrowseId, local, namesake).map(Library::accountId).toSet().size)
         val separate = Library.setPlan(listOf(Library.artistJson(local), Library.artistJson(namesake)), emptyList())
         val merged = Library.applyArtists(listOf(withBrowseId), separate)
@@ -261,6 +262,9 @@ class LikedSongsStoreTest {
 
         assertEquals(1, next.size)
         assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
+        assertEquals(Library.accountId(nameOnly), Library.accountId(next[0]))
+        val received = Library.applyArtists(emptyList(), Library.setPlan(listOf(Library.artistJson(next[0])), emptyList()))
+        assertEquals(Library.accountId(nameOnly), Library.accountId(received.single()))
         assertEquals(50L, next[0].favoritedAtMs)
         assertEquals(listOf(song.id), next[0].songs.map { it.id })
     }

@@ -438,6 +438,13 @@ const val BACKFILLED_ARTIST_SONG_LIMIT = 300
 /** Where a follow's songs come from: the library's own tracks, or YouTube Music (files without a source). */
 enum class FollowSource(val id: String) { Library("library"), External("external") }
 
+// Account keys fold case. Encode case-sensitive browse ids before they reach the relay.
+private fun followAccountId(source: FollowSource, name: String, browseId: String): String = when {
+    source == FollowSource.Library -> "library:${libraryArtistKey(name)}"
+    browseId.isBlank() -> "name:${fold(name)}"
+    else -> "external:" + browseId.trim().toByteArray().joinToString("") { "%02x".format(it) }
+}
+
 /** A followed/favorited artist with a cached snapshot of their songs for instant Liked Songs blending. */
 data class FavoriteArtistRecord(
     val browseId: String = "",
@@ -447,19 +454,13 @@ data class FavoriteArtistRecord(
     val favoritedAtMs: Long = 0L,
     val songs: List<SavedSongRecord> = emptyList(),
     val source: FollowSource = FollowSource.External,
+    // Metadata copies may resolve a browse ID, but never move the follow to another account slot.
+    val accountId: String = followAccountId(source, name, browseId),
 ) {
     val stableKey: String
         get() = when (source) {
             FollowSource.Library -> "library:${libraryArtistKey(name)}"
             FollowSource.External -> if (browseId.isBlank()) "name:${fold(name)}" else "external:${browseId.trim()}"
-        }
-
-    // Account keys fold case. Encode case-sensitive browse ids before they reach the relay.
-    val accountId: String
-        get() = when {
-            source == FollowSource.Library -> stableKey
-            browseId.isBlank() -> "name:${fold(name)}"
-            else -> "external:" + browseId.trim().toByteArray().joinToString("") { "%02x".format(it) }
         }
 
     fun toAccountJson(): JSONObject = JSONObject()
@@ -476,6 +477,7 @@ data class FavoriteArtistRecord(
         .put("subscribers", subscribers)
         .put("favoritedAtMs", favoritedAtMs)
         .put("source", source.id)
+        .put("accountId", accountId)
         .put(
             "songs",
             JSONArray().apply {
@@ -497,14 +499,17 @@ data class FavoriteArtistRecord(
                     }
                 }
             }
+            val source = if (json.optString("source") == FollowSource.Library.id) FollowSource.Library else FollowSource.External
+            val browseId = json.optString("browseId").trim()
             return FavoriteArtistRecord(
-                browseId = json.optString("browseId").trim(),
+                browseId = browseId,
                 name = name,
                 artUrl = json.optString("artUrl").trim(),
                 subscribers = json.optString("subscribers").trim(),
                 favoritedAtMs = json.optLong("favoritedAtMs", 0L),
                 songs = parsedSongs,
-                source = if (json.optString("source") == FollowSource.Library.id) FollowSource.Library else FollowSource.External,
+                source = source,
+                accountId = json.optString("accountId").ifBlank { followAccountId(source, name, browseId) },
             )
         }
 
@@ -518,6 +523,9 @@ data class FavoriteArtistRecord(
                 artUrl = json.optString("artUrl").trim(),
                 favoritedAtMs = json.optLong("followedAt", 0L),
                 source = if (json.optString("id").startsWith("library:")) FollowSource.Library else FollowSource.External,
+                accountId = json.optString("id").ifBlank {
+                    followAccountId(FollowSource.External, name, json.optString("browseId"))
+                },
             )
         }
     }

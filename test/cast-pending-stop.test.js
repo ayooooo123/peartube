@@ -4,15 +4,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import SecretStream from '@hyperswarm/secret-stream'
+import Protomux from 'protomux'
 import { createCastController, createReceiver } from '../src/cast.js'
 
-async function setup(t) {
+async function setup(t, { batchClose = false, beforeDial } = {}) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-pending-stop-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const loaded = Promise.withResolvers()
   const reply = Promise.withResolvers()
   const commands = []
   let serve
+  let dials = 0
+  let firstChannel
   const node = {
     peerKey: 'ab'.repeat(32),
     joinLanTopic() {},
@@ -27,6 +30,8 @@ async function setup(t) {
       }
     },
     async connectPeer() {
+      const n = ++dials
+      if (beforeDial) await beforeDial(n)
       const sender = new SecretStream(true)
       const receiver = new SecretStream(false)
       sender.rawStream.pipe(receiver.rawStream).pipe(sender.rawStream)
@@ -37,6 +42,7 @@ async function setup(t) {
         receiver.destroy()
       })
       serve(receiver)
+      if (n === 1) firstChannel = () => [...Protomux.from(receiver)][0]
       return sender
     }
   }
@@ -50,6 +56,14 @@ async function setup(t) {
       if (cmd.action === 'load' && commands.length === 1) {
         loaded.resolve()
         await reply.promise
+        if (batchClose) {
+          const channel = firstChannel()
+          channel.cork()
+          setImmediate(() => {
+            channel.close()
+            channel.uncork()
+          })
+        }
       }
     }
   })
@@ -87,6 +101,112 @@ for (const method of ['castStop', 'castControl']) {
     assert.equal(cast.status().session.receiverId, 'tv')
   })
 }
+
+for (const order of ['stop first', 'reply first', 'replacement', 'failed replacement']) {
+  test(`another Play on the same TV while A awaits Load: ${order}`, async (t) => {
+    const dial = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const { cast, tv, first, reply, play, commands } = await setup(t, {
+      async beforeDial(n) {
+        if (n !== 2) return
+        dial.resolve()
+        if (order === 'failed replacement') throw new Error('B failed to connect')
+        await resume.promise
+      }
+    })
+    const next = Promise.allSettled([play('B')])
+    if (order === 'stop first') {
+      await cast.castStop()
+      reply.resolve()
+    } else {
+      reply.resolve()
+      await dial.promise
+      if (order === 'failed replacement') await next
+      if (order === 'reply first') {
+        const stop = cast.castStop()
+        resume.resolve()
+        await stop
+      } else if (order === 'failed replacement') await cast.castStop()
+    }
+    resume.resolve()
+    await first
+    const [b] = await next
+    if (order === 'replacement') {
+      assert.equal(b.status, 'fulfilled')
+      assert.equal(tv.state().entry.title, 'B')
+      assert.equal(tv.state().playing, true)
+      assert.deepEqual(commands, ['load', 'load'])
+    } else {
+      assert.equal(tv.state().playing, false)
+      assert.equal(b.status, 'rejected')
+      assert.deepEqual(commands, ['load', 'stop'])
+    }
+  })
+}
+
+for (const outcome of ['stop', 'unreachable', 'new play']) {
+  test(`Stop while a batched Load close reconnects: ${outcome}`, async (t) => {
+    const dial = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    let dials = 0
+    const { cast, tv, first, reply, play, commands } = await setup(t, {
+      batchClose: true,
+      async beforeDial(n) {
+        dials++
+        if (n === 1) return
+        dial.resolve()
+        await resume.promise
+        if (outcome === 'unreachable') throw new Error('The peer did not connect')
+      }
+    })
+    reply.resolve()
+    await Promise.race([dial.promise, first])
+    assert.equal(dials, 2)
+    const stop = cast.castStop()
+    const replacement = outcome === 'new play' ? play('B') : null
+    resume.resolve()
+    await stop
+    await first
+    if (replacement) {
+      await replacement
+      assert.equal(tv.state().entry.title, 'B')
+      assert.equal(tv.state().playing, true)
+      assert.equal(commands.at(-1), 'load')
+    } else if (outcome === 'stop') {
+      assert.equal(tv.state().playing, false)
+      assert.deepEqual(commands, ['load', 'stop'])
+    } else {
+      assert.equal(cast.status().session, null)
+      assert.ok(dials <= 3)
+      assert.deepEqual(commands, ['load'])
+    }
+  })
+}
+
+test('a stalled reconnect bounds Stop and cannot deliver it after the deadline', async (t) => {
+  const dial = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { cast, first, reply, commands } = await setup(t, {
+    batchClose: true,
+    async beforeDial(n) {
+      if (n === 1) return
+      dial.resolve()
+      await resume.promise
+    }
+  })
+  reply.resolve()
+  await Promise.race([dial.promise, first])
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const stop = Promise.allSettled([cast.castControl({ action: 'stop' })])
+  t.mock.timers.tick(10_000)
+  const [result] = await stop
+  t.mock.timers.reset()
+  resume.resolve()
+  await first
+  assert.match(result.reason?.message ?? '', /timed out/)
+  assert.equal(cast.status().session, null)
+  assert.deepEqual(commands, ['load'])
+})
 
 test('detaching during Load leaves playback on the TV', async (t) => {
   const { cast, tv, first, reply, commands } = await setup(t)

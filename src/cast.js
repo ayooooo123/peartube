@@ -1491,11 +1491,10 @@ export function createCastController({
   let attempt = 0
   // A newer Play or Stop retires a film still resolving, before it can touch the relay.
   let playIntent = 0
-  // A TV may already be playing before it answers Load. Stop must use that exact channel.
-  let pendingLoad = null
+  // A dispatched Load owns Stop until another Load is sent, even while its channel is being replaced.
+  let stopTarget = null
   function closeActiveTransport() {
     attempt++
-    pendingLoad = null
     // Not active by the time its channel closes: that close must not take the remote back.
     const session = active
     active = null
@@ -1507,6 +1506,7 @@ export function createCastController({
   function openSession(receiverId, target, checkBeforeSend, wire, timeoutMs) {
     const session = {
       receiverId,
+      target,
       receiverName: target.name,
       transport: '',
       token: target.token,
@@ -1535,24 +1535,30 @@ export function createCastController({
     return withReceiver(target, handlers, async (control, keep) => {
       session.control = control
       session.transport = control.transport
-      checkBeforeSend()
-      await control.call('subscribe', subscribeToWire(target.token))
-      checkBeforeSend()
-      const sent = attempt
-      if (wire.action === 'load') pendingLoad = session
+      const sameTV = stopTarget?.target.publicKey === target.publicKey
+      const stop = sameTV && stopTarget.onReconnect
+      if (stop && stop.mine === attempt) {
+        await stop.send(control)
+        throw new Error('A newer cast or stop replaced this one')
+      }
       try {
+        checkBeforeSend()
+        if (sameTV) stopTarget = session
+        await control.call('subscribe', subscribeToWire(target.token))
+        checkBeforeSend()
+        const sent = attempt
+        if (wire.action === 'load') stopTarget = session
         session.state = stateFromWire(await control.call('command', wire, timeoutMs))
+        // A lookup for the next film alone does not retire an accepted Load.
+        stillCurrent(sent === attempt)
       } finally {
-        if (pendingLoad === session) pendingLoad = null
-        // If Load answered first, keep the channel open for the Stop reply.
+        // Keep the channel open if Subscribe or Load answered before Stop.
         if (session.stopReply) await session.stopReply.catch(() => {})
       }
-      // The TV accepted the command. Keep its controls until Stop or another session takes over;
-      // merely looking up the next film can fail.
-      stillCurrent(sent === attempt)
       // A close batched with the reply fired before this session was active.
       if (control.closed) return false
       session.release = keep()
+      if (stopTarget !== session) stopTarget = null
       active = session
       return true
     })
@@ -1769,24 +1775,61 @@ export function createCastController({
     return stopSession(stopPlayback, false)
   }
 
+  // A close can accompany a successful Load reply. Use the channel being opened for that TV,
+  // or make one Stop-only dial if the previous opening has already failed.
+  async function stopAfterClose(session, mine, wire) {
+    let expired = false
+    let timer
+    let reply
+    const send = (control) => {
+      stillCurrent(!expired && mine === attempt)
+      reply = control.call('command', wire)
+      return reply
+    }
+    const acquire = async () => {
+      const current = opening.get(session.receiverId)
+      if (current) {
+        session.onReconnect = { mine, send }
+        await current.done.catch(() => {})
+        if (reply) return reply
+      }
+      stillCurrent(!expired && mine === attempt)
+      return withReceiver(session.target, {}, send)
+    }
+    try {
+      await Promise.race([
+        acquire(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Receiver Stop timed out')), 10_000)
+          timer.unref?.()
+        })
+      ])
+    } finally {
+      expired = true
+      clearTimeout(timer)
+      if (session.onReconnect?.mine === mine) session.onReconnect = null
+    }
+  }
+
   async function stopSession(stopPlayback, requireReply) {
     // Retire only work that predates Stop. A newer Play may still be warming when the TV answers.
     playIntent++
     const mine = ++attempt
-    const pending = pendingLoad
-    pendingLoad = null
-    const session = active || pending
+    const session = active || stopTarget
+    const pending = session && session !== active
     if (requireReply && !session) throw new Error('No active cast session')
     const releaseStream = streamRelay.captureRelease()
     if (session && stopPlayback) {
       session.stopping++
       try {
-        const reply = session.control.call(
-          'command',
-          commandToWire({ action: 'stop' }, session.token)
-        )
-        if (pending) pending.stopReply = reply
-        await reply
+        const wire = commandToWire({ action: 'stop' }, session.token)
+        if (session.control.closed) {
+          await stopAfterClose(session, mine, wire)
+        } else {
+          const reply = session.control.call('command', wire)
+          if (pending) session.stopReply = reply
+          await reply
+        }
       } catch (err) {
         if (requireReply) {
           if (active !== session) releaseStream()
@@ -1794,11 +1837,12 @@ export function createCastController({
         }
       } finally {
         session.stopping--
-        pending?.control.close()
+        if (pending) session.control.close()
       }
-    } else {
-      pending?.control.close()
+    } else if (pending) {
+      session.control.close()
     }
+    if (stopTarget === session) stopTarget = null
     releaseStream()
     if (mine !== attempt || active !== session) return status()
     closeActiveTransport()

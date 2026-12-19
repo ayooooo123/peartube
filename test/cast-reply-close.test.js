@@ -81,7 +81,7 @@ for (const outcome of ['pause', 'stop', 'replace', 'drop again']) {
       assert.deepEqual(commands, ['1:load', '3:load'])
     } else {
       assert.equal(cast.status().session, null)
-      assert.deepEqual(commands, outcome === 'stop' ? ['1:load'] : ['1:load', '2:status'])
+      assert.deepEqual(commands, outcome === 'stop' ? ['1:load', '2:stop'] : ['1:load', '2:status'])
     }
     assert.equal(joins.size, cast.status().session ? 1 : 0)
     await cast.castStop({ stopPlayback: false })

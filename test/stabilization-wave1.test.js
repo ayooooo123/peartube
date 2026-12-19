@@ -181,11 +181,16 @@ test('JS #2: corrupt identity.json fails loudly, keeps its bytes in place, and n
     import { readFileSync } from 'node:fs'
     import { join } from 'node:path'
     import { createIdentity } from './src/node/identity.js'
+    import { StateFileError, writeJsonState } from './src/state-file.js'
     const dir = ${JSON.stringify(dir)}
     const idFile = join(dir, 'identity.json')
     assert.throws(
       () => createIdentity({ storage: dir }),
       (err) => err.code === 'IDENTITY_UNREADABLE'
+    )
+    assert.throws(
+      () => writeJsonState(idFile, { masterSeed: 'dd'.repeat(32) }),
+      (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED'
     )
     assert.equal(readFileSync(idFile, 'utf8'), ${JSON.stringify(badBytes)})
     console.log('FRESH_IDENTITY_BLOCK_OK')

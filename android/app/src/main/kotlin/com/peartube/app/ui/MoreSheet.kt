@@ -81,9 +81,10 @@ internal fun moreDownloadRows(
             key = "job:${job.jobId}",
             title = job.title.ifBlank { job.id },
             fraction = fraction,
-            // A BitTorrent save says it is finding peers, or how fast they send, under its bar.
+            // A BitTorrent save says how long it has waited for peers, or how fast they send, under its bar.
             detail = when {
-                fraction == null || job.isFindingPeers -> job.statusLabel()
+                job.isFindingPeers -> job.note ?: job.statusLabel()
+                fraction == null -> job.statusLabel()
                 else -> job.note
             },
         )

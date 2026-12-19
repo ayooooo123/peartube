@@ -132,8 +132,6 @@ test(
       concurrency: rows.length,
       stallTimeout: STALL,
       peerWaitTimeout: PEER_WAIT,
-      // A retry inside this test would be a reconnect; a failed attempt stays failed long enough to be seen.
-      retryDelay: 60_000,
       openInternalStream: (url, headers, controller) =>
         openTorrentAcquireStream({
           resolved: { sessionId: url.split('/').pop(), httpPort: port, sizeBytes: SIZE },
@@ -180,3 +178,45 @@ test(
     }
   }
 )
+
+// Real I/O (the jobs file) still runs while setTimeout is faked: poll on setImmediate against the real clock.
+async function until(check, ms = 5_000) {
+  const deadline = Date.now() + ms
+  while (!check() && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve))
+}
+
+test('a BitTorrent wait that ran out ends the save: no silent re-run', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let opens = 0
+  const dir = mkdtempSync(join(tmpdir(), 'peartube-peer-wait-'))
+  const acquirer = createAcquirer(fakeNode(), join(dir, 'jobs.json'), {
+    peerWaitTimeout: PEER_WAIT,
+    // No peer ever sends the torrent's metadata, so the engine never answers.
+    openInternalStream: () => {
+      opens++
+      return new Promise(() => {})
+    }
+  })
+  t.after(() => {
+    acquirer.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const { jobId } = acquirer.add({
+    id: 'torrent:no-metadata',
+    title: 'no peers',
+    source: { url: 'http://peartube.internal/external/stream/no-metadata' }
+  })
+  await until(() => opens === 1)
+  assert.equal(opens, 1, 'the save opens the engine stream')
+
+  t.mock.timers.tick(PEER_WAIT)
+  await until(() => acquirer.get(jobId).status === 'failed')
+  assertShows(acquirer.get(jobId), { status: 'failed', error: noPeers }, 'when the wait runs out')
+
+  // Past the longest retry timer (5 min): the job stays failed with its reason and opens nothing again.
+  t.mock.timers.tick(300_000)
+  // A retry would requeue within a few event loop turns; half a second is ample.
+  await until(() => opens > 1 || acquirer.get(jobId).status !== 'failed', 500)
+  assertShows(acquirer.get(jobId), { status: 'failed', error: noPeers }, 'past the retry timer')
+  assert.equal(opens, 1, 'no second attempt opens the engine stream')
+})

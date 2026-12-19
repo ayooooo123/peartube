@@ -7373,7 +7373,7 @@ impl PearTube {
     /// Applies likes and unlikes made on the account's other devices, then writes the likes only this device
     /// holds (made before Liked Songs synced, or while a write failed).
     fn apply_account_liked_plan(&mut self, plan: AccountLibrarySetPlan, cx: &mut Context<Self>) {
-        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove, &self.library_writes) {
+        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove, &mut self.library_writes) {
             self.library_writes.save_likes(&self.liked_songs);
         }
         for id in &plan.upload {

@@ -3280,6 +3280,45 @@ async function drainLikeWrites () {
 }
 let likedSyncAt = 0
 selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
+// Each merge compares only the supplied ids but also returns every other remote
+// song as missing. Keep a local id's result only from its own partition, and
+// take genuinely remote-only songs from the last response. Publish nothing
+// until every partition succeeded, so a failed refresh can restart cleanly.
+async function likedMergePlan (generation) {
+  const encoder = new TextEncoder()
+  const likedSongs = []
+  const body = { localSnapshot: { likedSongs } }
+  const overhead = encoder.encode(JSON.stringify(body)).length
+  let bytes = overhead
+  const ids = new Set()
+  const mine = new Map(likedMap)
+  const result = { put: [], remove: [], upload: [] }
+  const path = '/v1/account/merge-plan?libraryChannel=' + encodeURIComponent(likedChannel)
+  async function merge (last) {
+    const plan = (await api(path, { body })).likedSongs || {}
+    if (generation !== S.likedGeneration) throw new Error('Library channel changed')
+    for (const r of plan.put || []) {
+      if (ids.has(r.id) || (last && !mine.has(r.id))) result.put.push(r)
+    }
+    for (const id of plan.remove || []) result.remove.push(id)
+    for (const id of plan.upload || []) result.upload.push(id)
+    likedSongs.length = 0
+    ids.clear()
+    bytes = overhead
+  }
+  for (const r of mine.values()) {
+    if (legacyLiked.has(r.id)) continue
+    const item = { id: r.id, likedAt: r.addedAt || 0 }
+    const size = encoder.encode(JSON.stringify(item)).length
+    if (size + overhead > 65536) throw new Error('Song id exceeds the relay request limit')
+    if (bytes + size + Number(likedSongs.length > 0) > 65536) await merge(false)
+    bytes += size + Number(likedSongs.length > 0)
+    likedSongs.push(item)
+    ids.add(item.id)
+  }
+  await merge(true)
+  return result
+}
 async function syncLikedWithAccount () {
   if (S.restoringLibrary) return
   selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
@@ -3291,9 +3330,7 @@ async function syncLikedWithAccount () {
   likedSyncAt = Date.now() + 5000
   try {
     drainLikeWrites()
-    const mine = [...likedMap.values()].filter(r => !legacyLiked.has(r.id))
-    const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
-    const plan = (await api('/v1/account/merge-plan?libraryChannel=' + encodeURIComponent(likedChannel), { body: { localSnapshot } })).likedSongs || {}
+    const plan = await likedMergePlan(generation)
     if (generation !== S.likedGeneration) return
     loadLikeWrites()
     let changed = false

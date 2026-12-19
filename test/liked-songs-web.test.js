@@ -70,6 +70,11 @@ function account(clock) {
   async function api(url, opts = {}) {
     url = url.replace(/[?&]libraryChannel=[^&]*/, '')
     if (url === '/v1/account/merge-plan') {
+      const bytes = Buffer.byteLength(JSON.stringify(opts.body))
+      state.sizes ??= []
+      state.sizes.push(bytes)
+      if (bytes > 65536 || state.sizes.length === state.interrupt)
+        throw new Error('request refused')
       const local = opts.body.localSnapshot.likedSongs
       const plan = {
         likedSongs: R.library.planLibrarySet(
@@ -116,6 +121,7 @@ function page(storage, acct, clock, channel = 'aaaa') {
   const timers = new Set()
   let undo
   const ctx = {
+    TextEncoder,
     $: (id) => elements[id],
     act: (_, fn) => fn(),
     say() {},
@@ -342,6 +348,70 @@ test('legacy title alone never identifies a track; a stored entry key does', asy
   await page.sync()
   assert.deepEqual(acct.ids(), ['key:k:dusk'])
   assert.deepEqual(load().liked(), ['key:k:dusk', 'song:|dawn'])
+})
+
+test('a UTF-8 snapshot at the relay limit fits; one extra byte moves the last song', async () => {
+  for (const extra of [0, 1]) {
+    const { storage, acct, load, clock } = await setup()
+    const likedSongs = Array.from({ length: 600 }, (_, i) => ({
+      id: `key:${i}:` + '音'.repeat(20),
+      likedAt: clock.now
+    }))
+    const body = { localSnapshot: { likedSongs } }
+    const pad = 65536 - Buffer.byteLength(JSON.stringify(body)) + extra
+    likedSongs.at(-1).id += 'x'.repeat(pad)
+    const songs = likedSongs.map(({ id }) => ({ id, title: 'Local', addedAt: clock.now }))
+    storage.set('peartube.likedSongs.v1', JSON.stringify(songs))
+    for (const { id } of songs) acct.records.set(id, { id, title: 'Local', likedAt: clock.now })
+    await load().sync()
+    assert.equal(acct.state.sizes.length, 1 + extra)
+    assert.ok(acct.state.sizes.every((n) => n <= 65536))
+    if (!extra) assert.equal(acct.state.sizes[0], 65536)
+    assert.deepEqual(load().liked(), acct.ids())
+  }
+})
+
+test('large multibyte snapshots retry whole plans, preserve newer local edits and reconcile every partition', async () => {
+  const { storage, acct, load, clock } = await setup()
+  const songs = Array.from({ length: 1200 }, (_, i) => ({
+    id: 'key:' + '音'.repeat(19) + i,
+    title: 'Local',
+    addedAt: clock.now
+  }))
+  const dawn = 'sig:test band|dawn'
+  songs.push({ id: dawn, title: 'Dawn', artist: 'Test Band', addedAt: clock.now })
+  storage.set('peartube.likedSongs.v1', JSON.stringify(songs))
+  for (const { id } of songs) acct.records.set(id, { id, title: 'Old', likedAt: 1 })
+  const deleted = songs[1].id
+  const changed = songs[1199].id
+  await acct.api('/v1/account/item?key=' + encodeURIComponent('like:' + deleted), {
+    method: 'DELETE'
+  })
+  acct.records.set(changed, { id: changed, title: 'Updated', likedAt: clock.now + 1 })
+  acct.records.set('key:new', { id: 'key:new', title: 'New', likedAt: clock.now })
+  acct.records.delete(songs[5].id)
+  const p = load()
+  acct.state.interrupt = 2
+  await p.sync()
+  assert.deepEqual(p.liked(), songs.map((r) => r.id).sort())
+  assert.equal(acct.state.sizes.length, 2, 'reached the second bounded request')
+  assert.ok(acct.state.sizes.every((n) => n <= 65536))
+  acct.state.holdMerge = true
+  const retry = p.sync()
+  await flush()
+  p.toggle(DAWN)
+  await flush()
+  acct.state.holdMerge = false
+  acct.release()
+  await retry
+  assert.ok(acct.state.sizes.every((n) => n <= 65536))
+  assert.ok(!acct.records.has(dawn))
+  assert.ok(!acct.records.has(deleted))
+  assert.ok(acct.records.has(songs[5].id))
+  assert.deepEqual(load().liked(), acct.ids())
+  const saved = JSON.parse(storage.get('peartube.likedSongs.v1'))
+  assert.equal(saved.find((r) => r.id === changed).title, 'Updated')
+  assert.equal(saved.find((r) => r.id === songs[4].id).title, 'Local')
 })
 
 test('an artist-less like synced from another device stays one like after a reload', async () => {

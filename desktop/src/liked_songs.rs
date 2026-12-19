@@ -294,10 +294,14 @@ fn default_version() -> u32 {
 }
 
 fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
+    item.id = liked_song_id(&item.id, &item);
+    finish_record(item)
+}
+
+fn finish_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     item.title = item.title.trim().to_string();
     item.artist = item.artist.trim().to_string();
     item.album = item.album.trim().to_string();
-    item.id = liked_song_id(&item);
     if item.id.is_empty() || item.title.is_empty() {
         return None;
     }
@@ -311,13 +315,19 @@ fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     Some(item)
 }
 
-fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
+fn decode_collection(bytes: &[u8], mut migrated: impl FnMut(&str)) -> Vec<SavedSongRecord> {
     let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
         return Vec::new();
     };
     let mut seen = HashSet::with_capacity(env.items.len());
     let mut out = Vec::with_capacity(env.items.len());
-    for item in env.items.into_iter().filter_map(normalize_record) {
+    for mut item in env.items {
+        let old = std::mem::take(&mut item.id);
+        item.id = liked_song_id(&old, &item);
+        if old.starts_with("sig:") && old != item.id && !item.id.is_empty() && !item.title.trim().is_empty() {
+            migrated(&old);
+        }
+        let Some(item) = finish_record(item) else { continue };
         if seen.insert(item.id.clone()) {
             out.push(item);
         }
@@ -328,7 +338,7 @@ fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
 fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
     std::fs::read(path)
         .ok()
-        .map(|b| decode_collection(&b))
+        .map(|b| decode_collection(&b, |_| {}))
         .unwrap_or_default()
 }
 
@@ -382,15 +392,12 @@ pub fn toggle_liked(
     }
 }
 
-/// The id of a stored like (src/song-id.js likedSongId). A like keeps the id it was saved under: its record may lack
-/// an input the id came from, so the id is never computed again from less. Only an id of an older rule moves to the
-/// current one: an empty id, the web page's `song:` id, and a `sig:` id whose artist part is not the like's artist
-/// (this app once keyed artist-less likes by album).
-fn liked_song_id(item: &SavedSongRecord) -> String {
-    let id = item.id.trim();
-    let older = id.is_empty()
-        || id.starts_with("song:")
-        || (id.starts_with("sig:") && !id.starts_with(&format!("sig:{}|", fold(&item.artist))));
+/// Legacy desktop signatures folded both halves differently (e.g. Søng → song).
+/// Title and artist fully specify a signature. Never rederive a video or entry id
+/// from metadata which may no longer include the original key.
+fn liked_song_id(id: &str, item: &SavedSongRecord) -> String {
+    let id = id.trim();
+    let older = id.is_empty() || id.starts_with("song:") || id.starts_with("sig:");
     if !older {
         return id.to_string();
     }
@@ -505,10 +512,19 @@ impl LibraryWrites {
         !self.pending.is_empty()
     }
 
-    pub fn load_likes(&self, import: &[SavedSongRecord]) -> Vec<SavedSongRecord> {
+    pub fn load_likes(&mut self, import: &[SavedSongRecord]) -> Vec<SavedSongRecord> {
         let Some(path) = self.path.as_ref() else { return Vec::new() };
-        let mut songs = load_collection_at(&path.with_file_name("liked-songs.json"));
-        if !import.is_empty() {
+        let mut migrated = false;
+        let mut songs = std::fs::read(path.with_file_name("liked-songs.json"))
+            .map(|bytes| decode_collection(&bytes, |old| {
+                migrated = true;
+                // Persist retirement before rewriting the collection. A retry of
+                // an old put must not recreate its alias after an unlike.
+                self.enqueue(like_account_key(old), None);
+            }))
+            .unwrap_or_default();
+        if migrated || !import.is_empty() {
+            songs.retain(|r| !self.pending.iter().any(|w| w.value.is_none() && w.key.strip_prefix("like:") == Some(r.id.as_str())));
             let mut ids: HashSet<_> = songs.iter().map(|r| r.id.clone()).collect();
             songs.extend(import.iter().filter(|r| ids.insert(r.id.clone()) && !self.waits(&like_account_key(&r.id))).cloned());
             self.save_likes(&songs);
@@ -588,7 +604,7 @@ pub fn apply_liked_plan(
     items: &mut Vec<SavedSongRecord>,
     put: &[Value],
     remove: &[String],
-    writes: &LibraryWrites,
+    writes: &mut LibraryWrites,
 ) -> bool {
     let put: Vec<&Value> = put
         .iter()
@@ -607,6 +623,19 @@ pub fn apply_liked_plan(
         let Some(mut record) = SavedSongRecord::from_like_account_value(value) else {
             continue;
         };
+        if let Some(old) = value["id"].as_str().filter(|old| old.starts_with("sig:") && *old != record.id) {
+            // A second device can still advertise the retired alias. It must
+            // not undo a pending unlike or override the canonical record.
+            if drop.contains(record.id.as_str())
+                || writes.waits(&like_account_key(&record.id))
+                || items.iter().any(|r| r.id == record.id)
+            {
+                writes.enqueue(like_account_key(old), None);
+                continue;
+            }
+            // Remote-only: save the canonical song first. The next merge
+            // can retire its alias and reconcile the canonical timestamp.
+        }
         if let Some(pos) = items.iter().position(|r| r.id == record.id) {
             let held = items.remove(pos);
             record.hue = held.hue;
@@ -705,7 +734,7 @@ mod tests {
         assert!(reloaded.waits(DAWN));
         let from_account = json!({ "id": "sig:test band|dawn", "title": "Dawn", "artist": "Test Band" });
         let mut items = Vec::new();
-        apply_liked_plan(&mut items, &[from_account], &[], &reloaded);
+        apply_liked_plan(&mut items, &[from_account], &[], &mut reloaded);
         assert!(items.is_empty(), "the account still holding the like does not bring it back");
 
         let retry = reloaded.next().expect("the delete goes out again");
@@ -757,15 +786,42 @@ mod tests {
                 ..Default::default()
             };
             save_collection_at(&root.join("liked-songs.json"), std::slice::from_ref(&saved));
-            let library = LibraryWrites::open_at(root, "aaaa").expect("upgrade");
+            let mut library = LibraryWrites::open_at(root, "aaaa").expect("upgrade");
             let mut songs = library.load_likes(&[]);
             let current = SavedSongRecord { id: canonical_song_id(title, "Band"), ..saved.clone() };
+            let canonical = current.id.clone();
+            assert_eq!(songs[0].to_like_account_value()["id"], canonical);
+            let mut account = std::collections::HashMap::from([(like_account_key(&saved.id), saved.to_like_account_value())]);
+            library.enqueue(like_account_key(&canonical), Some(songs[0].to_like_account_value()));
+            while let Some(write) = library.next() {
+                if let Some(value) = &write.value {
+                    account.insert(write.key.clone(), value.clone());
+                } else {
+                    account.remove(&write.key);
+                }
+                library.finish(&write, true);
+            }
+            assert_eq!(account.keys().collect::<Vec<_>>(), vec![&like_account_key(&canonical)]);
             let (added, removed) = toggle_liked(&mut songs, current);
             assert!(!added, "{title} was already liked");
-            assert_eq!(removed.map(|r| r.id), Some(saved.id));
+            assert_eq!(removed.map(|r| r.id), Some(canonical.clone()));
             library.save_likes(&songs);
-            let restarted = LibraryWrites::open_at(root, "aaaa").expect("restart");
+            library.enqueue(like_account_key(&canonical), None);
+            let mut restarted = LibraryWrites::open_at(root, "aaaa").expect("restart");
             assert!(restarted.load_likes(&[]).is_empty());
+            let mut merged = Vec::new();
+            apply_liked_plan(&mut merged, &[saved.to_like_account_value()], &[], &mut restarted);
+            assert!(merged.is_empty(), "a stale alias must not restore an unlike");
+            let delete = restarted.next().expect("pending unlike");
+            assert!(delete.value.is_none());
+            account.remove(&delete.key);
+            restarted.finish(&delete, true);
+            let stale = restarted.next().expect("retire reappearing alias");
+            assert_eq!(stale.key, like_account_key(&saved.id));
+            assert!(stale.value.is_none());
+            restarted.finish(&stale, true);
+            assert!(account.is_empty());
+            assert!(LibraryWrites::open_at(root, "aaaa").expect("restart").load_likes(&[]).is_empty());
         }
     }
 
@@ -779,14 +835,14 @@ mod tests {
         old.save_likes(std::slice::from_ref(&song));
         old.enqueue("like:old-delete".into(), None);
         let sent = old.next().expect("old write in flight");
-        let new = LibraryWrites::open_at(root, "bbbb").expect("replacement");
+        let mut new = LibraryWrites::open_at(root, "bbbb").expect("replacement");
         assert!(new.load_likes(&[]).is_empty());
         assert!(!new.has_pending());
         old.finish(&sent, false);
-        let restarted = LibraryWrites::open_at(root, "bbbb").expect("restart");
+        let mut restarted = LibraryWrites::open_at(root, "bbbb").expect("restart");
         assert!(restarted.load_likes(&[]).is_empty());
         assert!(!restarted.has_pending());
-        let restored = LibraryWrites::open_at(root, "aaaa").expect("restore old channel");
+        let mut restored = LibraryWrites::open_at(root, "aaaa").expect("restore old channel");
         assert!(restored.waits("like:old-delete"));
         let previous = restored.load_likes(&[]);
         assert_eq!(previous[0].id, song.id);
@@ -1020,7 +1076,7 @@ mod tests {
             &mut items,
             &plan.liked_songs.put,
             &plan.liked_songs.remove,
-            &LibraryWrites::default()
+            &mut LibraryWrites::default()
         ));
 
         let ids: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();

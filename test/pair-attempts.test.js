@@ -7,12 +7,14 @@ import NoiseSecretStream from '@hyperswarm/secret-stream'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { Duplex } from 'streamx'
-import { PAIR_CANDIDATE } from '../spec/protocols.js'
-import { serveChannel } from '../src/control-channel.js'
+import { PAIR, PAIR_CANDIDATE } from '../spec/protocols.js'
+import { openChannel, serveChannel } from '../src/control-channel.js'
 import { createNode } from '../src/index.js'
+import { createWriterChanges } from '../src/node/devices.js'
 import { createDevicePairing } from '../src/node/pairing.js'
 import { createNodeRuntime } from '../src/node/runtime.js'
 import {
+  computePairRequestMac,
   createPairCandidateInvite,
   createPairInvite,
   derivePairCandidateKeys,
@@ -284,8 +286,9 @@ async function eventually(probe) {
   }
 }
 
-// A device on a fake swarm: what its pairing holds is what the test reads.
-function fakeDevice() {
+// A device on a fake swarm: what its pairing holds is what the test reads. With `grants`, its
+// channel is writable and each writer grant lands there once its append ends, in `inWriterOrder`.
+function fakeDevice({ grants = null, inWriterOrder = undefined } = {}) {
   const keyPair = NoiseSecretStream.keyPair()
   const lan = new Map()
   const sessions = new Set()
@@ -330,12 +333,19 @@ function fakeDevice() {
         lan.delete(name)
       }
     },
-    channel: { primaryKey: 'c'.repeat(64), channel: { writable: false } },
+    channel: {
+      primaryKey: 'c'.repeat(64),
+      channel: { writable: Boolean(grants) },
+      grantWriter: async (writerKey) => {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        grants.push(writerKey)
+      }
+    },
     account: { open: async () => {}, claimDevice: async () => {} },
     life: { closing: false },
     update: () => hooks.update()
   }
-  const pairing = createDevicePairing(ctx)
+  const pairing = createDevicePairing(ctx, { inWriterOrder })
   return {
     keyPair,
     key: b4a.toString(keyPair.publicKey, 'hex'),
@@ -883,6 +893,87 @@ async function runJoinThenEndCell(cell) {
   return found
 }
 
+// A pairing request from a device that sends its own writer key (stock clients send zeros), then
+// the inviter's approve through the worker with a cancel, a vault lock or the close right behind
+// it, while an earlier writer change still runs. The approve was sent first: the device is
+// approved, and the inviter grants its writer key and says it approved, all three or none.
+async function runGrantThenEndCell(cell) {
+  const found = new Findings()
+  const grants = []
+  const { inWriterOrder } = createWriterChanges({})
+  const inviter = fakeDevice({ grants, inWriterOrder })
+  const uri = inviter.pairing.start({ deviceName: 'Inviter' }).uri
+  const invite = parsePairInvite(uri)
+  const keys = derivePairKeys(invite.inviteSecret)
+
+  // The device is played by hand, so it can send a writer key of its own.
+  const device = NoiseSecretStream.keyPair()
+  const conn = await noiseLink(inviter.keyPair, device)
+  inviter.attach(conn.a)
+  const ctrl = await openChannel(
+    conn.b,
+    { spec: PAIR, label: 'HandDevice', refused: 'r', duplicate: 'd', timedOut: 't' },
+    STEP_MS
+  )
+  const writerKey = 'e'.repeat(64)
+  const nonceC = b4a.alloc(32, 7)
+  const deciding = ctrl.call(
+    'request',
+    {
+      sessionId: invite.sessionId,
+      nonceC,
+      mac: computePairRequestMac(keys.inviteAuthKey, {
+        sessionId: invite.sessionId,
+        candidatePub: device.publicKey,
+        inviterPub: inviter.keyPair.publicKey,
+        nonceC,
+        deviceName: 'Device'
+      }),
+      deviceName: 'Device',
+      channelWriterKey: b4a.from(writerKey, 'hex'),
+      accountWriterKey: b4a.alloc(32)
+    },
+    STEP_MS
+  )
+  deciding.catch(() => {})
+  const pending = inviter.pairing.status().pendingRequest
+  found.check(
+    'P4',
+    await eventually(() => inviter.pairing.status().pendingRequest),
+    'the inviter holds no request'
+  )
+
+  // An earlier writer change (a rename) still runs when the approve's grant queues behind it.
+  inWriterOrder(() => new Promise((resolve) => setTimeout(resolve, 100))).catch(() => {})
+  const worker = workerOf(inviter)
+  const approving = worker.methods.pairApprove({
+    requestId: (pending || inviter.pairing.status().pendingRequest)?.requestId || ''
+  })
+  approving.catch(() => {})
+  endRightBehind(cell, worker)
+  const decision = await settled(deciding)
+  const approved = await settled(approving)
+  await inWriterOrder(() => {}).catch(() => {})
+  const granted = grants.includes(writerKey)
+  const deviceApproved = decision.value?.approved === true
+  found.check(
+    'P5',
+    granted === deviceApproved && Boolean(approved.value?.approved) === deviceApproved,
+    `granted ${granted}, device approved ${deviceApproved}, approve said ${JSON.stringify(approved)}`
+  )
+  found.check(
+    'P5',
+    deviceApproved,
+    `the approve sent before the end lost to it: ${decision.value?.error}`
+  )
+  found.check('P4', !inviter.pairing.status().pendingRequest, 'the inviter still holds the request')
+
+  ctrl.close()
+  conn.close()
+  inviter.pairing.close()
+  return found
+}
+
 test('overlapping pairing attempts keep the pairing invariants', async (t) => {
   const alive = setInterval(() => {}, 1_000)
   t.after(() => clearInterval(alive))
@@ -907,9 +998,12 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
     'ApproveThenClose',
     'JoinThenCancel',
     'JoinThenVaultLock',
-    'JoinThenClose'
+    'JoinThenClose',
+    'GrantThenCancel',
+    'GrantThenVaultLock',
+    'GrantThenClose'
   ]
-  const rows = [`${'cell'.padEnd(28)} P1  P2  P3  P4`]
+  const rows = [`${'cell'.padEnd(28)} P1  P2  P3  P4  P5`]
   const failures = []
   for (const cell of cells) {
     const found =
@@ -923,9 +1017,13 @@ test('overlapping pairing attempts keep the pairing invariants', async (t) => {
               ? await runApproveThenEndCell(cell)
               : cell.startsWith('JoinThen')
                 ? await runJoinThenEndCell(cell)
-                : await runJoinCell(cell)
+                : cell.startsWith('GrantThen')
+                  ? await runGrantThenEndCell(cell)
+                  : await runJoinCell(cell)
     const mark = (invariant) => (found.broke(invariant) ? 'X ' : 'ok')
-    rows.push(`${cell.padEnd(28)} ${mark('P1')}  ${mark('P2')}  ${mark('P3')}  ${mark('P4')}`)
+    rows.push(
+      `${cell.padEnd(28)} ${mark('P1')}  ${mark('P2')}  ${mark('P3')}  ${mark('P4')}  ${mark('P5')}`
+    )
     for (const [invariant, what] of found.list) failures.push(`${cell} ${invariant}: ${what}`)
   }
   const table = rows.join('\n')

@@ -264,9 +264,7 @@ fun LikedSongsContent(
     var sortMenu by remember { mutableStateOf(false) }
     var undoRemoved by remember { mutableStateOf<SavedSongRecord?>(null) }
 
-    val individuallyLikedIds = remember(likedSongs) {
-        likedSongs.map { it.id }.toHashSet()
-    }
+    val individuallyLikedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed) {
         FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed)
     }

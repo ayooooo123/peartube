@@ -111,6 +111,34 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
+    // Keep persisted ids intact. Untagged tracks use entry keys, so a different winning
+    // copy can change the id a heart asks about without changing the song.
+    private val likeAliases by lazy {
+        buildMap<String, Set<String>> {
+            for (row in allTracks) {
+                if (row.item.alts.isEmpty()) continue
+                val id = canonicalSongId(row.name, row.artist, row.entry.key)
+                if (!id.startsWith("key:")) continue
+                val ids = row.item.alts.mapTo(mutableSetOf(id)) { "key:${it.key.trim()}" }
+                for (alias in ids) put(alias, ids)
+            }
+        }
+    }
+
+    fun addLikeId(ids: MutableSet<String>, id: String): Boolean {
+        if (!ids.add(id)) return false
+        if (id.startsWith("key:")) likeAliases[id]?.let(ids::addAll)
+        return true
+    }
+
+    fun likedIds(records: List<SavedSongRecord>): MutableSet<String> =
+        HashSet<String>(records.size).also { ids -> records.forEach { addLikeId(ids, it.id) } }
+
+    fun isLiked(records: List<SavedSongRecord>, id: String): Boolean {
+        val aliases = if (id.startsWith("key:")) likeAliases[id] else null
+        return records.any { it.id == id || aliases?.contains(it.id) == true }
+    }
+
     /** The tile [key] names, whether it is the tile's key, a merged release's key or a copy's entry key. */
     fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
     fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }

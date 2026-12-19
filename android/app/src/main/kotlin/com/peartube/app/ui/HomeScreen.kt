@@ -198,7 +198,7 @@ fun HomeScreen(
         model.refreshBecauseYouWatchedShelves(force = false)
     }
 
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val activeTrackId = musicState.currentTrack?.let { cur ->
         canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
     }

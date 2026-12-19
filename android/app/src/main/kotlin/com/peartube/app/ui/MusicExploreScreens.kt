@@ -102,7 +102,7 @@ fun ExternalArtistDetailScreen(
     val likedSongs by model.likedSongs.collectAsState()
     val favoriteArtists by model.favoriteArtists.collectAsState()
     val haptics = LocalHapticFeedback.current
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     var page by remember(browseId, initialName) { mutableStateOf<YtmArtistPage?>(null) }
     var allSongs by remember(browseId, initialName) { mutableStateOf<List<YtmSongItem>>(emptyList()) }
     var allAlbums by remember(browseId, initialName) { mutableStateOf<List<YtmAlbumSummary>>(emptyList()) }
@@ -703,7 +703,7 @@ fun ExternalAlbumDetailScreen(
 ) {
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     var page by remember(browseId, initialTitle, initialArtist) { mutableStateOf<YtmAlbumPage?>(null) }
     var loading by remember(browseId, initialTitle, initialArtist) { mutableStateOf(true) }
     var failed by remember(browseId, initialTitle, initialArtist) { mutableStateOf(false) }
@@ -1441,8 +1441,8 @@ fun TrackDetailActionSheet(
             externalVideoId = target.videoId,
         )
     }
-    val isLiked = remember(likedSongs, songId) {
-        songId.isNotBlank() && likedSongs.any { it.id == songId }
+    val isLiked = remember(likedSongs, songId, catalog) {
+        songId.isNotBlank() && catalog.isLiked(likedSongs, songId)
     }
     val isArtistFollowed = remember(favoriteArtists, target.artistBrowseId, effectiveArtist) {
         effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }

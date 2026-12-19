@@ -1594,14 +1594,28 @@ class AppModel(private val app: Application) {
     }
 
     fun isSongLiked(id: String): Boolean =
-        id.isNotBlank() && likedSongs.value.any { it.id == id }
+        id.isNotBlank() && catalog.value.isLiked(likedSongs.value, id)
 
-    fun toggleLikeSong(record: SavedSongRecord): Boolean {
-        val (updated, nowLiked) = SongCollectionReducer.toggleLiked(likedSongs.value, record)
-        likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
+    private var lastLikeSave: Job? = null
+
+    /** Main-thread mutations publish immediately; disk commits follow submission order. */
+    private fun setLikedSongs(updated: List<SavedSongRecord>) {
+        val previous = lastLikeSave
+        lastLikeSave = scope.launch(Dispatchers.IO) {
+            previous?.join()
             likedSongsStore.save(updated)
         }
+        likedSongs.value = updated
+    }
+
+    fun toggleLikeSong(record: SavedSongRecord): Boolean {
+        val current = likedSongs.value
+        if (record.id.startsWith("key:") && isSongLiked(record.id)) {
+            setLikedSongs(SongCollectionReducer.setLiked(current, listOf(record), false, catalog.value))
+            return false
+        }
+        val (updated, nowLiked) = SongCollectionReducer.toggleLiked(current, record)
+        setLikedSongs(updated)
         return nowLiked
     }
 
@@ -1609,29 +1623,28 @@ class AppModel(private val app: Application) {
     fun setTracksLiked(tracks: List<TrackItem>, liked: Boolean) {
         val before = likedSongs.value
         val records = tracks.mapNotNull(SavedSongRecord::fromTrackItem)
-        val updated = SongCollectionReducer.setLiked(before, records, liked)
+        val updated = SongCollectionReducer.setLiked(before, records, liked, catalog.value)
         if (updated === before) return
-        likedSongs.value = updated
+        setLikedSongs(updated)
         val newlyLiked = if (liked) {
-            val had = before.mapTo(HashSet()) { it.id }
-            tracks.filter { track -> SavedSongRecord.fromTrackItem(track)?.id?.let(had::add) == true }
+            val library = catalog.value
+            val had = library.likedIds(before)
+            tracks.filter { track ->
+                track.title.isNotBlank() && library.addLikeId(had, canonicalSongId(track.title, track.artist, track.key, track.externalVideoId))
+            }
         } else {
             emptyList()
         }
+        if (newlyLiked.isEmpty()) return
         scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
-            if (newlyLiked.isEmpty()) return@launch
             newlyLiked.forEach { tasteFeedbackStore.recordFeedback(it, TrackFeedbackKind.Liked) }
             refreshGlobalRadioSubtitle()
         }
     }
 
     fun restoreLikedSong(record: SavedSongRecord) {
-        val updated = SongCollectionReducer.restoreLiked(likedSongs.value, record)
-        likedSongs.value = updated
-        scope.launch(Dispatchers.IO) {
-            likedSongsStore.save(updated)
-        }
+        if (isSongLiked(record.id)) return
+        setLikedSongs(SongCollectionReducer.restoreLiked(likedSongs.value, record))
     }
 
     fun toggleLikeTrack(track: TrackItem): Boolean {

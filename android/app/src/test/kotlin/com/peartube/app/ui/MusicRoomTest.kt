@@ -30,6 +30,13 @@ import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
@@ -259,6 +266,63 @@ class MusicRoomTest {
 
         press(hasContentDescription("Unlike album"))
         assertEquals("no like survives an album unlike", 0, reloaded(0))
+    }
+
+    @Test fun rapidAlbumLikeAndSingleUnlikePersistInTapOrder() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+
+        // Hold the first tap's IO before it touches AtomicFile. Independent writers
+        // can now finish the unlike first. Only release the like after both taps.
+        val gate = CountDownLatch(1)
+        val delayed = object : ThreadContextElement<Unit> {
+            override val key = object : CoroutineContext.Key<ThreadContextElement<Unit>> {}
+            override fun updateThreadContext(context: CoroutineContext) {
+                check(gate.await(10, TimeUnit.SECONDS))
+            }
+            override fun restoreThreadContext(context: CoroutineContext, oldState: Unit) = Unit
+        }
+        val scope = AppModel::class.java.getDeclaredField("scope").apply { isAccessible = true }
+        val original = scope.get(model) as CoroutineScope
+        val first = Job()
+        val second = Job()
+        try {
+            scope.set(model, CoroutineScope(first + delayed))
+            rule.onAllNodes(hasContentDescription("Like album")).onFirst().performClick()
+            scope.set(model, CoroutineScope(second))
+            model.toggleLikeTrackRow(model.catalog.value.allTracks.single())
+            assertTrue("the last tap removed the like", model.likedSongs.value.isEmpty())
+            runBlocking {
+                withTimeoutOrNull(1_000) { second.children.toList().joinAll() }
+                gate.countDown()
+                withTimeout(5_000) { (first.children + second.children).toList().joinAll() }
+            }
+        } finally {
+            scope.set(model, original)
+            gate.countDown()
+            first.cancel()
+            second.cancel()
+        }
+        val file = File(activity.filesDir, "liked-songs.json")
+        assertTrue("the unlike reached disk", file.exists())
+        assertEquals("the last tap survives restart", emptyList<SavedSongRecord>(), SongCollectionFileStore(file).load())
+    }
+
+    @Test fun anUntaggedLikeFollowsTheWinningCopyAndUnlikesOnce() {
+        val original = song("a-1", "Song", artist = "", local = false)
+        val model = start { it.entries.value = listOf(original) }
+        model.toggleLikeTrackRow(model.catalog.value.allTracks.single())
+        model.entries.value = listOf(original, song("b-1", "Song", artist = ""))
+        rule.waitForIdle()
+        assertEquals("b-1", model.catalog.value.allTracks.single().entry.key)
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        assertTrue("the winning copy keeps the album heart", exists(hasContentDescription("Unlike album")))
+        press(hasContentDescription("Unlike album"))
+        assertTrue("the old copy is unliked", model.likedSongs.value.isEmpty())
+        press(hasContentDescription("Like album"))
+        assertEquals(listOf("key:b-1"), model.likedSongs.value.map { it.id })
     }
 
     @Test fun followingUnknownArtistOpensItsLibraryPage() {

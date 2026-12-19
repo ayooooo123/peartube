@@ -298,15 +298,16 @@ object SongCollectionReducer {
         current: List<SavedSongRecord>,
         records: List<SavedSongRecord>,
         liked: Boolean,
+        catalog: LibraryCatalog,
         nowMs: Long = System.currentTimeMillis(),
     ): List<SavedSongRecord> {
         if (!liked) {
-            val ids = records.mapTo(HashSet()) { it.id }
+            val ids = catalog.likedIds(records)
             val kept = current.filterNot { it.id in ids }
             return if (kept.size == current.size) current else kept
         }
-        val have = current.mapTo(HashSet()) { it.id }
-        val added = records.filter { have.add(it.id) }.map { it.copy(timestampMs = nowMs) }
+        val have = catalog.likedIds(current)
+        val added = records.mapNotNull { if (catalog.addLikeId(have, it.id)) it.copy(timestampMs = nowMs) else null }
         return if (added.isEmpty()) current else added + current
     }
 

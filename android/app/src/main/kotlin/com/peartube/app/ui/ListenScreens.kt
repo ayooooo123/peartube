@@ -349,7 +349,7 @@ fun ListenScreen(
     val likedSongs by model.likedSongs.collectAsState()
     val favoriteArtists by model.favoriteArtists.collectAsState()
     val recentSongs by model.recentSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val settings by model.settings.collectAsState()
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()
@@ -1214,7 +1214,7 @@ fun AlbumDetailScreen(
 
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val status by model.status.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
@@ -1734,13 +1734,13 @@ fun ArtistDetailScreen(
 
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
     var showAllTracks by remember(artist.key) { mutableStateOf(false) }
     var moreMenu by remember { mutableStateOf(false) }
     val favoriteArtists by model.favoriteArtists.collectAsState()
     // The same list Library › Artists shows under Followed Artists.
     val following = FavoriteArtistReducer.isFavorited(favoriteArtists, "", artist.name)
     val catalog by model.catalog.collectAsState()
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val followed by model.followedChannels.collectAsState()
     val videos = remember(catalog, followed, artist.key) { artistVideos(catalog, bandChannelKeys(catalog, followed, artist.key)) }
     val haptics = LocalHapticFeedback.current

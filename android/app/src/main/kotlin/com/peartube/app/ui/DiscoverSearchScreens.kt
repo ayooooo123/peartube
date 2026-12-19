@@ -3751,7 +3751,7 @@ fun SearchScreen(
     val autoFocus by model.searchAutoFocus.collectAsState()
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val rawYtmSearch by model.ytmSearch.collectAsState()
     val ytmSearchBusy by model.ytmSearchBusy.collectAsState()
     val rawCreatorSuggestions by model.creatorSuggestions.collectAsState()

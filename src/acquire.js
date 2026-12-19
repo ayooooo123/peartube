@@ -331,8 +331,10 @@ export function createAcquirer(
       }
       if (!closed && job.status === 'failed') {
         job.attempts = (job.attempts || 0) + 1
-        // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
-        if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
+        // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever. A BitTorrent wait
+        // that ran out ends the job too: its error says no peer came, and a silent re-run would hide that.
+        const ended = TERMINAL_STATUS.has(err.status) || err.code === 'NO_PEERS'
+        if (ended || job.attempts >= maxAttempts) job.source = null
       }
       const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
       const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }

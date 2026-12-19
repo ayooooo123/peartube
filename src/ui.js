@@ -4894,25 +4894,34 @@ function heldAlbum (t) {
   }
   return { ...t, items }
 }
-// Only copies folded into the same album row can replace an evicted song.
-let heldMusicFrom = null
-const heldMusicCopies = new Map()
-function heldSong (key) {
-  if (heldMusicFrom !== S.entries) {
-    heldMusicCopies.clear()
+// Catalog membership survives eviction. Availability only selects which
+// copy can play, never whether two keys identify the same song.
+let songRowsFrom = null
+const songRows = new Map()
+function songRowFor (key) {
+  if (songRowsFrom !== S.entries) {
+    songRows.clear()
     for (const t of libraryTiles()) {
       if (t.kind !== 'album') continue
-      for (const { e, alts } of t.items) {
-        const first = heldPlayableSong(e) ? e : alts.find(heldPlayableSong)
-        if (!first) continue
-        heldMusicCopies.set(e.key, first)
-        for (const a of alts) heldMusicCopies.set(a.key, heldPlayableSong(a) ? a : first)
+      for (const row of t.items) {
+        songRows.set(row.e.key, row)
+        for (const copy of row.alts) songRows.set(copy.key, row)
       }
     }
-    heldMusicFrom = S.entries
+    songRowsFrom = S.entries
   }
-  return heldMusicCopies.get(key)
+  return songRows.get(key)
 }
+function songCopy (key, eligible) {
+  const row = songRowFor(key)
+  if (!row) return
+  if (row.e.key !== key) {
+    const original = row.alts.find(e => e.key === key)
+    if (original && eligible(original)) return original
+  }
+  return eligible(row.e) ? row.e : row.alts.find(eligible)
+}
+const heldSong = key => songCopy(key, heldPlayableSong)
 function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
 function canResumeMusic () {
   const current = queue[queueIndex]
@@ -7659,9 +7668,8 @@ function matchesCurrentSong (key) {
   const song = queue[queueIndex]
   if (!song) return false
   if (song.key === key) return true
-  if (!song.savedOnly && !savedMusicView()) return false
-  const resolved = heldSong(song.key)
-  return Boolean(resolved && heldSong(key) === resolved)
+  const row = songRowFor(song.key)
+  return Boolean(row && songRowFor(key) === row)
 }
 const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
 const clock = s => duration(s) || '0:00'
@@ -7792,7 +7800,7 @@ function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
   if (!song?.savedOnly && !resumeSaved) return song
   // An explicit unrestricted resume may use the same file from the network
   // once. Keep savedOnly on the occurrence for future traversal and replay.
-  const current = heldSong(song.key) || (allowNetwork && S.entries.find(e => e.key === song.key && canQueue(e)))
+  const current = heldSong(song.key) || (allowNetwork && songCopy(song.key, canQueue))
   if (!current) return null
   if (current.key === song.key && current.streamUrl === song.streamUrl) return song
   queueRevision++

@@ -306,6 +306,10 @@ for (const action of [
   'replacement leave transport',
   'replacement leave network row',
   'replacement leave network album',
+  'replacement leave network smaller row',
+  'replacement leave network smaller album',
+  'replacement leave network larger row',
+  'replacement leave network larger album',
   'replacement enter row',
   'replacement enter album',
   'replacement enter transport',
@@ -342,9 +346,12 @@ for (const action of [
     }))
     const replacement = action.startsWith('replacement ')
     const network = action.includes('network ')
+    const smaller = action.includes('smaller')
+    const mergedNetwork = smaller || action.includes('larger')
     if (
       action === 'alternate' ||
       action === 'resume' ||
+      mergedNetwork ||
       (replacement && !network && action !== 'replacement missing')
     ) {
       const song = results[replacement ? 2 : action === 'resume' ? 0 : 1]
@@ -353,7 +360,8 @@ for (const action of [
         key: 'copy',
         id: song.id.replace('album', 'other'),
         seriesKey: 'other',
-        size: 80,
+        size: smaller ? 120 : 80,
+        cachedBytes: mergedNetwork ? 0 : song.cachedBytes,
         sha256: '3'.repeat(64),
         streamUrl: '/audio/copy'
       })
@@ -438,7 +446,7 @@ for (const action of [
             await evaluate(
               `window.requestsBefore = performance.getEntriesByName(audioEl.src).length`
             )
-          const displayed = leave ? 'Coda' : 'copy'
+          const displayed = leave && !smaller ? 'Coda' : 'copy'
           if (enter || leave) {
             await evaluate(`location.hash = '#listen'`)
             await waitFor(
@@ -464,7 +472,7 @@ for (const action of [
             )
             await evaluate(
               action.endsWith(' row')
-                ? `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`
+                ? `document.querySelector('#detailBody [data-track="${displayed}"] .track-play').click()`
                 : `document.querySelector('#detailBody [data-album]').click()`
             )
             assert.equal(await evaluate('audioEl.paused'), false)

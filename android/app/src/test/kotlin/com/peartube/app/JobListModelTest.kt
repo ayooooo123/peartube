@@ -167,6 +167,53 @@ class JobListModelTest {
     @Test
     fun aBoundSaveMissingFromTheFirstCompleteAnswerStopsPolling() = pendingSave(success = true, switch = false)
 
+    @Test
+    fun settingsRestartSettlesRejectedRequest() = settingsRestart(success = false, switch = false)
+
+    @Test
+    fun settingsRestartReconcilesSuccessfulRequestWithEmptyReload() = settingsRestart(success = true, switch = false)
+
+    @Test
+    fun settingsRestartDoesNotGiveTheOldRequestToAnotherAccount() = settingsRestart(success = true, switch = true)
+
+    private fun settingsRestart(success: Boolean, switch: Boolean) = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        val page = DiscoverWatchResult(id = "page", webpageUrl = "https://example.org/video", acquireId = "clip:abcdef0123456789")
+        if (success) acquireReply = job("new-job", "http-acquire", "transferring")
+        model.saveDiscoverVideo(page)
+        runMain("save was dispatched") { release != null }
+        model.save(model.settings.value)
+        assertEquals(null, model.status.value)
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertEquals(null, model.status.value)
+        assertFalse("a restarting engine has no visible provisional save", model.externalSaves.value.pending)
+        model.saveDiscoverVideo(page)
+        drainMain()
+        assertEquals("a restart cannot redispatch the save", 1, requests.get())
+        if (switch) {
+            model.status.value = a.copy(channel = "B")
+            refresh(model, answer(false))
+            assertFalse("B never sees A's request", model.externalSaves.value.pending)
+            assertTrue(model.acquireJobs.value.isEmpty())
+        }
+        model.status.value = a
+        if (success) {
+            refresh(model, answer(false))
+            assertEquals("a partial reload preserves the submitted id", "new-job", model.externalSaves.value.jobs.values.singleOrNull()?.jobId)
+            model.saveDiscoverVideo(page)
+            drainMain()
+            assertEquals(1, requests.get())
+        }
+        refresh(model, answer(true))
+        assertFalse("authoritative empty reload clears settled requests", model.externalSaves.value.pending)
+        assertTrue(model.externalSaves.value.saved.isEmpty())
+        assertTrue(model.discoverSubmittingIds.value.isEmpty())
+    }
+
     private fun pendingSave(success: Boolean, switch: Boolean) = withModel { model ->
         val a = model.status.value!!.copy(channel = "A")
         model.status.value = a

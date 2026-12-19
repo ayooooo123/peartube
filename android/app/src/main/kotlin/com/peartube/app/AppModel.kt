@@ -6072,8 +6072,7 @@ class AppModel(private val app: Application) {
             p2pOnlyMetadata = clean.p2pOnlyMetadata,
             seedFullMetadata = clean.seedFullMetadata,
         )
-        status.value = null
-        lastLoadedApiUrl = null
+        recordStatus(null)
         if (privacyChanged) {
             cinemaDiscoverCache.clear()
             resetCatalogShelvesForPrivacy()
@@ -9335,7 +9334,7 @@ class AppModel(private val app: Application) {
             null
         }
         val saveKey = externalSaveKey(submitKey, audioOnly)
-        val owner = status.value?.channel.orEmpty()
+        val owner = status.value?.channel ?: return
         if (vaultStatus.value.locked || jobsRedacted.value || changingJobAccount || jobSessions.awaitingRestore(owner) ||
             saveKey in externalSaves.value.jobs || submitKey in discoverSubmittingIds.value) return
         discoverSubmittingIds.value = discoverSubmittingIds.value + submitKey
@@ -12854,11 +12853,17 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun recordStatus(st: Status) {
-        val switched = status.value?.channel?.let { it != st.channel } == true
-        if (switched) hideJobs()
+    private fun recordStatus(st: Status?) {
+        // Park against the old channel before either replacement or a gap during restart.
+        val switched = status.value?.channel?.let { it != st?.channel } == true
+        if (st == null || switched) hideJobs()
         status.value = st
-        if (switched) refreshAcquireJobs()
+        if (st == null) {
+            lastLoadedApiUrl = null
+            return
+        }
+        // A new URL (including a restart on the same port) is loaded by the status collector.
+        if (switched && st.apiUrl == lastLoadedApiUrl) refreshAcquireJobs()
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 

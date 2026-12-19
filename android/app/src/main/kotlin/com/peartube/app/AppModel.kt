@@ -4133,14 +4133,43 @@ class AppModel(private val app: Application) {
         return (maxEp + 1).coerceIn(1, 999)
     }
 
+    private var streamSession = Any()
+    private var streamChannel: String? = null
+
+    private fun resetStreamSession(channel: String?) {
+        streamChannel = channel
+        streamSession = Any()
+        streamingSubmittingKeys.value = emptySet()
+        if (notice.value == jobNotice) notice.value = null
+        jobNotice = null
+    }
+
+    private fun showStreamNotice(message: String) {
+        jobNotice = message
+        notice.value = message
+    }
+
+    // A reply (including a failed direct attempt) must not update or start a fallback in a new session.
+    private fun streamOwner(): (() -> Boolean)? {
+        val channel = status.value?.channel ?: return null
+        if (streamChannel != channel) resetStreamSession(channel)
+        val epoch = vaultEpoch.get()
+        val session = streamSession
+        fun current() = session === streamSession && epoch == vaultEpoch.get() &&
+            channel == status.value?.channel && !vaultStatus.value.locked && !jobsRedacted.value &&
+            !changingJobAccount && !jobSessions.awaitingRestore(channel)
+        return if (current()) ::current else null
+    }
+
     fun saveYtmSongToLibrary(song: YtmSongItem) {
+        val current = streamOwner() ?: return
         val initialArtist = song.artist.trim().ifBlank { "YouTube" }
         val cleanTitle = song.title.trim().ifBlank { song.videoId }
         val initialAlbum = song.album.trim()
         val watchUrl = "https://www.youtube.com/watch?v=${song.videoId}"
         val trackKeys = streamSaveLookupKeys("ext:ytm:${song.videoId}", song.videoId, initialArtist, cleanTitle)
         streamingSubmittingKeys.value = streamingSubmittingKeys.value + trackKeys
-        notice.value = "Saving $cleanTitle to Music library…"
+        showStreamNotice("Saving $cleanTitle to Music library…")
         scope.launch {
             val needsAlbumResolve = initialAlbum.isBlank() || initialAlbum.equals(cleanTitle, ignoreCase = true)
             val resolvedMeta = if (needsAlbumResolve) {
@@ -4157,6 +4186,7 @@ class AppModel(private val app: Application) {
             } else {
                 null
             }
+            if (!current()) return@launch
             val cleanArtist = resolvedMeta?.artist?.trim()?.takeIf { it.isNotBlank() && song.artist.isBlank() }
                 ?: initialArtist
             val cleanAlbum = resolvedMeta?.album?.trim()?.takeIf { it.isNotBlank() }
@@ -4173,6 +4203,7 @@ class AppModel(private val app: Application) {
                     status.first { !it?.apiUrl.isNullOrBlank() }
                 }
             }
+            if (!current()) return@launch
             if (!status.value?.apiUrl.isNullOrBlank() && song.videoId.length == 11) {
                 val direct = acquireResolvedYouTubeTrack(
                     videoId = song.videoId,
@@ -4183,11 +4214,12 @@ class AppModel(private val app: Application) {
                     track = trackNumber,
                     disc = 1,
                 )
+                if (!current()) return@launch
                 if (direct != null && direct.isSuccess) {
                     direct.getOrNull()?.let { job ->
                         bindStreamingSaveJob(trackKeys, job)
                         recordSubmittedJob(job)
-                        notice.value = "Saving $cleanTitle to Music library…"
+                        showStreamNotice("Saving $cleanTitle to Music library…")
                     }
                     return@launch
                 }
@@ -4196,11 +4228,11 @@ class AppModel(private val app: Application) {
                     album = cleanAlbum,
                     year = year,
                     tracks = listOf(YouTubeTrackInput(videoId = song.videoId, title = cleanTitle, track = trackNumber, disc = 1)),
-                ).fold(
+                ).also { if (!current()) return@launch }.fold(
                     onSuccess = { job ->
                         bindStreamingSaveJob(trackKeys, job)
                         recordSubmittedJob(job)
-                        notice.value = "Saving $cleanTitle to Music library…"
+                        showStreamNotice("Saving $cleanTitle to Music library…")
                     },
                     onFailure = {
                         acquireMusicUrlDirectly(
@@ -4231,6 +4263,7 @@ class AppModel(private val app: Application) {
     }
 
     fun saveYtmAlbumToLibrary(album: YtmAlbumPage) {
+        val current = streamOwner() ?: return
         if (album.tracks.isEmpty()) return
         val cleanArtist = album.artist.trim().ifBlank { "YouTube" }
         val cleanAlbum = album.title.trim().ifBlank { "Album" }
@@ -4241,13 +4274,14 @@ class AppModel(private val app: Application) {
         val trackInputs = album.tracks.mapIndexed { idx, t ->
             YouTubeTrackInput(videoId = t.videoId, title = t.title, track = idx + 1, disc = 1)
         }
-        notice.value = "Saving $cleanAlbum (${trackInputs.size} tracks) to Music library…"
+        showStreamNotice("Saving $cleanAlbum (${trackInputs.size} tracks) to Music library…")
         scope.launch {
             if (status.value?.apiUrl.isNullOrBlank()) {
                 withTimeoutOrNull(4_000L) {
                     status.first { !it?.apiUrl.isNullOrBlank() }
                 }
             }
+            if (!current()) return@launch
             val fallbackInputs = mutableListOf<YouTubeTrackInput>()
             var directCount = 0
             if (!ExternalDiscoveryApi.isFailClosed() && !status.value?.apiUrl.isNullOrBlank()) {
@@ -4261,6 +4295,7 @@ class AppModel(private val app: Application) {
                         track = input.track,
                         disc = input.disc,
                     )
+                    if (!current()) return@launch
                     val job = direct?.getOrNull()
                     if (job != null) {
                         recordSubmittedJob(job)
@@ -4274,7 +4309,7 @@ class AppModel(private val app: Application) {
             }
             if (fallbackInputs.isEmpty()) {
                 if (directCount > 0) {
-                    notice.value = "Saving $cleanAlbum ($directCount tracks) to Music library…"
+                    showStreamNotice("Saving $cleanAlbum ($directCount tracks) to Music library…")
                 }
                 return@launch
             }
@@ -4283,10 +4318,10 @@ class AppModel(private val app: Application) {
                 album = cleanAlbum,
                 year = cleanYear,
                 tracks = fallbackInputs,
-            ).fold(
+            ).also { if (!current()) return@launch }.fold(
                 onSuccess = { job ->
                     recordSubmittedJob(job)
-                    notice.value = "Saving $cleanAlbum to Music library…"
+                    showStreamNotice("Saving $cleanAlbum to Music library…")
                 },
                 onFailure = {
                     // Fallback to direct music acquire per track if relay YouTube mirror isn't enabled.
@@ -4373,6 +4408,7 @@ class AppModel(private val app: Application) {
     }
 
     fun saveStreamingTrackToLibrary(track: TrackItem) {
+        val current = streamOwner() ?: return
         val videoId = track.externalVideoId.trim()
         val saveUrl = track.externalSaveUrl?.trim()?.takeIf { it.isNotBlank() }
         val initialArtist = track.artist.trim().ifBlank { "YouTube" }
@@ -4391,7 +4427,7 @@ class AppModel(private val app: Application) {
 
         if (videoId.isNotBlank()) {
             streamingSubmittingKeys.value = streamingSubmittingKeys.value + trackKeys
-            notice.value = "Saving $cleanTitle to Music library…"
+            showStreamNotice("Saving $cleanTitle to Music library…")
             scope.launch {
                 val resolvedMeta = withTimeoutOrNull(5_000L) {
                     runCatching {
@@ -4403,6 +4439,7 @@ class AppModel(private val app: Application) {
                         )
                     }.getOrNull()
                 }
+                if (!current()) return@launch
                 val cleanArtist = resolvedMeta?.artist?.trim()?.takeIf { it.isNotBlank() && track.artist.isBlank() }
                     ?: initialArtist
                 val resolvedAlbum = resolvedMeta?.album.orEmpty().trim()
@@ -4445,6 +4482,7 @@ class AppModel(private val app: Application) {
                         status.first { !it?.apiUrl.isNullOrBlank() }
                     }
                 }
+                if (!current()) return@launch
                 if (status.value?.apiUrl.isNullOrBlank()) {
                     if (saveUrl != null) {
                         acquireMusicUrlDirectly(
@@ -4476,11 +4514,12 @@ class AppModel(private val app: Application) {
                     mbid = mbid,
                     dzAlbum = dzAlbum,
                 )
+                if (!current()) return@launch
                 if (direct != null && direct.isSuccess) {
                     direct.getOrNull()?.let { job ->
                         bindStreamingSaveJob(trackKeys, job)
                         recordSubmittedJob(job)
-                        notice.value = "Saving $cleanTitle to Music library…"
+                        showStreamNotice("Saving $cleanTitle to Music library…")
                     }
                     return@launch
                 }
@@ -4496,11 +4535,11 @@ class AppModel(private val app: Application) {
                             disc = resolvedDisc,
                         ),
                     ),
-                ).fold(
+                ).also { if (!current()) return@launch }.fold(
                     onSuccess = { job ->
                         bindStreamingSaveJob(trackKeys, job)
                         recordSubmittedJob(job)
-                        notice.value = "Saving $cleanTitle to Music library…"
+                        showStreamNotice("Saving $cleanTitle to Music library…")
                     },
                     onFailure = {
                         if (saveUrl != null) {
@@ -4554,7 +4593,9 @@ class AppModel(private val app: Application) {
     ): Result<AcquireJob>? {
         val cleanId = videoId.trim()
         if (cleanId.length != 11) return null
+        val current = streamOwner() ?: return null
         val resolved = ExternalDiscoveryApi.resolveYouTubeAudioStream(cleanId) ?: return null
+        if (!current()) return null
         val cleanTitle = title.trim().ifBlank { "Track" }
         val cleanArtist = artist.trim().ifBlank { "YouTube" }
         val cleanAlbum = album.trim().ifBlank { cleanTitle }
@@ -4590,6 +4631,7 @@ class AppModel(private val app: Application) {
         mbid: String? = null,
         dzAlbum: String? = null,
     ) {
+        val current = streamOwner() ?: return
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank()) {
             if (trackKeys.isNotEmpty()) streamingSubmittingKeys.value = streamingSubmittingKeys.value - trackKeys
@@ -4604,6 +4646,7 @@ class AppModel(private val app: Application) {
                     status.first { !it?.apiUrl.isNullOrBlank() }
                 }
             }
+            if (!current()) return@launch
             val ytVid = extractYouTubeVideoId(cleanUrl)
             val directRes = ytVid?.let {
                 acquireResolvedYouTubeTrack(
@@ -4618,6 +4661,7 @@ class AppModel(private val app: Application) {
                     dzAlbum = dzAlbum,
                 )
             }
+            if (!current()) return@launch
             val result = if (directRes != null && directRes.isSuccess) {
                 directRes
             } else {
@@ -4643,11 +4687,12 @@ class AppModel(private val app: Application) {
                     ),
                 )
             }
+            if (!current()) return@launch
             result.fold(
                 onSuccess = { job ->
                     if (trackKeys.isNotEmpty()) bindStreamingSaveJob(trackKeys, job)
                     recordSubmittedJob(job)
-                    notice.value = "Saving $cleanTitle to Music library…"
+                    showStreamNotice("Saving $cleanTitle to Music library…")
                 },
                 onFailure = { err ->
                     if (trackKeys.isNotEmpty()) streamingSubmittingKeys.value = streamingSubmittingKeys.value - trackKeys
@@ -8017,6 +8062,7 @@ class AppModel(private val app: Application) {
     )
 
     private fun hideJobs() {
+        resetStreamSession(null)
         jobLists.invalidate()
         jobSessions.hide(status.value?.channel.orEmpty(), jobView())
         discoverSubmittingIds.value = emptySet()
@@ -8026,8 +8072,6 @@ class AppModel(private val app: Application) {
         externalSaves.value = ExternalSaves()
         streamingSaveJobs.value = emptyMap()
         streamingSavedKeys.value = emptySet()
-        if (notice.value == jobNotice) notice.value = null
-        jobNotice = null
         jobsRedacted.value = !vaultStatus.value.locked
     }
 
@@ -8046,6 +8090,7 @@ class AppModel(private val app: Application) {
                     return@onSuccess
                 }
                 jobsRedacted.value = false
+                if (streamChannel != engine.channel) resetStreamSession(engine.channel)
                 val step = jobSessions.resume(engine.channel, jobView()).apply(answer.jobs, answer.complete, snapshot)
                 val view = step.view
                 externalSaves.value = view.saves

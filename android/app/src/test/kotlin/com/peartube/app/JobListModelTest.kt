@@ -260,15 +260,44 @@ class JobListModelTest {
     }
 
     @Test
+    fun lateStreamSubmissionCannotReplaceAnotherAccountsJobs() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        acquireReply = job("private-a", "http-acquire", "transferring")
+        model.saveStreamingTrackToLibrary(streamTrack())
+        runMain("stream request reached engine") { release != null }
+        model.status.value = a.copy(channel = "B")
+        refresh(model, answer(true, job("b", "http-acquire", "transferring")))
+        model.notice.value = "B"
+        holdPoll = true
+        answer = answer(true, job("b", "http-acquire", "done"))
+        model.refreshAcquireJobs()
+        runMain("B's current poll is held") { releasePoll != null }
+        holdRefreshes = true
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertEquals("only B's jobs remain", listOf("b"), model.acquireJobs.value.map { it.jobId })
+        assertTrue(model.streamingSaveJobs.value.isEmpty())
+        assertEquals("B", model.notice.value)
+        releasePoll!!.invoke()
+        releasePoll = null
+        runMain("B's outstanding poll still applies") { model.acquireJobs.value.singleOrNull()?.isDone == true }
+    }
+
+    private fun streamTrack() = TrackItem(
+        entry = Entry("key", "id", "Song", 0L, "", false, streamUrl = ""),
+        title = "Song", artist = "Artist", album = "Album", albumKey = "", hue = 0, seed = 0L,
+        externalStreamSource = "test", externalSaveUrl = "https://example.org/song",
+    )
+
+    @Test
     fun aPreSubmissionPollCannotEraseAStreamBinding() = withModel { model ->
         val a = model.status.value!!.copy(channel = "A")
         model.status.value = a
         refresh(model, answer(true))
-        val track = TrackItem(
-            entry = Entry("key", "id", "Song", 0L, "", false, streamUrl = ""),
-            title = "Song", artist = "Artist", album = "Album", albumKey = "", hue = 0, seed = 0L,
-            externalStreamSource = "test", externalSaveUrl = "https://example.org/song",
-        )
+        val track = streamTrack()
         val running = job("new-job", "http-acquire", "transferring")
         acquireReply = running
         model.saveStreamingTrackToLibrary(track)

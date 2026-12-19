@@ -251,8 +251,8 @@ private fun RoundAlbumAction(
 @Composable
 private fun MusicAlbumRow(album: LibraryTile, onOpen: () -> Unit, onLongClick: () -> Unit) {
     val (state, _) = tileStateLabel(album)
-    // Saved or streaming albums say how ripe they are; locked, unavailable and part-saved ones keep their state.
-    val keepsState = state != "Saved on device" && state != "Streams over swarm"
+    // One state per row: the pear, except for a locked or unavailable album, which says so instead.
+    val keepsState = state == "Subscriber pass needed" || state == "Unavailable"
     val ripeness = if (keepsState) null else albumRipeness(album)
     val subLine = listOfNotNull(
         album.artist.takeIf { it.isNotBlank() },

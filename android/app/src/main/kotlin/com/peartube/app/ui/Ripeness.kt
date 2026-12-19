@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
+import com.peartube.app.isSaved
 
 /**
  * How ripe a title is: how many whole copies the swarm has to play from (design B · Ripeness).
@@ -67,9 +68,8 @@ sealed interface Ripeness {
     }
 }
 
-/** A whole copy is on this phone: stored, or fully cached (the engine's fullCache rule). */
-private fun isHere(entry: Entry): Boolean =
-    entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size)
+/** On this phone: the library's one rule, saved on device. A cached copy can be evicted, so it is not here. */
+private fun isHere(entry: Entry): Boolean = isSaved(entry)
 
 /** The ripeness of one title from its swarm fields. */
 fun ripenessOf(entry: Entry): Ripeness {

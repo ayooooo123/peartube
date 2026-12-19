@@ -45,8 +45,9 @@ class RipenessTest {
     @Test fun aWholeCopyHereBeforeTheSwarmSettlesIsHereChecking() {
         val line = "Here · checking | On this phone. Still checking who else has a copy."
         assertEquals(line, of(song(local = true)))
-        assertEquals("a fully cached copy is here too", line, of(song(cached = 100)))
-        assertEquals("a part cached copy is not", "Checking | Still checking who has a copy.", of(song(cached = 99)))
+        // A cache can be evicted: only a saved copy is here.
+        assertEquals("a fully cached copy is not here", "Checking | Still checking who has a copy.", of(song(cached = 100)))
+        assertEquals("a part cached copy is not here", "Checking | Still checking who has a copy.", of(song(cached = 99)))
     }
 
     @Test fun theOnlySettledCopyHereIsTheLastPear() {

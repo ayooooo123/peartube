@@ -27,6 +27,7 @@ import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -126,6 +127,35 @@ class MusicRoomTest {
         assertFalse("an explicit Artists link leaves the saved view", model.listenSavedOnly.value)
         rule.waitForIdle()
         assertTrue("the link shows the artist", exists(hasText("Artist A")))
+    }
+
+    @Test fun everyPhoneStateSurfaceAgreesOnWhatIsOnThisPhone() {
+        fun state(key: String, title: String, album: String, local: Boolean, cached: Long) =
+            song(key, title, album = album, local = local).copy(cachedBytes = cached)
+        val model = start {
+            it.entries.value = listOf(
+                state("a-1", "Saved Song", "Album A", local = true, cached = 1_000_000L),
+                state("b-1", "Cached Song", "Album B", local = false, cached = 1_000_000L),
+                state("c-1", "Partial Song", "Album C", local = false, cached = 500_000L),
+                state("d-1", "Remote Song", "Album D", local = false, cached = 0L),
+            )
+            it.openMusicLibrary(ListenTab.Albums)
+        }
+        val here = hasContentDescription("On this phone. Still checking who else has a copy.")
+        fun count(m: SemanticsMatcher) = rule.onAllNodes(m, useUnmergedTree = true).fetchSemanticsNodes().size
+        assertEquals("only the saved album is here", 1, count(here))
+        assertEquals("the three others are still checking", 3, count(hasContentDescription("Still checking who has a copy.")))
+        assertFalse("an album row shows one state, the pear", exists(hasText("saved", substring = true)))
+
+        model.openMusicLibrary(ListenTab.Tracks)
+        rule.waitForIdle()
+        assertEquals("only the saved song is here", 1, count(here))
+        assertEquals("the unsaved songs stream", 3, count(hasText("Streams over swarm", substring = true)))
+
+        press(hasText("On this phone"))
+        assertTrue("On this phone counts the one saved song", exists(hasText("1 song on this phone", substring = true)))
+        assertTrue("it lists the saved song", exists(hasText("Saved Song", substring = true)))
+        assertFalse("a cached song is not on this phone", exists(hasText("Cached Song", substring = true)))
     }
 
     @Test fun onThisPhoneListsOnlyTheSongsOnThePhone() {

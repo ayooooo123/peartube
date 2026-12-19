@@ -38,6 +38,7 @@ import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.VaultStatus
+import com.peartube.app.WatchFilter
 import com.peartube.app.WatchProgress
 import com.peartube.app.player.PlayerHost
 import com.peartube.shared.CatalogShelf
@@ -388,6 +389,13 @@ class OldControlsReachTest {
             add(Reach("CinemaGridSort.Title", myList, Goal.Shows("A–Z")))
             add(Reach("CinemaGridSort.Year", myList, Goal.Shows("Year")))
             add(Reach("MyList.Saved", myList, Goal.Shows("Saved")))
+            // My list's state chips (design at-6) beside Saved.
+            add(Reach("MyList.OnPhone", myList, Goal.Shows("On this phone")))
+            add(Reach("MyList.Watched", myList, Goal.Shows("Watched")))
+            // Watch › Home › See all (design at-8) and its four orders.
+            for (sort in listOf("Recently added", "A to Z", "Year", "Not watched")) {
+                add(Reach("SeeAll.$sort", listOf(watch, Step.Press("See all")), Goal.Shows(sort)))
+            }
 
             // Listen › Tracks sort menu: the row reaches its Sort button, which opens the six orders.
             for (sort in listOf("LibraryOrder", "Title", "Artist", "Album", "Quality", "Size")) {
@@ -546,7 +554,11 @@ class OldControlsReachTest {
         noContent("embedded-clip-", EMBEDDED_WHY),
         shelf("watch-featured-hero", toWatchHome, "Movie 1"),
         shelf("keep-watching", toWatchHome, "Keep watching", "Movie 1", "Show 1"),
-        shelf("films-head", toWatchHome, "Movies & TV", "Movie 1", "Show 1"),
+        shelf("films-head", toWatchHome, "Movies", "Movie 1", "TV shows", "Show 1"),
+        shelf("watch-movies", toWatchHome, "Movies", "Movie 1"),
+        shelf("watch-series", toWatchHome, "TV shows", "Show 1"),
+        shelf("watch-genre-row-", toWatchHome, "Genre Movie 1") { fillShelves(it); fillGenre(it, busy = false) },
+        shelf("watch-genre-loading", toWatchHome, "Loading Action…") { fillShelves(it); fillGenre(it, busy = true) },
         shelf("clips-head", toWatchHome, "Clips", "Clip 1"),
         shelf("watch-recent-watches-tail", toWatchHome, "Watched 1"),
         shelf("watch-byw-", toWatchHome, "Because you watched Movie 1", "Similar Movie 1"),
@@ -613,6 +625,23 @@ class OldControlsReachTest {
         }
     }
 
+    /** Watch › Home under Movies with the Action chip on: one online genre title, or the grid still loading. */
+    private fun fillGenre(model: AppModel, busy: Boolean) {
+        fun AppModel.set(name: String, value: Any) {
+            @Suppress("UNCHECKED_CAST")
+            (javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this) as MutableStateFlow<Any>).value = value
+        }
+        model.watchFilter.value = WatchFilter.Movies
+        model.set("_watchCatalogGenre", "Action")
+        model.set("_watchCatalogGridBusy", busy)
+        if (!busy) {
+            model.set(
+                "_watchCatalogGridItems",
+                listOf(CatalogBrowseItem("tt0000051", "tt0000051", title = "Genre Movie 1", genres = listOf("Action"))),
+            )
+        }
+    }
+
     /** The shelf keys in the composables that drew the old Home, Listen › For You and WatchScreen. */
     private fun shelfKeys(): Set<String> {
         val ui = File("src/main/kotlin/com/peartube/app/ui")
@@ -635,20 +664,25 @@ class OldControlsReachTest {
     }
 
     private companion object {
-        /** The shelf keys of origin/main's Home, so a shelf this PR removed still needs a row. */
+        /** The shelf keys of origin/main's Home and WatchScreen, so a shelf this PR removed still needs a row. */
         val BASE_SHELF_KEYS = listOf(
             "home-editorial-stage", "home-scope-pills", "home-global-radio-hero", "home-fast-music-launch",
             "home-resume-music", "home-quick-grid", "home-cinema-seat-watch", "home-the-porch", "home-quick-picks",
             "home-listen-again", "home-artists", "home-albums", "home-modality-divider", "home-cinema-seat",
             "home-continue-watching", "home-cinema-spotlight", "home-videos", "home-recently-watched", "home-byw-",
             "home-shelf-", "home-discover-movies", "home-discover-series",
+            "saved-pill", "genre:", "watch-editorial-hero", "watch-empty-recent-watches", "watch-empty-byw-",
+            "watch-empty-shelf-", "watch-discover-loading", "watch-discover-movies", "watch-discover-series",
+            "watch-grid-row-", "embedded-clips-head", "embedded-clip-", "watch-featured-hero", "keep-watching",
+            "films-head", "clips-head", "watch-recent-watches-tail", "watch-byw-", "watch-shelf-",
+            "watch-discover-movies-tail", "watch-discover-series-tail",
         )
 
         /** Keys of the items inside a shelf's row, by the shelf that holds them; that shelf's row checks them. */
         val INNER_KEYS = mapOf(
             "rec-" to "home-listen-again", "lib-alb-" to "home-albums", "disc-alb-" to "home-albums",
             "listen-fav-" to "listen-followed-artists", "lrec-" to "listen-again", "lalb-" to "listen-albums-shelf",
-            "ldisc-" to "listen-suggested-albums-shelf",
+            "ldisc-" to "listen-suggested-albums-shelf", "watch-clip-" to "clips-head",
         )
 
         const val EMBEDDED_WHY = "drawn only by WatchScreen(embedded = true); main called WatchScreen once, not embedded " +

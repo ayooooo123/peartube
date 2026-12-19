@@ -16,7 +16,6 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.FavoriteArtistFileStore
 import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
-import com.peartube.app.LibraryCatalog
 import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
 import com.peartube.app.player.PlayerHost
@@ -469,8 +468,10 @@ class MusicRoomTest {
     }
 
     @Test fun jumpBackInFindsAnAlbumPlayedUnderItsAlternateKey() {
-        val catalog = LibraryCatalog.build(listOf(song("a-1", "Song 1")) + mergedAlbumB())
-        val played = SavedSongRecord(id = "r-1", title = "Song 3", artist = "Artist B", entryKey = "b-1")
-        assertEquals("Album B", jumpBackInAlbum(catalog, listOf(played))?.album)
+        start {
+            it.entries.value = listOf(song("a-1", "Song 1")) + mergedAlbumB()
+            it.recentSongs.value = listOf(SavedSongRecord(id = "r-1", title = "Song 3", artist = "Artist B", entryKey = "b-1"))
+        }
+        assertTrue("Jump Back In shows the merged album", exists(hasText("Artist B · 1 song")))
     }
 }

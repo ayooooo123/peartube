@@ -112,8 +112,8 @@ data class LibraryCatalog(
     val allTracks: List<TrackRow>,
 ) {
     /** The tile [key] names, whether it is the tile's key, a merged release's key or a copy's entry key. */
-    fun tileFor(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
-    fun albumFor(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
+    fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
+    fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
     /** The library artist with songs under [name], if any: the one membership rule for follows. */
     fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))

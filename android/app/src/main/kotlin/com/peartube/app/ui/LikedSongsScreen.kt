@@ -775,8 +775,8 @@ fun LikedSongsContent(
                         },
                         onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank() || song.entryKey.isNotBlank()) {
                             {
-                                val local = song.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumFor)
-                                    ?: song.entryKey.takeIf { it.isNotBlank() }?.let(catalog::albumFor)
+                                val local = song.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
+                                    ?: song.entryKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
                                 if (local != null) {
                                     onOpenAlbum(local.key)
                                 } else if (song.album.isNotBlank()) {

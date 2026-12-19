@@ -2511,8 +2511,8 @@ internal fun ThePorchSection(
  */
 internal fun jumpBackInAlbum(catalog: LibraryCatalog, recentSongs: List<SavedSongRecord>): LibraryTile? {
     for (song in recentSongs) {
-        if (song.albumKey.isNotBlank()) catalog.albumFor(song.albumKey)?.let { return it }
-        if (song.entryKey.isNotBlank()) catalog.albumFor(song.entryKey)?.let { return it }
+        if (song.albumKey.isNotBlank()) catalog.albumByKey(song.albumKey)?.let { return it }
+        if (song.entryKey.isNotBlank()) catalog.albumByKey(song.entryKey)?.let { return it }
     }
     return null
 }

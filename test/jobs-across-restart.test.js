@@ -218,7 +218,39 @@ for (const kind of kinds) {
   )
 }
 
-for (const mode of ['automatic', 'manual', 'shutdown']) {
+function blockStartupScan(node, storage) {
+  const staging = join(storage, 'staging')
+  mkdirSync(staging, { recursive: true })
+  writeFileSync(join(staging, 'startup.flac'), Buffer.alloc(32))
+  const gate = Promise.withResolvers()
+  const put = node.put.bind(node)
+  let scanning = false
+  node.put = async (...args) => {
+    scanning = true
+    await gate.promise
+    return put(...args)
+  }
+  return {
+    release: gate.resolve,
+    started: () => until(() => scanning, 'the startup scan holds the folder')
+  }
+}
+
+async function completingSoulseek(kind, calls) {
+  const { Soulseek } = await stallingSoulseek().loadAddon()
+  class Client extends Soulseek {
+    async download(_user, filename, dest, onProgress) {
+      calls.push(filename)
+      const { size } = kind.payload.files.find((f) => f.filename === filename)
+      writeFileSync(dest, Buffer.alloc(size, size))
+      onProgress?.({ phase: 'completed', bytes: size, total: size })
+      return { size }
+    }
+  }
+  return kind.options({ loadAddon: async () => ({ Soulseek: Client }) })
+}
+
+for (const mode of ['automatic', 'manual', 'settings', 'shutdown']) {
   test(`Soulseek: long startup scan, ${mode} retry`, async (t) => {
     const shutdown = mode === 'shutdown'
     const kind = kinds.find((k) => k.name === 'soulseek')
@@ -229,32 +261,12 @@ for (const mode of ['automatic', 'manual', 'shutdown']) {
       state.jobs.find((j) => j.id === jobId).status = 'failed'
       writeFileSync(file, JSON.stringify(state))
     }
-    const staging = join(options.storage, 'staging')
-    mkdirSync(staging, { recursive: true })
-    writeFileSync(join(staging, 'startup.flac'), Buffer.alloc(32))
-    const gate = Promise.withResolvers()
-    const put = node.put.bind(node)
-    let scanning = false
-    node.put = async (...args) => {
-      scanning = true
-      await gate.promise
-      return put(...args)
-    }
+    const scan = blockStartupScan(node, options.storage)
     const calls = []
-    const { Soulseek } = await stallingSoulseek().loadAddon()
-    class Client extends Soulseek {
-      async download(_user, filename, dest, onProgress) {
-        calls.push(filename)
-        const { size } = kind.payload.files.find((f) => f.filename === filename)
-        writeFileSync(dest, Buffer.alloc(size, size))
-        onProgress?.({ phase: 'completed', bytes: size, total: size })
-        return { size }
-      }
-    }
     let host
     const opening = createMirrorHost({
       ...options,
-      ...kind.options({ loadAddon: async () => ({ Soulseek: Client }) }),
+      ...(await completingSoulseek(kind, calls)),
       mirrorChannel: false,
       importWaitMs: 1,
       onstarting: (h) => {
@@ -262,18 +274,19 @@ for (const mode of ['automatic', 'manual', 'shutdown']) {
       }
     })
     try {
-      await until(() => scanning, 'the startup scan holds the folder')
+      await scan.started()
       assert.ok(host && listed(host, jobId), 'the queued job is visible before the scan finishes')
       if (mode === 'manual') {
         assert.equal(listed(host, jobId).status, 'failed')
         assert.equal(host.retryProviderJob(jobId).status, 'queued')
         host.retryProviderJob(jobId)
       }
+      if (mode === 'settings') host.configure({ slskPass: 'changed' })
       host.wakeProviderJobs()
       await sleep(150)
       assert.deepEqual(calls, [], 'startup outlasts the import timeout without starting a transfer')
       if (shutdown) await host.close()
-      gate.resolve()
+      scan.release()
       await opening
       if (shutdown) {
         assert.deepEqual(calls, [], 'closing during startup prevents a later resume')
@@ -289,10 +302,125 @@ for (const mode of ['automatic', 'manual', 'shutdown']) {
         )
       }
     } finally {
-      gate.resolve()
+      scan.release()
       await (await opening).close()
     }
   })
+}
+
+for (const kind of kinds) {
+  const modes = kind.name === 'soundcloud' ? ['finish', 'cancel', 'restart'] : ['finish']
+  for (const mode of modes) {
+    test(`${kind.name}: new save during startup scan, ${mode}`, { timeout: 15_000 }, async () => {
+      const storage = mkdtempSync(join(tmpdir(), 'pt-new-save-'))
+      const node = await createNode({ storage, bootstrap: [] })
+      const scan = blockStartupScan(node, storage)
+      const calls = []
+      const provider =
+        kind.name === 'soulseek'
+          ? await completingSoulseek(kind, calls)
+          : kind.options({
+              download: (url, dir) => {
+                calls.push(url)
+                return fileDownload(url, dir)
+              }
+            })
+      const options = {
+        node,
+        storage,
+        ...provider,
+        mirrorChannel: false,
+        pollIntervalMs: 0,
+        importWaitMs: 1
+      }
+      let host
+      let second
+      const opening = createMirrorHost({
+        ...options,
+        onstarting: (h) => {
+          host = h
+        }
+      })
+      try {
+        await scan.started()
+        assert.ok(host, 'the engine takes requests before the scan finishes')
+        const payload = { ...kind.payload, wait: true }
+        if (kind.name === 'soundcloud') {
+          const admitted = await host.mirrorProvider(kind.name, kind.payload)
+          assert.equal(admitted.queued, true)
+          assert.equal(admitted.job.status, 'queued')
+          payload.jobId = admitted.job.jobId
+        }
+        let outcome
+        const waiting = host.mirrorProvider(kind.name, payload).then(
+          (value) => {
+            outcome = { value }
+          },
+          (error) => {
+            outcome = { error }
+          }
+        )
+        const job = await until(
+          () => host.listProviderJobs([kind.name])[0],
+          'admitted job is visible'
+        )
+        const { jobId } = job
+        await sleep(150)
+        assert.deepEqual(
+          calls,
+          [],
+          'no transfer during a scan longer than the ordinary import timeout'
+        )
+        assert.equal(outcome, undefined, 'wait has not returned a queued job as a completed save')
+        const file = join(storage, `${kind.name}-jobs.json`)
+        const persisted = () =>
+          JSON.parse(readFileSync(file)).jobs.find((j) => (j.jobId || j.id) === jobId)
+        assert.equal(persisted()?.status, 'queued')
+        if (mode === 'cancel') {
+          assert.equal(host.cancelProviderJob(jobId).status, 'cancelled')
+          await waiting
+          assert.ok(outcome.error, 'Cancel settles the waiting caller without a scan')
+          assert.equal(persisted(), undefined)
+        } else if (mode === 'restart') {
+          await host.close()
+          await waiting
+          assert.ok(outcome.error, 'close settles the waiting caller without a scan')
+          assert.equal(persisted()?.status, 'queued')
+        }
+        scan.release()
+        await opening
+        if (mode === 'finish') {
+          await waiting
+          assert.ifError(outcome.error)
+          assert.equal(outcome.value.jobId, jobId)
+          assert.equal(listed(host, jobId).status, 'done')
+        } else {
+          await host.close()
+          second = await createMirrorHost(options)
+          if (mode === 'cancel') {
+            assert.equal(listed(second, jobId), null)
+            assert.deepEqual(calls, [])
+            return
+          }
+          await until(
+            () => listed(second, jobId)?.status === 'done',
+            'the next host finishes the save'
+          )
+        }
+        assert.equal(
+          calls.length,
+          (kind.payload.tracks || kind.payload.files).length,
+          'one dispatch per track'
+        )
+      } finally {
+        scan.release()
+        await (await opening).close()
+        await second?.close()
+        await node.close()
+        rmSync(storage, { recursive: true, force: true })
+      }
+    })
+  }
 }
 
 async function serveJobs(t, state) {

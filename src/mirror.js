@@ -292,7 +292,25 @@ export async function createMirrorHost({
     logger.error('mirror watch ledger load failed:', err?.message || err)
   }
   let closed = null // The close promise, set before the first plugin stops.
-  let startupScansDone = false
+  // Admit jobs immediately, but hold their transfers until the startup scans release the folder.
+  // Cancel and shutdown must settle wait:true without waiting for a blocked scan.
+  let startupWaiters = new Set()
+  function waitForStartup(controller) {
+    if (!startupWaiters) return
+    if (closed || controller.aborted) throw Object.assign(new Error('Cancelled'), { status: 502 })
+    const { promise, resolve, reject } = Promise.withResolvers()
+    const ready = () => {
+      controller.onabort = null
+      resolve()
+    }
+    controller.onabort = () => {
+      startupWaiters.delete(ready)
+      controller.onabort = null
+      reject(Object.assign(new Error('Cancelled'), { status: 502 }))
+    }
+    startupWaiters.add(ready)
+    return promise
+  }
   let stopCaller = null // The plugin whose stop() the host is calling right now: the synchronous part of that call only.
   let othersStopped = null // What a close() call made in that part gets.
   const closeCallers = new Set() // The plugins that made such a call.
@@ -306,6 +324,7 @@ export async function createMirrorHost({
       node,
       storage,
       acquirer,
+      waitForStartup: startupWaiters ? waitForStartup : null,
       async has({ id = null, sha256 = null } = {}) {
         if (acquirer) {
           const active = acquirer
@@ -1700,11 +1719,10 @@ export async function createMirrorHost({
       if (replicateEnabled) run('p2p-replicate').catch(() => {})
     }
     if (nextSlskUser !== undefined || nextSlskPass !== undefined || nextSlskServer !== undefined) {
-      soulseekPlugin.configure({
-        slskUser: nextSlskUser,
-        slskPass: nextSlskPass,
-        slskServer: nextSlskServer
-      })
+      soulseekPlugin.configure(
+        { slskUser: nextSlskUser, slskPass: nextSlskPass, slskServer: nextSlskServer },
+        ctxFor('soulseek')
+      )
     }
     onchange?.()
   }
@@ -2091,13 +2109,13 @@ export async function createMirrorHost({
     },
     retryProviderJob(jobId) {
       for (const [name, p] of plugins) {
-        const j = p.retryJob?.(jobId, ctxFor(name), { defer: !startupScansDone })
+        const j = p.retryJob?.(jobId, ctxFor(name))
         if (j) return j
       }
       return null
     },
     wakeProviderJobs() {
-      if (!startupScansDone || closed) return 0
+      if (startupWaiters || closed) return 0
       let count = 0
       for (const [name, p] of plugins) {
         count += Number(p.wakeJobs?.(ctxFor(name))) || 0
@@ -2141,7 +2159,8 @@ export async function createMirrorHost({
   }
   // A resumed download can finish before the initial scan releases the folder. Don't spend its
   // ordinary import timeout waiting for startup; the queued jobs were already visible above.
-  startupScansDone = true
+  for (const ready of startupWaiters) ready()
+  startupWaiters = null
   if (!closed) for (const [name, p] of plugins) p.resumePersisted?.(ctxFor(name))
   if (configuredFeeds.length && !closed) {
     run('feed-mirror').catch(() => {})

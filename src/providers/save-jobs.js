@@ -278,15 +278,19 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
       if (retry) return retry
     }
     const saved = add(job, request)
-    const result = chain.then(run).then((outcome) => {
+    const dispatch = () => {
+      const transfer = chain.then(run)
+      chain = transfer.catch(() => {})
+      return transfer
+    }
+    const ready = ctx?.waitForStartup?.(job.controller)
+    const result = (ready ? ready.then(dispatch) : dispatch()).then((outcome) => {
       if (file && written === null) throw uncertain(job.jobId)
       return outcome
     })
     running.set(job.jobId, result)
-    const settled = () => {
-      running.delete(job.jobId)
-    }
-    chain = result.then(settled, settled)
+    const settled = () => running.delete(job.jobId)
+    result.then(settled, settled)
     if (wait === true) return result
     if (!saved) throw uncertain(job.jobId)
     return { queued: true, job: publicJob(job) }
@@ -345,7 +349,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   async function stop() {
     abortAll()
     try {
-      await chain
+      await Promise.allSettled(running.values())
     } finally {
       if (file && writers.get(file) === writer) writers.delete(file)
     }

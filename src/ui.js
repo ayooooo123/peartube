@@ -4919,8 +4919,7 @@ function canResumeMusic () {
   if (!savedMusicView()) return true
   if (!current || npState === 'error') return false
   if (npState === 'done') return queue.every(song => song.savedOnly)
-  const held = heldSong(current.key)
-  return Boolean(held && (current.savedOnly || (held.key === current.key && held.streamUrl === current.streamUrl)))
+  return Boolean(heldSong(current.key))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -7654,11 +7653,17 @@ let playedSince = false // sound has come out since this queue was last saved: a
 const albumName = title => String(title || '').split(' · ').pop()
 // Pausing the current audio never starts a file, even if refresh evicted a later song.
 const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
-function currentSongKey () {
+// The unfiltered row can name the original even after playback switched to
+// its held copy. Only keys folded into that same catalog row can match.
+function matchesCurrentSong (key) {
   const song = queue[queueIndex]
-  return song?.savedOnly ? heldSong(song.key)?.key ?? song.key : song?.key
+  if (!song) return false
+  if (song.key === key) return true
+  if (!song.savedOnly && !savedMusicView()) return false
+  const resolved = heldSong(song.key)
+  return Boolean(resolved && heldSong(key) === resolved)
 }
-const isCurrent = e => npState !== 'done' && currentSongKey() === e.key && canToggleMusic()
+const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -7782,17 +7787,17 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
-function resolveQueuedSong (i) {
+function resolveQueuedSong (i, resumeSaved = false) {
   const song = queue[i]
-  if (!song?.savedOnly) return song
+  if (!song?.savedOnly && !resumeSaved) return song
   const current = heldSong(song.key)
   if (!current) return null
   if (current.key === song.key && current.streamUrl === song.streamUrl) return song
   queueRevision++
   return (queue[i] = { ...current, savedOnly: true })
 }
-function playAt (i, announce, offset = 0) {
-  const e = resolveQueuedSong(i)
+function playAt (i, announce, offset = 0, resumeSaved = false) {
+  const e = resolveQueuedSong(i, resumeSaved)
   if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
@@ -7823,10 +7828,10 @@ function musicToggle () {
       if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
     }
     return toast('No songs in this queue are still saved here.')
-  } else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
+  } else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt, savedMusicView())
   else if (a.paused) {
     const previous = queue[queueIndex]
-    const current = resolveQueuedSong(queueIndex)
+    const current = resolveQueuedSong(queueIndex, savedMusicView())
     if (!current) return toast('This song is no longer saved here.')
     if (current !== previous) return playAt(queueIndex, '', musicPosition())
     closePlayer()
@@ -8121,9 +8126,8 @@ function paintTime () {
 function paintRows () {
   const cur = queue[queueIndex]
   const playing = Boolean(cur && audioEl && !audioEl.paused)
-  const currentKey = currentSongKey()
   for (const row of document.querySelectorAll('[data-track]')) {
-    const now = row.dataset.track === currentKey
+    const now = matchesCurrentSong(row.dataset.track)
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
     if (btn) {

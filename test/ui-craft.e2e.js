@@ -301,6 +301,12 @@ for (const action of [
   'replacement missing',
   'replacement distinct',
   'replacement stale seek',
+  'replacement leave row',
+  'replacement leave album',
+  'replacement leave transport',
+  'replacement enter row',
+  'replacement enter album',
+  'replacement enter transport',
   'into saved row',
   'into saved album',
   'out of saved row',
@@ -356,7 +362,9 @@ for (const action of [
         await waitFor(`document.querySelector('#albums .album-open')`, 'album')
         const transition = action.includes('saved ')
         const replay = action.startsWith('replay ')
-        if (action !== 'regular' && !action.startsWith('into saved'))
+        const enter = action.startsWith('replacement enter')
+        const leave = action.startsWith('replacement leave')
+        if (action !== 'regular' && !action.startsWith('into saved') && !enter)
           await evaluate(`$('listenSaved').click()`)
         await evaluate(`document.querySelector('#albums .album-open').click()`)
         await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
@@ -423,11 +431,31 @@ for (const action of [
           results[2].cachedBytes = 0
           await evaluate('refresh()')
           await waitFor('S.entries[2].cachedBytes === 0', 'Coda evicted')
+          const displayed = leave ? 'Coda' : 'copy'
+          if (enter || leave) {
+            await evaluate(`location.hash = '#listen'`)
+            await waitFor(
+              `tab === 'listen' && document.querySelector('#albums .album-open')`,
+              'Listen after eviction'
+            )
+            await evaluate(
+              `$('listenSaved').click(); document.querySelector('#albums .album-open').click()`
+            )
+            await waitFor(
+              `tab === 'album' && document.querySelector('#detailBody [data-track="${displayed}"] .track-play')`,
+              'visible copy'
+            )
+            assert.equal(await evaluate('savedMusicView()'), enter)
+          }
           const missing = action === 'replacement missing'
           const distinct = action === 'replacement distinct'
           const stale = action === 'replacement stale seek'
           const click =
             {
+              'replacement leave row': `document.querySelector('#detailBody [data-track="Coda"] .track-play').click()`,
+              'replacement enter row': `document.querySelector('#detailBody [data-track="copy"] .track-play').click()`,
+              'replacement leave album': `document.querySelector('#detailBody [data-album]').click()`,
+              'replacement enter album': `document.querySelector('#detailBody [data-album]').click()`,
               'replacement row': `document.querySelector('#detailBody [data-track="copy"] .track-play').click()`,
               'replacement album': `document.querySelector('#detailBody [data-album]').click()`,
               'replacement distinct': `document.querySelector('#detailBody [data-track="Beacon"] .track-play').click()`,
@@ -444,6 +472,16 @@ for (const action of [
           assert.equal(await evaluate('queue[queueIndex].key'), expected)
           assert.equal(await evaluate('audioEl.paused'), missing)
           assert.equal(await evaluate('audioEl.currentTime >= 77'), !distinct && !stale)
+          if (enter || leave) {
+            await waitFor(
+              `document.querySelector('#detailBody [data-track="${displayed}"].now .track-play[aria-label="Pause Coda"]')`,
+              'current logical track'
+            )
+            await evaluate(
+              `document.querySelector('#detailBody [data-track="${displayed}"] .track-play').click()`
+            )
+            assert.equal(await evaluate('audioEl.paused'), true)
+          }
           if (!distinct)
             assert.deepEqual(await evaluate('queue.map(e => e.key)'), [
               'Dawn',

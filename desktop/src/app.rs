@@ -228,6 +228,9 @@ pub struct PendingLocalMigration {
     pub account_key: String,
     pub inviter_name: String,
     pub local_item_count: usize,
+    /// Dropped once the user has answered and the account switch is done (or cancelled): the invite link that paired
+    /// keeps its `LINKS` turn until then.
+    pub done: futures_channel::oneshot::Sender<()>,
 }
 
 pub enum Screen {
@@ -3531,9 +3534,9 @@ impl PearTube {
         let turn = peartube::worker::LINKS.join();
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
         cx.spawn(async move |this, cx| {
-            let _turn = turn.await;
+            let turn = turn.await;
             if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
-                let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(trimmed, cx));
+                let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(trimmed, Some(turn), cx));
                 return;
             }
             if let Some(target) = unwrap_peartube_add(&trimmed).or_else(|| is_web_url(&trimmed).then_some(trimmed.clone()))
@@ -6603,6 +6606,9 @@ impl PearTube {
     }
 
     pub fn submit_pair_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pair_busy || self.pending_local_migration.is_some() {
+            return;
+        }
         let raw = self.pair_code_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
             self.pair_error = Some("Paste the peartube://pair/… link or PT-… short invite code.".into());
@@ -6610,79 +6616,84 @@ impl PearTube {
             return;
         }
         self.pair_code_input.update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.start_pair_join_with_code(raw, cx);
+        self.start_pair_join_with_code(raw, None, cx);
     }
 
-    fn start_pair_join_with_code(&mut self, raw: String, cx: &mut Context<Self>) {
-        if self.pair_busy {
+    fn start_pair_join_with_code(
+        &mut self,
+        raw: String,
+        turn: Option<peartube::worker::LinkTurn>,
+        cx: &mut Context<Self>,
+    ) {
+        // A link may arrive during a manual operation. Wait without consuming the link.
+        if self.pair_busy || self.pending_local_migration.is_some() {
+            let (ready, wait) = futures_channel::oneshot::channel();
+            let mut ready = Some(ready);
+            let observer = cx.observe_self(move |this, _| {
+                if !this.pair_busy && this.pending_local_migration.is_none()
+                    && let Some(ready) = ready.take()
+                {
+                    let _ = ready.send(());
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                if wait.await.is_err() {
+                    return;
+                }
+                drop(observer);
+                let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(raw, turn, cx));
+            })
+            .detach();
             return;
         }
-        let needs_bootstrap_node = self.status.is_none();
-        let boot_settings = self.settings.clone();
+        let boot_settings = self.status.is_none().then(|| self.settings.clone());
         self.pair_busy = true;
         self.pair_error = None;
         cx.notify();
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let w = match worker().await {
-                Ok(w) => w,
-                Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
+            peartube::worker::join_pair_invite(
+                turn,
+                raw,
+                dev_name,
+                async move |params| {
+                    let w = worker().await?;
+                    if let Some(settings) = boot_settings {
+                        w.start(&settings).await?;
+                    }
+                    w.pair_join(params).await
+                },
+                |result| {
+                    this.update(cx, |this, cx| {
                         this.pair_busy = false;
-                        this.pair_error = Some(err.into());
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            if needs_bootstrap_node
-                && let Err(err) = w.start(&boot_settings).await
-            {
-                let _ = this.update(cx, |this, cx| {
-                    this.pair_busy = false;
-                    this.pair_error = Some(err.into());
-                    cx.notify();
-                });
-                return;
-            }
-            let join_res = w
-                .pair_join(json!({
-                    "uri": raw,
-                    "deviceName": dev_name,
-                    "applyNow": false,
-                }))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.pair_busy = false;
-                match join_res {
-                    Ok(res) if res.paired && (!res.master_seed.is_empty() || !res.mnemonic.is_empty()) => {
-                        this.pair_error = None;
-                        this.begin_account_link(
-                            res.master_seed,
-                            res.mnemonic,
-                            res.channel_key,
-                            res.account_key,
-                            res.inviter_name,
-                            cx,
-                        );
-                    }
-                    Ok(_) => {
-                        this.pair_error = Some("Pairing did not return account credentials.".into());
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        this.pair_error = Some(err.into());
-                        cx.notify();
-                    }
-                }
-            });
+                        match result {
+                            Ok(res) => Some(this.begin_account_link(
+                                res.master_seed,
+                                res.mnemonic,
+                                res.channel_key,
+                                res.account_key,
+                                res.inviter_name,
+                                cx,
+                            )),
+                            Err(err) => {
+                                this.pair_error = Some(err.into());
+                                cx.notify();
+                                None
+                            }
+                        }
+                    })
+                    .ok()
+                    .flatten()
+                },
+            )
+            .await;
         })
         .detach();
     }
 
     pub fn submit_recovery_phrase_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pair_busy {
+        if self.pair_busy || self.pending_local_migration.is_some() {
             return;
         }
         let raw = self.recovery_phrase_input.read(cx).value().trim().to_string();
@@ -6707,7 +6718,15 @@ impl PearTube {
                         this.recovery_phrase_input
                             .update(cx, |inp, cx| inp.set_value("", window, cx));
                         this.pair_error = None;
-                        this.begin_account_link(String::new(), s.mnemonic, String::new(), String::new(), String::new(), cx);
+                        this.begin_account_link(
+                            String::new(),
+                            s.mnemonic,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            cx,
+                        )
+                        .detach();
                     }
                     Ok(_) => {
                         this.pair_error = Some("Recovery phrase must be 12 or 24 English words.".into());
@@ -6744,7 +6763,7 @@ impl PearTube {
         account_key: String,
         inviter_name: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<()> {
         let current_channel = self
             .status
             .as_ref()
@@ -6754,6 +6773,7 @@ impl PearTube {
         let local_count = if same_channel { 0 } else { self.local_published_count() };
 
         if local_count > 0 {
+            let (done, answered) = futures_channel::oneshot::channel();
             self.pending_local_migration = Some(PendingLocalMigration {
                 master_seed,
                 mnemonic,
@@ -6761,9 +6781,12 @@ impl PearTube {
                 account_key,
                 inviter_name,
                 local_item_count: local_count,
+                done,
             });
             cx.notify();
-            return;
+            return cx.spawn(async move |_, _| {
+                let _ = answered.await;
+            });
         }
         // 0 local published items: silently retire empty local channel and merge local data into Account Sync.
         self.complete_account_link(
@@ -6775,14 +6798,15 @@ impl PearTube {
             true,
             false,
             cx,
-        );
+        )
     }
 
     pub fn resolve_local_migration(&mut self, import_local: bool, cx: &mut Context<Self>) {
         let Some(mig) = self.pending_local_migration.take() else {
             return;
         };
-        self.complete_account_link(
+        let done = mig.done;
+        let linking = self.complete_account_link(
             mig.master_seed,
             mig.mnemonic,
             mig.channel_key,
@@ -6792,6 +6816,11 @@ impl PearTube {
             import_local,
             cx,
         );
+        cx.spawn(async move |_, _| {
+            linking.await;
+            drop(done);
+        })
+        .detach();
     }
 
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
@@ -6813,7 +6842,7 @@ impl PearTube {
         merge_local_data: bool,
         keep_local_channel: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<()> {
         self.pair_busy = true;
         self.pair_error = None;
         self.settings_link_open = false;
@@ -6851,7 +6880,7 @@ impl PearTube {
             self.pair_busy = false;
             self.pair_error = Some(err.into());
             cx.notify();
-            return;
+            return Task::ready(());
         }
         self.settings = next_settings.clone();
         self.status = None;
@@ -7033,7 +7062,6 @@ impl PearTube {
                 }
             }
         })
-        .detach();
     }
 
     pub fn push_account_put(&self, logical_key: String, value: Value, cx: &mut Context<Self>) {

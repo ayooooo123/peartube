@@ -1850,6 +1850,29 @@ pub struct LinkTurn {
 /// before its turn) counts it out.
 struct Held(&'static LinkQueue);
 
+/// The pairing task owns the link's turn through startup, approval and the account
+/// switch. A manually entered code has no turn. Every error releases it too.
+pub async fn join_pair_invite<T: Future<Output = ()>>(
+    _turn: Option<LinkTurn>,
+    uri: String,
+    device_name: String,
+    request: impl AsyncFnOnce(Value) -> Result<PairJoinResult, String>,
+    finish: impl FnOnce(Result<PairJoinResult, String>) -> Option<T>,
+) {
+    let result = request(json!({ "uri": uri, "deviceName": device_name, "applyNow": false }))
+        .await
+        .and_then(|res| {
+            if res.paired && (!res.master_seed.is_empty() || !res.mnemonic.is_empty()) {
+                Ok(res)
+            } else {
+                Err("Pairing did not return account credentials.".into())
+            }
+        });
+    if let Some(switch) = finish(result) {
+        switch.await;
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.held.fetch_sub(1, Ordering::SeqCst);
@@ -2488,6 +2511,66 @@ mod tests {
             }
         }
         assert_eq!(failures, Vec::<String>::new(), "the start comes first, links finish in order, the newest shows, busy until the last link is done");
+    }
+
+    #[test]
+    fn pair_invites_wait_for_approval_and_account_switch_or_error() {
+        use futures_util::task::LocalSpawnExt;
+        use std::{cell::RefCell, rc::Rc};
+
+        static QUEUE: LinkQueue = LinkQueue::new();
+        for approved in [true, false] {
+            let mut pool = futures_executor::LocalPool::new();
+            let spawner = pool.spawner();
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let approval = Rc::new(Gate::new());
+            let switched = Rc::new(Gate::new());
+            let open = |uri: &'static str| {
+                let turn = QUEUE.join();
+                let (calls, approval, switched) = (calls.clone(), approval.clone(), switched.clone());
+                let tasks = spawner.clone();
+                spawner.spawn_local(async move {
+                    let turn = turn.await;
+                    tasks.spawn_local(join_pair_invite(
+                        Some(turn),
+                        uri.into(),
+                        "Mac".into(),
+                        async move |params| {
+                            assert_eq!(params["applyNow"], false);
+                            calls.borrow_mut().push(params["uri"].as_str().unwrap().to_owned());
+                            approval.opened().await;
+                            if !approved {
+                                return Err("denied".into());
+                            }
+                            Ok(PairJoinResult { paired: true, mnemonic: "test".into(), ..Default::default() })
+                        },
+                        move |result| match result {
+                            Ok(_) => Some(async move { switched.opened().await }),
+                            Err(err) => {
+                                assert_eq!(err, "denied");
+                                None
+                            }
+                        },
+                    )).expect("spawn pairing");
+                }).expect("open invite");
+            };
+
+            open("peartube://pair/a");
+            pool.run_until_stalled();
+            open("peartube://pair/b");
+            pool.run_until_stalled();
+            assert_eq!(*calls.borrow(), ["peartube://pair/a"], "A is awaiting approval");
+            assert!(QUEUE.busy());
+            approval.open();
+            pool.run_until_stalled();
+            if approved {
+                assert_eq!(*calls.borrow(), ["peartube://pair/a"], "A is switching accounts");
+                switched.open();
+                pool.run_until_stalled();
+            }
+            assert_eq!(*calls.borrow(), ["peartube://pair/a", "peartube://pair/b"]);
+            assert!(!QUEUE.busy());
+        }
     }
 
     #[test]

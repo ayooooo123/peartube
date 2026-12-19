@@ -165,8 +165,8 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
-      - name: Run G3 desktop state-file loader unit tests
-        run: cargo test --manifest-path desktop/Cargo.toml --lib state_file
+      - name: Run G3 desktop state-file loader and Liked Songs unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml --lib -- state_file liked_songs
 
   desktop:
     needs: [changes, desktop-build]

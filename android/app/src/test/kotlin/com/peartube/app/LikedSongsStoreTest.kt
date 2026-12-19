@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -146,5 +147,36 @@ class LikedSongsStoreTest {
         assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
         assertEquals(50L, next[0].favoritedAtMs)
         assertEquals(listOf(song.id), next[0].songs.map { it.id })
+    }
+
+    /** The song id rule every client shares, read from the checkout's spec/song-id-vectors.json. */
+    private fun songIdVectors(): JSONObject {
+        var dir: File? = File(System.getProperty("user.dir")).absoluteFile
+        while (dir != null && !File(dir, "spec/song-id-vectors.json").isFile) dir = dir.parentFile
+        return JSONObject(File(dir ?: error("spec/song-id-vectors.json not found"), "spec/song-id-vectors.json").readText())
+    }
+
+    @Test
+    fun songIdsMatchTheSharedVectors() {
+        val ids = songIdVectors().getJSONArray("ids")
+        for (i in 0 until ids.length()) {
+            val v = ids.getJSONObject(i)
+            assertEquals(
+                v.getString("case"),
+                v.getString("id"),
+                canonicalSongId(v.getString("title"), v.getString("artist"), v.getString("entryKey"), v.getString("videoId")),
+            )
+        }
+    }
+
+    @Test
+    fun likesStoredUnderAnOlderIdRuleMoveToTheCurrentId() {
+        val migrations = songIdVectors().getJSONArray("migrations")
+        for (i in 0 until migrations.length()) {
+            val m = migrations.getJSONObject(i)
+            val items = JSONArray().put(m.getJSONObject("stored"))
+            val decoded = SongCollectionReducer.decode(JSONObject().put("items", items).toString())
+            assertEquals(m.getString("case"), listOf(m.getString("id")), decoded.map { it.id })
+        }
     }
 }

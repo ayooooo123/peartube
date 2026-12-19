@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { fold, likedSongId, songId, stripFeat } from './song-id.js'
 
 const ASSET_VER = (() => {
   try {
@@ -2863,20 +2864,12 @@ function buildTiles () {
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
 }
+// fold, stripFeat and the song id rule every client shares (src/song-id.js, spec/song-id-vectors.json).
+${[fold, stripFeat, songId, likedSongId].map(String).join('\n')}
 // An album is its artist and its name, not its release id: a peer that tagged by release group and another that
 // tagged by release announce the same album under two ids, and both land here as one tile. A track held twice is one
 // row, playing the copy saved here (or the larger one). The album's name is what most of its tracks' titles say, so
 // one badly tagged track ("Untitled album") neither renames the album nor splits it off.
-// Case, width and punctuation fold away; so do the accents of Latin and Greek letters. A mark stays where its
-// script uses it as a letter: Cyrillic й and ё, and the marks of Indic, Arabic and other scripts. Turkish has two
-// i's; both fold to i, and a Greek final sigma folds to σ.
-const ACCENT_BASE = /[A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF\\u2C60-\\u2C7F\\uA720-\\uA7FF\\u0370-\\u03FF\\u1F00-\\u1FFF]/
-const fold = s => String(s || '').toLowerCase().normalize('NFKD')
-  .replace(/(.)[\\u0300-\\u036F]+/gu, (all, base) => ACCENT_BASE.test(base) ? base : all)
-  .replace(/ı/g, 'i')
-  .replace(/ς/g, 'σ')
-  .replace(/[^\\p{L}\\p{N}\\p{M}]+/gu, ' ')
-  .trim()
 function mergeAlbums (tiles) {
   const groups = new Map()
   for (const t of [...tiles.values()]) {
@@ -3124,11 +3117,13 @@ function loadLiked () {
     if (!Array.isArray(raw)) return
     for (const item of raw) {
       if (!item || typeof item.id !== 'string' || !item.id) continue
-      if (item.id.startsWith('song:')) {
-        const id = songSigId(item.artist, item.title)
-        if (id) likedMap.set(id, { ...item, id })
-        else { likedMap.set(item.id, item); legacyLiked.add(item.id) }
-      } else likedMap.set(item.id, item)
+      // A like saved under an older id rule moves to the current id. An old artist-less like with no keys waits
+      // for the library to list its song (migrateLegacyLiked).
+      const id = likedSongId(item)
+      if (item.id.startsWith('song:') && id.startsWith('title:')) {
+        likedMap.set(item.id, item)
+        legacyLiked.add(item.id)
+      } else likedMap.set(id, { ...item, id })
     }
   } catch (err) { /* ignore storage errors */ }
 }
@@ -3188,22 +3183,10 @@ async function syncLikedWithAccount () {
     likedSyncing = false
   }
 }
-function stripFeat (s) {
-  return String(s || '')
-    .replace(/\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]/gi, '')
-    .replace(/\\s+(?:feat\\.?|ft\\.?|featuring)\\b.+$/i, '')
-    .trim()
-}
-// The apps' song id: sig:<artist>|<title without featured credits>, so a heart matches on every device.
-function songSigId (artist, title) {
-  const a = fold(artist)
-  const t = fold(stripFeat(title))
-  return a && t ? 'sig:' + a + '|' + t : ''
-}
 function canonicalSongId (e, t) {
   if (!e) return ''
-  const rawArtist = (e.music && e.music.artist) || (t && t.artist) || ''
-  return songSigId(rawArtist, trackName(e)) || 'key:' + String(e.key || '')
+  const artist = (e.music && e.music.artist) || (t && t.artist) || ''
+  return songId({ title: trackName(e), artist, entryKey: e.key })
 }
 function isLiked (e, t) {
   const id = canonicalSongId(e, t)

@@ -88,34 +88,23 @@ pub fn strip_feat_credits(title: &str) -> String {
 
 /// Canonical cross-source song identity so starring a streamed track stays starred
 /// once a local or swarm copy enters the library, and vice versa.
-pub fn canonical_song_id(title: &str, artist: &str, album: &str) -> String {
+pub fn canonical_song_id(title: &str, artist: &str) -> String {
+    canonical_song_id_with_fallback(title, artist, "", "")
+}
+
+/// The song id every client gives a song (spec/song-id-vectors.json): `sig:<artist>|<title>`
+/// when both fold to text (the album never counts), else `vid:<video id>`, else
+/// `key:<entry key>`, else `title:<title>`, else empty.
+pub fn canonical_song_id_with_fallback(
+    title: &str,
+    artist: &str,
+    entry_key: &str,
+    external_video_id: &str,
+) -> String {
     let norm_title = fold(&strip_feat_credits(title));
     let norm_artist = fold(artist);
     if !norm_artist.is_empty() && !norm_title.is_empty() {
         return format!("sig:{norm_artist}|{norm_title}");
-    }
-    let norm_album = fold(album);
-    if !norm_album.is_empty() && !norm_title.is_empty() {
-        return format!("sig:{norm_album}|{norm_title}");
-    }
-    if !norm_title.is_empty() {
-        return format!("title:{norm_title}");
-    }
-    String::new()
-}
-
-/// Canonical song ID with fallback to `external_video_id` or `entry_key` when
-/// title/artist metadata is absent.
-pub fn canonical_song_id_with_fallback(
-    title: &str,
-    artist: &str,
-    album: &str,
-    entry_key: &str,
-    external_video_id: &str,
-) -> String {
-    let primary = canonical_song_id(title, artist, album);
-    if !primary.is_empty() {
-        return primary;
     }
     let vid = external_video_id.trim();
     if !vid.is_empty() {
@@ -124,6 +113,9 @@ pub fn canonical_song_id_with_fallback(
     let key = entry_key.trim();
     if !key.is_empty() {
         return format!("key:{key}");
+    }
+    if !norm_title.is_empty() {
+        return format!("title:{norm_title}");
     }
     String::new()
 }
@@ -187,7 +179,6 @@ impl SavedSongRecord {
         let id = canonical_song_id_with_fallback(
             &row.track_name,
             &row.artist,
-            &row.album_title,
             &row.entry.key,
             "",
         );
@@ -215,7 +206,6 @@ impl SavedSongRecord {
         let id = canonical_song_id_with_fallback(
             &song.title,
             &song.artist,
-            &song.album,
             &format!("discover-song:{}", song.id),
             &song.id,
         );
@@ -246,7 +236,7 @@ impl SavedSongRecord {
         let target_id = if !self.id.is_empty() {
             self.id.clone()
         } else {
-            canonical_song_id(&self.title, &self.artist, &self.album)
+            canonical_song_id(&self.title, &self.artist)
         };
         let mut candidates: Vec<&TrackRow> = catalog
             .tracks
@@ -254,7 +244,7 @@ impl SavedSongRecord {
             .filter(|row| {
                 (!self.entry_key.is_empty() && row.entry.key == self.entry_key)
                     || (!target_id.is_empty()
-                        && canonical_song_id(&row.track_name, &row.artist, &row.album_title) == target_id)
+                        && canonical_song_id(&row.track_name, &row.artist) == target_id)
             })
             .collect();
         if candidates.is_empty() {
@@ -307,14 +297,15 @@ fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
     item.title = item.title.trim().to_string();
     item.artist = item.artist.trim().to_string();
     item.album = item.album.trim().to_string();
-    if item.id.trim().is_empty() {
-        item.id = canonical_song_id_with_fallback(
-            &item.title,
-            &item.artist,
-            &item.album,
-            &item.entry_key,
-            &item.external_video_id,
-        );
+    // A record saved under an older id rule takes the current id of its fields.
+    let id = canonical_song_id_with_fallback(
+        &item.title,
+        &item.artist,
+        &item.entry_key,
+        &item.external_video_id,
+    );
+    if !id.is_empty() {
+        item.id = id;
     }
     if item.id.is_empty() || item.title.is_empty() {
         return None;
@@ -497,12 +488,41 @@ mod tests {
     }
 
     #[test]
+    fn song_ids_match_the_shared_vectors() {
+        let vectors: Value = serde_json::from_str(include_str!("../../spec/song-id-vectors.json")).unwrap();
+        for row in vectors["ids"].as_array().unwrap() {
+            let s = |k: &str| row[k].as_str().unwrap();
+            let id = canonical_song_id_with_fallback(s("title"), s("artist"), s("entryKey"), s("videoId"));
+            assert_eq!(id, s("id"), "{}", s("case"));
+        }
+    }
+
+    #[test]
+    fn likes_stored_under_an_older_id_rule_move_to_the_current_id() {
+        let vectors: Value = serde_json::from_str(include_str!("../../spec/song-id-vectors.json")).unwrap();
+        for row in vectors["migrations"].as_array().unwrap() {
+            let s = |k: &str| row["stored"][k].as_str().unwrap().to_string();
+            let stored = SavedSongRecord {
+                id: s("id"),
+                title: s("title"),
+                artist: s("artist"),
+                album: s("album"),
+                entry_key: s("entryKey"),
+                external_video_id: s("externalVideoId"),
+                ..SavedSongRecord::default()
+            };
+            let id = normalize_record(stored).map(|r| r.id);
+            assert_eq!(id.as_deref(), row["id"].as_str(), "{}", row["case"]);
+        }
+    }
+
+    #[test]
     fn canonical_song_id_matches_across_feat_variants() {
-        let base = canonical_song_id("Midnight City", "M83", "Hurry Up, We're Dreaming");
-        let paren = canonical_song_id("Midnight City (feat. Big Black Delta)", "M83", "");
-        let bracket = canonical_song_id("Midnight City [ft. Big Black Delta]", "m83", "Single");
-        let trailing = canonical_song_id("Midnight City feat. Big Black Delta", "M83", "");
-        let featuring = canonical_song_id("Midnight City (Featuring Someone)", "M83", "");
+        let base = canonical_song_id("Midnight City", "M83");
+        let paren = canonical_song_id("Midnight City (feat. Big Black Delta)", "M83");
+        let bracket = canonical_song_id("Midnight City [ft. Big Black Delta]", "m83");
+        let trailing = canonical_song_id("Midnight City feat. Big Black Delta", "M83");
+        let featuring = canonical_song_id("Midnight City (Featuring Someone)", "M83");
 
         assert_eq!(base, "sig:m83|midnight city");
         assert_eq!(base, paren);
@@ -547,7 +567,7 @@ mod tests {
         };
 
         let saved = SavedSongRecord {
-            id: canonical_song_id("Nude", "Radiohead", "In Rainbows"),
+            id: canonical_song_id("Nude", "Radiohead"),
             title: "Nude".to_string(),
             artist: "Radiohead".to_string(),
             album: "In Rainbows".to_string(),

@@ -2847,8 +2847,8 @@ impl PearTube {
 
     // ---- Liked Songs & Signal-Weave Scrubber helpers ----
 
-    pub fn is_liked(&self, title: &str, artist: &str, album: &str) -> bool {
-        let id = canonical_song_id(title, artist, album);
+    pub fn is_liked(&self, title: &str, artist: &str, _album: &str) -> bool {
+        let id = canonical_song_id(title, artist);
         !id.is_empty() && self.liked_songs.iter().any(|r| r.id == id)
     }
 

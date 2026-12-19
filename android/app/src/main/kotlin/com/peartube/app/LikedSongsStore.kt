@@ -175,7 +175,8 @@ data class SavedSongRecord(
             val entryKey = json.optString("entryKey").trim()
             val videoId = json.optString("externalVideoId").trim()
             val rawId = json.optString("id").trim()
-            val id = rawId.ifBlank { canonicalSongId(title, artist, entryKey, videoId) }
+            // A record saved under an older id rule takes the current id of its fields (spec/song-id-vectors.json).
+            val id = canonicalSongId(title, artist, entryKey, videoId).ifEmpty { rawId }
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
             val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }

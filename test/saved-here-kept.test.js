@@ -22,7 +22,10 @@ function helpers() {
 
 const GB = 1e9
 const file = (over) => ({ size: 10 * GB, local: false, cachedBytes: 0, ...over })
-const tile = (...entries) => ({ items: entries.map((e) => ({ e })) })
+const tile = (...entries) => ({ items: entries.map((e) => ({ e, alts: [] })) })
+// An album row: the copy that plays and the other copies of the same track merged into it.
+const track = (e, ...alts) => ({ items: [{ e, alts }] })
+const filesOf = (tiles) => tiles.flatMap((t) => t.items.flatMap((i) => [i.e, ...i.alts]))
 
 // Each kind as the relay reports it: the status totals plus the entries /v1/entries lists for it.
 const KINDS = {
@@ -56,6 +59,16 @@ const KINDS = {
     tiles: [tile(file({ local: true, pinned: true, cachedBytes: 10 * GB }))],
     unlisted: 0
   },
+  'album track: another copy partly cached, the one that plays not': {
+    status: { cachedBytes: 3 * GB },
+    tiles: [track(file({ size: 20 * GB }), file({ size: 5 * GB, cachedBytes: 3 * GB }))],
+    unlisted: 0
+  },
+  'album track: the copy that plays cached, another copy not': {
+    status: { cachedBytes: 10 * GB },
+    tiles: [track(file({ cachedBytes: 10 * GB }), file({ size: 20 * GB }))],
+    unlisted: 0
+  },
   'orphan core': { status: { cachedBytes: 7 * GB }, tiles: [tile(file())], unlisted: 7 * GB },
   'dead space': {
     status: { cachedBytes: 12 * GB },
@@ -67,14 +80,14 @@ const KINDS = {
 function listedByFilter({ heldHere }, tiles) {
   let bytes = 0
   for (const t of tiles.filter(heldHere))
-    for (const i of t.items) bytes += Math.min(i.e.cachedBytes, i.e.size)
+    for (const e of filesOf([t])) bytes += Math.min(e.cachedBytes, e.size)
   return bytes
 }
 
 for (const [kind, c] of Object.entries(KINDS)) {
   test('Saved here and Kept agree: ' + kind, () => {
     const h = helpers()
-    const entries = c.tiles.flatMap((t) => t.items.map((i) => i.e))
+    const entries = filesOf(c.tiles)
     const kept = h.keptBytes(c.status, entries)
     const total =
       (c.status.blobBytes || 0) + (c.status.pinnedBytes || 0) + (c.status.cachedBytes || 0)
@@ -96,10 +109,7 @@ test('Saved here and Kept agree over a library holding every kind at once', () =
   const status = { blobBytes: 0, pinnedBytes: 0, cachedBytes: 0 }
   for (const c of Object.values(KINDS))
     for (const k of Object.keys(status)) status[k] += c.status[k] || 0
-  const kept = h.keptBytes(
-    status,
-    tiles.flatMap((t) => t.items.map((i) => i.e))
-  )
+  const kept = h.keptBytes(status, filesOf(tiles))
   assert.equal(kept.unlisted, 9 * GB)
   assert.equal(listedByFilter(h, tiles) + kept.unlisted, kept.total)
 })

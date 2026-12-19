@@ -2822,11 +2822,13 @@ function renderJobs () {
 const saved = e => e.local || e.cachedBytes >= e.size
 // What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk.
 const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0)
-// "Saved here" keeps every title with any of its bytes on this relay: a series with one saved episode and a film still
-// downloading both stay, each tile saying how much of it is here. Kept adds up those same bytes, so the filter lists
+// A row holds its own file and the other copies merged into it (an album track saved from two releases).
+const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
+// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
+// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
 // everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
 // named apart instead of hiding inside it.
-const heldHere = t => t.items.some(i => heldBytes(i.e) > 0)
+const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
   const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
   let listed = 0

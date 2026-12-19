@@ -1016,10 +1016,15 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       activeStats.span === '4 samples' || /^Last \d+ s$/.test(activeStats.span),
       'Speed caption reflects real sample count/span: ' + activeStats.span
     )
-    // The scripted 512 MB of cache backs no title in this library, so Kept names it apart from the titles it counts.
-    assert.match(
+    // Kept is the node's own files plus the scripted 512 MB of cache. That cache backs no title in this library, so
+    // Kept names it apart from the titles it counts.
+    const ownBytes = node.status().blobBytes
+    assert.ok(ownBytes > 0, 'the node owns the ingested tracks and episodes')
+    assert.equal(
       activeStats.kept,
-      /^Kept .+ · cache 512\.0 MB of 4\.0 GB · 512\.0 MB in no title$/,
+      'Kept ' +
+        ((ownBytes + 512_000_000) / 1e6).toFixed(1) +
+        ' MB · cache 512.0 MB of 4.0 GB · 512.0 MB in no title',
       'Kept line: total, cache against its cap, bytes in no title'
     )
     assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')

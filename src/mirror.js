@@ -1051,13 +1051,21 @@ export async function createMirrorHost({
     const openWin = async (start, speculative = false) => {
       if (start >= endBlock) return null
       const end = Math.min(endBlock, start + winBlocks)
-      const have = await countLocal(core, start, end - start)
-      const missing = end - start - have
+      let missing
       while (!replicaStopped()) {
-        const delay = missing && replicateBytesPerMs ? replicatePaceAt - Date.now() : 0
-        if (!viewersBusy() && delay <= 0) break
+        // Playback can evict the idle session or fill the range while the worker waits.
+        if (core.closing || core.closed) core = await node.blobCore(slice.blobs)
+        missing = end - start - (await countLocal(core, start, end - start))
+        if (core.closing || core.closed) continue
+        if (!viewersBusy() && (!missing || !replicateBytesPerMs || replicatePaceAt <= Date.now()))
+          break
         if (speculative) return null
-        await new Promise((resolve) => setTimeout(resolve, delay > 0 ? Math.min(delay, 250) : 250))
+        do {
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        } while (
+          !replicaStopped() &&
+          (viewersBusy() || (missing && replicateBytesPerMs && replicatePaceAt > Date.now()))
+        )
       }
       if (replicaStopped()) return null
       const blockMs = replicateBytesPerMs ? avgBlock / replicateBytesPerMs : 0
@@ -1077,7 +1085,8 @@ export async function createMirrorHost({
       }
       activeReplicaRanges.add(handle.range)
       handle.range.done().then(
-        () => {
+        (completed) => {
+          handle.cancelled = completed === false
           handle.done = true
         },
         (err) => {
@@ -1092,7 +1101,11 @@ export async function createMirrorHost({
       activeReplicaRanges.delete(h.range)
       h.range.destroy()
       // Refund only this window's untransferred blocks, never another worker's newer charge.
-      if (h.until > Date.now() && h.until === replicatePaceAt && (!h.done || h.err)) {
+      if (
+        h.until > Date.now() &&
+        h.until === replicatePaceAt &&
+        (!h.done || h.cancelled || h.err)
+      ) {
         const left = h.end - h.start - (await countLocal(core, h.start, h.end - h.start))
         if (h.until === replicatePaceAt) replicatePaceAt -= Math.min(left, h.missing) * h.blockMs
       }
@@ -1356,7 +1369,9 @@ export async function createMirrorHost({
             },
             lookUp
           )
-          const afterHave = await countLocal(core, s.blockOffset, s.blockLength)
+          const afterHave = res.ok
+            ? s.blockLength
+            : await countLocal(core, s.blockOffset, s.blockLength)
           let afterBytes = 0
           if (afterHave >= s.blockLength) afterBytes = s.size
           else if (afterHave > 0) {

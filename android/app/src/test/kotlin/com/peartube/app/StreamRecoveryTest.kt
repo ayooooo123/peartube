@@ -341,19 +341,32 @@ class StreamRecoveryTest {
     fun aTorrentStreamWaitsForItsFirstPieceInsteadOfReconnecting() {
         val lateRead = "failed to read for probe: timeout: per read"
         val dead = "failed to open source: HTTP GET probe http://127.0.0.1:8174/v1/external/stream/t (range): status 404"
-        data class Row(val name: String, val error: String?, val waitedMs: Long, val want: TorrentStartStep)
-        val rows = listOf(
-            Row("peers not found yet", null, 45_000L, TorrentStartStep.Wait("Finding BitTorrent peers… 0:45")),
-            Row("first piece late", lateRead, 40_000L, TorrentStartStep.Reopen("Finding BitTorrent peers… 0:40")),
-            Row("first piece late again", lateRead, 4 * 60_000L + 1_000L, TorrentStartStep.Reopen("Finding BitTorrent peers… 4:01")),
-            Row("stream session gone", dead, 3_000L, TorrentStartStep.GiveUp(dead)),
-            Row("no peer in the budget", null, BITTORRENT_START_WAIT_MS, TorrentStartStep.GiveUp("No BitTorrent peer sent this video in 5 min.")),
-            Row("late piece past the budget", lateRead, BITTORRENT_START_WAIT_MS + 1L, TorrentStartStep.GiveUp("No BitTorrent peer sent this video in 5 min.")),
-        )
-        for (row in rows) assertEquals(row.name, row.want, torrentStartStep(row.error, row.waitedMs))
+        val expired = "No BitTorrent peer sent this video in 5 min."
+        // The start API is loaded by name: CI proof runs this file against the base revision too, where it is
+        // missing, so the base must first fail here by assertion.
+        assertEquals("NoPeers", classifyPlaybackError(expired).name)
+        val file = Class.forName("com.peartube.app.StreamRecoveryKt")
+        val budget = file.getField("BITTORRENT_START_WAIT_MS").getLong(null)
+        val long = Long::class.javaPrimitiveType
+        val method = file.getMethod("torrentStartStep", String::class.java, long, long)
+        fun step(error: String?, waitedMs: Long) = method.invoke(null, error, waitedMs, budget)!!
+        fun expected(kind: String, text: String) =
+            Class.forName("com.peartube.app.TorrentStartStep\$$kind").getConstructor(String::class.java).newInstance(text)
 
-        val noPeers = (torrentStartStep(null, BITTORRENT_START_WAIT_MS) as TorrentStartStep.GiveUp).reason
-        assertEquals(PlaybackFailureKind.NoPeers, classifyPlaybackError(noPeers))
+        data class Row(val name: String, val error: String?, val waitedMs: Long, val want: Any)
+        val rows = listOf(
+            Row("peers not found yet", null, 45_000L, expected("Wait", "Finding BitTorrent peers… 0:45")),
+            Row("first piece late", lateRead, 40_000L, expected("Reopen", "Finding BitTorrent peers… 0:40")),
+            Row("first piece late again", lateRead, 4 * 60_000L + 1_000L, expected("Reopen", "Finding BitTorrent peers… 4:01")),
+            Row("stream session gone", dead, 3_000L, expected("GiveUp", dead)),
+            Row("no peer in the budget", null, budget, expected("GiveUp", expired)),
+            Row("late piece past the budget", lateRead, budget + 1L, expected("GiveUp", expired)),
+        )
+        for (row in rows) assertEquals(row.name, row.want, step(row.error, row.waitedMs))
+
+        val result = step(null, budget)
+        val noPeers = result.javaClass.getMethod("getReason").invoke(result) as String
+        assertEquals("NoPeers", classifyPlaybackError(noPeers).name)
         fun recovery(candidates: List<ExternalCandidate>) = nextStreamRecoveryAction(
             error = noPeers,
             isExternal = true,

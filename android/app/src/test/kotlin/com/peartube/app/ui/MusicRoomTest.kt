@@ -32,6 +32,9 @@ import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.SourceSpec
 import com.peartube.app.TrackMenuTarget
+import com.peartube.app.YtmArtistPage
+import com.peartube.app.YtmArtistSummary
+import com.peartube.app.YtmSearchResult
 import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
@@ -265,6 +268,53 @@ class MusicRoomTest {
         rule.waitForIdle()
         press(hasText("Artist A"))
         assertEquals(Screen.ExternalArtistDetail("artist-y", "Artist A", ""), model.screen.value)
+    }
+
+    @Test fun recoveredArtistPageUnfollowsTheStoredFallbackOnly() {
+        val name = "Fixture Artist"
+        val fallback = "itunes:artist:$name"
+        val recovered = "UCRecovered"
+        val other = "UCOther"
+        val model = start {
+            it.favoriteArtists.value = listOf(FavoriteArtistRecord(browseId = other, name = name))
+        }
+        // Exercise the real resolver with cached results for offline fallback and recovery.
+        @Suppress("UNCHECKED_CAST")
+        fun <T> cache(field: String) = ExternalDiscoveryApi::class.java.getDeclaredField(field)
+            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, T>>
+        val searches = cache<YtmSearchResult>("ytmSearchCache")
+        val pages = cache<YtmArtistPage>("ytmArtistCache")
+        val query = "ytm:${name.lowercase()}"
+        val now = System.currentTimeMillis()
+        val previousSearch = searches.put(query, now to YtmSearchResult(name))
+        val previousFallback = pages.put(fallback, now to YtmArtistPage(fallback, name, "Fallback page"))
+        val previousPage = pages.put(recovered, now to YtmArtistPage(recovered, name, "Recovered page"))
+        try {
+            model.openExternalArtist(fallback, name)
+            rule.waitUntil(5_000) { exists(hasText("Fallback page")) }
+            press(hasContentDescription("Follow artist"))
+            val file = File(activity.filesDir, "favorite-artists.json")
+            awaitSave(file) { FavoriteArtistReducer.decode(it).size == 2 }
+            val store = FavoriteArtistFileStore(file)
+            model.popScreen()
+            model.favoriteArtists.value = store.load()
+            assertEquals(listOf(fallback, other), model.favoriteArtists.value.map { it.browseId })
+            searches[query] = now to YtmSearchResult(name, artists = listOf(YtmArtistSummary(recovered, name)))
+            model.pushScreen(Screen.LikedSongs)
+            rule.waitForIdle()
+            press(hasText(name))
+            rule.waitUntil(5_000) { exists(hasText("Recovered page")) }
+            assertTrue("the recovered page still offers Unfollow for the stored fallback",
+                exists(hasContentDescription("Unfollow artist")))
+            press(hasContentDescription("Unfollow artist"))
+            assertEquals(listOf(other), model.favoriteArtists.value.map { it.browseId })
+            awaitSave(file) { FavoriteArtistReducer.decode(it).singleOrNull()?.browseId == other }
+            assertEquals("only the independent namesake survives", listOf(other), store.load().map { it.browseId })
+        } finally {
+            if (previousSearch == null) searches.remove(query) else searches[query] = previousSearch
+            if (previousFallback == null) pages.remove(fallback) else pages[fallback] = previousFallback
+            if (previousPage == null) pages.remove(recovered) else pages[recovered] = previousPage
+        }
     }
 
     @Test fun libraryFollowCanBeRemovedAfterItsLastSongDisappears() {

@@ -1737,7 +1737,7 @@ class AppModel(private val app: Application) {
                 }
                 if (fullSongs.isNotEmpty()) {
                     updateFavoriteArtistDiscography(
-                        browseId = page.browseId,
+                        browseId = record.browseId.ifBlank { page.browseId },
                         name = page.name.ifBlank { cleanName },
                         songs = fullSongs,
                         artUrl = page.artUrl.ifBlank { artUrl },

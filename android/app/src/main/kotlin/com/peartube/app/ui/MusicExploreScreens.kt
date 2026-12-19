@@ -207,7 +207,7 @@ fun ExternalArtistDetailScreen(
                 }
                 loadingDiscography = false
                 model.updateFavoriteArtistDiscography(
-                    browseId = loaded.browseId,
+                    browseId = browseId.ifBlank { loaded.browseId },
                     name = resolvedName,
                     songs = allSongs,
                     artUrl = loaded.artUrl.ifBlank { initialArtUrl },
@@ -218,10 +218,12 @@ fun ExternalArtistDetailScreen(
     }
 
     val resolvedBrowseId = page?.browseId?.ifBlank { browseId } ?: browseId
+    // Recovery may resolve an iTunes fallback to YouTube Music. Only content changes provider.
+    val followBrowseId = browseId.ifBlank { resolvedBrowseId }
     val displayName = page?.name?.ifBlank { initialName } ?: initialName.ifBlank { "Artist" }
     val heroArt = page?.artUrl?.ifBlank { initialArtUrl } ?: initialArtUrl
-    val isFavorited = remember(favoriteArtists, resolvedBrowseId, displayName) {
-        FavoriteArtistReducer.isFavorited(favoriteArtists, resolvedBrowseId, displayName, FollowSource.External)
+    val isFavorited = remember(favoriteArtists, followBrowseId, displayName) {
+        FavoriteArtistReducer.isFavorited(favoriteArtists, followBrowseId, displayName, FollowSource.External)
     }
     val seed = remember(displayName) { sleeveHash(fold(displayName)) }
     val hue = remember(seed) { (((seed % 360L).toInt()) + 360) % 360 }
@@ -378,7 +380,7 @@ fun ExternalArtistDetailScreen(
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     model.toggleFavoriteArtist(
                                         source = FollowSource.External,
-                                        browseId = resolvedBrowseId,
+                                        browseId = followBrowseId,
                                         name = displayName,
                                         artUrl = heroArt,
                                         subscribers = page?.monthlyListeners.orEmpty(),

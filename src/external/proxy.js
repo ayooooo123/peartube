@@ -1,6 +1,7 @@
 // Ephemeral Range-capable HTTP, embedded BitTorrent, and NNTP/yEnc stream proxy.
 // Keeps upstream debrid tokens and raw URLs private from players while supporting full HTTP
 // Range, HEAD, CORS, and clean upstream teardown on client disconnect.
+import { PEER_SOURCE_HEADER } from '../acquire-http.js'
 import { createHlsTsSession } from '../hls-ts.js'
 import { buildInternalStreamUrl, openLoopbackTorrentRequest } from './embedded-torrent.js'
 import { sanitizeProxyHeaders } from './http-client.js'
@@ -208,7 +209,8 @@ function forwardLoopbackUpstream(upstream, contentType, req, res, cors) {
     res.end(JSON.stringify({ error: `Torrent upstream answered HTTP ${code}` }))
     return
   }
-  const outHeaders = { ...cors, 'accept-ranges': 'bytes' }
+  // A relay saving this stream reads the header and waits for peers instead of calling a quiet stretch a stall.
+  const outHeaders = { ...cors, 'accept-ranges': 'bytes', [PEER_SOURCE_HEADER]: 'bittorrent' }
   for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
     if (upstream.headers[h] !== undefined) outHeaders[h] = upstream.headers[h]
   }
@@ -276,6 +278,7 @@ async function serveTorrentReadRange({ resolved, torrent, contentType, req, res,
   const status = req.headers.range ? 206 : 200
   const hdrs = {
     ...cors,
+    [PEER_SOURCE_HEADER]: 'bittorrent',
     'content-type': contentType,
     'accept-ranges': 'bytes',
     'content-length': String(range.end - range.start + 1),

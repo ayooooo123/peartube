@@ -67,7 +67,11 @@ internal fun moreDownloadRows(
             key = "job:${job.jobId}",
             title = job.title.ifBlank { job.id },
             fraction = fraction,
-            detail = if (fraction == null) job.statusLabel() else null,
+            // A BitTorrent save says it is finding peers, or how fast they send, under its bar.
+            detail = when {
+                fraction == null || job.isFindingPeers -> job.statusLabel()
+                else -> job.note
+            },
         )
     } + exports.map { (key, progress) ->
         val fraction = fractionOf(progress.bytes, progress.total)
@@ -194,7 +198,8 @@ private fun MoreDownloadRowView(row: MoreDownloadRow) {
                 Box(Modifier.fillMaxWidth().height(3.dp).clip(PillShape).background(Line)) {
                     Box(Modifier.fillMaxWidth(fraction).height(3.dp).background(Pearl))
                 }
-            } else if (row.detail != null) {
+            }
+            if (row.detail != null) {
                 Text(row.detail, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

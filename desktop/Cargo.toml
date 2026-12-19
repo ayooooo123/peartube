@@ -17,6 +17,10 @@ engine-rust = []
 # one fat LTO pass; desktop/bundle.sh generates a temporary overlay manifest in
 # target/static-manifest/ when PEARTUBE_NATIVE_STACK is set.
 engine-rust-static = ["engine-rust"]
+# The Pear OTA updater (worklet/updater.js) in a second bare-kit worklet, with either
+# engine. desktop/bundle.sh turns it on for builds with an upgrade link
+# (PEARTUBE_UPGRADE_LINK); a build without one has no updater.
+updater = ["dep:bare-kit"]
 
 [[bin]]
 name = "PearTube"

@@ -1705,7 +1705,7 @@ pub fn node_storage_dir() -> PathBuf {
 
 /// Where the engine folder lived before it moved out of Caches.
 fn legacy_node_storage_dir() -> PathBuf {
-    LEGACY_CACHE_DIR.join("node")
+    CACHE_DIR.join("node")
 }
 
 /// Every folder the desktop app kept in `Caches/<app>` that the user cannot get back from peers, in the order they
@@ -1729,7 +1729,7 @@ static STORAGE: LazyLock<Storage> = LazyLock::new(|| {
     }
     Storage {
         engine: pick_engine_dir(&old, &new),
-        cast: pick_dir(&LEGACY_CACHE_DIR.join("cast"), &DATA_DIR.join("cast")),
+        cast: pick_dir(&CACHE_DIR.join("cast"), &DATA_DIR.join("cast")),
     }
 });
 
@@ -2122,13 +2122,13 @@ pub fn has_linked_account_storage() -> bool {
 
 /// Where the app keeps its settings, the engine's unpacked assets and the engine
 /// folder: the same place the Dioxus app used, so an upgrade keeps them.
-/// PEARTUBE_STORAGE overrides this and LEGACY_CACHE_DIR.
+/// PEARTUBE_STORAGE overrides this and CACHE_DIR.
 pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir(dirs::data_dir()));
 
-/// `Caches/<app>`, where the engine, account and casting folders lived before they moved to DATA_DIR. macOS
-/// documents Caches as "cached data that can be regenerated as needed"; nothing the user cannot get back from
-/// peers belongs there.
-static LEGACY_CACHE_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir(dirs::cache_dir()));
+/// `Caches/<app>`: only what can be regenerated, such as the OTA updater's store (update.rs). The engine, account and
+/// casting folders lived here before they moved to DATA_DIR (`begin_library_move`); macOS documents Caches as "cached
+/// data that can be regenerated as needed".
+pub static CACHE_DIR: LazyLock<PathBuf> = LazyLock::new(|| app_dir(dirs::cache_dir()));
 
 /// `<platform folder>/<app dir name>`, or PEARTUBE_STORAGE when set.
 fn app_dir(platform: Option<PathBuf>) -> PathBuf {

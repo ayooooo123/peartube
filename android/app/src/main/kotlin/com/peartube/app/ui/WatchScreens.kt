@@ -92,6 +92,11 @@ import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaEpisodeMeta
 import com.peartube.app.CinemaTitleMeta
 import com.peartube.app.CreatorSuggestion
+import com.peartube.app.CreatorsFeedBundle
+import com.peartube.app.CreatorsFeedFilter
+import com.peartube.app.FollowedChannel
+import com.peartube.app.FollowsLoad
+import com.peartube.app.followsLoad
 import com.peartube.app.CreatorsShelfLogic
 import com.peartube.app.CreatorsVideoShelf
 import com.peartube.app.DiscoverCreator
@@ -160,12 +165,6 @@ fun WatchScreen(
     val settings by model.settings.collectAsState()
     val cinemaData by model.cinemaDiscoverData.collectAsState()
     val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
-    val discoverCreators by model.discoverCreators.collectAsState()
-    val discoverFeed by model.discoverFeed.collectAsState()
-    val discoverLoading by model.discoverLoading.collectAsState()
-    val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
-    val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
-    val featuredCreators by model.featuredCreators.collectAsState()
     val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
     val watchMovieShelves by model.watchMovieShelves.collectAsState()
     val watchSeriesShelves by model.watchSeriesShelves.collectAsState()
@@ -186,17 +185,9 @@ fun WatchScreen(
     val filter by model.watchFilter.collectAsState()
     val savedOnly by model.watchSavedOnly.collectAsState()
     val sourceKey by model.watchSourceKey.collectAsState()
-    var showFollowDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(filter, status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
         when (filter) {
-            WatchFilter.Creators -> {
-                model.loadDiscoverCreators(autoLoadFeed = true)
-                model.loadCreatorsShelves(force = false)
-                if (!settings.privateRouting) {
-                    model.loadFeaturedCreatorsIfNeeded()
-                }
-            }
             WatchFilter.All -> {
                 model.refreshHomeCatalogShelves(force = false)
                 model.refreshBecauseYouWatchedShelves(force = false)
@@ -228,7 +219,6 @@ fun WatchScreen(
             WatchFilter.All -> allVideos
             WatchFilter.Movies -> allVideos.filter { it.kind == LibraryKind.Movie }
             WatchFilter.Series -> allVideos.filter { it.kind == LibraryKind.Series }
-            WatchFilter.Creators -> emptyList()
             WatchFilter.Clips -> allVideos.filter { it.kind == LibraryKind.Clip }
         }
     }
@@ -272,7 +262,6 @@ fun WatchScreen(
                 WatchFilter.Movies -> entry.kind != "external_video" && entry.mediaType.equals("movie", ignoreCase = true)
                 WatchFilter.Series -> entry.kind != "external_video" && (entry.mediaType.equals("series", ignoreCase = true) || entry.season != null)
                 WatchFilter.Clips -> entry.kind == "external_video" || entry.mediaType.equals("clip", ignoreCase = true)
-                WatchFilter.Creators -> false
             }
         }.take(16)
     }
@@ -294,7 +283,7 @@ fun WatchScreen(
     }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
-        // Unboxed editorial text tabs: All · Movies · TV Shows · Creators · Clips · Saved
+        // Unboxed editorial text tabs: All · Movies · TV Shows · Clips · Saved
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
@@ -305,7 +294,6 @@ fun WatchScreen(
                 add(WatchFilter.All)
                 add(WatchFilter.Movies)
                 add(WatchFilter.Series)
-                add(WatchFilter.Creators)
                 if (clipCount > 0) add(WatchFilter.Clips)
             }
             items(pills, key = { it.name }) { kind ->
@@ -333,7 +321,7 @@ fun WatchScreen(
                     )
                 }
             }
-            if (catalog.videos.isNotEmpty() && filter != WatchFilter.Creators) {
+            if (catalog.videos.isNotEmpty()) {
                 item(key = "saved-pill") {
                     Column(
                         modifier = Modifier
@@ -359,33 +347,6 @@ fun WatchScreen(
                     }
                 }
             }
-        }
-
-        if (filter == WatchFilter.Creators) {
-            WatchCreatorsBrowser(
-                model = model,
-                creators = discoverCreators,
-                feedItems = discoverFeed.items,
-                loading = discoverLoading,
-                followBusy = discoverFollowBusy,
-                sourceFilter = discoverSourceFilter,
-                featured = if (settings.privateRouting) emptyList() else featuredCreators,
-                bottomPadding = bottomPadding,
-                onOpenFollowDialog = { showFollowDialog = true },
-            )
-            if (showFollowDialog) {
-                WatchFollowChannelDialog(
-                    busy = discoverFollowBusy,
-                    onDismiss = { showFollowDialog = false },
-                    onFollow = { input ->
-                        model.followDiscoverCreator(
-                            input = input,
-                            onFollowed = { showFollowDialog = false },
-                        )
-                    },
-                )
-            }
-            return
         }
 
         if (showGenreChips) {
@@ -544,7 +505,7 @@ fun WatchScreen(
                         Text(
                             when {
                                 savedOnly -> "Nothing here is saved on this device."
-                                catalog.albums.isNotEmpty() -> "No video yet. Your albums are in Listen."
+                                catalog.albums.isNotEmpty() -> "No video yet. Your albums are in Music."
                                 else -> "Nothing in your library yet."
                             },
                             color = Ink,
@@ -811,6 +772,264 @@ fun WatchScreen(
     }
 }
 
+/** What Creators › Feed shows under its filter ([CreatorsFeedFilter]); every section passes the same filter. */
+internal data class CreatorsFeedView(
+    val videoChannels: List<PorchPersonRow>,
+    val recommended: List<DiscoverItem>,
+    val shelves: List<CreatorsVideoShelf>,
+) {
+    /** Sections from the creator platforms (followed feeds and their shelves). */
+    val hasExternal: Boolean get() = recommended.isNotEmpty() || shelves.isNotEmpty()
+    /** Nothing is shown, so the Feed shows its empty state. */
+    val isEmpty: Boolean get() = videoChannels.isEmpty() && !hasExternal
+}
+
+/** [bundle] is already built with [filter]; followed PearTube channels (no topic) pass the same [CreatorsFeedFilter.shows]. */
+internal fun creatorsFeedView(videoChannels: List<PorchPersonRow>, bundle: CreatorsFeedBundle, filter: CreatorsFeedFilter) =
+    CreatorsFeedView(
+        videoChannels = if (filter.shows(CreatorsShelfLogic.PEARTUBE_SOURCE, topic = "")) videoChannels else emptyList(),
+        recommended = bundle.recommended,
+        shelves = bundle.shelves,
+    )
+
+/** Creators › Feed: new videos from followed channels, recommended channels and the Follow dialog. */
+@Composable
+fun CreatorsFeed(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    onOpenTitle: (String) -> Unit,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 24.dp,
+) {
+    val status by model.status.collectAsState()
+    val settings by model.settings.collectAsState()
+    val entries by model.entries.collectAsState()
+    val followed by model.followedChannels.collectAsState()
+    // Each followed channel with videos, featuring its latest video; its music shows on Music › Home.
+    val videoChannels = remember(catalog.tiles, entries, followed) {
+        buildPorchRows(catalog, entries, followed, PorchKind.Video)
+    }
+    val latestTiles = remember(catalog.tiles, entries, followed) { latestTilesByChannel(catalog, entries, followed) }
+    val discoverCreators by model.discoverCreators.collectAsState()
+    val discoverFeed by model.discoverFeed.collectAsState()
+    val discoverLoading by model.discoverLoading.collectAsState()
+    val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
+    val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
+    val featuredCreators by model.featuredCreators.collectAsState()
+    var showFollowDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
+        model.loadDiscoverCreators(autoLoadFeed = true)
+        model.loadCreatorsShelves(force = false)
+        if (!settings.privateRouting) {
+            model.loadFeaturedCreatorsIfNeeded()
+        }
+    }
+
+    Box(Modifier.fillMaxSize().padding(top = topPadding)) {
+        WatchCreatorsBrowser(
+            model = model,
+            creators = discoverCreators,
+            feedItems = discoverFeed.items,
+            loading = discoverLoading,
+            followBusy = discoverFollowBusy,
+            sourceFilter = discoverSourceFilter,
+            featured = if (settings.privateRouting) emptyList() else featuredCreators,
+            followed = followed,
+            openFollowed = { openFollowedChannel(model, it, latestTiles, onOpenTitle) },
+            videoChannels = videoChannels,
+            onOpenTitle = onOpenTitle,
+            bottomPadding = bottomPadding,
+            onOpenFollowDialog = { showFollowDialog = true },
+        )
+    }
+    if (showFollowDialog) {
+        WatchFollowChannelDialog(
+            busy = discoverFollowBusy,
+            onDismiss = { showFollowDialog = false },
+            onFollow = { input ->
+                model.followDiscoverCreator(
+                    input = input,
+                    onFollowed = { showFollowDialog = false },
+                )
+            },
+        )
+    }
+}
+
+/** Each followed native channel's latest item of any kind, keyed by native key. */
+internal fun latestTilesByChannel(
+    catalog: LibraryCatalog,
+    entries: List<Entry>,
+    followed: List<FollowedChannel>,
+): Map<String, LibraryTile> = buildPorchRows(catalog, entries, followed).associate { it.sourceKey to it.featuredTile }
+
+/**
+ * Opens a followed channel: a native channel's latest item (an album opens the album page, a video its title page);
+ * an external creator its channel page; a native channel with nothing synced yet says so.
+ */
+internal fun openFollowedChannel(
+    model: AppModel,
+    channel: FollowedChannel,
+    latestTiles: Map<String, LibraryTile>,
+    onOpenTitle: (String) -> Unit,
+) {
+    val tile = latestTiles[channel.nativeKey]
+    val creator = channel.creator
+    when {
+        tile?.kind == LibraryKind.Album -> model.pushScreen(Screen.AlbumDetail(tile.key))
+        tile != null -> onOpenTitle(tile.key)
+        channel.nativeKey.isEmpty() && creator != null -> model.openCreatorChannel(
+            url = creator.url,
+            source = creator.source,
+            name = creator.displayName,
+            creatorId = creator.id,
+        )
+        else -> model.notice.value = "Nothing from ${channel.name} has synced yet"
+    }
+}
+
+/** Creators › Following: every followed channel, native and external ([AppModel.followedChannels]); a tap opens it. */
+@Composable
+fun CreatorsFollowing(
+    model: AppModel,
+    catalog: LibraryCatalog,
+    onOpenTitle: (String) -> Unit,
+    topPadding: Dp = 0.dp,
+    bottomPadding: Dp = 24.dp,
+) {
+    val status by model.status.collectAsState()
+    val entries by model.entries.collectAsState()
+    val creators by model.followedChannels.collectAsState()
+    val latestTiles = remember(catalog.tiles, entries, creators) { latestTilesByChannel(catalog, entries, creators) }
+    val loaded by model.discoverCreatorsLoaded.collectAsState()
+    val loading by model.discoverCreatorsLoading.collectAsState()
+    val error by model.discoverError.collectAsState()
+    val load = followsLoad(loaded, loading, error, effectiveLoopbackApiUrl(status?.apiUrl) != null)
+    val followBusy by model.discoverFollowBusy.collectAsState()
+    var showFollowDialog by remember { mutableStateOf(false) }
+    val apiBase = effectiveLoopbackApiUrl(status?.apiUrl ?: model.loopbackApi.baseUrl())
+
+    LaunchedEffect(status?.apiUrl) { model.loadDiscoverCreators(autoLoadFeed = false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = topPadding + 6.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        item(key = "following-head") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = when {
+                        creators.isNotEmpty() -> "${creators.size} channels"
+                        load == FollowsLoad.Loaded -> "You follow no channels yet"
+                        load == FollowsLoad.Loading -> "Loading followed channels…"
+                        load == FollowsLoad.Offline -> "Followed channels load when PearTube is connected"
+                        else -> "Couldn't load followed channels"
+                    },
+                    color = Dim,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .clickable(enabled = !followBusy) { showFollowDialog = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
+                    Text("Follow", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        if (load != FollowsLoad.Loaded && creators.isNotEmpty()) {
+            item(key = "following-load") {
+                Text(
+                    text = when (load) {
+                        FollowsLoad.Loading -> "Loading channels you follow on other platforms…"
+                        FollowsLoad.Offline -> "Channels you follow on other platforms load when PearTube is connected"
+                        else -> "Couldn't load channels you follow on other platforms"
+                    },
+                    color = Dim,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                )
+            }
+        }
+        if (load == FollowsLoad.Error) {
+            item(key = "following-retry") {
+                Text(
+                    text = "Retry",
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                        .clip(PillShape)
+                        .background(CardElevated)
+                        .clickable { model.loadDiscoverCreators(autoLoadFeed = false) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
+        items(creators, key = { "following-${it.source}-${it.nativeKey.ifBlank { it.creator?.id?.ifBlank { it.creator.url } ?: it.name }}" }) { creator ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { openFollowedChannel(model, creator, latestTiles, onOpenTitle) }
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                LoopbackAvatar(
+                    apiUrl = apiBase,
+                    path = creator.avatar,
+                    name = creator.name,
+                    source = creator.source,
+                    modifier = Modifier.size(48.dp).clip(CircleShape),
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = creator.name,
+                        color = Ink,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = creator.handle.ifBlank { CreatorsShelfLogic.platformLabel(creator.source) },
+                        color = Dim,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+    if (showFollowDialog) {
+        WatchFollowChannelDialog(
+            busy = followBusy,
+            onDismiss = { showFollowDialog = false },
+            onFollow = { input ->
+                model.followDiscoverCreator(
+                    input = input,
+                    onFollowed = { showFollowDialog = false },
+                )
+            },
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WatchCreatorsBrowser(
@@ -821,9 +1040,14 @@ private fun WatchCreatorsBrowser(
     followBusy: Boolean,
     sourceFilter: String,
     featured: List<CreatorSuggestion>,
+    followed: List<FollowedChannel>,
+    openFollowed: (FollowedChannel) -> Unit,
+    videoChannels: List<PorchPersonRow>,
+    onOpenTitle: (String) -> Unit,
     bottomPadding: Dp,
     onOpenFollowDialog: () -> Unit,
 ) {
+    var showAllVideoChannels by rememberSaveable { mutableStateOf(false) }
     val status by model.status.collectAsState()
     val settings by model.settings.collectAsState()
     val plugins by model.plugins.collectAsState()
@@ -855,11 +1079,14 @@ private fun WatchCreatorsBrowser(
             feedItems = feedItems,
         )
     }
-    val shelfSpecs = remember(configuredPlatforms, sourceFilter, topicFilter) {
+    val filter = remember(sourceFilter, topicFilter, privateRouting) {
+        CreatorsFeedFilter.of(sourceFilter, topicFilter, privateRouting)
+    }
+    val shelfSpecs = remember(configuredPlatforms, filter) {
         CreatorsShelfLogic.buildShelfSpecs(
             configuredPlatforms = configuredPlatforms,
-            sourceFilter = sourceFilter,
-            topicFilter = topicFilter,
+            sourceFilter = filter.platform,
+            topicFilter = filter.topic,
         )
     }
     val bundle = remember(
@@ -876,8 +1103,8 @@ private fun WatchCreatorsBrowser(
             followedCreators = creators,
             shelfSpecs = shelfSpecs,
             shelfResults = shelfResults,
-            sourceFilter = sourceFilter,
-            topicFilter = topicFilter,
+            sourceFilter = filter.platform,
+            topicFilter = filter.topic,
             privateRouting = privateRouting,
             recommendedLimit = 6,
             shelfItemLimit = 12,
@@ -914,13 +1141,13 @@ private fun WatchCreatorsBrowser(
         creators.map { "${it.source.lowercase(Locale.ROOT)}:${it.displayName.lowercase(Locale.ROOT)}" }.toSet()
     }
 
-    val discoverChannels = remember(bundle.discoveredCreators, featured, sourceFilter, followedIds, followedUrls, followedNames, privateRouting) {
+    val discoverChannels = remember(bundle.discoveredCreators, featured, filter, followedIds, followedUrls, followedNames, privateRouting) {
         if (privateRouting) return@remember emptyList<WatchCreatorChannelCandidate>()
         val seen = LinkedHashSet<String>()
         val out = ArrayList<WatchCreatorChannelCandidate>()
+        // The bundle already kept only the creators that pass the filter.
         bundle.discoveredCreators.forEach { c ->
             val src = c.source.trim().lowercase(Locale.ROOT)
-            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
             val urlKey = normalizeDiscoverUrlKey(c.url)
             val nameKey = "$src:${c.displayName.lowercase(Locale.ROOT)}"
             val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
@@ -942,7 +1169,8 @@ private fun WatchCreatorsBrowser(
         }
         featured.forEach { s ->
             val src = s.source.trim().lowercase(Locale.ROOT)
-            if (sourceFilter.isNotBlank() && !src.equals(sourceFilter, ignoreCase = true)) return@forEach
+            // Featured channels carry no topic.
+            if (!filter.shows(src, topic = "")) return@forEach
             val urlKey = normalizeDiscoverUrlKey(s.url)
             val nameKey = "$src:${s.name.lowercase(Locale.ROOT)}"
             val key = if (urlKey.isNotEmpty()) "$src:$urlKey" else nameKey
@@ -990,8 +1218,9 @@ private fun WatchCreatorsBrowser(
         )
     }
 
-    val isRefreshing = (loading || shelvesLoading) && (bundle.recommended.isNotEmpty() || bundle.shelves.isNotEmpty())
-    val showSkeleton = (loading || shelvesLoading) && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()
+    val feed = remember(videoChannels, bundle, filter) { creatorsFeedView(videoChannels, bundle, filter) }
+    val isRefreshing = (loading || shelvesLoading) && feed.hasExternal
+    val showSkeleton = (loading || shelvesLoading) && !feed.hasExternal
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -1016,13 +1245,13 @@ private fun WatchCreatorsBrowser(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = if (creators.isEmpty()) "Channels" else "Following",
+                                text = if (followed.isEmpty()) "Channels" else "Following",
                                 color = Ink,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = (-0.2).sp,
                             )
-                            if (creators.isNotEmpty()) {
+                            if (followed.isNotEmpty()) {
                                 Box(
                                     modifier = Modifier
                                         .clip(PillShape)
@@ -1030,7 +1259,7 @@ private fun WatchCreatorsBrowser(
                                         .padding(horizontal = 8.dp, vertical = 2.dp),
                                 ) {
                                     Text(
-                                        text = creators.size.toString(),
+                                        text = followed.size.toString(),
                                         color = Dim,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1072,24 +1301,17 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
-                    if (creators.isNotEmpty()) {
+                    if (followed.isNotEmpty()) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            items(creators, key = { "fc-${it.id.ifBlank { it.url }}" }) { creator ->
+                            items(followed, key = { "fc-${it.source}-${it.nativeKey.ifBlank { it.creator?.id?.ifBlank { it.creator.url } ?: it.name }}" }) { creator ->
                                 val ringTint = sourceAccentColor(creator.source).copy(alpha = 0.55f)
                                 Column(
                                     modifier = Modifier
                                         .width(68.dp)
-                                        .clickable {
-                                            model.openCreatorChannel(
-                                                url = creator.url,
-                                                source = creator.source,
-                                                name = creator.displayName,
-                                                creatorId = creator.id,
-                                            )
-                                        },
+                                        .clickable { openFollowed(creator) },
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
@@ -1104,13 +1326,13 @@ private fun WatchCreatorsBrowser(
                                         LoopbackAvatar(
                                             apiUrl = apiBase,
                                             path = creator.avatar,
-                                            name = creator.displayName,
+                                            name = creator.name,
                                             source = creator.source,
                                             modifier = Modifier.fillMaxSize(),
                                         )
                                     }
                                     Text(
-                                        text = creator.displayName,
+                                        text = creator.name,
                                         color = Ink,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
@@ -1162,7 +1384,7 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
-                    if (!privateRouting && !sourceFilter.equals("soundcloud", ignoreCase = true)) {
+                    if (CreatorsFeedFilter.topicChipsShown(sourceFilter, privateRouting)) {
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -1199,6 +1421,21 @@ private fun WatchCreatorsBrowser(
                             }
                         }
                     }
+                }
+            }
+
+            // The latest item from each followed channel whose newest drop is a video (Home's porch on main).
+            if (feed.videoChannels.isNotEmpty()) {
+                item(key = "watch-creators-latest") {
+                    ThePorchSection(
+                        rows = feed.videoChannels,
+                        expanded = showAllVideoChannels,
+                        onToggleExpanded = { showAllVideoChannels = !showAllVideoChannels },
+                        onOpenAlbum = {},
+                        onOpenTitle = onOpenTitle,
+                        title = "Latest from channels you follow",
+                        tag = "creators.latest",
+                    )
                 }
             }
 
@@ -1254,7 +1491,7 @@ private fun WatchCreatorsBrowser(
             }
 
             // Error + Retry card if initial HRPC browse failed with nothing cached
-            if (!showSkeleton && shelvesError != null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+            if (!showSkeleton && shelvesError != null && !feed.hasExternal) {
                 item(key = "watch-creators-error") {
                     Column(
                         modifier = Modifier
@@ -1293,7 +1530,7 @@ private fun WatchCreatorsBrowser(
             }
 
             // Empty state when private routing is on and user follows 0 creators (or filtered empty)
-            if (!showSkeleton && shelvesError == null && bundle.recommended.isEmpty() && bundle.shelves.isEmpty()) {
+            if (!showSkeleton && shelvesError == null && feed.isEmpty) {
                 item(key = "watch-creators-empty") {
                     Column(
                         modifier = Modifier
@@ -1311,7 +1548,9 @@ private fun WatchCreatorsBrowser(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = if (privateRouting) {
+                            text = if (privateRouting && followed.isNotEmpty()) {
+                                "The channels you follow have no videos here yet; their music is on Music › Home."
+                            } else if (privateRouting) {
                                 "Follow a YouTube, Rumble, Odysee, or PeerTube channel to build your feed."
                             } else {
                                 "Try switching platform or topic, or pull down to refresh."
@@ -1350,13 +1589,13 @@ private fun WatchCreatorsBrowser(
             }
 
             // 3. Recommended Videos Feed (YouTube / Rumble style full-width 16:9 cards)
-            if (bundle.recommended.isNotEmpty()) {
+            if (feed.recommended.isNotEmpty()) {
                 val recTitle = when {
-                    topicFilter.isNotEmpty() -> {
+                    filter.topic.isNotEmpty() -> {
                         val tLabel = CreatorsShelfLogic.TOPIC_CHIPS
-                            .firstOrNull { it.first.equals(topicFilter, ignoreCase = true) }
+                            .firstOrNull { it.first.equals(filter.topic, ignoreCase = true) }
                             ?.second
-                            ?: topicFilter.replaceFirstChar { it.uppercase(Locale.ROOT) }
+                            ?: filter.topic.replaceFirstChar { it.uppercase(Locale.ROOT) }
                         if (sourceFilter.isNotEmpty()) "$tLabel on ${CreatorsShelfLogic.platformLabel(sourceFilter)}" else tLabel
                     }
                     sourceFilter.isNotEmpty() -> "Recommended on ${CreatorsShelfLogic.platformLabel(sourceFilter)}"
@@ -1366,7 +1605,7 @@ private fun WatchCreatorsBrowser(
                     SectionHeader(title = recTitle, horizontalPadding = 16.dp)
                 }
                 items(
-                    items = bundle.recommended,
+                    items = feed.recommended,
                     key = { "wrec-${CreatorsShelfLogic.canonicalVideoKey(it).ifBlank { it.id }}" },
                 ) { item ->
                     WatchCreatorRecommendedCard(
@@ -1385,9 +1624,9 @@ private fun WatchCreatorsBrowser(
             }
 
             // 4. Horizontal Video Shelves by Platform & Topic
-            if (bundle.shelves.isNotEmpty()) {
+            if (feed.shelves.isNotEmpty()) {
                 items(
-                    items = bundle.shelves,
+                    items = feed.shelves,
                     key = { "wshelf-${it.id}" },
                 ) { shelf ->
                     WatchCreatorVideoShelfRow(
@@ -1409,7 +1648,7 @@ private fun WatchCreatorsBrowser(
                 item(key = "watch-creators-discover-channels") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         SectionHeader(
-                            title = if (creators.isEmpty()) "Discover channels" else "More channels to follow",
+                            title = if (followed.isEmpty()) "Discover channels" else "More channels to follow",
                             horizontalPadding = 16.dp,
                         )
                         LazyRow(

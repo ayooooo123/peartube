@@ -1,10 +1,13 @@
 // The save jobs of the YouTube, SoundCloud, and Rumble providers: the job list, the progress of one download, the
 // move of the saved files into the import folder, and the result of their import.
 import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
+
+// Import receipts can settle after stop(). Only the current instance may write a given list.
+const writers = new Map()
 
 // A finished job stays in the list across restarts for this long.
 const FINISHED_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -40,7 +43,8 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   const requests = new Map()
   // Jobs that a restart brought back queued, waiting for `resume`.
   const restored = new Set()
-  const file = storage && name ? join(storage, `${name}-jobs.json`) : null
+  const file = storage && name ? resolve(storage, `${name}-jobs.json`) : null
+  const writer = Symbol()
   // What was last written: the jobs' states, not their byte progress.
   let written = null
   // The file's entries by job id, as last written or loaded: what the next start reads.
@@ -60,9 +64,11 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     return { ...rest, request: requests.get(j.jobId) ?? null }
   }
 
-  // Returns false when the write failed (it logs a warning): only the save before a placement must hold up its step.
   function save() {
-    if (!file) return true
+    return !file || (writers.get(file) === writer && persist())
+  }
+
+  function persist() {
     const list = []
     for (const j of jobs.values()) {
       const ended = j.status === 'done' || j.status === 'failed'
@@ -160,7 +166,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
       })
     } catch (err) {
       logger.error(`${name}: could not load the job list:`, err?.message || err)
-      return
+      return false
     }
     const now = Date.now()
     for (const entry of parsed?.jobs || []) {
@@ -194,7 +200,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
       jobs.set(job.jobId, job)
       if (request && typeof request === 'object') requests.set(job.jobId, request)
     }
-    if (parsed) save()
+    return !parsed || persist()
   }
 
   // Starts each job that a restart brought back queued: `start(request, { jobId, created })` is the provider's
@@ -279,6 +285,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // list keeps each job as it was before this, so the next start runs it again; a job that ends done or failed after
   // this is saved as it ended.
   function abortAll() {
+    if (frozen) return
     save()
     frozen = new Map([...jobs.values()].map((j) => [j.jobId, entryOf(j)]))
     restored.clear()
@@ -291,6 +298,15 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     }
   }
 
+  async function stop(chain) {
+    abortAll()
+    try {
+      await chain
+    } finally {
+      if (file && writers.get(file) === writer) writers.delete(file)
+    }
+  }
+
   function activeCount() {
     let n = 0
     for (const j of jobs.values())
@@ -300,7 +316,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
 
   const listJobs = () => [...jobs.values()].map(publicJob)
 
-  if (file) load()
+  if (file && load()) writers.set(file, writer)
 
   return {
     publicJob,
@@ -312,6 +328,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     getJob,
     cancelJob,
     abortAll,
+    stop,
     activeCount
   }
 }

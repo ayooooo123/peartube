@@ -417,10 +417,7 @@ export function createYoutubePlugin({
 
   async function stop() {
     closed = true
-    saveJobs.abortAll()
-    // Each job above ends at its next step (a killed download, the wait's next check), so this is short; it keeps
-    // a job from writing after the host has closed.
-    await chain
+    await saveJobs.stop(chain)
   }
 
   return {

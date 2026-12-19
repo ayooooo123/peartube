@@ -34,8 +34,8 @@ export function createCatalog(ctx) {
   const ephemeralWatches = new Map()
   const MAX_WATCHES = 32
 
-  // Every catalog record the node knows, one per file (id + hash), with its raw announce as `entry`.
-  async function collect(id = null, { source: filterSource = null } = {}) {
+  // Keep distinct channel keys until the caller decides whether it needs a display list or references.
+  async function collectRaw(id, filterSource) {
     if (filterSource && ctx.sources.extraSources.has(filterSource)) {
       await ctx.sources.wakeSource(filterSource, { touch: true })
     }
@@ -117,6 +117,11 @@ export function createCatalog(ctx) {
         raw.push({ key, ...item })
     }
 
+    return raw
+  }
+
+  async function collect(id = null, { source = null } = {}) {
+    const raw = await collectRaw(id, source)
     // Batch-probe unindexed candidate discovery keys straight out of RocksDB in one `getInfos` pass,
     // negative-caching absent keys in `absentDisc` so repeat catalog searches touch zero disk.
     const openToProbe = []
@@ -137,7 +142,9 @@ export function createCatalog(ctx) {
       diskToProbe.push(h)
     }
     for (let i = 0; i < openToProbe.length; i += 16) {
-      await Promise.all(openToProbe.slice(i, i + 16).map((h) => ctx.blobs.blobCore(h)))
+      await Promise.all(
+        openToProbe.slice(i, i + 16).map((h) => ctx.blobs.blobCore(h, { probe: true }))
+      )
     }
     for (let i = 0; i < diskToProbe.length; i += 256) {
       const batch = diskToProbe.slice(i, i + 256)
@@ -270,6 +277,17 @@ export function createCatalog(ctx) {
       list = lim > 0 ? list.slice(off, off + lim) : list.slice(off)
     }
     return list.map(entryView)
+  }
+
+  // Consent belongs to the channel key, not the global search winner for an id and hash.
+  async function entriesOfBlob(hex) {
+    const references = []
+    for (const { key, entry } of await collectRaw(null, null)) {
+      if (entry?.blobs === hex && isStreamableAnnounce(entry)) {
+        references.push({ key, title: entry.title, size: entry.size, blob: entry.blob })
+      }
+    }
+    return references
   }
 
   // The announces global search may offer (src/search.js): public, from a channel, and held whole by this node, so
@@ -440,27 +458,41 @@ export function createCatalog(ctx) {
     }
     if (parsed.action === 'source')
       return { action: 'source', source: await ctx.sources.addSource(parsed) }
-    // A watch link's channel is where the video's peers are. Both public and private routing join an
-    // ephemeral `source-swarm:` topic (LRU-capped at 4 inside network.js) without following the channel.
-    if (parsed.sourceKey) {
-      ctx.net.joinEphemeralSource(parsed.sourceKey)
-    }
     if (parsed.action !== 'watch' || !parsed.entry?.blobs || !parsed.entry?.blob) {
       throw new Error('Unsupported or invalid watch link')
     }
     const { entry } = parsed
-    ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
-    if (parsed.sourceKey) ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
     const key = `watch/${entry.blobs}:${entry.blob.blockOffset}`
-    // Newest last; an opened link that nothing plays any more leaves once 32 are held.
-    ephemeralWatches.delete(key)
-    ephemeralWatches.set(key, { entry, source: parsed.sourceKey || 'direct', sourceKind: 'watch' })
+    // Newest last; an opened link that nothing plays any more leaves once 32 are held. A reference to the file, so it
+    // lands under the file's gate, as an announce does (src/node/blobs.js removeSavedMedia).
+    await ctx.blobs.withWatchGate(
+      entry.blobs,
+      () => {
+        // Only an admitted watch may acquire scopes or displace another ephemeral source.
+        if (parsed.sourceKey) {
+          ctx.net.joinEphemeralSource(parsed.sourceKey)
+          ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
+        }
+        ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
+        ephemeralWatches.delete(key)
+        ephemeralWatches.set(key, {
+          entry,
+          source: parsed.sourceKey || 'direct',
+          sourceKind: 'watch'
+        })
+      },
+      entry.blob
+    )
     for (const [k, item] of ephemeralWatches) {
       if (ephemeralWatches.size <= MAX_WATCHES) break
       if (k !== key && !ctx.blobs.blobCores.has(item.entry.blobs)) ephemeralWatches.delete(k)
     }
     await ctx.blobs.warm(entry)
     ctx.update()
+    const cachedBytes = await ctx.blobs.entryCachedBytes(
+      ctx.blobs.blobCores.get(entry.blobs),
+      entry
+    )
     return {
       action: 'watch',
       entry: entryView({
@@ -469,9 +501,11 @@ export function createCatalog(ctx) {
         title: entry.title,
         size: entry.size,
         sha256: entry.sha256,
-        local: ctx.blobs.isOwnedBlob(entry.blobs),
+        local:
+          ctx.blobs.ownedBlobs.has(entry.blobs) ||
+          (ctx.blobs.slotSet.has(entry.blobs) && cachedBytes >= entry.size),
         pinned: ctx.blobs.isPinnedKey(key),
-        cachedBytes: await ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
+        cachedBytes,
         private: false,
         epoch: 0,
         locked: false,
@@ -493,6 +527,7 @@ export function createCatalog(ctx) {
   return {
     ephemeralWatches,
     search,
+    entriesOfBlob,
     publicEntries,
     discoveredSources,
     findEntry,

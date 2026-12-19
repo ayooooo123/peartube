@@ -8,7 +8,7 @@ import HypercoreId from 'hypercore-id-encoding'
 import hypercoreCrypto from 'hypercore-crypto'
 import ByteStream from 'hypercore-byte-stream'
 import b4a from 'b4a'
-import { BLOB_BLOCK_SIZE, isUniform512 } from './protocol.js'
+import { BLOB_BLOCK_SIZE, hasWholeBlob, isUniform512 } from './protocol.js'
 
 const noop = () => {}
 
@@ -169,11 +169,20 @@ export function createBlobRangeServer(store, opts = {}) {
       return `${protocol}://${linkHost}${portPart}/?key=${k}&blob=${b}&type=${t}${tok}`
     },
     // Clamps any open ByteStream and its download range shut immediately when Master wipes cached blocks.
-    abortStreams(filterHex = null, { exceptHex = null } = {}) {
+    abortStreams(
+      filterHex = null,
+      { exceptHex = null, exceptSlots, startBlock = 0, endBlock = Infinity } = {}
+    ) {
       const closing = []
       for (const rec of [...activeStreams]) {
-        if (exceptHex && rec.hex === exceptHex) continue
+        if ((exceptHex && rec.hex === exceptHex) || exceptSlots?.has(rec.hex)) continue
         if (filterHex && rec.hex !== filterHex) continue
+        if (
+          rec.blob &&
+          (rec.blob.blockOffset >= endBlock ||
+            rec.blob.blockOffset + rec.blob.blockLength <= startBlock)
+        )
+          continue
         closing.push(rec.abort())
       }
       return Promise.all(closing)
@@ -341,7 +350,10 @@ export function createBlobRangeServer(store, opts = {}) {
     }
 
     const needPrefetch =
-      windowBytes > 0 && !core.writable && resolved.active !== false && info.blob.blockLength > 0
+      windowBytes > 0 &&
+      resolved.active !== false &&
+      info.blob.blockLength > 0 &&
+      !(await hasWholeBlob(core, info.blob))
     const uniform512 =
       info.blob.byteOffset === 0 && info.blob.blockLength > 0 && isUniform512(info.blob)
     let bs = BLOB_BLOCK_SIZE
@@ -442,7 +454,7 @@ export function createBlobRangeServer(store, opts = {}) {
       return closeDone
     }
 
-    const streamRec = { hex, abort: () => cleanup(true) }
+    const streamRec = { hex, blob: info.blob, abort: () => cleanup(true) }
     activeStreams.add(streamRec)
     let served = 0
     advanceWindow()

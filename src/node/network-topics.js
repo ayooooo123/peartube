@@ -318,22 +318,29 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   }
   // A title about to be read: find its peers, unless this node holds all of it.
   function wantContent(hex) {
-    if (ctx.blobs.isOwnedBlob(hex) || (announceCache && holdsAll(hex))) announceContent(hex)
+    // A writable slot may be missing the requested film. Only missing spans call us.
+    if (ctx.blobs.slotSet.has(hex)) {
+      stopAnnouncing(hex)
+      lookupContent(hex)
+    } else if (ctx.blobs.isOwnedBlob(hex) || (announceCache && holdsAll(hex))) announceContent(hex)
     else if (!holdsAll(hex)) lookupContent(hex)
   }
   function leaveContent(hex) {
     dropTopic(announced, hex)
     dropTopic(lookups, hex)
   }
+  // Blocks of the title were freed here (src/node/blobs.js freeBlocks): this node stops announcing itself as a
+  // holder. A lookup a reader still runs stays, so a play in progress keeps finding peers.
+  const stopAnnouncing = (hex) => dropTopic(announced, hex)
   // A reader that looked a title up itself has finished with it: the lookup ends. What this node announces stays announced.
   const releaseContent = (hex) => dropTopic(lookups, hex)
   // A complete cached copy seen while the catalog is listed: a relay announces it when a slot is free.
   const offerCopy = (hex) => {
-    if (announceCache) announceContent(hex, false)
+    if (announceCache && !ctx.blobs.slotSet.has(hex)) announceContent(hex, false)
   }
   const bootSlots = []
   for (const s of ctx.blobs.blobSlots) {
-    if (s.core.length > 0 && (await s.core.count(0, s.core.length)) > 0) bootSlots.push(s.key)
+    if (s.core.length > 0 && (await s.core.has(0, s.core.length))) bootSlots.push(s.key)
   }
   // Content past the cap gets its turn slowly, one complete copy at a time. The status poll used to
   // join every cached core it walked, which churned the DHT and evicted whatever it happened to see.
@@ -510,6 +517,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       lookupContent,
       wantContent,
       leaveContent,
+      stopAnnouncing,
       releaseContent,
       offerCopy,
       joinLanTopic,

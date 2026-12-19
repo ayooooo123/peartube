@@ -73,6 +73,7 @@ export function createLandingTracker(ctx, { isWorklet = false } = {}) {
         .withCoreHeld(key, async () => {
           await dropLanding(rec.hex)
           await ctx.storage.store.purge(key, { force: true })
+          ctx.net?.stopAnnouncing?.(rec.hex)
         })
         .catch(() => {})
     }

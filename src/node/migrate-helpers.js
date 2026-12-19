@@ -108,14 +108,6 @@ export function entryFingerprint(op) {
   return `${op.id || ''}\0${op.sha256 || ''}\0${op.size || 0}`
 }
 
-export async function hasWholeBlob(core, blob) {
-  if (!core || core.length === 0) return false
-  const start = Number(blob?.blockOffset) || 0
-  const len = Number(blob?.blockLength) || 0
-  if (len <= 0 || start < 0 || start + len > core.length) return false
-  return core.has(start, start + len)
-}
-
 export function streamCoreRange(core, blob, isClosing) {
   let idx = Number(blob.blockOffset) || 0
   const endIdx = idx + (Number(blob.blockLength) || 0)

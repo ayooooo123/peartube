@@ -2878,19 +2878,18 @@ impl PearTube {
         if self.library_writes.channel().is_empty() {
             return false;
         }
-        let key = like_account_key(&record.id);
         let id = record.id.clone();
         let (added, removed) = toggle_liked(&mut self.liked_songs, record);
         self.library_writes.save_likes(&self.liked_songs);
         if added {
             if let Some(value) = self.liked_songs.iter().find(|r| r.id == id).map(SavedSongRecord::to_like_account_value) {
-                self.write_library_item(key, Some(value), cx);
+                self.write_library_item(like_account_key(&id), Some(value), cx);
             }
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
-        } else {
-            self.write_library_item(key, None, cx);
-            self.liked_undo = removed;
+        } else if let Some(previous) = removed {
+            self.write_library_item(like_account_key(&previous.id), None, cx);
+            self.liked_undo = Some(previous);
             self.liked_undo_dismiss_task = self.liked_undo.is_some().then(|| {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()

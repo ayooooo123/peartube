@@ -1287,6 +1287,7 @@ class AppModel(private val app: Application) {
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val libraryOwner = File(dataDir, "library-owner")
     private val libraryGate = Mutex()
+    private var libraryRetry: Job? = null
     private val mergeGate = Mutex()
     private var libraryMergeEdits: MutableSet<String>? = null
     private var mergeLibrary: LibraryAccountWrites? = null
@@ -10180,6 +10181,8 @@ class AppModel(private val app: Application) {
         if (combined != followed) artists.save(combined)
         likedSongsStore = songs
         favoriteArtistsStore = artists
+        libraryRetry?.cancel()
+        libraryRetry = null
         libraryWrites = writes
         libraryChannel = owner
         likedSongs.value = merged
@@ -10687,13 +10690,18 @@ class AppModel(private val app: Application) {
 
     private fun flushLibraryWrites() {
         val session = libraryWrites
-        if (libraryChannel.isBlank() || linkingLibrary || session.pendingKeys().isEmpty()) return
-        scope.launch(Dispatchers.IO) {
-            while (true) {
-                libraryGate.withLock {
-                    if (linkingLibrary || session !== libraryWrites || session.flush()) return@launch
+        if (libraryChannel.isBlank() || linkingLibrary || libraryRetry?.isActive == true || session.pendingKeys().isEmpty()) return
+        // Decide whether to retire on Main alongside edits. A new edit can arrive
+        // while the completed IO flush is waiting to resume on Main.
+        libraryRetry = scope.launch {
+            while (session === libraryWrites && !linkingLibrary) {
+                val done = withContext(Dispatchers.IO) {
+                    libraryGate.withLock {
+                        linkingLibrary || session !== libraryWrites || session.flush()
+                    }
                 }
-                delay(30_000)
+                if (session !== libraryWrites || session.pendingKeys().isEmpty()) return@launch
+                if (!done) delay(30_000)
             }
         }
     }

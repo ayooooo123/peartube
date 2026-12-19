@@ -112,6 +112,8 @@ function account(clock) {
 // One load of the page. `storage` is its localStorage, kept across loads.
 function page(storage, acct, clock, channel = 'aaaa') {
   const elements = { recoverForm: {}, recoverInput: {} }
+  const timers = new Set()
+  let undo
   const ctx = {
     $: (id) => elements[id],
     act: (_, fn) => fn(),
@@ -132,11 +134,16 @@ function page(storage, acct, clock, channel = 'aaaa') {
     paintHearts() {},
     renderHome() {},
     renderMusic() {},
-    toast() {},
+    toast(_, action) {
+      if (action) undo = action.onclick
+    },
     trackName: (e) => e.title,
     tileOf: () => null,
-    setTimeout: () => 0,
-    clearTimeout() {},
+    setTimeout(fn) {
+      timers.add(fn)
+      return fn
+    },
+    clearTimeout: (fn) => timers.delete(fn),
     ...R.songId
   }
   const code = [
@@ -152,6 +159,8 @@ function page(storage, acct, clock, channel = 'aaaa') {
       await elements.recoverForm.onsubmit({ preventDefault() {} })
     },
     toggle: (e) => p.toggleLiked(e, null, null),
+    undo: () => undo(),
+    retries: () => timers.size,
     scan: p.scan,
     liked: () => Array.from(p.likedMap.keys()).sort(),
     // Each sync runs as if minutes passed since the last, as a page refresh does.
@@ -174,7 +183,7 @@ async function setup() {
   return { clock, acct, storage, load: () => page(storage, acct, clock) }
 }
 
-test('channel restore isolates a held merge, a pending unlike, and the previous library across reloads', async () => {
+async function restoreSetup() {
   const { clock, storage, acct: a } = await setup()
   const b = account(clock)
   let current = a
@@ -188,7 +197,32 @@ test('channel restore isolates a held merge, a pending unlike, and the previous 
       return current.api(url, opts)
     }
   }
-  const p = page(storage, relay, clock)
+  return { clock, storage, a, b, relay, p: page(storage, relay, clock) }
+}
+
+test('restore cancels the retry timer and ignores a delayed Undo from the previous channel', async () => {
+  const { a, b, p } = await restoreSetup()
+  p.toggle(DAWN)
+  await flush()
+  a.state.failDeletes = 1
+  p.toggle(DAWN)
+  await flush()
+  assert.equal(p.retries(), 1)
+  await p.restore('bbbb')
+  p.undo()
+  await flush()
+  assert.deepEqual(b.ids(), [])
+  assert.deepEqual(p.liked(), [])
+  assert.equal(p.retries(), 0)
+  p.toggle(DUSK)
+  p.toggle(DUSK)
+  p.undo()
+  await flush()
+  assert.deepEqual(b.ids(), ['sig:test band|dusk'])
+})
+
+test('channel restore isolates a held merge, a pending unlike, and the previous library across reloads', async () => {
+  const { clock, storage, a, b, relay, p } = await restoreSetup()
   p.toggle(DAWN)
   p.toggle(DUSK)
   await flush()
@@ -218,22 +252,7 @@ test('channel restore isolates a held merge, a pending unlike, and the previous 
 })
 
 test('an old in-flight delete cannot drain its queued successor into the restored channel', async () => {
-  const { clock, storage, acct: a } = await setup()
-  const b = account(clock)
-  let current = a
-  const p = page(
-    storage,
-    {
-      api(url, opts) {
-        if (url === '/v1/identity/recover') {
-          current = b
-          return { channel: 'bbbb' }
-        }
-        return current.api(url, opts)
-      }
-    },
-    clock
-  )
+  const { clock, storage, a, b, p } = await restoreSetup()
   p.toggle(DAWN)
   await flush()
   a.state.holdDeletes = true

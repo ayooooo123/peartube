@@ -231,8 +231,14 @@ class LikedSongsStoreTest {
         deleteOnExit()
     }
 
-    private val dawn = "like:sig:test band|dawn"
-    private val dusk = "like:sig:test band|dusk"
+    // Exercise the key an actual pre-upgrade local item supplies to the queue.
+    private fun upgradedId(title: String): String {
+        val old = JSONObject().put("id", "song:test band|${title.lowercase()}")
+            .put("artist", "Test Band").put("title", title)
+        val id = SavedSongRecord.fromJson(old)?.id
+        assertEquals("sig:test band|${title.lowercase()}", id)
+        return requireNotNull(id)
+    }
 
     @Test
     fun anArtistlessLikeSyncedWithoutItsVideoIdKeepsItsIdAfterAReload() {
@@ -248,6 +254,7 @@ class LikedSongsStoreTest {
 
     @Test
     fun anUnlikeWhoseDeleteFailedStaysUnlikedAcrossAReloadUntilTheAccountTakesIt() {
+        val dawn = "like:${upgradedId("Dawn")}"
         val file = writesFile()
         val first = Library.writes(file) { _, _ -> error("relay unreachable") }
         first.enqueue(dawn, null)
@@ -273,6 +280,8 @@ class LikedSongsStoreTest {
 
     @Test
     fun twoUnlikesMadeTogetherBothReachTheAccountWhenTheFirstDeleteFails() {
+        val dawn = "like:${upgradedId("Dawn")}"
+        val dusk = "like:${upgradedId("Dusk")}"
         val inFlight = CountDownLatch(1)
         val release = CountDownLatch(1)
         val calls = AtomicInteger()
@@ -301,6 +310,7 @@ class LikedSongsStoreTest {
 
     @Test
     fun aLikeMadeWhileItsUnlikeIsGoingOutGoesOutAfterIt() {
+        val dawn = "like:${upgradedId("Dawn")}"
         val inFlight = CountDownLatch(1)
         val release = CountDownLatch(1)
         val sent = Collections.synchronizedList(mutableListOf<String>())
@@ -333,6 +343,7 @@ class LikedSongsStoreTest {
 
     @Test
     fun songIdsMatchTheSharedVectors() {
+        assertEquals(upgradedId("Dawn"), canonicalSongId("Dawn", "Test Band"))
         val ids = songIdVectors().getJSONArray("ids")
         for (i in 0 until ids.length()) {
             val v = ids.getJSONObject(i)
@@ -346,6 +357,7 @@ class LikedSongsStoreTest {
 
     @Test
     fun likesStoredUnderAnOlderIdRuleMoveToTheCurrentId() {
+        assertEquals(upgradedId("Dawn"), canonicalSongId("Dawn (feat. Guest)", "Test Band"))
         val migrations = songIdVectors().getJSONArray("migrations")
         for (i in 0 until migrations.length()) {
             val m = migrations.getJSONObject(i)

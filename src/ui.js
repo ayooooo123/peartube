@@ -2489,8 +2489,8 @@ function paintBoot () {
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 async function refresh () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
-  if (restoringLibrary) return
-  const generation = likedGeneration
+  if (S.restoringLibrary) return
+  const generation = S.likedGeneration
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
@@ -2504,8 +2504,7 @@ async function refresh () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
-    if (generation !== likedGeneration || restoringLibrary) return
-    selectLikedChannel(st.guest ? 'guest' : st.channel)
+    if (generation !== S.likedGeneration || S.restoringLibrary) return
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -3115,14 +3114,14 @@ const likedMap = new Map()
 // Keep ambiguous legacy likes local. A library title match alone cannot identify the original song.
 const legacyLiked = new Set()
 let likedChannel = ''
-let likedGeneration = 0
-let restoringLibrary = false
+S.likedGeneration = 0
+S.restoringLibrary = false
 let likedSuffix = ''
 function selectLikedChannel (channel = '') {
   channel = channel || ''
   if (channel === likedChannel) return
   likedChannel = channel
-  likedGeneration++
+  S.likedGeneration++
   likedMap.clear()
   legacyLiked.clear()
   likeWrites.clear()
@@ -3199,7 +3198,7 @@ let likeDraining = false
 let likeRetry = 0
 async function drainLikeWrites () {
   if (likeDraining || !likedChannel) return
-  const generation = likedGeneration
+  const generation = S.likedGeneration
   const owner = 'libraryChannel=' + encodeURIComponent(likedChannel)
   likeDraining = true
   try {
@@ -3210,9 +3209,9 @@ async function drainLikeWrites () {
       try {
         if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
         else await api('/v1/account/item?key=' + encodeURIComponent('like:' + id) + '&' + owner, { method: 'DELETE' })
-        if (generation !== likedGeneration) return
+        if (generation !== S.likedGeneration) return
       } catch (err) {
-        if (generation !== likedGeneration) return
+        if (generation !== S.likedGeneration) return
         // No account yet, or the relay is away: the write waits and goes out again.
         clearTimeout(likeRetry)
         likeRetry = setTimeout(drainLikeWrites, 30000)
@@ -3223,14 +3222,16 @@ async function drainLikeWrites () {
       saveLikeWrites()
     }
   } finally {
-    if (generation === likedGeneration) likeDraining = false
+    if (generation === S.likedGeneration) likeDraining = false
   }
 }
 let likedSyncAt = 0
 selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
 async function syncLikedWithAccount () {
-  if (!likedChannel || likedChannel === 'guest' || restoringLibrary) return
-  const generation = likedGeneration
+  if (S.restoringLibrary) return
+  selectLikedChannel(S.status.guest ? 'guest' : S.status.channel)
+  if (!likedChannel || likedChannel === 'guest') return
+  const generation = S.likedGeneration
   if (likedMergeEdits || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
   likedMergeEdits = new Set(likeWrites.keys())
   likedSyncAt = Date.now() + 5000
@@ -3239,7 +3240,7 @@ async function syncLikedWithAccount () {
     const mine = [...likedMap.values()].filter(r => !legacyLiked.has(r.id))
     const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
     const plan = (await api('/v1/account/merge-plan?libraryChannel=' + encodeURIComponent(likedChannel), { body: { localSnapshot } })).likedSongs || {}
-    if (generation !== likedGeneration) return
+    if (generation !== S.likedGeneration) return
     let changed = false
     for (const id of plan.remove || []) if (!likedMergeEdits.has(id)) changed = likedMap.delete(id) || changed
     for (const r of plan.put || []) {
@@ -3251,9 +3252,9 @@ async function syncLikedWithAccount () {
     for (const id of plan.upload || []) if (likedMap.has(id) && !likedMergeEdits.has(id)) writeLike(id, { op: 'put', value: likeRecord(likedMap.get(id)) })
   } catch (err) {
     // No account on this relay yet, or it refused a write: ask again in a minute, not on every refresh.
-    if (generation === likedGeneration) likedSyncAt = Date.now() + 60000
+    if (generation === S.likedGeneration) likedSyncAt = Date.now() + 60000
   } finally {
-    if (generation === likedGeneration) likedMergeEdits = null
+    if (generation === S.likedGeneration) likedMergeEdits = null
   }
 }
 function canonicalSongId (e, t) {
@@ -3310,8 +3311,8 @@ function syncLikedUi () {
   if (tab === 'listen') renderMusic(true)
 }
 function toggleLiked (e, t, btn) {
-  if (!e || !likedChannel || restoringLibrary) return
-  const generation = likedGeneration
+  if (!e || !likedChannel || S.restoringLibrary) return
+  const generation = S.likedGeneration
   const resolvedTile = t || tileOf(e)
   const id = canonicalSongId(e, resolvedTile)
   if (!id) return
@@ -3325,7 +3326,7 @@ function toggleLiked (e, t, btn) {
     toast('Removed “' + name + '” from Liked Songs', {
       label: 'Undo',
       onclick: () => {
-        if (generation !== likedGeneration) return
+        if (generation !== S.likedGeneration) return
         likedMap.set(id, prev)
         saveLiked()
         syncLikedUi()
@@ -9047,9 +9048,9 @@ $('recoverForm').onsubmit = async ev => {
   const mnemonic = $('recoverInput').value.trim()
   if (!mnemonic) { say('recoverMsg', 'Add the 12 words that came with the channel.', true); $('recoverInput').focus(); return }
   await act(ev.submitter, async () => {
-    if (restoringLibrary) return
-    restoringLibrary = true
-    likedGeneration++
+    if (S.restoringLibrary) return
+    S.restoringLibrary = true
+    S.likedGeneration++
     try {
       selectLikedChannel()
       syncLikedUi()
@@ -9058,7 +9059,7 @@ $('recoverForm').onsubmit = async ev => {
       $('recoverInput').value = ''
       say('recoverMsg', 'Channel restored. The 12 words were discarded after deriving your vault key.')
     } finally {
-      restoringLibrary = false
+      S.restoringLibrary = false
       syncLikedUi()
       refresh()
     }

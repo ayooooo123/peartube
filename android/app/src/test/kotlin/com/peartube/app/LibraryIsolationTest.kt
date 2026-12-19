@@ -4,6 +4,10 @@ import android.app.Application
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.cancel
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,6 +61,46 @@ class LibraryIsolationTest {
         File(app.filesDir, "favorite-artists.json").writeText(FavoriteArtistReducer.encode(listOf(artist)))
         val queue = JSONArray().put(JSONObject().put("key", "like:old")).put(JSONObject().put("key", "artist:old"))
         File(app.filesDir, "library-writes.json").writeText(queue.toString())
+    }
+
+    @Test fun failedBurstHasOneRetryAndSwitchCancelsIt() {
+        val model = start(old)
+        assertEquals(0, model.snapshot().optJSONArray("likedSongs")?.length())
+        val parent = (model.field("scope") as CoroutineScope).coroutineContext[Job]!!
+        val original = parent.children.toSet()
+        val failed = CountDownLatch(1)
+        val sent = ConcurrentLinkedQueue<String>()
+        val keys = (1..24).map { "like:key:$it" }
+        val delivered = CountDownLatch(keys.size)
+        fun writer(accept: Boolean) {
+            val queue = model.field("libraryWrites")
+            val callback: (String, JSONObject?) -> Boolean = { key, _ ->
+                if (accept) {
+                    sent.add(key)
+                    delivered.countDown()
+                } else failed.countDown()
+                accept
+            }
+            queue.javaClass.getDeclaredField("send").apply { isAccessible = true }.set(queue, callback)
+        }
+        writer(false)
+        keys.forEach { model.call("writeLibraryItem", it, JSONObject().put("title", "Song")) }
+        assertTrue(failed.await(5, TimeUnit.SECONDS))
+        val retries = parent.children.filterNot { it in original }.toList()
+        assertEquals(1, retries.size)
+        assertEquals(keys.toSet(), model.keys())
+        model.observe(next)
+        assertTrue(retries.single().isCancelled)
+        assertTrue(model.keys().isEmpty())
+        model.observe(old)
+        writer(true)
+        model.call("flushLibraryWrites")
+        assertTrue(delivered.await(5, TimeUnit.SECONDS))
+        // flush serializes with the sender, including its last durable acknowledgment.
+        val queue = model.field("libraryWrites")
+        queue.javaClass.getMethod("flush").invoke(queue)
+        assertEquals(keys, sent.toList())
+        assertTrue(model.keys().isEmpty())
     }
 
     @Test fun replacementAndRestartNeverAdvertiseTheOtherLibrary() {

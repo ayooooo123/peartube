@@ -362,7 +362,15 @@ pub fn toggle_liked(
     items: &mut Vec<SavedSongRecord>,
     mut record: SavedSongRecord,
 ) -> (bool, Option<SavedSongRecord>) {
-    if let Some(pos) = items.iter().position(|r| r.id == record.id) {
+    // Match the filled heart's entry-key fallback too. An older title fold
+    // (e.g. ø → o) can leave a different but still live account key.
+    let existing = items.iter().position(|r| r.id == record.id).or_else(|| {
+        if record.entry_key.is_empty() {
+            return None;
+        }
+        items.iter().position(|r| r.entry_key == record.entry_key)
+    });
+    if let Some(pos) = existing {
         let removed = items.remove(pos);
         (false, Some(removed))
     } else {
@@ -700,6 +708,31 @@ mod tests {
         reloaded.finish(&retry, true);
         assert!(!reloaded.waits(DAWN));
         assert!(reloaded.next().is_none());
+    }
+
+    #[test]
+    fn one_toggle_removes_the_pre_upgrade_like_after_restart() {
+        let path = writes_file("upgrade");
+        let root = path.parent().expect("library root");
+        for (title, old) in [("Søng", "song"), ("Łódź", "lodz")] {
+            let saved = SavedSongRecord {
+                id: format!("sig:band|{old}"),
+                title: title.into(),
+                artist: "Band".into(),
+                entry_key: format!("entry:{old}"),
+                ..Default::default()
+            };
+            save_collection_at(&root.join("liked-songs.json"), std::slice::from_ref(&saved));
+            let library = LibraryWrites::open_at(root, "aaaa").expect("upgrade");
+            let mut songs = library.load_likes(&[]);
+            let current = SavedSongRecord { id: canonical_song_id(title, "Band"), ..saved.clone() };
+            let (added, removed) = toggle_liked(&mut songs, current);
+            assert!(!added, "{title} was already liked");
+            assert_eq!(removed.map(|r| r.id), Some(saved.id));
+            library.save_likes(&songs);
+            let restarted = LibraryWrites::open_at(root, "aaaa").expect("restart");
+            assert!(restarted.load_likes(&[]).is_empty());
+        }
     }
 
     #[test]

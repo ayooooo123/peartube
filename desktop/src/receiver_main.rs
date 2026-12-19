@@ -156,6 +156,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) search_cat_series: Vec<CatalogBrowseItem>,
     pub(crate) search_global_hits: Vec<GlobalHit>,
     pub(crate) search_ext_result: Option<peartube::external_api::ExternalSearchResult>,
+    /// A catalog or external play is opening; links count through `LINKS` instead (see `opening`).
     pub(crate) play_busy: bool,
     pub(crate) poster_cache: HashMap<String, Arc<RenderImage>>,
     pub(crate) poster_pending: HashSet<String>,
@@ -882,20 +883,23 @@ impl TvReceiverApp {
         .detach();
     }
 
+    /// "Opening…": a play is opening or the link queue holds any link, waiting or running.
+    pub(crate) fn opening(&self) -> bool {
+        self.play_busy || peartube::worker::LINKS.busy()
+    }
+
     /// Opens a link. Links run one at a time in arrival order (`LINKS`), so the newest link always lands last.
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.play_busy = true;
         self.error = None;
-        cx.notify();
         let turn = peartube::worker::LINKS.join();
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let _turn = turn.await;
+            let turn = turn.await;
             let res = match worker().await {
                 Ok(w) => w.open_uri(&uri).await,
                 Err(err) => Err(err),
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.play_busy = false;
+            let _ = this.update_in(cx, move |this, window, cx| {
                 match res {
                     Ok(open) => {
                         if let Some(entry) = open.entry {
@@ -907,6 +911,8 @@ impl TvReceiverApp {
                         this.set_error(err, cx);
                     }
                 }
+                // Counted out before the redraw, so "Opening…" clears once the last queued link is done.
+                drop(turn);
                 cx.notify();
             });
         })
@@ -3431,7 +3437,7 @@ impl TvReceiverApp {
                             .items_center()
                             .gap_2()
                             .when(show_next, |row| {
-                                row.child(Button::new("tv-hud-next").ghost().small().disabled(self.play_busy).label(next_btn_label).on_click(cx.listener(|this, _, window, cx| {
+                                row.child(Button::new("tv-hud-next").ghost().small().disabled(self.opening()).label(next_btn_label).on_click(cx.listener(|this, _, window, cx| {
                                     this.hud_until = Instant::now() + SHOW_HUD;
                                     this.play_next_in_video_queue(window, cx);
                                 })))

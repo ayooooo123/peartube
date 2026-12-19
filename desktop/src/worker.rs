@@ -1836,27 +1836,47 @@ static LAUNCHER: Launcher = Launcher::new();
 /// an access key it added), so every link runs to completion and the newest one lands last.
 pub struct LinkQueue {
     tail: Mutex<Option<futures_util::future::Shared<oneshot::Receiver<()>>>>,
+    /// Links waiting or running.
+    held: std::sync::atomic::AtomicUsize,
 }
 
 /// A link's turn; dropping it (the link finished, failed or was abandoned) lets the next link start.
 pub struct LinkTurn {
     _done: oneshot::Sender<()>,
+    _held: Held,
+}
+
+/// Counts one link in the queue from the moment it arrives; dropping it on any exit path (done, error, abandoned
+/// before its turn) counts it out.
+struct Held(&'static LinkQueue);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl LinkQueue {
     pub const fn new() -> Self {
-        Self { tail: parking_lot::const_mutex(None) }
+        Self { tail: parking_lot::const_mutex(None), held: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    /// `true` while the queue holds any link, waiting or running: the app shows "Opening…" until the last one is done.
+    pub fn busy(&self) -> bool {
+        self.held.load(Ordering::SeqCst) > 0
     }
 
     /// Takes the link's place in line now, so call it when the link arrives; resolves once every earlier link is done.
-    pub fn join(&self) -> impl Future<Output = LinkTurn> + use<> {
+    pub fn join(&'static self) -> impl Future<Output = LinkTurn> + use<> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        let held = Held(self);
         let (done, finished) = oneshot::channel();
         let earlier = self.tail.lock().replace(futures_util::FutureExt::shared(finished));
         async move {
             if let Some(earlier) = earlier {
                 let _ = earlier.await;
             }
-            LinkTurn { _done: done }
+            LinkTurn { _done: done, _held: held }
         }
     }
 }
@@ -2317,7 +2337,8 @@ mod tests {
     /// `run_worker_loop`) or, for links, a `LINKS` turn taken on arrival and then `worker()`. A fake async engine
     /// answers "Not started" before its start like `worklet/worker.js`, and each call waits until the row releases it,
     /// so a row can make an earlier link slow and a later one fast. Asserts that the start comes first, links finish
-    /// in arrival order, and the newest link is what the app shows.
+    /// in arrival order, the newest link is what the app shows, and the app stays busy ("Opening…") while the queue
+    /// holds any link, waiting or running.
     #[test]
     fn launch_links_run_after_the_engine_starts_and_the_newest_lands_last() {
         use futures_util::task::LocalSpawnExt;
@@ -2362,41 +2383,55 @@ mod tests {
             }
         }
         use Caller::*;
-        type Row = (&'static str, &'static [Caller], bool, &'static [&'static str], &'static [&'static str], Option<&'static str>);
-        let cases: [Row; 9] = [
-            ("Mac: link before startup", &[Link("A"), Follow], true, &["start", "open A"], &["start", "open A"], Some("A")),
-            ("Mac: link after startup", &[Follow, Link("A")], true, &["start", "open A"], &["start", "open A"], Some("A")),
+        /// (name, callers, start ok, the order the row releases calls, the engine's log, what shows, whether the app
+        /// is busy after each release)
+        type Row = (
+            &'static str,
+            &'static [Caller],
+            bool,
+            &'static [&'static str],
+            &'static [&'static str],
+            Option<&'static str>,
+            &'static [bool],
+        );
+        let cases: [Row; 10] = [
+            ("Mac: link before startup", &[Link("A"), Follow], true, &["start", "open A"], &["start", "open A"], Some("A"), &[true, false]),
+            ("Mac: link after startup", &[Follow, Link("A")], true, &["start", "open A"], &["start", "open A"], Some("A"), &[true, false]),
             ("Mac: two links keep their order", &[Follow, Link("A"), Link("B")], true, &["start", "open A", "open B"], &[
                 "start", "open A", "open B",
-            ], Some("B")),
+            ], Some("B"), &[true, true, false]),
             ("receiver: pairing link before boot", &[Link("A"), ReceiverBoot], true, &["start", "open A"], &[
                 "start",
                 "receiver_start",
                 "open A",
-            ], Some("A")),
+            ], Some("A"), &[true, false]),
             ("receiver: link after boot", &[ReceiverBoot, Link("A")], true, &["start", "open A"], &[
                 "start",
                 "receiver_start",
                 "open A",
-            ], Some("A")),
+            ], Some("A"), &[true, false]),
             ("Mac: a failed start still lets the link through", &[Follow, Link("A")], false, &["start", "open A"], &[
                 "start failed",
                 "open A: Not started",
-            ], None),
+            ], None, &[true, false]),
             ("Mac: link A slow, link B fast", &[Follow, Link("A"), Link("B")], true, &["start", "open B", "open A"], &[
                 "start", "open A", "open B",
-            ], Some("B")),
+            ], Some("B"), &[true, true, false]),
             ("Mac: A slow, B fast, both before startup", &[Link("A"), Link("B"), Follow], true, &[
                 "start", "open B", "open A",
-            ], &["start", "open A", "open B"], Some("B")),
+            ], &["start", "open A", "open B"], Some("B"), &[true, true, false]),
             ("receiver: link A slow, link B fast", &[ReceiverBoot, Link("A"), Link("B")], true, &[
                 "start", "open B", "open A",
-            ], &["start", "receiver_start", "open A", "open B"], Some("B")),
+            ], &["start", "receiver_start", "open A", "open B"], Some("B"), &[true, true, false]),
+            ("receiver: A slow, B waiting: busy after A, idle only after B", &[ReceiverBoot, Link("A"), Link("B")], true, &[
+                "start", "open A", "open B",
+            ], &["start", "receiver_start", "open A", "open B"], Some("B"), &[true, true, false]),
         ];
         let mut failures = Vec::new();
-        for (name, callers, start_ok, releases, expected, shown) in cases {
+        for (name, callers, start_ok, releases, expected, shown, busy) in cases {
             let launcher = Rc::new(Launcher::new());
-            let links = LinkQueue::new();
+            // `join` takes the app's static queue; each row gets its own.
+            let links: &'static LinkQueue = Box::leak(Box::new(LinkQueue::new()));
             let engine = Rc::new(Engine::default());
             let mut pool = futures_executor::LocalPool::new();
             let spawner = pool.spawner();
@@ -2422,6 +2457,7 @@ mod tests {
                 };
                 assert!(spawned.is_ok(), "{name}: spawn");
             }
+            let linked = callers.iter().any(|caller| matches!(caller, Link(_)));
             pool.run_until_stalled();
             if !engine.log.borrow().is_empty() {
                 failures.push(format!("{name}: ran while the move was held: {:?}", engine.log.borrow()));
@@ -2431,9 +2467,17 @@ mod tests {
             if !engine.log.borrow().is_empty() {
                 failures.push(format!("{name}: ran before the start returned: {:?}", engine.log.borrow()));
             }
+            if links.busy() != linked {
+                failures.push(format!("{name}: busy {} with links queued: {linked}", links.busy()));
+            }
+            let mut busy_after = Vec::new();
             for call in releases {
                 engine.delay(call).open();
                 pool.run_until_stalled();
+                busy_after.push(links.busy());
+            }
+            if busy_after != busy {
+                failures.push(format!("{name}: busy after each release {busy_after:?}, want {busy:?}"));
             }
             if *engine.log.borrow() != expected.to_vec() || engine.shown.get() != shown {
                 failures.push(format!(
@@ -2443,7 +2487,7 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(failures, Vec::<String>::new(), "the start comes first, links finish in order, the newest shows");
+        assert_eq!(failures, Vec::<String>::new(), "the start comes first, links finish in order, the newest shows, busy until the last link is done");
     }
 
     #[test]

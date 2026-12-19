@@ -4919,7 +4919,8 @@ function heldSong (key) {
 }
 function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
 function canResumeMusic () {
-  return !savedMusicView() || queue.every(e => e.savedOnly && heldSong(e.key))
+  const current = queue[queueIndex]
+  return !savedMusicView() || (current?.savedOnly && heldSong(current.key) && npState !== 'error')
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
@@ -10991,6 +10992,9 @@ function startVideoQueue (items, startIdx = 0, opts = {}) {
 }
 
 function startShowQueue (t, startItem, doShuffle, startAt) {
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
+    return toast('This episode is not available to play.')
+  }
   const startSeason = startItem && startItem.season != null
     ? Number(startItem.season)
     : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
@@ -11027,7 +11031,8 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
     return
   }
-  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key || (startItem.e.id && x.id === startItem.e.id))) : 0
+  const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
+  if (idx < 0) return toast('This episode is not available to play.')
   startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
 }
 

@@ -245,7 +245,16 @@ async function withLibrary(results, run, resolved = results[0], audio) {
     const path = req.url.split('?')[0]
     if (audio && path.startsWith('/audio/')) {
       res.setHeader('content-type', 'audio/flac')
-      return res.end(audio)
+      res.setHeader('accept-ranges', 'bytes')
+      const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '')
+      if (!range) return res.end(audio)
+      const start = Number(range[1])
+      const end = range[2] ? Math.min(Number(range[2]), audio.length - 1) : audio.length - 1
+      res.writeHead(206, {
+        'content-range': `bytes ${start}-${end}/${audio.length}`,
+        'content-length': end - start + 1
+      })
+      return res.end(audio.subarray(start, end + 1))
     }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/external/config')
@@ -283,6 +292,9 @@ for (const action of [
   'resume',
   'pause row',
   'pause album',
+  'resume row',
+  'resume album',
+  'resume missing',
   'regular'
 ]) {
   test(`Music queue after eviction: ${action}`, async () => {
@@ -292,7 +304,7 @@ for (const action of [
       title: 'Dawn',
       trackNo: 1,
       hz: 440,
-      secs: 5
+      secs: 90
     })
     const results = ['Dawn', 'Beacon', 'Coda'].map((key, i) => ({
       key,
@@ -327,7 +339,8 @@ for (const action of [
         if (action !== 'regular') await evaluate(`$('listenSaved').click()`)
         await evaluate(`document.querySelector('#albums .album-open').click()`)
         await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
-        const last = action === 'previous' || action === 'repeat'
+        const resumeLast = action.startsWith('resume ')
+        const last = action === 'previous' || action === 'repeat' || resumeLast
         await evaluate(
           `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
         )
@@ -338,11 +351,17 @@ for (const action of [
         const pause = action.startsWith('pause ')
         if (pause) await waitFor('audioEl.currentTime > 0.1', 'audio progressed')
         else await evaluate('audioEl.pause()')
+        if (resumeLast) {
+          await waitFor('audioEl.seekable.length && audioEl.seekable.end(0) > 77', 'seekable FLAC')
+          await evaluate('audioEl.currentTime = 77')
+          await waitFor('!audioEl.seeking && audioEl.currentTime >= 77', 'paused at 77 seconds')
+        }
         if (action === 'shuffle') await evaluate('shuffleUpcoming()')
         if (action === 'repeat') await evaluate('transportAction.Repeat()')
         const evicted =
           action === 'repeat' || action === 'resume' ? 0 : action === 'shuffle' ? 2 : 1
         results[evicted].cachedBytes = 0
+        if (action === 'resume missing') results[2].cachedBytes = 0
         if (action === 'restored') {
           const before = await evaluate('performance.timeOrigin')
           await send('Page.reload')
@@ -353,6 +372,23 @@ for (const action of [
         } else {
           await evaluate('refresh()')
           await waitFor(`S.entries[${evicted}].cachedBytes === 0`, 'refreshed catalog')
+        }
+        if (resumeLast) {
+          const missing = action === 'resume missing'
+          const selector =
+            action === 'resume row' ? '[data-track="Coda"] .track-play' : '[data-album]'
+          const state = await evaluate(`(() => {
+            const changes = new MutationObserver(() => {})
+            changes.observe(audioEl, { attributes: true, attributeFilter: ['src'] })
+            ${missing ? 'musicToggle()' : `document.querySelector('#detailBody ${selector}').click()`}
+            const writes = changes.takeRecords().length
+            changes.disconnect()
+            return [queue[queueIndex].key, audioEl.currentTime >= 77, audioEl.paused, writes]
+          })()`)
+          assert.deepEqual(state, ['Coda', true, missing, 0])
+          if (missing)
+            assert.match(await evaluate(`$('toast').textContent`), /no longer saved here/)
+          return
         }
         if (pause) {
           const selector =
@@ -544,6 +580,41 @@ for (const action of [
       if (action === 'unavailable') assert.equal(await evaluate(`$('pNextBtn').hidden`), true)
     })
   })
+}
+
+for (const savedOnly of [false, true]) {
+  for (const locked of [false, true]) {
+    test(`Episode Continue: locked ${locked}, Saved here ${savedOnly}`, async () => {
+      const results = ['first', 'second'].map((key, i) => ({
+        key,
+        title: 'Episodes',
+        id: 'imdb:tt0133093:s01e0' + (i + 1),
+        season: 1,
+        episode: i + 1,
+        sha256: String(i).repeat(64),
+        size: 1080,
+        cachedBytes: 1080,
+        streamUrl: '/video/' + key,
+        locked: i === 1 && locked
+      }))
+      await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+        await evaluate(
+          `watchStore[watchId(S.entries[1])] = { at: 77, dur: 300, t: Date.now() }; renderLibrary(true)`
+        )
+        if (savedOnly) await evaluate(`$('watchSaved').click()`)
+        await waitFor(
+          `document.querySelector('#watchHero .primary').textContent.includes('Continue')`,
+          'continue'
+        )
+        await evaluate(`document.querySelector('#watchHero .primary').click()`)
+        assert.equal(await evaluate('playerEntry?.key || null'), locked ? null : 'second')
+        assert.equal(await evaluate('videoQueueIdx'), locked ? -1 : 1)
+        assert.equal(externalPlays.length, 0)
+      })
+    })
+  }
 }
 
 for (const scenario of ['regular', 'reload', 'back', 'eviction']) {

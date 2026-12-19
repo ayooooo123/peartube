@@ -25,7 +25,7 @@ use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
 use peartube::pairing::{PairOperation, Pairing, WelcomeMode};
-use peartube::settings::{AccountMigration, PendingMigration, Settings, SourceSpec};
+use peartube::settings::{AccountMigration, ImportSnapshot, PendingMigration, Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
 use peartube::worker::{
@@ -223,6 +223,18 @@ pub struct PendingLocalMigration {
     /// Dropped once the user has answered and the account switch is done (or cancelled): the invite link that paired
     /// keeps its `LINKS` turn until then.
     pub done: futures_channel::oneshot::Sender<()>,
+}
+
+// Only the original account's import inputs. Do not serialize the join
+// request, recovery credentials, an API client or a Soulseek password.
+#[derive(Serialize, Deserialize)]
+struct AccountImport {
+    sources: Vec<SourceSpec>,
+    meta: Vec<String>,
+    watch: HashMap<String, WatchProgress>,
+    shelves: Vec<VisitedShelf>,
+    creators: Vec<DiscoverCreator>,
+    soulseek: Option<(String, bool)>,
 }
 
 pub enum Screen {
@@ -6868,8 +6880,96 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         self.pair_error = None;
-        let merge_local_data = migration != AccountMigration::Replace;
+        let retry = self.settings.link_pending;
+        if migration == AccountMigration::Replace || !(retry || self.settings.is_onboarded()) {
+            return self.open_linked_account(
+                operation, master_seed, mnemonic, channel_key, account_key, inviter_name, migration, None, cx,
+            );
+        }
 
+        if !retry && (self.vault_epoch == 0 || self.vault.locked) {
+            keychain::zeroize_string(&mut master_seed);
+            keychain::zeroize_string(&mut mnemonic);
+            self.pairing.finish(operation);
+            self.pair_error = Some("Wait for the original library to open and unlock it before importing.".into());
+            cx.notify();
+            return Task::ready(());
+        }
+
+        // Capture before publishing the pending marker or closing A. A retry
+        // must never query whichever account the worker subsequently opened.
+        let saved = self.settings.pending_migration.as_ref().and_then(|p| p.snapshot.clone());
+        let vaulted = self.vault.configured;
+        let original = (!retry).then(|| (self.api_client(), AccountImport {
+            sources: self.settings.sources.clone(),
+            meta: self.settings.meta_sources.clone(),
+            watch: self.watch_history.clone(),
+            shelves: self.visited_shelves.clone(),
+            creators: self.discover_creators.clone(),
+            soulseek: None,
+        }));
+        cx.spawn(async move |this, cx| {
+            let prepared = run_blocking(move || -> Result<_, String> {
+                if let Some((client, mut data)) = original {
+                    let client = client.ok_or("Wait for your original library to open, then retry the import.")?;
+                    if data.creators.is_empty() {
+                        data.creators = client.list_discover_creators()?;
+                    }
+                    let soulseek = client.get_soulseek_settings()?;
+                    if !soulseek.user.is_empty() {
+                        data.soulseek = Some((soulseek.user, soulseek.share));
+                    }
+                    let snapshot = ImportSnapshot::capture(&data, vaulted)?;
+                    Ok((data, snapshot))
+                } else {
+                    let snapshot = saved.ok_or("The original import is unavailable. Choose Replace to continue without importing.")?;
+                    Ok((snapshot.restore()?, snapshot))
+                }
+            }).await.and_then(|result| result);
+
+            let next = this.update(cx, |this, cx| {
+                let ready = prepared.and_then(|inputs| {
+                    if !retry && (this.settings.sources != inputs.0.sources
+                        || this.settings.meta_sources != inputs.0.meta
+                        || this.vault.configured != vaulted || this.vault.locked)
+                    {
+                        return Err("Your original library changed. Retry with your latest changes.".to_string());
+                    }
+                    Ok(inputs)
+                });
+                match ready {
+                    Ok(inputs) => this.open_linked_account(
+                        operation, master_seed, mnemonic, channel_key, account_key, inviter_name, migration, Some(inputs), cx,
+                    ),
+                    Err(err) => {
+                        keychain::zeroize_string(&mut master_seed);
+                        keychain::zeroize_string(&mut mnemonic);
+                        this.pairing.finish(operation);
+                        this.pair_error = Some(format!("Could not prepare the account import: {err}").into());
+                        cx.notify();
+                        Task::ready(())
+                    }
+                }
+            });
+            if let Ok(linking) = next {
+                linking.await;
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_linked_account(
+        &mut self,
+        operation: PairOperation,
+        mut master_seed: String,
+        mut mnemonic: String,
+        channel_key: String,
+        account_key: String,
+        inviter_name: String,
+        migration: AccountMigration,
+        inputs: Option<(AccountImport, ImportSnapshot)>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         let old_channel = self.settings.pending_migration.as_ref()
             .map(|pending| pending.source.clone())
             .or_else(|| self.status.as_ref().map(|s| s.channel.clone()))
@@ -6877,9 +6977,9 @@ impl PearTube {
 
         // Before replacing an existing identity, make an interrupted launch
         // require explicit credentials. A failed first write leaves A running.
-        let retry = self.settings.link_pending;
-        if self.settings.is_onboarded() || (retry && self.settings.migration_for_link(0, &channel_key).is_none()) {
-            let intent = PendingMigration { choice: migration, source: old_channel.clone(), target: channel_key.clone() };
+        let (import, snapshot) = inputs.unzip();
+        if self.settings.is_onboarded() || (self.settings.link_pending && self.settings.migration_for_link(0, &channel_key).is_none()) {
+            let intent = PendingMigration { choice: migration, source: old_channel.clone(), target: channel_key.clone(), snapshot };
             let staged = library_folder(&DATA_DIR, &old_channel)
                 .map_err(|err| err.to_string())
                 .and_then(|_| self.settings.begin_account_switch(self.vault.configured, intent));
@@ -6892,25 +6992,6 @@ impl PearTube {
                 return Task::ready(());
             }
         }
-        let (old_sources, old_meta, old_watch, old_creators, old_shelves, old_api) = if merge_local_data {
-            let (watch, shelves) = if retry && !self.vault.configured && !old_channel.is_empty() {
-                library_folder(&DATA_DIR, &old_channel)
-                    .map(|dir| (load_watch_history(&dir), load_visited_shelves(&dir)))
-                    .unwrap_or_default()
-            } else {
-                (self.watch_history.clone(), self.visited_shelves.clone())
-            };
-            (
-                self.settings.sources.clone(),
-                self.settings.meta_sources.clone(),
-                watch,
-                self.discover_creators.clone(),
-                shelves,
-                self.api_client(),
-            )
-        } else {
-            Default::default()
-        };
         self.account_syncing = false;
         let gate = self.library_gate.clone();
         if self.settings.link_pending {
@@ -6935,7 +7016,7 @@ impl PearTube {
         if !old_channel.is_empty() && !old_channel.eq_ignore_ascii_case(&boot_settings.tracker) {
             boot_settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(&old_channel));
         }
-        if !merge_local_data {
+        if migration == AccountMigration::Replace {
             boot_settings.sources.clear();
             boot_settings.meta_sources.clear();
         }
@@ -6943,12 +7024,6 @@ impl PearTube {
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let old_slsk = if let Some(client) = old_api {
-                run_blocking(move || client.get_soulseek_settings().ok()).await.ok().flatten()
-            } else {
-                None
-            };
-
             // Approval does not change the owner. Drain edits queued for A
             // before advancing the epoch and opening B under the same lock.
             let _guard = gate.lock().await;
@@ -6995,7 +7070,60 @@ impl PearTube {
             keychain::zeroize_string(&mut master_seed);
             keychain::zeroize_string(&mut mnemonic);
 
-            let linked = claimed.and_then(|(w, st, vault)| {
+            let linked = async {
+                let (w, st, vault) = claimed?;
+                if migration == AccountMigration::Import {
+                    w.migrate_local_library().await?;
+                }
+                if let Some(data) = import {
+                    let now_ms = now_epoch_ms();
+                    for src in data.sources {
+                        let k = src.key.to_ascii_lowercase();
+                        if !k.is_empty() && !k.eq_ignore_ascii_case(&st.channel) {
+                            w.account_put(&format!("source:{k}"), json!({
+                                "key": k, "kind": "channel", "alias": src.alias, "addedAt": now_ms,
+                            })).await?;
+                        }
+                    }
+                    for raw_meta in &data.meta {
+                        if let Some(k) = normalize_meta_key(raw_meta) {
+                            w.account_put(&format!("meta:{k}"), json!({
+                                "key": k, "uri": format!("peartube://meta/{k}"), "addedAt": now_ms,
+                            })).await?;
+                        }
+                    }
+                    for prog in data.watch.values() {
+                        if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
+                            w.account_put(&format!("watch:{}", prog.entry_key), json!({
+                                "key": prog.entry_key, "id": prog.id, "positionMs": prog.position_ms,
+                                "durationMs": prog.duration_ms, "updatedAt": normalize_ts_ms(prog.updated_at),
+                            })).await?;
+                        }
+                    }
+                    for c in data.creators {
+                        if !c.source.is_empty() && !c.id.is_empty() {
+                            w.account_put(&format!("discover:{}:{}", c.source, c.id), json!({
+                                "source": c.source, "id": c.id, "name": c.name, "url": c.url,
+                                "handle": c.handle, "addedAt": now_ms,
+                            })).await?;
+                        }
+                    }
+                    for sh in data.shelves {
+                        if !sh.peer.is_empty() {
+                            w.account_put(&format!("shelf:{}", sh.peer), json!({
+                                "peer": sh.peer, "label": sh.peer, "visitedAt": sh.visited_at,
+                            })).await?;
+                        }
+                    }
+                    if let Some((user, share)) = data.soulseek {
+                        w.account_put("soulseek:config", json!({
+                            "username": user, "sharePublicMusic": share,
+                        })).await?;
+                    }
+                }
+
+                // Only retire the snapshot when the import and settings write
+                // have both succeeded. Failed writes leave an explicit retry.
                 this.update(cx, |this, cx| {
                     boot_settings.save_for_vault(vault.configured)?;
                     this.vault = vault;
@@ -7005,110 +7133,13 @@ impl PearTube {
                     this.entries.clear();
                     this.catalog = crate::catalog::Catalog::default();
                     this.show_list(cx);
-                    Ok((w, st))
+                    Ok::<(), String>(())
                 })
                 .map_err(|_| "Account window closed")?
-            });
+            }.await;
 
             match linked {
-                Ok((w, st)) => {
-                    if migration == AccountMigration::Import {
-                        let _ = w.migrate_local_library().await;
-                    }
-                    if merge_local_data {
-                        let now_ms = now_epoch_ms();
-                        for src in &old_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if !k.is_empty() && k != st.channel.to_ascii_lowercase() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &old_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in old_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &old_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &old_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        if let Some(slsk) = old_slsk
-                            && !slsk.user.is_empty()
-                        {
-                            let _ = w
-                                .account_put(
-                                    "soulseek:config",
-                                    json!({
-                                        "username": slsk.user,
-                                        "sharePublicMusic": slsk.share,
-                                    }),
-                                )
-                                .await;
-                        }
-                    }
-
+                Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
                         let label = if !inviter_name.is_empty() {
                             format!("Linked to “{inviter_name}” — Account Sync active.")

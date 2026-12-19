@@ -3,6 +3,9 @@
 //! and private routing. Kept in private settings.json, never inside Corestore.
 
 use serde::{Deserialize, Serialize};
+use ring::{aead, hkdf, rand::{SecureRandom, SystemRandom}};
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 
 use crate::worker::DATA_DIR;
 
@@ -29,6 +32,64 @@ pub struct PendingMigration {
     pub choice: AccountMigration,
     pub source: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<ImportSnapshot>,
+}
+
+// The snapshot and consent share one atomic settings write. Never put
+// plaintext activity from a configured vault into settings.json.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ImportSnapshot {
+    Local(String),
+    Sealed { nonce: [u8; 12], ciphertext: Vec<u8> },
+}
+
+impl ImportSnapshot {
+    fn key() -> Result<aead::LessSafeKey, String> {
+        let mut vmk = crate::keychain::load_key("Authorize the pending PearTube account import")?;
+        if vmk.len() != 64 || !vmk.iter().all(u8::is_ascii_hexdigit) {
+            crate::keychain::zeroize_bytes(&mut vmk);
+            return Err("Invalid vault key. Unlock the original account and retry.".into());
+        }
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"PearTube Mac account import v1");
+        let prk = salt.extract(&vmk);
+        crate::keychain::zeroize_bytes(&mut vmk);
+        let key = prk.expand(&[b"snapshot"], &aead::AES_256_GCM).map_err(|_| "Cannot protect the account import")?;
+        Ok(aead::LessSafeKey::new(key.into()))
+    }
+
+    pub fn capture(data: &impl Serialize, vaulted: bool) -> Result<Self, String> {
+        let json = serde_json::to_string(data).map_err(|e| e.to_string())?;
+        if !vaulted {
+            return Ok(Self::Local(json));
+        }
+        let mut nonce = [0; 12];
+        SystemRandom::new().fill(&mut nonce).map_err(|_| "Cannot protect the account import")?;
+        let mut ciphertext = json.into_bytes();
+        Self::key()?.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::empty(),
+            &mut ciphertext,
+        ).map_err(|_| "Cannot protect the account import")?;
+        Ok(Self::Sealed { nonce, ciphertext })
+    }
+
+    pub fn restore<T: serde::de::DeserializeOwned>(&self) -> Result<T, String> {
+        match self {
+            Self::Local(json) => serde_json::from_str(json),
+            Self::Sealed { nonce, ciphertext } => {
+                let mut bytes = ciphertext.clone();
+                let plaintext = Self::key()?.open_in_place(
+                    aead::Nonce::assume_unique_for_key(*nonce),
+                    aead::Aad::empty(),
+                    &mut bytes,
+                ).map_err(|_| "Cannot unlock the saved account import")?;
+                let decoded = serde_json::from_slice(plaintext);
+                crate::keychain::zeroize_bytes(&mut bytes);
+                decoded
+            }
+        }.map_err(|_| "Cannot read the saved account import".to_string())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,7 +172,12 @@ impl Settings {
     pub fn migration_for_link(&self, local_items: usize, target: &str) -> Option<AccountMigration> {
         if self.link_pending {
             let pending = self.pending_migration.as_ref()?;
-            pending.target.eq_ignore_ascii_case(target).then_some(pending.choice)
+            // A phrase has no verified channel before startup. Two unknown
+            // destinations cannot establish consent for the same account.
+            (!target.is_empty()
+                && pending.target.eq_ignore_ascii_case(target)
+                && (pending.choice == AccountMigration::Replace || pending.snapshot.is_some()))
+                .then_some(pending.choice)
         } else {
             (local_items == 0).then_some(AccountMigration::MergeWithoutUploads)
         }
@@ -154,6 +220,9 @@ impl Settings {
             stripped.bootstrap.clear();
             // Never reopen plaintext history on a cold retry of an encrypted account.
             if let Some(pending) = stripped.pending_migration.as_mut() {
+                if matches!(pending.snapshot, Some(ImportSnapshot::Local(_))) {
+                    return Err("Unlock your vault before restarting this account import.".into());
+                }
                 pending.source.clear();
             }
             stripped
@@ -165,10 +234,18 @@ impl Settings {
         let file = DATA_DIR.join("settings.json");
         let tmp = file.with_extension("json.tmp");
         std::fs::create_dir_all(&*DATA_DIR).map_err(|err| err.to_string())?;
-        let mut output = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(&mut output, &to_write).map_err(|e| e.to_string())?;
+        let file_out = std::fs::OpenOptions::new()
+            .create(true).truncate(true).write(true).mode(0o600)
+            .open(&tmp).map_err(|e| e.to_string())?;
+        let mut output = BufWriter::new(file_out);
         if self.link_pending {
-            output.sync_all().map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut output, &to_write)
+        } else {
+            serde_json::to_writer_pretty(&mut output, &to_write)
+        }.map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())?;
+        if self.link_pending {
+            output.get_ref().sync_all().map_err(|e| e.to_string())?;
         }
         std::fs::rename(&tmp, &file).map_err(|err| err.to_string())?;
         if self.link_pending {
@@ -270,10 +347,17 @@ mod tests {
         let mut settings = Settings { link_pending: true, ..Settings::default() };
         assert_eq!(settings.migration_for_link(0, "b"), None, "ask again for legacy pending links");
         for choice in [AccountMigration::Replace, AccountMigration::Import] {
-            settings.pending_migration = Some(PendingMigration { choice, source: "a".into(), target: "b".into() });
+            settings.pending_migration = Some(PendingMigration {
+                choice,
+                source: "a".into(),
+                target: "b".into(),
+                snapshot: Some(ImportSnapshot::capture(&["creator-a"], false).unwrap()),
+            });
             let restarted: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
             assert_eq!(restarted.migration_for_link(0, "b"), Some(choice));
             assert_eq!(restarted.migration_for_link(0, "c"), None, "consent does not cover a different invite");
+            settings.pending_migration.as_mut().unwrap().target.clear();
+            assert_eq!(settings.migration_for_link(0, ""), None, "a new phrase must ask again");
         }
     }
 

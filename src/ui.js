@@ -4854,14 +4854,18 @@ function renderMusic (force) {
   const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all)
+  // Keep the full album for its partial-save badge, but build every song list
+  // and queue from held rows before choosing the preferred copy of a like.
+  const songs = listenSaved ? all.map(t => ({ ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) })) : all
+  const tracks = albumTracksList(songs)
+  const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+    ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature

@@ -14,6 +14,7 @@ import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
+import { page } from '../src/ui.js'
 import { createSettings } from '../src/settings.js'
 
 const TOKEN = randomBytes(16).toString('hex')
@@ -237,6 +238,56 @@ async function launchBrowser() {
   }
   return { send, evaluate, waitFor, issues, close }
 }
+
+test('Saved here filters Tracks, Liked and Play all within a partial album', async () => {
+  const results = ['Held', 'Remote'].map((name, i) => ({
+    key: name,
+    title: 'Band - Album S01E0' + (i + 1),
+    music: { artist: 'Band', album: 'Album', title: name },
+    id: 'mb:album:s01e0' + (i + 1),
+    seriesKey: 'album',
+    season: 1,
+    episode: i + 1,
+    sha256: String(i).repeat(64),
+    size: 100,
+    cachedBytes: i ? 0 : 50,
+    streamUrl: '/audio/' + name
+  }))
+  const server = createServer((req, res) => {
+    const path = req.url.split('?')[0]
+    res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    res.end(path === '/' ? page : JSON.stringify({ results, sources: [], jobs: [], plugins: [] }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  let browser
+  try {
+    browser = await launchBrowser()
+    const { send, evaluate, waitFor } = browser
+    const url = `http://127.0.0.1:${server.address().port}/#listen/tracks`
+    await send('Page.navigate', { url })
+    const rows = `document.querySelectorAll('#albums [data-track]')`
+    await waitFor(`${rows}.length === 2`, 'both tracks')
+    await evaluate(`for (const row of ${rows}) row.querySelector('.heart-btn').click()`)
+    await evaluate(`$('listenLiked').click()`)
+    await waitFor(`location.hash === '#listen/liked' && ${rows}.length === 2`, 'both likes')
+    await evaluate(`$('listenSaved').click()`)
+    assert.equal(await evaluate(`${rows}.length`), 1, 'one saved like')
+    await evaluate(`location.hash = '#listen/tracks'`)
+    await waitFor(`$('listenLiked').getAttribute('aria-pressed') === 'false'`, 'Tracks')
+    assert.equal(await evaluate(`${rows}.length`), 1, 'one saved track')
+    assert.deepEqual(
+      await evaluate(
+        `(() => { $('listenActs').querySelector('button').click(); return queue.map(e => e.key) })()`
+      ),
+      ['Held']
+    )
+    await evaluate(`$('listenSaved').click()`)
+    assert.equal(await evaluate(`${rows}.length`), 2, 'unfiltered tracks')
+  } finally {
+    await browser?.close()
+    server.close()
+  }
+})
 
 test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, async () => {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-craft-node-'))

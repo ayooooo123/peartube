@@ -43,6 +43,7 @@ import {
   MIRRORED_LIST,
   RELEASE_ID,
   STAGED_OWNERS,
+  forgetStaged,
   stagedOwners
 } from './providers/staging.js'
 import { createYoutubePlugin } from './providers/youtube.js'
@@ -1900,6 +1901,8 @@ export async function createMirrorHost({
             logger.debug('mirror sidecar unlink failed:', err?.message || err)
           }
         }
+        // Keep the ledger entry for a retry if the ownership update fails.
+        forgetStaged(dirname(full), basename(full))
         delete watchLedger[ledgerKey]
         changed = true
         dropEmptyAlbumFolder(dirname(full), root)

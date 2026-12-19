@@ -2771,6 +2771,7 @@ class TvModel(
                         if (ev.status.configured) scrubLocalPersonalFiles()
                         if (!ev.status.locked && prevLocked) {
                             syncFromAccount()
+                            refreshAcquireJobs()
                             loadExternalConfig()
                         }
                     }
@@ -3178,22 +3179,24 @@ class TvModel(
                 _discoverSavingUrls.value = emptySet()
                 _externalSaves.value = ExternalSaves()
                 _acquireJobs.value = emptyList()
-                pollExternalSaves()
                 return@onSuccess
             }
             val view = jobSessions.resume(channel, current).apply(answer.jobs, answer.complete, snapshot).view
             _externalSaves.value = view.saves
             _acquireJobs.value = view.jobs
+            if (view.saves.pending) pollExternalSaves()
         }
     }
 
     /** Reads the job list every 2 s while a save from the external video page runs, so its button follows it. */
     private fun pollExternalSaves() {
-        if (externalSavesPoll?.isActive == true) return
+        fun pending() = _externalSaves.value.pending && _status.value?.guest != true &&
+            !_firstRunState.value.accountMode.isGuestLike && !_apiUrl.value.isNullOrBlank()
+        if (externalSavesPoll?.isActive == true || !pending()) return
         externalSavesPoll = scope.launch {
-            while (jobsRedacted || _externalSaves.value.pending) {
+            while (pending()) {
                 delay(2_000L)
-                if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
+                if (pending()) loadAcquireJobs()
             }
         }
     }

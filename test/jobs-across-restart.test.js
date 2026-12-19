@@ -739,6 +739,52 @@ test('Soulseek checks the account again after retry backoff', async (t) => {
   assert.equal(attempts, 1 + kind.payload.files.length)
 })
 
+test('deleting one mirrored track releases its name for an ordinary replacement', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-forget-owner-'))
+  const watchDir = join(storage, 'watch')
+  const album = join(watchDir, 'Album')
+  mkdirSync(album, { recursive: true })
+  const names = ['One.flac', 'Two.flac']
+  for (const name of names) writeFileSync(join(album, name), name)
+  const manifest = join(album, '.peartube-owners.json')
+  writeFileSync(
+    manifest,
+    JSON.stringify({ version: 1, owners: { 'One.flac': 'A', 'Two.flac': 'A' } })
+  )
+  writeFileSync(join(album, '.peartube-mirrored.json'), JSON.stringify(names))
+  const node = await createNode({ storage, bootstrap: [] })
+  const session = Object.create(node, { accountKey: { value: 'A', writable: true } })
+  const imports = []
+  session.put = (meta, stream) => {
+    imports.push([session.accountKey, stream.path])
+    return node.put(meta, stream)
+  }
+  let host
+  t.after(async () => {
+    await host?.close()
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  host = await createMirrorHost({
+    storage,
+    watchDir,
+    node: session,
+    acquirer: null,
+    mirrorChannel: false,
+    pollIntervalMs: 0
+  })
+  const row = JSON.parse(readFileSync(join(storage, 'mirror-watch.json')))['Album/One.flac']
+  assert.ok(row, 'first track imported')
+  await host.forgetImported([row])
+  assert.equal(existsSync(join(album, names[0])), false)
+  assert.deepEqual(JSON.parse(readFileSync(manifest)).owners, { 'Two.flac': 'A' })
+  imports.length = 0
+  session.accountKey = 'B'
+  writeFileSync(join(album, names[0]), 'my replacement')
+  await host.run('watch-dir')
+  assert.deepEqual(imports, [['B', join(album, names[0])]])
+})
+
 for (const root of ['watch', 'staging']) {
   test(`${root}: startup and live scans keep staged files with their owner`, async (t) => {
     const storage = mkdtempSync(join(tmpdir(), 'pt-import-owner-'))
@@ -992,6 +1038,21 @@ for (const busy of [false, true]) {
     assert.deepEqual(owned().sort(), files.sort())
   })
 }
+
+test('guest job lists do not report a locked account', async (t) => {
+  const state = {
+    node: { accountKey: '', status: () => ({ guest: true }) },
+    mirror: { jobsReady: true, listProviderJobs: () => [] }
+  }
+  const request = await serveJobs(t, state)
+  const commands = createPeerCommands(() => state)
+  for (const answer of [
+    (await request('jobs')).body,
+    await commands.dispatchControl('jobs.list')
+  ]) {
+    assert.deepEqual(answer, { jobs: [], complete: true })
+  }
+})
 
 test('locked job lists are redacted and incomplete until the matching account returns', async (t) => {
   const { node, options, jobId } = await interruptedSave(

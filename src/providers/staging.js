@@ -58,6 +58,21 @@ export function markStaged(dir, paths, accountKey) {
   writeJsonState(join(dir, STAGED_OWNERS), { version: 1, owners }, { mode: 0o600, spaces: 0 })
 }
 
+// A later user file can reuse the deleted name, including a case or Unicode alias.
+export function forgetStaged(dir, file) {
+  const owners = readOwners(dir)
+  if (!owners) return
+  const key = nameKey(file)
+  let changed = false
+  for (const name of Object.keys(owners)) {
+    if (nameKey(name) !== key) continue
+    delete owners[name]
+    changed = true
+  }
+  if (changed)
+    writeJsonState(join(dir, STAGED_OWNERS), { version: 1, owners }, { mode: 0o600, spaces: 0 })
+}
+
 // null means a user file; an empty key means unknown ownership, never an anonymous account.
 export function stagedOwners(dir) {
   try {

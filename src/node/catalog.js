@@ -284,7 +284,7 @@ export function createCatalog(ctx) {
     const references = []
     for (const { key, entry } of await collectRaw(null, null)) {
       if (entry?.blobs === hex && isStreamableAnnounce(entry)) {
-        references.push({ key, title: entry.title, size: entry.size })
+        references.push({ key, title: entry.title, size: entry.size, blob: entry.blob })
       }
     }
     return references
@@ -458,21 +458,20 @@ export function createCatalog(ctx) {
     }
     if (parsed.action === 'source')
       return { action: 'source', source: await ctx.sources.addSource(parsed) }
-    // A watch link's channel is where the video's peers are. Both public and private routing join an
-    // ephemeral `source-swarm:` topic (LRU-capped at 4 inside network.js) without following the channel.
-    if (parsed.sourceKey) {
-      ctx.net.joinEphemeralSource(parsed.sourceKey)
-    }
     if (parsed.action !== 'watch' || !parsed.entry?.blobs || !parsed.entry?.blob) {
       throw new Error('Unsupported or invalid watch link')
     }
     const { entry } = parsed
-    ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
-    if (parsed.sourceKey) ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
     const key = `watch/${entry.blobs}:${entry.blob.blockOffset}`
     // Newest last; an opened link that nothing plays any more leaves once 32 are held. A reference to the file, so it
     // lands under the file's gate, as an announce does (src/node/blobs.js removeSavedMedia).
     await ctx.blobs.withWatchGate(entry.blobs, () => {
+      // Only an admitted watch may acquire scopes or displace another ephemeral source.
+      if (parsed.sourceKey) {
+        ctx.net.joinEphemeralSource(parsed.sourceKey)
+        ctx.replication.registerKey(entry.blobs, `channel:${parsed.sourceKey}`)
+      }
+      ctx.replication.registerKey(entry.blobs, `watch:${entry.blobs}`)
       ephemeralWatches.delete(key)
       ephemeralWatches.set(key, {
         entry,
@@ -486,6 +485,10 @@ export function createCatalog(ctx) {
     }
     await ctx.blobs.warm(entry)
     ctx.update()
+    const cachedBytes = await ctx.blobs.entryCachedBytes(
+      ctx.blobs.blobCores.get(entry.blobs),
+      entry
+    )
     return {
       action: 'watch',
       entry: entryView({
@@ -494,9 +497,11 @@ export function createCatalog(ctx) {
         title: entry.title,
         size: entry.size,
         sha256: entry.sha256,
-        local: ctx.blobs.isOwnedBlob(entry.blobs),
+        local:
+          ctx.blobs.ownedBlobs.has(entry.blobs) ||
+          (ctx.blobs.slotSet.has(entry.blobs) && cachedBytes >= entry.size),
         pinned: ctx.blobs.isPinnedKey(key),
-        cachedBytes: await ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
+        cachedBytes,
         private: false,
         epoch: 0,
         locked: false,

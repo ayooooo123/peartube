@@ -12,6 +12,7 @@ import { Readable } from 'node:stream'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
 import Hypercore from 'hypercore'
+import Hyperblobs from 'hyperblobs'
 import { createNode } from '../src/index.js'
 import { decodeOp } from '../src/protocol.js'
 import { mnemonicToMasterSeed } from '../src/mnemonic.js'
@@ -228,6 +229,72 @@ async function until(fn, ms) {
     await new Promise((r) => setTimeout(r, 100))
   }
 }
+
+test('Remove all saved media: legacy slot consent is per range, including overlapping cuts', async (t) => {
+  const { a } = await twoNodes(t)
+  const slot = a.store.get({ name: 'blobs' })
+  await slot.ready()
+  t.after(() => slot.close())
+  const first = randomBytes(3 * 65536)
+  const second = randomBytes(2 * 524288)
+  const variable = await new Hyperblobs(slot, { blockSize: 65536 }).put(first)
+  const uniform = await new Hyperblobs(slot, { blockSize: 524288 }).put(second)
+  const add = (id, title, bytes, blob) =>
+    a.publishChannel({
+      type: 'announce',
+      id,
+      title,
+      size: bytes.length,
+      sha256: sha256(bytes),
+      blobs: slot.key.toString('hex'),
+      blob
+    })
+  const film = await add('imdb:tt0088763', 'Legacy', first, variable)
+  const alias = await add('imdb:tt0088764', 'Cut', first.subarray(65536), {
+    blockOffset: 1,
+    blockLength: 2,
+    byteOffset: 65536,
+    byteLength: 2 * 65536
+  })
+  const other = await add('imdb:tt0133093', 'Other', second, uniform)
+  assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
+  const kept = await a.removeSavedMedia({ include: [film.key] })
+  assert.deepEqual(
+    kept.shared.find((row) => row.key === film.key)?.sharedWith,
+    ['Cut'],
+    'overlapping unticked cut is reported'
+  )
+  assert.equal(await slot.count(0, slot.length), 5)
+  const one = await a.removeSavedMedia({ include: [film.key, alias.key] })
+  assert.equal(one.clearedBytes, first.length)
+  assert.equal(await slot.count(0, 3), 0)
+  const row = (await a.search(null)).find((x) => x.key === other.key)
+  const response = await fetch(row.streamUrl, { signal: AbortSignal.timeout(5000) })
+  assert.equal(
+    sha256(Buffer.from(await response.arrayBuffer())),
+    sha256(second),
+    'unticked film plays offline'
+  )
+  const all = await a.removeSavedMedia({ include: [film.key, alias.key, other.key] })
+  assert.equal(all.clearedBytes, second.length)
+  assert.equal(await slot.count(0, slot.length), 0)
+  assert.equal((await a.search(null)).find((x) => x.key === other.key).local, false)
+  assert.equal(
+    a.seedableCores().some(({ key }) => key === other.blobs),
+    false
+  )
+  const fresh = await new Hyperblobs(slot, { blockSize: 65536 }).put(first)
+  const unsafe = await add('imdb:tt0088765', 'Bad boundary', first, {
+    ...fresh,
+    byteOffset: fresh.byteOffset + 1
+  })
+  const refused = await a.removeSavedMedia({ include: [unsafe.key] })
+  assert.ok(
+    refused.unconfirmed.some((row) => row.key === unsafe.key),
+    'unverifiable range is reported'
+  )
+  assert.equal(await slot.count(fresh.blockOffset, slot.length), 3)
+})
 
 async function twoNodes(t, bOpts = {}, aOpts = {}, size = FILM_BYTES) {
   const dirA = mkdtempSync(join(tmpdir(), 'peartube-remove-saved-a-'))

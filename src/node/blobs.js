@@ -806,7 +806,7 @@ export async function createBlobs(ctx) {
   const isPinnedKey = (key) => pins.has(key)
   // Bytes of a file this node holds now, without asking any peer.
   async function heldBytes(entry) {
-    return isOwnedBlob(entry.blobs)
+    return ownedBlobs.has(entry.blobs)
       ? entry.size
       : entryCachedBytes(blobCores.get(entry.blobs), entry)
   }
@@ -1023,7 +1023,11 @@ export async function createBlobs(ctx) {
     const hex = op.blobs.toLowerCase()
     ctx.replication.registerKey(hex, `channel:${ctx.channel.primaryKey}`)
     if (op.wrappedKey) resolveVideoKey(op, ctx.channel.primaryKey)
-    if (ownedBlobs.has(hex) || slotSet.has(hex)) return true
+    return withHexGate(hex, () => adoptLocked(hex))
+  }
+
+  async function adoptLocked(hex) {
+    if (isOwnedBlob(hex)) return true
     const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
     try {
       await c.ready()
@@ -2336,6 +2340,83 @@ export async function createBlobs(ctx) {
       if (slotSet.has(hex)) continue
       const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decide(hex, true), busy)
       released += out === busy ? await decide(hex, false) : out
+    }
+    // Old installations stored several videos in one signed core. Never release the slot itself.
+    for (const { key: hex, core } of blobSlots) {
+      if (!core.length) continue
+      const decideSlot = async (gated) => {
+        const scanned = gated && (await ctx.channel.refreshPrimaryCache({ confirm: true }))
+        const rows = await ctx.catalog.entriesOfBlob(hex)
+        const copy = ({ key, title, size }) => ({ key, title, bytes: size })
+        // Check the signed byte boundaries before trusting channel-supplied block coordinates.
+        const boundary = async (byte, block) => {
+          if (byte === core.byteLength) return block === core.length
+          if (byte > core.byteLength) return false
+          const at = await core.seek(byte, { wait: false })
+          return at?.[0] === block && at[1] === 0
+        }
+        const ranges = []
+        for (const row of rows) {
+          const { blockOffset: start, blockLength, byteOffset, byteLength } = row.blob
+          const end = start + blockLength
+          // Clearing a span can also discard its Merkle leaves. It no longer needs consent.
+          if (end <= core.length && !(await core.count(start, end))) continue
+          if (
+            end > core.length ||
+            row.size !== byteLength ||
+            !(await boundary(byteOffset, start)) ||
+            !(await boundary(byteOffset + byteLength, end))
+          ) {
+            unconfirmed.push(...rows.map(copy))
+            return 0
+          }
+          ranges.push({ start, end, row })
+        }
+        ranges.sort((a, b) => a.start - b.start)
+        let bytes = 0
+        for (let i = 0; i < ranges.length;) {
+          // A cut may start in the middle of another film. Decide the overlapping group once.
+          const { start } = ranges[i]
+          let end = ranges[i].end
+          const group = [ranges[i++].row]
+          let byteEnd = group[0].blob.byteOffset + group[0].size
+          while (i < ranges.length && ranges[i].start < end) {
+            end = Math.max(end, ranges[i].end)
+            const row = ranges[i++].row
+            byteEnd = Math.max(byteEnd, row.blob.byteOffset + row.size)
+            group.push(row)
+          }
+          const kept = group.filter((r) => !ticked.has(r.key))
+          if (kept.length) {
+            onlyCopy.push(...kept.map(copy))
+            for (const row of group)
+              if (ticked.has(row.key))
+                shared.push({ ...copy(row), sharedWith: kept.map((r) => r.title) })
+            continue
+          }
+          let count = 0
+          if ((await core.count(start, end)) === end - start) {
+            count = byteEnd - group[0].blob.byteOffset
+          } else {
+            for (let block = start; block < end; block++)
+              count += (await core.get(block, { wait: false }))?.byteLength || 0
+          }
+          if (!scanned || queuedAnnounces.has(hex) || ctx.life.closing) {
+            unconfirmed.push(...group.map(copy))
+            continue
+          }
+          try {
+            await freeBlocks(core, hex, start, end)
+          } finally {
+            ownedFrees.set(hex, (ownedFrees.get(hex) || 0) + 1)
+          }
+          bytes += count
+        }
+        if (bytes && !(await core.count(0, core.length))) ctx.net?.stopAnnouncing?.(hex)
+        return bytes
+      }
+      const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decideSlot(true), busy)
+      released += out === busy ? await decideSlot(false) : out
     }
     const { clearedBytes, reclaimedBytes } = await clearCache(null)
     return { onlyCopy, shared, unconfirmed, clearedBytes: clearedBytes + released, reclaimedBytes }

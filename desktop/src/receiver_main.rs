@@ -52,7 +52,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    has_linked_account_storage, set_app_dir_name, worker,
+    has_linked_account_storage, set_app_dir_name, worker, worker_ready,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -422,7 +422,9 @@ impl TvReceiverApp {
         settings: Settings,
         cx: &mut AsyncWindowContext,
     ) {
-        let w = match worker() {
+        peartube::worker::library_ready().await;
+        let _ = this.update(cx, |_, cx| cx.notify());
+        let w = match worker_ready().await {
             Ok(w) => w,
             Err(err) => {
                 let _ = this.update(cx, |this, cx| {
@@ -2096,7 +2098,7 @@ impl TvReceiverApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker_ready().await else { return };
             if need_node && let Err(err) = w.start_with_options(&boot_settings, None, None, true).await {
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
@@ -2202,7 +2204,7 @@ impl TvReceiverApp {
         let vault_key = self.cached_vault_key.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker_ready().await else { return };
             let mut boot = next.clone();
             if creds.master_seed.is_empty() && !creds.mnemonic.is_empty() {
                 boot.mnemonic = creds.mnemonic.clone();
@@ -2403,7 +2405,7 @@ impl TvReceiverApp {
         self.clear_notice(cx);
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(w) = worker() else { return };
+            let Ok(w) = worker_ready().await else { return };
             if has_account {
                 match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
                     Ok(st) => {
@@ -3526,6 +3528,17 @@ impl Render for TvReceiverApp {
                 v_flex()
                     .size_full()
                     .child(self.render_top_bar(cx))
+                    .when(peartube::worker::library_moving(), |col| {
+                        col.child(
+                            div()
+                                .px_6()
+                                .py_2()
+                                .text_xs()
+                                .text_color(rgb(ACCENT))
+                                .bg(hsla(142. / 360., 0.5, 0.2, 0.45))
+                                .child("Moving your library out of the Caches folder. This happens once; the receiver starts when it is done."),
+                        )
+                    })
                     .when_some(self.error.clone(), |col, msg| {
                         col.child(
                             h_flex()
@@ -3607,6 +3620,7 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    peartube::worker::begin_library_move();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

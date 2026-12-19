@@ -31,7 +31,7 @@ use peartube::worker::{
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
     AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
-    VaultStatus, worker,
+    VaultStatus, worker, worker_ready,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
@@ -926,6 +926,13 @@ impl PearTube {
         });
 
         let (status_poll_wake, status_poll_wake_rx) = futures_channel::mpsc::unbounded();
+        if peartube::worker::library_moving() {
+            cx.spawn(async move |this, cx| {
+                peartube::worker::library_ready().await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
 
         PearTube {
             settings,
@@ -2231,7 +2238,7 @@ impl PearTube {
 
     pub fn start(&mut self, settings: Settings, cx: &mut Context<Self>) {
         self.start = Some(cx.spawn(async move |this, cx| {
-            let started = match worker() {
+            let started = match worker_ready().await {
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
@@ -6372,7 +6379,7 @@ impl PearTube {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let w = match worker() {
+            let w = match worker_ready().await {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut mnemonic);
@@ -6603,7 +6610,7 @@ impl PearTube {
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let w = match worker() {
+            let w = match worker_ready().await {
                 Ok(w) => w,
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
@@ -6852,7 +6859,7 @@ impl PearTube {
                 None
             };
 
-            let w = match worker() {
+            let w = match worker_ready().await {
                 Ok(w) => w,
                 Err(err) => {
                     keychain::zeroize_string(&mut master_seed);
@@ -10400,8 +10407,28 @@ pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
+/// Shown while the one-time library move out of Caches runs; no engine starts until it is done.
+fn render_library_moving() -> impl IntoElement {
+    v_flex()
+        .size_full()
+        .bg(rgb(BG))
+        .text_color(rgb(INK))
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_6()
+        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Moving your library"))
+        .child(div().max_w(px(420.)).text_sm().text_color(rgb(DIM)).child(
+            "PearTube is moving your channel, vault and downloads out of the Caches folder, where macOS may clear \
+             them. This happens once.",
+        ))
+}
+
 impl Render for PearTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if peartube::worker::library_moving() {
+            return render_library_moving().into_any_element();
+        }
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);
             self.close_minimized_video(window, cx);

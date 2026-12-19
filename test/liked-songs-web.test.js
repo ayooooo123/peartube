@@ -89,6 +89,7 @@ function account(clock) {
       return plan
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
+      if (state.holdPuts) await new Promise((resolve) => held.push(resolve))
       if (state.offlinePuts) throw new Error('offline')
       if (opts.body.key === state.rejected) throw new Error('invalid key')
       const key = opts.body.key
@@ -336,6 +337,50 @@ for (const locked of [false, true]) {
         assert.deepEqual(fresh.liked(), expected)
       }
     })
+  }
+
+  for (const relike of [false, true]) {
+    for (const full of [true, false]) {
+      test(`delayed other tab cannot undo relike=${relike}, full=${full}, locks=${locked}`, async () => {
+        const { acct, load, storage } = await setup()
+        withLocks(storage)
+        const a = load()
+        const liked = ['sig:test band|dawn']
+        if (relike) {
+          a.toggle(DAWN)
+          await flush()
+        }
+        acct.state.holdDeletes = relike
+        acct.state.holdPuts = !relike
+        a.toggle(DAWN)
+        await flush()
+        storage.session = new Map()
+        storage.full = full
+        const b = load()
+        assert.deepEqual(b.liked(), relike ? [] : liked)
+        b.toggle(DAWN)
+        await flush()
+        assert.deepEqual(b.liked(), relike ? liked : [])
+        if (full && !locked) {
+          assert.ok(b.retries(), 'the replacement waits for the earlier write')
+          const reopened = load()
+          assert.deepEqual(reopened.liked(), relike ? liked : [])
+        }
+        acct.state.holdDeletes = acct.state.holdPuts = false
+        acct.release()
+        await flush()
+        await b.sync()
+        await a.sync()
+        assert.deepEqual(acct.ids(), relike ? liked : [])
+        assert.deepEqual(a.liked(), acct.ids())
+        assert.deepEqual(b.liked(), acct.ids())
+        storage.session = new Map()
+        const fresh = load()
+        await fresh.sync()
+        assert.deepEqual(fresh.liked(), relike ? liked : [])
+        assert.deepEqual(acct.ids(), fresh.liked())
+      })
+    }
   }
 
   for (const relike of [false, true]) {

@@ -3189,7 +3189,7 @@ function persistLikeEdit (id, w, base) {
   try {
     // Reserve the confirmation before publishing the edit. A full store can
     // still remove this exact version, even if a newer edit has replaced it.
-    localStorage.setItem(marker, '1')
+    localStorage.setItem(marker, idleLikeMarker)
     localStorage.setItem(editPrefix() + id, JSON.stringify(w))
     if (base?.startsWith('p:')) localStorage.removeItem(pendingLikeKey(base))
     clearLikeBackup(id)
@@ -3223,6 +3223,9 @@ function confirmLikeBackup (id, base, remote) {
     try { sessionStorage.removeItem(key) } catch (err) { /* storage disabled */ }
   }
 }
+// Reserve space for a send timestamp. Updating the same slot needs no spare
+// quota; an abandoned send must not strand the next edit after a tab closes.
+const idleLikeMarker = '0000000000000'
 const pendingLikeKey = version => 'peartube.likePending.v1:' + likedChannel + ':' + version
 const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
 const ackKey = id => 'peartube.likeAck.v2:' + likedChannel + ':' + id
@@ -3307,7 +3310,14 @@ function rememberRemoteLike (id, remote) {
   try { localStorage.setItem(ackKey(id), JSON.stringify({ version, remote })) } catch (err) { /* storage disabled */ }
 }
 globalThis.addEventListener?.('storage', event => {
-  if (!likedChannel || !event.key?.startsWith(editPrefix())) return
+  if (!likedChannel) return
+  if (event.key?.startsWith(pendingLikeKey('')) && (!event.newValue || event.newValue === idleLikeMarker)) {
+    for (const { base, w } of unsavedLikes.values()) {
+      if (w && event.key === pendingLikeKey(base)) return drainLikeWrites()
+    }
+    return
+  }
+  if (!event.key?.startsWith(editPrefix())) return
   readLikeEdit(event.key.slice(editPrefix().length))
   syncLikedUi()
 })
@@ -3342,8 +3352,41 @@ async function drainLikeWrites () {
           if (likeWrites.get(id) !== w) return
           const pending = unsavedLikes.get(id)
           const predecessor = pending?.w === w ? pending.base : undefined
-          if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
-          else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
+          // Without Web Locks a session-only replacement is invisible to
+          // the older sender. Wait for that send rather than racing its ACK.
+          let marker
+          let renewal
+          if (!locks && w.version.startsWith('p:')) {
+            try {
+              const key = pendingLikeKey(predecessor || w.version)
+              const slot = localStorage.getItem(key)
+              const stamp = Number(slot)
+              if (stamp > 1 && Date.now() - stamp < 120000) return
+              if (!pending && slot === null) return
+              if (!pending) {
+                const renew = () => {
+                  try {
+                    if (generation !== S.likedGeneration || !localStorage.getItem(key)) return
+                    localStorage.setItem(key, String(Date.now()))
+                    marker = key
+                    renewal = setTimeout(renew, 30000)
+                  } catch (err) { /* storage disabled */ }
+                }
+                renew()
+              }
+            } catch (err) { /* storage disabled */ }
+          }
+          try {
+            if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
+            else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
+          } catch (err) {
+            try {
+              if (marker && localStorage.getItem(marker)) localStorage.setItem(marker, idleLikeMarker)
+            } catch (storageError) { /* storage disabled */ }
+            throw err
+          } finally {
+            clearTimeout(renewal)
+          }
           if (generation !== S.likedGeneration) return
           const backup = unsavedLikes.get(id)
           if (w.version.startsWith('p:')) {
@@ -3367,7 +3410,8 @@ async function drainLikeWrites () {
             // Without Web Locks a superseded request can land last. Reassert
             // the newer intent, never replace its payload with the old one.
             if (latest?.version !== w.version && latest?.version.startsWith('p:')) {
-              localStorage.setItem(pendingLikeKey(latest.version), '1')
+              const key = pendingLikeKey(latest.version)
+              if (!localStorage.getItem(key)) localStorage.setItem(key, idleLikeMarker)
             } else if (!w.version.startsWith('p:')) {
               localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
             }

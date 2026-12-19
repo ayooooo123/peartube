@@ -136,6 +136,7 @@ import com.peartube.app.YouTubeCandidate
 import com.peartube.app.canonicalSongId
 import com.peartube.app.findIn
 import com.peartube.app.fold
+import com.peartube.app.namedArtists
 import com.peartube.app.isMatchingExternalTrack
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
@@ -532,7 +533,7 @@ fun DiscoverScreen(
     val apiUrl = status?.apiUrl
     val discovered = status?.discoveredSources.orEmpty()
     val artistNames = remember(catalog.artists) {
-        catalog.artists.map { it.name }.filter { it.isNotBlank() && it != "Unknown artist" }
+        catalog.namedArtists()
     }
     val libraryIds = remember(entries) {
         entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
@@ -3750,7 +3751,7 @@ fun SearchScreen(
     val autoFocus by model.searchAutoFocus.collectAsState()
     val musicState by model.musicState.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val rawYtmSearch by model.ytmSearch.collectAsState()
     val ytmSearchBusy by model.ytmSearchBusy.collectAsState()
     val rawCreatorSuggestions by model.creatorSuggestions.collectAsState()
@@ -4068,9 +4069,7 @@ fun SearchScreen(
     }
 
     val sampleArtists = remember(catalog.artists, catalog.movies, catalog.series) {
-        val artists = catalog.artists
-            .map { it.name }
-            .filter { it.isNotBlank() && it != "Unknown artist" }
+        val artists = catalog.namedArtists()
         val titles = (catalog.movies + catalog.series)
             .map { it.title }
             .filter { it.isNotBlank() }
@@ -4411,7 +4410,7 @@ fun SearchScreen(
                                 onClick = {
                                     focusManager.clearFocus()
                                     model.setDiscoverTab(DiscoverTab.Cinema)
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Watch, tab = 0)
                                 },
                             )
                             SearchQuickJumpChip(
@@ -4420,7 +4419,7 @@ fun SearchScreen(
                                 onClick = {
                                     focusManager.clearFocus()
                                     model.setDiscoverTab(DiscoverTab.Music)
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Music, tab = 0)
                                 },
                             )
                             SearchQuickJumpChip(
@@ -5030,7 +5029,7 @@ fun SearchScreen(
                                                         previewTracks.forEachIndexed { idx, row ->
                                                             SearchTrackRow(
                                                                 row = row,
-                                                                active = row.entry.key == activeKey,
+                                                                active = row.item.matches(activeKey),
                                                                 showDivider = idx < previewTracks.lastIndex,
                                                                 onClick = {
                                                                     model.music.playTrackList(
@@ -5715,7 +5714,7 @@ fun SearchScreen(
                                     itemsIndexed(shownTracks, key = { idx, r -> "lt-${r.entry.key}-$idx" }) { idx, row ->
                                         SearchTrackRow(
                                             row = row,
-                                            active = row.entry.key == activeKey,
+                                            active = row.item.matches(activeKey),
                                             showDivider = idx < shownTracks.lastIndex,
                                             onClick = {
                                                 model.music.playTrackList(

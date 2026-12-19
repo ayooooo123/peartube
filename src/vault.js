@@ -13,6 +13,7 @@ import {
   sha256
 } from './crypto-primitives.js'
 import { HEX64, HEX144, cleanText } from './protocol.js'
+import { VAULT_PAYLOAD_FIELDS, unknownFields } from './node/storage-format.js'
 import { createSecureSecret } from './secure-buffer.js'
 import { createVaultPendingQueue } from './vault-pending.js'
 
@@ -235,6 +236,8 @@ export function createVaultManager(storage) {
   const vaultFile = join(storage, 'vault.enc')
   let envelope = null
   let vmk = null
+  // The unlocked payload's fields this engine does not read (a newer engine's), sealed again with every save.
+  let payloadExtras = {}
   const pending = createVaultPendingQueue(storage, () => envelope?.sealPublicKey || '')
   const { pendingFile, pendingCount } = pending
 
@@ -311,7 +314,7 @@ export function createVaultManager(storage) {
     else if (HEX64.test(cleanVmk)) keyBuf = b4a.from(cleanVmk, 'hex')
     if (!keyBuf) throw new Error('Vault master key must be 64 hex characters')
     try {
-      const { nonce, ct } = encryptVaultPayload(payload, keyBuf)
+      const { nonce, ct } = encryptVaultPayload({ ...payload, ...payloadExtras }, keyBuf)
       const slots = slot ? [buildSlotRecord(keyBuf, slot)] : []
       const next = {
         v: VAULT_VERSION,
@@ -344,6 +347,7 @@ export function createVaultManager(storage) {
       if (payload) {
         setVmk(directBuf)
         sodium.sodium_memzero(directBuf)
+        payloadExtras = unknownFields(payload, VAULT_PAYLOAD_FIELDS)
         return payload
       }
       sodium.sodium_memzero(directBuf)
@@ -357,6 +361,7 @@ export function createVaultManager(storage) {
       if (payload) {
         setVmk(candidate)
         sodium.sodium_memzero(candidate)
+        payloadExtras = unknownFields(payload, VAULT_PAYLOAD_FIELDS)
         return payload
       }
       sodium.sodium_memzero(candidate)
@@ -366,7 +371,8 @@ export function createVaultManager(storage) {
 
   function saveUnlocked(payload, metaPatch = null) {
     if (!envelope || !vmk) throw new Error('Vault is locked')
-    const { nonce, ct } = vmk.read((keyBuf) => encryptVaultPayload(payload, keyBuf))
+    const sealed = { ...payload, ...payloadExtras }
+    const { nonce, ct } = vmk.read((keyBuf) => encryptVaultPayload(sealed, keyBuf))
     const next = {
       ...envelope,
       ...(metaPatch
@@ -407,6 +413,7 @@ export function createVaultManager(storage) {
       vmk.free()
       vmk = null
     }
+    payloadExtras = {}
     return status()
   }
 

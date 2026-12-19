@@ -34,6 +34,28 @@ async function until(ok, what, ms = 10_000) {
   assert.ok(await ok(), what)
 }
 
+// The next import of `n` files that no write covers: this one import starts one write per file, and each of those
+// writes lands in the library. A scan counts only the writes that land within the host's 200 ms limit; on a busy
+// machine a write can take longer and land after the scan returns. The user sees the library, so the check waits, by
+// a deadline, for the writes this import started. No second import runs: one that skipped a file fails here.
+async function nextImportAdds({ mirror, ctl, inLibrary }, what, n = 1, ms = 10_000) {
+  const from = ctl.appends.length
+  const res = await mirror.run('watch-dir')
+  assert.ok(!res.busy, `${what}: the import ran`)
+  const ops = ctl.appends.slice(from)
+  assert.equal(ops.length, n, `${what}: this import writes it once`)
+  assert.ok(
+    res.items.every((item) => ops.some((op) => op.sha256 === item.sha256)),
+    `${what}: what it counts is what it wrote`
+  )
+  await until(
+    async () => (await Promise.all(ops.map((op) => inLibrary(op.sha256)))).every(Boolean),
+    `${what}: its write lands`,
+    ms
+  )
+  return ops
+}
+
 const u32le = (n) => {
   const b = Buffer.allocUnsafe(4)
   b.writeUInt32LE(n >>> 0, 0)
@@ -121,7 +143,15 @@ function stallingNode(node) {
   stalling.put = (...args) => {
     const gate = ctl.nextPut?.gate
     ctl.nextPut = gate ? { ...ctl.nextPut, gate: null } : ctl.nextPut
-    return gate ? gate.then(() => node.put(...args)) : node.put(...args)
+    if (!gate) return node.put(...args)
+    // A stopped put never reads its stream: close the file it opened.
+    return gate.then(
+      () => node.put(...args),
+      (err) => {
+        args[1].destroy()
+        throw err
+      }
+    )
   }
   ctl.holdNextPut = () => {
     let stop = null
@@ -276,9 +306,7 @@ test(
     )
     mirror.wakeProviderJobs()
     ctl.mode = 'pass'
-    const secondImport = await mirror.run('watch-dir')
-    assert.equal(secondImport.ingested, 1, 'the next import adds the saved file')
-    assert.ok(await inLibrary(secondImport.items[0].sha256))
+    await nextImportAdds({ mirror, ctl, inLibrary }, 'the next import adds the saved file')
 
     // 3. The write never lands before the app closes: after a restart the job says so, offers no Retry that
     // downloads again, and the next import adds the saved file.
@@ -678,8 +706,11 @@ test(
       ctl.mode = 'pass'
       const next = await within(saveOne(mirror, 'Second', 'aaaaaaaaaa2'), 20_000)
       assert.ok(next, 'the next save ran')
-      assert.equal(next.ingested, 1)
-      assert.ok(await inLibrary(next.items[0].sha256))
+      // Its write can run past the save's wait on a busy machine: the job is done once it lands.
+      const nextJob = () => mirror.getProviderJob(next.jobId)
+      await until(() => nextJob().status === 'done', 'the next save is done once its write lands')
+      assert.equal(nextJob().sha256s.length, 1)
+      assert.ok(await inLibrary(nextJob().sha256s[0]))
       assert.equal((await mirror.run('watch-dir')).ingested, 0, 'no scan puts the held file again')
       assert.equal(ctl.appends.length, 2, 'one write per track')
 
@@ -770,12 +801,7 @@ test(
         assert.doesNotMatch(job().note, /still being added/)
         assert.equal(media(album).length, 2, `${name}: both files stay`)
         assert.equal(ctl.appends.length - before, 2, `${name}: one write per file`)
-        await sleep(200)
-        assert.equal(
-          (await mirror.run('watch-dir')).ingested,
-          1,
-          `${name}: the next import adds it`
-        )
+        await nextImportAdds({ mirror, ctl, inLibrary }, `${name}: the next import adds it`)
         assert.equal((await mirror.run('watch-dir')).ingested, 0, `${name}: once`)
         assert.equal(ctl.appends.length - before, 3, `${name}: no second write of the landed file`)
 
@@ -794,16 +820,38 @@ test(
         )
         assert.match(failed().error, /could not import the saved .*Adding to the library failed/)
         assert.equal(media(gone).length, 1, `${name}: its file stays`)
-        await sleep(200)
-        assert.equal(
-          (await mirror.run('watch-dir')).ingested,
-          1,
-          `${name}: the next import adds it`
-        )
+        await nextImportAdds({ mirror, ctl, inLibrary }, `${name}: the next import adds it`)
       }
     } finally {
       for (const e of ctl.held) e.release?.()
     }
+  }
+)
+
+// The check of "the next import adds it" fails when that import skipped the file or the write it started failed,
+// though a later import adds the file: it never runs a second import.
+test(
+  'the next-import check fails when that import skips the file or its write fails',
+  { timeout: 120_000 },
+  async (t) => {
+    const { ctl, host, watchDir, inLibrary } = await setup(t)
+    const mirror = await host({})
+    const check = { mirror, ctl, inLibrary }
+    writeFileSync(
+      join(watchDir, 'Drop.m4a'),
+      Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.from('drop')])
+    )
+    // The import cannot read the file into the library, so it starts no write.
+    ctl.holdNextPut()
+    ctl.nextPut.stop()
+    await assert.rejects(nextImportAdds(check, 'skipped'), /skipped: this import writes it once/)
+    // The import starts the write, and the write fails.
+    ctl.mode = 'rejectOnce'
+    await assert.rejects(nextImportAdds(check, 'failed', 1, 1_000), /failed: its write lands/)
+    // The import after them adds the file.
+    const [op] = await nextImportAdds(check, 'added')
+    assert.equal(ctl.appends.length, 2, 'two writes started: the failed one and this one')
+    assert.ok(await inLibrary(op.sha256))
   }
 )
 
@@ -900,7 +948,7 @@ test(
   'a placed file that a held write still covers is not counted as imported, and is written once after that write fails',
   { timeout: 120_000 },
   async (t) => {
-    const { ctl, host, storage, watchDir } = await setup(t)
+    const { ctl, host, storage, watchDir, inLibrary } = await setup(t)
     const mirror = await youtubeHost(host, { importWaitMs: 1_000 })
     try {
       ctl.mode = 'hold'
@@ -935,12 +983,7 @@ test(
       const job = () => mirror.getProviderJob(first.jobId)
       await until(() => job().status === 'failed', 'the first save fails once its write fails')
       assert.deepEqual(job().sha256s, [])
-      await sleep(200)
-      assert.equal(
-        (await mirror.run('watch-dir')).ingested,
-        1,
-        'the next import adds the placed file'
-      )
+      await nextImportAdds({ mirror, ctl, inLibrary }, 'the next import adds the placed file')
       assert.equal((await mirror.run('watch-dir')).ingested, 0, 'once')
       assert.equal(ctl.appends.length, 2, 'one write per file')
       assert.ok(existsSync(name) && existsSync(moved), 'both files stay')
@@ -1171,13 +1214,7 @@ test(
       await until(() => job().status === 'done', 'the first save is done once its write lands')
       assert.equal(landed.op.sha256, sha(original))
       assert.deepEqual(job().sha256s, [landed.op.sha256])
-      // `until` calls the check once more after it holds, so the count adds up each scan.
-      let added = 0
-      await until(
-        async () => (added += (await mirror.run('watch-dir')).ingested) > 0,
-        'the next import adds the replacement'
-      )
-      assert.equal(added, 1)
+      await nextImportAdds({ mirror, ctl, inLibrary }, 'the next import adds the replacement')
       assert.ok(await inLibrary(sha(name)), 'the replacement is in the library')
       assert.equal((await mirror.run('watch-dir')).ingested, 0, 'once')
       assert.equal(ctl.appends.length, 3, 'one write per file')
@@ -1274,12 +1311,7 @@ test(
       assert.equal(sha(original), ctl.held[0].op.sha256)
       const [a, b] = [statSync(original), statSync(name)]
       assert.deepEqual([b.size, b.mtimeMs], [a.size, a.mtimeMs], 'the same size and mtime')
-      let added = 0
-      await until(
-        async () => (added += (await mirror.run('watch-dir')).ingested) > 0,
-        'the next import adds the replacement'
-      )
-      assert.equal(added, 1)
+      await nextImportAdds({ mirror, ctl, inLibrary }, 'the next import adds the replacement')
       assert.ok(await inLibrary(digest(other)), 'the replacement is in the library')
       assert.equal((await mirror.run('watch-dir')).ingested, 0, 'once')
       assert.equal(ctl.appends.length, 2, 'one write per file')

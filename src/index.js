@@ -2,6 +2,7 @@ import b4a from 'b4a'
 import { logger } from '#logger'
 import { attachLogFile } from './diagnostics.js'
 export { diagnosticsReport } from './diagnostics.js'
+export { openStorageFolder } from './node/storage-format.js'
 import { cleanText, parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
@@ -190,14 +191,8 @@ async function openNode(
   undo.push(() => guards.destroy())
 
   ctx.offlineBoot.enter()
-  ctx.storage = await createStorage(ctx)
-  attachLogFile(storage)
-  logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })
-  ctx.localDb = createLocalDb(ctx)
-  await ctx.localDb.ready()
-  undo.push(() => ctx.localDb.close())
-  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
-  undo.push(() => ctx.coreWatch?.())
+  // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open before any store
+  // is created or opened in the folder.
   ctx.identity = createIdentity({
     storage,
     mnemonic: mnemonicOpt,
@@ -207,6 +202,14 @@ async function openNode(
     guest: Boolean(guestOpt),
     onUpdate: () => ctx.update()
   })
+  ctx.storage = await createStorage(ctx)
+  attachLogFile(storage)
+  logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })
+  ctx.localDb = createLocalDb(ctx)
+  await ctx.localDb.ready()
+  undo.push(() => ctx.localDb.close())
+  ctx.coreWatch = attachCoreAnomalyWatch(ctx)
+  undo.push(() => ctx.coreWatch?.())
   ctx.replication = createReplication(ctx)
   ctx.channel = await createChannel(ctx)
   ctx.blobs = await createBlobs(ctx)

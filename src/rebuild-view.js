@@ -13,6 +13,7 @@ import CoreStorage from 'hypercore-storage'
 import { makeApply } from './apply.js'
 import { deriveIdentity, deriveIdentityFromSeed } from './mnemonic.js'
 import { LOCAL_DB_CF } from './node/local-db.js'
+import { assertStorageFormat } from './node/storage-format.js'
 import { HEX64, decodeOp, isSystemViewKey } from './protocol.js'
 
 export async function rebuildView({
@@ -22,6 +23,7 @@ export async function rebuildView({
   rollback = false,
   log = () => {}
 }) {
+  assertStorageFormat(storage)
   const identity = JSON.parse(readFileSync(join(storage, 'identity.json'), 'utf8'))
   let vault = null
   if (identity.masterSeed) vault = deriveIdentityFromSeed(identity.masterSeed)

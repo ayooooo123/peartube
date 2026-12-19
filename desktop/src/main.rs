@@ -32,7 +32,7 @@ pub(crate) use peartube::{
 };
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::base::Root;
@@ -81,10 +81,6 @@ fn app_data_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Application Support/PearTube"))
 }
 
-fn bundle_of(exe: &Path) -> Option<&Path> {
-    exe.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app"))
-}
-
 fn hold_single_instance() -> Option<std::fs::File> {
     let dir = app_data_dir()?;
     let _ = std::fs::create_dir_all(&dir);
@@ -100,7 +96,7 @@ fn hold_single_instance() -> Option<std::fs::File> {
         Err(_) => {
             // Another PearTube owns the store: raise it, do not start a second worklet.
             if let Ok(exe) = std::env::current_exe()
-                && let Some(bundle) = bundle_of(&exe)
+                && let Some(bundle) = peartube::update::bundle_of(&exe)
             {
                 let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
             }
@@ -133,6 +129,14 @@ fn main() {
         theme::apply(cx);
         play::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        // Every quit ends here: Cmd-Q, the menu, the last window, the Dock and logout
+        // (applicationWillTerminate). The updater closes before the callback returns: GPUI
+        // gives quit futures only 200 ms.
+        cx.on_app_quit(|_| {
+            peartube::update::stop();
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &Quit, cx| {
             peartube::worker::lock_vault_if_running();
             cx.quit();

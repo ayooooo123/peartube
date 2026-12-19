@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -1096,34 +1097,42 @@ private fun RoomTopBar(
             )
         }
         if (tabs.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(26.dp),
+            RoomTabs(tabs = tabs, selected = tab, onSelect = onSelectTab)
+        }
+    }
+}
+
+/** A room's tabs under its title: each label with an underline under the open one. */
+@Composable
+internal fun RoomTabs(tabs: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 20.dp).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(26.dp),
+    ) {
+        tabs.forEachIndexed { index, label ->
+            val open = index == selected
+            // As wide as the label: the underline below fills the tab, not the row.
+            Column(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .selectable(selected = open, role = Role.Tab, onClick = { onSelect(index) })
+                    .padding(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                tabs.forEachIndexed { index, label ->
-                    val selected = index == tab
-                    Column(
-                        modifier = Modifier
-                            .selectable(selected = selected, role = Role.Tab, onClick = { onSelectTab(index) })
-                            .padding(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (selected) Ink else Dim,
-                            fontSize = 17.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp)
-                                .clip(PillShape)
-                                .background(if (selected) Ink else Color.Transparent),
-                        )
-                    }
-                }
+                Text(
+                    text = label,
+                    color = if (open) Ink else Dim,
+                    fontSize = 17.sp,
+                    fontWeight = if (open) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .clip(PillShape)
+                        .background(if (open) Ink else Color.Transparent),
+                )
             }
         }
     }

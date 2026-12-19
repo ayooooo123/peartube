@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -122,6 +124,8 @@ internal fun MoreSheet(
             .shadow(24.dp, shape)
             .clip(shape)
             .background(CardBg)
+            // A short window (a phone on its side) cannot fit four downloads and the four places, so the sheet scrolls.
+            .verticalScroll(rememberScrollState())
             .padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {

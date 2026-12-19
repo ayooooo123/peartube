@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.LayoutDirection
 import com.peartube.app.AcquireJob
 import com.peartube.app.AppModel
@@ -56,7 +58,7 @@ import java.time.Instant
 
 /**
  * The four rooms on the phone bar, the folded bar while music plays, the ⋮ More sheet, and the room that a
- * restart opens. Every title and number on screen comes from rooms-capture-fixture.json, measured on the relay.
+ * restart opens. Every title and number on screen comes from [FIXTURE], measured on the relay.
  * Each capture is saved as a PNG under build/rooms/ (390 x 600 dp at 2x).
  */
 @RunWith(RobolectricTestRunner::class)
@@ -207,7 +209,7 @@ class RoomsCaptureTest {
         rule.onNodeWithTag(ContractIds.navMenu).performClick()
         capture("more-sheet")
         rule.onNodeWithText("DOWNLOADS").assertIsDisplayed()
-        // Newest first: the relay lists its jobs oldest first. With none measured, the sheet says so.
+        // Newest first: the relay lists its jobs oldest first. The fixture holds no downloads, so this capture shows the empty list.
         jobs.asReversed().forEach { rule.onNodeWithText(it.title).assertIsDisplayed() }
         if (jobs.isEmpty() && pins.isEmpty()) rule.onNodeWithText("Nothing downloading").assertIsDisplayed()
         rule.onNodeWithText("ALSO HERE").assertIsDisplayed()
@@ -220,6 +222,23 @@ class RoomsCaptureTest {
             rule.waitForIdle()
             assertEquals("$label opens its screen", screen, opened.lastOrNull())
             assertEquals("$label closes the sheet", false, expanded)
+        }
+    }
+
+    @Test @Config(qualifiers = "w640dp-h360dp-xhdpi")
+    fun onAShortWindowTheMoreSheetScrollsToEveryPlace() {
+        // Four downloads under way, so the sheet is taller than a phone on its side. Their labels are test inputs.
+        val jobs = List(4) { AcquireJob(jobId = "job-$it", title = "Download ${it + 1}", status = "downloading", bytes = 40, total = 100) }
+        show { model -> model.acquireJobs.value = jobs }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        rule.waitForIdle()
+        jobs.forEach { rule.onNodeWithText(it.title).assertExists() }
+        for ((label, screen) in listOf("Settings" to "settings", "Sharing" to "sharing")) {
+            if (!expanded) rule.onNodeWithTag(ContractIds.navMenu).performClick()
+            rule.waitForIdle()
+            rule.onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHasClickAction().performClick()
+            rule.waitForIdle()
+            assertEquals("$label opens its screen", screen, opened.lastOrNull())
         }
     }
 
@@ -244,24 +263,6 @@ class RoomsCaptureTest {
         assertEquals("the room survives a restart", "Creators", restart().currentRoom.value.name)
     }
 
-    @Test fun theFixtureHoldsOnlyMeasuredValuesWithNoPrivateDetails() {
-        val text = fixtureText()
-        for (private in listOf(Regex("""\b\d{1,3}(\.\d{1,3}){3}\b"""), Regex("/Users/|/home/"), Regex("""\b[0-9a-f]{32,}\b"""))) {
-            assertTrue("the fixture holds no address, home path or key ($private)", !private.containsMatchIn(text))
-        }
-        for (entry in fixture) for ((name, value) in entry.values) {
-            assertTrue("${entry.kind}.$name says where it came from", value.optString("source").isNotBlank())
-            assertTrue("${entry.kind}.$name has a UTC time", value.optString("measuredAt").endsWith("Z"))
-            Instant.parse(value.optString("measuredAt"))
-            assertTrue("${entry.kind}.$name has a known state", value.optString("state") in STATES)
-            assertEquals(
-                "${entry.kind}.$name has a value exactly when it was measured",
-                value.optString("state") != "spec-omitted",
-                !value.isNull("value"),
-            )
-        }
-    }
-
     /**
      * A capture may claim where a copy is (copies, only copy, on this phone) only for a fixture entry it shows
      * whose values are all settled. A claim with no entry behind it, or with a pending one, fails the capture.
@@ -283,11 +284,6 @@ class RoomsCaptureTest {
         }
     }
 
-    private fun fixtureText(): String {
-        val resource = javaClass.classLoader?.getResource(FIXTURE)
-        assertNotNull("$FIXTURE is on the test classpath", resource)
-        return resource!!.readText()
-    }
 
     private class FixtureEntry(val kind: String, val values: Map<String, JSONObject>) {
         fun has(name: String) = values[name]?.isNull("value") == false
@@ -295,19 +291,90 @@ class RoomsCaptureTest {
         fun long(name: String): Long = values.getValue(name).getLong("value")
     }
 
+    /** [FIXTURE], checked on load: every value says where and when it was measured, and nothing private is in it. */
     private val fixture: List<FixtureEntry> by lazy {
-        val entries = JSONObject(fixtureText()).getJSONArray("entries")
+        for (private in listOf(Regex("""\b\d{1,3}(\.\d{1,3}){3}\b"""), Regex("/Users/|/home/"), Regex("""\b[0-9a-f]{32,}\b"""))) {
+            assertTrue("the fixture holds no address, home path or key ($private)", !private.containsMatchIn(FIXTURE))
+        }
+        val entries = JSONObject(FIXTURE).getJSONArray("entries")
         List(entries.length()) { i ->
             val entry = entries.getJSONObject(i)
             FixtureEntry(
                 kind = entry.getString("kind"),
                 values = entry.keys().asSequence().filter { it != "kind" }.associateWith { entry.getJSONObject(it) },
             )
+        }.onEach { entry ->
+            for ((name, value) in entry.values) {
+                assertTrue("${entry.kind}.$name says where it came from", value.optString("source").isNotBlank())
+                assertTrue("${entry.kind}.$name has a UTC time", value.optString("measuredAt").endsWith("Z"))
+                Instant.parse(value.optString("measuredAt"))
+                assertTrue("${entry.kind}.$name has a known state", value.optString("state") in STATES)
+                assertEquals(
+                    "${entry.kind}.$name has a value exactly when it was measured",
+                    value.optString("state") != "spec-omitted",
+                    !value.isNull("value"),
+                )
+            }
         }
     }
 
     private companion object {
-        const val FIXTURE = "rooms-capture-fixture.json"
+        /**
+         * Real titles and measured values, read over HTTP from the PearTube relay. Kept in this file so the test
+         * reads the same values wherever it runs.
+         */
+        val FIXTURE = """
+{
+  "about": "Real titles and measured values for RoomsCaptureTest, read over HTTP from the PearTube relay. Every value says where it came from, when it was measured (UTC) and its state: settled (measured and final), pending (not final yet) or spec-omitted (not measured, so the capture does not show it). A capture may show an availability claim (copies, only copy, on this phone) only for an entry whose values are all settled.",
+  "entries": [
+    {
+      "kind": "playing",
+      "title": {
+        "value": "Lying From You",
+        "source": "GET /v1/entries: the clip titled \"Lying From You - Linkin Park (Meteora)\", the text before \" - \"",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "artist": {
+        "value": "Linkin Park",
+        "source": "GET /v1/entries: the same clip title, the text between \" - \" and \" (\"",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "album": {
+        "value": "Meteora",
+        "source": "GET /v1/entries: the same clip title, the text in parentheses",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "durationMs": {
+        "value": null,
+        "source": "GET /v1/entries reports no duration for this clip, so the folded bar shows no progress",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    },
+    {
+      "kind": "job",
+      "title": {
+        "value": null,
+        "source": "not included: this capture shows the sheet with an empty download list",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    },
+    {
+      "kind": "pin",
+      "title": {
+        "value": null,
+        "source": "copies kept on this phone come from the phone's own engine, not from the relay over HTTP, so none was measured",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    }
+  ]
+}
+        """.trimIndent()
         val STATES = setOf("settled", "pending", "spec-omitted")
         val AVAILABILITY_CLAIM = Regex("copies|only copy|on this phone", RegexOption.IGNORE_CASE)
     }

@@ -3226,6 +3226,34 @@ function confirmLikeBackup (id, base, remote) {
 // Reserve space for a send timestamp. Updating the same slot needs no spare
 // quota; an abandoned send must not strand the next edit after a tab closes.
 const idleLikeMarker = '0000000000000'
+// The shared write and its session-only replacement lease the same slot.
+// Base 36 leaves room for an owner token inside the reserved 13 characters.
+function reserveLikeSend (version, replacing, generation) {
+  const key = pendingLikeKey(version)
+  const slot = localStorage.getItem(key)
+  if (slot === null) return replacing ? null : false
+  const stamp = slot.includes(':') ? parseInt(slot, 36) : Number(slot)
+  if (stamp > 1 && Date.now() - stamp < 120000) return false
+  const owner = ':' + Math.random().toString(36).slice(2, 6)
+  let token
+  let timer
+  function renew () {
+    token = Date.now().toString(36) + owner
+    localStorage.setItem(key, token)
+    timer = setTimeout(() => {
+      try {
+        if (generation === S.likedGeneration && localStorage.getItem(key) === token) renew()
+      } catch (err) { /* storage disabled */ }
+    }, 30000)
+  }
+  renew()
+  return () => {
+    clearTimeout(timer)
+    try {
+      if (localStorage.getItem(key) === token) localStorage.setItem(key, idleLikeMarker)
+    } catch (err) { /* storage disabled */ }
+  }
+}
 const pendingLikeKey = version => 'peartube.likePending.v1:' + likedChannel + ':' + version
 const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
 const ackKey = id => 'peartube.likeAck.v2:' + likedChannel + ':' + id
@@ -3352,51 +3380,25 @@ async function drainLikeWrites () {
           if (likeWrites.get(id) !== w) return
           const pending = unsavedLikes.get(id)
           const predecessor = pending?.w === w ? pending.base : undefined
-          // Without Web Locks a session-only replacement is invisible to
-          // the older sender. Wait for that send rather than racing its ACK.
-          let marker
-          let renewal
-          if (!locks && w.version.startsWith('p:')) {
+          let release
+          const sharedVersion = pending ? predecessor : w.version
+          if (!locks && sharedVersion?.startsWith('p:')) {
             try {
-              const key = pendingLikeKey(predecessor || w.version)
-              const slot = localStorage.getItem(key)
-              const stamp = Number(slot)
-              if (stamp > 1 && Date.now() - stamp < 120000) return
-              if (!pending && slot === null) return
-              if (!pending) {
-                const renew = () => {
-                  try {
-                    if (generation !== S.likedGeneration || !localStorage.getItem(key)) return
-                    localStorage.setItem(key, String(Date.now()))
-                    marker = key
-                    renewal = setTimeout(renew, 30000)
-                  } catch (err) { /* storage disabled */ }
-                }
-                renew()
-              }
+              release = reserveLikeSend(sharedVersion, !!pending, generation)
+              if (release === false) return
             } catch (err) { /* storage disabled */ }
           }
           try {
             if (w.op === 'put') await api('/v1/account/item?' + owner, { method: 'PUT', body: { key: 'like:' + id, value: w.value } })
             else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
-          } catch (err) {
-            try {
-              if (marker && localStorage.getItem(marker)) localStorage.setItem(marker, idleLikeMarker)
-            } catch (storageError) { /* storage disabled */ }
-            throw err
+            if (generation !== S.likedGeneration) return
+            if (sharedVersion?.startsWith('p:')) {
+              try { localStorage.removeItem(pendingLikeKey(sharedVersion)) } catch (err) { /* storage disabled */ }
+            }
           } finally {
-            clearTimeout(renewal)
+            release?.()
           }
-          if (generation !== S.likedGeneration) return
           const backup = unsavedLikes.get(id)
-          if (w.version.startsWith('p:')) {
-            try { localStorage.removeItem(pendingLikeKey(w.version)) } catch (err) { /* storage disabled */ }
-          }
-          // Quota left the previous operation in shared storage. Only its
-          // replacement's success retires it, never a failure or a different tab's edit.
-          if (predecessor?.startsWith('p:')) {
-            try { localStorage.removeItem(pendingLikeKey(predecessor)) } catch (err) { /* storage disabled */ }
-          }
           if (backup && backup.w !== w) return
           try {
             const latest = JSON.parse(localStorage.getItem(editPrefix() + id) || 'null')

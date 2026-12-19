@@ -90,6 +90,7 @@ function account(clock) {
     }
     if (opts.method === 'PUT' && url === '/v1/account/item') {
       if (state.holdPuts) await new Promise((resolve) => held.push(resolve))
+      if (state.putGate) await state.putGate
       if (state.offlinePuts) throw new Error('offline')
       if (opts.body.key === state.rejected) throw new Error('invalid key')
       const key = opts.body.key
@@ -105,6 +106,7 @@ function account(clock) {
       (url === '/v1/account/item' || url.startsWith('/v1/account/item?key='))
     ) {
       if (state.holdDeletes) await new Promise((resolve) => held.push(resolve))
+      if (state.deleteGate) await state.deleteGate
       if (state.failDeletes > 0) {
         state.failDeletes--
         throw new Error('relay unreachable')
@@ -200,6 +202,11 @@ function page(storage, acct, clock, channel = 'aaaa') {
     toggle: (e) => p.toggleLiked(e, null, null),
     undo: () => undo(),
     retries: () => timers.size,
+    retry() {
+      const [fn] = timers
+      timers.delete(fn)
+      fn()
+    },
     notices,
     scan: p.scan,
     liked: () => Array.from(p.likedMap.keys()).sort(),
@@ -341,6 +348,46 @@ for (const locked of [false, true]) {
 
   for (const relike of [false, true]) {
     for (const full of [true, false]) {
+      test(`older retry cannot pass replacement relike=${relike}, full=${full}, locks=${locked}`, async () => {
+        const { acct, load, storage } = await setup()
+        withLocks(storage)
+        const a = load()
+        const expected = relike ? ['sig:test band|dawn'] : []
+        if (relike) {
+          a.toggle(DAWN)
+          await flush()
+        }
+        acct.state.offlinePuts = !relike
+        acct.state.failDeletes = relike ? 1 : 0
+        a.toggle(DAWN)
+        await flush()
+        assert.ok(a.retries())
+        acct.state.offlinePuts = false
+        const put = Promise.withResolvers()
+        const del = Promise.withResolvers()
+        acct.state.putGate = put.promise
+        acct.state.deleteGate = del.promise
+        storage.full = full
+        storage.session = new Map()
+        const b = load()
+        b.toggle(DAWN)
+        await flush()
+        a.retry()
+        await flush()
+        const [replacement, older] = relike ? [put, del] : [del, put]
+        replacement.resolve()
+        await flush()
+        older.resolve()
+        await flush()
+        await a.sync()
+        await b.sync()
+        storage.session = new Map()
+        const fresh = load()
+        await fresh.sync()
+        assert.deepEqual(acct.ids(), expected)
+        for (const tab of [a, b, fresh]) assert.deepEqual(tab.liked(), expected)
+      })
+
       test(`delayed other tab cannot undo relike=${relike}, full=${full}, locks=${locked}`, async () => {
         const { acct, load, storage } = await setup()
         withLocks(storage)

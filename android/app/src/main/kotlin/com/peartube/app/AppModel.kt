@@ -77,25 +77,21 @@ import kotlin.coroutines.resume
 import kotlin.random.Random
 
 enum class Room(val label: String) {
-    Home("Home"),
-    Listen("Listen"),
+    Music("Music"),
     Watch("Watch"),
-    Discover("Discover"),
-    Library("Library"),
+    Creators("Creators"),
     Search("Search"),
 }
 
 enum class HomeScope(val label: String) {
     All("All"),
     Music("Music"),
-    Liked("Liked"),
     Watch("Watch"),
 }
 
 enum class LibrarySubTab(val label: String) {
     Movies("Movies"),
     Series("TV Shows"),
-    Music("Music"),
     Videos("Videos"),
 }
 
@@ -103,7 +99,6 @@ enum class WatchFilter(val label: String) {
     All("All"),
     Movies("Movies"),
     Series("TV Shows"),
-    Creators("Creators"),
     Clips("Clips"),
 }
 
@@ -1153,8 +1148,10 @@ class AppModel(private val app: Application) {
     val global = MutableStateFlow(GlobalSearch())
 
     private val prefsFile = AtomicFile(File(dataDir, "ui-prefs.json"))
-    val currentRoom = MutableStateFlow(loadLastRoom())
-    val homeScope = MutableStateFlow(loadHomeScope())
+    val currentRoom = MutableStateFlow(RoomNav.savedRoom(readUiPrefsJson()?.optString("room")))
+
+    /** The open tab of each room, by index into [RoomNav.tabs]; rooms start on their first tab. */
+    val roomTabs = MutableStateFlow<Map<Room, Int>>(emptyMap())
     val shareImportMode = MutableStateFlow(loadShareImportMode())
     val podcastImportFormat = MutableStateFlow(loadPodcastImportFormat())
     val navbarStyleName = MutableStateFlow(loadNavbarStyleName())
@@ -1180,7 +1177,7 @@ class AppModel(private val app: Application) {
             clearWatchCatalogGenre()
         }
     }
-    private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: Room.Home
+    private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: RoomNav.DEFAULT_ROOM
     private val navStack = MutableStateFlow<List<Screen>>(listOf(Screen.Main))
     val screen: StateFlow<Screen> = navStack
         .map { it.lastOrNull() ?: Screen.Main }
@@ -1338,6 +1335,14 @@ class AppModel(private val app: Application) {
     val metaError = MutableStateFlow<String?>(null)
     val metaMessage = MutableStateFlow<String?>(null)
     val discoverCreators = MutableStateFlow<List<DiscoverCreator>>(emptyList())
+    /** The followed-creator list is being fetched, or has been fetched once ([FollowsLoad]). */
+    val discoverCreatorsLoading = MutableStateFlow(false)
+    val discoverCreatorsLoaded = MutableStateFlow(false)
+
+    /** The one list of followed channels (native and external); every surface that shows follows reads it. */
+    val followedChannels: StateFlow<List<FollowedChannel>> = combine(settings, status, discoverCreators) { s, st, c ->
+        FollowedChannels.of(s, st, c)
+    }.stateIn(scope, SharingStarted.Eagerly, FollowedChannels.of(settings.value, status.value, discoverCreators.value))
     val discoverFeed = MutableStateFlow(DiscoverFeed())
     val discoverBrowse = MutableStateFlow<DiscoverBrowseResult?>(null)
     val discoverLoading = MutableStateFlow(false)
@@ -1747,26 +1752,6 @@ class AppModel(private val app: Application) {
         JSONObject(prefsFile.openRead().bufferedReader().use { it.readText() })
     }.getOrNull()
 
-    private fun loadLastRoom(): Room {
-        val savedName = readUiPrefsJson()?.optString("room").orEmpty()
-        val saved = Room.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: Room.Home
-        return when (saved) {
-            Room.Library, Room.Discover -> Room.Watch
-            else -> saved
-        }
-    }
-
-    private fun loadHomeScope(): HomeScope {
-        val savedName = readUiPrefsJson()?.optString("homeScope").orEmpty()
-        return HomeScope.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: HomeScope.All
-    }
-
-    fun selectHomeScope(next: HomeScope) {
-        if (homeScope.value == next) return
-        homeScope.value = next
-        saveUiPrefs(scopeMode = next)
-    }
-
     /** Jumps directly to Search pre-scoped to Music with keyboard auto-focus. */
     fun openMusicSearch() {
         searchScope.value = SearchScope.Music
@@ -1811,16 +1796,16 @@ class AppModel(private val app: Application) {
     fun handleAppShortcutAction(action: String): Boolean {
         return when (action) {
             SHORTCUT_ACTION_GLOBAL_RADIO -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 startGlobalRadio(freshMix = true)
                 true
             }
             SHORTCUT_ACTION_LISTEN -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 true
             }
             SHORTCUT_ACTION_SHUFFLE_LIKED -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 if (!shuffleLikedMusic() && musicState.value.hasQueue) {
                     music.play()
                 }
@@ -1854,7 +1839,6 @@ class AppModel(private val app: Application) {
 
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
-        scopeMode: HomeScope = homeScope.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
@@ -1868,7 +1852,6 @@ class AppModel(private val app: Application) {
                 dataDir.mkdirs()
                 val json = JSONObject()
                     .put("room", room.name)
-                    .put("homeScope", scopeMode.name)
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
@@ -2000,12 +1983,14 @@ class AppModel(private val app: Application) {
         autoAcquireBanner.value = null
     }
 
-    fun selectLibraryTab(tab: LibrarySubTab) {
-        libraryTab.value = tab
-        val target = if (tab == LibrarySubTab.Music) Room.Listen else Room.Watch
-        if (currentRoom.value != target) {
-            selectRoom(target)
-        }
+    /** Opens Music's Library tab, on [tab] when given. */
+    fun openMusicLibrary(tab: ListenTab? = null) {
+        if (tab != null) listenTab.value = tab
+        selectRoom(Room.Music, tab = 1)
+    }
+
+    fun selectRoomTab(room: Room, tab: Int) {
+        roomTabs.value = roomTabs.value + (room to tab)
     }
 
     fun toggleSearchRoom() {
@@ -2016,41 +2001,34 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun selectRoom(room: Room, focusSearch: Boolean = false) {
-        val resolvedRoom = when (room) {
-            Room.Library, Room.Discover -> Room.Watch
-            else -> room
-        }
-        if (resolvedRoom != Room.Listen && resolvedRoom != Room.Search) {
+    /** Opens [room]; [tab] picks one of its tabs, otherwise the room keeps the tab it had. */
+    fun selectRoom(room: Room, focusSearch: Boolean = false, tab: Int? = null) {
+        if (tab != null) selectRoomTab(room, tab)
+        if (room != Room.Music && room != Room.Search) {
             previewPlayer.stop()
         }
-        if (resolvedRoom != Room.Search) {
-            lastNonSearchRoom = resolvedRoom
+        if (room != Room.Search) {
+            lastNonSearchRoom = room
         }
-        currentRoom.value = resolvedRoom
+        currentRoom.value = room
         showMusicPlayer.value = false
         cinemaDetailItem.value = null
-        saveUiPrefs(room = resolvedRoom)
-        if (focusSearch || resolvedRoom == Room.Search) searchAutoFocus.value = true
+        saveUiPrefs(room = room)
+        if (focusSearch || room == Room.Search) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
-        when (resolvedRoom) {
-            Room.Home -> {
+        when (room) {
+            Room.Watch -> {
                 if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
                     loadCinemaDiscover(cinemaDiscoverGenre.value)
                 }
                 refreshHomeCatalogShelves(force = false)
                 refreshBecauseYouWatchedShelves(force = false)
             }
-            Room.Watch -> {
+            Room.Creators -> {
                 loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
-                if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
-                    loadCinemaDiscover(cinemaDiscoverGenre.value)
-                }
-                refreshHomeCatalogShelves(force = false)
-                refreshBecauseYouWatchedShelves(force = false)
                 loadFeaturedCreatorsIfNeeded()
             }
-            Room.Listen -> {
+            Room.Music -> {
                 if (!settings.value.privateRouting) {
                     warmYouTubeVisitorDataInBackground()
                     if (musicDiscoverData.value == null && !musicDiscoverLoading.value) {
@@ -2063,7 +2041,6 @@ class AppModel(private val app: Application) {
                     warmYouTubeVisitorDataInBackground()
                 }
             }
-            else -> {}
         }
     }
 
@@ -5935,7 +5912,7 @@ class AppModel(private val app: Application) {
                     refreshHomeCatalogShelves(force = false)
                     refreshBecauseYouWatchedShelves(force = false)
                     enrichMissingRecentWatchGenres()
-                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
+                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
                     if (!vaultStatus.value.locked && !pendingVaultLock) {
                         accountSyncTriggers.trySend(Unit)
                     }
@@ -7435,7 +7412,7 @@ class AppModel(private val app: Application) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
             if (!status.value?.apiUrl.isNullOrBlank()) {
-                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
+                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
             }
             if (prev.locked) {
                 accountSyncTriggers.trySend(Unit)
@@ -7463,6 +7440,7 @@ class AppModel(private val app: Application) {
         }
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
+        discoverCreatorsLoaded.value = false
         _recentWatches.value = emptyList()
         _becauseYouWatchedShelves.value = emptyList()
         becauseYouWatchedJob?.cancel()
@@ -8721,10 +8699,14 @@ class AppModel(private val app: Application) {
 
     fun loadDiscoverCreators(autoLoadFeed: Boolean = false) {
         if (effectiveLoopbackApiUrl(status.value?.apiUrl) == null) return
+        discoverCreatorsLoading.value = true
         scope.launch {
-            loopbackApi.listDiscoverCreators().fold(
+            val result = loopbackApi.listDiscoverCreators()
+            discoverCreatorsLoading.value = false
+            result.fold(
                 onSuccess = { list ->
                     discoverCreators.value = list
+                    discoverCreatorsLoaded.value = true
                     discoverError.value = null
                     if (autoLoadFeed && list.isNotEmpty()) {
                         loadDiscoverFeed(refresh = false)
@@ -8756,6 +8738,7 @@ class AppModel(private val app: Application) {
                 onSuccess = { feed ->
                     discoverFeed.value = feed
                     discoverCreators.value = feed.creators
+                    discoverCreatorsLoaded.value = true
                     discoverLoading.value = false
                 },
                 onFailure = { err ->
@@ -8920,6 +8903,7 @@ class AppModel(private val app: Application) {
             ).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
+                    discoverCreatorsLoaded.value = true
                     discoverFollowBusy.value = false
                     res.creator?.let { creator ->
                         val srcName = creator.source.ifBlank { source.orEmpty().lowercase(Locale.ROOT) }.ifBlank { "web" }
@@ -8982,6 +8966,7 @@ class AppModel(private val app: Application) {
             loopbackApi.unfollowDiscoverCreator(clean).fold(
                 onSuccess = { res ->
                     discoverCreators.value = res.creators
+                    discoverCreatorsLoaded.value = true
                     syncExternalFollowState(res.creators)
                     if (existingCreator != null && existingCreator.source.isNotBlank()) {
                         val canonKey = DiscoverAccountKeyLogic.canonicalKey(
@@ -10628,6 +10613,7 @@ class AppModel(private val app: Application) {
                 handle = creator.handle.ifBlank { null },
             ).onSuccess { res ->
                 discoverCreators.value = res.creators
+                discoverCreatorsLoaded.value = true
                 anyChanged = true
             }
         }
@@ -10639,10 +10625,11 @@ class AppModel(private val app: Application) {
             if (matchedId.isBlank()) continue
             loopbackApi.unfollowDiscoverCreator(matchedId).onSuccess { res ->
                 discoverCreators.value = res.creators
+                discoverCreatorsLoaded.value = true
                 anyChanged = true
             }
         }
-        if (anyChanged && currentRoom.value == Room.Watch && discoverActiveTopic.value == null) {
+        if (anyChanged && currentRoom.value == Room.Creators && discoverActiveTopic.value == null) {
             loadDiscoverFeed(refresh = false)
         }
     }
@@ -12911,6 +12898,33 @@ data class CreatorsVideoShelf(
     val items: List<DiscoverItem> = emptyList(),
 )
 
+/**
+ * Every filter control on Creators › Feed: the platform chips and the topic chips. Every Feed section asks [shows].
+ * CreatorsFeedFilterTest walks every value of every property here, so a new control fails it until it has values.
+ */
+data class CreatorsFeedFilter(val platform: String = "", val topic: String = "") {
+    /**
+     * Whether something from [source] about [topic] shows. [topic] is "" when unknown: followed creators' and followed
+     * PearTube channels' own videos and the featured channels carry none, so a specific topic hides them.
+     */
+    fun shows(source: String, topic: String): Boolean =
+        (platform.isEmpty() || source.trim().equals(platform, ignoreCase = true)) &&
+            (this.topic.isEmpty() || topic.trim().equals(this.topic, ignoreCase = true))
+
+    companion object {
+        /** The topic chips are hidden under private routing and on SoundCloud. */
+        fun topicChipsShown(platform: String, privateRouting: Boolean): Boolean =
+            !privateRouting && !platform.trim().equals("soundcloud", ignoreCase = true)
+
+        /** The filter the screen applies: a stored topic counts only while its chips are on screen. */
+        fun of(platform: String, topic: String, privateRouting: Boolean): CreatorsFeedFilter {
+            val cleanPlatform = platform.trim().lowercase(Locale.ROOT)
+            val cleanTopic = if (topicChipsShown(cleanPlatform, privateRouting)) topic.trim().lowercase(Locale.ROOT) else ""
+            return CreatorsFeedFilter(cleanPlatform, cleanTopic)
+        }
+    }
+}
+
 data class CreatorsShelfQuerySpec(
     val id: String,
     val title: String,
@@ -13093,6 +13107,9 @@ object CreatorsShelfLogic {
         return if (keptParams.isEmpty()) basePart else "$basePart?${keptParams.joinToString("&")}"
     }
 
+    /** The source of videos from followed PearTube channels; no external platform chip selects it. */
+    const val PEARTUBE_SOURCE = "peartube"
+
     fun isPlayableCard(item: DiscoverItem, allowAudioOnly: Boolean = false): Boolean =
         item.url.isNotBlank() && item.title.isNotBlank() && (allowAudioOnly || !item.audioOnly)
 
@@ -13232,19 +13249,17 @@ object CreatorsShelfLogic {
         recommendedLimit: Int = 6,
         shelfItemLimit: Int = 12,
     ): CreatorsFeedBundle {
-        val cleanSource = sourceFilter.trim().lowercase(Locale.ROOT)
-        val cleanTopic = topicFilter.trim().lowercase(Locale.ROOT)
+        val filter = CreatorsFeedFilter.of(sourceFilter, topicFilter, privateRouting)
+        val cleanSource = filter.platform
         val allowAudioOnly = cleanSource == "soundcloud"
 
-        fun matchesFilter(item: DiscoverItem): Boolean {
-            if (!isPlayableCard(item, allowAudioOnly = allowAudioOnly)) return false
-            if (cleanSource.isNotEmpty() && !item.source.equals(cleanSource, ignoreCase = true)) return false
-            return true
-        }
+        fun matchesFilter(item: DiscoverItem, topic: String): Boolean =
+            isPlayableCard(item, allowAudioOnly = allowAudioOnly) && filter.shows(item.source, topic)
 
         val followedDedup = LinkedHashMap<String, DiscoverItem>()
         followedFeedItems
-            .filter(::matchesFilter)
+            // Followed creators' videos carry no topic.
+            .filter { matchesFilter(it, topic = "") }
             .sortedByDescending { it.publishedAt }
             .forEach { item ->
                 val key = canonicalVideoKey(item)
@@ -13279,8 +13294,8 @@ object CreatorsShelfLogic {
         val seenKeys = LinkedHashSet<String>()
         val recommended = ArrayList<DiscoverItem>(recommendedLimit.coerceAtLeast(0))
 
-        // Seed Recommended with freshest followed-creator videos (only on unfiltered topic view).
-        val followedForShelf = if (cleanTopic.isEmpty() && followedOrdered.isNotEmpty()) {
+        // Seed Recommended with freshest followed-creator videos (the filter leaves none under a topic).
+        val followedForShelf = if (followedOrdered.isNotEmpty()) {
             val seedCount = when {
                 followedOrdered.size >= 5 -> minOf(2, recommendedLimit)
                 else -> minOf(followedOrdered.size, recommendedLimit)
@@ -13299,8 +13314,8 @@ object CreatorsShelfLogic {
         // Fill remaining Recommended slots round-robin across Wave 1 shelf sources for platform diversity.
         val primarySpecs = shelfSpecs.filter { it.wave <= 1 }.ifEmpty { shelfSpecs }
         val queues = primarySpecs.map { spec ->
-            ArrayDeque(
-                shelfResults[spec.id]?.items.orEmpty().filter(::matchesFilter),
+                ArrayDeque(
+                shelfResults[spec.id]?.items.orEmpty().filter { matchesFilter(it, spec.topic) },
             )
         }.toMutableList()
         while (recommended.size < recommendedLimit) {
@@ -13347,7 +13362,7 @@ object CreatorsShelfLogic {
             if (rawItems.isEmpty()) continue
             val unique = ArrayList<DiscoverItem>()
             for (item in rawItems) {
-                if (!matchesFilter(item)) continue
+                if (!matchesFilter(item, spec.topic)) continue
                 val key = canonicalVideoKey(item)
                 if (key.isNotEmpty() && seenKeys.add(key)) {
                     unique.add(item)
@@ -13380,7 +13395,7 @@ object CreatorsShelfLogic {
             val res = shelfResults[spec.id] ?: continue
             for (creator in res.creators) {
                 val src = creator.source.trim().lowercase(Locale.ROOT)
-                if (cleanSource.isNotEmpty() && src != cleanSource) continue
+                if (!filter.shows(src, spec.topic)) continue
                 val disp = creator.displayName.trim()
                 if (disp.isEmpty() || disp.lowercase(Locale.ROOT) in GENERIC_CREATOR_NAMES) continue
                 if (creator.url.isBlank() && creator.id.isBlank()) continue

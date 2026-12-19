@@ -674,7 +674,7 @@ fun LikedSongsContent(
                                     onExploreMusic()
                                 } else {
                                     onBack?.invoke()
-                                    model.selectRoom(Room.Listen)
+                                    model.selectRoom(Room.Music, tab = 0)
                                 }
                             },
                         )

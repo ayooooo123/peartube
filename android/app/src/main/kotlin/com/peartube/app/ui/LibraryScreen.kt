@@ -61,15 +61,13 @@ private enum class CinemaGridSort(val label: String) {
 }
 
 /**
- * Calm, uncluttered LUMEN Library room with a single flat pill row:
- * Movies | TV Shows | Music (plus Videos only when clips exist).
+ * Watch › My list: the saved movies, TV shows and videos, with a single flat pill row:
+ * Movies | TV Shows (plus Videos only when clips exist). Library music lives in Music › Library.
  */
 @Composable
 fun LibraryScreen(
     model: AppModel,
     catalog: LibraryCatalog,
-    onOpenAlbum: (String) -> Unit,
-    onOpenArtist: (String) -> Unit,
     onOpenTitle: (String) -> Unit,
     topPadding: Dp = 12.dp,
     bottomPadding: Dp = 28.dp,
@@ -167,7 +165,7 @@ fun LibraryScreen(
             .fillMaxSize()
             .padding(top = topPadding),
     ) {
-        // Single flat edge-to-edge pill row: Movies | TV Shows | Music (| Videos)
+        // Single flat edge-to-edge pill row: Movies | TV Shows (| Videos)
         LazyRow(
             modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 10.dp),
             contentPadding = PaddingValues(horizontal = 20.dp),
@@ -179,7 +177,7 @@ fun LibraryScreen(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(if (selected) Pearl else CardElevated)
-                        .clickable { model.selectLibraryTab(tab) }
+                        .clickable { model.libraryTab.value = tab }
                         .padding(horizontal = 15.dp, vertical = 7.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -220,18 +218,6 @@ fun LibraryScreen(
                     bottomPadding = bottomPadding,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
-            }
-            LibrarySubTab.Music -> {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    ListenScreen(
-                        model = model,
-                        catalog = catalog,
-                        onOpenAlbum = onOpenAlbum,
-                        onOpenArtist = onOpenArtist,
-                        embedded = true,
-                        bottomPadding = bottomPadding,
-                    )
-                }
             }
             LibrarySubTab.Videos -> {
                 LibraryVideosTab(

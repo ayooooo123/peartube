@@ -10,7 +10,6 @@ import { Duplex } from 'streamx'
 import { PAIR, PAIR_CANDIDATE } from '../spec/protocols.js'
 import { openChannel, serveChannel } from '../src/control-channel.js'
 import { createNode } from '../src/index.js'
-import { createWriterChanges } from '../src/node/devices.js'
 import { createDevicePairing } from '../src/node/pairing.js'
 import { createNodeRuntime } from '../src/node/runtime.js'
 import {
@@ -900,7 +899,13 @@ async function runJoinThenEndCell(cell) {
 async function runGrantThenEndCell(cell) {
   const found = new Findings()
   const grants = []
-  const { inWriterOrder } = createWriterChanges({})
+  // The node's order of writer changes: each starts once the one requested before it ended.
+  let turn = Promise.resolve()
+  const inWriterOrder = (fn) => {
+    const run = turn.then(fn)
+    turn = run.catch(() => {})
+    return run
+  }
   const inviter = fakeDevice({ grants, inWriterOrder })
   const uri = inviter.pairing.start({ deviceName: 'Inviter' }).uri
   const invite = parsePairInvite(uri)

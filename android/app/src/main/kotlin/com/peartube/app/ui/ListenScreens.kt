@@ -199,7 +199,7 @@ private fun ListenScopeStrip(
     fun Chip(label: String, active: Boolean, onClick: () -> Unit) {
         Text(
             text = label,
-            color = if (active) Color(0xFF0B0D12) else Dim,
+            color = if (active) PearlInk else Dim,
             fontSize = 14.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,

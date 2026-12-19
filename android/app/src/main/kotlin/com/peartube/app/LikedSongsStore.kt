@@ -606,8 +606,18 @@ object FavoriteArtistReducer {
             if (catalog.addLikeId(seen, s.id)) merged.add(s)
         }
         for (artist in favoriteArtists) {
-            for (s in artist.songs) {
-                if (catalog.addLikeId(seen, s.id)) merged.add(s)
+            // Account follows carry no tracks. Resolve library artists on this device;
+            // a namesake from an external provider must use its own discography.
+            val local = if (artist.source == FollowSource.Library) catalog.libraryArtist(artist.name) else null
+            if (local != null) {
+                for (track in local.tracks) {
+                    val song = SavedSongRecord.fromTrackRow(track) ?: continue
+                    if (catalog.addLikeId(seen, song.id)) merged.add(song)
+                }
+            } else {
+                for (song in artist.songs) {
+                    if (catalog.addLikeId(seen, song.id)) merged.add(song)
+                }
             }
         }
         return merged

@@ -474,6 +474,36 @@ class MusicRoomTest {
         assertTrue("unfollow survives restart", FavoriteArtistFileStore(file).load().isEmpty())
     }
 
+    @Test fun syncedLibraryFollowUsesReceivingCatalogForRowsAndShuffle() {
+        val model = start {
+            it.entries.value = listOf(
+                song("a-1", "First Song"), song("a-2", "Second Song"),
+                song("b-1", "Unrelated Song", "Artist B", "Album B"),
+            )
+        }
+        // CI overlays this test on the pre-sync app, which lacks the account decoder.
+        val decode = FavoriteArtistRecord.Companion.javaClass.methods.singleOrNull { it.name == "fromAccountJson" }
+        assertTrue("the account can receive artist follows", decode != null)
+        fun received(id: String, browseId: String = "") = decode!!.invoke(
+            FavoriteArtistRecord.Companion,
+            JSONObject().put("id", id).put("name", "Artist A").put("browseId", browseId),
+        ) as FavoriteArtistRecord
+        val local = received("library:artist a")
+        val external = received("external:6974756e65733a313233", "itunes:123")
+        model.favoriteArtists.value = listOf(local, external)
+        model.setIncludeFollowedArtistsInLiked(true)
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        val rows = listOf("First Song", "Second Song", "Unrelated Song").map { rule.onAllNodes(hasText(it)).fetchSemanticsNodes().size }
+        model.shuffleLikedMusic()
+        assertEquals(listOf(1, 1, 0) to listOf("a-1", "a-2"), rows to model.musicState.value.queue.map { it.key }.sorted())
+        model.toggleFavoriteArtist(local.source, "", local.name)
+        rule.waitForIdle()
+        assertEquals("itunes:123", model.favoriteArtists.value.single().browseId)
+        // The player still shows a queued song; check the playlist itself.
+        assertTrue(exists(hasText("No liked songs yet")))
+    }
+
     @Test fun followedAlternateAndLikedWinnerAppearOnceInRowsAndQueue() {
         val original = song("a-1", "First Song", artist = "", local = false)
         val other = song("a-2", "Second Song", artist = "")

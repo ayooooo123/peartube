@@ -1016,7 +1016,12 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
       activeStats.span === '4 samples' || /^Last \d+ s$/.test(activeStats.span),
       'Speed caption reflects real sample count/span: ' + activeStats.span
     )
-    assert.equal(activeStats.kept, 'Kept 512.0 MB of 4.0 GB', 'Kept line matches cached/max bytes')
+    // The scripted 512 MB of cache backs no title in this library, so Kept names it apart from the titles it counts.
+    assert.match(
+      activeStats.kept,
+      /^Kept .+ · cache 512\.0 MB of 4\.0 GB · 512\.0 MB in no title$/,
+      'Kept line: total, cache against its cap, bytes in no title'
+    )
     assert.equal(activeStats.ratio, '1.35x', 'give-and-take ratio renders cleanly')
     assert.ok(
       activeStats.meterKey.includes('Shared 248.0 MB') &&

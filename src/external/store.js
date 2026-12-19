@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_RANKING } from './release-parser.js'
 import { writeJsonState } from '../state-file.js'
+import { assertStorageFormat } from '../node/storage-format.js'
 import {
   collectLegacyCandidates,
   inspectConfigFile,
@@ -309,6 +310,8 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
   }
 
   function persistState(nextState) {
+    // Android can recover providers into cast/ before the cast controller opens that folder.
+    assertStorageFormat(storage)
     writeJsonState(file, nextState, { mode: 0o600 })
   }
 

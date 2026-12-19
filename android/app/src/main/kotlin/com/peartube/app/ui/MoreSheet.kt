@@ -19,6 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,13 +41,23 @@ import com.peartube.app.PinnedItem
 import com.peartube.app.downloadingPins
 import com.peartube.app.monogram
 
-/** One row of the More sheet's DOWNLOADS list: [fraction] while it downloads, otherwise a [detail] line. */
+/**
+ * One row of the More sheet's DOWNLOADS list: [fraction] while it downloads, otherwise a [detail] line.
+ * [entryKey] names the library entry behind a finished kept copy, so the row can show its ripeness.
+ */
 internal data class MoreDownloadRow(
     val key: String,
     val title: String,
     val fraction: Float?,
     val detail: String?,
+    val entryKey: String? = null,
 )
+
+/** Under the DOWNLOADS header: the list holds this phone's downloads only. */
+internal const val MORE_DOWNLOADS_CAPTION = "This phone's downloads. Other devices keep their own."
+
+/** How many download rows the closed list shows; a "N more" row opens the rest in place. */
+internal const val MORE_SHEET_ROWS = 4
 
 /**
  * The More sheet's downloads, from data the app already holds. Active ones come first: relay downloads
@@ -91,6 +105,7 @@ internal fun moreDownloadRows(
             title = pin.title.ifBlank { pin.id.ifBlank { pin.key } },
             fraction = null,
             detail = "On this phone",
+            entryKey = pin.key,
         )
     } + jobs.filterNot { it.isActive }.asReversed().map { job ->
         MoreDownloadRow(
@@ -105,11 +120,14 @@ internal fun moreDownloadRows(
 
 /**
  * The ⋮ More sheet: DOWNLOADS (active and finished) and ALSO HERE (TVs, Add a link, Settings, Sharing).
+ * [rows] holds every download; the sheet shows the first [MORE_SHEET_ROWS] and a "N more" row that shows
+ * the rest in place. A finished row shows the ripeness of its entry ([ripenessOf]) instead of its detail.
  * Each action closes the sheet first; Back and a tap outside close it too.
  */
 @Composable
 internal fun MoreSheet(
     rows: List<MoreDownloadRow>,
+    ripenessOf: (String) -> Ripeness?,
     onOpenCast: () -> Unit,
     onOpenAdd: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -139,10 +157,27 @@ internal fun MoreSheet(
             Box(Modifier.width(36.dp).height(4.dp).clip(PillShape).background(Line))
         }
         MoreSectionLabel("Downloads")
+        Text(MORE_DOWNLOADS_CAPTION, color = Dim, fontSize = 13.sp)
         if (rows.isEmpty()) {
             Text("Nothing downloading", color = Dim, fontSize = 14.sp)
         }
-        rows.forEach { MoreDownloadRowView(it) }
+        var showAll by rememberSaveable { mutableStateOf(false) }
+        val shown = if (showAll) rows else rows.take(MORE_SHEET_ROWS)
+        shown.forEach { row -> MoreDownloadRowView(row, row.entryKey?.let(ripenessOf)) }
+        val hidden = rows.size - shown.size
+        if (hidden > 0) {
+            Text(
+                text = "$hidden more",
+                color = Ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button) { showAll = true }
+                    .padding(vertical = 10.dp),
+            )
+        }
         Spacer(Modifier.height(2.dp))
         MoreSectionLabel("Also here")
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -168,7 +203,7 @@ private fun MoreSectionLabel(text: String) {
 }
 
 @Composable
-private fun MoreDownloadRowView(row: MoreDownloadRow) {
+private fun MoreDownloadRowView(row: MoreDownloadRow, ripeness: Ripeness?) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -194,6 +229,8 @@ private fun MoreDownloadRowView(row: MoreDownloadRow) {
                 Box(Modifier.fillMaxWidth().height(3.dp).clip(PillShape).background(Line)) {
                     Box(Modifier.fillMaxWidth(fraction).height(3.dp).background(Pearl))
                 }
+            } else if (ripeness != null) {
+                RipenessLabel(ripeness, fontSize = 13.sp)
             } else if (row.detail != null) {
                 Text(row.detail, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

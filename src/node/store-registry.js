@@ -76,6 +76,7 @@ const STORE_ENTRIES = [
   { name: 'cache-lru.json', category: 'appData' },
   { name: 'kept-copies.json', category: 'appData' },
   { name: 'pins.json', category: 'appData' },
+  { name: 'released-owned.json', category: 'appData' },
   { name: 'meta-tombstones.json', category: 'appData' },
   { name: 'diagnostics.log', category: 'appData' },
   { name: 'diagnostics.log.1', category: 'appData' },

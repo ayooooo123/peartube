@@ -61,6 +61,34 @@ export async function createBlobs(ctx) {
   const ownedBlobs = new Map() // blobsHex -> { length, byteLength }
   const ownedByDiscovery = new Map() // discoveryKeyHex -> blobsHex
   const cachedBlobs = new Map() // blobsHex -> { length, byteLength, blocks, slices }
+  // Files this channel published that Remove all saved media freed here. A released core stays writable and keeps
+  // its length, and blocks a replay fetches again are cache: the file is this device's own again only once it is
+  // whole. Persisted before the blocks are cleared, so a crash between the two never makes an empty core owned.
+  const releasedPath = join(storage, 'released-owned.json')
+  const releasedOwned = new Set(
+    readJsonState(releasedPath, { onMissing: [], validate: Array.isArray }).filter(
+      (hex) => typeof hex === 'string' && HEX64.test(hex)
+    )
+  )
+  function setReleased(hex, on) {
+    if (releasedOwned.has(hex) === on) return
+    const next = new Set(releasedOwned)
+    if (on) next.add(hex)
+    else next.delete(hex)
+    writeJsonState(releasedPath, [...next], { mode: 0o600 })
+    if (on) releasedOwned.add(hex)
+    else releasedOwned.delete(hex)
+  }
+  // A writable core this device holds as its own: one it wrote and never released.
+  const ownWritable = (core, hex) => core.writable && !releasedOwned.has(hex)
+  // A released core becomes owned again only when every block is back on this device.
+  function ownsWritable(core, hex) {
+    if (!core.writable || core.length <= 0) return false
+    if (!releasedOwned.has(hex)) return true
+    if (core.contiguousLength < core.length) return false
+    setReleased(hex, false)
+    return true
+  }
   // Cache ceiling. Clients own watch history; the peer only knows what it
   // served, so recency comes from this node's own touch points and is persisted
   // beside settings.json. Everything is measured against the same estimate
@@ -151,7 +179,7 @@ export async function createBlobs(ctx) {
           })
           try {
             await core.ready()
-            if (core.writable) return 0
+            if (ownWritable(core, h)) return 0
             const blocks = core.length > 0 ? await core.count(0, core.length) : 0
             recordCached(h, core.length, core.byteLength, blocks)
             return blocks > 0 ? 1 : 0
@@ -420,7 +448,7 @@ export async function createBlobs(ctx) {
           })
           try {
             await core.ready()
-            if (core.writable || core.length <= 0 || core.byteLength <= 0) return false
+            if (ownWritable(core, hex) || core.length <= 0 || core.byteLength <= 0) return false
             if (core.byteLength / core.length < ORPHAN_MIN_AVG_BLOCK) return false
             const blocks = await core.count(0, core.length)
             if (blocks <= 0) return false
@@ -930,7 +958,7 @@ export async function createBlobs(ctx) {
     const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
     try {
       await c.ready()
-      if (c.writable && c.length > 0 && c.contiguousLength > 0) {
+      if (ownsWritable(c, hex)) {
         registerOwned(hex, { length: c.length, byteLength: c.byteLength })
         ctx.net?.announceContent?.(hex)
         return true
@@ -973,8 +1001,7 @@ export async function createBlobs(ctx) {
           const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex') })
           try {
             await c.ready()
-            // A released file (removeSavedMedia) keeps its length but holds no blocks here.
-            if (c.writable && c.length > 0 && c.contiguousLength > 0) {
+            if (ownsWritable(c, hex)) {
               registerOwned(hex, { length: c.length, byteLength: c.byteLength })
             }
           } finally {
@@ -1678,7 +1705,7 @@ export async function createBlobs(ctx) {
         !core?.opened ||
         core.closed ||
         core.closing ||
-        core.writable ||
+        ownWritable(core, blobsHex) ||
         isOwnedBlob(blobsHex) ||
         isHeld(blobsHex) ||
         pendingKeep.has(blobsHex)
@@ -1826,7 +1853,7 @@ export async function createBlobs(ctx) {
       let clearedBytes = 0
       try {
         if (!core.opened) await core.ready()
-        if (core.writable || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) {
+        if (ownWritable(core, hex) || isOwnedBlob(hex) || isHeld(hex) || pendingKeep.has(hex)) {
           return 0
         }
         if (core.length === 0) {
@@ -2097,7 +2124,7 @@ export async function createBlobs(ctx) {
         try {
           if (!core.opened) await core.ready()
           if (
-            core.writable ||
+            ownWritable(core, entry.blobs) ||
             isOwnedBlob(entry.blobs) ||
             isHeld(entry.blobs) ||
             pendingKeep.has(entry.blobs)
@@ -2197,32 +2224,51 @@ export async function createBlobs(ctx) {
 
   // Remove all saved media, on this device only: every pin and kept copy goes back to the cache, then Clear Cache
   // frees it. The library is not touched (no channel op), so each entry stays listed everywhere and fetches again on
-  // play. Files this channel published are kept: this device may hold their only copy, so each one is cleared only
-  // when its key is in `include` (the user ticked it). The rest come back as `onlyCopy`.
+  // play. Files this channel published are kept: this device may hold their only copy, so a file is freed only when
+  // the user ticked (`include`) every entry that plays from it. The unticked ones come back as `onlyCopy`; a ticked
+  // one whose file another unticked entry also plays from is kept and comes back in `shared` with those titles.
   async function removeSavedMedia({ include = [] } = {}) {
     const ticked = new Set(include)
     for (const key of [...pins.keys()]) await pin(key, false)
     for (const hex of [...kept]) await keepCopy(hex, false)
-    const onlyCopy = []
-    let released = 0
+    const byCore = new Map() // owned blobsHex -> every listed entry that plays from it
     for (const row of await ctx.catalog.search(null)) {
-      if (!row.local) continue
       const hex = (await ctx.catalog.findEntry(row.key))?.blobs
       if (!hex || !ownedBlobs.has(hex) || slotSet.has(hex)) continue
-      if (!ticked.has(row.key)) {
-        onlyCopy.push({ key: row.key, title: row.title, bytes: row.size || 0 })
+      const rows = byCore.get(hex) || []
+      rows.push(row)
+      byCore.set(hex, rows)
+    }
+    const onlyCopy = []
+    const shared = []
+    let released = 0
+    for (const [hex, rows] of byCore) {
+      const picked = rows.filter((r) => ticked.has(r.key))
+      if (picked.length === rows.length) {
+        released += await releaseOwned(hex)
         continue
       }
-      released += await releaseOwned(hex)
+      const unticked = rows.filter((r) => !ticked.has(r.key))
+      for (const r of unticked) onlyCopy.push({ key: r.key, title: r.title, bytes: r.size || 0 })
+      for (const r of picked) {
+        shared.push({
+          key: r.key,
+          title: r.title,
+          bytes: r.size || 0,
+          sharedWith: unticked.map((k) => k.title)
+        })
+      }
     }
     const { clearedBytes, reclaimedBytes } = await clearCache(null)
-    return { onlyCopy, clearedBytes: clearedBytes + released, reclaimedBytes }
+    return { onlyCopy, shared, clearedBytes: clearedBytes + released, reclaimedBytes }
   }
 
-  // Frees this device's blocks of a file it published, and stops treating the file as held here. The core keeps its
-  // length and key, so peers' copies still verify, and the entry plays again from them.
+  // Frees this device's blocks of a file it published, and stops treating the file as held here: it leaves the
+  // file's topic, so a play finds the peers that hold it. The core keeps its length and key, so peers' copies still
+  // verify, and the entry plays again from them.
   async function releaseOwned(hex) {
     const meta = ownedBlobs.get(hex)
+    setReleased(hex, true)
     await withHexGate(hex, async () => {
       const c = ctx.storage.store.get({ key: b4a.from(hex, 'hex'), active: false })
       try {
@@ -2235,6 +2281,7 @@ export async function createBlobs(ctx) {
       }
     })
     await dropOwned(hex)
+    ctx.net?.leaveContent?.(hex)
     ctx.update()
     return meta?.byteLength || 0
   }

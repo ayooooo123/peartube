@@ -7654,7 +7654,11 @@ let playedSince = false // sound has come out since this queue was last saved: a
 const albumName = title => String(title || '').split(' · ').pop()
 // Pausing the current audio never starts a file, even if refresh evicted a later song.
 const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
-const isCurrent = e => npState !== 'done' && queue.length > 0 && queue[queueIndex].key === e.key && canToggleMusic()
+function currentSongKey () {
+  const song = queue[queueIndex]
+  return song?.savedOnly ? heldSong(song.key)?.key ?? song.key : song?.key
+}
+const isCurrent = e => npState !== 'done' && currentSongKey() === e.key && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -7801,7 +7805,8 @@ function playAt (i, announce, offset = 0) {
   const a = musicAudio()
   a.preload = 'auto'
   a.src = resolveStreamUrl(e.streamUrl)
-  if (offset > 0) a.currentTime = offset
+  // A second selection can arrive before metadata clears the previous pending seek.
+  a.currentTime = offset
   a.play().catch(err => {
     if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() }
   })
@@ -8116,8 +8121,9 @@ function paintTime () {
 function paintRows () {
   const cur = queue[queueIndex]
   const playing = Boolean(cur && audioEl && !audioEl.paused)
+  const currentKey = currentSongKey()
   for (const row of document.querySelectorAll('[data-track]')) {
-    const now = Boolean(cur) && row.dataset.track === cur.key
+    const now = row.dataset.track === currentKey
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
     if (btn) {

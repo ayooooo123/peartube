@@ -295,6 +295,12 @@ for (const action of [
   'resume row',
   'resume album',
   'resume missing',
+  'replacement row',
+  'replacement album',
+  'replacement transport',
+  'replacement missing',
+  'replacement distinct',
+  'replacement stale seek',
   'into saved row',
   'into saved album',
   'out of saved row',
@@ -326,8 +332,13 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/audio/' + key
     }))
-    if (action === 'alternate' || action === 'resume') {
-      const song = results[action === 'resume' ? 0 : 1]
+    const replacement = action.startsWith('replacement ')
+    if (
+      action === 'alternate' ||
+      action === 'resume' ||
+      (replacement && action !== 'replacement missing')
+    ) {
+      const song = results[replacement ? 2 : action === 'resume' ? 0 : 1]
       results.push({
         ...song,
         key: 'copy',
@@ -349,7 +360,7 @@ for (const action of [
           await evaluate(`$('listenSaved').click()`)
         await evaluate(`document.querySelector('#albums .album-open').click()`)
         await waitFor(`document.querySelector('#detailBody [data-album]')`, 'album Play')
-        const resumeLast = action.startsWith('resume ') || transition
+        const resumeLast = action.startsWith('resume ') || transition || replacement
         const last = action === 'previous' || action === 'repeat' || resumeLast || replay
         await evaluate(
           `document.querySelectorAll('#detailBody .track-play')[${last ? 2 : 0}].click()`
@@ -406,6 +417,41 @@ for (const action of [
           await waitFor('audioEl.seekable.length && audioEl.seekable.end(0) > 77', 'seekable FLAC')
           await evaluate('audioEl.currentTime = 77')
           await waitFor('!audioEl.seeking && audioEl.currentTime >= 77', 'paused at 77 seconds')
+        }
+        if (replacement) {
+          await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
+          results[2].cachedBytes = 0
+          await evaluate('refresh()')
+          await waitFor('S.entries[2].cachedBytes === 0', 'Coda evicted')
+          const missing = action === 'replacement missing'
+          const distinct = action === 'replacement distinct'
+          const stale = action === 'replacement stale seek'
+          const click =
+            {
+              'replacement row': `document.querySelector('#detailBody [data-track="copy"] .track-play').click()`,
+              'replacement album': `document.querySelector('#detailBody [data-album]').click()`,
+              'replacement distinct': `document.querySelector('#detailBody [data-track="Beacon"] .track-play').click()`,
+              'replacement stale seek': 'transportAction.Play(); musicNext()'
+            }[action] || 'transportAction.Play()'
+          await evaluate(click)
+          if (!missing)
+            await waitFor(
+              '!audioEl.paused && audioEl.readyState >= 2 && !audioEl.seeking',
+              'playing selected copy'
+            )
+          const expected = missing ? 'Coda' : distinct ? 'Beacon' : stale ? 'Dawn' : 'copy'
+          assert.equal(await evaluate('audioEl.src'), base + 'audio/' + expected)
+          assert.equal(await evaluate('queue[queueIndex].key'), expected)
+          assert.equal(await evaluate('audioEl.paused'), missing)
+          assert.equal(await evaluate('audioEl.currentTime >= 77'), !distinct && !stale)
+          if (!distinct)
+            assert.deepEqual(await evaluate('queue.map(e => e.key)'), [
+              'Dawn',
+              'Beacon',
+              missing ? 'Coda' : 'copy',
+              'Dawn'
+            ])
+          return
         }
         if (action === 'shuffle') await evaluate('shuffleUpcoming()')
         if (action === 'repeat') await evaluate('transportAction.Repeat()')

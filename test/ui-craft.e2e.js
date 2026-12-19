@@ -17,7 +17,7 @@ import { createApi } from '../src/http.js'
 import { page } from '../src/ui.js'
 import { createSettings } from '../src/settings.js'
 import { createCatalog } from '../src/node/catalog.js'
-import { makeAvailabilityCtx } from './catalog-availability-fixture.js'
+import { makeAvailabilityCtx } from './catalog-availability.test.js'
 
 const TOKEN = randomBytes(16).toString('hex')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -340,6 +340,10 @@ for (const action of [
   'replacement stale seek',
   'publisher row',
   'publisher album',
+  'publisher reload',
+  'publisher upcoming',
+  'publisher legacy',
+  'publisher private',
   'replacement leave row',
   'replacement leave album',
   'replacement leave transport',
@@ -384,6 +388,7 @@ for (const action of [
       streamUrl: '/audio/' + key
     }))
     const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[2]))
+    if (action === 'publisher private') publisher[0].private = true
     if (publisher) results[2] = publisher[0]
     const replacement = action.startsWith('replacement ')
     const network = action.includes('network ')
@@ -480,6 +485,56 @@ for (const action of [
         }
         if (publisher) {
           await evaluate(`addToQueue([S.entries[0]], false, 'Dawn')`)
+          if (
+            [
+              'publisher reload',
+              'publisher upcoming',
+              'publisher legacy',
+              'publisher private'
+            ].includes(action)
+          ) {
+            const upcoming = action === 'publisher upcoming'
+            const legacy = action === 'publisher legacy'
+            const restricted = action === 'publisher private'
+            if (upcoming) {
+              await evaluate('playAt(1); audioEl.pause()')
+              await waitFor('audioEl.readyState >= 2', 'second song loaded')
+              await evaluate('audioEl.currentTime = 77; saveMusic(true)')
+            }
+            if (legacy)
+              await evaluate(
+                `(() => { const {files, ...old} = JSON.parse(localStorage.getItem(MUSIC_KEY)); localStorage.setItem(MUSIC_KEY, JSON.stringify(old)) })()`
+              )
+            else results[2] = publisher[1]
+            if (restricted)
+              assert.equal(
+                await evaluate(
+                  `JSON.stringify(JSON.parse(localStorage.getItem(MUSIC_KEY)).files || []).includes(S.entries[2].sha256)`
+                ),
+                false
+              )
+            const before = await evaluate('performance.timeOrigin')
+            await send('Page.reload')
+            await waitFor(`performance.timeOrigin !== ${before} && musicRestored`, 'restored music')
+            if (restricted) {
+              assert.equal(await evaluate('queue.length'), 0)
+              return
+            }
+            assert.deepEqual(await evaluate('queue.map(e=>e.key)'), [
+              'Dawn',
+              'Beacon',
+              results[2].key,
+              'Dawn'
+            ])
+            assert.deepEqual(await evaluate('queue.map(e=>e.savedOnly)'), [true, true, true, true])
+            assert.equal(await evaluate('queueIndex'), upcoming ? 1 : 2)
+            await evaluate('musicToggle()')
+            await waitFor('audioEl.readyState >= 2 && !audioEl.seeking', 'resumed after reload')
+            assert.equal(await evaluate('audioEl.currentTime >= 77'), true)
+            if (upcoming) await evaluate('musicNext()')
+            assert.equal(await evaluate('audioEl.src'), base + results[2].streamUrl.slice(1))
+            return
+          }
           results[2] = publisher[1]
           await evaluate('refresh()')
           await waitFor(`S.entries[2].cachedBytes === 60`, 'new publisher')

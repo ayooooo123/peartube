@@ -4903,16 +4903,21 @@ function publicFileId (e) {
 let catalogFrom = null
 const catalogByKey = new Map()
 let catalogByFile = null
-function currentFile (entry) {
+function catalogFiles () {
   if (catalogFrom !== S.entries) {
     catalogByKey.clear()
     for (const e of S.entries) catalogByKey.set(e.key, e)
     catalogByFile = null
     catalogFrom = S.entries
   }
-  const exact = catalogByKey.get(entry.key)
+  return catalogByKey
+}
+function currentFile (entry) {
+  const exact = catalogFiles().get(entry.key)
   if (exact) return exact.id === entry.id && exact.sha256 === entry.sha256 && exact.size === entry.size && Boolean(exact.private) === Boolean(entry.private) ? exact : null
-  const id = publicFileId(entry)
+  return publicFile(publicFileId(entry))
+}
+function publicFile (id) {
   if (!id) return null
   if (!catalogByFile) {
     catalogByFile = new Map()
@@ -7970,7 +7975,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -7981,13 +7986,19 @@ function restoreMusic () {
   musicRestored = true
   const m = musicStore
   if (queue.length || !Array.isArray(m.keys) || !Number.isInteger(m.i)) return
-  const byKey = new Map(S.entries.filter(canQueue).map(e => [e.key, e]))
-  const cur = byKey.get(m.keys[m.i])
+  const byKey = catalogFiles()
+  function restoredSong (n) {
+    const file = m.files?.[n]
+    const exact = byKey.get(m.keys[n])
+    const song = !file || (exact && publicFileId(exact) === file) ? exact : publicFile(file)
+    return canQueue(song) ? song : null
+  }
+  const cur = restoredSong(m.i)
   if (!cur) return
   queue = []
   queueBoundary = 0
   for (let n = 0; n < m.keys.length; n++) {
-    const e = byKey.get(m.keys[n])
+    const e = n === m.i ? cur : restoredSong(n)
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++

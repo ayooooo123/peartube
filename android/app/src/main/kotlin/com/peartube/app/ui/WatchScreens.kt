@@ -160,12 +160,6 @@ fun WatchScreen(
     val settings by model.settings.collectAsState()
     val cinemaData by model.cinemaDiscoverData.collectAsState()
     val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
-    val discoverCreators by model.discoverCreators.collectAsState()
-    val discoverFeed by model.discoverFeed.collectAsState()
-    val discoverLoading by model.discoverLoading.collectAsState()
-    val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
-    val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
-    val featuredCreators by model.featuredCreators.collectAsState()
     val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
     val watchMovieShelves by model.watchMovieShelves.collectAsState()
     val watchSeriesShelves by model.watchSeriesShelves.collectAsState()
@@ -186,17 +180,9 @@ fun WatchScreen(
     val filter by model.watchFilter.collectAsState()
     val savedOnly by model.watchSavedOnly.collectAsState()
     val sourceKey by model.watchSourceKey.collectAsState()
-    var showFollowDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(filter, status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
         when (filter) {
-            WatchFilter.Creators -> {
-                model.loadDiscoverCreators(autoLoadFeed = true)
-                model.loadCreatorsShelves(force = false)
-                if (!settings.privateRouting) {
-                    model.loadFeaturedCreatorsIfNeeded()
-                }
-            }
             WatchFilter.All -> {
                 model.refreshHomeCatalogShelves(force = false)
                 model.refreshBecauseYouWatchedShelves(force = false)
@@ -228,7 +214,6 @@ fun WatchScreen(
             WatchFilter.All -> allVideos
             WatchFilter.Movies -> allVideos.filter { it.kind == LibraryKind.Movie }
             WatchFilter.Series -> allVideos.filter { it.kind == LibraryKind.Series }
-            WatchFilter.Creators -> emptyList()
             WatchFilter.Clips -> allVideos.filter { it.kind == LibraryKind.Clip }
         }
     }
@@ -272,7 +257,6 @@ fun WatchScreen(
                 WatchFilter.Movies -> entry.kind != "external_video" && entry.mediaType.equals("movie", ignoreCase = true)
                 WatchFilter.Series -> entry.kind != "external_video" && (entry.mediaType.equals("series", ignoreCase = true) || entry.season != null)
                 WatchFilter.Clips -> entry.kind == "external_video" || entry.mediaType.equals("clip", ignoreCase = true)
-                WatchFilter.Creators -> false
             }
         }.take(16)
     }
@@ -294,7 +278,7 @@ fun WatchScreen(
     }
 
     Column(Modifier.fillMaxSize().padding(top = topPadding)) {
-        // Unboxed editorial text tabs: All · Movies · TV Shows · Creators · Clips · Saved
+        // Unboxed editorial text tabs: All · Movies · TV Shows · Clips · Saved
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp),
@@ -305,7 +289,6 @@ fun WatchScreen(
                 add(WatchFilter.All)
                 add(WatchFilter.Movies)
                 add(WatchFilter.Series)
-                add(WatchFilter.Creators)
                 if (clipCount > 0) add(WatchFilter.Clips)
             }
             items(pills, key = { it.name }) { kind ->
@@ -333,7 +316,7 @@ fun WatchScreen(
                     )
                 }
             }
-            if (catalog.videos.isNotEmpty() && filter != WatchFilter.Creators) {
+            if (catalog.videos.isNotEmpty()) {
                 item(key = "saved-pill") {
                     Column(
                         modifier = Modifier
@@ -359,33 +342,6 @@ fun WatchScreen(
                     }
                 }
             }
-        }
-
-        if (filter == WatchFilter.Creators) {
-            WatchCreatorsBrowser(
-                model = model,
-                creators = discoverCreators,
-                feedItems = discoverFeed.items,
-                loading = discoverLoading,
-                followBusy = discoverFollowBusy,
-                sourceFilter = discoverSourceFilter,
-                featured = if (settings.privateRouting) emptyList() else featuredCreators,
-                bottomPadding = bottomPadding,
-                onOpenFollowDialog = { showFollowDialog = true },
-            )
-            if (showFollowDialog) {
-                WatchFollowChannelDialog(
-                    busy = discoverFollowBusy,
-                    onDismiss = { showFollowDialog = false },
-                    onFollow = { input ->
-                        model.followDiscoverCreator(
-                            input = input,
-                            onFollowed = { showFollowDialog = false },
-                        )
-                    },
-                )
-            }
-            return
         }
 
         if (showGenreChips) {
@@ -808,6 +764,153 @@ fun WatchScreen(
                 }
             }
         }
+    }
+}
+
+/** Creators › Feed: new videos from followed channels, recommended channels and the Follow dialog. */
+@Composable
+fun CreatorsFeed(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp = 24.dp) {
+    val status by model.status.collectAsState()
+    val settings by model.settings.collectAsState()
+    val discoverCreators by model.discoverCreators.collectAsState()
+    val discoverFeed by model.discoverFeed.collectAsState()
+    val discoverLoading by model.discoverLoading.collectAsState()
+    val discoverFollowBusy by model.discoverFollowBusy.collectAsState()
+    val discoverSourceFilter by model.discoverSourceFilter.collectAsState()
+    val featuredCreators by model.featuredCreators.collectAsState()
+    var showFollowDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(status?.apiUrl, settings.privateRouting, settings.p2pOnlyMetadata) {
+        model.loadDiscoverCreators(autoLoadFeed = true)
+        model.loadCreatorsShelves(force = false)
+        if (!settings.privateRouting) {
+            model.loadFeaturedCreatorsIfNeeded()
+        }
+    }
+
+    Box(Modifier.fillMaxSize().padding(top = topPadding)) {
+        WatchCreatorsBrowser(
+            model = model,
+            creators = discoverCreators,
+            feedItems = discoverFeed.items,
+            loading = discoverLoading,
+            followBusy = discoverFollowBusy,
+            sourceFilter = discoverSourceFilter,
+            featured = if (settings.privateRouting) emptyList() else featuredCreators,
+            bottomPadding = bottomPadding,
+            onOpenFollowDialog = { showFollowDialog = true },
+        )
+    }
+    if (showFollowDialog) {
+        WatchFollowChannelDialog(
+            busy = discoverFollowBusy,
+            onDismiss = { showFollowDialog = false },
+            onFollow = { input ->
+                model.followDiscoverCreator(
+                    input = input,
+                    onFollowed = { showFollowDialog = false },
+                )
+            },
+        )
+    }
+}
+
+/** Creators › Following: every followed channel; a tap opens the channel page. */
+@Composable
+fun CreatorsFollowing(model: AppModel, topPadding: Dp = 0.dp, bottomPadding: Dp = 24.dp) {
+    val status by model.status.collectAsState()
+    val creators by model.discoverCreators.collectAsState()
+    val followBusy by model.discoverFollowBusy.collectAsState()
+    var showFollowDialog by remember { mutableStateOf(false) }
+    val apiBase = effectiveLoopbackApiUrl(status?.apiUrl ?: model.loopbackApi.baseUrl())
+
+    LaunchedEffect(status?.apiUrl) { model.loadDiscoverCreators(autoLoadFeed = false) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(top = topPadding + 6.dp, bottom = bottomPadding),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        item(key = "following-head") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (creators.isEmpty()) "You follow no channels yet" else "${creators.size} channels",
+                    color = Dim,
+                    fontSize = 13.sp,
+                )
+                Row(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .clickable(enabled = !followBusy) { showFollowDialog = true }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(AddIcon, null, tint = PearlInk, modifier = Modifier.size(14.dp))
+                    Text("Follow", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        items(creators, key = { "following-${it.id.ifBlank { it.url }}" }) { creator ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        model.openCreatorChannel(
+                            url = creator.url,
+                            source = creator.source,
+                            name = creator.displayName,
+                            creatorId = creator.id,
+                        )
+                    }
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                LoopbackAvatar(
+                    apiUrl = apiBase,
+                    path = creator.avatar,
+                    name = creator.displayName,
+                    source = creator.source,
+                    modifier = Modifier.size(48.dp).clip(CircleShape),
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = creator.displayName,
+                        color = Ink,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = creator.handle.ifBlank { creator.source },
+                        color = Dim,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+    if (showFollowDialog) {
+        WatchFollowChannelDialog(
+            busy = followBusy,
+            onDismiss = { showFollowDialog = false },
+            onFollow = { input ->
+                model.followDiscoverCreator(
+                    input = input,
+                    onFollowed = { showFollowDialog = false },
+                )
+            },
+        )
     }
 }
 

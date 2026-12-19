@@ -72,6 +72,7 @@ import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.HomeScope
+import com.peartube.app.ListenTab
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -154,6 +155,7 @@ fun HomeScreen(
     heroTopInset: Dp = 64.dp,
     bottomPadding: Dp = 24.dp,
     onHeroBleedChanged: (Boolean) -> Unit = {},
+    scope: HomeScope = HomeScope.Music,
 ) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
@@ -174,7 +176,6 @@ fun HomeScreen(
     val recentWatches by model.recentWatches.collectAsState()
     val haptics = LocalHapticFeedback.current
 
-    val scope by model.homeScope.collectAsState()
     var showAllPorchPeople by rememberSaveable { mutableStateOf(false) }
     val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
 
@@ -309,34 +310,6 @@ fun HomeScreen(
         becauseYouWatchedShelves.isNotEmpty()
 
     val contentTop = if (topPadding > 0.dp) topPadding else heroTopInset
-
-    if (scope == HomeScope.Liked) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = contentTop),
-        ) {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { model.selectHomeScope(it) },
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                LikedSongsContent(
-                    model = model,
-                    catalog = catalog,
-                    onOpenAlbum = onOpenAlbum,
-                    onOpenArtist = onOpenArtist,
-                    topPadding = 4.dp,
-                    bottomPadding = bottomPadding,
-                    showHeader = true,
-                    onExploreMusic = { model.selectHomeScope(HomeScope.Music) },
-                )
-            }
-        }
-        return
-    }
 
     if (!hasAnyContent && !musicDiscoverLoading && !cinemaLoading) {
         Box(
@@ -478,15 +451,6 @@ fun HomeScreen(
             }
         }
 
-        // Band 1: Unboxed editorial mode tabs (All · Music · Liked · Watch)
-        item(key = "home-scope-pills") {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { model.selectHomeScope(it) },
-            )
-        }
-
         // Band 1.4: Upfront 1-tap Global Radio Play/Shuffle hero
         if (showMusic) {
             item(key = "home-global-radio-hero") {
@@ -561,7 +525,7 @@ fun HomeScreen(
                 } else {
                     EditorialVinylRotationShelf(
                         tiles = quickGridTiles,
-                        onSeeAll = { model.selectRoom(Room.Listen) },
+                        onSeeAll = { model.openMusicLibrary(ListenTab.Albums) },
                     )
                 }
             }
@@ -647,7 +611,7 @@ fun HomeScreen(
                         )
                     },
                     actionLabel = "Listen",
-                    onAction = { model.selectRoom(Room.Listen) },
+                    onAction = { model.openMusicLibrary() },
                 )
             }
         }
@@ -692,7 +656,7 @@ fun HomeScreen(
                     title = "Artists",
                     artists = homeArtists,
                     actionLabel = "See all",
-                    onAction = { model.selectRoom(Room.Listen) },
+                    onAction = { model.openMusicLibrary(ListenTab.Artists) },
                 )
             }
         }
@@ -704,7 +668,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (homeAlbums.isNotEmpty()) "Albums" else "Albums to Explore",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Listen) },
+                        onAction = { model.openMusicLibrary(ListenTab.Albums) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -844,7 +808,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (showingClipsOnly) "Videos" else "Movies & TV",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Watch) },
+                        onAction = { model.selectRoom(Room.Watch, tab = 0) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -932,65 +896,6 @@ fun HomeScreen(
                         onSelect = { model.openCinemaDetail(it) },
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeScopeStrip(
-    selected: HomeScope,
-    likedCount: Int,
-    onSelect: (HomeScope) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(22.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(HomeScope.entries, key = { it.name }) { item ->
-            val active = item == selected
-            val label = if (item == HomeScope.Liked && likedCount > 0) "Liked · $likedCount" else item.label
-            Column(
-                modifier = Modifier
-                    .clickable { onSelect(item) }
-                    .padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (item == HomeScope.Liked) {
-                        Icon(
-                            imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
-                            contentDescription = null,
-                            tint = when {
-                                active -> Pearl
-                                likedCount > 0 -> BrandHover
-                                else -> Dim
-                            },
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                    Text(
-                        text = label,
-                        color = if (active) Pearl else Dim,
-                        fontSize = 14.5.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .width(20.dp)
-                        .height(2.dp)
-                        .clip(PillShape)
-                        .background(if (active) Pearl else Color.Transparent),
-                )
             }
         }
     }

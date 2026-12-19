@@ -77,25 +77,21 @@ import kotlin.coroutines.resume
 import kotlin.random.Random
 
 enum class Room(val label: String) {
-    Home("Home"),
-    Listen("Listen"),
+    Music("Music"),
     Watch("Watch"),
-    Discover("Discover"),
-    Library("Library"),
+    Creators("Creators"),
     Search("Search"),
 }
 
 enum class HomeScope(val label: String) {
     All("All"),
     Music("Music"),
-    Liked("Liked"),
     Watch("Watch"),
 }
 
 enum class LibrarySubTab(val label: String) {
     Movies("Movies"),
     Series("TV Shows"),
-    Music("Music"),
     Videos("Videos"),
 }
 
@@ -103,7 +99,6 @@ enum class WatchFilter(val label: String) {
     All("All"),
     Movies("Movies"),
     Series("TV Shows"),
-    Creators("Creators"),
     Clips("Clips"),
 }
 
@@ -1153,8 +1148,10 @@ class AppModel(private val app: Application) {
     val global = MutableStateFlow(GlobalSearch())
 
     private val prefsFile = AtomicFile(File(dataDir, "ui-prefs.json"))
-    val currentRoom = MutableStateFlow(loadLastRoom())
-    val homeScope = MutableStateFlow(loadHomeScope())
+    val currentRoom = MutableStateFlow(RoomNav.savedRoom(readUiPrefsJson()?.optString("room")))
+
+    /** The open tab of each room, by index into [RoomNav.tabs]; rooms start on their first tab. */
+    val roomTabs = MutableStateFlow<Map<Room, Int>>(emptyMap())
     val shareImportMode = MutableStateFlow(loadShareImportMode())
     val podcastImportFormat = MutableStateFlow(loadPodcastImportFormat())
     val navbarStyleName = MutableStateFlow(loadNavbarStyleName())
@@ -1180,7 +1177,7 @@ class AppModel(private val app: Application) {
             clearWatchCatalogGenre()
         }
     }
-    private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: Room.Home
+    private var lastNonSearchRoom: Room = currentRoom.value.takeUnless { it == Room.Search } ?: RoomNav.DEFAULT_ROOM
     private val navStack = MutableStateFlow<List<Screen>>(listOf(Screen.Main))
     val screen: StateFlow<Screen> = navStack
         .map { it.lastOrNull() ?: Screen.Main }
@@ -1747,26 +1744,6 @@ class AppModel(private val app: Application) {
         JSONObject(prefsFile.openRead().bufferedReader().use { it.readText() })
     }.getOrNull()
 
-    private fun loadLastRoom(): Room {
-        val savedName = readUiPrefsJson()?.optString("room").orEmpty()
-        val saved = Room.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: Room.Home
-        return when (saved) {
-            Room.Library, Room.Discover -> Room.Watch
-            else -> saved
-        }
-    }
-
-    private fun loadHomeScope(): HomeScope {
-        val savedName = readUiPrefsJson()?.optString("homeScope").orEmpty()
-        return HomeScope.entries.firstOrNull { it.name.equals(savedName, ignoreCase = true) } ?: HomeScope.All
-    }
-
-    fun selectHomeScope(next: HomeScope) {
-        if (homeScope.value == next) return
-        homeScope.value = next
-        saveUiPrefs(scopeMode = next)
-    }
-
     /** Jumps directly to Search pre-scoped to Music with keyboard auto-focus. */
     fun openMusicSearch() {
         searchScope.value = SearchScope.Music
@@ -1811,16 +1788,16 @@ class AppModel(private val app: Application) {
     fun handleAppShortcutAction(action: String): Boolean {
         return when (action) {
             SHORTCUT_ACTION_GLOBAL_RADIO -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 startGlobalRadio(freshMix = true)
                 true
             }
             SHORTCUT_ACTION_LISTEN -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 true
             }
             SHORTCUT_ACTION_SHUFFLE_LIKED -> {
-                selectRoom(Room.Listen)
+                selectRoom(Room.Music)
                 if (!shuffleLikedMusic() && musicState.value.hasQueue) {
                     music.play()
                 }
@@ -1854,7 +1831,6 @@ class AppModel(private val app: Application) {
 
     private fun saveUiPrefs(
         room: Room = currentRoom.value,
-        scopeMode: HomeScope = homeScope.value,
         shareMode: ShareImportMode = shareImportMode.value,
         podcastFormat: PodcastImportFormat = podcastImportFormat.value,
         onboarding: Boolean = onboardingCompleted.value,
@@ -1868,7 +1844,6 @@ class AppModel(private val app: Application) {
                 dataDir.mkdirs()
                 val json = JSONObject()
                     .put("room", room.name)
-                    .put("homeScope", scopeMode.name)
                     .put("shareImportMode", shareMode.id)
                     .put("podcastImportFormat", podcastFormat.id)
                     .put("onboardingCompleted", onboarding)
@@ -2000,12 +1975,14 @@ class AppModel(private val app: Application) {
         autoAcquireBanner.value = null
     }
 
-    fun selectLibraryTab(tab: LibrarySubTab) {
-        libraryTab.value = tab
-        val target = if (tab == LibrarySubTab.Music) Room.Listen else Room.Watch
-        if (currentRoom.value != target) {
-            selectRoom(target)
-        }
+    /** Opens Music's Library tab, on [tab] when given. */
+    fun openMusicLibrary(tab: ListenTab? = null) {
+        if (tab != null) listenTab.value = tab
+        selectRoom(Room.Music, tab = 1)
+    }
+
+    fun selectRoomTab(room: Room, tab: Int) {
+        roomTabs.value = roomTabs.value + (room to tab)
     }
 
     fun toggleSearchRoom() {
@@ -2016,41 +1993,34 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun selectRoom(room: Room, focusSearch: Boolean = false) {
-        val resolvedRoom = when (room) {
-            Room.Library, Room.Discover -> Room.Watch
-            else -> room
-        }
-        if (resolvedRoom != Room.Listen && resolvedRoom != Room.Search) {
+    /** Opens [room]; [tab] picks one of its tabs, otherwise the room keeps the tab it had. */
+    fun selectRoom(room: Room, focusSearch: Boolean = false, tab: Int? = null) {
+        if (tab != null) selectRoomTab(room, tab)
+        if (room != Room.Music && room != Room.Search) {
             previewPlayer.stop()
         }
-        if (resolvedRoom != Room.Search) {
-            lastNonSearchRoom = resolvedRoom
+        if (room != Room.Search) {
+            lastNonSearchRoom = room
         }
-        currentRoom.value = resolvedRoom
+        currentRoom.value = room
         showMusicPlayer.value = false
         cinemaDetailItem.value = null
-        saveUiPrefs(room = resolvedRoom)
-        if (focusSearch || resolvedRoom == Room.Search) searchAutoFocus.value = true
+        saveUiPrefs(room = room)
+        if (focusSearch || room == Room.Search) searchAutoFocus.value = true
         navStack.value = listOf(Screen.Main)
-        when (resolvedRoom) {
-            Room.Home -> {
+        when (room) {
+            Room.Watch -> {
                 if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
                     loadCinemaDiscover(cinemaDiscoverGenre.value)
                 }
                 refreshHomeCatalogShelves(force = false)
                 refreshBecauseYouWatchedShelves(force = false)
             }
-            Room.Watch -> {
+            Room.Creators -> {
                 loadDiscoverCreators(autoLoadFeed = discoverActiveTopic.value == null)
-                if (!settings.value.privateRouting && cinemaDiscoverData.value == null && !cinemaDiscoverLoading.value) {
-                    loadCinemaDiscover(cinemaDiscoverGenre.value)
-                }
-                refreshHomeCatalogShelves(force = false)
-                refreshBecauseYouWatchedShelves(force = false)
                 loadFeaturedCreatorsIfNeeded()
             }
-            Room.Listen -> {
+            Room.Music -> {
                 if (!settings.value.privateRouting) {
                     warmYouTubeVisitorDataInBackground()
                     if (musicDiscoverData.value == null && !musicDiscoverLoading.value) {
@@ -2063,7 +2033,6 @@ class AppModel(private val app: Application) {
                     warmYouTubeVisitorDataInBackground()
                 }
             }
-            else -> {}
         }
     }
 
@@ -5935,7 +5904,7 @@ class AppModel(private val app: Application) {
                     refreshHomeCatalogShelves(force = false)
                     refreshBecauseYouWatchedShelves(force = false)
                     enrichMissingRecentWatchGenres()
-                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
+                    loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
                     if (!vaultStatus.value.locked && !pendingVaultLock) {
                         accountSyncTriggers.trySend(Unit)
                     }
@@ -7435,7 +7404,7 @@ class AppModel(private val app: Application) {
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
             if (!status.value?.apiUrl.isNullOrBlank()) {
-                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Watch && discoverActiveTopic.value == null)
+                loadDiscoverCreators(autoLoadFeed = currentRoom.value == Room.Creators && discoverActiveTopic.value == null)
             }
             if (prev.locked) {
                 accountSyncTriggers.trySend(Unit)
@@ -10642,7 +10611,7 @@ class AppModel(private val app: Application) {
                 anyChanged = true
             }
         }
-        if (anyChanged && currentRoom.value == Room.Watch && discoverActiveTopic.value == null) {
+        if (anyChanged && currentRoom.value == Room.Creators && discoverActiveTopic.value == null) {
             loadDiscoverFeed(refresh = false)
         }
     }

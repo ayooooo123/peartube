@@ -104,10 +104,10 @@ internal data class IslandRoomSlot(
 )
 
 internal val ISLAND_ROOMS = listOf(
-    IslandRoomSlot(Room.Home, "Home", HomeIcon),
-    IslandRoomSlot(Room.Watch, "Watch", WatchIcon),
-    IslandRoomSlot(Room.Listen, "Listen", ListenIcon),
-    IslandRoomSlot(Room.Search, "Find", SearchIcon),
+    IslandRoomSlot(Room.Music, Room.Music.label, MusicNoteIcon),
+    IslandRoomSlot(Room.Watch, Room.Watch.label, WatchIcon),
+    IslandRoomSlot(Room.Creators, Room.Creators.label, CreatorsIcon),
+    IslandRoomSlot(Room.Search, Room.Search.label, SearchIcon),
 )
 
 /**
@@ -210,7 +210,13 @@ private fun OpticalLoupeNavigator(
     onOpenSettings: () -> Unit,
     onHeightChanged: (Int) -> Unit,
 ) {
-    val hasCast = companion is BottomCompanion.Cast
+    val acquireJobs by model.acquireJobs.collectAsState()
+    val exports by model.downloads.collectAsState()
+    val pins by model.pinnedItems.collectAsState()
+    val entries by model.entries.collectAsState()
+    val moreRows = remember(acquireJobs, exports, pins, entries) {
+        moreDownloadRows(acquireJobs, exports, pins, titleOf = { key -> entries.firstOrNull { it.key == key }?.title })
+    }
     val scrimAlpha by animateFloatAsState(
         targetValue = if (expanded) 1f else 0f,
         animationSpec = tween(180),
@@ -249,30 +255,6 @@ private fun OpticalLoupeNavigator(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Detached Utility Tray morphing cleanly above the Optical Loupe
-            AnimatedVisibility(
-                visible = expanded,
-                enter = fadeIn(tween(150)) + slideInVertically(spring(dampingRatio = 0.80f, stiffness = 500f)) { it / 3 },
-                exit = fadeOut(tween(110)) + slideOutVertically(tween(120)) { it / 3 },
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .shadow(22.dp, RoundedCornerShape(22.dp))
-                        .cardSurface(RoundedCornerShape(22.dp))
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                ) {
-                    UtilityFourUpRow(
-                        hasCast = hasCast,
-                        peerCount = peerCount,
-                        onOpenCast = { onExpandedChange(false); onOpenCast() },
-                        onOpenAdd = { onExpandedChange(false); onOpenAdd() },
-                        onOpenHood = { onExpandedChange(false); onOpenHood() },
-                        onOpenSettings = { onExpandedChange(false); onOpenSettings() },
-                    )
-                }
-            }
-
             // Main Row: Floating Optical Capsule + Detached 48dp Circular P2P Utility Puck.
             // Fixed at the fused height, so the 64 <-> 68dp capsule spring never moves the reported content inset.
             Row(
@@ -310,7 +292,7 @@ private fun OpticalLoupeNavigator(
                         .clip(CircleShape)
                         .background(if (expanded) Pearl else CardBg)
                         .testTag(ContractIds.navMenu)
-                        .semantics { contentDescription = if (expanded) "Close utilities" else "Open node and settings" }
+                        .semantics { contentDescription = if (expanded) "Close more" else "More" }
                         .tactilePress { onExpandedChange(!expanded) },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -348,6 +330,24 @@ private fun OpticalLoupeNavigator(
                     )
                 }
             }
+        }
+
+        // The ⋮ More sheet rises over the bar.
+        AnimatedVisibility(
+            visible = expanded,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(150)) + slideInVertically(spring(dampingRatio = 0.80f, stiffness = 500f)) { it / 3 },
+            exit = fadeOut(tween(110)) + slideOutVertically(tween(120)) { it / 3 },
+        ) {
+            MoreSheet(
+                rows = moreRows,
+                onOpenCast = { onExpandedChange(false); onOpenCast() },
+                onOpenAdd = { onExpandedChange(false); onOpenAdd() },
+                onOpenSettings = { onExpandedChange(false); onOpenSettings() },
+                onOpenSharing = { onExpandedChange(false); onOpenHood() },
+                onClose = { onExpandedChange(false) },
+                modifier = Modifier.navigationBarsPadding().padding(10.dp),
+            )
         }
     }
 }
@@ -709,13 +709,7 @@ private fun HiFiMonolithNavigator(
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
 
-    val currentIndex = when (current) {
-        Room.Home -> 0
-        Room.Watch -> 1
-        Room.Listen -> 2
-        Room.Search -> 3
-        else -> 0
-    }
+    val currentIndex = ISLAND_ROOMS.indexOfFirst { it.room == current }.coerceAtLeast(0)
 
     var mediaTucked by remember { mutableStateOf(false) }
     var scrubbingGroove by remember { mutableStateOf(false) }
@@ -1095,13 +1089,7 @@ private fun KineticPendulumNavigator(
     val hasCast = companion is BottomCompanion.Cast
     val onRight = NavbarLabState.pendulumOnRight
 
-    val currentIndex = when (current) {
-        Room.Home -> 0
-        Room.Watch -> 1
-        Room.Listen -> 2
-        Room.Search -> 3
-        else -> 0
-    }
+    val currentIndex = ISLAND_ROOMS.indexOfFirst { it.room == current }.coerceAtLeast(0)
     val activeRoom = ISLAND_ROOMS[currentIndex]
 
     val scrimAlpha by animateFloatAsState(

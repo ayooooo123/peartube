@@ -1,0 +1,50 @@
+{
+  "about": "Real titles and measured values for RoomsCaptureTest, read over HTTP from the PearTube relay. Every value says where it came from, when it was measured (UTC) and its state: settled (measured and final), pending (not final yet) or spec-omitted (not measured, so the capture does not show it). A capture may show an availability claim (copies, only copy, on this phone) only for an entry whose values are all settled.",
+  "entries": [
+    {
+      "kind": "playing",
+      "title": {
+        "value": "Lying From You",
+        "source": "GET /v1/entries: the clip titled \"Lying From You - Linkin Park (Meteora)\", the text before \" - \"",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "artist": {
+        "value": "Linkin Park",
+        "source": "GET /v1/entries: the same clip title, the text between \" - \" and \" (\"",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "album": {
+        "value": "Meteora",
+        "source": "GET /v1/entries: the same clip title, the text in parentheses",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "settled"
+      },
+      "durationMs": {
+        "value": null,
+        "source": "GET /v1/entries reports no duration for this clip, so the folded bar shows no progress",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    },
+    {
+      "kind": "job",
+      "title": {
+        "value": null,
+        "source": "the relay listed no download in progress, so the sheet shows none",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    },
+    {
+      "kind": "pin",
+      "title": {
+        "value": null,
+        "source": "copies kept on this phone come from the phone's own engine, not from the relay over HTTP, so none was measured",
+        "measuredAt": "2026-12-19T00:29:33Z",
+        "state": "spec-omitted"
+      }
+    }
+  ]
+}

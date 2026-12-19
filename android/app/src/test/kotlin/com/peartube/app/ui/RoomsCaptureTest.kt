@@ -1,0 +1,295 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.LayoutDirection
+import com.peartube.app.AcquireJob
+import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
+import com.peartube.app.BottomCompanionTest
+import com.peartube.app.Entry
+import com.peartube.app.MusicQueue
+import com.peartube.app.MusicState
+import com.peartube.app.PinnedItem
+import com.peartube.app.Room
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.TrackItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.time.Instant
+
+/**
+ * The four rooms on the phone bar, the folded bar while music plays, the ⋮ More sheet, and the room that a
+ * restart opens. Every title and number on screen comes from rooms-capture-fixture.json, measured on the relay.
+ * Each capture is saved as a PNG under build/rooms/ (390 x 600 dp at 2x).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h600dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class RoomsCaptureTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private lateinit var activity: ComponentActivity
+    private val models = mutableListOf<AppModel>()
+    private val previousStyle = NavbarLabState.style
+
+    private var current by mutableStateOf(ISLAND_ROOMS.first().room)
+    private var expanded by mutableStateOf(false)
+    private var live by mutableStateOf<BottomCompanion>(BottomCompanion.None)
+    private var direction by mutableStateOf(LayoutDirection.Ltr)
+    private val picks = mutableListOf<String>()
+    private val opened = mutableListOf<String>()
+
+    @After fun dispose() {
+        NavbarLabState.style = previousStyle
+        models.forEach(::release)
+    }
+
+    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
+    private fun release(model: AppModel) {
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+    }
+
+    private fun newActivity() {
+        activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
+        activity.actionBar?.hide()
+    }
+
+    private fun newModel(): AppModel = AppModel(activity.application).also { models += it }
+
+    private fun show(music: MusicState? = null, setUp: (AppModel) -> Unit = {}) {
+        NavbarLabState.style = NavbarStyle.OpticalLoupe
+        newActivity()
+        if (music != null) File(activity.filesDir, "music-state.json").writeText(MusicQueue.toJson(music).toString())
+        val model = newModel()
+        setUp(model)
+        live = if (music != null) BottomCompanionTest().companion(music = music) else BottomCompanion.None
+        activity.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides direction) {
+                Box(Modifier.fillMaxSize().background(Bg)) {
+                    PearlOrbNavigator(
+                        model, current, expanded, { expanded = it }, null, false, live, 0,
+                        { room -> picks += room.name; current = room },
+                        { opened += "music player" }, { opened += "add" }, { opened += "tvs" },
+                        { opened += "sharing" }, { opened += "settings" },
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+    }
+
+    private fun capture(name: String) {
+        rule.waitForIdle()
+        val window = activity.window.decorView
+        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle { window.draw(Canvas(image)) }
+        File("build/rooms").apply { mkdirs() }.resolve("$name.png").outputStream().use {
+            image.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        assertClaimsSettled(name)
+    }
+
+    private val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+
+    @Test fun theBarShowsMusicWatchCreatorsAndSearch() {
+        show()
+        ISLAND_ROOMS.forEachIndexed { index, slot ->
+            current = slot.room
+            capture("bar-room-$index")
+        }
+        assertEquals(listOf("Music", "Watch", "Creators", "Search"), ISLAND_ROOMS.map { it.label })
+        assertEquals("Music opens first", "Music", Room.entries.first().name)
+        current = ISLAND_ROOMS.first().room
+        rule.waitForIdle()
+        rule.onNode(tab and hasContentDescription("Music")).assertIsSelected()
+    }
+
+    @Test fun aTapOnEachRoomOpensItInEitherDirection() {
+        show()
+        for (layout in LayoutDirection.entries) {
+            direction = layout
+            rule.waitForIdle()
+            for (label in listOf("Watch", "Creators", "Search", "Music")) {
+                rule.onNode(tab and hasContentDescription(label)).performClick()
+                rule.waitForIdle()
+            }
+            assertEquals("$layout: each tap opens the room it names", listOf("Watch", "Creators", "Search", "Music"), picks)
+            picks.clear()
+        }
+    }
+
+    @Test fun theFoldedBarShowsTheRoomBesideTheSongThatPlays() {
+        val playing = fixture.single { it.kind == "playing" }
+        val title = playing.text("title")
+        val artist = playing.text("artist")
+        val track = TrackItem(
+            entry = Entry(key = "t1", id = "track:1", title = title, size = 1L, sha256 = "sha", local = true, streamUrl = ""),
+            title = title,
+            artist = artist,
+            album = playing.text("album"),
+            albumKey = "album:1",
+            hue = 210,
+            seed = 7L,
+        )
+        // No duration was measured, so the song shows no progress.
+        show(music = MusicState(queue = listOf(track), order = listOf(0), index = 0, playing = true))
+        capture("bar-folded-music")
+        rule.onNodeWithTag("nav.anchor").assertIsDisplayed()
+        rule.onNodeWithText("Music").assertIsDisplayed()
+        rule.onNodeWithText(title).assertIsDisplayed()
+        rule.onNodeWithText(artist).assertIsDisplayed()
+    }
+
+    @Test fun theMoreSheetListsDownloadsAndTheFourPlacesThatMovedThere() {
+        val jobs = fixture.filter { it.kind == "job" && it.has("title") }.mapIndexed { index, job ->
+            val size = job.long("sizeBytes")
+            AcquireJob(jobId = "job-$index", title = job.text("title"), status = job.text("status"), bytes = size, total = size)
+        }
+        val pins = fixture.filter { it.kind == "pin" && it.has("title") }.mapIndexed { index, pin ->
+            PinnedItem(
+                key = "pin-$index", id = "", title = pin.text("title"),
+                size = pin.long("sizeBytes"), localBytes = pin.long("heldBytes"), at = index.toLong(),
+            )
+        }
+        show { model ->
+            model.acquireJobs.value = jobs
+            model.pinnedItems.value = pins
+        }
+        rule.onNodeWithTag(ContractIds.navMenu).performClick()
+        capture("more-sheet")
+        rule.onNodeWithText("DOWNLOADS").assertIsDisplayed()
+        // Newest first: the relay lists its jobs oldest first.
+        jobs.asReversed().forEach { rule.onNodeWithText(it.title).assertIsDisplayed() }
+        rule.onNodeWithText("ALSO HERE").assertIsDisplayed()
+
+        val places = listOf("TVs" to "tvs", "Add a link" to "add", "Settings" to "settings", "Sharing" to "sharing")
+        for ((label, screen) in places) {
+            if (!expanded) rule.onNodeWithTag(ContractIds.navMenu).performClick()
+            rule.waitForIdle()
+            rule.onNodeWithText(label).performClick()
+            rule.waitForIdle()
+            assertEquals("$label opens its screen", screen, opened.lastOrNull())
+            assertEquals("$label closes the sheet", false, expanded)
+        }
+    }
+
+    @Test fun aRestartOpensTheSavedRoomAndOldRoomsMoveToTheirNewHome() {
+        newActivity()
+        val prefs = File(activity.filesDir, "ui-prefs.json")
+        prefs.writeText(JSONObject().put("room", "Listen").toString())
+        assertEquals("a saved Listen room opens Music", "Music", newModel().currentRoom.value.name)
+        prefs.writeText(JSONObject().put("room", "Discover").toString())
+        assertEquals("a saved Discover room opens Watch", "Watch", newModel().currentRoom.value.name)
+
+        val creators = Room.entries.firstOrNull { it.name == "Creators" }
+        assertNotNull("there is a Creators room", creators)
+        newModel().selectRoom(creators!!)
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!prefs.readText().contains("\"Creators\"") && System.nanoTime() < deadline) Thread.sleep(20)
+        assertEquals("the room survives a restart", "Creators", newModel().currentRoom.value.name)
+    }
+
+    @Test fun theFixtureHoldsOnlyMeasuredValuesWithNoPrivateDetails() {
+        val text = javaClass.classLoader!!.getResource(FIXTURE)!!.readText()
+        for (private in listOf(Regex("""\b\d{1,3}(\.\d{1,3}){3}\b"""), Regex("/Users/|/home/"), Regex("""\b[0-9a-f]{32,}\b"""))) {
+            assertTrue("the fixture holds no address, home path or key ($private)", !private.containsMatchIn(text))
+        }
+        for (entry in fixture) for ((name, value) in entry.values) {
+            assertTrue("${entry.kind}.$name says where it came from", value.optString("source").isNotBlank())
+            assertTrue("${entry.kind}.$name has a UTC time", value.optString("measuredAt").endsWith("Z"))
+            Instant.parse(value.optString("measuredAt"))
+            assertTrue("${entry.kind}.$name has a known state", value.optString("state") in STATES)
+            assertEquals(
+                "${entry.kind}.$name has a value exactly when it was measured",
+                value.optString("state") != "spec-omitted",
+                !value.isNull("value"),
+            )
+        }
+    }
+
+    /**
+     * A capture may claim where a copy is (copies, only copy, on this phone) only for a fixture entry it shows
+     * whose values are all settled. A claim with no entry behind it, or with a pending one, fails the capture.
+     */
+    private fun assertClaimsSettled(capture: String) {
+        val shown = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+            .flatMap { node -> node.config[SemanticsProperties.Text].map { it.text } }
+        for (claim in shown.filter { AVAILABILITY_CLAIM.containsMatchIn(it) }) {
+            val behind = fixture.filter { it.has("claim") && it.text("claim") == claim && it.has("title") && it.text("title") in shown }
+            assertTrue("$capture shows \"$claim\" with no fixture entry behind it", behind.isNotEmpty())
+            for (entry in behind) for ((name, value) in entry.values) {
+                assertEquals(
+                    "$capture shows \"$claim\" for ${entry.text("title")}, whose $name is not settled",
+                    "settled",
+                    value.optString("state"),
+                )
+            }
+        }
+    }
+
+    private class FixtureEntry(val kind: String, val values: Map<String, JSONObject>) {
+        fun has(name: String) = values[name]?.isNull("value") == false
+        fun text(name: String): String = values.getValue(name).getString("value")
+        fun long(name: String): Long = values.getValue(name).getLong("value")
+    }
+
+    private val fixture: List<FixtureEntry> by lazy {
+        val entries = JSONObject(javaClass.classLoader!!.getResource(FIXTURE)!!.readText()).getJSONArray("entries")
+        List(entries.length()) { i ->
+            val entry = entries.getJSONObject(i)
+            FixtureEntry(
+                kind = entry.getString("kind"),
+                values = entry.keys().asSequence().filter { it != "kind" }.associateWith { entry.getJSONObject(it) },
+            )
+        }
+    }
+
+    private companion object {
+        const val FIXTURE = "rooms-capture-fixture.json"
+        val STATES = setOf("settled", "pending", "spec-omitted")
+        val AVAILABILITY_CLAIM = Regex("copies|only copy|on this phone", RegexOption.IGNORE_CASE)
+    }
+}

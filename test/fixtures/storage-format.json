@@ -1,5 +1,5 @@
 {
-  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder.",
+  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `useReceiverKey` makes it a worklet init with castStorage cast/ first and a start under the receiver key saved there; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given; `relay` is a relay process with PEARTUBE_STORAGE relay/, bootstrap 127.0.0.1:9 and no LAN. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder, and no path in `absent` exists after it (no node opened there under a new key).",
   "storageFormat": 1,
   "markerFile": "storage-format.json",
   "cases": [
@@ -314,6 +314,59 @@
         "error": "STORAGE_FORMAT_TOO_NEW",
         "unchanged": [
           "usb"
+        ]
+      }
+    },
+    {
+      "name": "worklet start under the TV's saved receiver key, whose cast/ folder a newer engine wrote",
+      "entry": "start",
+      "useReceiverKey": true,
+      "files": {
+        "cast/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "cast/receiver.json": "{\n  \"deviceId\": \"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\",\n  \"name\": \"Kitchen TV\",\n  \"seed\": \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n  \"pairToken\": \"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\",\n  \"pairCode\": \"123456\"\n}\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          "cast"
+        ],
+        "absent": [
+          "node/identity.json",
+          "node/corestore"
+        ]
+      }
+    },
+    {
+      "name": "TV receiver on an external peer folder, whose cast/ folder holding its saved receiver key a newer engine wrote",
+      "entry": "receiver",
+      "peerStorage": "usb",
+      "files": {
+        "usb/storage-format.json": "{\n  \"format\": 1\n}\n",
+        "cast/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "cast/receiver.json": "{\n  \"deviceId\": \"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\",\n  \"name\": \"Kitchen TV\",\n  \"seed\": \"d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4\",\n  \"pairToken\": \"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\",\n  \"pairCode\": \"123456\"\n}\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          "cast"
+        ],
+        "absent": [
+          "usb/identity.json",
+          "usb/corestore"
+        ]
+      }
+    },
+    {
+      "name": "relay whose storage folder a newer engine wrote",
+      "entry": "relay",
+      "files": {
+        "relay/storage-format.json": "{\n  \"format\": 2\n}\n",
+        "relay/identity.json": "{\n  \"masterSeed\": \"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\",\n  \"founded\": \"\",\n  \"accessKeys\": {}\n}\n"
+      },
+      "expect": {
+        "error": "STORAGE_FORMAT_TOO_NEW",
+        "unchanged": [
+          ""
         ]
       }
     }

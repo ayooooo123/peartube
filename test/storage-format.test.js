@@ -10,8 +10,11 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import b4a from 'b4a'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
@@ -119,23 +122,73 @@ test('a node refuses a folder a newer engine wrote before it opens a store there
   assert.deepEqual(snapshot(dir), before)
 })
 
-// Each way the app opens its folders, run through the production worklet: refused before any pre-open step writes.
+async function productionWorklet(t) {
+  const { spawnProductionWorklet } = await import(HARNESS.href)
+  const worklet = await spawnProductionWorklet()
+  t.after(() => worklet.close())
+  return worklet
+}
+
+// Each way the app opens its folders, run as the app runs it: refused before any pre-open step writes.
 const entries = {
-  start: (worklet, root) =>
-    worklet.call('start', {
+  start: async (root, c, t) => {
+    const worklet = await productionWorklet(t)
+    if (c.useReceiverKey) await worklet.call('init', { castStorage: join(root, 'cast') })
+    return worklet.call('start', {
       trackersDir: join(root, 'trackers'),
       defaultFolder: 'channels-v2',
       storageDir: join(root, 'node'),
-      settings: { join: false, lan: false, bootstrap: [] }
-    }),
-  receiver: async (worklet, root, c) => {
+      settings: { join: false, lan: false, bootstrap: [] },
+      ...(c.useReceiverKey ? { useReceiverKey: true } : {})
+    })
+  },
+  receiver: async (root, c, t) => {
+    const worklet = await productionWorklet(t)
     await worklet.call('init', { castStorage: join(root, 'cast') })
     return worklet.call('receiverStart', {
       name: 'Storage format TV',
       settings: { join: false, lan: false, bootstrap: [] },
       ...(c.peerStorage ? { peerStorage: join(root, c.peerStorage) } : {})
     })
-  }
+  },
+  relay: (root) => openRelay(join(root, 'relay'))
+}
+
+// bin/relay.js under Bare, as a relay host runs it: it reports its fatal error and exits, or it is ready and stopped.
+function openRelay(storage) {
+  const relay = spawn(
+    fileURLToPath(new URL('../node_modules/.bin/bare', import.meta.url)),
+    [fileURLToPath(new URL('../bin/relay.js', import.meta.url))],
+    {
+      env: {
+        PATH: process.env.PATH,
+        HOME: storage,
+        PEARTUBE_STORAGE: storage,
+        PEARTUBE_API_HOST: '127.0.0.1',
+        PEARTUBE_API_PORT: '0',
+        PEARTUBE_BOOTSTRAP: '127.0.0.1:9',
+        PEARTUBE_LAN: '0'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    }
+  )
+  const lines = []
+  return new Promise((resolve, reject) => {
+    for (const stream of [relay.stdout, relay.stderr]) {
+      createInterface({ input: stream }).on('line', (line) => {
+        lines.push(line)
+        if (line.includes('relay ready')) relay.kill('SIGTERM')
+      })
+    }
+    relay.once('exit', (code) => {
+      const fatal = lines
+        .map((line) => line.match(/"error":"(?:\w*Error: )?([^"\\]*)/))
+        .find(Boolean)
+      if (fatal) reject(new Error(fatal[1]))
+      else if (lines.some((line) => line.includes('relay ready'))) resolve()
+      else reject(new Error(`relay exited ${code}: ${lines.join('\n')}`))
+    })
+  })
 }
 
 for (const c of table.preOpen) {
@@ -145,10 +198,7 @@ for (const c of table.preOpen) {
     async (t) => {
       const root = folder(t, c.files)
       const before = c.expect.unchanged.map((rel) => snapshot(join(root, rel)))
-      const { spawnProductionWorklet } = await import(HARNESS.href)
-      const worklet = await spawnProductionWorklet()
-      t.after(() => worklet.close())
-      const refused = await entries[c.entry](worklet, root, c).then(
+      const refused = await entries[c.entry](root, c, t).then(
         () => null,
         (err) => err
       )
@@ -159,6 +209,8 @@ for (const c of table.preOpen) {
         before,
         'every refused folder keeps every byte and gains no file or folder'
       )
+      for (const rel of c.expect.absent ?? [])
+        assert.equal(existsSync(join(root, rel)), false, `no node opened under a new key: ${rel}`)
     }
   )
 }

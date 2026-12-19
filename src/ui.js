@@ -5176,7 +5176,19 @@ function renderGlobal (rows) {
       h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
         const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
         refresh()
-        play(r.entry, 0)
+        const entry = r.entry
+        if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
+        if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
+        const local = currentFile(entry)
+        if (local && (!playable(local) || !publicFileId(local))) return toast('This episode is not available to play.')
+        if (local) {
+          const show = findShowTileForEntry(local)
+          const item = show?.items.find(i => i.e.key === local.key)
+          if (item) return startShowQueue(show, item, false, 0, true)
+        }
+        // An explicit Find result need not belong to the local series yet.
+        clearVideoQueue()
+        openPlayer(local || entry, 0)
       }, 'globalMsg') }, 'Play'),
       copyBtn('Copy link', row.magnetUrl)))))
 }
@@ -11021,9 +11033,26 @@ function prewarmNextVideo () {
   }
 }
 
-async function playVideoQueueAt (idx, at = null) {
+let videoSelection = 0
+async function playVideoQueueAt (idx, at = null, step = 0, direct = false) {
   cancelVideoAutoAdvance()
   if (idx < 0 || idx >= videoQueue.length) return
+  const selection = ++videoSelection
+  if (videoQueue[idx].savedOnly) {
+    // The full player defers rendering, not availability checks. Never use
+    // an old response after another selection, queue edit or player close.
+    const target = videoQueue[idx]
+    const playing = player
+    const entries = await api('/v1/entries').catch(() => null)
+    if (selection !== videoSelection || playing !== player || target !== videoQueue[idx]) return
+    if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
+    S.entries = entries.results
+    updateVideoQueueControls()
+    if (step) {
+      idx = availableVideoIndex(idx, step)
+      if (idx < 0) return
+    }
+  }
   const q = videoQueue[idx]
   const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
   if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
@@ -11031,7 +11060,8 @@ async function playVideoQueueAt (idx, at = null) {
   updateVideoQueueControls()
   prewarmNextVideo()
   if (q.kind === 'entry' && entry) {
-    await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
+    if (direct) play(entry, at, true, Boolean(q.savedOnly))
+    else await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -11052,10 +11082,10 @@ function startVideoQueue (items, startIdx = 0, opts = {}) {
   videoQueue = list
   videoQueueShuffle = Boolean(opts.shuffle)
   videoQueueLabel = opts.label || ''
-  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
+  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at, 0, opts.direct)
 }
 
-function startShowQueue (t, startItem, doShuffle, startAt) {
+function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
   if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
     return toast('This episode is not available to play.')
   }
@@ -11097,7 +11127,7 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
   }
   const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
   if (idx < 0) return toast('This episode is not available to play.')
-  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
@@ -11166,9 +11196,7 @@ function enqueueVideo (item, playNext = false) {
 
 function playNextQueuedVideo (step = 1) {
   if (videoQueueIdx < 0 || (step !== 1 && step !== -1)) return
-  const idx = availableVideoIndex(videoQueueIdx + step, step)
-  if (idx < 0) return updateVideoQueueControls()
-  return playVideoQueueAt(idx, 0)
+  return playVideoQueueAt(videoQueueIdx + step, 0, step)
 }
 
 function shuffleUpcomingVideos () {

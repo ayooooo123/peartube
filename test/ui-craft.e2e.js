@@ -259,6 +259,7 @@ async function withLibrary(results, run, resolved = results[0], audio) {
       return res.end(audio.subarray(start, end + 1))
     }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
+    if (path === '/v1/open') return res.end(JSON.stringify({ entry: resolved }))
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
     if (path === '/v1/external/play') {
@@ -814,6 +815,14 @@ for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
 for (const action of [
   'manual',
   'automatic',
+  'full manual',
+  'full automatic',
+  'mini manual',
+  'mini automatic',
+  'find matching',
+  'find other',
+  'find locked',
+  'find private',
   'reverse',
   'unavailable',
   'direct forward',
@@ -838,6 +847,40 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/video/' + key
     }))
+    if (action.startsWith('find ')) {
+      const remote = { ...results[1], key: 'remote', streamUrl: '/video/remote', cachedBytes: 0 }
+      if (action === 'find other') {
+        remote.id = 'imdb:tt0133093:s01e04'
+        remote.episode = 4
+        remote.sha256 = '4'.repeat(64)
+      }
+      if (action === 'find locked') remote.locked = true
+      if (action === 'find private') remote.private = true
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base) => {
+          await send('Page.navigate', { url: base + '#search/Episodes' })
+          await waitFor('S.entries.length === 3', 'library loaded')
+          await evaluate(
+            `renderGlobal([{title:'Episodes',magnetUrl:'magnet:?episode'}]); document.querySelector('#globalResults .primary').click()`
+          )
+          await waitFor(
+            `playerEntry || $('toast').textContent.includes('not available')`,
+            'relay response'
+          )
+          assert.equal(
+            await evaluate('playerEntry?.streamUrl || null'),
+            action === 'find matching'
+              ? '/video/middle'
+              : action === 'find other'
+                ? '/video/remote'
+                : null
+          )
+        },
+        remote
+      )
+      return
+    }
     const publisher = action.startsWith('publisher ') && (await publisherSwitch(results[1]))
     if (publisher) results[1] = publisher[0]
     await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
@@ -849,8 +892,19 @@ for (const action of [
       await waitFor(`playerEntry && videoQueue.length === 3`, 'episode queue')
       if (action === 'reverse' || action === 'direct backward')
         await evaluate('playVideoQueueAt(2)')
-      await evaluate(`$('pMiniBtn').click()`)
+      if (!action.startsWith('full ')) await evaluate(`$('pMiniBtn').click()`)
       results[1].cachedBytes = 0
+      if (action.startsWith('full ') || action.startsWith('mini ')) {
+        if (action.endsWith('automatic')) {
+          await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+          await waitFor('!videoAutoTimer', 'countdown finished')
+        } else await evaluate(`$('pNextBtn').click()`)
+        await waitFor('videoQueueIdx !== 0', 'advanced')
+        assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
+        assert.equal(await evaluate('videoQueueIdx'), 2)
+        assert.equal(externalPlays.length, 0)
+        return
+      }
       if (action === 'unavailable') results[2].cachedBytes = 0
       if (publisher) {
         const kind = action.split(' ')[1]
@@ -862,7 +916,7 @@ for (const action of [
         await waitFor('S.entries[1].cachedBytes === 60', 'publisher switched')
         if (kind === 'automatic') {
           await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
-          await waitFor('!videoAutoTimer', 'automatic publisher selection')
+          await waitFor('!videoAutoTimer && videoQueueIdx === 1', 'automatic publisher selection')
         } else await evaluate('playVideoQueueAt(1)')
         const allowed = kind === 'direct' || kind === 'automatic'
         assert.equal(
@@ -891,6 +945,12 @@ for (const action of [
           await overlayBacking
           return player === before
         })()`)
+        await waitFor(
+          available
+            ? 'videoQueueIdx === 2'
+            : `$('toast').textContent.includes('no longer saved here')`,
+          'selection resolved'
+        )
         assert.equal(await evaluate('videoQueueIdx'), index)
         assert.equal(await evaluate('playerEntry.streamUrl'), results[index].streamUrl)
         assert.equal(externalPlays.length, 0)
@@ -906,6 +966,7 @@ for (const action of [
       } else if (action === 'reverse') await evaluate('playNextQueuedVideo(-1)')
       else await evaluate(`$('pNextBtn').click()`)
       const expected = action === 'reverse' || action === 'unavailable' ? 0 : 2
+      if (action !== 'unavailable') await waitFor(`videoQueueIdx === ${expected}`, 'queue advanced')
       assert.equal(await evaluate('videoQueueIdx'), expected)
       assert.equal(await evaluate('playerEntry.streamUrl'), results[expected].streamUrl)
       assert.equal(externalPlays.length, 0)
@@ -951,6 +1012,7 @@ for (const savedOnly of [false, true]) {
           'continue'
         )
         await evaluate(`document.querySelector('#watchHero .primary').click()`)
+        if (!locked) await waitFor('playerEntry', 'continued episode')
         assert.equal(await evaluate('playerEntry?.key || null'), locked ? null : 'second')
         assert.equal(await evaluate('videoQueueIdx'), locked ? -1 : 1)
         if (!locked) {

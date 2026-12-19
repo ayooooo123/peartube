@@ -2829,12 +2829,13 @@ const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + h
 // everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
 // named apart instead of hiding inside it.
 const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
+// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
+const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
   const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
   let listed = 0
   for (const e of entries) listed += heldBytes(e)
-  // A core shared by several files counts its blocks once as a whole and once per file; the two round apart by bytes.
-  const unlisted = total - listed >= 1e6 ? total - listed : 0
+  const unlisted = Math.max(0, total - listed)
   return { total, unlisted }
 }
 function keptText (st, entries) {
@@ -2880,7 +2881,7 @@ function buildTiles () {
     if (t.kind === 'album') continue
     t.items.sort((a, b) => (a.season - b.season) || (a.episode - b.episode) || (b.e.size - a.e.size))
     t.saved = t.items.filter(i => saved(i.e)).length
-    t.partial = t.items.some(i => !saved(i.e) && i.e.cachedBytes)
+    t.partial = partlyHere(t.items)
   }
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
@@ -2957,7 +2958,7 @@ function mergeAlbums (tiles) {
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
-      partial: rows.some(i => !saved(i.e) && i.e.cachedBytes),
+      partial: partlyHere(rows),
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })

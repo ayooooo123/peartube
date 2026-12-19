@@ -1749,16 +1749,43 @@ class AppModel(private val app: Application) {
             songs = savedSongs,
             source = source,
         )
-        val store = favoriteArtistsStore
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         setFavoriteArtists(updated)
         if (nowFavorited && source == FollowSource.External && savedSongs.size < 10) {
-            // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
-            scope.launch {
+            hydrateArtists(listOf(updated.first()))
+        }
+        return nowFavorited
+    }
+
+    private var artistHydration: Job? = null
+    private val artistBacklog = linkedMapOf<String, FavoriteArtistRecord>()
+    private val allowArtistLookup get() = !libraryChanging && !settings.value.privateRouting && !settings.value.p2pOnlyMetadata
+
+    private fun cancelArtistHydration() {
+        artistHydration?.cancel()
+        artistHydration = null
+        artistBacklog.clear()
+    }
+
+    // Fetch one discography at a time, including follows restored before their cache reached disk.
+    private fun hydrateArtists(artists: List<FavoriteArtistRecord>) {
+        if (!allowArtistLookup) return
+        for (artist in artists) {
+            if (artist.source == FollowSource.External) artistBacklog[artist.stableKey] = artist
+        }
+        if (artistBacklog.isEmpty() || artistHydration?.isActive == true) return
+        val store = favoriteArtistsStore
+        artistHydration = scope.launch {
+            while (artistBacklog.isNotEmpty() && store === favoriteArtistsStore && allowArtistLookup) {
+                val record = artistBacklog.values.first()
+                artistBacklog.remove(record.stableKey)
+                if (favoriteArtists.value.none { it === record }) continue
+                val cleanName = record.name
                 val page = ExternalDiscoveryApi.loadYtmArtist(
                     browseId = record.browseId,
                     artistName = cleanName,
-                ) ?: return@launch
+                ) ?: continue
+                if (store !== favoriteArtistsStore || !allowArtistLookup) return@launch
                 val fullSongs = if (page.songsBrowseId.isNotBlank()) {
                     ExternalDiscoveryApi.loadYtmArtistAllSongs(
                         songsBrowseId = page.songsBrowseId,
@@ -1769,18 +1796,19 @@ class AppModel(private val app: Application) {
                 } else {
                     page.topSongs
                 }
-                if (fullSongs.isNotEmpty() && store === favoriteArtistsStore && !linkingLibrary) {
+                if (fullSongs.isNotEmpty() && store === favoriteArtistsStore && allowArtistLookup &&
+                    favoriteArtists.value.any { it === record }
+                ) {
                     updateFavoriteArtistDiscography(
                         browseId = record.browseId.ifBlank { page.browseId },
                         name = page.name.ifBlank { cleanName },
                         songs = fullSongs,
-                        artUrl = page.artUrl.ifBlank { artUrl },
-                        subscribers = page.monthlyListeners.ifBlank { subscribers },
+                        artUrl = page.artUrl.ifBlank { record.artUrl },
+                        subscribers = page.monthlyListeners.ifBlank { record.subscribers },
                     )
                 }
             }
         }
-        return nowFavorited
     }
 
     fun updateFavoriteArtistDiscography(
@@ -6182,6 +6210,7 @@ class AppModel(private val app: Application) {
         status.value = null
         lastLoadedApiUrl = null
         if (privacyChanged) {
+            cancelArtistHydration()
             cinemaDiscoverCache.clear()
             resetCatalogShelvesForPrivacy()
         }
@@ -10240,6 +10269,7 @@ class AppModel(private val app: Application) {
     private fun selectLibrary(channel: String, import: Boolean) {
         val owner = channel.lowercase(Locale.ROOT)
         if (owner == libraryChannel || !owner.matches(Regex("[0-9a-f]+"))) return
+        cancelArtistHydration()
         if (libraryOwner.createNewFile()) libraryOwner.writeText(owner)
         val root = if (libraryOwner.readText() == owner) dataDir else File(dataDir, "libraries/$owner")
         check(root.isDirectory || root.mkdirs()) { "Could not open account library" }
@@ -10282,6 +10312,7 @@ class AppModel(private val app: Application) {
         importLibrary: Boolean = false,
     ) {
         linkingLibrary = true
+        cancelArtistHydration()
         try {
             libraryGate.withLock {
                 // A restart between claim and reopen must not let the next account adopt old files.
@@ -10739,6 +10770,7 @@ class AppModel(private val app: Application) {
             favoriteArtists.value = artists
             followSaves.submit(artists)
         }
+        hydrateArtists(artists.filter { it.songs.isEmpty() })
     }
 
     /** Writes the likes and follows only this device holds (made before they synced), and any write still waiting. */

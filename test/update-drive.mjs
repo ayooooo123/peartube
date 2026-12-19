@@ -31,7 +31,6 @@ export async function createUpdateDrive() {
   let stalled = null
 
   return {
-    key: drive.key,
     link: `pear://${hid.encode(drive.key)}`,
     bootstrap: testnet.bootstrap.map(({ host, port }) => `${host}:${port}`),
     // One version in one append: the bundle, `payload` random bytes of resources if any
@@ -46,7 +45,6 @@ export async function createUpdateDrive() {
         await batch.put('/pear.json', Buffer.from(JSON.stringify({ updates: { minver } })))
       await batch.put('/package.json', Buffer.from(JSON.stringify({ name: 'peartube', version })))
       await batch.flush()
-      return drive.version
     },
     // Stops serving the drive, and leaves in its place a peer that knows its length but
     // holds only part of it: a reader waits forever for the rest. By default it holds no

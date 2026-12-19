@@ -331,9 +331,10 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
         if let Err(cleanup_err) = fs::remove_file(&tmp_path)
             && cleanup_err.kind() != io::ErrorKind::NotFound
         {
+            // The error's kind only: the path and the error's words can name the user's folders.
             eprintln!(
-                "state_file: failed to clean up temp file {}: {cleanup_err}",
-                tmp_path.display()
+                "state_file: failed to clean up a temp file ({:?})",
+                cleanup_err.kind()
             );
         }
         return Err(StateFileError::Io {
@@ -364,6 +365,39 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    /// A save in a child process whose temp file's name a folder takes: the write fails, and
+    /// so does the cleanup. Run by [`a_failed_cleanup_says_so_without_the_temp_files_path`]
+    /// with `PEARTUBE_TEST_STATE_DIR`; a no-op otherwise.
+    #[test]
+    fn cleanup_of_a_test_save() {
+        let Some(dir) = std::env::var_os("PEARTUBE_TEST_STATE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        // The next temp file this process writes: `<name>.tmp.<pid>.<seq>`.
+        let seq = TMP_COUNTER.load(Ordering::Relaxed);
+        let taken = dir.join(format!("state.json.tmp.{}.{seq}", std::process::id()));
+        fs::create_dir_all(taken.join("in-the-way")).expect("take the temp file's name");
+        let state = SampleState { name: "state".into(), count: 1 };
+        assert!(save_json_state(&dir.join("state.json"), &state).is_err());
+    }
+
+    #[test]
+    fn a_failed_cleanup_says_so_without_the_temp_files_path() {
+        let dir = temp_dir("private-sentinel-7c");
+        let test = std::env::current_exe().expect("this test binary");
+        let child = std::process::Command::new(test)
+            .args(["--exact", "state_file::tests::cleanup_of_a_test_save", "--nocapture"])
+            .env("PEARTUBE_TEST_STATE_DIR", &dir)
+            .output()
+            .expect("run the save");
+        assert!(child.status.success(), "{child:?}");
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(said.contains("state_file: failed to clean up a temp file"), "{said}");
+        assert!(!said.contains("private-sentinel"), "{said}");
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 
     #[test]

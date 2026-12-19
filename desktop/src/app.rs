@@ -10006,7 +10006,7 @@ async fn follow_updates(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
         .background_executor()
         .spawn(async move {
             let confirmed = update::confirm(data_dir)?;
-            let status = update::start(data_dir, store_dir, confirmed.is_some())?;
+            let status = update::start(data_dir, store_dir)?;
             std::io::Result::Ok((confirmed, status))
         })
         .await;

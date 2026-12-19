@@ -1106,7 +1106,7 @@ pub struct CastPlayTarget {
 }
 
 impl Worker {
-    fn spawn() -> Result<Worker, String> {
+    pub(crate) fn spawn() -> Result<Worker, String> {
         // Before the engine opens its store: an update to this version that has not confirmed
         // yet can no longer be rolled back onto the previous version, and a bundle swapped in
         // for another version does not open it.

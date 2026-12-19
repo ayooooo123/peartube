@@ -15,6 +15,7 @@ import {
   copyFileSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -114,10 +115,11 @@ function setIdentity(p, identity) {
 
 // Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
 // into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
-// sits at a name that another file can have. Before that rename, a note in the temp folder (`PART_INTO`) names the
-// source, `to` and the copy's size: a stop after the rename, or a source that does not go, leaves both files, and the
-// next placement finds by the note that the copy landed (`landStoppedMove`). The note goes only once the source is
-// gone, and a temp folder that still holds a note takes no other move. `rename` is for tests.
+// sits at a name that another file can have. The copy is on the disk before the source can go. Before the rename, a
+// note in the temp folder (`PART_INTO`) names the source, `to` and the copy's size: a stop after the rename leaves a
+// new file that the saved plan does not know, and the next placement finds by the note that the copy landed
+// (`landStoppedMove`). The note stays after the move: only `listPlaced` lets it go, once the file is on the list of
+// mirrored files. A temp folder that still holds a note takes no other move. `rename` is for tests.
 export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   const free = () => {
     if (existsSync(to))
@@ -140,6 +142,12 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       code: 'EEXIST'
     })
   copyFileSync(from, part)
+  const fd = openSync(part, 'r+')
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
   free()
   writeFileSync(
     into,
@@ -147,7 +155,14 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   )
   rename(part, to)
   rmSync(from, { force: true })
-  rmSync(into, { force: true })
+}
+
+// Puts the file `name`, which a placement moved into `dir`, on the list of mirrored files, which removal reads. Only
+// then the note of a move across file systems in the placement's temp folder `partDir` goes (`moveIntoPlace`): until
+// the list holds the file, the note is the proof that the file at its name is the download.
+export function listPlaced(dir, name, partDir) {
+  noteMirrored(dir, [name])
+  rmSync(join(partDir, PART_INTO), { force: true })
 }
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
@@ -1034,10 +1049,12 @@ export function createSoulseekPlugin({
           } else continue
           if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
             writeFileSync(`${dst}.json`, p.sidecar)
-          noteMirrored(dirname(dst), [basename(dst)])
+          listPlaced(dirname(dst), basename(dst), partDir.dir)
         } catch (err) {
           failure ||= err?.message || String(err)
           logger.warn('soulseek placement finish failed:', failure)
+          // Listing a later entry must not clear this move's recovery note.
+          if (existsSync(join(partDir.dir, PART_INTO))) break
         }
       }
     } finally {
@@ -1133,10 +1150,9 @@ export function createSoulseekPlugin({
     if (!partDirIn(record, root)) return true
     try {
       if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return true
-      // The note of a copy that landed while its source is still there is the only proof that the file at its name
-      // is that download: the folder and its record stay until the source goes (`landStoppedMove`).
-      const landed = landedNote(record)
-      if (landed && existsSync(landed.from)) return false
+      // The note of a copy that landed is the only proof that the file at its name is that download: the folder and
+      // its record stay until the source goes and the list holds the file (`landStoppedMove`), which lets it go.
+      if (landedNote(record)) return false
       // The note goes first: a note without its part copy says that the copy landed.
       rmSync(join(dir, PART_INTO), { force: true })
       rmSync(join(dir, PART_FILE), { force: true })
@@ -1199,8 +1215,9 @@ export function createSoulseekPlugin({
   // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy, or whose source did not
   // go, left both files. When the temp folder holds the note of a copy that landed (`landedNote`) in the import folder
   // `root`, the source in the download folder `workDir` goes, then the steps that follow a move: the sidecar and the
-  // list of mirrored files. The plan entry names where the file is, so the placement does not copy it again. A source
-  // that does not go keeps the note, and the placement waits.
+  // list of mirrored files, and only then the note (`listPlaced`). The plan entry names where the file is, so the
+  // placement does not copy it again. A source that does not go, or a list that is not written, keeps the note, and
+  // the placement waits.
   function landStoppedMove(record, placing, workDir, root) {
     if (!Array.isArray(placing) || !partDirIn(record, root)) return
     const note = landedNote(record)
@@ -1220,12 +1237,10 @@ export function createSoulseekPlugin({
     }
     p.to = relative(resolve(root), to)
     setIdentity(p, fileIdentity(to))
-    // The note goes with the temp folder before the plan is saved again: the sidecar and the list are written now.
-    // One that fails here is written by the placement, which finds the file by its identity.
     try {
       if (typeof p.sidecar === 'string' && !existsSync(`${to}.json`))
         writeFileSync(`${to}.json`, p.sidecar)
-      noteMirrored(dirname(to), [basename(to)])
+      listPlaced(dirname(to), basename(to), record.dir)
     } catch (err) {
       logger.warn('soulseek finishing a stopped move failed:', err?.message || err)
     }
@@ -1587,8 +1602,9 @@ export function createSoulseekPlugin({
             // leaves the proof of which file at `to` is this download (the failed job's save writes the plan).
             setIdentity(job.placing[i], fileIdentity(dst))
             // Noted as it lands: a later move that fails leaves this file out of its download folder, so a restart's
-            // `finishPlacing` skips it and only this note keeps it on the list of files the relay mirrored.
-            noteMirrored(finalAlbumDir, [basename(dst)])
+            // `finishPlacing` skips it and only this note keeps it on the list of files the relay mirrored. The note
+            // of a copy goes only then.
+            listPlaced(finalAlbumDir, basename(dst), job.partDir.dir)
             if (sidecar) writeFileSync(`${dst}.json`, sidecar)
           }
         } finally {

@@ -5169,16 +5169,21 @@ function sendGlobal (ask, again) {
 function playRelayEntry (entry) {
   if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
   if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
-  const local = currentFile(entry)
-  if (local && (!playable(local) || !publicFileId(local))) return toast('This episode is not available to play.')
-  if (local) {
-    const show = findShowTileForEntry(local)
-    const item = show?.items.find(i => i.e.key === local.key)
-    if (item) return startShowQueue(show, item, false, 0, true)
+  const chosen = currentFile(entry) || entry
+  if (!playable(chosen) || !publicFileId(chosen)) return toast('This episode is not available to play.')
+  // Sources authorizes this version once, not network playback on later visits
+  // to the occurrence. Keep manual additions and the original traversal rules.
+  const current = videoQueue[videoQueueIdx]
+  if (current?.kind === 'entry' && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
+    openPlayer(chosen, 0, Boolean(current.savedOnly))
+    return
   }
+  const show = findShowTileForEntry(chosen)
+  const item = show?.items.find(i => i.e.key === chosen.key)
+  if (item) return startShowQueue(show, item, false, 0, true)
   // An explicit relay result need not belong to the local series yet.
   clearVideoQueue()
-  openPlayer(local || entry, 0)
+  openPlayer(chosen, 0)
 }
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
@@ -10866,7 +10871,7 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
           const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
           if (!e.streamUrl) refresh()
           if (onPlayResolve) await onPlayResolve()
-          if (isGlobal) playRelayEntry(entry)
+          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
           else play(entry, 0)
         }, msgId)
       } }, 'Play')))
@@ -11035,7 +11040,7 @@ async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
   const list = staged ? staged.list : videoQueue
   if (idx < 0 || idx >= list.length) return
   checkingVideo = null
-  if (list[idx].savedOnly) {
+  if (list[idx].savedOnly && !staged?.direct) {
     const selection = list[idx]
     // The full player defers rendering, not availability checks. Never use
     // an old response after another selection, queue edit or player close.
@@ -11056,7 +11061,7 @@ async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
     }
   }
   const q = list[idx]
-  const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
+  const entry = q.savedOnly && !staged?.direct ? heldVideoEntry(q.entry) : q.entry
   if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   cancelVideoAutoAdvance()
   if (staged) {

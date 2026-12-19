@@ -260,6 +260,15 @@ async function withLibrary(results, run, resolved = results[0], audio, entries) 
     }
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/entries' && entries?.(res)) return
+    if (path === '/v1/external/search')
+      return res.end(
+        JSON.stringify({
+          peartube: {
+            library: [results.at(-1)],
+            global: [{ magnetUrl: 'magnet:?episode', title: 'Remote' }]
+          }
+        })
+      )
     if (path === '/v1/open') return res.end(JSON.stringify({ entry: resolved }))
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
@@ -828,6 +837,13 @@ for (const action of [
   'sources other',
   'sources locked',
   'sources private',
+  'detail library',
+  'detail global',
+  'detail library fresh',
+  'detail global fresh',
+  'detail library locked',
+  'detail global locked',
+  'detail global private',
   'stage evicted',
   'stage failed',
   'stage success',
@@ -863,6 +879,67 @@ for (const action of [
       cachedBytes: 50,
       streamUrl: '/video/' + key
     }))
+    if (action.startsWith('detail ')) {
+      const version = {
+        ...results[0],
+        key: 'version',
+        sha256: 'f'.repeat(64),
+        cachedBytes: 0,
+        streamUrl: '/video/version',
+        locked: action.endsWith('locked'),
+        private: action.endsWith('private')
+      }
+      results.push(version)
+      const global = action.includes('global')
+      const fresh = action.endsWith('fresh')
+      await withLibrary(
+        results,
+        async ({ send, evaluate, waitFor }, base, externalPlays) => {
+          await send('Page.navigate', { url: base + '#watch' })
+          await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+          await evaluate(`$('watchSaved').click()`)
+          if (!fresh) {
+            await evaluate(`document.querySelector('#watchHero .primary').click()`)
+            await waitFor(`playerEntry?.key === 'first'`, 'initial show')
+            await evaluate(`$('pMiniBtn').click()`)
+          }
+          await evaluate(`document.querySelector('#watchHero a').click()`)
+          const sources = `[...document.querySelectorAll('#detailBody button')].find(b=>b.textContent==='Sources')`
+          await waitFor(`savedWatchView() && tab === 'title' && ${sources}`, 'saved detail')
+          await evaluate(`(${sources}).click()`)
+          await waitFor(
+            `document.querySelectorAll('#extSourcesList .primary').length === 2`,
+            'sources dialog'
+          )
+          await evaluate(
+            `dismissToast(); document.querySelectorAll('#extSourcesList .primary')[${global ? 1 : 0}].click()`
+          )
+          await waitFor(
+            `playerEntry?.key === 'version' || $('toast').textContent.includes('not available') || $('toast').textContent.includes('no longer saved')`,
+            'selected source'
+          )
+          const denied = version.locked || version.private
+          assert.equal(
+            await evaluate('playerEntry.streamUrl'),
+            denied ? '/video/first' : '/video/version'
+          )
+          assert.equal(await evaluate('videoQueueIdx'), 0)
+          assert.deepEqual(
+            await evaluate('videoQueue.slice(1).map(q=>[q.entry.key,q.savedOnly])'),
+            [
+              ['middle', true],
+              ['last', true]
+            ]
+          )
+          results[1].cachedBytes = 0
+          await evaluate('playNextQueuedVideo()')
+          assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
+          assert.equal(externalPlays.length, 0)
+        },
+        { ...version, key: 'remote' }
+      )
+      return
+    }
     if (action.startsWith('stage ')) {
       results.push(
         ...results.slice(0, 2).map((e, i) => ({

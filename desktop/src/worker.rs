@@ -1345,8 +1345,8 @@ impl Worker {
         };
         self.call("claimDevice", params).await
     }
-    pub async fn migrate_local_library(&self) -> Result<Value, String> {
-        self.call("migrateLocalLibrary", json!({})).await
+    pub async fn migrate_local_library(&self, source: &str) -> Result<Value, String> {
+        self.call("migrateLocalLibrary", json!({ "sourceChannel": source })).await
     }
     /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
     pub fn lock_vault_now(&self) {

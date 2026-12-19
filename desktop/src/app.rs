@@ -475,8 +475,8 @@ pub struct PearTube {
     pub cmdk_open: bool,
     pub home_hero_index: usize,
     pub home_scope: HomeScope,
-    library_gate: Arc<tokio::sync::Mutex<()>>,
-    library_epoch: u64,
+    pub(crate) library_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) library_epoch: u64,
     library_dir: Option<PathBuf>,
     pub liked_songs: SongList,
     pub recent_songs: SongList,
@@ -6040,6 +6040,7 @@ impl PearTube {
         self.shelf = ShelfState::default();
         self.detail = None;
         self.applied_access_keys.clear();
+        keychain::zeroize_string(&mut self.last_synced_slsk_sig);
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
@@ -7112,8 +7113,10 @@ impl PearTube {
 
             let linked = async {
                 let (w, st, vault) = claimed?;
-                if migration == AccountMigration::Import {
-                    peartube::pairing::verify_upload_import(&w.migrate_local_library().await?)?;
+                if migration == AccountMigration::Import && !old_channel.eq_ignore_ascii_case(&st.channel) {
+                    let source = old_channel.to_ascii_lowercase();
+                    let report = w.migrate_local_library(&source).await?;
+                    peartube::pairing::verify_upload_import(&report, &source)?;
                 }
                 if let Some(data) = import {
                     let now_ms = now_epoch_ms();
@@ -7848,15 +7851,20 @@ impl PearTube {
             return;
         }
         self.last_synced_slsk_sig = sig;
-        cx.background_executor()
-            .spawn(async move {
-                let _ = run_blocking(move || {
-                    let cur = client.get_soulseek_settings().unwrap_or_default();
-                    let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
-                })
-                .await;
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
+        cx.spawn(async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
+            let _ = run_blocking(move || {
+                let cur = client.get_soulseek_settings().unwrap_or_default();
+                let _ = client.save_soulseek_settings(&user, pass.as_deref(), share, cur.uses_slsk_keys);
             })
-            .detach();
+            .await;
+        })
+        .detach();
     }
 
     fn apply_account_shelves_plan(&mut self, plan: AccountVisitedShelvesPlan) {

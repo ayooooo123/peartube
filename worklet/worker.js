@@ -37,6 +37,7 @@ import {
   noteFor,
   openOrRecoverPeerApi,
   openStartStorage,
+  preserveDiscoverOwner,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
@@ -384,6 +385,7 @@ const methods = {
       // A guest start stays a guest: the host chose it because node/ held no account.
       const adopt = !keepCurrentStorage && !guest
       openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
+      if (accountScopedDiscover) preserveDiscoverOwner(storageDir)
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,

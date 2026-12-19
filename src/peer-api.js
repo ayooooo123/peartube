@@ -74,7 +74,8 @@ export async function openPeerApi({
 }) {
   const ubitConfigDir = join(storage, 'ubit')
   const jobsFile = join(storage, 'jobs.json')
-  const settings = createSettings(storage, {})
+  const soulseekOwner = discoverStorage === storage ? '' : node.status().channel.toLowerCase()
+  const settings = createSettings(storage, {}, soulseekOwner)
   const cfg = (key) => settings.get(key)
   let server = null
   let serverBoundAll = false

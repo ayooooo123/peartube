@@ -104,12 +104,12 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   return ops
 }
 
-async function migrateSameStore(ctx, existing, migratedChannels) {
+async function migrateSameStore(ctx, existing, migratedChannels, sourceChannel) {
   let zeroCopy = 0
   let skipped = 0
   let hadFailure = false
   const errors = []
-  const founded = [ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
+  const founded = [sourceChannel, ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
   let candidates = []
   try {
     candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
@@ -421,6 +421,7 @@ export function createMigrator(ctx) {
   let inflight = null
 
   async function migrateLocalLibrary({
+    sourceChannel = '',
     legacyDirs = [],
     cleanupGhosts = true,
     force = false
@@ -435,7 +436,13 @@ export function createMigrator(ctx) {
       )
       const migratedChannels = new Set()
 
-      const same = await migrateSameStore(ctx, existing, migratedChannels)
+      const same = await migrateSameStore(ctx, existing, migratedChannels, sourceChannel)
+      // Only a completed same-store read proves the linked writer was scanned.
+      const imported = sourceChannel && migratedChannels.has(sourceChannel)
+      if (sourceChannel && !imported && !same.hadFailure) {
+        same.errors.push('Original upload channel unavailable')
+        same.hadFailure = true
+      }
       let copied = 0
       let skipped = same.skipped
       let hadFailure = same.hadFailure
@@ -478,6 +485,7 @@ export function createMigrator(ctx) {
         skipped,
         failed: errors.length,
         errors,
+        ...(imported ? { importedChannel: sourceChannel } : {}),
         cleanedSources,
         dirs
       }

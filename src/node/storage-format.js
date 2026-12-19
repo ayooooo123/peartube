@@ -58,10 +58,11 @@ const IDENTITY_FIELDS = new Set([
   'mnemonic',
   'founded',
   'formerFounded',
-  'accessKeys'
+  'accessKeys',
+  'accessByAccount'
 ])
 // The vault.enc payload fields this engine reads, likewise.
-export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
+export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys', 'accessByAccount'])
 
 // True when this engine reads the folder's own format; a folder it cannot read (a newer engine's, or an unreadable
 // marker) is logged and left as found by the caller.

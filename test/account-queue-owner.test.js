@@ -2,7 +2,7 @@
 // identity on the same node flushes the queue, and must reach the first identity's account once it returns.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createIdentity } from '../src/node/identity.js'
@@ -47,6 +47,26 @@ for (const vaulted of [false, true]) {
     assert.equal(again.accessKeys.get(id) === '22'.repeat(32), true)
   })
 }
+
+test('vault enrollment scrubs parked passes and never revives older archived keys', async () => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-archived-subscriber-'))
+  dirs.push(storage)
+  const channel = 'cd'.repeat(32)
+  const put = (identity, byte) => identity.addAccessKey({ channel, epoch: 1, key: byte.repeat(32) })
+  const a = createIdentity({ storage, mnemonic: PHRASE_A })
+  await put(a, '11')
+  a.switchMnemonic(PHRASE_B)
+  const b = createIdentity({ storage })
+  const vaultKey = b.setupVault({ slotKind: 'keychain' }).vmkHex
+  const publicHeader = JSON.parse(readFileSync(join(storage, 'identity.json'), 'utf8'))
+  assert.ok(!Object.hasOwn(publicHeader, 'accessByAccount'))
+  const next = createIdentity({ storage, vaultKey, mnemonic: PHRASE_A })
+  assert.ok(next.accessKeys.get(`${channel}:1`) === '11'.repeat(32))
+  await put(next, '22')
+  next.switchMnemonic(PHRASE_B)
+  const restored = createIdentity({ storage, vaultKey, mnemonic: PHRASE_A })
+  assert.ok(restored.accessKeys.get(`${channel}:1`) === '22'.repeat(32))
+})
 
 test('a live seed switch cannot use an outgoing pass, and returning restores it', async () => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-pass-live-'))

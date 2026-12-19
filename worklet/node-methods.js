@@ -157,9 +157,10 @@ export function createNodeMethods({
       update()
       return res
     },
-    migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
+    migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false, sourceChannel } = {}) => {
       const n = await current()
       const res = await n.migrateLocalLibrary({
+        ...(sourceChannel ? { sourceChannel } : {}),
         legacyDirs,
         cleanupGhosts,
         force

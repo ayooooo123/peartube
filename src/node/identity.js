@@ -147,7 +147,7 @@ export function createIdentity({
         const unlocked = vault.unlock({ vmkHex: vaultKey })
         currentSeedHex = requireVaultSeed(vault, parseOptionalSeed(unlocked, false))
         idVault = deriveIdentityFromSeed(currentSeedHex)
-        loadAccessMap(unlocked.accessKeys)
+        loadPasses(unlocked)
         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
         if (unlocked.mnemonic) dirty = true
       } catch (err) {
@@ -156,17 +156,21 @@ export function createIdentity({
       }
     }
   } else {
-    loadAccessMap(saved.accessKeys)
-    currentSeedHex =
-      masterSeedOpt || mnemonicOpt
-        ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-        : parseOptionalSeed(saved, false)
+    loadPasses(saved)
+    currentSeedHex = parseOptionalSeed(saved)
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-    const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
-    // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
-    dirty = Boolean(
-      (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
-    )
+    dirty = Boolean(saved.mnemonic && currentSeedHex)
+  }
+  if (masterSeedOpt || mnemonicOpt) {
+    const nextSeed = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
+    if (!vault.isLocked() && nextSeed !== currentSeedHex) {
+      const next = deriveIdentityFromSeed(nextSeed)
+      changeOwner(idVault?.channelKey, next.channelKey)
+      idVault?.zeroize()
+      currentSeedHex = nextSeed
+      idVault = next
+      dirty = true
+    }
   }
   markStorageFormat(storage, format)
 
@@ -271,7 +275,7 @@ export function createIdentity({
     if (idVault) idVault.zeroize()
     currentSeedHex = nextSeed
     idVault = deriveIdentityFromSeed(currentSeedHex)
-    loadAccessMap(payload.accessKeys)
+    loadPasses(payload)
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
     if (payload.mnemonic) {
       try {

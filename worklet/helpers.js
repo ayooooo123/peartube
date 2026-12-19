@@ -133,7 +133,9 @@ export function preserveDiscoverOwner(storage) {
   const file = join(storage, 'discover-owner.json')
   if (existsSync(file)) return
   if (!existsSync(join(storage, 'discover.json')) && !existsSync(join(storage, 'discover.enc'))) {
-    return
+    // Pre-scope settings may exist even when this account never followed a creator.
+    const prefs = readJsonState(join(storage, 'settings.json'), { quarantine: false })
+    if (!Object.keys(prefs || {}).some((key) => /^slsk[A-Za-z]+$/.test(key))) return
   }
   const { channelKey, seed, founded, errors } = readLegacyIdentity(storage)
   if (errors.length) throw new Error('Cannot identify the previous Discover account')

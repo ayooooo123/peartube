@@ -265,6 +265,7 @@ async function offlineOwnerHolder(t) {
     rmSync(dirOwner, { recursive: true, force: true })
     rmSync(dir, { recursive: true, force: true })
   })
+  assert.equal(typeof node.removeSavedMedia, 'function', 'the node offers Remove all saved media')
   const op = await node.put(
     { id: 'imdb:tt7700061', title: 'Offline owner' },
     Readable.from([randomBytes(FILM_BYTES)])
@@ -379,7 +380,7 @@ const ANNOUNCE_ROWS = [
   {
     name: 'an alias queued during the free',
     async run(t) {
-      const { a, bytes, film } = await twoNodes(t)
+      const { a, film } = await twoNodes(t)
       assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
       // Another entry for the same file is announced right after the remove has read the entries and is about to free
       // the file: it records the file as released first. When the blocks go, no entry other than the ticked one may
@@ -423,42 +424,26 @@ const ANNOUNCE_ROWS = [
         Hypercore.prototype.clear = clear
       })
 
-      const res = await a.removeSavedMedia({ include: [film.key] })
+      await a.removeSavedMedia({ include: [film.key] })
       assert.ok(announced, 'the other entry was announced during the remove')
-      // The announce queued while the remove freed the file: it is either refused, or listed and playable.
       const alias = await announced
+      assert.equal(
+        alias instanceof Error ? alias.message : null,
+        'Blob core was freed on this device before announcement',
+        'an alias queued during the free is refused'
+      )
       assert.deepEqual(
         othersAtClear,
         othersAtClear.map(() => 0),
         'no other entry plays from the file when it is freed'
       )
       const rows = await a.search(null)
-      const filmRow = rows.find((r) => r.key === film.key)
-      if (alias instanceof Error) {
-        assert.equal(
-          rows.some((r) => r.id === 'imdb:tt7700032'),
-          false,
-          'a refused entry is not listed'
-        )
-        return
-      }
-      const aliasRow = rows.find((r) => r.key === alias.key)
-      assert.ok(aliasRow, 'the other entry is listed')
-      const played = await fetch(aliasRow.streamUrl, { signal: AbortSignal.timeout(5_000) })
-        .then((r) => r.arrayBuffer())
-        .then(
-          (buf) => sha256(Buffer.from(buf)),
-          () => null
-        )
-      assert.equal(played, sha256(bytes), 'the other entry plays')
-      if (res.onlyCopy.length > 0) {
-        assert.deepEqual(
-          res.onlyCopy.map((r) => r.title),
-          ['Alias'],
-          'kept for the other entry'
-        )
-        assert.equal(filmRow.local, true, 'the file stays saved here')
-      }
+      assert.equal(rows.find((r) => r.key === film.key)?.local, false, 'the file was freed')
+      assert.equal(
+        rows.some((r) => r.id === 'imdb:tt7700032'),
+        false,
+        'a refused entry is not listed'
+      )
     }
   },
   {

@@ -1388,9 +1388,15 @@ export function createCastController({
     }
   }
 
-  // Connects this device's node to the receiver's node, on the LAN when mDNS showed its address, and opens the cast
-  // channel on that connection (src/cast-control.js).
-  async function connectReceiver({ publicKey, lan = null, current = true }, handlers = {}) {
+  // Each channel to a receiver joins its peer under an owner of its own, so the end of one never leaves a peer that
+  // another channel, a pairing or a newer cast, still uses.
+  let holds = 0
+
+  // Connects this device's node to the receiver's node, on the LAN when mDNS showed its address, opens the cast
+  // channel on that connection (src/cast-control.js) and passes it to `use`. The channel and the peer join outlive
+  // `use` only when it calls `keep`, which returns the function that ends both; any failure, timeout or replacement
+  // before that ends them here.
+  async function withReceiver({ publicKey, lan = null, current = true }, handlers, use) {
     if (!HEX64.test(publicKey))
       throw new Error('This receiver has no key: pair it again with its link or code')
     if (!current)
@@ -1400,10 +1406,24 @@ export function createCastController({
     const node = getNode() || (ensureNode ? await ensureNode() : null)
     if (!node) throw new Error('P2P node is not started')
     node.joinLanTopic('cast', CAST_LAN_TOPIC)
-    const conn = await node.connectPeer(publicKey, { lan, owner: 'cast' })
-    const control = await openControl(conn, handlers)
-    control.transport = node.isLanConnection(conn) ? 'lan' : 'p2p'
-    return control
+    const owner = `cast:${++holds}`
+    let control = null
+    let kept = false
+    const release = () => {
+      control?.close()
+      node.leavePeer?.(publicKey, { owner })
+    }
+    try {
+      const conn = await node.connectPeer(publicKey, { lan, owner })
+      control = await openControl(conn, handlers)
+      control.transport = node.isLanConnection(conn) ? 'lan' : 'p2p'
+      return await use(control, () => {
+        kept = true
+        return release
+      })
+    } finally {
+      if (!kept) release()
+    }
   }
 
   // Pairs with a receiver: by its link, which carries the token, or by the 6-character code on its screen. `address`
@@ -1440,22 +1460,15 @@ export function createCastController({
       token
     }
     if (!token) {
-      const control = await connectReceiver({
+      const target = { publicKey: key, lan: disc?.lan, current: disc ? disc.current : true }
+      const res = await withReceiver(target, {}, async (control) =>
+        pairedFromWire(await control.call('pair', pairToWire(normalizePairCode(code))))
+      )
+      record = {
+        id: res.deviceId || record.id,
+        name: cleanName(res.name || record.name, 'PearTube TV'),
         publicKey: key,
-        lan: disc?.lan,
-        current: disc ? disc.current : true
-      })
-      try {
-        const res = pairedFromWire(await control.call('pair', pairToWire(normalizePairCode(code))))
-        record = {
-          id: res.deviceId || record.id,
-          name: cleanName(res.name || record.name, 'PearTube TV'),
-          publicKey: key,
-          token: res.token || ''
-        }
-      } finally {
-        control.close()
-        getNode()?.leavePeer?.(key, { owner: 'cast' })
+        token: res.token || ''
       }
     }
     saved.set(record.id, record)
@@ -1478,32 +1491,25 @@ export function createCastController({
   let attempt = 0
   function closeActiveTransport() {
     attempt++
+    // Not active by the time its channel closes: that close must not take the remote back.
     const session = active
     active = null
-    session?.control?.close()
-    if (session?.publicKey) getNode()?.leavePeer?.(session.publicKey, { owner: 'cast' })
-  }
-  function claim(mine, session) {
-    if (mine !== attempt) {
-      session.control?.close()
-      throw new Error('A newer cast or stop replaced this one')
-    }
-    active = session
-    return session
+    session?.release()
   }
 
-  // Opens the control channel for a cast or an attach. The session shows state pushes once `claim` makes it active.
-  async function openSession(receiverId, target) {
+  // Opens the control channel for a cast or an attach, subscribes, sends `wire` and makes the session the active one
+  // unless a newer cast, attach or stop came after `mine`. The session shows state pushes once it is active.
+  function openSession(receiverId, target, mine, wire, timeoutMs) {
     const session = {
       receiverId,
-      publicKey: target.publicKey,
       receiverName: target.name,
       transport: '',
       token: target.token,
       state: idleCastState(),
-      control: null
+      control: null,
+      release: null
     }
-    session.control = await connectReceiver(target, {
+    const handlers = {
       onState: (state) => {
         if (active !== session) return
         session.state = state
@@ -1514,12 +1520,20 @@ export function createCastController({
       onClose: () => {
         if (active !== session) return
         active = null
+        session.release()
         emitChange()
         if (!closing) castAttach({ receiverId }).catch(() => {})
       }
+    }
+    return withReceiver(target, handlers, async (control, keep) => {
+      session.control = control
+      session.transport = control.transport
+      await control.call('subscribe', subscribeToWire(target.token))
+      session.state = stateFromWire(await control.call('command', wire, timeoutMs))
+      if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+      session.release = keep()
+      active = session
     })
-    session.transport = session.control.transport
-    return session
   }
 
   // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
@@ -1560,16 +1574,11 @@ export function createCastController({
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
-      let session = null
       try {
-        session = await openSession(receiverId, target)
-        await session.control.call('subscribe', subscribeToWire(target.token))
-        session.state = stateFromWire(await session.control.call('command', wire, timeoutMs))
-        claim(mine, session)
+        await openSession(receiverId, target, mine, wire, timeoutMs)
         emitChange()
         return status()
       } catch (err) {
-        session?.control?.close()
         if (tries > 0 || closing || err?.message !== 'Receiver connection closed') throw err
       }
     }

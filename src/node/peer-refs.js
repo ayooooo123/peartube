@@ -1,7 +1,8 @@
 // Direct peer joins on a swarm, by the part of the node that made each one (its owner): the node API (`node`),
-// cast (`cast`, `cast:holder`), the relay (`relay`) and each pairing dial (its LAN topic name). The swarm leaves a
-// peer only when its last owner leaves it. This holds on the public swarm and on the private overlay alike: the
-// owners are kept here, not read back from the swarm, whose `peers` map the private overlay does not have.
+// cast (`cast:<n>` for each channel to a receiver, `cast:holder`), the relay (`relay`) and each pairing dial (its LAN
+// topic name). The swarm leaves a peer only when its last owner leaves it. This holds on the public swarm and on the
+// private overlay alike: the owners are kept here, not read back from the swarm, whose `peers` map the private
+// overlay does not have.
 import b4a from 'b4a'
 
 const owned = new WeakMap() // swarm -> Map(peer key hex -> Set(owner))

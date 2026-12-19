@@ -143,7 +143,15 @@ function stallingNode(node) {
   stalling.put = (...args) => {
     const gate = ctl.nextPut?.gate
     ctl.nextPut = gate ? { ...ctl.nextPut, gate: null } : ctl.nextPut
-    return gate ? gate.then(() => node.put(...args)) : node.put(...args)
+    if (!gate) return node.put(...args)
+    // A stopped put never reads its stream: close the file it opened.
+    return gate.then(
+      () => node.put(...args),
+      (err) => {
+        args[1].destroy()
+        throw err
+      }
+    )
   }
   ctl.holdNextPut = () => {
     let stop = null

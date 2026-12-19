@@ -5,10 +5,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
 
-export const WORKER_URL = new URL('../worklet/worker.js', import.meta.url)
+const WORKER_URL = new URL('../worklet/worker.js', import.meta.url)
 const ADDONS_URL = new URL('../worklet/addons.js', import.meta.url).href
 const CALL_TIMEOUT_MS = 20_000
-export const CLOSE_TIMEOUT_MS = 5_000
+const CLOSE_TIMEOUT_MS = 5_000
 // Register a minimal Bare-host shim loader once so Node can import and execute the
 // literal production `worklet/worker.js` endpoint directly over in-process HRPC pipes.
 let loaderRegistered = false
@@ -78,7 +78,7 @@ function createPipePair() {
   return [a, b]
 }
 
-export function withDeadline(promise, ms, label) {
+function withDeadline(promise, ms, label) {
   let timer = null
   return Promise.race([
     promise,
@@ -91,7 +91,7 @@ export function withDeadline(promise, ms, label) {
   })
 }
 
-export async function waitFor(
+async function waitFor(
   fn,
   { timeoutMs = 15_000, probeTimeoutMs = 3_000, intervalMs = 25, label = 'condition' } = {}
 ) {

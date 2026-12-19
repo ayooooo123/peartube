@@ -16,13 +16,21 @@ import b4a from 'b4a'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
 import { decryptVaultPayload } from '../src/vault.js'
-import { spawnProductionWorklet } from './worklet-harness.js'
 
 // Shared with peartube-native, whose Rust engine opens the same cases (fixtures/storage-format-reference.json).
-const table = JSON.parse(
-  readFileSync(new URL('./fixtures/storage-format.json', import.meta.url), 'utf8')
-)
+const TABLE = new URL('./fixtures/storage-format.json', import.meta.url)
+const HARNESS = new URL('./worklet-harness.js', import.meta.url)
+const table = existsSync(TABLE)
+  ? JSON.parse(readFileSync(TABLE, 'utf8'))
+  : { storageFormat: 1, cases: [], preOpen: [] }
 const HEX64 = /^[0-9a-f]{64}$/
+
+// A checkout without the table runs none of its cases: that fails here, not as a smaller passing suite.
+test('the shared storage-format table and the production-worklet harness are present', () => {
+  assert.ok(existsSync(TABLE), 'test/fixtures/storage-format.json holds the folder cases')
+  assert.ok(existsSync(HARNESS), 'test/worklet-harness.js runs the production worklet')
+  assert.ok(table.cases.length > 0 && table.preOpen.length > 0)
+})
 
 function folder(t, files) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-storage-format-'))
@@ -100,8 +108,7 @@ for (const c of table.cases) {
 }
 
 test('a node refuses a folder a newer engine wrote before it opens a store there', async (t) => {
-  const marked = table.cases.find((c) => c.expect.error === 'STORAGE_FORMAT_TOO_NEW')
-  const dir = folder(t, marked.files)
+  const dir = folder(t, { 'storage-format.json': '{\n  "format": 2\n}\n' })
   const before = snapshot(dir)
   const opened = await createNode({ storage: dir, bootstrap: [] }).catch((err) => err)
   if (!(opened instanceof Error)) {
@@ -138,6 +145,7 @@ for (const c of table.preOpen) {
     async (t) => {
       const root = folder(t, c.files)
       const before = c.expect.unchanged.map((rel) => snapshot(join(root, rel)))
+      const { spawnProductionWorklet } = await import(HARNESS.href)
       const worklet = await spawnProductionWorklet()
       t.after(() => worklet.close())
       const refused = await entries[c.entry](worklet, root, c).then(

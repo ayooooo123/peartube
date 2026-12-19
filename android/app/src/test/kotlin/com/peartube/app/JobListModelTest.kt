@@ -362,12 +362,13 @@ class JobListModelTest {
         val engine = thread(isDaemon = true) {
             while (true) {
                 val client = try { server.accept() } catch (_: SocketException) { break }
-                run {
+                // A speculative startup connection can sit idle while the tested request arrives on another socket.
+                thread(isDaemon = true) serve@{
                     val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                     val line = input.readLine()
                     if (line == null) {
                         client.close()
-                        return@run
+                        return@serve
                     }
                     var length = 0L
                     while (true) {
@@ -381,7 +382,7 @@ class JobListModelTest {
                     }
                     val jobs = line.startsWith("GET /v1/jobs ")
                     val acquire = line.startsWith("POST /v1/acquire ")
-                    if (acquire) requests.incrementAndGet()
+                    val firstAcquire = acquire && requests.incrementAndGet() == 1
                     val body = (if (jobs) answer else if (acquire) acquireReply ?: JSONObject() else JSONObject()).toString().toByteArray(Charsets.UTF_8)
                     val status = if (jobs || (acquire && acquireReply != null)) "200 OK" else "404 Not Found"
                     val head = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
@@ -397,7 +398,7 @@ class JobListModelTest {
                     } else if (jobs && holdPoll) {
                         holdPoll = false
                         releasePoll = send
-                    } else if ((jobs && holdNext) || (acquire && requests.get() == 1)) {
+                    } else if ((jobs && holdNext) || firstAcquire) {
                         holdNext = false
                         release = send
                     } else try {

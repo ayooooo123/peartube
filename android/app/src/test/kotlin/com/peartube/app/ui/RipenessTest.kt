@@ -4,15 +4,36 @@ import com.peartube.app.Entry
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
 import com.peartube.app.TileItem
-import org.junit.Assert.assertNull
+import com.peartube.app.tileStateLabel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** Design B · Ripeness: the word and the TalkBack line for every swarm state the engine reports today. */
+/**
+ * Design B · Ripeness, the pure rules: the word and the TalkBack line for every swarm state the engine reports today.
+ * On main this fails only because the rules do not exist; MusicRoomTest and RoomsCaptureTest are the behaviour checks.
+ */
 class RipenessTest {
-    private fun said(state: Ripeness) = "${state.word} | ${state.spoken}"
-    private fun of(entry: Entry) = said(ripenessOf(entry))
-    private fun ofAlbum(entries: List<Entry>) = said(requireNotNull(ripenessOf(entries)))
+    // By name, so this file compiles on main, where neither the rules nor the Ripeness type exist.
+    private fun rule(file: String, name: String, vararg args: Any): Any? {
+        val method = runCatching { Class.forName("com.peartube.app.ui.$file") }.getOrNull()?.methods?.firstOrNull { m ->
+            m.name == name && m.parameterCount == args.size && m.parameterTypes.zip(args).all { (type, arg) -> type.isInstance(arg) }
+        }
+        assertNotNull("the $name rule exists", method)
+        return method!!.invoke(null, *args)
+    }
+
+    private fun said(state: Any?): String? = state?.let {
+        fun get(name: String) = it.javaClass.getMethod(name).invoke(it)
+        "${get("getWord")} | ${get("getSpoken")}"
+    }
+
+    private fun of(entry: Entry) = said(rule("RipenessKt", "ripenessOf", entry))
+    private fun ofAlbum(entries: List<Entry>) = said(rule("RipenessKt", "ripenessOf", entries))
+    private fun musicRipeness(entry: Entry) = rule("ListenScreensKt", "musicRipeness", entry)
+    private fun albumRipeness(album: LibraryTile) =
+        rule("ListenScreensKt", "albumRipeness", album, tileStateLabel(album).first)
 
     // Neutral test inputs: one song, 100 bytes.
     private fun song(

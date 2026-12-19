@@ -993,6 +993,36 @@ for (const busy of [false, true]) {
   })
 }
 
+test('locked job lists are redacted and incomplete until the matching account returns', async (t) => {
+  const { node, options, jobId } = await interruptedSave(
+    t,
+    kinds.find((k) => k.name === 'youtube')
+  )
+  const session = Object.create(node, { accountKey: { value: '', writable: true } })
+  const state = { node: session, fallbackJobs: () => [{ jobId: 'private' }] }
+  const request = await serveJobs(t, state)
+  const commands = createPeerCommands(() => state)
+  state.mirror = await createMirrorHost({ ...options, node: session, mirrorChannel: false })
+  t.after(() => state.mirror.close())
+  for (const key of ['', 'B', node.accountKey, ' ', node.accountKey]) {
+    session.accountKey = key
+    const locked = !key.trim()
+    for (const answer of [
+      (await request('jobs')).body,
+      await commands.dispatchControl('jobs.list')
+    ]) {
+      assert.equal(answer.complete, !locked, 'redaction is not an authoritative empty list')
+      if (locked) assert.deepEqual(answer, { jobs: [], complete: false, locked: true })
+      else
+        assert.deepEqual(
+          answer.jobs.map((job) => job.jobId),
+          key === 'B' ? [] : [jobId]
+        )
+    }
+    state.fallbackJobs = () => []
+  }
+})
+
 test('a locked host resumes only the matching account on unlock', async (t) => {
   const kind = kinds.find((k) => k.name === 'youtube')
   const { node, options, jobId } = await interruptedSave(t, kind)

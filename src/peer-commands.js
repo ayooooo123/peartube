@@ -2,6 +2,7 @@
 // worklet HRPC (`worklet/hrpc-server.js`) and HTTP (`src/http.js`).
 import b4a from 'b4a'
 import { HEX64 } from './protocol.js'
+import { listJobs } from './providers/job-owner.js'
 import {
   cacheLocalMetaPayload,
   deleteMetaSource,
@@ -116,16 +117,7 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
       const acq = requireFeature(st.acquirer, 'Acquirer')
       return acq.add(params)
     },
-    'jobs.list': async () => {
-      const st = S()
-      const base = st.acquirer ? st.acquirer.list() : st.fallbackJobs?.() || []
-      const extra = st.mirror?.listProviderJobs?.() || []
-      // `complete`: as GET /v1/jobs.
-      return {
-        jobs: extra.length ? [...base, ...extra] : base,
-        complete: st.mirror?.jobsReady === true
-      }
-    },
+    'jobs.list': async () => listJobs(S()),
     'jobs.get': async ({ id } = {}) => {
       const st = S()
       const job =

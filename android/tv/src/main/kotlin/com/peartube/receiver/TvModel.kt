@@ -36,6 +36,7 @@ import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
 import com.peartube.app.JobListOrder
 import com.peartube.app.JobListView
+import com.peartube.app.JobSessions
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -2541,6 +2542,8 @@ class TvModel(
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
+    private val jobSessions = JobSessions()
+    private var jobsRedacted = false
 
     init {
         // A finished external save follows the library once the library shows its item.
@@ -3163,11 +3166,21 @@ class TvModel(
     }
 
     private suspend fun loadAcquireJobs() {
+        val channel = _status.value?.channel.orEmpty()
+        val url = _apiUrl.value
         val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { answer ->
-            if (!jobLists.accept(snapshot)) return@onSuccess
-            val view = JobListView(jobs = _acquireJobs.value, saves = _externalSaves.value)
-                .apply(answer.jobs, answer.complete, snapshot).view
+            if (channel != _status.value?.channel.orEmpty() || url != _apiUrl.value || !jobLists.accept(snapshot)) return@onSuccess
+            val current = JobListView(jobs = _acquireJobs.value, saves = _externalSaves.value)
+            jobsRedacted = answer.locked
+            if (answer.locked) {
+                jobSessions.hide(channel, current)
+                _externalSaves.value = ExternalSaves()
+                _acquireJobs.value = emptyList()
+                pollExternalSaves()
+                return@onSuccess
+            }
+            val view = jobSessions.resume(channel, current).apply(answer.jobs, answer.complete, snapshot).view
             _externalSaves.value = view.saves
             _acquireJobs.value = view.jobs
         }
@@ -3177,7 +3190,7 @@ class TvModel(
     private fun pollExternalSaves() {
         if (externalSavesPoll?.isActive == true) return
         externalSavesPoll = scope.launch {
-            while (_externalSaves.value.pending) {
+            while (jobsRedacted || _externalSaves.value.pending) {
                 delay(2_000L)
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
             }

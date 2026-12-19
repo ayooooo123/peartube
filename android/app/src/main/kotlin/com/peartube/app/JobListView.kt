@@ -6,10 +6,10 @@ import org.json.JSONObject
  * One answer of the engine's job list. [complete] is false while the engine has not opened every job store yet:
  * an engine that starts lists only the jobs it has loaded so far. An answer without the field is complete.
  */
-data class JobList(val jobs: List<AcquireJob>, val complete: Boolean = true) {
+data class JobList(val jobs: List<AcquireJob>, val complete: Boolean = true, val locked: Boolean = false) {
     companion object {
         fun from(json: JSONObject): JobList =
-            JobList(AcquireJob.listFrom(json), complete = json.optBoolean("complete", true))
+            JobList(AcquireJob.listFrom(json), json.optBoolean("complete", true), json.optBoolean("locked"))
     }
 }
 
@@ -81,3 +81,24 @@ data class JobListStep(
     val savedTracks: Set<String>,
     val left: Boolean,
 )
+
+/** Private, in-memory tracking. Never publish a previous channel's rows during an incomplete refresh. */
+class JobSessions {
+    private val parked = mutableMapOf<String, JobListView>()
+    private var visible: String? = null
+
+    fun hide(channel: String, current: JobListView) {
+        val owner = visible ?: channel
+        if (owner.isNotBlank() && (current.jobs.isNotEmpty() || current.streaming.isNotEmpty() || current.saves.pending)) {
+            parked[owner] = current
+        }
+        visible = null
+    }
+
+    fun resume(channel: String, current: JobListView): JobListView {
+        val previous = visible
+        if (previous != null && previous != channel) hide(previous, current)
+        visible = channel
+        return parked.remove(channel) ?: if (previous == null || previous == channel) current else JobListView()
+    }
+}

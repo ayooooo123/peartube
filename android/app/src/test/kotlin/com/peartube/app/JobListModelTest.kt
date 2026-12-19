@@ -7,6 +7,7 @@ import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,6 +39,8 @@ import kotlin.concurrent.thread
 class JobListModelTest {
     @Volatile private var answer = JSONObject().put("jobs", JSONArray())
     private val served = AtomicInteger()
+    @Volatile private var holdNext = false
+    @Volatile private var release: (() -> Unit)? = null
 
     private fun job(jobId: String, plugin: String, status: String) =
         JSONObject().put("jobId", jobId).put("id", "$plugin:album").put("title", "Album").put("plugin", plugin)
@@ -79,12 +82,90 @@ class JobListModelTest {
         }
     }
 
+    @Test
+    fun lockedJobsStayPrivateAndResumePollingOnlyForTheirOwner() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        val running = job("a", "youtube", "transferring")
+        val locked = answer(false).put("locked", true)
+        model.streamingSaveJobs.value = mapOf("track" to "a")
+        refresh(model, answer(true, running))
+        refresh(model, locked)
+        assertTrue("locked jobs hidden", model.acquireJobs.value.isEmpty())
+        assertTrue("locked stream hidden", model.streamingSaveJobs.value.isEmpty())
+        answer = answer(true, running)
+        shadowOf(Looper.getMainLooper()).idleFor(3, TimeUnit.SECONDS)
+        runMain("polling resumes the owner's job") { model.streamingSaveJobs.value["track"] == "a" }
+        refresh(model, locked)
+        model.status.value = a.copy(channel = "B")
+        refresh(model, answer(false, job("b", "rumble", "transferring")))
+        assertEquals(listOf("b"), model.acquireJobs.value.map { it.jobId })
+        assertTrue("no A association for B", model.streamingSaveJobs.value.isEmpty())
+        refresh(model, answer(true))
+        assertTrue("unlocked empty list is authoritative", model.acquireJobs.value.isEmpty())
+        model.status.value = a
+        refresh(model, answer(true, job("a", "youtube", "done")))
+        assertTrue("only A gets its completed save", "track" in model.streamingSavedKeys.value)
+    }
+
+    @Test
+    fun anOldChannelAnswerIsIgnoredEvenBeforeTheFirstNewChannelRequest() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        refresh(model, answer(true))
+        answer = answer(true, job("a", "youtube", "done"))
+        holdNext = true
+        model.refreshAcquireJobs()
+        runMain("A's answer is held") { release != null }
+        model.status.value = a.copy(channel = "B")
+        model.notice.value = null
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertTrue("no private A rows", model.acquireJobs.value.isEmpty())
+        assertEquals(null, model.notice.value)
+        refresh(model, answer(true, job("b", "youtube", "done")))
+        assertEquals(listOf("b"), model.acquireJobs.value.map { it.jobId })
+    }
+
+    @Test
+    fun aLateCompletionCannotReplaceAnotherAccountsRunningJob() = withModel { model ->
+        val a = model.status.value!!.copy(channel = "A")
+        model.status.value = a
+        model.streamingSaveJobs.value = mapOf("song-a" to "a")
+        refresh(model, answer(true, job("a", "youtube", "transferring")))
+        answer = answer(true, job("a", "youtube", "done"))
+        holdNext = true
+        model.refreshAcquireJobs()
+        runMain("A's answer is held") { release != null }
+        refresh(model, answer(false).put("locked", true))
+        model.status.value = a.copy(channel = "B")
+        model.streamingSaveJobs.value = mapOf("song-b" to "b")
+        refresh(model, answer(true, job("b", "youtube", "transferring")))
+        model.notice.value = null
+        release!!.invoke()
+        release = null
+        drainMain()
+        assertEquals(listOf("b"), model.acquireJobs.value.map { it.jobId })
+        assertEquals(mapOf("song-b" to "b"), model.streamingSaveJobs.value)
+        assertTrue(model.streamingSavedKeys.value.isEmpty())
+        assertEquals(null, model.notice.value)
+        answer = answer(true, job("b", "youtube", "done"))
+        shadowOf(Looper.getMainLooper()).idleFor(3, TimeUnit.SECONDS)
+        runMain("B keeps polling and receives its own completion") { "song-b" in model.streamingSavedKeys.value }
+        assertEquals(setOf("song-b"), model.streamingSavedKeys.value)
+    }
+
     /** Serves [next] and waits until AppModel applied it. */
     private fun refresh(model: AppModel, next: JSONObject) {
         answer = next
         val before = served.get()
         model.refreshAcquireJobs()
         runMain("the job list was read") { served.get() > before }
+        drainMain()
+    }
+
+    private fun drainMain() {
         // The answer is applied on Main after the read returns.
         val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300)
         while (System.nanoTime() < end) {
@@ -99,16 +180,24 @@ class JobListModelTest {
         val engine = thread(isDaemon = true) {
             while (true) {
                 val client = try { server.accept() } catch (_: SocketException) { break }
-                client.use {
+                run {
                     val buf = ByteArray(8192)
-                    val n = it.getInputStream().read(buf)
+                    val n = client.getInputStream().read(buf)
                     val jobs = n > 0 && String(buf, 0, n, Charsets.UTF_8).startsWith("GET /v1/jobs ")
                     val body = (if (jobs) answer else JSONObject()).toString().toByteArray(Charsets.UTF_8)
                     val status = if (jobs) "200 OK" else "404 Not Found"
                     val head = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
-                    it.getOutputStream().write(head.toByteArray(Charsets.UTF_8) + body)
-                    it.getOutputStream().flush()
-                    if (jobs) served.incrementAndGet()
+                    val send: () -> Unit = {
+                        client.use {
+                            it.getOutputStream().write(head.toByteArray(Charsets.UTF_8) + body)
+                            it.getOutputStream().flush()
+                            if (jobs) served.incrementAndGet()
+                        }
+                    }
+                    if (jobs && holdNext) {
+                        holdNext = false
+                        release = send
+                    } else send()
                 }
             }
         }
@@ -126,6 +215,7 @@ class JobListModelTest {
             } catch (t: Throwable) {
                 failure?.addSuppressed(t) ?: throw t
             } finally {
+                release?.invoke()
                 server.close()
                 engine.join(3_000)
             }

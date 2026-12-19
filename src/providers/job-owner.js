@@ -1,3 +1,16 @@
+// A redacted list says nothing about which saves remain. Do not expose the account key
+// (or a stable identifier derived from it) to callers of either transport.
+export function listJobs(state) {
+  if (state.node && !state.node.accountKey?.trim())
+    return { jobs: [], complete: false, locked: true }
+  const base = state.acquirer ? state.acquirer.list() : state.fallbackJobs?.() || []
+  const extra = state.mirror?.listProviderJobs?.() || []
+  return {
+    jobs: extra.length ? [...base, ...extra] : base,
+    complete: state.mirror?.jobsReady === true
+  }
+}
+
 // An empty key also means a locked vault. It is never a shared anonymous account.
 export function jobOwner(node, name) {
   const current = () => {

@@ -1526,6 +1526,10 @@ class AppModel(private val app: Application) {
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
     private val jobLists = JobListOrder()
+    private val jobSessions = JobSessions()
+    private val jobsRedacted = MutableStateFlow(false)
+    private var changingJobAccount = false
+    private var jobNotice: String? = null
     /** The ids of the done jobs that a job list showed; null before the first list. */
     private var seenDoneJobIds: Set<String>? = null
     private var lastLoadedApiUrl: String? = null
@@ -5921,8 +5925,8 @@ class AppModel(private val app: Application) {
         }
         scope.launch {
             while (true) {
-                val shouldPoll = combine(acquireJobs, showAddSheet, status, externalSaves) { jobs, sheetOpen, st, saves ->
-                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || saves.pending || jobs.any { it.isActive })
+                val shouldPoll = combine(acquireJobs, showAddSheet, status, externalSaves, jobsRedacted) { jobs, sheetOpen, st, saves, redacted ->
+                    !st?.apiUrl.isNullOrBlank() && (redacted || sheetOpen || saves.pending || jobs.any { it.isActive })
                 }.first { it }
                 if (shouldPoll) {
                     refreshAcquireJobs()
@@ -6013,6 +6017,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = vaultStatus.value.copy(locked = true)
+            hideJobs()
         } else {
             pendingVaultLock = false
         }
@@ -6135,6 +6140,7 @@ class AppModel(private val app: Application) {
         pendingVaultLock = true
         val lockEpoch = vaultEpoch.incrementAndGet()
         vaultStatus.value = curVault.copy(locked = true)
+        hideJobs()
         if (!workerSuspended) {
             scope.launch {
                 val lockedStatus = runCatching {
@@ -6168,6 +6174,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             val lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = latestVault.copy(locked = true)
+            hideJobs()
             if (!workerSuspended) {
                 val lockedStatus = runCatching {
                     withTimeoutOrNull(8_000L) { worker.vaultLock() }
@@ -7391,6 +7398,7 @@ class AppModel(private val app: Application) {
             markOnboardingCompleted()
         }
         if (next.configured && next.locked) {
+            hideJobs()
             clearSensitiveInMemoryState()
             if (inForeground && vaultKeychain.hasStoredKey() && !manualVaultLocked && !promptedForCurrentLock && !vaultBusy.value) {
                 promptedForCurrentLock = true
@@ -7406,6 +7414,7 @@ class AppModel(private val app: Application) {
                 scope.launch { loadVaultPersonalState() }
             }
             if (prev.locked) {
+                refreshAcquireJobs()
                 reclaimLegacyStorageOnce()
             }
             if (hasLegacyPlaintextPersonalFiles()) {
@@ -7998,19 +8007,44 @@ class AppModel(private val app: Application) {
         refreshAcquireJobs()
     }
 
+    private fun jobView() = JobListView(
+        jobs = acquireJobs.value,
+        active = previousActiveJobIds,
+        seenDone = seenDoneJobIds,
+        saves = externalSaves.value,
+        streaming = streamingSaveJobs.value,
+    )
+
+    private fun hideJobs() {
+        jobLists.accept(jobLists.start()) // invalidate every request issued before this transition
+        jobSessions.hide(status.value?.channel.orEmpty(), jobView())
+        acquireJobs.value = emptyList()
+        previousActiveJobIds = emptySet()
+        seenDoneJobIds = null
+        externalSaves.value = ExternalSaves()
+        streamingSaveJobs.value = emptyMap()
+        streamingSavedKeys.value = emptySet()
+        if (notice.value == jobNotice) notice.value = null
+        jobNotice = null
+        jobsRedacted.value = !vaultStatus.value.locked
+    }
+
     fun refreshAcquireJobs() {
-        if (status.value?.apiUrl.isNullOrBlank()) return
+        val engine = status.value ?: return
+        if (engine.apiUrl.isNullOrBlank() || vaultStatus.value.locked || changingJobAccount) return
+        val epoch = vaultEpoch.get()
+        val snapshot = jobLists.start()
         scope.launch {
-            val snapshot = jobLists.start()
             loopbackApi.listJobs().onSuccess { answer ->
-                if (!jobLists.accept(snapshot)) return@onSuccess
-                val step = JobListView(
-                    jobs = acquireJobs.value,
-                    active = previousActiveJobIds,
-                    seenDone = seenDoneJobIds,
-                    saves = externalSaves.value,
-                    streaming = streamingSaveJobs.value,
-                ).apply(answer.jobs, answer.complete, snapshot)
+                if (epoch != vaultEpoch.get() || vaultStatus.value.locked ||
+                    engine.channel != status.value?.channel || engine.apiUrl != status.value?.apiUrl ||
+                    !jobLists.accept(snapshot)) return@onSuccess
+                if (answer.locked) {
+                    hideJobs()
+                    return@onSuccess
+                }
+                jobsRedacted.value = false
+                val step = jobSessions.resume(engine.channel, jobView()).apply(answer.jobs, answer.complete, snapshot)
                 val view = step.view
                 externalSaves.value = view.saves
                 if (step.savedTracks.isNotEmpty()) {
@@ -8020,7 +8054,8 @@ class AppModel(private val app: Application) {
                 if (step.completed.isNotEmpty() || step.left) {
                     scheduleCatalogRefreshBurst()
                     step.completed.firstOrNull()?.let { done ->
-                        notice.value = "Saved ${done.title.ifBlank { "track" }} in library"
+                        jobNotice = "Saved ${done.title.ifBlank { "track" }} in library"
+                        notice.value = jobNotice
                     }
                 }
                 previousActiveJobIds = view.active
@@ -10101,6 +10136,17 @@ class AppModel(private val app: Application) {
         }
     }
 
+    private suspend fun withJobsHidden(link: suspend () -> Unit) {
+        changingJobAccount = true
+        hideJobs()
+        try {
+            link()
+        } finally {
+            changingJobAccount = false
+            refreshAcquireJobs()
+        }
+    }
+
     private suspend fun applyLinkedAccount(
         masterSeed: String,
         mnemonic: String,
@@ -10109,7 +10155,7 @@ class AppModel(private val app: Application) {
         importLocalChannelKey: String?,
         migrateLocalPersonalState: Boolean,
         activity: FragmentActivity?,
-    ) {
+    ) = withJobsHidden {
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value
@@ -12793,7 +12839,10 @@ class AppModel(private val app: Application) {
     }
 
     private fun recordStatus(st: Status) {
+        val switched = status.value?.channel?.let { it != st.channel } == true
+        if (switched) hideJobs()
         status.value = st
+        if (switched) refreshAcquireJobs()
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 

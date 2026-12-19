@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { page } from './ui.js'
+import { listJobs } from './providers/job-owner.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
 import {
@@ -975,16 +976,7 @@ export function createApi(state) {
       } = await body(req)
       return acquirer.add({ id, title, source, channel, private: isPrivate, music })
     }
-    if (req.method === 'GET' && path === '/v1/jobs') {
-      const base = acquirer ? acquirer.list() : state.fallbackJobs?.() || []
-      const extra = state.mirror?.listProviderJobs?.() || []
-      // `complete`: false while the provider job stores are not open (the node or its plugins still start). A client
-      // keeps a job that such a list lacks; it is not gone.
-      return {
-        jobs: extra.length ? [...base, ...extra] : base,
-        complete: state.mirror?.jobsReady === true
-      }
-    }
+    if (req.method === 'GET' && path === '/v1/jobs') return listJobs(state)
     const match = path.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/)
     if (match && req.method === 'GET') {
       return (

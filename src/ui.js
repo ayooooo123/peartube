@@ -2517,6 +2517,7 @@ async function refresh () {
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
@@ -10861,8 +10862,15 @@ function renderCatalogItemRow (item) {
 function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
   return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
 }
+let heldVideoFrom = null
+const heldVideos = new Map()
 function heldVideoEntry (entry) {
-  return S.entries.find(e => e.key === entry.key && heldBytes(e) > 0 && playable(e))
+  if (heldVideoFrom !== S.entries) {
+    heldVideos.clear()
+    for (const e of S.entries) if (heldBytes(e) > 0 && playable(e)) heldVideos.set(e.key, e)
+    heldVideoFrom = S.entries
+  }
+  return heldVideos.get(entry.key)
 }
 
 let videoQueue = []
@@ -10912,13 +10920,26 @@ function startVideoAutoAdvance (p, nextTitle) {
   }, 1000)
 }
 
+// Skip evicted Saved occurrences without wrapping, removing them or changing
+// the current index. A later refresh can make the same occurrence playable.
+function availableVideoIndex (idx, step) {
+  for (; idx >= 0 && idx < videoQueue.length; idx += step) {
+    const item = videoQueue[idx]
+    if (!item.savedOnly || heldVideoEntry(item.entry)) return idx
+  }
+  return -1
+}
+function nextQueuedVideo () {
+  return videoQueueIdx < 0 ? null : videoQueue[availableVideoIndex(videoQueueIdx + 1, 1)]
+}
+
 function updateVideoQueueControls () {
   const nextBtn = $('pNextBtn')
   const qBtn = $('pQueueBtn')
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  const next = nextQueuedVideo()
   if (nextBtn) {
-    nextBtn.hidden = !hasNext
-    if (hasNext) nextBtn.title = 'Next: ' + (videoQueue[videoQueueIdx + 1].title || '')
+    nextBtn.hidden = !next
+    if (next) nextBtn.title = 'Next: ' + (next.title || '')
   }
   if (qBtn) {
     qBtn.hidden = videoQueue.length < 2
@@ -10929,8 +10950,7 @@ function updateVideoQueueControls () {
 }
 
 function prewarmNextVideo () {
-  if (videoQueueIdx < 0 || videoQueueIdx + 1 >= videoQueue.length) return
-  const next = videoQueue[videoQueueIdx + 1]
+  const next = nextQueuedVideo()
   if (next && next.kind === 'external' && next.item) {
     api('/v1/external/prewarm', { body: next.item }).catch(() => {})
   }
@@ -10939,9 +10959,13 @@ function prewarmNextVideo () {
 async function playVideoQueueAt (idx, at = null) {
   cancelVideoAutoAdvance()
   if (idx < 0 || idx >= videoQueue.length) return
+  idx = availableVideoIndex(idx, idx < videoQueueIdx ? -1 : 1)
+  if (idx < 0) {
+    updateVideoQueueControls()
+    return toast('This file is no longer saved here.')
+  }
   const q = videoQueue[idx]
   const entry = q.savedOnly ? heldVideoEntry(q.entry) : q.entry
-  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   videoQueueIdx = idx
   updateVideoQueueControls()
   prewarmNextVideo()
@@ -12385,10 +12409,15 @@ function updateSkipPrompt (p, now) {
   }
   const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
     (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
-  const nextTitle = hasNext ? (videoQueue[videoQueueIdx + 1].title || 'Next episode') : ''
   let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
-  if (!prompt) prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, hasNext, nextTitle)
+  if (!prompt && videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+    prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, true, '')
+    if (prompt) {
+      const next = nextQueuedVideo()
+      if (next) prompt.nextTitle = next.title || 'Next episode'
+      else prompt = null
+    }
+  }
   if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
   p.activeSkipPrompt = prompt
   const nextKey = prompt ? prompt.key : ''
@@ -15978,10 +16007,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         hideSkipPrompt()
         hideStatus()
         showPlayerChrome()
-        if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-          const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
-          startVideoAutoAdvance(p, nextTitle)
-        }
+        const next = nextQueuedVideo()
+        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
       }
     }
 

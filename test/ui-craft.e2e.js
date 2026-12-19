@@ -472,6 +472,46 @@ for (const action of ['Add to queue', 'Queue', 'mixed', 'evicted']) {
   })
 }
 
+for (const action of ['manual', 'automatic', 'reverse', 'unavailable']) {
+  test(`Saved episode traversal: ${action}`, async () => {
+    const results = ['first', 'middle', 'last'].map((key, i) => ({
+      key,
+      title: 'Episodes',
+      id: 'imdb:tt0133093:s01e0' + (i + 1),
+      season: 1,
+      episode: i + 1,
+      sha256: String(i).repeat(64),
+      size: 1080,
+      cachedBytes: 50,
+      streamUrl: '/video/' + key
+    }))
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base, externalPlays) => {
+      await send('Page.navigate', { url: base + '#watch' })
+      await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
+      await evaluate(
+        `$('watchSaved').click(); document.querySelector('#watchHero .primary').click()`
+      )
+      await waitFor(`playerEntry && videoQueue.length === 3`, 'episode queue')
+      if (action === 'reverse') await evaluate('playVideoQueueAt(2)')
+      await evaluate(`$('pMiniBtn').click()`)
+      results[1].cachedBytes = 0
+      if (action === 'unavailable') results[2].cachedBytes = 0
+      await evaluate('refresh()')
+      await waitFor('S.entries[1].cachedBytes === 0', 'middle evicted')
+      if (action === 'automatic') {
+        await evaluate(`player.ended = true; startVideoAutoAdvance(player, 'Episodes')`)
+        await waitFor('!videoAutoTimer', 'countdown complete')
+      } else if (action === 'reverse') await evaluate('playVideoQueueAt(1)')
+      else await evaluate(`$('pNextBtn').click()`)
+      const expected = action === 'reverse' || action === 'unavailable' ? 0 : 2
+      assert.equal(await evaluate('videoQueueIdx'), expected)
+      assert.equal(await evaluate('playerEntry.streamUrl'), results[expected].streamUrl)
+      assert.equal(externalPlays.length, 0)
+      if (action === 'unavailable') assert.equal(await evaluate(`$('pNextBtn').hidden`), true)
+    })
+  })
+}
+
 for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
   test(`Movie detail playback after ${scenario}`, async () => {
     const regular = scenario === 'regular'

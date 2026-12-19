@@ -3109,6 +3109,7 @@ function toggleAlbum (t) {
 // file header per album asked the relay for sixty headers to draw a wall of small print nobody reads.
 // ---- Liked Songs: canonicalSongId strips featured artist credits so the same song matches across copies & albums.
 const LIKED_KEY = 'peartube.likedSongs.v1'
+const accountLike = Symbol('account-only like')
 const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
 const likedMap = new Map()
 // Keep ambiguous legacy likes local. A library title match alone cannot identify the original song.
@@ -3356,6 +3357,7 @@ async function syncLikedWithAccount () {
 }
 function canonicalSongId (e, t) {
   if (!e) return ''
+  if (e[accountLike]) return e[accountLike]
   const artist = (e.music && e.music.artist) || (t && t.artist) || ''
   return songId({ title: trackName(e), artist, entryKey: e.key })
 }
@@ -3363,7 +3365,7 @@ function isLiked (e, t) {
   const id = canonicalSongId(e, t)
   return Boolean(id && likedMap.has(id))
 }
-function likedTrackPairs (albums) {
+function likedTrackPairs (albums, savedOnly = false) {
   const seen = new Map()
   for (const t of albums) {
     for (const i of t.items) {
@@ -3373,6 +3375,15 @@ function likedTrackPairs (albums) {
       if (!prev || (saved(i.e) && !saved(prev.i.e)) || ((i.e.size || 0) > (prev.i.e.size || 0) && saved(i.e) === saved(prev.i.e))) {
         seen.set(id, { t, i, addedAt: (likedMap.get(id) && likedMap.get(id).addedAt) || 0 })
       }
+    }
+  }
+  if (!savedOnly) {
+    for (const r of likedMap.values()) {
+      if (seen.has(r.id)) continue
+      // A display row only: no catalog key, stream, queue actions or album link.
+      const e = { [accountLike]: r.id, key: 'liked:' + r.id, id: '', music: { title: r.title, artist: r.artist } }
+      const t = { artist: r.artist, album: r.album, title: r.album || '' }
+      seen.set(r.id, { t, i: { e }, addedAt: r.addedAt || 0 })
     }
   }
   return [...seen.values()].sort((a, b) => (b.addedAt - a.addedAt) || trackName(a.i.e).localeCompare(trackName(b.i.e)))
@@ -4998,6 +5009,16 @@ function renderTracksTable (rows, label) {
     const e = p.i.e
     const name = trackName(e)
     const by = (e.music && e.music.artist) || p.t.artist || ''
+    if (e[accountLike]) {
+      return h('div', { class: 'tracks-trow', role: 'row', 'data-track': e.key, 'data-name': name },
+        h('div', { role: 'cell', class: 'c-hide-sm t-right meta' }, String(idx + 1)),
+        h('div', { role: 'cell' }, h('span', { class: 't-title' }, name), h('div', { class: 'meta' }, 'Not available on this relay')),
+        h('div', { role: 'cell', class: 't-cell c-hide-sm' }, by),
+        h('div', { role: 'cell', class: 't-cell c-hide-sm' }, p.t.album || ''),
+        ...Array.from({ length: 3 }, () => h('div', { role: 'cell', class: 'c-hide-sm' })),
+        h('div', { role: 'cell' }, heartBtn(e, p.t)),
+        h('div', { role: 'cell' }))
+    }
     const q = trackQualityInfo(e)
     const secs = trackSecs(infoData.get(e.key))
     const go = () => {
@@ -5053,7 +5074,7 @@ function renderMusic (force) {
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
   const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all)
+  const likedPairs = likedTrackPairs(all, listenSaved)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
@@ -5081,16 +5102,16 @@ function renderMusic (force) {
   }, label)))
   $('listenLiked').setAttribute('aria-pressed', String(view === 'liked'))
   $('listenSaved').setAttribute('aria-pressed', String(listenSaved))
-  $('trackFilterWrap').hidden = (view !== 'tracks' && view !== 'liked') || !every.length
+  $('trackFilterWrap').hidden = view === 'liked' ? !likedPairs.length : view !== 'tracks' || !every.length
   if (view === 'artists') $('musicCount').textContent = plural(artists.length, 'artist', 'artists')
   else if (view === 'tracks') $('musicCount').textContent = plural(tracks.length, 'track', 'tracks')
   else if (view === 'liked') $('musicCount').textContent = plural(likedPairs.length, 'liked song', 'liked songs')
   else $('musicCount').textContent = plural(all.length, 'album', 'albums')
-  if (!every.length) { $('albums').replaceChildren(emptyNote('No albums yet. Use Search to save one, or add a folder.')); return }
-  if (!all.length) { $('albums').replaceChildren(h('div', { class: 'empty' }, 'No album here is saved on this relay.')); return }
+  if (view !== 'liked' && !every.length) { $('albums').replaceChildren(emptyNote('No albums yet. Use Search to save one, or add a folder.')); return }
+  if (view !== 'liked' && !all.length) { $('albums').replaceChildren(h('div', { class: 'empty' }, 'No album here is saved on this relay.')); return }
   if (view === 'artists') $('albums').replaceChildren(h('div', { class: 'album-grid' }, artists.map(artistCard)))
   else if (view === 'liked') {
-    if (!likedPairs.length) $('albums').replaceChildren(h('div', { class: 'empty' }, 'No liked songs yet. Tap the heart on any track to keep it here.'))
+    if (!likedPairs.length) $('albums').replaceChildren(h('div', { class: 'empty' }, listenSaved ? 'No liked songs saved on this relay.' : 'No liked songs yet. Tap the heart on any track to keep it here.'))
     else if (!filteredLiked.length) $('albums').replaceChildren(h('div', { class: 'empty' }, 'No liked song matches those words.'))
     else $('albums').replaceChildren(...renderTracksTable(filteredLiked, 'Liked Songs'))
   } else if (view === 'tracks') {
@@ -7848,7 +7869,7 @@ let repeatList = musicStore.repeat === true
 let heldForVideo = false
 let parkedAt = 0
 let musicActivity = Number(musicStore.t) || 0
-const canQueue = e => playable(e) && e.season != null && e.episode != null && !String(e.id).startsWith('imdb:')
+const canQueue = e => !e[accountLike] && playable(e) && e.season != null && e.episode != null && !String(e.id).startsWith('imdb:')
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))

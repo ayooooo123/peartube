@@ -36,7 +36,7 @@ async function rules() {
       : html.slice(html.indexOf('function fold('), html.indexOf('function mergeAlbums'))) +
       identity +
       '\ncanonicalSongId({key:"local"}, null)',
-    { trackName: () => 'Dawn' }
+    { trackName: () => 'Dawn', accountLike: Symbol() }
   )
   assert.equal(actual, 'key:local', 'an artistless local song has its entry key on every device')
   R ??= {

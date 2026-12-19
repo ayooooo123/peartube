@@ -73,6 +73,7 @@ import com.peartube.app.FavoriteArtistReducer
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.Room
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.canSaveToLibrary
 import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.canonicalSongId
@@ -758,7 +759,7 @@ fun LikedSongsContent(
                         onStartRadio = {
                             model.startSongRadio(song.toPlayableTrackItem(catalog))
                         },
-                        onSaveToLibrary = if (!inLibrary && song.externalVideoId.isNotBlank()) {
+                        onSaveToLibrary = if (!inLibrary && song.canSaveToLibrary()) {
                             {
                                 val item = song.toPlayableTrackItem(catalog)
                                 model.saveStreamingTrackToLibrary(item)

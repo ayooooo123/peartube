@@ -22,6 +22,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -36,6 +37,9 @@ import com.peartube.app.MusicQueue
 import com.peartube.app.MusicState
 import com.peartube.app.PinnedItem
 import com.peartube.app.Room
+import com.peartube.app.LibraryCatalog
+import com.peartube.app.SavedSongRecord
+import com.peartube.app.TrackMenuTarget
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.TrackItem
 import kotlinx.coroutines.CoroutineScope
@@ -141,6 +145,72 @@ class RoomsCaptureTest {
     }
 
     private val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+
+    @Test @Config(qualifiers = "w480dp-h1100dp-xhdpi", shadows = [MenuResources::class, VideoSearch::class],
+        instrumentedPackages = ["com.peartube.app.ExternalDiscoveryApi"])
+    fun discoverRowSaveResolvesTheLikedSong() = checkDiscoverSave(false)
+
+    @Test @Config(qualifiers = "w480dp-h1100dp-xhdpi", shadows = [MenuResources::class, VideoSearch::class],
+        instrumentedPackages = ["com.peartube.app.ExternalDiscoveryApi"])
+    fun discoverSheetSaveResolvesTheLikedSong() = checkDiscoverSave(true)
+
+    // The unit-test APK excludes Material's dialog and popup accessibility labels.
+    @org.robolectric.annotation.Implements(android.content.res.Resources::class)
+    class MenuResources : org.robolectric.shadows.ShadowResources() {
+        @org.robolectric.annotation.RealObject lateinit var resources: android.content.res.Resources
+        @org.robolectric.annotation.Implementation
+        fun getString(id: Int): String = try {
+            resources.getText(id).toString()
+        } catch (_: android.content.res.Resources.NotFoundException) {
+            "Material label $id"
+        }
+    }
+
+    @org.robolectric.annotation.Implements(value = com.peartube.app.ExternalDiscoveryApi::class, isInAndroidSdk = false)
+    class VideoSearch {
+        companion object {
+            val requests = mutableListOf<Pair<String, String>>()
+        }
+
+        @org.robolectric.annotation.Implementation
+        @Suppress("UNUSED_PARAMETER")
+        @JvmName("findMatchingYouTubeVideoId\$app_debug")
+        fun findMatchingYouTubeVideoId(artist: String, title: String, seconds: Int, continuation: kotlin.coroutines.Continuation<String>): Any {
+            requests += artist to title
+            return ""
+        }
+    }
+
+    private fun checkDiscoverSave(sheet: Boolean) {
+        newActivity()
+        val model = newModel()
+        val catalog = LibraryCatalog.build(emptyList())
+        val song = SavedSongRecord(
+            id = "sig:band|dawn", title = "Dawn", artist = "Band", album = "Morning", albumBrowseId = "album",
+            entryKey = if (sheet) "discover:dz:123" else "discover:456",
+            externalStreamSource = if (sheet) "Deezer" else "iTunes",
+        )
+        model.likedSongs.value = listOf(song)
+        activity.setContent {
+            if (sheet) {
+                val target = TrackMenuTarget(
+                    title = song.title, artist = song.artist, album = song.album, albumBrowseId = song.albumBrowseId,
+                    entryKey = song.entryKey, savedRecord = song,
+                )
+                TrackDetailActionSheet(model, catalog, target, {}, {}, {})
+            } else {
+                LikedSongsContent(model, catalog, {}, {}, showHeader = false)
+            }
+        }
+        rule.waitForIdle()
+        if (!sheet) rule.onNodeWithContentDescription("More options").performClick()
+        val save = rule.onNodeWithText("Save to library", ignoreCase = true)
+        save.assertExists().assertHasClickAction()
+        VideoSearch.requests.clear()
+        save.performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("Band" to "Dawn"), VideoSearch.requests)
+    }
 
     @Test fun theBarShowsMusicWatchCreatorsAndSearch() {
         show()

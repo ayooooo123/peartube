@@ -65,6 +65,10 @@ internal inline fun resolveSaveVideoId(track: TrackItem, lookup: (String, String
     return lookup(track.artist.trim(), track.title.trim()).takeIf(youtubeId::matches).orEmpty()
 }
 
+internal fun SavedSongRecord.canSaveToLibrary(): Boolean =
+    externalVideoId.isNotBlank() || (title.isNotBlank() &&
+        (discoverProvider(externalStreamSource) || entryKey.startsWith("discover:")))
+
 data class SavedSongRecord(
     val id: String,
     val title: String,

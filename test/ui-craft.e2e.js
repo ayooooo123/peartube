@@ -238,6 +238,92 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
+test(
+  'synced likes without catalog copies stay visible, removable and outside Saved here',
+  { timeout: 60000 },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'peartube-liked-node-'))
+    const testnet = await createTestnet(2)
+    let node, srv, browser
+    t.after(async () => {
+      await browser?.close()
+      srv?.closeAllConnections()
+      if (srv) await new Promise((resolve) => srv.close(resolve))
+      await node?.close()
+      await testnet.destroy()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    node = await createNode({
+      storage,
+      bootstrap: testnet.bootstrap,
+      streamHost: '127.0.0.1',
+      streamPort: 0
+    })
+    for (const title of ['Dawn', 'Dusk']) {
+      const id = 'sig:test band|' + title.toLowerCase()
+      await node.accountPut('like:' + id, {
+        id,
+        title,
+        artist: 'Test Band',
+        album: 'First Light',
+        externalStreamSource: 'Deezer',
+        likedAt: Date.now()
+      })
+    }
+    const settings = createSettings(storage, { PEARTUBE_LAN: '0', PEARTUBE_TOKEN: TOKEN })
+    srv = createApi({ node, token: TOKEN, settings })
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+    browser = await launchBrowser()
+    const { send, evaluate, waitFor } = browser
+    await send('Page.navigate', { url: `http://127.0.0.1:${srv.address().port}/#listen/liked` })
+    await waitFor(`document.readyState === 'complete' && !!$('authForm')`, 'page loaded')
+    await evaluate(
+      `localStorage.setItem('peartube.token', ${JSON.stringify(TOKEN)}); location.reload(); true`
+    )
+    await waitFor(
+      `$('listenLiked').getAttribute('aria-pressed') === 'true' && JSON.parse(localStorage.getItem('peartube.likedSongs.v1') || '[]').length === 2`,
+      'two account likes loaded'
+    )
+    const names = () =>
+      evaluate(
+        `Array.from(document.querySelectorAll('#albums [data-track]'), r => r.dataset.name).sort()`
+      )
+    assert.deepEqual(await names(), ['Dawn', 'Dusk'])
+    assert.equal(
+      await evaluate(`document.querySelectorAll('#albums .t-play-btn:not(:disabled)').length`),
+      0
+    )
+    await evaluate(`$('listenSaved').click(); true`)
+    assert.deepEqual(await names(), [])
+    await evaluate(
+      `$('listenSaved').click(); document.querySelector('#albums [data-name="Dusk"] .heart-btn').click(); true`
+    )
+    assert.deepEqual(await names(), ['Dawn'])
+    await waitFor(`!likeWrites.size`, 'unlike acknowledged')
+    const plan = await node.accountMergePlan({ likedSongs: [] })
+    assert.deepEqual(
+      plan.likedSongs.put.map((r) => r.title),
+      ['Dawn']
+    )
+    const music = { artist: 'Test Band', title: 'Dawn' }
+    const bytes = makeFlacBytes({ ...music, album: 'First Light', trackNo: 1, hz: 440, secs: 1 })
+    await node.append(
+      await node.put(
+        { id: 'album:0123456789abcdef0123:s01e01', title: 'Test Band · First Light', music },
+        Readable.from([bytes])
+      )
+    )
+    await send('Page.reload', {})
+    await waitFor(
+      `document.querySelector('#albums [data-name="Dawn"] .t-play-btn:not(:disabled)') !== null`,
+      'catalog copy playable'
+    )
+    assert.deepEqual(await names(), ['Dawn'])
+    await evaluate(`$('listenSaved').click(); true`)
+    assert.deepEqual(await names(), ['Dawn'])
+  }
+)
+
 test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, async () => {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-craft-node-'))
   const artStub = await startArtStub()

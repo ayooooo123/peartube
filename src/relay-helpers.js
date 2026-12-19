@@ -177,7 +177,7 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
 function lostMetaChannelError(metaChannelFile, key, reason) {
   return (
     `The relay's metadata channel ${key} is saved in ${metaChannelFile} but is not writable here (${reason}). ` +
-    'Its signing key lives only in this relay\'s corestore, so subscribers still follow it. Restore the corestore ' +
+    "Its signing key lives only in this relay's corestore, so subscribers still follow it. Restore the corestore " +
     `from a backup to keep it, or delete ${metaChannelFile} to found a new channel (subscribers must then follow ` +
     'the new key). Mirroring is stopped until then.'
   )

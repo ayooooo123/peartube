@@ -273,8 +273,46 @@ class MusicRoomTest {
         model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
         rule.waitForIdle()
 
-        // Hold the first tap's IO before it touches AtomicFile. Independent writers
-        // can now finish the unlike first. Only release the like after both taps.
+        delayFirstSave(model, firstTap = {
+            rule.onAllNodes(hasContentDescription("Like album")).onFirst().performClick()
+        }, secondTap = {
+            model.toggleLikeTrackRow(model.catalog.value.allTracks.single())
+            assertTrue("the last tap removed the like", model.likedSongs.value.isEmpty())
+        })
+        val file = File(activity.filesDir, "liked-songs.json")
+        assertTrue("the unlike reached disk", file.exists())
+        assertEquals("the last tap survives restart", emptyList<SavedSongRecord>(), SongCollectionFileStore(file).load())
+    }
+
+    @Test fun rapidFollowAndUnfollowPersistInTapOrder() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song")) }
+        fun toggle() { model.toggleFavoriteArtist("", "Artist A") }
+        delayFirstSave(model, ::toggle, ::toggle)
+        assertTrue("unfollowed in memory", model.favoriteArtists.value.isEmpty())
+        val file = File(activity.filesDir, "favorite-artists.json")
+        assertTrue("the unfollow reached disk", file.exists())
+        assertTrue("unfollow survives restart", FavoriteArtistFileStore(file).load().isEmpty())
+    }
+
+    @Test fun followedAlternateAndLikedWinnerAppearOnceInRowsAndQueue() {
+        val original = song("a-1", "First Song", artist = "", local = false)
+        val other = song("a-2", "Second Song", artist = "")
+        val model = start { it.entries.value = listOf(original, other) }
+        model.toggleFavoriteArtist("", "Unknown artist")
+        model.entries.value = listOf(original, other, song("b-1", "First Song", artist = ""))
+        rule.waitForIdle()
+        model.toggleLikeTrackRow(model.catalog.value.allTracks.single { it.entry.key == "b-1" })
+        model.setIncludeFollowedArtistsInLiked(true)
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        val rows = listOf("First Song", "Second Song").map { rule.onAllNodes(hasText(it)).fetchSemanticsNodes().size }
+        model.shuffleLikedMusic()
+        val queue = model.musicState.value.queue.map { it.key }.sorted()
+        assertEquals("one row and queue entry per song", listOf(1, 1) to listOf("a-2", "b-1"), rows to queue)
+    }
+
+    // Hold the first tap's IO before AtomicFile; independent writers can finish the second tap first.
+    private fun delayFirstSave(model: AppModel, firstTap: () -> Unit, secondTap: () -> Unit) {
         val gate = CountDownLatch(1)
         val delayed = object : ThreadContextElement<Unit> {
             override val key = object : CoroutineContext.Key<ThreadContextElement<Unit>> {}
@@ -289,10 +327,9 @@ class MusicRoomTest {
         val second = Job()
         try {
             scope.set(model, CoroutineScope(first + delayed))
-            rule.onAllNodes(hasContentDescription("Like album")).onFirst().performClick()
+            firstTap()
             scope.set(model, CoroutineScope(second))
-            model.toggleLikeTrackRow(model.catalog.value.allTracks.single())
-            assertTrue("the last tap removed the like", model.likedSongs.value.isEmpty())
+            secondTap()
             runBlocking {
                 withTimeoutOrNull(1_000) { second.children.toList().joinAll() }
                 gate.countDown()
@@ -304,9 +341,6 @@ class MusicRoomTest {
             first.cancel()
             second.cancel()
         }
-        val file = File(activity.filesDir, "liked-songs.json")
-        assertTrue("the unlike reached disk", file.exists())
-        assertEquals("the last tap survives restart", emptyList<SavedSongRecord>(), SongCollectionFileStore(file).load())
     }
 
     @Test fun anUntaggedLikeFollowsTheWinningCopyAndUnlikesOnce() {

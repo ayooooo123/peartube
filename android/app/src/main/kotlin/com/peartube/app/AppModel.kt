@@ -1596,16 +1596,30 @@ class AppModel(private val app: Application) {
     fun isSongLiked(id: String): Boolean =
         id.isNotBlank() && catalog.value.isLiked(likedSongs.value, id)
 
-    private var lastLikeSave: Job? = null
+    /** Main-thread mutations publish immediately; each file commits in submission order. */
+    private inner class OrderedSave<T>(private val save: (List<T>) -> Unit) {
+        private var last: Job? = null
 
-    /** Main-thread mutations publish immediately; disk commits follow submission order. */
-    private fun setLikedSongs(updated: List<SavedSongRecord>) {
-        val previous = lastLikeSave
-        lastLikeSave = scope.launch(Dispatchers.IO) {
-            previous?.join()
-            likedSongsStore.save(updated)
+        fun submit(updated: List<T>) {
+            val previous = last
+            last = scope.launch(Dispatchers.IO) {
+                previous?.join()
+                save(updated)
+            }
         }
+    }
+
+    private val likeSaves = OrderedSave(likedSongsStore::save)
+    private val followSaves = OrderedSave(favoriteArtistsStore::save)
+
+    private fun setLikedSongs(updated: List<SavedSongRecord>) {
+        likeSaves.submit(updated)
         likedSongs.value = updated
+    }
+
+    private fun setFavoriteArtists(updated: List<FavoriteArtistRecord>) {
+        followSaves.submit(updated)
+        favoriteArtists.value = updated
     }
 
     fun toggleLikeSong(record: SavedSongRecord): Boolean {
@@ -1705,10 +1719,7 @@ class AppModel(private val app: Application) {
             source = if (fromLibrary) FollowSource.Library else FollowSource.External,
         )
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
-        favoriteArtists.value = updated
-        scope.launch(Dispatchers.IO) {
-            favoriteArtistsStore.save(updated)
-        }
+        setFavoriteArtists(updated)
         if (nowFavorited && libraryArtist == null && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
             scope.launch {
@@ -1757,12 +1768,7 @@ class AppModel(private val app: Application) {
             artUrl = artUrl,
             subscribers = subscribers,
         )
-        if (updated !== favoriteArtists.value) {
-            favoriteArtists.value = updated
-            scope.launch(Dispatchers.IO) {
-                favoriteArtistsStore.save(updated)
-            }
-        }
+        if (updated !== favoriteArtists.value) setFavoriteArtists(updated)
     }
 
     fun setIncludeFollowedArtistsInLiked(include: Boolean) {
@@ -1826,6 +1832,7 @@ class AppModel(private val app: Application) {
             likedSongs = likedSongs.value,
             favoriteArtists = favoriteArtists.value,
             includeFollowed = includeFollowedArtistsInLiked.value,
+            catalog = catalog.value,
         )
         if (merged.isNotEmpty()) {
             playSavedSongsList(

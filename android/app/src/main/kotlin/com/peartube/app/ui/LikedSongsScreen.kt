@@ -265,8 +265,8 @@ fun LikedSongsContent(
     var undoRemoved by remember { mutableStateOf<SavedSongRecord?>(null) }
 
     val individuallyLikedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
-    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed) {
-        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed)
+    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed, catalog) {
+        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed, catalog)
     }
 
     LaunchedEffect(undoRemoved?.id) {

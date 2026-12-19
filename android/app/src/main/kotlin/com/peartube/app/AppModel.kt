@@ -1985,7 +1985,10 @@ class AppModel(private val app: Application) {
 
     /** Opens Music's Library tab, on [tab] when given. */
     fun openMusicLibrary(tab: ListenTab? = null) {
-        if (tab != null) listenTab.value = tab
+        if (tab != null) {
+            listenSavedOnly.value = false
+            listenTab.value = tab
+        }
         selectRoom(Room.Music, tab = 1)
     }
 

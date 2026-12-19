@@ -1,0 +1,232 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.performClick
+import com.peartube.app.AppModel
+import com.peartube.app.Entry
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.FavoriteArtistReducer
+import com.peartube.app.ListenTab
+import com.peartube.app.MusicMeta
+import com.peartube.app.player.PlayerHost
+import com.peartube.app.SavedSongRecord
+import com.peartube.app.Screen
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.SourceSpec
+import com.peartube.app.fold
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+
+/**
+ * The Music room of the redesign (frames 1–4): Library's On this phone view, the pear on album rows, the album
+ * page's facts and heart, Home's Jump back in and Albums you like, and the artist page's follow and band videos.
+ * All names are neutral test input.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h800dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class MusicRoomTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val models = mutableListOf<AppModel>()
+    private lateinit var activity: ComponentActivity
+
+    @After fun dispose() {
+        models.forEach(::release)
+        ExternalDiscoveryApi.clearnetRequestHook = null
+    }
+
+    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
+    private fun release(model: AppModel) {
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+    }
+
+    private fun song(key: String, title: String, artist: String = "Artist A", album: String = "Album A", local: Boolean = true,
+        source: String = "", seeders: Int = 0, swarmState: String = "discovering") = Entry(
+        key = key, id = key, title = "$artist · $album", size = 1_000_000L, sha256 = "sha-$key", local = local, streamUrl = "",
+        sourceKind = "channel", source = source, season = 1, episode = key.last().digitToInt(),
+        music = MusicMeta(title = title, artist = artist), seeders = seeders, swarmState = swarmState,
+    )
+
+    private fun start(setUp: (AppModel) -> Unit): AppModel {
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
+        activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
+        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        val model = AppModel(activity.application).also { models += it }
+        setUp(model)
+        val host = PlayerHost(activity)
+        activity.setContent { App(model, host) }
+        rule.waitForIdle()
+        return model
+    }
+
+    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun press(matcher: SemanticsMatcher) {
+        rule.onAllNodes(matcher).onFirst().performClick()
+        rule.waitForIdle()
+    }
+
+    @Test fun captureMusicFrames() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song 1", local = false))
+            it.recentSongs.value = listOf(SavedSongRecord(id = "r-1", title = "Song 1", artist = "Artist A", entryKey = "a-1"))
+        }
+        fun capture(frame: Int) {
+            rule.waitForIdle()
+            val window = activity.window.decorView
+            val image = android.graphics.Bitmap.createBitmap(window.width, window.height, android.graphics.Bitmap.Config.ARGB_8888)
+            rule.runOnIdle { window.draw(android.graphics.Canvas(image)) }
+            File("build/music").apply { mkdirs() }.resolve("at-$frame.png").outputStream().use {
+                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            image.recycle()
+        }
+        capture(1)
+        model.openMusicLibrary(ListenTab.Albums)
+        capture(2)
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        capture(3)
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        capture(4)
+        assertTrue("an unmeasured song stays Checking", exists(hasContentDescription("Still checking who has a copy.")))
+    }
+
+    @Test fun onlyAnExplicitLibraryDestinationLeavesOnThisPhone() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song 1")) }
+        model.listenSavedOnly.value = true
+        model.openMusicLibrary()
+        assertTrue("plain Library keeps the saved view", model.listenSavedOnly.value)
+        model.openMusicLibrary(ListenTab.Artists)
+        assertFalse("an explicit Artists link leaves the saved view", model.listenSavedOnly.value)
+        rule.waitForIdle()
+        assertTrue("the link shows the artist", exists(hasText("Artist A")))
+    }
+
+    @Test fun onThisPhoneListsOnlyTheSongsOnThePhone() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song 1"), song("a-2", "Song 2", local = false))
+            it.openMusicLibrary(ListenTab.Albums)
+        }
+        rule.waitForIdle()
+        assertTrue("Music › Library has an On this phone chip", exists(hasText("On this phone")))
+        press(hasText("On this phone"))
+        assertTrue("On this phone is the library's saved view", model.listenSavedOnly.value)
+        assertTrue("the view counts the songs on the phone", exists(hasText("1 song on this phone", substring = true)))
+        assertTrue("a song on the phone is listed", exists(hasText("Song 1", substring = true)))
+        assertFalse("a song that only streams is not listed", exists(hasText("Song 2", substring = true)))
+    }
+
+    @Test fun onThisPhoneWithNothingSavedSaysHowToKeepASong() {
+        start {
+            it.entries.value = listOf(song("a-1", "Song 1", local = false))
+            it.openMusicLibrary(ListenTab.Albums)
+        }
+        assertTrue("Music › Library has an On this phone chip", exists(hasText("On this phone")))
+        press(hasText("On this phone"))
+        assertTrue(
+            "the empty view says how to keep a song",
+            exists(hasText("Nothing on this phone yet. Download a song or an album to keep it here.")),
+        )
+    }
+
+    @Test fun albumRowsSayHowRipeTheAlbumIs() {
+        start {
+            it.entries.value = listOf(
+                song("a-1", "Song 1", local = false, seeders = 3, swarmState = "settled"),
+                song("a-2", "Song 2", local = false, seeders = 5, swarmState = "settled"),
+            )
+            it.openMusicLibrary(ListenTab.Albums)
+        }
+        // The album is as ripe as its least shared song.
+        assertTrue("the album row reads its ripeness", exists(hasContentDescription("Ripe. 3 copies to play from.")))
+    }
+
+    @Test fun theAlbumPageListsOnlyMeasuredFacts() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song 1"), song("a-2", "Song 2")) }
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        // No year in the catalog and no measured running time for two songs: neither is shown.
+        assertTrue("the album page reads Album · 2 songs", exists(hasText("Album · 2 songs")))
+    }
+
+    @Test fun theAlbumHeartAndAlbumsYouLikeReadTheSameLike() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song 1"), song("a-2", "Song 2")) }
+        assertTrue("Music › Home has Albums you like", exists(hasText("Albums you like")))
+        assertTrue("with no like it says how to like one", exists(hasText("No liked albums yet. Tap the heart on a song.")))
+        model.pushScreen(Screen.AlbumDetail(model.catalog.value.albums.single().key))
+        rule.waitForIdle()
+        assertTrue("the album page has a heart", exists(hasContentDescription("Like album")))
+        press(hasContentDescription("Like album"))
+        assertTrue("the heart likes the album's songs", model.likedSongs.value.isNotEmpty())
+        assertTrue("the heart now unlikes", exists(hasContentDescription("Unlike album")))
+        model.popScreen()
+        rule.waitForIdle()
+        assertFalse("Albums you like is no longer empty", exists(hasText("No liked albums yet. Tap the heart on a song.")))
+        assertTrue("Albums you like shows the album", exists(hasText("Album A")))
+    }
+
+    @Test fun jumpBackInOpensOnTheLastSongsAlbum() {
+        start {
+            it.entries.value = listOf(song("a-1", "Song 1"), song("b-1", "Song 3", artist = "Artist B", album = "Album B"))
+            it.recentSongs.value = listOf(SavedSongRecord(id = "r-1", title = "Song 3", artist = "Artist B", entryKey = "b-1"))
+        }
+        assertTrue("Music › Home has Jump back in", exists(hasText("JUMP BACK IN")))
+        assertTrue("Jump back in is the last song's album", exists(hasText("Artist B · 1 song")))
+    }
+
+    @Test fun theArtistPageFollowIsTheFollowedArtistsList() {
+        val model = start { it.entries.value = listOf(song("a-1", "Song 1")) }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        assertTrue("the artist page has Follow", exists(hasText("Follow")))
+        press(hasText("Follow"))
+        assertTrue("Follow adds the artist", FavoriteArtistReducer.isFavorited(model.favoriteArtists.value, "", "Artist A"))
+        assertTrue("the button now says Following", exists(hasText("Following")))
+    }
+
+    @Test fun aBandsPageShowsItsChannelsVideosAndAMixedChannelsDoesNot() {
+        val clip = Entry(
+            key = "clip-1", id = "clip-1", title = "Clip 1", size = 1_000_000L, sha256 = "sha-clip", local = true,
+            streamUrl = "", sourceKind = "channel", source = "band-a",
+        )
+        val model = start {
+            it.settings.value = it.settings.value.copy(sources = listOf(SourceSpec("band-a", alias = "Band A")))
+            it.entries.value = listOf(song("a-1", "Song 1", source = "band-a"), clip)
+        }
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        assertTrue("a band's page has its videos", exists(hasText("Music videos and live")))
+        assertTrue("the band's clip is on its page", exists(hasText("Clip 1")))
+
+        // A channel that also holds another artist's album is not this artist's band.
+        model.entries.value = listOf(song("a-1", "Song 1", source = "band-a"), song("b-1", "Song 3", artist = "Artist B", album = "Album B", source = "band-a"), clip)
+        rule.waitForIdle()
+        assertFalse("a mixed channel's videos are not the artist's", exists(hasText("Music videos and live")))
+    }
+}

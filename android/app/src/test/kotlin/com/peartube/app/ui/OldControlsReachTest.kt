@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextReplacement
 import com.peartube.app.AppModel
 import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.canonicalSongId
 import com.peartube.app.CinemaDiscoverData
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
@@ -352,6 +353,21 @@ class OldControlsReachTest {
             // Listen's tabs on main: For You · Liked · Albums · Artists · Tracks.
             add(Reach("ListenTab.ForYou", listOf(music), musicHome))
             for (tab in listOf("Liked", "Albums", "Artists", "Tracks")) add(Reach("ListenTab.$tab", musicLibrary, Goal.Shows(tab)))
+            // Listen's "Saved on device" chip on main is Music › Library's On this phone view.
+            add(
+                Reach(
+                    "Listen.Saved on device", musicLibrary, Goal.Shows("On this phone"),
+                    then = Step.Press("On this phone") to Goal.State("the songs on this phone") { it.listenSavedOnly.value },
+                    why3 = "main's chip sat inside the Listen room; it is now a chip inside Music › Library",
+                ),
+            )
+            // The album and artist pages keep main's Play, Shuffle and More options.
+            for ((page, opener) in listOf("Album" to "Album B", "Artist" to "Band B")) {
+                val toPage = listOf(music, Step.Press(opener))
+                add(Reach("$page.Play", toPage, Goal.Shows("Play"), withLibrary = false, setUp = ::fillShelves))
+                add(Reach("$page.Shuffle", toPage, Goal.Described("Shuffle"), withLibrary = false, setUp = ::fillShelves))
+                add(Reach("$page.More options", toPage, Goal.Described("More options"), withLibrary = false, setUp = ::fillShelves))
+            }
 
             // The Quick Picks moods (Listen › For You on main): each opens its picks.
             for (mood in MUSIC_MOODS) {
@@ -501,6 +517,15 @@ class OldControlsReachTest {
         // Scope All showed every followed channel's latest item: albums stay on Music, videos are Creators › Feed.
         shelf("home-the-porch#music", toMusicHome, "From People You Follow", "Band B · Album", "Album B"),
         shelf("home-the-porch#video", listOf(creators), "Latest from channels you follow", "Video channel A · Video", "Clip 1"),
+        shelf("home-jump-back-in", toMusicHome, "JUMP BACK IN", "Album B") {
+            fillShelves(it)
+            it.recentSongs.value = listOf(SavedSongRecord(id = "recent-b1", title = "Song B1", artist = "Band B", entryKey = "band-b-1"))
+        },
+        shelf("home-albums-you-like", toMusicHome, "Albums you like", "No liked albums yet. Tap the heart on a song."),
+        shelf("home-albums-you-like#liked", toMusicHome, "Albums you like", "Album B") {
+            fillShelves(it)
+            it.likedSongs.value = listOf(SavedSongRecord(id = canonicalSongId("Song B1", "Band B"), title = "Song B1", artist = "Band B"))
+        },
         shelf("home-quick-picks", toMusicHome, "Quick Picks", "Song 1"),
         shelf("home-listen-again", toMusicHome, "Listen Again", "Recent Song 1"),
         shelf("home-artists", toMusicHome, "Artists", "Artist C"),
@@ -647,6 +672,7 @@ class OldControlsReachTest {
         /** Keys of the items inside a shelf's row, by the shelf that holds them; that shelf's row checks them. */
         val INNER_KEYS = mapOf(
             "rec-" to "home-listen-again", "lib-alb-" to "home-albums", "disc-alb-" to "home-albums",
+            "liked-alb-" to "home-albums-you-like",
             "listen-fav-" to "listen-followed-artists", "lrec-" to "listen-again", "lalb-" to "listen-albums-shelf",
             "ldisc-" to "listen-suggested-albums-shelf",
         )

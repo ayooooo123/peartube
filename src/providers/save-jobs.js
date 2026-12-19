@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync
 import { basename, join, resolve } from 'node:path'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
+import { reconcileSave, uncertain } from './save-retries.js'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
 // Import receipts can settle after stop(). Only the current instance may write a given list.
@@ -39,6 +40,8 @@ const cancellable = (j) =>
 // `changed`: what the provider calls when a job changes (it saves the list, then calls `onchange`).
 export function createSaveJobs({ onchange, storage = null, name = null }) {
   const jobs = new Map()
+  let chain = Promise.resolve()
+  const running = new Map()
   // The request each job was made with, by job id: what a restart runs again.
   const requests = new Map()
   // Jobs that a restart brought back queued, waiting for `resume`.
@@ -53,7 +56,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // cancelled; the file keeps them as they were before it, so the next start runs them again.
   let frozen = null
 
-  const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
+  const publicJob = ({ controller: _c, accountKey: _a, progressAt, ...rest }) => ({
     ...rest,
     idleMs:
       rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
@@ -83,13 +86,17 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     if (state === written) return true
     try {
       writeJsonState(file, { version: 1, jobs: list }, { mode: 0o600, spaces: 0 })
-      written = state
-      disk = new Map(list.map((e) => [e.jobId, e]))
-      return true
     } catch (err) {
       logger.warn(`${name}: could not save the job list:`, err?.message || err)
-      return false
+      if (!err.published) return false
+      // The rename is visible. Keep RAM in step, but never skip the next durability check.
+      written = null
+      disk = new Map(list.map((e) => [e.jobId, e]))
+      return null
     }
+    written = state
+    disk = new Map(list.map((e) => [e.jobId, e]))
+    return true
   }
 
   // Saves the job list before a job's first file moves. A list that is not saved would bring the job back from its
@@ -103,7 +110,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // A change that a request makes (a new job, Cancel, a removal) holds only once the list is saved. `change` edits the
   // jobs; when the save fails, the jobs go back to how the file still has them and this throws, so the request fails.
   // While the engine closes (`abortAll`), the file keeps each job as it was, so no request may change one.
-  function commit(change, what) {
+  function ensureOpen(what) {
     if (frozen)
       throw Object.assign(
         new Error(`The app is closing, so ${what}. Try again once it has started.`),
@@ -111,10 +118,15 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
           status: 503
         }
       )
+  }
+
+  function commit(change, what) {
+    ensureOpen(what)
     const before = [...jobs].map(([id, j]) => [id, j, { ...j }])
     const asked = new Map(requests)
     change()
-    if (save()) return
+    const saved = save()
+    if (saved !== false) return saved
     jobs.clear()
     for (const [id, j, was] of before) {
       for (const key of Object.keys(j)) if (!(key in was)) delete j[key]
@@ -151,7 +163,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // Saves the list after a change that a running job made, and gives whether the save worked.
   function changed() {
     const saved = save()
-    if (!saved) settleUnsaved()
+    if (saved === false) settleUnsaved()
     onchange?.()
     return saved
   }
@@ -200,7 +212,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
       jobs.set(job.jobId, job)
       if (request && typeof request === 'object') requests.set(job.jobId, request)
     }
-    return !parsed || persist()
+    return !parsed || persist() !== false
   }
 
   // Starts each job that a restart brought back queued: `start(request, { jobId, created })` is the provider's
@@ -231,7 +243,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
   // Adds a job, made with `request` (the request without `wait`). Above 48 jobs, the oldest finished jobs go first,
   // down to 32. Throws when the list cannot be saved: the job is not added.
   function add(job, request = null) {
-    commit(() => {
+    const saved = commit(() => {
       if (jobs.size > 48) {
         for (const [id, j] of jobs) {
           if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
@@ -241,13 +253,43 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
         }
       }
       jobs.set(job.jobId, job)
-      if (request) {
-        const { wait: _w, ...rest } = request
-        requests.set(job.jobId, rest)
-      }
+      if (request) requests.set(job.jobId, request)
       for (const id of requests.keys()) if (!jobs.has(id)) requests.delete(id)
     }, 'the save was not started')
     onchange?.()
+    return saved
+  }
+
+  function enqueue(job, payload, ctx, resumed, run) {
+    ensureOpen('the save was not started')
+    const { wait, jobId, ...request } = payload
+    job.accountKey = resumed ? jobs.get(job.jobId).accountKey : ctx?.node?.accountKey || ''
+    if (!resumed) {
+      const retry = reconcileSave({
+        jobs,
+        requests,
+        running,
+        publicJob,
+        accountKey: job.accountKey,
+        request,
+        wait,
+        jobId
+      })
+      if (retry) return retry
+    }
+    const saved = add(job, request)
+    const result = chain.then(run).then((outcome) => {
+      if (file && written === null) throw uncertain(job.jobId)
+      return outcome
+    })
+    running.set(job.jobId, result)
+    const settled = () => {
+      running.delete(job.jobId)
+    }
+    chain = result.then(settled, settled)
+    if (wait === true) return result
+    if (!saved) throw uncertain(job.jobId)
+    return { queued: true, job: publicJob(job) }
   }
 
   function getJob(jobId) {
@@ -260,21 +302,23 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     if (!j) return null
     // Cancel and removal throw when the list cannot be saved: the job stays as it was, and runs on.
     if (cancellable(j)) {
-      commit(
+      const saved = commit(
         () => Object.assign(j, { status: 'cancelled', phase: 'cancelled' }),
         'the job was not cancelled'
       )
       j.controller.aborted = true
       j.controller.onabort?.()
       onchange?.()
+      if (!saved) throw uncertain(jobId)
       return publicJob(j)
     }
     if (j.status !== 'announcing') {
-      commit(() => {
+      const saved = commit(() => {
         jobs.delete(jobId)
         requests.delete(jobId)
       }, 'the job was not removed')
       onchange?.()
+      if (!saved) throw uncertain(jobId)
       return { ...publicJob(j), status: 'removed' }
     }
     return publicJob(j)
@@ -298,7 +342,7 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
     }
   }
 
-  async function stop(chain) {
+  async function stop() {
     abortAll()
     try {
       await chain
@@ -316,10 +360,13 @@ export function createSaveJobs({ onchange, storage = null, name = null }) {
 
   const listJobs = () => [...jobs.values()].map(publicJob)
 
-  if (file && load()) writers.set(file, writer)
+  const jobsReady = !file || load()
+  if (file && jobsReady) writers.set(file, writer)
 
   return {
     publicJob,
+    jobsReady,
+    enqueue,
     add,
     changed,
     beforePlacing,

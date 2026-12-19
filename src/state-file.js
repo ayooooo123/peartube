@@ -513,6 +513,7 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
   tmpCounter += 1
   const tmpPath = `${filePath}.tmp.${process.pid}.${tmpCounter}`
   let fd = -1
+  let published = false
   try {
     fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)
     writeAllSync(fd, payload)
@@ -523,6 +524,7 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
       chmodSync(tmpPath, mode)
     }
     renameSync(tmpPath, filePath)
+    published = true
     syncParentDir(dir)
     blockedPaths.delete(key)
     explicitlyCleared.delete(key)
@@ -531,10 +533,12 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
       closeSync(fd)
     }
     cleanupTempFile(tmpPath)
-    throw new StateFileError(
+    const failure = new StateFileError(
       'STATE_FILE_WRITE_FAILED',
       `Failed to write state file ${filePath}: ${err?.message || String(err)}`,
       { filePath, cause: err }
     )
+    if (published) failure.published = true
+    throw failure
   }
 }

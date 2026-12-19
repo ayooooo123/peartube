@@ -1,6 +1,10 @@
 // The job list after an engine start: every provider's jobs are listed while the startup backfill still runs, and a
 // save that an engine restart interrupted is listed again and runs again. One row per job kind and case.
 import test from 'node:test'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { createApi } from '../src/http.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -214,10 +218,17 @@ for (const kind of kinds) {
   )
 }
 
-for (const shutdown of [false, true]) {
-  test(`Soulseek: a long startup scan ${shutdown ? 'can shut down without resuming' : 'then resumes once'}`, async (t) => {
+for (const mode of ['automatic', 'manual', 'shutdown']) {
+  test(`Soulseek: long startup scan, ${mode} retry`, async (t) => {
+    const shutdown = mode === 'shutdown'
     const kind = kinds.find((k) => k.name === 'soulseek')
     const { node, options, jobId } = await interruptedSave(t, kind)
+    if (mode === 'manual') {
+      const file = join(options.storage, 'soulseek-jobs.json')
+      const state = JSON.parse(readFileSync(file))
+      state.jobs.find((j) => j.id === jobId).status = 'failed'
+      writeFileSync(file, JSON.stringify(state))
+    }
     const staging = join(options.storage, 'staging')
     mkdirSync(staging, { recursive: true })
     writeFileSync(join(staging, 'startup.flac'), Buffer.alloc(32))
@@ -253,6 +264,11 @@ for (const shutdown of [false, true]) {
     try {
       await until(() => scanning, 'the startup scan holds the folder')
       assert.ok(host && listed(host, jobId), 'the queued job is visible before the scan finishes')
+      if (mode === 'manual') {
+        assert.equal(listed(host, jobId).status, 'failed')
+        assert.equal(host.retryProviderJob(jobId).status, 'queued')
+        host.retryProviderJob(jobId)
+      }
       host.wakeProviderJobs()
       await sleep(150)
       assert.deepEqual(calls, [], 'startup outlasts the import timeout without starting a transfer')
@@ -275,6 +291,59 @@ for (const shutdown of [false, true]) {
     } finally {
       gate.resolve()
       await (await opening).close()
+    }
+  })
+}
+
+async function serveJobs(t, state) {
+  const api = createApi(state)
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => api.close(resolve)))
+  return async (path, method = 'GET', body) => {
+    const response = await fetch(`http://127.0.0.1:${api.address().port}/v1/${path}`, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    })
+    return { status: response.status, body: await response.json() }
+  }
+}
+
+for (const broken of ['soulseek', 'soundcloud']) {
+  test(`${broken}: unreadable jobs keep both lists incomplete until a clean reopen`, async (t) => {
+    const { node, options, jobId } = await interruptedSave(
+      t,
+      kinds.find((k) => k.name === 'youtube')
+    )
+    const path = join(options.storage, `${broken}-jobs.json`)
+    const state = { node }
+    const request = await serveJobs(t, state)
+    const commands = createPeerCommands(() => state)
+    rmSync(path, { force: true })
+    mkdirSync(path)
+    for (const complete of [false, true]) {
+      state.mirror = await createMirrorHost({
+        ...options,
+        soulseekOpts: { persistJobs: true },
+        mirrorChannel: false
+      })
+      try {
+        const http = await request('jobs')
+        const peer = await commands.dispatchControl('jobs.list')
+        for (const answer of [http.body, peer]) {
+          assert.equal(answer.complete, complete, 'only a fully loaded list is complete')
+          assert.ok(
+            answer.jobs.some((j) => j.jobId === jobId),
+            'the healthy provider remains visible'
+          )
+        }
+      } finally {
+        await state.mirror.close()
+      }
+      if (!complete) {
+        rmSync(path, { recursive: true })
+        writeFileSync(path, JSON.stringify({ version: 1, jobs: [] }))
+      }
     }
   })
 }
@@ -453,6 +522,158 @@ const rejection = async (start) => {
     return err
   }
 }
+
+// Fail only the parent sync immediately after publishing this list. Other files retain real durability.
+async function failParentSync(file, action, when = () => true) {
+  const { renameSync, fsyncSync } = fs
+  let published = false
+  let fired = false
+  fs.renameSync = (src, dest) => {
+    renameSync(src, dest)
+    if (!fired && dest === file && when()) published = true
+  }
+  fs.fsyncSync = (fd) => {
+    if (!published) return fsyncSync(fd)
+    fired = true
+    published = false
+    throw Object.assign(new Error('parent sync failed'), { code: 'EIO' })
+  }
+  syncBuiltinESMExports()
+  try {
+    const result = await action()
+    assert.ok(fired, 'the list was renamed before the injected sync failure')
+    return result
+  } finally {
+    fs.renameSync = renameSync
+    fs.fsyncSync = fsyncSync
+    syncBuiltinESMExports()
+  }
+}
+
+test('HTTP uncertain create and Cancel retain their visible IDs across restart without dispatching twice', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const file = join(env.storage, 'youtube-jobs.json')
+  const stall = stallingDownloads()
+  let plugin = env.open(stall.download)
+  const state = {
+    node: {},
+    mirror: {
+      run: (_name, payload) => plugin.mirror(payload),
+      cancelProviderJob: (id) => plugin.cancelJob(id)
+    }
+  }
+  const request = await serveJobs(t, state)
+  const start = (payload) => request('plugins/youtube/run', 'POST', payload)
+  const created = await failParentSync(file, () => start(env.payload))
+  const id = created.body.jobId
+  assert.equal(created.status, 503)
+  assert.equal(created.body.code, 'JOB_DURABILITY_UNCERTAIN')
+  assert.ok(id && created.body.error.includes(id))
+  assert.equal((await start({ ...env.payload })).body.job.jobId, id)
+  assert.equal(stall.calls.length, 1)
+  await plugin.stop()
+  plugin = env.open(stall.download)
+  assert.equal((await start({ ...env.payload, jobId: id })).body.job.jobId, id)
+  const pending = await start({ ...env.payload, jobId: id, wait: true })
+  assert.equal(pending.status, 409)
+  assert.equal(pending.body.code, 'JOB_PENDING')
+  assert.equal(pending.body.jobId, id)
+  plugin.resumePersisted()
+  await until(() => stall.calls.length === 2, 'one resumed transfer')
+  const cancelled = await failParentSync(file, () => request(`jobs/${id}`, 'DELETE'))
+  assert.equal(cancelled.status, 503)
+  assert.equal(cancelled.body.code, 'JOB_DURABILITY_UNCERTAIN')
+  assert.equal(cancelled.body.jobId, id)
+  assert.ok(cancelled.body.error.includes(id))
+  assert.equal(plugin.getJob(id).status, 'cancelled')
+  await plugin.stop()
+  plugin = env.open(stall.download)
+  assert.equal(plugin.getJob(id), null)
+  assert.equal((await start({ ...env.payload, jobId: id })).status, 404)
+  assert.equal(stall.calls.length, 2)
+  const fresh = await start(env.payload)
+  assert.equal(fresh.status, 200)
+  assert.notEqual(fresh.body.job.jobId, id)
+  assert.equal((await request(`jobs/${fresh.body.job.jobId}`, 'DELETE')).status, 200)
+})
+
+test('wait joins the real transfer; stable-ID retries cannot replay completed or removed saves', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const file = join(env.storage, 'youtube-jobs.json')
+  const gate = Promise.withResolvers()
+  let downloads = 0
+  const download = async (...args) => {
+    downloads++
+    await gate.promise
+    return fileDownload(...args)
+  }
+  const plugin = env.open(download, placeOnly)
+  const payload = { ...env.payload, tracks: env.payload.tracks.slice(0, 1) }
+  const wait = { ...payload, wait: true }
+  const first = plugin.mirror(wait)
+  const joined = plugin.mirror(wait)
+  gate.resolve()
+  const [a, b] = await Promise.all([first, joined])
+  assert.equal(a.files, 1)
+  assert.equal(b.jobId, a.jobId)
+  assert.equal(downloads, 1)
+  const err = await failParentSync(file, () => rejection(() => plugin.mirror(payload)))
+  assert.equal(err?.code, 'JOB_DURABILITY_UNCERTAIN')
+  const jobId = err.jobId
+  assert.notEqual(jobId, a.jobId, 'a new intentional save gets its own ID')
+  await until(() => plugin.getJob(jobId)?.status === 'done', 'the second save finishes')
+  await plugin.stop()
+  const next = env.open(download, placeOnly)
+  const retry = await next.mirror({ ...payload, jobId })
+  assert.equal(retry.job.status, 'done')
+  assert.equal(retry.queued, false)
+  await assert.rejects(next.mirror({ ...wait, jobId }), {
+    status: 409,
+    code: 'JOB_FINISHED',
+    jobId
+  })
+  await assert.rejects(next.mirror({ ...payload, album: 'Different', jobId }), {
+    status: 409,
+    code: 'JOB_CONFLICT',
+    jobId
+  })
+  const removed = await failParentSync(file, () => rejection(() => next.cancelJob(jobId)))
+  assert.equal(removed?.code, 'JOB_DURABILITY_UNCERTAIN')
+  assert.equal(next.getJob(jobId), null)
+  const reopened = env.open(download, placeOnly)
+  await assert.rejects(reopened.mirror({ ...payload, jobId }), { status: 404 })
+  assert.equal(downloads, 2)
+})
+
+test('equivalent saves join only within one account', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const plugin = env.open(stallingDownloads().download)
+  const a = { node: { accountKey: 'one' } }
+  const b = { node: { accountKey: 'two' } }
+  const { job } = await plugin.mirror(env.payload, a)
+  const { tracks, artist, album } = env.payload
+  const retry = await plugin.mirror({ tracks, artist, album }, a)
+  assert.equal(retry.job.jobId, job.jobId)
+  assert.notEqual((await plugin.mirror(env.payload, b)).job.jobId, job.jobId)
+  await assert.rejects(plugin.mirror({ ...env.payload, jobId: job.jobId }, b), { status: 404 })
+})
+
+test('an uncertain importing marker cannot permit placement', async (t) => {
+  const env = saveEnv(t, 'youtube', savers[0][1])
+  const file = join(env.storage, 'youtube-jobs.json')
+  let placed = false
+  const plugin = env.open(fileDownload, async (place) => {
+    place()
+    placed = true
+  })
+  const err = await failParentSync(
+    file,
+    () => rejection(() => plugin.mirror({ ...env.payload, wait: true })),
+    () => JSON.parse(readFileSync(file)).jobs[0].phase === 'importing'
+  )
+  assert.match(err?.message || '', /no file was moved/)
+  assert.equal(placed, false)
+})
 
 // Cancel holds only once the job list is saved. A Cancel whose save fails is an error, and the job runs on, as the
 // file still has it; a restart then lists it running. A Cancel that is saved ends the job for good.

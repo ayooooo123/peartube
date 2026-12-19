@@ -473,6 +473,9 @@ async function openNode(
     accountPut: ctx.account.put,
     accountDelete: ctx.account.del,
     accountClaimDevice: ctx.account.claimDevice,
+    get accountKey() {
+      return ctx.opts.accountKey || ctx.identity.idVault?.accountKey || ''
+    },
     accountSyncStatus: ctx.account.status,
     onAccountChange: ctx.account.onChange,
     pairStart: ctx.pairing.start,

@@ -289,6 +289,77 @@ for (const show of [false, true]) {
   }
 }
 
+for (const [origin, action] of [
+  ['album', 'Play'],
+  ['artist', 'Play'],
+  ['artist', 'row'],
+  ['album', 'row'],
+  ['artist', 'Shuffle'],
+  ['nested', 'Shuffle'],
+  ['regular', 'Play'],
+  ['find', 'Play']
+]) {
+  test(`Listen details: ${origin} ${action} chooses the expected audio and queue`, async () => {
+    const results = ['remote', 'held', 'second', 'away'].map((key, i) => {
+      const episode = Math.max(i, 1)
+      const release = i === 1 ? 'alternate' : 'album'
+      return {
+        key,
+        title: 'Band - Album S01E0' + episode,
+        music: { artist: 'Band', album: 'Album', title: 'Song ' + episode },
+        id: 'mb:' + release + ':s01e0' + episode,
+        seriesKey: release,
+        season: 1,
+        episode,
+        sha256: String(i).repeat(64),
+        size: i ? 100 : 200,
+        cachedBytes: i === 1 || i === 2 ? 50 : 0,
+        streamUrl: '/audio/' + key
+      }
+    })
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+      const artist = origin === 'artist' || origin === 'nested'
+      await send('Page.navigate', { url: base + (artist ? '#listen/artists' : '#listen') })
+      const link = artist ? '#albums .artist-card' : '#albums .album-open'
+      await waitFor(`document.querySelector('${link}')`, 'Listen card')
+      if (origin !== 'regular') await evaluate(`$('listenSaved').click()`)
+      if (origin === 'find') {
+        await evaluate(`location.hash = '#search/Album'`)
+        await waitFor(`document.querySelector('#findLib .album-open')`, 'Find album')
+        await evaluate(`document.querySelector('#findLib .album-open').click()`)
+      } else await evaluate(`document.querySelector('${link}').click()`)
+      if (origin === 'nested') {
+        await waitFor(
+          `tab === 'artist' && document.querySelector('#detailBody .album-open')`,
+          'artist albums'
+        )
+        await evaluate(`document.querySelector('#detailBody .album-open').click()`)
+      }
+      const page = origin === 'artist' ? 'artist' : 'album'
+      await waitFor(
+        `tab === '${page}' && document.querySelector('#detailBody .page-acts .primary')`,
+        page
+      )
+      const button =
+        action === 'row'
+          ? `document.querySelector('#detailBody .track-play')`
+          : action === 'Shuffle'
+            ? `[...document.querySelectorAll('#detailBody .page-acts button')].find(b => b.textContent === 'Shuffle')`
+            : `document.querySelector('#detailBody .page-acts .primary')`
+      const playback = await evaluate(
+        `(() => { ${button}.click(); return [musicAudio().src, queue.map(e => e.key)] })()`
+      )
+      const restricted = origin !== 'regular' && origin !== 'find'
+      const expected = restricted ? ['held', 'second'] : ['remote', 'second', 'away']
+      assert.equal(
+        playback[0],
+        base + 'audio/' + (action === 'Shuffle' ? playback[1][0] : expected[0])
+      )
+      assert.deepEqual(playback[1].sort(), expected.sort())
+    })
+  })
+}
+
 for (const liked of [false, true]) {
   test(`Saved here plays the held alternate in ${liked ? 'Liked' : 'Tracks'}`, async () => {
     const results = ['remote', 'held'].map((key, i) => ({

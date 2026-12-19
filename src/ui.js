@@ -2227,6 +2227,7 @@ const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
 let cameFrom = ''
+let savedListenDetail = false
 function lastRoom () {
   let last = ''
   try { last = localStorage.getItem(ROOM_KEY) || '' } catch {}
@@ -2274,8 +2275,15 @@ function goPlace (hash, then) {
 }
 function showTab () {
   const place = readPlace()
+  const fromSavedListen = savedMusicView()
   cameFrom = tab
   tab = place.name
+  // At hashchange history.state already belongs to the destination. Carry
+  // the previous detail's origin separately for album ↔ artist links.
+  if (tab === 'album' || tab === 'artist') {
+    savedListenDetail = history.state?.savedListen ?? fromSavedListen
+    if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
+  } else savedListenDetail = false
   placeArg = place.arg
   if (tab === 'title' && history.state?.savedWatch == null) {
     history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
@@ -3134,7 +3142,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canResumeMusic()) musicToggle()
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -4853,7 +4861,7 @@ function renderTracksTable (rows, label) {
 function renderListenActs (list, label) {
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
-  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing')
+  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
     ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
@@ -4861,18 +4869,31 @@ function renderListenActs (list, label) {
     firstBtn,
     h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
 }
+function savedMusicView () {
+  return tab === 'listen' ? listenSaved : savedListenDetail
+}
+// Keep full albums for facts and deletion. Every playback action uses the
+// held rows, promoting a held alternate before ranking likes or queuing.
+function heldAlbum (t) {
+  const items = []
+  for (const i of t.items) {
+    if (heldBytes(i.e)) items.push(i)
+    else {
+      const e = i.alts?.find(a => heldBytes(a) > 0)
+      if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
+    }
+  }
+  return { ...t, items }
+}
+function canResumeMusic () {
+  return !savedMusicView() || queue.every(e => heldBytes(e) > 0)
+}
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
   const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  // Keep the full album for its partial-save badge, but build every song list
-  // and queue from held rows before choosing the preferred copy of a like.
-  const songs = listenSaved ? all.map(t => ({ ...t, items: t.items.filter(i => rowHeldBytes(i) > 0).map(i => {
-    if (heldBytes(i.e)) return i
-    const e = i.alts.find(a => heldBytes(a) > 0)
-    return { ...i, e, alts: i.alts.map(a => a === e ? i.e : a) }
-  }) })) : all
+  const songs = listenSaved ? all.map(heldAlbum) : all
   const tracks = albumTracksList(songs)
   const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
@@ -7596,7 +7617,7 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key
+const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key && canResumeMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -8041,7 +8062,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canResumeMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')
@@ -8453,6 +8474,7 @@ function computeDetailSignature () {
     tab,
     placeArg,
     history.state?.savedWatch,
+    history.state?.savedListen,
     S.loaded ? 1 : 0,
     needsToken ? 1 : 0,
     S.status && S.status.privateRouting ? 1 : 0,
@@ -8462,7 +8484,7 @@ function computeDetailSignature () {
   if (tab === 'artist') {
     const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
       .sort((a, b) => a.album.localeCompare(b.album))
-    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, i.e.cachedBytes || 0, i.e.local ? 1 : 0, i.e.locked ? 1 : 0])]))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, heldBytes(i.e), i.e.local ? 1 : 0, i.e.locked ? 1 : 0, i.alts?.map(e => [e.key, heldBytes(e)])])]))
     return JSON.stringify(base)
   }
   const t = libraryTiles().find(x => x.key === placeArg)
@@ -8477,7 +8499,7 @@ function computeDetailSignature () {
     return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
   })
   const moreAlbums = t.kind === 'album' && t.artist
-    ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)).map(x => x.key).sort()
+    ? relatedAlbums(t).map(x => x.key).sort()
     : []
   base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
   return JSON.stringify(base)
@@ -8621,13 +8643,17 @@ function albumQuietLine (t) {
   const rest = [bytes ? size(bytes) : '', tileState(t)[0], t.releases > 1 ? 'from ' + t.releases + ' releases' : ''].filter(Boolean).join(' · ')
   return [h('span', { 'data-av': t.key }, verdict), h('span', null, (verdict && rest ? ' · ' : '') + rest)]
 }
+function relatedAlbums (t) {
+  return libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist) && (!savedMusicView() || heldHere(x)))
+}
 function renderAlbumPage (box, t) {
   $('placeName').textContent = t.album
-  const list = albumTracks(t)
-  const common = commonQuality(t)
-  const discs = [...new Set(t.items.map(i => i.season))].sort((a, b) => a - b)
+  const songs = savedMusicView() ? heldAlbum(t) : t
+  const list = albumTracks(songs)
+  const common = commonQuality(songs)
+  const discs = [...new Set(songs.items.map(i => i.season))].sort((a, b) => a - b)
   const also = albumAlso(t)
-  const more = t.artist ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)) : []
+  const more = t.artist ? relatedAlbums(t) : []
   box.replaceChildren(h('div', { class: 'page' },
     h('div', { class: 'page-art' }, albumArt(t, 'xl')),
     h('div', { class: 'page-head' },
@@ -8641,14 +8667,14 @@ function renderAlbumPage (box, t) {
       allYt(t) ? h('div', { class: 'tag-row' }, h('span', { class: 'tag' }, 'Lossy')) : null,
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
-      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
+      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
       list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
-        h('div', { class: 'rows tracks' }, t.items.filter(i => i.season === d).map(i => trackRow(i, t, common)))]).flat(),
+        h('div', { class: 'rows tracks' }, songs.items.filter(i => i.season === d).map(i => trackRow(i, songs, common)))]).flat(),
       more.length ? h('h3', { class: 'sec-head' }, 'More by ' + t.artist) : null,
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
@@ -8658,12 +8684,13 @@ function renderAlbumPage (box, t) {
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
-  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || ''))
+  const savedOnly = savedMusicView()
+  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || '') && (!savedOnly || heldHere(t)))
     .sort((a, b) => a.album.localeCompare(b.album))
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albums.flatMap(t => t.items.map(i => ({ t, i })))
+  const pairs = albumTracksList(savedOnly ? albums.map(heldAlbum) : albums)
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },

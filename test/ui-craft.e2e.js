@@ -239,14 +239,14 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-async function withLibrary(results, run) {
+async function withLibrary(results, run, resolved = results[0]) {
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
     res.setHeader('content-type', path === '/' ? 'text/html' : 'application/json')
     if (path === '/v1/external/config')
       return res.end(JSON.stringify({ capabilities: { ready: true } }))
     if (path === '/v1/external/play')
-      return res.end(JSON.stringify({ mode: 'peartube', entry: results[0] }))
+      return res.end(JSON.stringify({ mode: 'peartube', entry: resolved }))
     res.end(
       path === '/'
         ? page
@@ -262,6 +262,68 @@ async function withLibrary(results, run) {
     await browser?.close()
     server.close()
   }
+}
+
+for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
+  test(`Movie detail playback after ${scenario}`, async () => {
+    const regular = scenario === 'regular'
+    const results = [regular ? 'partial' : 'remote', regular ? 'complete' : 'partial'].map(
+      (key, i) => ({
+        key,
+        id: 'imdb:tt0133093',
+        title: 'Versions',
+        streamUrl: '/video/' + key,
+        size: i ? 1080 : 4096,
+        cachedBytes: key === 'complete' ? 1080 : key === 'partial' ? 50 : 0,
+        local: key === 'complete',
+        seeders: 0,
+        sha256: String(i).repeat(64)
+      })
+    )
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#watch' })
+        await waitFor(`document.querySelector('#watchHero a')`, 'movie')
+        if (!regular) await evaluate(`$('watchSaved').click()`)
+        await evaluate(`document.querySelector('#watchHero a').click()`)
+        const ready = `tab === 'title' && document.querySelector('#detailBody [data-play]')`
+        await waitFor(ready, 'movie detail')
+        if (scenario === 'reload' || scenario === 'back') {
+          const before = await evaluate('performance.timeOrigin')
+          await send('Page.reload')
+          await waitFor(`performance.timeOrigin !== ${before} && ${ready}`, 'reloaded detail')
+          if (scenario === 'back') {
+            await evaluate('history.back()')
+            await waitFor(`tab === 'watch'`, 'Watch')
+            assert.equal(await evaluate(`$('watchSaved').getAttribute('aria-pressed')`), 'true')
+            await evaluate('history.forward()')
+            await waitFor(ready, 'forward to detail')
+          }
+        }
+        if (scenario === 'eviction') {
+          results[1].cachedBytes = 0
+          await evaluate('refresh()')
+          assert.equal(
+            await evaluate(`document.querySelectorAll('#detailBody [data-play]').length`),
+            0
+          )
+          assert.match(await evaluate(`$('detailBody').innerText`), /no longer saved here/i)
+          return
+        }
+        await waitFor('S.settings', 'settings available after navigation')
+        await evaluate('loadExternalConfig()')
+        assert.equal(await evaluate('extCfg.capabilities.ready'), true)
+        await evaluate(`document.querySelector('#detailBody [data-play]').click()`)
+        await waitFor('playerEntry', 'video selection')
+        assert.equal(
+          await evaluate('playerEntry.streamUrl'),
+          regular ? '/video/complete' : '/video/partial'
+        )
+      },
+      results[regular ? 1 : 0]
+    )
+  })
 }
 
 test('Saved here prefers a partly held version over the external resolver', async () => {

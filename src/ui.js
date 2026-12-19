@@ -2285,6 +2285,10 @@ function showTab () {
     if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
   } else savedListenDetail = false
   placeArg = place.arg
+  if (tab === 'watch') {
+    watchSaved = history.state?.savedWatch ?? watchSaved
+    if (history.state?.savedWatch == null) history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  }
   if (tab === 'title' && history.state?.savedWatch == null) {
     history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
   }
@@ -4623,8 +4627,11 @@ function renderWatchChannels (all) {
 }
 // Selection and queues use held rows. Leave the original tile intact for
 // availability, version counts and the partial-save badge.
+function savedWatchView () {
+  return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
+}
 function watchCandidates (t) {
-  return watchSaved ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
+  return savedWatchView() ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
 }
 function playWatchItem (t, i) {
   if (t.kind === 'show') return startShowQueue(watchCandidates(t), i, false)
@@ -4721,7 +4728,12 @@ function renderLibrary (force) {
   }
 }
 function showMore () { libShown += 60; renderLibrary() }
-$('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
+$('watchSaved').onclick = () => {
+  watchSaved = !watchSaved
+  history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  libShown = 60
+  renderLibrary(true)
+}
 
 // ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
@@ -7311,7 +7323,7 @@ function isSeriesEpisodeEntry (e) {
   return e.season != null && e.episode != null
 }
 function startClipQueue (e, startAt) {
-  const savedOnly = (tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch) && heldBytes(e) > 0
+  const savedOnly = savedWatchView()
   const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
@@ -7322,12 +7334,12 @@ function startClipQueue (e, startAt) {
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push({ kind: 'entry', entry: it.e, savedOnly, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
     if (nextItems.length >= 49) break
   }
   if (!nextItems.length) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [{ kind: 'entry', entry: e, savedOnly, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
@@ -8788,10 +8800,15 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at, fromQueue = false) {
+async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!e) return
   if (!fromQueue) primeAudioGesture()
-  if (e.local || heldBytes(e) > 0) return play(e, at, fromQueue)
+  if (savedOnly) {
+    const current = S.entries.find(x => x.key === e.key)
+    if (!current || !heldBytes(current)) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue)
+  }
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
@@ -8829,7 +8846,11 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const candidates = history.state?.savedWatch && heldHere(t) ? watchCandidates(t) : t
+  const candidates = watchCandidates(t)
+  if (!candidates.items.length) {
+    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+    return
+  }
   const up = nextUp(candidates)
   const e = up.i.e
   prewarmEntry(e)
@@ -10873,7 +10894,7 @@ async function playVideoQueueAt (idx, at = null) {
   updateVideoQueueControls()
   prewarmNextVideo()
   if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true)
+    await playOrCascade(q.entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
@@ -10931,6 +10952,7 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
   const ordered = deduped.map(i => ({
     kind: 'entry',
     entry: i.e,
+    savedOnly: savedWatchView(),
     title: t.title + ' · ' + epCode(i),
     sub: epWords(i),
     id: i.e.id

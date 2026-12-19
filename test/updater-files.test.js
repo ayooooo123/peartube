@@ -62,18 +62,18 @@ test(
     const caches = join(home, 'Library/Caches/PearTube')
     // As the app keeps them: the engine's stores, the app's other files and the user's, with
     // known bytes, beside the updater's own.
-    const seeded = {
-      'settings.json': [data, 'settings'],
-      'node/identity.json': [data, 'identity'],
-      'trackers/list.json': [data, 'trackers'],
-      'cast/devices.json': [data, 'cast'],
-      'pear-runtime/update.log': [data, 'earlier'],
-      'node/identity.json': [caches, 'cached identity'],
-      'node/db/CURRENT': [caches, 'engine store'],
-      'cast/state.json': [caches, 'cast state'],
-      'Movies/PearTube/clip.mp4': [home, 'clip']
-    }
-    for (const [path, [root, bytes]] of Object.entries(seeded)) {
+    const seeded = [
+      [data, 'settings.json', 'settings'],
+      [data, 'node/identity.json', 'identity'],
+      [data, 'trackers/list.json', 'trackers'],
+      [data, 'cast/devices.json', 'cast'],
+      [data, 'pear-runtime/update.log', 'earlier'],
+      [caches, 'node/identity.json', 'cached identity'],
+      [caches, 'node/db/CURRENT', 'engine store'],
+      [caches, 'cast/state.json', 'cast state'],
+      [home, 'Movies/PearTube/clip.mp4', 'clip']
+    ]
+    for (const [root, path, bytes] of seeded) {
       mkdirSync(dirname(join(root, path)), { recursive: true })
       writeFileSync(join(root, path), bytes)
     }

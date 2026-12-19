@@ -241,7 +241,11 @@ async function launchBrowser() {
   return { send, evaluate, waitFor, issues, close }
 }
 
-async function withLibrary(results, run, resolved = results[0], audio, entries, sources = []) {
+async function withLibrary(
+  results,
+  run,
+  { resolved = results[0], audio, entries, sources = [] } = {}
+) {
   const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
@@ -753,8 +757,7 @@ for (const action of [
         assert.equal(await evaluate('audioEl.src'), base + 'audio/' + expected)
         assert.equal(await evaluate('queue[queueIndex].key'), expected)
       },
-      results[0],
-      queueAudio
+      { audio: queueAudio }
     )
   })
 }
@@ -1040,9 +1043,7 @@ for (const action of [
           assert.equal(await evaluate('playerEntry.streamUrl'), '/video/last')
           assert.equal(externalPlays.length, 0)
         },
-        remote,
-        null,
-        (res) => intercept?.(res)
+        { resolved: remote, entries: (res) => intercept?.(res) }
       )
       return
     }
@@ -1179,9 +1180,7 @@ for (const action of [
           await evaluate('playNextQueuedVideo()')
           assert.equal(await evaluate('playerEntry.key'), 'middle')
         },
-        results[0],
-        null,
-        (res) => intercept?.(res)
+        { entries: (res) => intercept?.(res) }
       )
       return
     }
@@ -1217,7 +1216,7 @@ for (const action of [
                 : null
           )
         },
-        remote
+        { resolved: remote }
       )
       return
     }
@@ -1435,10 +1434,7 @@ for (const saved of [false, true]) {
         await waitFor('playerEntry', 'movie playback')
         assert.equal(await evaluate('playerEntry.streamUrl'), '/video/' + chosen)
       },
-      results[0],
-      null,
-      null,
-      sources
+      { sources }
     )
   })
 }
@@ -1500,7 +1496,7 @@ for (const scenario of ['regular', 'reload', 'back', 'eviction']) {
           regular ? '/video/complete' : '/video/partial'
         )
       },
-      results[regular ? 1 : 0]
+      { resolved: results[regular ? 1 : 0] }
     )
   })
 }

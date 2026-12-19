@@ -75,6 +75,30 @@
       "error": "Account shelf key requires a peer"
     },
     {
+      "input": " Like:  sig:a|b ",
+      "key": "like:sig:a|b"
+    },
+    {
+      "input": "like:",
+      "error": "Account like key requires an id"
+    },
+    {
+      "input": "LIKE:vid:AbC",
+      "key": "like:vid:AbC"
+    },
+    {
+      "input": " ARTIST: Daft Punk ",
+      "key": "artist:daft punk"
+    },
+    {
+      "input": " artist:Daft   PUNK",
+      "key": "artist:daft punk"
+    },
+    {
+      "input": "artist:",
+      "error": "Account artist key requires an id"
+    },
+    {
       "input": "DEVICE:0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
       "key": "device:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     },
@@ -132,19 +156,19 @@
     },
     {
       "input": "favorites:movies",
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
     },
     {
       "input": "Foo",
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
     },
     {
       "input": "sources:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
     },
     {
       "input": "watchx:1",
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
     },
     {
       "input": " music:state﻿",
@@ -156,7 +180,7 @@
     },
     {
       "input": "music:state",
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
     },
     {
       "input": "   ",
@@ -773,7 +797,54 @@
         "updatedAt": 1700000900
       },
       "now": 1700000000000,
-      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+      "error": "Unknown account key: use source:, watch:, discover:, access:, shelf:, like:, artist:, device:, art:, meta:, music:state, soulseek:config, prefs:network or external:config"
+    },
+    {
+      "key": "like:sig:daft punk|one more time",
+      "value": {
+        "title": "One More Time",
+        "artist": "Daft Punk",
+        "album": "Discovery",
+        "albumKey": "daft punk|discovery",
+        "entryKey": "e1",
+        "artUrl": "javascript:x",
+        "timestampMs": 1765000000
+      },
+      "now": 1765000000000,
+      "out": {
+        "key": "like:sig:daft punk|one more time",
+        "value": {
+          "id": "sig:daft punk|one more time",
+          "title": "One More Time",
+          "artist": "Daft Punk",
+          "album": "Discovery",
+          "albumKey": "daft punk|discovery",
+          "entryKey": "e1",
+          "artUrl": "",
+          "albumBrowseId": "",
+          "externalVideoId": "",
+          "likedAt": 1765000000000
+        }
+      }
+    },
+    {
+      "key": "artist:Daft Punk",
+      "value": {
+        "name": "Daft Punk",
+        "browseId": "UC123",
+        "favoritedAtMs": 1765000000000
+      },
+      "now": 1765000000000,
+      "out": {
+        "key": "artist:daft punk",
+        "value": {
+          "id": "daft punk",
+          "browseId": "UC123",
+          "name": "Daft Punk",
+          "artUrl": "",
+          "followedAt": 1765000000000
+        }
+      }
     }
   ],
   "tombstones": [

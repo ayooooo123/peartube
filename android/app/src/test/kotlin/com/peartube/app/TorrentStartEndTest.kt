@@ -3,6 +3,9 @@ package com.peartube.app
 import android.app.Application
 import android.os.Looper
 import android.view.Surface
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.mutableStateOf
@@ -66,13 +69,29 @@ class TorrentStartEndTest {
         }
     }
 
-    @Test fun minimizedVideoKeepsItsCutoutAcrossFirstPieceTimeoutUntilExit() {
+    @Test fun minimizedVideoKeepsItsCutoutAcrossFirstPieceTimeoutUntilExit() =
+        stationaryReopen(VideoDisplayMode.Mini)
+
+    @Test fun fullscreenVideoKeepsItsBoundsAcrossFirstPieceTimeoutUntilExit() =
+        stationaryReopen(VideoDisplayMode.Fullscreen)
+
+    private fun stationaryReopen(mode: VideoDisplayMode) {
         StreamPlayer.timeout = false
         StreamPlayer.opens = 0L
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
         val activity = controller.get()
         val model = AppModel(activity.application)
         val host = PlayerHost(activity)
+        fun surfaceRoot(): View? {
+            fun video(view: View): SurfaceView? = when (view) {
+                is SurfaceView -> view
+                is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { video(view.getChildAt(it)) }
+                else -> null
+            }
+            return video(activity.findViewById(android.R.id.content))?.parent as? View
+        }
+        fun bounds(root: View) = listOf(root.translationX, root.translationY, root.layoutParams.width, root.layoutParams.height)
+        val mini = mode == VideoDisplayMode.Mini
         val entry = Entry("t", "t", "Torrent", 100L, "", false, streamUrl = "http://127.0.0.1:8174/v1/external/stream/t", sourceKind = "external")
         val mounted = mutableStateOf(true)
         var provider: (() -> MiniCutoutRect?)? = null
@@ -80,14 +99,18 @@ class TorrentStartEndTest {
         try {
             model.activeExternalPlayback.value = ActiveExternalPlayback("t", "t", entry.title, provider = "bittorrent")
             model.activeVideo.value = ActiveVideo(entry)
-            model.videoMode.value = VideoDisplayMode.Mini
+            model.videoMode.value = mode
             activity.setContent {
-                if (mounted.value) VideoSessionHost(model, host, entry, mode = VideoDisplayMode.Mini, onMiniCutoutProviderChanged = publish)
+                if (mounted.value) VideoSessionHost(model, host, entry, mode = mode, onMiniCutoutProviderChanged = publish)
             }
             compose.waitForIdle()
             compose.waitUntil(10_000) { StreamPlayer.opens == 1L }
-            val initial = compose.runOnIdle { provider!! }
-            assertTrue(initial()!!.width > 0 && initial()!!.height > 0)
+            val original = compose.runOnIdle { surfaceRoot()!! }
+            val initialBounds = bounds(original)
+            assertEquals(View.VISIBLE, original.visibility)
+            assertEquals(mini, original.clipToOutline)
+            val initial = provider
+            if (mini) assertTrue(initial!!()!!.width > 0 && initial()!!.height > 0)
             StreamPlayer.timeout = true
             compose.mainClock.advanceTimeBy(600)
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -97,11 +120,19 @@ class TorrentStartEndTest {
             }
             compose.runOnIdle {
                 assertEquals("timeout reopens the stream", 2L, StreamPlayer.opens)
-                assertTrue("the mounted mini player still exposes its video region after reopening", provider === initial)
-                assertTrue(provider!!()!!.width > 0 && provider!!()!!.height > 0)
+                val replacement = surfaceRoot()!!
+                assertTrue("the old surface retired", replacement !== original)
+                assertEquals("stationary $mode surface is visible", View.VISIBLE, replacement.visibility)
+                assertEquals("same $mode bounds", initialBounds, bounds(replacement))
+                assertEquals("mini chrome matches mode", mini, replacement.clipToOutline)
+                assertTrue("the mounted player keeps its cutout provider", provider === initial)
+                if (mini) assertTrue(provider!!()!!.width > 0 && provider!!()!!.height > 0)
                 mounted.value = false
             }
-            compose.runOnIdle { assertEquals("exit removes the cutout", null, provider) }
+            compose.runOnIdle {
+                assertEquals("exit removes the cutout", null, provider)
+                assertEquals("exit removes native views", null, surfaceRoot())
+            }
         } finally {
             controller.pause().stop().destroy()
             shutDown(model)

@@ -281,7 +281,13 @@ fun VideoSessionHost(
         }
     }
 
-    DisposableEffect(playbackId, liveEntry.streamUrl, torrentReopens) {
+    // A stationary slot won't report bounds again. open() retires the old views and reuses
+    // their frame and mini mode; close() forgets both, so only close when the host leaves.
+    DisposableEffect(host) {
+        onDispose { host.close() }
+    }
+
+    DisposableEffect(host, playbackId, liveEntry.streamUrl, torrentReopens) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -352,7 +358,6 @@ fun VideoSessionHost(
             model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             val opened = handle
             handle = 0L
-            host.close()
             if (opened != 0L) NativePlayer.close(opened)
         }
     }

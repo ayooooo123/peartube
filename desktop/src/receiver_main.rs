@@ -882,11 +882,14 @@ impl TvReceiverApp {
         .detach();
     }
 
+    /// Opens a link. Links run one at a time in arrival order (`LINKS`), so the newest link always lands last.
     pub(crate) fn open_global_uri(&mut self, uri: String, window: &mut Window, cx: &mut Context<Self>) {
         self.play_busy = true;
         self.error = None;
         cx.notify();
+        let turn = peartube::worker::LINKS.join();
         cx.spawn_in(window, async move |this, cx| {
+            let _turn = turn.await;
             let res = match worker().await {
                 Ok(w) => w.open_uri(&uri).await,
                 Err(err) => Err(err),

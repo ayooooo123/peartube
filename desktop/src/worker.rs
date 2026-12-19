@@ -1830,6 +1830,40 @@ impl Launcher {
 
 static LAUNCHER: Launcher = Launcher::new();
 
+/// Handles opened links one at a time, in arrival order: each link's engine request and its result finish before the
+/// next link starts, so a slow earlier link can never land after (and override) a newer one. A queue, not "newest
+/// cancels older": dropping a future does not undo what the engine already did for that link (a watch it registered,
+/// an access key it added), so every link runs to completion and the newest one lands last.
+pub struct LinkQueue {
+    tail: Mutex<Option<futures_util::future::Shared<oneshot::Receiver<()>>>>,
+}
+
+/// A link's turn; dropping it (the link finished, failed or was abandoned) lets the next link start.
+pub struct LinkTurn {
+    _done: oneshot::Sender<()>,
+}
+
+impl LinkQueue {
+    pub const fn new() -> Self {
+        Self { tail: parking_lot::const_mutex(None) }
+    }
+
+    /// Takes the link's place in line now, so call it when the link arrives; resolves once every earlier link is done.
+    pub fn join(&self) -> impl Future<Output = LinkTurn> + use<> {
+        let (done, finished) = oneshot::channel();
+        let earlier = self.tail.lock().replace(futures_util::FutureExt::shared(finished));
+        async move {
+            if let Some(earlier) = earlier {
+                let _ = earlier.await;
+            }
+            LinkTurn { _done: done }
+        }
+    }
+}
+
+/// This app's link queue (each app is its own process).
+pub static LINKS: LinkQueue = LinkQueue::new();
+
 fn storage() -> &'static Storage {
     &STORAGE
 }
@@ -2280,11 +2314,12 @@ mod tests {
     }
 
     /// Every startup and link entry point gets the engine through `launch()` (the Mac app's `follow`, the receiver's
-    /// `run_worker_loop`) or `worker()` (links and everything else). With the move held open and the launch's start
-    /// RPC in flight, a fake engine that answers "Not started" like `worklet/worker.js` records the order: the start
-    /// comes first and every link runs after it, in arrival order.
+    /// `run_worker_loop`) or, for links, a `LINKS` turn taken on arrival and then `worker()`. A fake async engine
+    /// answers "Not started" before its start like `worklet/worker.js`, and each call waits until the row releases it,
+    /// so a row can make an earlier link slow and a later one fast. Asserts that the start comes first, links finish
+    /// in arrival order, and the newest link is what the app shows.
     #[test]
-    fn launch_links_run_after_the_engine_starts() {
+    fn launch_links_run_after_the_engine_starts_and_the_newest_lands_last() {
         use futures_util::task::LocalSpawnExt;
         use std::{
             cell::{Cell, RefCell},
@@ -2296,83 +2331,119 @@ mod tests {
             Follow,
             /// The receiver: `run_worker_loop` takes the launch turn, starts the node, then the receiver.
             ReceiverBoot,
-            /// A launch link: `open_uri_or_key` / `open_global_uri` awaits `worker()`, then opens it.
+            /// A link: `open_uri_or_key` / `open_global_uri` joins `LINKS`, awaits `worker()`, then opens it.
             Link(&'static str),
         }
         #[derive(Default)]
         struct Engine {
             started: Cell<bool>,
             log: RefCell<Vec<String>>,
+            shown: Cell<Option<&'static str>>,
+            delays: RefCell<HashMap<String, Rc<Gate>>>,
         }
         impl Engine {
-            async fn start(&self, rpc: futures_channel::oneshot::Receiver<bool>) {
-                let ok = rpc.await.unwrap_or(false);
+            /// The delay of one call: it returns once the row releases it.
+            fn delay(&self, call: &str) -> Rc<Gate> {
+                self.delays.borrow_mut().entry(call.to_string()).or_insert_with(|| Rc::new(Gate::new())).clone()
+            }
+            async fn start(&self, ok: bool) {
+                self.delay("start").opened().await;
                 self.started.set(ok);
                 self.log.borrow_mut().push(if ok { "start" } else { "start failed" }.to_string());
             }
-            fn open_uri(&self, link: &str) {
-                let line =
-                    if self.started.get() { format!("open {link}") } else { format!("open {link}: Not started") };
-                self.log.borrow_mut().push(line);
+            async fn open_uri(&self, link: &'static str) {
+                self.delay(&format!("open {link}")).opened().await;
+                if self.started.get() {
+                    self.log.borrow_mut().push(format!("open {link}"));
+                    self.shown.set(Some(link));
+                } else {
+                    self.log.borrow_mut().push(format!("open {link}: Not started"));
+                }
             }
         }
         use Caller::*;
-        let cases: [(&str, &[Caller], bool, &[&str]); 6] = [
-            ("Mac: link before startup", &[Link("watch"), Follow], true, &["start", "open watch"]),
-            ("Mac: link after startup", &[Follow, Link("watch")], true, &["start", "open watch"]),
-            ("Mac: two links keep their order", &[Follow, Link("watch"), Link("access")], true, &[
-                "start",
-                "open watch",
-                "open access",
-            ]),
-            ("receiver: pairing link before boot", &[Link("pair"), ReceiverBoot], true, &[
+        type Row = (&'static str, &'static [Caller], bool, &'static [&'static str], &'static [&'static str], Option<&'static str>);
+        let cases: [Row; 9] = [
+            ("Mac: link before startup", &[Link("A"), Follow], true, &["start", "open A"], &["start", "open A"], Some("A")),
+            ("Mac: link after startup", &[Follow, Link("A")], true, &["start", "open A"], &["start", "open A"], Some("A")),
+            ("Mac: two links keep their order", &[Follow, Link("A"), Link("B")], true, &["start", "open A", "open B"], &[
+                "start", "open A", "open B",
+            ], Some("B")),
+            ("receiver: pairing link before boot", &[Link("A"), ReceiverBoot], true, &["start", "open A"], &[
                 "start",
                 "receiver_start",
-                "open pair",
-            ]),
-            ("receiver: link after boot", &[ReceiverBoot, Link("pair")], true, &["start", "receiver_start", "open pair"]),
-            ("Mac: a failed start still lets the link through", &[Follow, Link("watch")], false, &[
+                "open A",
+            ], Some("A")),
+            ("receiver: link after boot", &[ReceiverBoot, Link("A")], true, &["start", "open A"], &[
+                "start",
+                "receiver_start",
+                "open A",
+            ], Some("A")),
+            ("Mac: a failed start still lets the link through", &[Follow, Link("A")], false, &["start", "open A"], &[
                 "start failed",
-                "open watch: Not started",
-            ]),
+                "open A: Not started",
+            ], None),
+            ("Mac: link A slow, link B fast", &[Follow, Link("A"), Link("B")], true, &["start", "open B", "open A"], &[
+                "start", "open A", "open B",
+            ], Some("B")),
+            ("Mac: A slow, B fast, both before startup", &[Link("A"), Link("B"), Follow], true, &[
+                "start", "open B", "open A",
+            ], &["start", "open A", "open B"], Some("B")),
+            ("receiver: link A slow, link B fast", &[ReceiverBoot, Link("A"), Link("B")], true, &[
+                "start", "open B", "open A",
+            ], &["start", "receiver_start", "open A", "open B"], Some("B")),
         ];
-        for (name, callers, start_ok, expected) in cases {
+        let mut failures = Vec::new();
+        for (name, callers, start_ok, releases, expected, shown) in cases {
             let launcher = Rc::new(Launcher::new());
+            let links = LinkQueue::new();
             let engine = Rc::new(Engine::default());
-            let (rpc_tx, rpc_rx) = futures_channel::oneshot::channel();
-            let rpc = Rc::new(RefCell::new(Some(rpc_rx)));
             let mut pool = futures_executor::LocalPool::new();
             let spawner = pool.spawner();
             for caller in callers.iter().copied() {
-                let (launcher, engine, rpc) = (launcher.clone(), engine.clone(), rpc.clone());
-                let task = async move {
-                    match caller {
-                        Follow | ReceiverBoot => {
-                            let turn = launcher.launch().await;
-                            let Some(rpc) = rpc.borrow_mut().take() else { return };
-                            engine.start(rpc).await;
-                            if let ReceiverBoot = caller {
-                                engine.log.borrow_mut().push("receiver_start".to_string());
-                            }
-                            drop(turn);
+                let (launcher, engine) = (launcher.clone(), engine.clone());
+                let spawned = match caller {
+                    Follow | ReceiverBoot => spawner.spawn_local(async move {
+                        let turn = launcher.launch().await;
+                        engine.start(start_ok).await;
+                        if let ReceiverBoot = caller {
+                            engine.log.borrow_mut().push("receiver_start".to_string());
                         }
-                        Link(link) => {
+                        drop(turn);
+                    }),
+                    Link(link) => {
+                        let turn = links.join();
+                        spawner.spawn_local(async move {
+                            let _turn = turn.await;
                             launcher.ready().await;
-                            engine.open_uri(link);
-                        }
+                            engine.open_uri(link).await;
+                        })
                     }
                 };
-                assert!(spawner.spawn_local(task).is_ok(), "{name}: spawn");
+                assert!(spawned.is_ok(), "{name}: spawn");
             }
             pool.run_until_stalled();
-            assert_eq!(*engine.log.borrow(), Vec::<String>::new(), "{name}: nothing runs while the move is held");
+            if !engine.log.borrow().is_empty() {
+                failures.push(format!("{name}: ran while the move was held: {:?}", engine.log.borrow()));
+            }
             launcher.moved.open();
             pool.run_until_stalled();
-            assert_eq!(*engine.log.borrow(), Vec::<String>::new(), "{name}: no link runs while the start is in flight");
-            assert!(rpc_tx.send(start_ok).is_ok(), "{name}: the launch is waiting on its start");
-            pool.run_until_stalled();
-            assert_eq!(*engine.log.borrow(), expected.to_vec(), "{name}: the start comes first, then every link");
+            if !engine.log.borrow().is_empty() {
+                failures.push(format!("{name}: ran before the start returned: {:?}", engine.log.borrow()));
+            }
+            for call in releases {
+                engine.delay(call).open();
+                pool.run_until_stalled();
+            }
+            if *engine.log.borrow() != expected.to_vec() || engine.shown.get() != shown {
+                failures.push(format!(
+                    "{name}: finished {:?} showing {:?}, want {expected:?} showing {shown:?}",
+                    engine.log.borrow(),
+                    engine.shown.get()
+                ));
+            }
         }
+        assert_eq!(failures, Vec::<String>::new(), "the start comes first, links finish in order, the newest shows");
     }
 
     #[test]

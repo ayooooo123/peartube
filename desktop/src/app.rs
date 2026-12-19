@@ -3519,27 +3519,28 @@ impl PearTube {
         needs_start
     }
 
+    /// Opens a link. Links run one at a time in arrival order (`LINKS`), so the newest link always lands last.
     pub fn open_uri_or_key(&mut self, raw: String, cx: &mut Context<Self>) {
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
-        if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
-            self.start_pair_join_with_code(trimmed, cx);
-            return;
-        }
-        if let Some(target) = unwrap_peartube_add(&trimmed) {
-            self.pending_add_url = Some(target);
-            cx.notify();
-            return;
-        }
-        if is_web_url(&trimmed) {
-            self.pending_add_url = Some(trimmed);
-            cx.notify();
-            return;
-        }
+        let turn = peartube::worker::LINKS.join();
         let pending_cast = self.cast_modal.as_ref().and_then(|f| f.pending_entry.clone());
         cx.spawn(async move |this, cx| {
+            let _turn = turn.await;
+            if trimmed.to_ascii_lowercase().starts_with("peartube://pair/") {
+                let _ = this.update(cx, |this, cx| this.start_pair_join_with_code(trimmed, cx));
+                return;
+            }
+            if let Some(target) = unwrap_peartube_add(&trimmed).or_else(|| is_web_url(&trimmed).then_some(trimmed.clone()))
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending_add_url = Some(target);
+                    cx.notify();
+                });
+                return;
+            }
             let Ok(w) = worker().await else { return };
             match w.open_uri(&trimmed).await {
                 Ok(res) => {

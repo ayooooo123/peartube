@@ -1,10 +1,12 @@
 package com.peartube.app
 
 import java.io.File
+import java.lang.reflect.Method
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,6 +15,53 @@ import org.junit.Test
  * device E2E tests (unifying stream + local FLAC identities and preferring local copies on play).
  */
 class LikedSongsStoreTest {
+    /**
+     * The Account Sync library API, loaded by name: CI proof runs this file against the base revision too,
+     * where it is missing, and only an assertion failure there proves the regression.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private object Library {
+        private fun type(name: String): Class<*> {
+            val type = runCatching { Class.forName("com.peartube.app.$name") }.getOrNull()
+            assertNotNull("Account Sync merges Liked Songs and followed artists per item ($name)", type)
+            return type!!
+        }
+
+        private fun method(type: Class<*>, name: String, vararg params: Class<*>): Method {
+            val method = runCatching { type.getMethod(name, *params) }.getOrNull()
+            assertNotNull("Account Sync merges Liked Songs and followed artists per item (${type.simpleName}.$name)", method)
+            return method!!
+        }
+
+        private fun reducer(name: String, current: List<*>, plan: Any): List<*> {
+            val reducer = type("LibrarySyncReducer")
+            return method(reducer, name, List::class.java, type("AccountLibrarySetPlan"))
+                .invoke(reducer.getField("INSTANCE").get(null), current, plan) as List<*>
+        }
+
+        fun likeJson(song: SavedSongRecord): JSONObject =
+            method(SavedSongRecord::class.java, "toLikeAccountJson").invoke(song) as JSONObject
+
+        fun artistJson(artist: FavoriteArtistRecord): JSONObject =
+            method(FavoriteArtistRecord::class.java, "toAccountJson").invoke(artist) as JSONObject
+
+        fun accountId(artist: FavoriteArtistRecord): String =
+            method(FavoriteArtistRecord::class.java, "getAccountId").invoke(artist) as String
+
+        fun likedPlan(plan: AccountMergePlan): Any = method(AccountMergePlan::class.java, "getLikedSongs").invoke(plan)
+
+        fun setPlan(put: List<JSONObject>, remove: List<String>): Any =
+            type("AccountLibrarySetPlan").getConstructor(List::class.java, List::class.java, List::class.java)
+                .newInstance(put, remove, emptyList<String>())
+
+        fun upload(plan: Any): List<String> = method(plan.javaClass, "getUpload").invoke(plan) as List<String>
+
+        fun applyLiked(current: List<SavedSongRecord>, plan: Any): List<SavedSongRecord> =
+            reducer("applyLiked", current, plan) as List<SavedSongRecord>
+
+        fun applyArtists(current: List<FavoriteArtistRecord>, plan: Any): List<FavoriteArtistRecord> =
+            reducer("applyArtists", current, plan) as List<FavoriteArtistRecord>
+    }
 
     @Test
     fun canonicalSongIdUnifiesLibraryAndExternalCopies() {
@@ -114,20 +163,20 @@ class LikedSongsStoreTest {
         val planJson = JSONObject()
             .put("likedSongs", JSONObject()
                 .put("put", JSONArray()
-                    .put(fromPhone.toLikeAccountJson())
-                    .put(held.copy(album = "Lift", timestampMs = 200L).toLikeAccountJson()))
+                    .put(Library.likeJson(fromPhone))
+                    .put(Library.likeJson(held.copy(album = "Lift", timestampMs = 200L))))
                 .put("remove", JSONArray().put(unliked.id))
                 .put("upload", JSONArray().put("sig:delete|local")))
-        val plan = AccountMergePlan.from(planJson)
+        val plan = Library.likedPlan(AccountMergePlan.from(planJson))
 
-        val next = LibrarySyncReducer.applyLiked(listOf(held, unliked), plan.likedSongs)
+        val next = Library.applyLiked(listOf(held, unliked), plan)
 
         assertEquals(listOf(fromPhone.id, held.id), next.map { it.id })
         assertEquals("Lift", next[0].album)
         assertEquals(300L, next[0].timestampMs)
         assertEquals(7, next[1].hue)
         assertEquals("Lift", next[1].album)
-        assertEquals(listOf("sig:delete|local"), plan.likedSongs.upload)
+        assertEquals(listOf("sig:delete|local"), Library.upload(plan))
     }
 
     @Test
@@ -135,13 +184,13 @@ class LikedSongsStoreTest {
         val song = SavedSongRecord(id = "sig:delete|payback", title = "Payback", artist = "Delete")
         val nameOnly = FavoriteArtistRecord(browseId = "", name = "Délete", favoritedAtMs = 10L, songs = listOf(song))
         val withBrowseId = nameOnly.copy(browseId = "UCA2FXEWJelEn11VtIVlpnJA")
-        assertEquals(nameOnly.accountId, withBrowseId.accountId)
+        assertEquals(Library.accountId(nameOnly), Library.accountId(withBrowseId))
 
         val followedElsewhere = FavoriteArtistRecord(browseId = "UCA2FXEWJelEn11VtIVlpnJA", name = "Delete", favoritedAtMs = 50L)
         val other = FavoriteArtistRecord(browseId = "UCother", name = "Other", favoritedAtMs = 20L)
-        val plan = AccountLibrarySetPlan(put = listOf(followedElsewhere.toAccountJson()), remove = listOf(other.accountId))
+        val plan = Library.setPlan(listOf(Library.artistJson(followedElsewhere)), listOf(Library.accountId(other)))
 
-        val next = LibrarySyncReducer.applyArtists(listOf(nameOnly, other), plan)
+        val next = Library.applyArtists(listOf(nameOnly, other), plan)
 
         assertEquals(1, next.size)
         assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
@@ -153,7 +202,8 @@ class LikedSongsStoreTest {
     private fun songIdVectors(): JSONObject {
         var dir: File? = File(System.getProperty("user.dir")).absoluteFile
         while (dir != null && !File(dir, "spec/song-id-vectors.json").isFile) dir = dir.parentFile
-        return JSONObject(File(dir ?: error("spec/song-id-vectors.json not found"), "spec/song-id-vectors.json").readText())
+        assertNotNull("spec/song-id-vectors.json holds the cases every client reads", dir)
+        return JSONObject(File(dir!!, "spec/song-id-vectors.json").readText())
     }
 
     @Test

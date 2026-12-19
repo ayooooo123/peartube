@@ -9,7 +9,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -21,7 +29,10 @@ const sha256 = (text) => createHash('sha256').update(text).digest('hex')
 test('the page renders from only the paths that the Rust relay image copies', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-page-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  for (const path of COPIED) cpSync(join(ROOT, path), join(dir, path), { recursive: true })
+  for (const path of COPIED) {
+    assert.ok(existsSync(join(ROOT, path)), `${path}, which the relay image copies, exists`)
+    cpSync(join(ROOT, path), join(dir, path), { recursive: true })
+  }
 
   const alone = (await import(pathToFileURL(join(dir, 'src/ui.js')).href)).page
   const whole = (await import('../src/ui.js')).page

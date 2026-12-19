@@ -3,6 +3,7 @@ package com.peartube.app.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.util.AtomicFile
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -97,6 +98,13 @@ class RoomsCaptureTest {
     }
 
     private fun newModel(): AppModel = AppModel(activity.application).also { models += it }
+
+    /** Closes every open model, as an app restart does, so none of them writes the saved room afterwards. */
+    private fun restart(): AppModel {
+        models.forEach(::release)
+        models.clear()
+        return newModel()
+    }
 
     private fun show(music: MusicState? = null, setUp: (AppModel) -> Unit = {}) {
         NavbarLabState.style = NavbarStyle.OpticalLoupe
@@ -219,20 +227,24 @@ class RoomsCaptureTest {
         newActivity()
         val prefs = File(activity.filesDir, "ui-prefs.json")
         prefs.writeText(JSONObject().put("room", "Listen").toString())
-        assertEquals("a saved Listen room opens Music", "Music", newModel().currentRoom.value.name)
+        assertEquals("a saved Listen room opens Music", "Music", restart().currentRoom.value.name)
+        models.forEach(::release)
+        models.clear()
         prefs.writeText(JSONObject().put("room", "Discover").toString())
-        assertEquals("a saved Discover room opens Watch", "Watch", newModel().currentRoom.value.name)
+        assertEquals("a saved Discover room opens Watch", "Watch", restart().currentRoom.value.name)
 
         val creators = Room.entries.firstOrNull { it.name == "Creators" }
         assertNotNull("there is a Creators room", creators)
-        newModel().selectRoom(creators!!)
+        restart().selectRoom(creators!!)
+        // The room is saved off the main thread; read it as the next start does, through the same atomic file.
+        fun saved() = runCatching { JSONObject(String(AtomicFile(prefs).readFully())).optString("room") }.getOrNull()
         val deadline = System.nanoTime() + 5_000_000_000L
-        while (!prefs.readText().contains("\"Creators\"") && System.nanoTime() < deadline) Thread.sleep(20)
-        assertEquals("the room survives a restart", "Creators", newModel().currentRoom.value.name)
+        while (saved() != "Creators" && System.nanoTime() < deadline) Thread.sleep(20)
+        assertEquals("the room survives a restart", "Creators", restart().currentRoom.value.name)
     }
 
     @Test fun theFixtureHoldsOnlyMeasuredValuesWithNoPrivateDetails() {
-        val text = javaClass.classLoader!!.getResource(FIXTURE)!!.readText()
+        val text = fixtureText()
         for (private in listOf(Regex("""\b\d{1,3}(\.\d{1,3}){3}\b"""), Regex("/Users/|/home/"), Regex("""\b[0-9a-f]{32,}\b"""))) {
             assertTrue("the fixture holds no address, home path or key ($private)", !private.containsMatchIn(text))
         }
@@ -270,6 +282,12 @@ class RoomsCaptureTest {
         }
     }
 
+    private fun fixtureText(): String {
+        val resource = javaClass.classLoader?.getResource(FIXTURE)
+        assertNotNull("$FIXTURE is on the test classpath", resource)
+        return resource!!.readText()
+    }
+
     private class FixtureEntry(val kind: String, val values: Map<String, JSONObject>) {
         fun has(name: String) = values[name]?.isNull("value") == false
         fun text(name: String): String = values.getValue(name).getString("value")
@@ -277,7 +295,7 @@ class RoomsCaptureTest {
     }
 
     private val fixture: List<FixtureEntry> by lazy {
-        val entries = JSONObject(javaClass.classLoader!!.getResource(FIXTURE)!!.readText()).getJSONArray("entries")
+        val entries = JSONObject(fixtureText()).getJSONArray("entries")
         List(entries.length()) { i ->
             val entry = entries.getJSONObject(i)
             FixtureEntry(

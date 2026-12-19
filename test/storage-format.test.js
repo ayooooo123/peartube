@@ -20,6 +20,7 @@ import b4a from 'b4a'
 import { createExternalStore } from '../src/external/store.js'
 import { createIdentity } from '../src/node/identity.js'
 import { createNode } from '../src/index.js'
+import { rebuildView } from '../src/rebuild-view.js'
 import { decryptVaultPayload } from '../src/vault.js'
 
 // Shared with peartube-native, whose Rust engine opens the same cases (fixtures/storage-format-reference.json).
@@ -152,6 +153,28 @@ test('a node refuses a folder a newer engine wrote before it opens a store there
   assert.equal(opened.code, 'STORAGE_FORMAT_TOO_NEW')
   assert.deepEqual(snapshot(dir), before)
 })
+
+for (const [marker, code] of [
+  ['{"format":2}', 'STORAGE_FORMAT_TOO_NEW'],
+  ['{', 'STORAGE_FORMAT_UNREADABLE']
+]) {
+  for (const [mode, options] of [
+    ['check', { check: true }],
+    ['rebuild', {}],
+    ['rollback', { rollback: true }]
+  ]) {
+    test(`offline ${mode} leaves the whole store untouched on ${code}`, async (t) => {
+      const storage = folder(t, {})
+      const node = await createNode({ storage, bootstrap: [], worklet: true, streamServer: false })
+      await node.close()
+      writeFileSync(join(storage, 'storage-format.json'), marker)
+      const before = snapshot(storage)
+      const error = await rebuildView({ storage, ...options }).catch((err) => err)
+      assert.equal(error.code, code)
+      assert.deepEqual(snapshot(storage), before)
+    })
+  }
+}
 
 for (const row of table.providers) {
   test(`provider recovery into cast: ${row.name}`, (t) => {

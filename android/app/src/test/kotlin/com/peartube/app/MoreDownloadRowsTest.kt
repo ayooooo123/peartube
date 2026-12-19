@@ -42,6 +42,18 @@ class MoreDownloadRowsTest {
         )
     }
 
+    /** A BitTorrent save the relay is still finding peers for shows how long it has waited, with or without a bar. */
+    @Test fun aSaveFindingPeersShowsHowLongItWaited() {
+        assertNotNull("the More sheet lists downloads", rowsOf)
+        fun detail(total: Long, note: String): Any? {
+            val job = AcquireJob(jobId = "t", title = "Torrent", status = "running", phase = "finding-peers", note = note, total = total)
+            val row = (rowsOf!!.invoke(null, listOf(job), emptyMap<String, DownloadProgress>(), emptyList<PinnedItem>(), { _: String -> null }, 4) as List<*>).single()
+            return row!!.javaClass.getMethod("getDetail").invoke(row)
+        }
+        assertEquals("with a size", "Finding BitTorrent peers · waited 1m 05s", detail(276_134_947L, "Finding BitTorrent peers · waited 1m 05s"))
+        assertEquals("before the size", "Finding BitTorrent peers · waited 12s", detail(0L, "Finding BitTorrent peers · waited 12s"))
+    }
+
     @Test fun theSheetShowsAtMostTheLimitAndDropsFinishedOnesFirst() {
         assertEquals(
             listOf("Job under way | 0.4", "Saved to Downloads | 0.25", "Copy being kept | 0.5", "Kept copy | On this phone"),

@@ -5,7 +5,7 @@ import b4a from 'b4a'
 import { downloadPage } from './identify.js'
 import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
-import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
+import { createResumableHttp, endsJob, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
 import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
@@ -51,7 +51,9 @@ export function createAcquirer(
     // Loopback and private source hosts (src/ssrf.js); link-local is refused either way.
     allowPrivateUrls = privateUrlsAllowed(),
     // Optional in-process handler for `http://peartube.internal/external/stream/<token>`.
-    openInternalStream = null
+    openInternalStream = null,
+    // A BitTorrent source that sends nothing for this long fails the attempt with that reason (default 10 min).
+    peerWaitTimeout
   } = {}
 ) {
   const workRoot = dirname(file)
@@ -100,13 +102,14 @@ export function createAcquirer(
     }
   }
 
-  const { openSource, readResumable } = createResumableHttp({
+  const { openSource, readResumable, peerMeters } = createResumableHttp({
     stallTimeout,
     retryDelay,
     maxReconnects,
     allowPrivateUrls,
     openInternalStream,
-    isClosed: () => closed
+    isClosed: () => closed,
+    peerWaitTimeout
   })
 
   function releaseKeptCopy(hex) {
@@ -254,7 +257,9 @@ export function createAcquirer(
                         : {})
                     }
                   : baseHeaders
+              peerMeters.track(job, job.source.url)
               const first = await openSource(job.source.url, resumeHeaders, controller)
+              peerMeters.track(job, job.source.url, first)
               if (start > 0) {
                 const m = String(first.headers['content-range'] || '').match(/^bytes\s+(\d+)-/i)
                 // The bytes on disk only belong to this film if the source still serves the same file from that offset;
@@ -326,8 +331,8 @@ export function createAcquirer(
       }
       if (!closed && job.status === 'failed') {
         job.attempts = (job.attempts || 0) + 1
-        // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
-        if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
+        // Dead-letter refused sources and expired peer waits once instead of choking concurrency slots forever.
+        if (endsJob(err) || job.attempts >= maxAttempts) job.source = null
       }
       const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
       const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }
@@ -354,6 +359,7 @@ export function createAcquirer(
       }
     } finally {
       running.delete(job)
+      peerMeters.delete(job)
       safeSave('finish')
       if (!node.closing && !closed) next()
     }
@@ -539,9 +545,9 @@ export function createAcquirer(
     kick,
     get: (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
-      return job ? publicJob(job) : null
+      return job ? peerMeters.view(job, publicJob(job)) : null
     },
-    list: () => jobs.map(publicJob),
+    list: () => jobs.map((job) => peerMeters.view(job, publicJob(job))),
     setConcurrency(n) {
       concurrency = n
       next()

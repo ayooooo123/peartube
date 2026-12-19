@@ -271,9 +271,10 @@ internal fun CompactCinemaIcon(
     tint: Color = Dim,
     size: Dp = 36.dp,
     iconSize: Dp = 20.dp,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, modifier = Modifier.size(size)) {
+    IconButton(onClick = onClick, modifier = modifier.size(size)) {
         Icon(icon, description, tint = tint, modifier = Modifier.size(iconSize))
     }
 }

@@ -221,14 +221,16 @@ internal fun applyCloseVideoTransition(
 
 /**
  * Shows the compact in-app Background Audio bar whenever a video is actively playing in
- * [VideoDisplayMode.BackgroundAudio] outside system PiP and vault lock.
+ * [VideoDisplayMode.BackgroundAudio] outside system PiP and vault lock, unless the rooms' nav bar
+ * already plays it ([inNavBar]).
  */
 internal fun shouldShowBackgroundAudioBar(
     hasActiveVideo: Boolean,
     mode: VideoDisplayMode,
     inSystemPip: Boolean = false,
     vaultLocked: Boolean = false,
-): Boolean = hasActiveVideo && mode == VideoDisplayMode.BackgroundAudio && !inSystemPip && !vaultLocked
+    inNavBar: Boolean = false,
+): Boolean = hasActiveVideo && mode == VideoDisplayMode.BackgroundAudio && !inSystemPip && !vaultLocked && !inNavBar
 
 /** Preserves non-fullscreen display modes (BackgroundAudio, Mini, Pip) during automatic queue advance. */
 internal fun shouldPreserveVideoModeOnQueueAdvance(currentMode: VideoDisplayMode): Boolean =

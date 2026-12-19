@@ -841,6 +841,13 @@ for (const action of [
   'detail global',
   'detail library fresh',
   'detail global fresh',
+  'detail library versions',
+  'detail global versions',
+  'detail library versions automatic',
+  'detail global versions automatic',
+  'detail library versions unrestricted',
+  'detail global versions unrestricted',
+  'detail normal versions',
   'detail library locked',
   'detail global locked',
   'detail global private',
@@ -889,23 +896,44 @@ for (const action of [
         locked: action.endsWith('locked'),
         private: action.endsWith('private')
       }
+      const versions = action.includes('versions')
+      const saved = !action.endsWith('unrestricted')
+      const normal = action === 'detail normal versions'
+      if (versions)
+        results.push({
+          ...results[1],
+          key: 'large',
+          size: 4096,
+          sha256: 'e'.repeat(64),
+          cachedBytes: 0,
+          streamUrl: '/video/large'
+        })
       results.push(version)
       const global = action.includes('global')
-      const fresh = action.endsWith('fresh')
+      const fresh = action.endsWith('fresh') || versions
       await withLibrary(
         results,
         async ({ send, evaluate, waitFor }, base, externalPlays) => {
           await send('Page.navigate', { url: base + '#watch' })
           await waitFor(`document.querySelector('#watchHero .primary')`, 'watch hero')
-          await evaluate(`$('watchSaved').click()`)
-          if (!fresh) {
+          if (saved) await evaluate(`$('watchSaved').click()`)
+          if (!fresh || normal) {
             await evaluate(`document.querySelector('#watchHero .primary').click()`)
             await waitFor(`playerEntry?.key === 'first'`, 'initial show')
+            if (normal) {
+              await evaluate('playNextQueuedVideo()')
+              assert.equal(await evaluate('playerEntry.streamUrl'), '/video/middle')
+              assert.equal(externalPlays.length, 0)
+              return
+            }
             await evaluate(`$('pMiniBtn').click()`)
           }
           await evaluate(`document.querySelector('#watchHero a').click()`)
           const sources = `[...document.querySelectorAll('#detailBody button')].find(b=>b.textContent==='Sources')`
-          await waitFor(`savedWatchView() && tab === 'title' && ${sources}`, 'saved detail')
+          await waitFor(
+            `savedWatchView() === ${saved} && tab === 'title' && ${sources}`,
+            'series detail'
+          )
           await evaluate(`(${sources}).click()`)
           await waitFor(
             `document.querySelectorAll('#extSourcesList .primary').length === 2`,
@@ -924,6 +952,20 @@ for (const action of [
             denied ? '/video/first' : '/video/version'
           )
           assert.equal(await evaluate('videoQueueIdx'), 0)
+          if (versions) {
+            if (action.endsWith('automatic')) {
+              await evaluate(`player.ended=true; startVideoAutoAdvance(player,'Middle')`)
+              await waitFor('videoQueueIdx !== 0', 'automatic version selection')
+            } else await evaluate('playNextQueuedVideo()')
+            assert.equal(await evaluate('videoQueueIdx'), 1)
+            assert.equal(await evaluate('videoQueue[1].entry.key'), saved ? 'middle' : 'large')
+            assert.equal(await evaluate('videoQueue[1].savedOnly'), saved)
+            if (saved) {
+              assert.equal(await evaluate('playerEntry.streamUrl'), '/video/middle')
+              assert.equal(externalPlays.length, 0)
+            }
+            return
+          }
           assert.deepEqual(
             await evaluate('videoQueue.slice(1).map(q=>[q.entry.key,q.savedOnly])'),
             [

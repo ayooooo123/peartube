@@ -4631,8 +4631,10 @@ function renderWatchChannels (all) {
 function savedWatchView () {
   return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
 }
-function watchCandidates (t) {
-  return savedWatchView() ? { ...t, items: t.items.filter(i => rowHeldBytes(i) > 0) } : t
+function watchCandidates (t, selected = null) {
+  // Keep the explicit Sources choice, but filter every other version before
+  // the show queue chooses one file per episode.
+  return savedWatchView() ? { ...t, items: t.items.filter(i => i === selected || rowHeldBytes(i) > 0) } : t
 }
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
@@ -5180,7 +5182,7 @@ function playRelayEntry (entry) {
   }
   const show = findShowTileForEntry(chosen)
   const item = show?.items.find(i => i.e.key === chosen.key)
-  if (item) return startShowQueue(show, item, false, 0, true)
+  if (item) return startShowQueue(watchCandidates(show, item), item, false, 0, true)
   // An explicit relay result need not belong to the local series yet.
   clearVideoQueue()
   openPlayer(chosen, 0)

@@ -3185,11 +3185,17 @@ function clearLikeBackup (id) {
 }
 // A failed write must supersede the old local edit, but never a later edit from another tab.
 function persistLikeEdit (id, w, base) {
+  const marker = pendingLikeKey(w.version)
   try {
+    // Reserve the confirmation before publishing the edit. A full store can
+    // still remove this exact version, even if a newer edit has replaced it.
+    localStorage.setItem(marker, '1')
     localStorage.setItem(editPrefix() + id, JSON.stringify(w))
+    if (base?.startsWith('p:')) localStorage.removeItem(pendingLikeKey(base))
     clearLikeBackup(id)
     return true
   } catch (err) {
+    try { localStorage.removeItem(marker) } catch (err) { /* storage disabled */ }
     if (unsavedLikes.get(id)?.w === w) return false
     const backup = { base, w }
     unsavedLikes.set(id, backup)
@@ -3217,8 +3223,7 @@ function confirmLikeBackup (id, base, remote) {
     try { sessionStorage.removeItem(key) } catch (err) { /* storage disabled */ }
   }
 }
-// One atomic localStorage write per song. Acknowledgements live separately: an
-// old tab must never remove or overwrite another tab's more recent edit.
+const pendingLikeKey = version => 'peartube.likePending.v1:' + likedChannel + ':' + version
 const editPrefix = () => 'peartube.likeEdit.v2:' + likedChannel + ':'
 const ackKey = id => 'peartube.likeAck.v2:' + likedChannel + ':' + id
 function readLikeEdit (id) {
@@ -3243,16 +3248,16 @@ function readLikeEdit (id) {
   }
   if (!w) return
   const ack = JSON.parse(localStorage.getItem(ackKey(id)) || 'null')
-  const confirmed = ack?.version === w.version
+  const confirmed = w.version.startsWith('p:')
+    ? !localStorage.getItem(pendingLikeKey(w.version))
+    : ack?.version === w.version
   if (likeVersions.get(id) !== w.version) {
     likedMergeEdits?.add(id)
     likeVersions.set(id, w.version)
   }
-  // An older request finishing last on an HTTP origin without Web Locks
-  // invalidates confirmation of the current edit. Resend that edit, not the old one.
   if (confirmed) likeWrites.delete(id)
   else if (likeWrites.get(id)?.version !== w.version) likeWrites.set(id, w)
-  const value = confirmed && 'remote' in ack ? ack.remote : w.value
+  const value = confirmed && ack?.version === w.version && 'remote' in ack ? ack.remote : w.value
   if (value) likedMap.set(id, likedFromAccount(value))
   else likedMap.delete(id)
 }
@@ -3311,7 +3316,7 @@ let likedMergeEdits = null
 function writeLike (id, w) {
   if (likedChannel === 'guest') return
   likedMergeEdits?.add(id)
-  w.version = Date.now() + ':' + Math.random()
+  w.version = 'p:' + Date.now() + ':' + Math.random()
   let base
   try { base = JSON.parse(localStorage.getItem(editPrefix() + id) || 'null')?.version } catch (err) { /* storage disabled */ }
   likeVersions.set(id, w.version)
@@ -3339,6 +3344,9 @@ async function drainLikeWrites () {
           else await api('/v1/account/item?' + owner, { method: 'DELETE', body: { key: 'like:' + id } })
           if (generation !== S.likedGeneration) return
           const backup = unsavedLikes.get(id)
+          if (w.version.startsWith('p:')) {
+            try { localStorage.removeItem(pendingLikeKey(w.version)) } catch (err) { /* storage disabled */ }
+          }
           if (backup) {
             if (backup.w === w && likeWrites.get(id) === w) {
               likeWrites.delete(id)
@@ -3349,7 +3357,14 @@ async function drainLikeWrites () {
             return
           }
           try {
-            localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
+            const latest = JSON.parse(localStorage.getItem(editPrefix() + id) || 'null')
+            // Without Web Locks a superseded request can land last. Reassert
+            // the newer intent, never replace its payload with the old one.
+            if (latest?.version !== w.version && latest?.version.startsWith('p:')) {
+              localStorage.setItem(pendingLikeKey(latest.version), '1')
+            } else if (!w.version.startsWith('p:')) {
+              localStorage.setItem(ackKey(id), JSON.stringify({ version: w.version }))
+            }
             readLikeEdit(id)
           } catch (err) {
             if (likeWrites.get(id) === w) confirmLikeBackup(id, w.version, w.value || null)

@@ -128,6 +128,7 @@ function page(storage, acct, clock, channel = 'aaaa') {
   let undo
   const ctx = {
     TextEncoder,
+    navigator: { locks: storage.locks },
     $: (id) => elements[id],
     act: (_, fn) => fn(),
     say() {},
@@ -151,6 +152,8 @@ function page(storage, acct, clock, channel = 'aaaa') {
       removeItem: (k) => storage.delete(k),
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => {
+        if (storage.ackFull && k.startsWith('peartube.likeAck.'))
+          throw new Error('QuotaExceededError')
         if (
           storage.full &&
           (k.startsWith('peartube.likeEdit.') || k.startsWith('peartube.likeAck.'))
@@ -291,6 +294,100 @@ test('a held quota unlike cannot retire its newer unacknowledged re-like', async
   await restarted.sync()
   assert.deepEqual(acct.ids(), restarted.liked())
 })
+
+for (const locked of [false, true]) {
+  function withLocks(storage) {
+    if (!locked) return
+    let tail = Promise.resolve()
+    storage.locks = {
+      request(_, send) {
+        const run = tail.then(send)
+        tail = run.catch(() => {})
+        return run
+      }
+    }
+  }
+
+  for (const remove of [true, false]) {
+    test(`fresh tab honors remote ${remove ? 'unlike' : 'like'} after ack quota, locks=${locked}`, async () => {
+      const { acct, load, storage, clock } = await setup()
+      withLocks(storage)
+      const a = load()
+      if (!remove) {
+        a.toggle(DAWN)
+        await flush()
+      }
+      storage.ackFull = true
+      a.toggle(DAWN)
+      await flush()
+      assert.deepEqual(acct.ids(), remove ? ['sig:test band|dawn'] : [])
+      const b = page(new Map(), acct, clock)
+      await b.sync()
+      b.toggle(DAWN)
+      await flush()
+      const expected = remove ? [] : ['sig:test band|dawn']
+      assert.deepEqual(acct.ids(), expected)
+      for (const full of [true, false]) {
+        storage.ackFull = full
+        storage.session = new Map()
+        const fresh = load()
+        await fresh.sync()
+        assert.deepEqual(acct.ids(), expected)
+        assert.deepEqual(fresh.liked(), expected)
+      }
+    })
+  }
+
+  test(`ack quota cannot roll back an online re-like when a held delete finishes, locks=${locked}`, async () => {
+    const { acct, load, storage } = await setup()
+    withLocks(storage)
+    const a = load()
+    a.toggle(DAWN)
+    await flush()
+    storage.ackFull = true
+    acct.state.holdDeletes = true
+    a.toggle(DAWN)
+    await flush()
+    storage.session = new Map()
+    const newer = load()
+    newer.toggle(DAWN)
+    await flush()
+    acct.state.holdDeletes = false
+    acct.release()
+    await flush()
+    assert.deepEqual(acct.ids(), ['sig:test band|dawn'])
+    storage.session = new Map()
+    const fresh = load()
+    await fresh.sync()
+    assert.deepEqual(fresh.liked(), acct.ids())
+  })
+
+  test(`ack quota preserves a concurrent unconfirmed re-like in a fresh tab, locks=${locked}`, async () => {
+    const { acct, load, storage } = await setup()
+    withLocks(storage)
+    const a = load()
+    a.toggle(DAWN)
+    await flush()
+    storage.ackFull = true
+    acct.state.holdDeletes = true
+    a.toggle(DAWN)
+    await flush()
+    storage.session = new Map()
+    const newer = load()
+    acct.state.offlinePuts = true
+    newer.toggle(DAWN)
+    await flush()
+    acct.release()
+    await flush()
+    assert.deepEqual(acct.ids(), [])
+    storage.session = new Map()
+    const fresh = load()
+    assert.deepEqual(fresh.liked(), ['sig:test band|dawn'])
+    acct.state.offlinePuts = false
+    await fresh.sync()
+    assert.deepEqual(acct.ids(), fresh.liked())
+  })
+}
 
 test('a rejected key does not stall other songs, including after restart', async () => {
   const { acct, load } = await setup()

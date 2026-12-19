@@ -254,12 +254,15 @@ class RoomsCaptureTest {
 
         val creators = Room.entries.firstOrNull { it.name == "Creators" }
         assertNotNull("there is a Creators room", creators)
+        // SDK 29 exposes the new JSON before finishWrite removes the backup. Until then,
+        // AtomicFile.openRead() would restore the previous room.
+        val backup = File(prefs.path + ".bak")
+        fun committed() = runCatching { JSONObject(prefs.readText()).optString("room") }.getOrNull() == "Creators" &&
+            !backup.exists()
         restart().selectRoom(creators!!)
-        // The room is saved off the main thread. The finished save replaces the whole file at once, so poll the file
-        // itself: reading through AtomicFile here would delete the save that is still in progress.
-        fun saved() = runCatching { JSONObject(prefs.readText()).optString("room") }.getOrNull()
         val deadline = System.nanoTime() + 5_000_000_000L
-        while (saved() != "Creators" && System.nanoTime() < deadline) Thread.sleep(20)
+        while (!committed() && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue("Creators must be committed before restart", committed())
         assertEquals("the room survives a restart", "Creators", restart().currentRoom.value.name)
     }
 

@@ -26,6 +26,7 @@ use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
+use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
@@ -521,6 +522,7 @@ pub struct PearTube {
     player_events: Option<Subscription>,
     _worker: Task<()>,
     _urls: Task<()>,
+    _updates: Task<()>,
     _search: Subscription,
     _track_filter: Subscription,
     _discover_follow: Subscription,
@@ -1129,6 +1131,7 @@ impl PearTube {
             player_events: None,
             _worker: cx.spawn(async move |this, cx| follow(this, cx).await),
             _urls: cx.spawn(async move |this, cx| follow_urls(this, url_rx, cx).await),
+            _updates: cx.spawn(async move |this, cx| follow_updates(this, cx).await),
             _search: inputs.search_sub,
             _track_filter: inputs.track_filter_sub,
             _discover_follow: inputs.discover_follow_sub,
@@ -9895,6 +9898,36 @@ fn sync_sources_from_daemon(settings: &mut Settings, list: Vec<SourceSpec>, vaul
 async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<String>, cx: &mut AsyncApp) {
     while let Some(url) = rx.next().await {
         let _ = this.update(cx, |this, cx| this.open_uri_or_key(url, cx));
+    }
+}
+
+/// The Pear OTA updater, in builds that have one (peartube::update): what it does goes to
+/// `<data>/pear-runtime/update.log`.
+async fn follow_updates(_this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
+    let data_dir = DATA_DIR.as_path();
+    let status = cx.background_executor().spawn(async move { update::start(data_dir) }).await;
+    let (_updater, mut events) = match status {
+        Ok(update::Status::Off) => return,
+        Ok(update::Status::Running { updater, events }) => (updater, events),
+        Ok(update::Status::MoveToApplications) => {
+            log_update(data_dir, "this app cannot replace itself where it is: move it to Applications");
+            return;
+        }
+        Err(err) => {
+            log_update(data_dir, &format!("the updater did not start: {err}"));
+            return;
+        }
+    };
+    while let Some(event) = events.next().await {
+        if !matches!(event, update::Event::UpdatingProgress { .. }) {
+            log_update(data_dir, &format!("{event:?}"));
+        }
+    }
+}
+
+fn log_update(data_dir: &Path, line: &str) {
+    if let Err(err) = update::log(data_dir, line) {
+        eprintln!("peartube: update.log: {err}; {line}");
     }
 }
 

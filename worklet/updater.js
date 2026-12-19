@@ -1,0 +1,23 @@
+// The Mac app's Pear OTA updater: a second Bare worklet beside worker.js, which
+// desktop/src/update.rs starts in builds that carry an upgrade link. Its last
+// argument is startUpdater's options as JSON (updater-core.js); it writes each event
+// as one line of JSON to Bare.IPC. An uncaught error would abort the whole app, so
+// every error is reported as an event instead.
+import { startUpdater } from './updater-core.js'
+
+function send(event) {
+  Bare.IPC.write(JSON.stringify(event) + '\n')
+}
+
+function fail(err) {
+  send({ event: 'error', message: err instanceof Error ? err.message : String(err) })
+}
+
+Bare.on('uncaughtException', fail)
+Bare.on('unhandledRejection', fail)
+
+async function main() {
+  await startUpdater(JSON.parse(Bare.argv.at(-1)), send)
+}
+
+main().catch(fail)

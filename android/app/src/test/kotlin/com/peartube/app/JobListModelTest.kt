@@ -266,13 +266,16 @@ class JobListModelTest {
         refresh(model, answer(true))
         val candidate = YouTubeCandidate("abcdefghijk", "Private song")
         val previous = ExternalDiscoveryApi.isFailClosed()
+        val settings = model.settings.value
         try {
-            // A fail-closed lookup returns no audio via Dispatchers.IO. Switch before Main handles it.
+            // The status collector reapplies model settings on every channel change.
+            model.settings.value = settings.copy(p2pOnlyMetadata = true)
             ExternalDiscoveryApi.configureLocalMeta(a.apiUrl, true)
             model.saveYouTubeTrack(candidate, "Artist", "Album")
             model.status.value = a.copy(channel = "B")
             drainMain()
             assertEquals("no fallback submission under B", 0, requests.get())
+            assertTrue("B's resolver stays offline", ExternalDiscoveryApi.isFailClosed())
             model.saveYouTubeTrack(candidate, "Artist", "Album")
             runMain("a current resolution can fall back") { release != null }
             assertEquals(1, requests.get())
@@ -280,6 +283,7 @@ class JobListModelTest {
             release = null
             drainMain()
         } finally {
+            model.settings.value = settings
             ExternalDiscoveryApi.configureLocalMeta(a.apiUrl, previous)
         }
     }

@@ -68,7 +68,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
-import com.peartube.app.ArtistGroup
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.libraryArtistKey
@@ -129,12 +128,10 @@ private fun SuggestedHeading() {
 /** External follows keep their own page even if the library contains a namesake. */
 internal fun openFollowedArtist(
     model: AppModel,
-    catalog: LibraryCatalog,
     artist: FavoriteArtistRecord,
     onOpenArtist: (String) -> Unit,
 ) {
-    val local = if (artist.source == FollowSource.Library) catalog.libraryArtist(artist.name) else null
-    if (local != null) onOpenArtist(local.key)
+    if (artist.source == FollowSource.Library) onOpenArtist(libraryArtistKey(artist.name))
     else model.openExternalArtist(browseId = artist.browseId, name = artist.name, artUrl = artist.artUrl)
 }
 
@@ -347,7 +344,8 @@ fun ListenScreen(
     var sortMenu by remember { mutableStateOf(false) }
 
     val musicState by model.musicState.collectAsState()
-    val likedSongs by model.likedSongs.collectAsState()
+    val storedLikes by model.likedSongs.collectAsState()
+    val likedSongs = remember(storedLikes, catalog) { catalog.distinctSongs(storedLikes) }
     val favoriteArtists by model.favoriteArtists.collectAsState()
     val recentSongs by model.recentSongs.collectAsState()
     val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
@@ -533,7 +531,7 @@ fun ListenScreen(
                                                     ?: fav.subscribers,
                                                 artUrl = fav.artUrl,
                                             ),
-                                            onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
+                                            onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                         )
                                     }
                                 }
@@ -793,7 +791,7 @@ fun ListenScreen(
                                                 ?: fav.subscribers,
                                             artUrl = fav.artUrl,
                                         ),
-                                        onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
+                                        onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                     )
                                 }
                             }
@@ -1713,14 +1711,36 @@ fun AlbumDetailScreen(
 @Composable
 fun ArtistDetailScreen(
     model: AppModel,
-    artist: ArtistGroup?,
+    artistKey: String,
     onBack: () -> Unit,
     onOpenAlbum: (String) -> Unit,
 ) {
+    val catalog by model.catalog.collectAsState()
+    val favoriteArtists by model.favoriteArtists.collectAsState()
+    val artist = catalog.artistByKey(artistKey)
     if (artist == null) {
+        val stored = favoriteArtists.firstOrNull {
+            it.source == FollowSource.Library && libraryArtistKey(it.name) == artistKey
+        }
         Box(Modifier.fillMaxSize().background(Bg)) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Artist not found.", color = Dim, fontSize = 14.sp)
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (stored == null) {
+                    Text("Artist not found.", color = Dim, fontSize = 14.sp)
+                } else {
+                    Text(stored.name, color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("No songs left in your library.", color = Dim, fontSize = 14.sp)
+                    HeroGlassButton(
+                        text = "Unfollow",
+                        icon = CheckIcon,
+                        shape = PillShape,
+                        onClick = {
+                            model.toggleFavoriteArtist(stored.source, stored.browseId, stored.name)
+                            onBack()
+                        },
+                        modifier = Modifier.heightIn(min = 46.dp),
+                    )
+                }
             }
             FloatingDetailBackButton(
                 onBack = onBack,
@@ -1737,10 +1757,8 @@ fun ArtistDetailScreen(
     val likedSongs by model.likedSongs.collectAsState()
     var showAllTracks by remember(artist.key) { mutableStateOf(false) }
     var moreMenu by remember { mutableStateOf(false) }
-    val favoriteArtists by model.favoriteArtists.collectAsState()
     // The same list Library › Artists shows under Followed Artists.
     val following = FavoriteArtistReducer.isFavorited(favoriteArtists, "", artist.name, FollowSource.Library)
-    val catalog by model.catalog.collectAsState()
     val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val followed by model.followedChannels.collectAsState()
     val videos = remember(catalog, followed, artist.key) { artistVideos(catalog, bandChannelKeys(catalog, followed, artist.key)) }

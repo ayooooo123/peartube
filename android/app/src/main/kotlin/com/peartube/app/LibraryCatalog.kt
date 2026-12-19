@@ -125,6 +125,15 @@ data class LibraryCatalog(
         }
     }
 
+    // Each copy points to the same set. Keep stored keys intact until the catalog is available.
+    fun songIdentity(id: String): String =
+        if (id.startsWith("key:")) likeAliases[id]?.first() ?: id else id
+
+    fun distinctSongs(songs: List<SavedSongRecord>): List<SavedSongRecord> {
+        if (songs.size < 2 || songs.none { it.id.startsWith("key:") } || likeAliases.isEmpty()) return songs
+        return songs.distinctBy { songIdentity(it.id) }
+    }
+
     fun addLikeId(ids: MutableSet<String>, id: String): Boolean {
         if (!ids.add(id)) return false
         if (id.startsWith("key:")) likeAliases[id]?.let(ids::addAll)

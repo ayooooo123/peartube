@@ -520,7 +520,7 @@ object FavoriteArtistReducer {
         includeFollowed: Boolean,
         catalog: LibraryCatalog = LibraryCatalog.Empty,
     ): List<SavedSongRecord> {
-        if (!includeFollowed || favoriteArtists.isEmpty()) return likedSongs
+        if (!includeFollowed || favoriteArtists.isEmpty()) return catalog.distinctSongs(likedSongs)
         val seen = HashSet<String>(likedSongs.size + favoriteArtists.sumOf { it.songs.size })
         val merged = ArrayList<SavedSongRecord>(likedSongs.size + 32)
         for (s in likedSongs) {

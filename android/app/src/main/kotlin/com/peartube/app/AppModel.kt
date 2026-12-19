@@ -1699,8 +1699,11 @@ class AppModel(private val app: Application) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) return false
         val savedSongs = if (source == FollowSource.Library) {
-            val libraryArtist = catalog.value.libraryArtist(cleanName) ?: return false
-            libraryArtist.tracks.mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
+            val libraryArtist = catalog.value.libraryArtist(cleanName)
+            if (libraryArtist == null && !FavoriteArtistReducer.isFavorited(favoriteArtists.value, "", cleanName, source)) {
+                return false
+            }
+            libraryArtist?.tracks.orEmpty().mapNotNull { SavedSongRecord.fromTrackRow(it) }.distinctBy { it.id }
         } else {
             songs.mapNotNull { SavedSongRecord.fromYtmSong(it, fallbackArtist = cleanName) }.distinctBy { it.id }
                 .take(BACKFILLED_ARTIST_SONG_LIMIT)
@@ -1780,8 +1783,13 @@ class AppModel(private val app: Application) {
     ) {
         if (songs.isEmpty()) return
         val currentCatalog = catalog.value
-        val items = songs.map { it.toPlayableTrackItem(currentCatalog) }
-        music.playTrackList(items, startIndex, sourceLabel, shuffleOn = shuffleOn)
+        val distinct = currentCatalog.distinctSongs(songs)
+        val index = if (distinct.size == songs.size || startIndex !in songs.indices) startIndex else {
+            val selected = currentCatalog.songIdentity(songs[startIndex].id)
+            distinct.indexOfFirst { currentCatalog.songIdentity(it.id) == selected }
+        }
+        val items = distinct.map { it.toPlayableTrackItem(currentCatalog) }
+        music.playTrackList(items, index, sourceLabel, shuffleOn = shuffleOn)
     }
 
     fun playSuggestedSongsList(

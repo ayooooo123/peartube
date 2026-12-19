@@ -540,7 +540,7 @@ fun LikedSongsContent(
                                             ?: fav.subscribers,
                                         artUrl = fav.artUrl,
                                     ),
-                                    onClick = { openFollowedArtist(model, catalog, fav, onOpenArtist) },
+                                    onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                 )
                             }
                         }

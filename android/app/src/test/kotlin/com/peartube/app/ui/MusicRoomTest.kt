@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -263,6 +265,62 @@ class MusicRoomTest {
         rule.waitForIdle()
         press(hasText("Artist A"))
         assertEquals(Screen.ExternalArtistDetail("artist-y", "Artist A", ""), model.screen.value)
+    }
+
+    @Test fun libraryFollowCanBeRemovedAfterItsLastSongDisappears() {
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song"))
+            it.favoriteArtists.value = listOf(FavoriteArtistRecord(browseId = "artist-x", name = "Artist A"))
+        }
+        followLibrary(model)
+        model.popScreen()
+        model.entries.value = emptyList()
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        press(hasText("Artist A"))
+        assertTrue("the stored library follow still offers Unfollow", exists(hasText("Unfollow")))
+        press(hasText("Unfollow"))
+        assertEquals(listOf("artist-x"), model.favoriteArtists.value.map { it.browseId })
+        val file = File(activity.filesDir, "favorite-artists.json")
+        awaitSave(file) { FavoriteArtistReducer.decode(it).singleOrNull()?.browseId == "artist-x" }
+        assertEquals("only the external follow survives restart", listOf("artist-x"),
+            FavoriteArtistFileStore(file).load().map { it.browseId })
+    }
+
+    @Test fun independentlyLikedCopiesMergeIntoOnePlayingRowAndQueueEntry() {
+        val a = song("a-1", "First Song", artist = "", local = false)
+        val b = song("b-1", "First Song", artist = "")
+        val other = song("c-2", "Second Song", artist = "")
+        val model = start { it.entries.value = listOf(a, other) }
+        model.catalog.value.allTracks.forEach { model.toggleLikeTrackRow(it) }
+        model.entries.value = listOf(b)
+        rule.waitForIdle()
+        model.toggleLikeTrackRow(model.catalog.value.allTracks.single())
+        val file = File(activity.filesDir, "liked-songs.json")
+        awaitSave(file) { SongCollectionReducer.decode(it).size == 3 }
+        val store = SongCollectionFileStore(file)
+        model.likedSongs.value = store.load()
+        assertEquals("both copies were liked independently", 3, model.likedSongs.value.size)
+        model.entries.value = listOf(a, b, other)
+        model.favoriteArtists.value = listOf(FavoriteArtistRecord(name = "Artist Q", songs = model.likedSongs.value))
+        model.pushScreen(Screen.LikedSongs)
+        val firstRow = hasText("First Song") and hasAnyAncestor(hasScrollAction())
+        for (include in listOf(false, true)) {
+            model.setIncludeFollowedArtistsInLiked(include)
+            rule.waitForIdle()
+            press(firstRow)
+            val markers = rule.onAllNodes(hasContentDescription("Now playing")).fetchSemanticsNodes().size
+            val queue = model.musicState.value.queue.map { it.key }.sorted()
+            assertEquals("one marker and one queue entry per song (include=$include)",
+                1 to listOf("b-1", "c-2"), markers to queue)
+            assertEquals(1, rule.onAllNodes(firstRow).fetchSemanticsNodes().size)
+        }
+        model.setIncludeFollowedArtistsInLiked(false)
+        rule.waitForIdle()
+        press(hasContentDescription("Remove from Liked Songs") and hasAnyAncestor(hasScrollAction()))
+        awaitSave(file) { SongCollectionReducer.decode(it).size == 1 }
+        assertEquals("unlike removes both copies but keeps the other song after restart",
+            listOf("c-2"), store.load().map { it.entryKey })
     }
 
     @Test fun likedAlternateAloneShowsPlayingWhenItsSavedCopyWins() {

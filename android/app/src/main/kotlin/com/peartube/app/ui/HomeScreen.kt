@@ -163,7 +163,8 @@ fun HomeScreen(
     val entries by model.entries.collectAsState()
     val history by model.watchHistory.collectAsState()
     val musicState by model.musicState.collectAsState()
-    val likedSongs by model.likedSongs.collectAsState()
+    val storedLikes by model.likedSongs.collectAsState()
+    val likedSongs = remember(storedLikes, catalog) { catalog.distinctSongs(storedLikes) }
     val recentSongs by model.recentSongs.collectAsState()
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()

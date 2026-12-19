@@ -516,7 +516,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
                                         ArtistDetailScreen(
                                             model = model,
-                                            artist = catalog.artistByKey(current.artistKey),
+                                            artistKey = current.artistKey,
                                             onBack = { model.popScreen() },
                                             onOpenAlbum = { model.pushScreen(Screen.AlbumDetail(it)) },
                                         )

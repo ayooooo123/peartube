@@ -551,6 +551,10 @@ fun VideoSessionHost(
                     is TorrentStartStep.GiveUp -> {
                         torrentWaitLabel = null
                         if (openError == null) openError = step.reason
+                        // A piece that lands after this must not start playback behind the error.
+                        handle = 0L
+                        NativePlayer.close(h)
+                        break
                     }
                 }
             } else {

@@ -169,7 +169,7 @@ export function createNodeRuntime(ctx) {
       if (v.length > 0) pushCore(key, 'blobs', v.length, v.byteLength)
     }
     for (const s of ctx.blobs.blobSlots) {
-      if (s.core.length > 0 && ctx.blobs.localBlocks(s.core) > 0) {
+      if (s.core.length > 0 && ctx.blobs.localBlocks(s.core) >= s.core.length) {
         pushCore(s.key, 'blobs', s.core.length, s.core.byteLength)
       }
     }

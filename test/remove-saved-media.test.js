@@ -231,7 +231,7 @@ async function until(fn, ms) {
 }
 
 test('Remove all saved media: legacy slot consent is per range, including overlapping cuts', async (t) => {
-  const { a } = await twoNodes(t)
+  const { a, b, links } = await twoNodes(t, {}, { announceCache: true })
   const slot = a.store.get({ name: 'blobs' })
   await slot.ready()
   t.after(() => slot.close())
@@ -257,6 +257,13 @@ test('Remove all saved media: legacy slot consent is per range, including overla
     byteLength: 2 * 65536
   })
   const other = await add('imdb:tt0133093', 'Other', second, uniform)
+  const topic = hypercoreCrypto.discoveryKey(slot.key)
+  const copy = b.store.get({ key: slot.key })
+  await copy.ready()
+  links.push(link(a, b))
+  await copy.download({ start: 0, end: 3 }).done()
+  links.pop()()
+  assert.equal(await copy.count(0, 3), 3)
   assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
   const kept = await a.removeSavedMedia({ include: [film.key] })
   assert.deepEqual(
@@ -268,6 +275,11 @@ test('Remove all saved media: legacy slot consent is per range, including overla
   const one = await a.removeSavedMedia({ include: [film.key, alias.key] })
   assert.equal(one.clearedBytes, first.length)
   assert.equal(await slot.count(0, 3), 0)
+  assert.equal(
+    a.seedableCores().some(({ key }) => key === film.blobs),
+    false,
+    'a partial slot is not offered to relays'
+  )
   const row = (await a.search(null)).find((x) => x.key === other.key)
   const response = await fetch(row.streamUrl, { signal: AbortSignal.timeout(5000) })
   assert.equal(
@@ -275,6 +287,25 @@ test('Remove all saved media: legacy slot consent is per range, including overla
     sha256(second),
     'unticked film plays offline'
   )
+  await a.pin(film.key, true)
+  assert.equal(
+    (await a.pins()).find((p) => p.key === film.key).localBytes,
+    0,
+    'offline pin is only intent'
+  )
+  assert.ok(
+    await until(() => a.swarm.status(topic)?.isClient, 2000),
+    'pin looks up the missing span'
+  )
+  assert.equal(advertisedOn(a, topic), false, 'retained B cannot advertise missing A')
+  links.push(link(a, b))
+  assert.ok(await until(async () => (await slot.count(0, 3)) === 3, 8000), 'pin alone restores A')
+  links.pop()()
+  const restored = await fetch(film.streamUrl, { signal: AbortSignal.timeout(5000) })
+  assert.equal(sha256(Buffer.from(await restored.arrayBuffer())), sha256(first))
+  await a.removeSavedMedia({ include: [film.key, alias.key] })
+  assert.equal(await slot.count(0, 3), 0)
+  assert.equal(await slot.count(3, 5), 2)
   const all = await a.removeSavedMedia({ include: [film.key, alias.key, other.key] })
   assert.equal(all.clearedBytes, second.length)
   assert.equal(await slot.count(0, slot.length), 0)
@@ -723,8 +754,30 @@ for (const row of FREED_WHILE_OPEN) {
   })
 }
 
-test('Remove all saved media: a replay of a freed file prefetches and recovers from a stalled peer', async (t) => {
-  const { a, b, bytes, film, links } = await twoNodes(t)
+for (const legacy of [false, true]) {
+  const title = legacy ? 'legacy slot' : 'file'
+  test(`Remove all saved media: a replay of a freed ${title} prefetches and recovers from a stalled peer`, (t) =>
+    replayWithStall(t, legacy))
+}
+
+async function replayWithStall(t, legacy) {
+  const { a, b, bytes, film: dedicated, links } = await twoNodes(t)
+  let film = dedicated
+  if (legacy) {
+    const slot = a.store.get({ name: 'blobs' })
+    await slot.ready()
+    const blob = await new Hyperblobs(slot, { blockSize: 512 * 1024 }).put(bytes)
+    film = await a.publishChannel({
+      type: 'announce',
+      id: 'imdb:tt0088763',
+      title: 'Legacy',
+      size: bytes.length,
+      sha256: sha256(bytes),
+      blobs: slot.key.toString('hex'),
+      blob
+    })
+    await slot.close()
+  }
   const peerCore = b.store.get({ key: b4a.from(film.blobs, 'hex') })
   await peerCore.ready()
   links.push(link(a, b))
@@ -733,6 +786,9 @@ test('Remove all saved media: a replay of a freed file prefetches and recovers f
   assert.equal(typeof a.removeSavedMedia, 'function', 'the node offers Remove all saved media')
   await a.removeSavedMedia({ include: [film.key] })
 
+  const resolved = await a.resolveBlob(b4a.from(film.blobs, 'hex'), { blob: film.blob })
+  assert.equal(resolved.active, true, 'a missing span enables prefetch and stall recovery')
+  assert.equal(advertisedOn(a, hypercoreCrypto.discoveryKey(resolved.key)), false)
   // Prefetch: a read from the second block downloads its window ahead of the player.
   const windows = []
   const download = Hypercore.prototype.download
@@ -783,7 +839,7 @@ test('Remove all saved media: a replay of a freed file prefetches and recovers f
   cutFirst()
   const mgr = createMediaSessionManager({
     getStore: () => a.store.session(),
-    resolveBlob: async (keyBuf) => ({ key: keyBuf, active: true }),
+    resolveBlob: a.resolveBlob,
     stallMs: 300
   })
   t.after(() => mgr.abortAll())
@@ -809,4 +865,4 @@ test('Remove all saved media: a replay of a freed file prefetches and recovers f
   assert.equal(joins, 2, 'the silent connection was replaced')
   assert.equal(sha256(Buffer.concat(got)), sha256(bytes), 'the replay plays whole')
   await replay.close()
-})
+}

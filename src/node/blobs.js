@@ -683,7 +683,7 @@ export async function createBlobs(ctx) {
     while (pinJobs.size < PIN_CONCURRENCY && pinQueue.length > 0 && !ctx.life.closing) {
       const key = pinQueue.shift()
       const p = pins.get(key)
-      if (!p || isOwnedBlob(p.blobs)) continue
+      if (!p || ownedBlobs.has(p.blobs)) continue
       const job = { hex: p.blobs, range: null, stopped: false }
       pinJobs.set(key, job)
       pinningHex.set(job.hex, (pinningHex.get(job.hex) || 0) + 1)
@@ -708,11 +708,11 @@ export async function createBlobs(ctx) {
   async function runPinDownload(p, job) {
     const { blockOffset, blockLength } = p.blob
     if (blockLength <= 0) return true
-    ctx.net.wantContent(p.blobs)
     const core = await blobCore(p.blobs, { sourceKey: p.channel || null })
     if (job.stopped || ctx.life.closing) return true
     const end = blockOffset + blockLength
     if (core.length >= end && (await core.count(blockOffset, end)) >= blockLength) return true
+    ctx.net.wantContent(p.blobs)
     if (core.peers.length === 0) {
       if (!p.channel || !ctx.net.refreshOverlayTopic(`channel:${p.channel}`)) {
         ctx.net.refreshAllOverlayTopics()
@@ -779,7 +779,7 @@ export async function createBlobs(ctx) {
       throw pinError('This item is not in your library any more', 404)
     }
     const size = Math.max(0, Number(entry.size) || 0)
-    if (!isOwnedBlob(entry.blobs) && !pins.has(key)) {
+    if (!ownedBlobs.has(entry.blobs) && !pins.has(key)) {
       const have = await entryCachedBytes(blobCores.get(entry.blobs), entry)
       const need = Math.max(0, size - have)
       const room = cacheFloorBytes() + cachedTotalBytes()
@@ -1356,12 +1356,18 @@ export async function createBlobs(ctx) {
   const warmRanges = new Map()
   function warm(entry, { full = false } = {}) {
     if (!entry?.blobs || !entry?.blob) return Promise.resolve()
-    if (isOwnedBlob(entry.blobs)) return Promise.resolve()
+    if (ownedBlobs.has(entry.blobs)) return Promise.resolve()
     return withHexGateWithin(entry.blobs, REMOVE_GATE_WAIT_MS, async () => {
-      if (ctx.life.closing || isOwnedBlob(entry.blobs)) return
-      ctx.net.wantContent(entry.blobs)
+      if (ctx.life.closing || ownedBlobs.has(entry.blobs)) return
       const core = await openBlobCoreUnlocked(entry.blobs)
-      if (ctx.life.closing || core.closed || core.closing || wholeHere(core)) return
+      if (
+        ctx.life.closing ||
+        core.closed ||
+        core.closing ||
+        (await hasBlobLocally(core, entry.blob))
+      )
+        return
+      ctx.net.wantContent(entry.blobs)
       if (core.peers.length === 0) {
         const ch = typeof entry.channel === 'string' ? entry.channel.trim().toLowerCase() : ''
         if (!ch || !ctx.net.refreshOverlayTopic(`channel:${ch}`)) ctx.net.refreshAllOverlayTopics()
@@ -2412,7 +2418,6 @@ export async function createBlobs(ctx) {
           }
           bytes += count
         }
-        if (bytes && !(await core.count(0, core.length))) ctx.net?.stopAnnouncing?.(hex)
         return bytes
       }
       const out = await withHexGateWithin(hex, REMOVE_GATE_WAIT_MS, () => decideSlot(true), busy)
@@ -2444,7 +2449,7 @@ export async function createBlobs(ctx) {
   }
 
   // The one place blocks of a blob core are freed. Freed blocks mean this device no longer holds the whole file, so
-  // it stops announcing it as a holder unless the file is its own (a published slot's span). Remove, Clear Cache,
+  // it stops announcing the key as complete, even when other films remain in a slot. Remove, Clear Cache,
   // eviction, slot GC, migration and mirror trims all clear through here.
   //
   // The counts every advertiser reads (catalog refresh, relay rotation, seed lists, the ledger) are recounted here from
@@ -2453,7 +2458,7 @@ export async function createBlobs(ctx) {
   async function freeBlocks(core, hex, start, end) {
     if (!(end > start)) return
     await core.clear(start, end)
-    if (!isOwnedBlob(hex)) ctx.net?.stopAnnouncing?.(hex)
+    if (!ownedBlobs.has(hex)) ctx.net?.stopAnnouncing?.(hex)
     let counted = null
     for (const s of new Set([
       core,
@@ -2722,13 +2727,20 @@ export async function createBlobs(ctx) {
     }
   }
 
+  async function completeSlot(hex) {
+    const core = blobCores.get(hex)
+    return core?.length > 0 && core.has(0, core.length)
+  }
+
   async function publishChannel(metaOrOp, source = null) {
     const op = source
       ? await put(metaOrOp, source)
       : decodeOp(JSON.stringify({ ...metaOrOp, type: 'announce' }))
     if (!isStreamableAnnounce(op)) throw new Error('Invalid channel announce payload')
     await ctx.channel.append(op)
-    if (isOwnedBlob(op.blobs)) ctx.net.announceContent(op.blobs)
+    if (ownedBlobs.has(op.blobs) || (slotSet.has(op.blobs) && (await completeSlot(op.blobs)))) {
+      ctx.net.announceContent(op.blobs)
+    }
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
     return {
       ...op,
@@ -2772,7 +2784,8 @@ export async function createBlobs(ctx) {
         const slice = `${op.id}/${op.blobs}:${op.blob.blockOffset}`
         if (!existing.has(slice)) {
           await ctx.channel.append(op)
-          ctx.net.announceContent(op.blobs)
+          if (!slotSet.has(op.blobs) || (await completeSlot(op.blobs)))
+            ctx.net.announceContent(op.blobs)
           existing.add(slice)
           backfilled++
         }
@@ -2999,19 +3012,21 @@ export async function createBlobs(ctx) {
     const hex = b4a.toString(key, 'hex')
     const encryptionKey = resolveBlobEncryptionKey(hex)
     if (encryptedBlobs.has(hex) && !encryptionKey) return null
-    ctx.net.wantContent(hex)
+    const slot = slotSet.has(hex)
+    if (!slot) ctx.net.wantContent(hex)
     if (!isWorklet && !info?.head) lastHttpViewAt = Date.now()
     let blobLocal = false
-    if (!isOwnedBlob(hex)) {
+    if (!ownedBlobs.has(hex)) {
       const core = await blobCore(hex, { sourceKey: info?.sourceKey || null }).catch(() => null)
       blobLocal = await hasBlobLocally(core, info?.blob)
+      if (slot && !blobLocal) ctx.net.wantContent(hex)
       if (core && core.peers.length === 0 && !blobLocal) ctx.net.refreshAllOverlayTopics()
       const copy =
-        !blobLocal && !info?.head && !encryptionKey && info?.blob
+        !slot && !blobLocal && !info?.head && !encryptionKey && info?.blob
           ? await pickCopy(hex, info.blob).catch(() => null)
           : null
       if (copy) return { key: b4a.from(copy.blobs, 'hex'), blob: copy.blob, active: true }
-    } else if (!ctx.life.closing && ownedBlobs.has(hex) && !info?.head) {
+    } else if (!ctx.life.closing && !info?.head) {
       let rec = httpOwned.get(hex)
       if (!rec) {
         if (httpOwned.size >= 4) {
@@ -3044,7 +3059,7 @@ export async function createBlobs(ctx) {
         warmAhead(rec.core, Math.floor((info?.range?.start || 0) / BLOB_BLOCK_SIZE) - 1, 32)
       }
     }
-    const active = !isOwnedBlob(hex) && !blobLocal
+    const active = !ownedBlobs.has(hex) && !blobLocal
     return encryptionKey ? { key, encryptionKey, active } : { key, active }
   }
 

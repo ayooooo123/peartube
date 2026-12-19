@@ -76,9 +76,15 @@ export async function startUpdater(
   }
 }
 
+// The updater first: its close waits for the update in progress, which needs the swarm's
+// peers to finish. Closing its checkout (a public field, not in the README) aborts that
+// download instead, so a quit does not wait for a whole bundle.
 async function close(swarm, updater, store) {
+  if (updater !== null) {
+    if (updater.checkout !== null) await updater.checkout.close()
+    await updater.close()
+  }
   if (swarm !== null) await swarm.destroy()
-  if (updater !== null) await updater.close()
   await store.close()
 }
 

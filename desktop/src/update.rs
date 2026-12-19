@@ -210,8 +210,17 @@ impl Drop for Updater {
     }
 }
 
-/// The updater [`start`] started, until [`stop`].
-static RUNNING: Mutex<Option<Updater>> = Mutex::new(None);
+/// The updater [`start`] started, until [`stop`]; once stopped, [`start`] starts none.
+struct Running {
+    stopped: bool,
+    updater: Option<Updater>,
+}
+
+static RUNNING: Mutex<Running> = Mutex::new(Running { stopped: false, updater: None });
+
+fn running() -> std::sync::MutexGuard<'static, Running> {
+    RUNNING.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 /// Starts the updater this build plans for the running app, which keeps its data in `data_dir`
 /// and its stores in `store_dir`.
@@ -221,9 +230,18 @@ pub fn start(data_dir: &Path, store_dir: &Path) -> io::Result<Status> {
     Ok(match plan(UPGRADE_LINK, &exe, data_dir, store_dir) {
         Plan::Off => Status::Off,
         Plan::MoveToApplications => Status::MoveToApplications,
+        Plan::Run(_) if running().stopped => Status::Off,
         Plan::Run(config) => {
             let (updater, events) = spawn(&config)?;
-            let previous = RUNNING.lock().unwrap_or_else(|err| err.into_inner()).replace(updater);
+            let mut running = running();
+            if running.stopped {
+                // The app quit while the worklet started: close it, outside the lock.
+                drop(running);
+                drop(updater);
+                return Ok(Status::Off);
+            }
+            let previous = running.updater.replace(updater);
+            drop(running);
             drop(previous);
             Status::Running { events }
         }
@@ -237,8 +255,13 @@ pub fn start(_data_dir: &Path, _store_dir: &Path) -> io::Result<Status> {
 }
 
 /// Closes the running updater, if any, as the app quits: see [`Updater::close`].
+/// An updater still starting closes once it has started.
 pub fn stop() {
-    let updater = RUNNING.lock().unwrap_or_else(|err| err.into_inner()).take();
+    let updater = {
+        let mut running = running();
+        running.stopped = true;
+        running.updater.take()
+    };
     drop(updater);
 }
 

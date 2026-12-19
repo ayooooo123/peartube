@@ -24,6 +24,7 @@ Bare.IPC.on('end', () => {
   updater
     .then(
       (started) => started.close(),
+      // A failed start already closed what it opened, and updater.catch(fail) reported it.
       () => {}
     )
     .catch(fail)

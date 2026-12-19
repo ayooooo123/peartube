@@ -30,15 +30,22 @@ export async function createUpdateDrive() {
   return {
     link: `pear://${hid.encode(drive.key)}`,
     bootstrap: testnet.bootstrap.map(({ host, port }) => `${host}:${port}`),
-    // One version in one append: the bundle, the minimum version if any, and the manifest.
-    async publish(version, { minver } = {}) {
+    // One version in one append: the bundle, `payload` bytes of resources if any, the
+    // minimum version if any, and the manifest.
+    async publish(version, { minver, payload } = {}) {
       const batch = drive.batch()
       await batch.put(`/${APP}/${BINARY}`, Buffer.from(`PearTube ${version}`))
       await batch.put(`/${APP}/Contents/Info.plist`, Buffer.from(`<plist>${version}</plist>`))
+      if (payload) await batch.put(`/${APP}/Contents/Resources/payload`, Buffer.alloc(payload))
       if (minver)
         await batch.put('/pear.json', Buffer.from(JSON.stringify({ updates: { minver } })))
       await batch.put('/package.json', Buffer.from(JSON.stringify({ name: 'peartube', version })))
       await batch.flush()
+    },
+    // Stops serving the drive at once: what a reader has not downloaded yet never arrives.
+    async offline() {
+      for (const connection of swarm.connections) connection.destroy()
+      await swarm.destroy()
     },
     async close() {
       await swarm.destroy()

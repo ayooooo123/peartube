@@ -179,3 +179,31 @@ test('the updater closes its store when it cannot start', { timeout: 60_000 }, a
   )
   await reopens(store)
 })
+
+test(
+  'the updater closes at once while it downloads an update, and closes its store',
+  { timeout: 60_000 },
+  async (t) => {
+    const { store, drive, follow } = await setup(t)
+    await drive.publish('0.5.1', { payload: 32 * 1024 * 1024 })
+    const updater = await follow('0.5.0')
+
+    const progress = await updater.next('updating-progress')
+    assert.equal(progress.event, 'updating-progress', progress.message)
+    await drive.offline()
+    assert.equal(
+      updater.events.some((e) => e.event === 'updated'),
+      false,
+      'the bundle is still downloading'
+    )
+    // The app terminates an updater that has not closed within 5 s, its store still open.
+    let timer
+    const closed = await Promise.race([
+      updater.close().then(() => true),
+      new Promise((resolve) => (timer = setTimeout(resolve, 2000, false)))
+    ])
+    clearTimeout(timer)
+    assert.ok(closed, 'the updater closes within 2 s while a download is in progress')
+    await reopens(store)
+  }
+)

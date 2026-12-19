@@ -82,6 +82,31 @@ export async function renameDevice(ctx, writerKey, name) {
   return { renamed: true, writer: wHex, alias: clean }
 }
 
+// renameDevice reads a writer's role (or the account's record of the device) and writes it again:
+// beside a revokeDevice of the same writer, that write could land after the revoke and bring the
+// writer back, and beside a grantWriter that changes the role, it could grant the old role back.
+// The order starts each call once the one requested before it ended.
+function createWriterOrder() {
+  let turn = Promise.resolve()
+  return (fn) => {
+    const next = turn.then(fn)
+    turn = next.catch(() => {})
+    return next
+  }
+}
+
+// The node's writer changes, each in the writer order (`inWriterOrder`, which the pairing's grant
+// takes too).
+export function createWriterChanges(ctx) {
+  const inWriterOrder = createWriterOrder()
+  return {
+    inWriterOrder,
+    grantWriter: (writerKey, opts) => inWriterOrder(() => ctx.channel.grantWriter(writerKey, opts)),
+    renameWriter: (writerKey, name) => inWriterOrder(() => renameDevice(ctx, writerKey, name)),
+    revokeWriter: (writerKey, opts) => inWriterOrder(() => revokeDevice(ctx, writerKey, opts))
+  }
+}
+
 export async function revokeDevice(ctx, writerKey, opts = {}) {
   const wHex = String(writerKey || '')
     .trim()

@@ -28,9 +28,20 @@ import {
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
+import { leavePeer } from './peer-refs.js'
 
 export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let accepting = null
+  let dials = 0 // the last dial's number, which names its LAN topic hold
+  // The live accept's generation. A newer accept, a cancel, the vault lock and the close each end
+  // it (`endedBy` says which), so a handshake still under way then fails instead of showing its code.
+  let generation = 0
+  let endedBy = ''
+
+  function endCurrent(reason) {
+    generation++
+    endedBy = reason
+  }
 
   function cleanup(cur, { notifyPeerReason = '' } = {}) {
     if (!cur) return
@@ -46,7 +57,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       cur.ctrl?.close()
       // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
     } catch {}
-    ctx.net.leaveLanTopic('pair-cand:dial')
+    ctx.net.leaveLanTopic(cur.lanTopicName)
+    leavePeer(ctx.net.swarm, cur.lanTopicName, cur.peerKey)
     if (cur.topicSess && !ctx.life.closing) cur.topicSess.destroy?.().catch(() => {})
     zeroizeBuf(cur.inviteSecret)
     zeroizeKeys(cur.keys)
@@ -55,6 +67,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   }
 
   const unsubLock = ctx.identity.onVaultLock(() => {
+    endCurrent('vault_locked')
     if (!accepting) return
     const cur = accepting
     cleanup(cur, { notifyPeerReason: 'vault_locked' })
@@ -77,9 +90,15 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       PAIR_CANDIDATE_MAX_NAME_BYTES
     )
     if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
+    endCurrent('replaced')
+    const gen = generation
 
     const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: false, client: true })
-    ctx.net.joinLanTopic('pair-cand:dial', keys.pairTopic)
+    // Each dial holds the LAN topic under its own name: two accepts run side by side, and the
+    // first one's end released the other's hold.
+    const dial = ++dials
+    const lanTopicName = `pair-cand:dial:${dial}`
+    ctx.net.joinLanTopic(lanTopicName, keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
     const localPub = ctx.net.swarm.keyPair.publicKey
@@ -87,8 +106,11 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     let nonceO = null
     let kept = false
 
-    const onRemoteResult = (res) => {
-      if (!accepting) return
+    // The TV's `result` and the channel's close end only the session of the channel they came
+    // on: a dial still in its handshake, or one another accept replaced, ended the session that
+    // waits for approval.
+    const onRemoteResult = (res, control) => {
+      if (!accepting || accepting.ctrl !== control) return
       const cur = accepting
       cur.abortedReason = capUtf8Bytes(res?.reason || 'cancelled', PAIR_CANDIDATE_MAX_ERROR_BYTES)
       cleanup(cur)
@@ -110,7 +132,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           invite,
           pairTopic: keys.pairTopic,
           topicSess,
-          lanTopicName: 'pair-cand:dial',
+          lanTopicName,
           deadline,
           skipConns,
           spec: PAIR_CANDIDATE,
@@ -121,8 +143,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           unreachableMessage:
             'Could not reach the TV. Check the QR code and keep both devices online.',
           events: { result: onRemoteResult },
-          onClose(closedConn) {
-            if (accepting && accepting.conn === closedConn) {
+          onClose(_conn, closedCtrl) {
+            if (accepting && accepting.ctrl === closedCtrl) {
               const cur = accepting
               cleanup(cur)
               emitEvent({
@@ -232,7 +254,21 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         cleanName(ack.deviceName, 'PearTube TV'),
         PAIR_CANDIDATE_MAX_NAME_BYTES
       )
+      // A later accept, a cancel, the vault lock or the close ended this one while it connected:
+      // its TV hears why, and no code shows. The newest accept took any earlier session when it
+      // started.
+      if (gen !== generation) {
+        const reason = endedBy
+        try {
+          opened.ch.emit('result', { linked: false, reason, rolledBack: false })
+          // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+        } catch {}
+        throw reason === 'vault_locked'
+          ? lockedVaultError()
+          : Object.assign(new Error(reason), { code: reason })
+      }
       accepting = {
+        lanTopicName,
         requestId,
         sessionId: b4a.from(invite.sessionId),
         sessionIdHex,
@@ -277,7 +313,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     } finally {
       if (!kept) {
         opened?.ch?.close()
-        ctx.net.leaveLanTopic('pair-cand:dial')
+        ctx.net.leaveLanTopic(lanTopicName)
+        leavePeer(ctx.net.swarm, lanTopicName, invite.peerKey)
         if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
         zeroizeBuf(nonceO)
         zeroizeBuf(invite.candidateSecret)
@@ -425,9 +462,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     approve,
     deny,
     cancel: (reason = 'cancelled') => {
+      const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
+      endCurrent(cleanReason)
       if (!accepting) return
       const cur = accepting
-      const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
       cleanup(cur, { notifyPeerReason: cleanReason })
       emitEvent({
         type: 'failed',
@@ -443,6 +481,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     hasAccepting: () => Boolean(accepting),
     close: () => {
       unsubLock()
+      endCurrent('node_closed')
       if (accepting) cleanup(accepting, { notifyPeerReason: 'node_closed' })
     }
   }

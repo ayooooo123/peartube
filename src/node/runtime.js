@@ -1,5 +1,6 @@
 import b4a from 'b4a'
 import { BLOB_BLOCK_SIZE, HEX64, str } from '../protocol.js'
+import * as peerRefs from './peer-refs.js'
 
 // How soon a holder that refused a cast's ask as busy is asked again, doubling up to the most. A relay counts searches
 // in 10 s windows (src/search.js).
@@ -194,21 +195,23 @@ export function createNodeRuntime(ctx) {
   }
 
   // Connects to a peer by key. `lanFirst`: a LAN dial was just started, so give it 1.5 s before also joining through
-  // the DHT, which would otherwise open a second connection to the same peer.
-  function joinPeer(keyHex, { lanFirst = false } = {}) {
+  // the DHT, which would otherwise open a second connection to the same peer. `owner` is the part of the node that
+  // joins (peer-refs.js): the peer stays joined until its last owner leaves it.
+  function joinPeer(keyHex, { lanFirst = false, owner = 'node' } = {}) {
     if (!str(keyHex, HEX64)) return
     const key = b4a.from(keyHex, 'hex')
     if (b4a.equals(key, ctx.net.swarm.keyPair.publicKey)) return
+    if (!lanFirst || !ctx.net.prefersLanWait()) {
+      peerRefs.joinPeer(ctx.net.swarm, owner, keyHex)
+      return () => {}
+    }
+    peerRefs.namePeer(ctx.net.swarm, owner, keyHex)
     const join = () => {
       try {
         ctx.net.swarm.joinPeer(key)
       } catch (err) {
         void err
       }
-    }
-    if (!lanFirst || !ctx.net.prefersLanWait()) {
-      join()
-      return () => {}
     }
     const t = setTimeout(() => {
       if (!ctx.life.closing && !ctx.net.hasLanPeer(key)) join()
@@ -217,18 +220,14 @@ export function createNodeRuntime(ctx) {
     return () => clearTimeout(t)
   }
 
-  function leavePeer(keyHex) {
+  function leavePeer(keyHex, { owner = 'node' } = {}) {
     if (!str(keyHex, HEX64)) return
-    try {
-      ctx.net.swarm.leavePeer?.(b4a.from(keyHex, 'hex'))
-    } catch (err) {
-      void err
-    }
+    peerRefs.leavePeer(ctx.net.swarm, owner, keyHex)
   }
 
   // The connection to a peer: the open one, else a new one. `lan` is the peer's LAN endpoint when mDNS showed it
   // ({host, port}); that address is dialed first.
-  function connectPeer(keyHex, { lan = null, timeoutMs = 30_000 } = {}) {
+  function connectPeer(keyHex, { lan = null, timeoutMs = 30_000, owner = 'node' } = {}) {
     if (!str(keyHex, HEX64)) return Promise.reject(new Error('A peer key is 64 hex characters'))
     const key = b4a.from(keyHex, 'hex')
     for (const conn of ctx.net.peerConns) {
@@ -242,7 +241,7 @@ export function createNodeRuntime(ctx) {
         cancelLanFirst?.()
         ctx.net.connListeners.delete(onconn)
         if (err) {
-          leavePeer(keyHex)
+          leavePeer(keyHex, { owner })
           reject(err)
         } else {
           resolve(conn)
@@ -256,7 +255,7 @@ export function createNodeRuntime(ctx) {
       ctx.net.connListeners.add(onconn)
       const dialed = Boolean(lan?.host && lan?.port && ctx.net.lan?.dialDirect)
       if (dialed) ctx.net.lan.dialDirect(keyHex, lan.host, lan.port)
-      cancelLanFirst = joinPeer(keyHex, { lanFirst: dialed })
+      cancelLanFirst = joinPeer(keyHex, { lanFirst: dialed, owner })
     })
   }
 
@@ -280,7 +279,7 @@ export function createNodeRuntime(ctx) {
     const join = () => {
       if (stopped || joined || ctx.net.swarm.peers?.get(keyHex)?.explicit) return
       joined = true
-      joinPeer(keyHex)
+      joinPeer(keyHex, { owner: 'cast:holder' })
     }
     // A relay answers a few searches per peer each window and refuses the rest as 'busy'; it grants the core only on
     // an answer, so a busy relay is asked again, less often each time, until it answers, says a final no, the cast
@@ -326,7 +325,7 @@ export function createNodeRuntime(ctx) {
       for (const conn of made) if (ctx.replication.isSearchOnlyConn(conn)) conn.destroy()
       made.clear()
       if (!joined) return
-      leavePeer(keyHex)
+      leavePeer(keyHex, { owner: 'cast:holder' })
       // A dial still under way or queued opens a connection with no scope after this.
       leftHolder(keyHex)
     }

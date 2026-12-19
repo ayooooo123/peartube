@@ -834,7 +834,15 @@ export async function createReceiver({
     // A link without a channel names the relays that answered the sender's global search with this film; they hold
     // it whole. Read from until the next load, a stop or close, and only for this file.
     holders = watch.peers.map((hex) => node.joinHolder(hex, watch.entry))
-    const core = await node.blobCore(blobs)
+    let core
+    try {
+      core = await node.blobCore(blobs)
+    } catch (err) {
+      // This load never gets a seq, so the idle check never ends it: leave its holders now, unless a newer load or a
+      // stop already did and the holders are theirs.
+      if (load === loads) endLoad()
+      throw err
+    }
     checkLoad(load)
     const token = randomHex(16)
     activeMedia = {
@@ -1380,9 +1388,15 @@ export function createCastController({
     }
   }
 
-  // Connects this device's node to the receiver's node, on the LAN when mDNS showed its address, and opens the cast
-  // channel on that connection (src/cast-control.js).
-  async function connectReceiver({ publicKey, lan = null, current = true }, handlers = {}) {
+  // Each channel to a receiver joins its peer under an owner of its own, so the end of one never leaves a peer that
+  // another channel, a pairing or a newer cast, still uses.
+  let holds = 0
+
+  // Connects this device's node to the receiver's node, on the LAN when mDNS showed its address, opens the cast
+  // channel on that connection (src/cast-control.js) and passes it to `use`. The channel and the peer join outlive
+  // `use` only when it calls `keep`, which returns the function that ends both; any failure, timeout or replacement
+  // before that ends them here.
+  async function withReceiver({ publicKey, lan = null, current = true }, handlers, use) {
     if (!HEX64.test(publicKey))
       throw new Error('This receiver has no key: pair it again with its link or code')
     if (!current)
@@ -1392,10 +1406,24 @@ export function createCastController({
     const node = getNode() || (ensureNode ? await ensureNode() : null)
     if (!node) throw new Error('P2P node is not started')
     node.joinLanTopic('cast', CAST_LAN_TOPIC)
-    const conn = await node.connectPeer(publicKey, { lan })
-    const control = await openControl(conn, handlers)
-    control.transport = node.isLanConnection(conn) ? 'lan' : 'p2p'
-    return control
+    const owner = `cast:${++holds}`
+    let control = null
+    let kept = false
+    const release = () => {
+      control?.close()
+      node.leavePeer?.(publicKey, { owner })
+    }
+    try {
+      const conn = await node.connectPeer(publicKey, { lan, owner })
+      control = await openControl(conn, handlers)
+      control.transport = node.isLanConnection(conn) ? 'lan' : 'p2p'
+      return await use(control, () => {
+        kept = true
+        return release
+      })
+    } finally {
+      if (!kept) release()
+    }
   }
 
   // Pairs with a receiver: by its link, which carries the token, or by the 6-character code on its screen. `address`
@@ -1432,22 +1460,15 @@ export function createCastController({
       token
     }
     if (!token) {
-      const control = await connectReceiver({
+      const target = { publicKey: key, lan: disc?.lan, current: disc ? disc.current : true }
+      const res = await withReceiver(target, {}, async (control) =>
+        pairedFromWire(await control.call('pair', pairToWire(normalizePairCode(code))))
+      )
+      record = {
+        id: res.deviceId || record.id,
+        name: cleanName(res.name || record.name, 'PearTube TV'),
         publicKey: key,
-        lan: disc?.lan,
-        current: disc ? disc.current : true
-      })
-      try {
-        const res = pairedFromWire(await control.call('pair', pairToWire(normalizePairCode(code))))
-        record = {
-          id: res.deviceId || record.id,
-          name: cleanName(res.name || record.name, 'PearTube TV'),
-          publicKey: key,
-          token: res.token || ''
-        }
-      } finally {
-        control.close()
-        getNode()?.leavePeer?.(key)
+        token: res.token || ''
       }
     }
     saved.set(record.id, record)
@@ -1468,34 +1489,30 @@ export function createCastController({
   // Each cast or attach owns the session only while no newer cast, attach or stop came after it: those take
   // seconds, and one that finishes after it was replaced must not install its connection.
   let attempt = 0
+  // A newer Play or Stop retires a film still resolving, before it can touch the relay.
+  let playIntent = 0
   function closeActiveTransport() {
     attempt++
+    // Not active by the time its channel closes: that close must not take the remote back.
     const session = active
     active = null
-    session?.control?.close()
-    if (session?.publicKey) getNode()?.leavePeer?.(session.publicKey)
-  }
-  function claim(mine, session) {
-    if (mine !== attempt) {
-      session.control?.close()
-      throw new Error('A newer cast or stop replaced this one')
-    }
-    active = session
-    return session
+    session?.release()
   }
 
-  // Opens the control channel for a cast or an attach. The session shows state pushes once `claim` makes it active.
-  async function openSession(receiverId, target) {
+  // Opens the control channel for a cast or an attach, subscribes, sends `wire` and makes the session the active one
+  // unless a newer cast, attach or stop replaced it. The session shows state pushes once it is active.
+  function openSession(receiverId, target, check, wire, timeoutMs) {
     const session = {
       receiverId,
-      publicKey: target.publicKey,
       receiverName: target.name,
       transport: '',
       token: target.token,
       state: idleCastState(),
-      control: null
+      control: null,
+      release: null,
+      stopping: 0
     }
-    session.control = await connectReceiver(target, {
+    const handlers = {
       onState: (state) => {
         if (active !== session) return
         session.state = state
@@ -1506,20 +1523,42 @@ export function createCastController({
       onClose: () => {
         if (active !== session) return
         active = null
+        session.release()
         emitChange()
-        if (!closing) castAttach({ receiverId }).catch(() => {})
+        if (!closing && !session.stopping) castAttach({ receiverId }).catch(() => {})
       }
+    }
+    // Each wait below can outlast a stop or a newer cast: after each, a replaced open sends the TV nothing more.
+    return withReceiver(target, handlers, async (control, keep) => {
+      session.control = control
+      session.transport = control.transport
+      check()
+      await control.call('subscribe', subscribeToWire(target.token))
+      check()
+      session.state = stateFromWire(await control.call('command', wire, timeoutMs))
+      check()
+      session.release = keep()
+      active = session
     })
-    session.transport = session.control.transport
-    return session
+  }
+
+  function stillCurrent(current) {
+    if (!current || closing) throw new Error('A newer cast or stop replaced this one')
   }
 
   // Per TV, the newest cast or attach until it settles. A connection carries one cast channel, so a newer one to the
   // same TV waits for it before it opens its own, and an attach to that TV shares it while no stop came after it. A TV
   // slow to answer never holds up another one.
   const opening = new Map()
-  function startSession(receiverId, command, timeoutMs) {
-    const done = openAndSend(receiverId, command, timeoutMs, opening.get(receiverId)?.done)
+  function startSession(receiverId, command, timeoutMs, checkIntent) {
+    checkIntent?.()
+    const done = openAndSend(
+      receiverId,
+      command,
+      timeoutMs,
+      opening.get(receiverId)?.done,
+      checkIntent
+    )
     const mine = { done, attempt }
     opening.set(receiverId, mine)
     const settle = () => {
@@ -1530,16 +1569,20 @@ export function createCastController({
   }
 
   // Opens a session with a receiver and sends it `command`: a load, or a status read to take over a TV that plays.
-  async function openAndSend(receiverId, command, timeoutMs, older) {
+  async function openAndSend(receiverId, command, timeoutMs, older, checkIntent) {
     const target = receiverTarget(receiverId)
     if (!target.token && target.auth !== 'open') {
       throw new Error(`Pair with ${target.name} using its 6-character TV code before casting`)
     }
     closeActiveTransport()
     const mine = attempt
+    const check = () => {
+      checkIntent?.()
+      stillCurrent(mine === attempt)
+    }
     // The older one has lost to this one: it closes its channel once its open or command settles.
     await older?.catch(() => {})
-    if (mine !== attempt) throw new Error('A newer cast or stop replaced this one')
+    check()
     const wire = commandToWire(command, target.token)
     // The link as the wire carries it: a link longer than the wire's limit loses its tail, parameters included.
     if (wire.action === 'load') {
@@ -1552,17 +1595,13 @@ export function createCastController({
     // A LAN link can replace the DHT link while the channel opens, closing the channel with the old connection. One
     // retry opens the session again on the link that is left, instead of making the sender wait out the command timeout.
     for (let tries = 0; ; tries++) {
-      let session = null
       try {
-        session = await openSession(receiverId, target)
-        await session.control.call('subscribe', subscribeToWire(target.token))
-        session.state = stateFromWire(await session.control.call('command', wire, timeoutMs))
-        claim(mine, session)
+        await openSession(receiverId, target, check, wire, timeoutMs)
         emitChange()
         return status()
       } catch (err) {
-        session?.control?.close()
         if (tries > 0 || closing || err?.message !== 'Receiver connection closed') throw err
+        check()
       }
     }
   }
@@ -1594,17 +1633,26 @@ export function createCastController({
     return { item, raw }
   }
 
-  async function castPlay({
-    receiverId,
-    key = null,
-    uri = null,
-    streamUrl = null,
-    title = null,
-    id = null,
-    size = 0,
-    startPositionMs = 0
-  }) {
+  async function castPlay(
+    {
+      receiverId,
+      key = null,
+      uri = null,
+      streamUrl = null,
+      title = null,
+      id = null,
+      size = 0,
+      startPositionMs = 0
+    },
+    checkWorker
+  ) {
+    const mine = ++playIntent
+    const check = () => {
+      checkWorker?.()
+      stillCurrent(mine === playIntent)
+    }
     const node = getNode() || (ensureNode ? await ensureNode() : null)
+    check()
     if (!node) throw new Error('P2P node is not started')
     const startPos = Math.max(0, Number(startPositionMs) || 0)
     const cleanStream = String(streamUrl || '').trim()
@@ -1614,7 +1662,7 @@ export function createCastController({
       let magnetUrl = cleanStream
       if (urlIsLoopback(cleanStream)) {
         const lanHost = String(getLanHost?.() || lanAddress(os.networkInterfaces()) || '').trim()
-        magnetUrl = await streamRelay.expose(cleanStream, lanHost)
+        magnetUrl = await streamRelay.expose(cleanStream, lanHost, check)
       } else {
         streamRelay.clear()
       }
@@ -1633,7 +1681,8 @@ export function createCastController({
             magnetUrl,
             startPositionMs: startPos
           },
-          20_000
+          20_000,
+          check
         )
       } catch (err) {
         // Only this cast's stream: a newer cast that replaced this one may already have exposed its own.
@@ -1642,9 +1691,11 @@ export function createCastController({
       }
     }
     const { item, raw } = await resolveEntryToCast(node, { key, uri })
+    check()
     // A sender that holds the film opens it, so the TV fetches it from this device over their connection. One that
     // does not leaves the download to the TV: no second 4K stream onto a phone's Wi-Fi.
     if (item.local || (item.cachedBytes || 0) > 0) await node.warm(raw)
+    check()
     streamRelay.clear()
     // With its channel, so the TV joins that channel's swarm; without one (a global-search hit), with the relays that
     // answered the search with it, as many as fit in the link the wire carries.
@@ -1667,36 +1718,56 @@ export function createCastController({
         magnetUrl,
         startPositionMs: startPos
       },
-      20_000
+      20_000,
+      check
     )
   }
 
   // Reconnects as a remote control to a TV receiver that is already playing on its own. While a TV is slow to answer,
   // the app may ask again from several places; those asks share the one in flight, so none replaces it before it opens.
-  function castAttach({ receiverId }) {
+  function castAttach({ receiverId }, checkWorker) {
     const inFlight = opening.get(receiverId)
     if (inFlight?.attempt === attempt) return inFlight.done
-    return startSession(receiverId, { action: 'status' }, 10_000)
+    return startSession(receiverId, { action: 'status' }, 10_000, checkWorker)
   }
 
   async function castControl(cmd) {
+    if (cmd.action === 'stop') return stopSession(true, true)
     const session = active
     if (!session) throw new Error('No active cast session')
     session.state = stateFromWire(
       await session.control.call('command', commandToWire(cmd, session.token))
     )
-    if (cmd.action === 'stop' && active === session) {
-      streamRelay.clear()
-      closeActiveTransport()
-    }
     emitChange()
     return status()
   }
 
-  async function castStop({ stopPlayback = true } = {}) {
-    // Also retires a cast still negotiating, so it can't take over after this stop.
-    if (active && stopPlayback) await castControl({ action: 'stop' }).catch(() => {})
-    streamRelay.clear()
+  function castStop({ stopPlayback = true } = {}) {
+    return stopSession(stopPlayback, false)
+  }
+
+  async function stopSession(stopPlayback, requireReply) {
+    // Retire only work that predates Stop. A newer Play may still be warming when the TV answers.
+    playIntent++
+    const mine = ++attempt
+    const session = active
+    if (requireReply && !session) throw new Error('No active cast session')
+    const releaseStream = streamRelay.captureRelease()
+    if (session && stopPlayback) {
+      session.stopping++
+      try {
+        await session.control.call('command', commandToWire({ action: 'stop' }, session.token))
+      } catch (err) {
+        if (requireReply) {
+          if (active !== session) releaseStream()
+          throw err
+        }
+      } finally {
+        session.stopping--
+      }
+    }
+    releaseStream()
+    if (mine !== attempt || active !== session) return status()
     closeActiveTransport()
     emitChange()
     return status()
@@ -1761,6 +1832,7 @@ export function createCastController({
     status,
     async close() {
       closing = true
+      playIntent++
       await streamRelay.close().catch(() => {})
       closeActiveTransport()
       const prevBrowse = browseHandle

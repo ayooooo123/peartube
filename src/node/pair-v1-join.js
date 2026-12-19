@@ -14,10 +14,11 @@ import {
   parsePairInvite
 } from '../pairing.js'
 import { isConnClosedErr, openPairProtoChannel, zeroizeBuf } from './pair-transport.js'
+import { leavePeer } from './peer-refs.js'
 
 export async function runPairJoin(
   ctx,
-  { claimWithSeed, claimWithMnemonic, setJoining, notify },
+  { claimWithSeed, claimWithMnemonic, lanTopicName, setJoining, notify },
   opts = {}
 ) {
   const { uri = '', code = '', deviceName = '', timeoutMs = 120_000, applyNow = true } = opts
@@ -28,7 +29,9 @@ export async function runPairJoin(
   const keys = derivePairKeys(invite.inviteSecret)
   const cleanDevName = cleanName(deviceName, 'New Device')
   const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: true, client: true })
-  ctx.net.joinLanTopic('pair:join', keys.pairTopic)
+  // Each attempt holds the LAN topic under its own name: one ending beside another released the
+  // other's hold.
+  ctx.net.joinLanTopic(lanTopicName, keys.pairTopic)
   const skipConns = new WeakSet()
   const deadline = Date.now() + timeoutMs
   let ctrl = null
@@ -43,7 +46,7 @@ export async function runPairJoin(
         invite,
         pairTopic: keys.pairTopic,
         topicSess,
-        lanTopicName: 'pair:join',
+        lanTopicName,
         deadline,
         skipConns,
         spec: PAIR,
@@ -168,7 +171,8 @@ export async function runPairJoin(
   } finally {
     setJoining(null)
     ctrl?.close()
-    ctx.net.leaveLanTopic('pair:join')
+    ctx.net.leaveLanTopic(lanTopicName)
+    if (invite.peerKey) leavePeer(ctx.net.swarm, lanTopicName, invite.peerKey)
     if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
     zeroizeBuf(sessionKey)
     zeroizeBuf(invite.inviteSecret)

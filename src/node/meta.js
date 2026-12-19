@@ -20,6 +20,7 @@ import {
 } from '../meta-wire.js'
 import { makeIsTrusted } from '../apply.js'
 import { applied } from './channel.js'
+import { createKeyOrder } from './key-order.js'
 import {
   buildAndPublishSnapshot,
   isRemovableKey,
@@ -53,6 +54,7 @@ export async function createMeta(ctx) {
   const caches = createMetaCaches(ctx, () => globalSeedFull)
   const { artCache, cardCache, detailCache, segmentsCache, removedMeta } = caches
   const sources = new Map() // metaKeyHex -> SourceState
+  const inKeyOrder = createKeyOrder() // adds and removals of each channel, in request order
   let peerMesh = null
   const metaApplyHooks = caches.createApplyHooks(() => peerMesh)
 
@@ -176,24 +178,28 @@ export async function createMeta(ctx) {
 
   async function addSource(spec, opts = {}) {
     const parsed = parseMetaSpec(spec, opts)
-    const existing = sources.get(parsed.key)
-    if (existing) {
-      if (parsed.alias) existing.alias = parsed.alias
-      if (parsed.seedFull !== undefined) {
-        existing.seedFull = Boolean(parsed.seedFull)
-        if (existing.seedFull || globalSeedFull)
-          seedMetaSource(ctx, existing, globalSeedFull).catch((err) => {
-            void err
-          })
+    // After the removals of this channel sent before it (their close destroys the wakeup at its
+    // end, which a source opened earlier would lose), and before those sent after it.
+    return inKeyOrder(parsed.key, async () => {
+      const existing = sources.get(parsed.key)
+      if (existing) {
+        if (parsed.alias) existing.alias = parsed.alias
+        if (parsed.seedFull !== undefined) {
+          existing.seedFull = Boolean(parsed.seedFull)
+          if (existing.seedFull || globalSeedFull)
+            seedMetaSource(ctx, existing, globalSeedFull).catch((err) => {
+              void err
+            })
+        }
+        return sourceView(existing)
       }
-      return sourceView(existing)
-    }
-    const src = await openMetaSource({
-      key: parsed.key,
-      alias: parsed.alias,
-      seedFull: Boolean(parsed.seedFull)
+      const src = await openMetaSource({
+        key: parsed.key,
+        alias: parsed.alias,
+        seedFull: Boolean(parsed.seedFull)
+      })
+      return sourceView(src)
     })
-    return sourceView(src)
   }
 
   async function closeSourceRecord(src) {
@@ -227,13 +233,17 @@ export async function createMeta(ctx) {
     const k = String(key || '')
       .trim()
       .toLowerCase()
-    const src = sources.get(k)
-    if (!src) return { removed: false }
-    sources.delete(k)
-    removedMeta.clearSource(k)
-    await closeSourceRecord(src)
-    ctx.update()
-    return { removed: true }
+    // To the end of the close: an add of this channel sent meanwhile waits for it, and this waits
+    // for an add sent before it.
+    return inKeyOrder(k, async () => {
+      const src = sources.get(k)
+      if (!src) return { removed: false }
+      sources.delete(k)
+      removedMeta.clearSource(k)
+      await closeSourceRecord(src)
+      ctx.update()
+      return { removed: true }
+    })
   }
 
   function listSources() {

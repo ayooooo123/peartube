@@ -9,17 +9,19 @@
 //     A single track lands in its album's folder as `NN - Title.ext`, or fails when nothing names its album
 //   - Jobs report `queued` (waiting on the peer) / `transferring` / `failed` with a plain reason; a peer that never
 //     answers or never connects back fails the job instead of leaving it at 0 bytes
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
   copyFileSync,
   existsSync,
   fstatSync,
+  fsyncSync,
+  lstatSync,
   mkdirSync,
-  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -63,22 +65,87 @@ const MAX_AUTO_WAKE_RESUMES = 3
 const STALE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const JOBS_FILENAME = 'soulseek-jobs.json'
 
-// The temp folder a placement makes for itself in the import folder (`mkdtempSync`). Its `owner` file holds a random
+// The temp folder a placement makes for itself in the import folder (`recordPartDir`). Its `owner` file holds a random
 // token that the job records before the first copy: a name alone does not make a folder the job's.
 const PART_DIR_PREFIX = '.slsk-part-'
 const PART_DIR_NAME = /^\.slsk-part-[A-Za-z0-9]{6}$/
+const PART_NAME_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 const PART_OWNER = 'owner'
 const PART_FILE = 'part'
+const PART_INTO = 'into'
 
 const placingError = (failure) =>
   `Moving the saved files into the import folder failed: ${failure}. The app tries again when it restarts.`
 
+// A plain file's identity on disk, `dev:ino` in decimal as the native engine writes it; a rename keeps it, so a
+// placement that finds it at the planned name knows the file there is its download. Undefined off Unix (as natively),
+// for anything but a plain file, and for a number past 2^53 that bare-fs and Node's non-bigint stat cannot hold exactly.
+function fileIdentity(path) {
+  try {
+    return identityAt(path)
+  } catch {
+    return undefined
+  }
+}
+
+// `fileIdentity` for a recovery: a lookup that fails other than by a missing path (`found`) throws, and is never
+// another file.
+function identityAt(path) {
+  if (process.platform === 'win32') return undefined
+  const st = found(() => lstatSync(path))
+  if (!st?.isFile() || !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino))
+    return undefined
+  return `${st.dev}:${st.ino}`
+}
+
+// What `read` returns, or null only when its path is not found (ENOENT). Any other failure (a folder that denies
+// access, a drive that fails) throws: a recovery that cannot see a file keeps what proves it, says why, and tries
+// again at the next start.
+function found(read) {
+  try {
+    return read()
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    throw err
+  }
+}
+
+// Whether `path` is there, through a link: false only when it is not found (`found`).
+function isThere(path) {
+  return found(() => statSync(path)) !== null
+}
+
+// The import folder that a plan was made in (absolute), when the plan records it.
+function planRoot(placing) {
+  const root = placing[0]?.root
+  return typeof root === 'string' ? resolve(root) : null
+}
+
+// Whether `path` is a folder that can be read and holds an entry. A missing, unreadable or empty folder answers false.
+function hasEntries(path) {
+  try {
+    return readdirSync(path).length > 0
+  } catch {
+    return false
+  }
+}
+
+// Sets or clears a plan entry's `identity`; an entry without one is written without the field.
+function setIdentity(p, identity) {
+  if (identity) p.identity = identity
+  else delete p.identity
+}
+
 // Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
 // into `partDir`, the placement's own temp folder on the side of `to`, and renames the copy onto `to`: a part copy never
-// sits at a name that another file can have. `rename` is for tests.
+// sits at a name that another file can have. The copy is on the disk before the source can go. Before the rename, a
+// note in the temp folder (`PART_INTO`) names the source, `to` and the copy's size: a stop after the rename leaves a
+// new file that the saved plan does not know, and the next placement finds by the note that the copy landed
+// (`landStoppedMove`). The note stays after the move: only `listPlaced` lets it go, once the file is on the list of
+// mirrored files. A temp folder that still holds a note takes no other move. `rename` is for tests.
 export function moveIntoPlace(from, to, partDir, rename = renameSync) {
   const free = () => {
-    if (existsSync(to))
+    if (isThere(to))
       throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
   }
   free()
@@ -92,10 +159,40 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
     )
   }
   const part = join(partDir, PART_FILE)
+  const into = join(partDir, PART_INTO)
+  if (isThere(into))
+    throw Object.assign(new Error('an earlier move in the temp folder has not finished'), {
+      code: 'EEXIST'
+    })
   copyFileSync(from, part)
+  const fd = openSync(part, 'r+')
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
   free()
+  writeFileSync(
+    into,
+    JSON.stringify({ from: resolve(from), to: resolve(to), size: statSync(part).size })
+  )
   rename(part, to)
   rmSync(from, { force: true })
+}
+
+// Puts the file `name`, which a placement moved into `dir`, on the list of mirrored files, which removal reads. Only
+// then the note of a move across file systems in the placement's temp folder `partDir` goes (`moveIntoPlace`): until
+// the list holds the file, the note is the proof that the file at its name is the download.
+export function listPlaced(dir, name, partDir) {
+  noteMirrored(dir, [name])
+  rmSync(join(partDir, PART_INTO), { force: true })
+}
+
+// Writes `text`, the sidecar of the placed file `file` (`<file>.json`: the id and title of a clip or film), unless one
+// is there. The write is durable and whole (`writeJsonState`): the note of a move goes only after it (`listPlaced`),
+// and a sidecar that a stop cut would never be written again.
+export function writeSidecar(file, text) {
+  if (!isThere(`${file}.json`)) writeJsonState(`${file}.json`, JSON.parse(text), { spaces: 0 })
 }
 
 // BareKit worklets on macOS/iOS (JSC/QuickJS) do not support dynamic `import()`, so
@@ -823,15 +920,22 @@ export function createSoulseekPlugin({
       )
         continue
       // A saved album whose library write still ran at close: the next import adds its files; a new download would
-      // place a second copy.
-      const saved = Boolean(entry.saved)
+      // place a second copy. A job with a plan is saved too, also one that an earlier version left unsaved: the plan
+      // puts its files in the import folder.
+      const saved = Boolean(entry.saved) || Array.isArray(entry.placing)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
-      removePartDir(entry.partDir)
-      const unplaced = Array.isArray(entry.placing) ? finishPlacing(workDir, entry.placing) : null
+      // The temp folder that a stopped placement left goes before the placement is tried again. Its record stays while
+      // the folder does not go (the drive is offline or read-only): it is the only way to find the copy that a stopped
+      // move left there.
+      const partDir =
+        entry.partDir && !removeStalePartDir(entry.partDir, entry.placing, workDir)
+          ? entry.partDir
+          : null
+      // A plan is finished once every job is loaded (below): its temp folder goes on the saved job list first.
+      const placing = Array.isArray(entry.placing) ? entry.placing : null
       let error = entry.error || null
-      if (unplaced) error = placingError(unplaced)
-      else if (closedWhileSaving || Array.isArray(entry.placing))
+      if (closedWhileSaving || placing)
         error = 'The app closed before the file reached the library. The next import adds it.'
 
       let diskBytes = 0
@@ -888,7 +992,8 @@ export function createSoulseekPlugin({
         error,
         ...(entry.note ? { note: entry.note } : {}),
         ...(saved ? { saved: true } : {}),
-        ...(unplaced ? { placing: entry.placing } : {}),
+        ...(placing ? { placing } : {}),
+        ...(partDir ? { partDir } : {}),
         ...(status === 'done' ? { size: bytes, sha256s: [] } : {}),
         cancelled: false,
         progressAt: now
@@ -904,21 +1009,46 @@ export function createSoulseekPlugin({
         autoResumes: Number(entry.autoResumes) || 0
       })
     }
+    for (const [id, job] of jobs) {
+      if (!job.placing) continue
+      const unplaced = finishPlacing(job, jobMeta.get(id).workDir)
+      if (unplaced) job.error = placingError(unplaced)
+    }
     if (jobs.size > 0) saveJobs()
   }
 
-  // A placement the process did not finish: `placing` was saved before the first file moved. Moves what is still in the
-  // download folder, so the next import finds every file and nothing is downloaded again. Returns null once every
-  // file is in place, else the first error: then the plan and the download folder stay for the next restart, because
-  // the download folder can hold the only full copy of a track.
-  function finishPlacing(workDir, placing) {
-    const root = resolve(stagingRoot)
+  // A placement of `job` the process did not finish: `placing` was saved before the first file moved. Moves what is
+  // still in the download folder `workDir`, so the next import finds every file and nothing is downloaded again.
+  // Returns null once every file is in place (the plan goes), else the first error: then the plan and the download
+  // folder stay for the next restart, because the download folder can hold the only full copy of a track.
+  function finishPlacing(job, workDir) {
+    const named = planRoot(job.placing)
+    const root = named ?? resolve(stagingRoot)
+    // A temp folder of an earlier placement that did not go keeps the only record of its copy: a new one would take
+    // the job's record.
+    if (job.partDir)
+      return `the temp folder ${job.partDir.dir} of an earlier placement could not be removed`
+    if (!importFolderUp(root)) return `the import folder ${root} is not available`
     let partDir
     try {
-      partDir = makePartDir()
+      // A plan from before plans named their import folder takes the one it places into, in the same save as the
+      // record of the temp folder: a later start that falls back to another folder (the drive is offline) still
+      // looks for the temp folder, and places, there.
+      // A plan entry without an identity (an earlier version wrote none) takes its download's in the same save: a
+      // rename keeps it, so a stop after the move and before the next save still finds which file at `to` is this
+      // download, and lists it as mirrored.
+      partDir = recordPartDir(job, root, {
+        placing: job.placing.map((p) => {
+          const entry = named ? { ...p } : { ...p, root }
+          if (!entry.identity && typeof p?.from === 'string' && p.from === basename(p.from))
+            setIdentity(entry, fileIdentity(join(workDir, p.from)))
+          return entry
+        })
+      })
     } catch (err) {
       return err?.message || String(err)
     }
+    const placing = job.placing
     // Every planned destination, then the name each file moved to: a file moved to a new name does not take a name
     // that another file of the plan holds, in any case or Unicode form (`freePath`).
     const reserved = placing.map((p) => resolve(root, String(p?.to || '')))
@@ -935,66 +1065,245 @@ export function createSoulseekPlugin({
         try {
           // This file's own planned name is not reserved against itself.
           const others = reserved.filter((_, j) => j !== i)
-          const dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir)
-          if (!dst) continue
-          reserved[i] = dst
-          p.to = relative(root, dst)
-          if (typeof p.sidecar === 'string' && !existsSync(`${dst}.json`))
-            writeFileSync(`${dst}.json`, p.sidecar)
-          noteMirrored(dirname(dst), [basename(dst)])
+          let dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir, (free) => {
+            // A new name goes into the plan before the move: after a stop past the rename, the file at that name
+            // is this download by the identity in the plan, and the next start lists it.
+            const to = p.to
+            p.to = relative(root, free)
+            if (!saveJobs()) {
+              p.to = to
+              throw new Error(
+                'The job list could not be saved, so no file was moved. The download is kept.'
+              )
+            }
+          })
+          if (dst) {
+            reserved[i] = dst
+            p.to = relative(root, dst)
+            // A copy across file systems is a new file: a list write that fails below keeps the proof of which file
+            // at `to` is this download.
+            setIdentity(p, fileIdentity(dst))
+          } else if (typeof p.identity === 'string' && identityAt(planned) === p.identity) {
+            // The download moved before the stop, and the list write after it may not have landed: the file at the
+            // planned name is this download only when it has the identity in the plan. A lookup that fails (an album
+            // folder that denies access) keeps the plan for the next start.
+            dst = planned
+          } else continue
+          if (typeof p.sidecar === 'string') writeSidecar(dst, p.sidecar)
+          listPlaced(dirname(dst), basename(dst), partDir.dir)
         } catch (err) {
           failure ||= err?.message || String(err)
           logger.warn('soulseek placement finish failed:', failure)
+          // Listing a later entry must not clear this move's recovery note, nor one that cannot be looked up.
+          let noted
+          try {
+            noted = isThere(join(partDir.dir, PART_INTO))
+          } catch {
+            noted = true
+          }
+          if (noted) break
         }
       }
     } finally {
-      removePartDir(partDir)
+      // A temp folder that does not go keeps its record, so a restart removes the copy that a stopped move left.
+      if (removePartDir(partDir, root)) delete job.partDir
     }
-    if (!failure) cleanupDir(workDir)
-    return failure
+    if (failure) return failure
+    delete job.placing
+    cleanupDir(workDir)
+    return null
   }
 
-  // A new temp folder for one placement, `{ dir, token }`. It is in the import folder, so that its copies are on the
-  // file system of the album folders.
-  function makePartDir() {
-    mkdirSync(stagingRoot, { recursive: true })
-    const dir = mkdtempSync(join(stagingRoot, PART_DIR_PREFIX))
-    const token = randomUUID()
-    writeFileSync(join(dir, PART_OWNER), token)
-    return { dir, token }
+  // Whether the import folder `root` is there. Only the storage's own `staging` folder is never a mount: it may be
+  // made. Any other import folder, the current one too, is not there while it is missing, cannot be read or holds no
+  // entry at all: an unmounted drive leaves no folder or an empty one, and files would go to the disk under it, where
+  // no import looks once the drive is back. The album folder of a plan is an entry, so a folder that holds it is
+  // there; so is a library that holds anything after its album folder was deleted. A read-only folder fails at the
+  // temp folder, and waits too.
+  function importFolderUp(root) {
+    return resolve(root) === resolve(storage, 'staging') || hasEntries(resolve(root))
+  }
+
+  // Saves the record of a new temp folder of a placement of `job` on the job list, with `fields` (the plan of a first
+  // placement), then makes the folder, in the import folder `root` so that its copies are on the file system of the
+  // album folders. A stop at any point leaves no temp folder without its record, and a stop in the middle of a copy
+  // leaves a part copy that a restart can find and remove. Throws when the list cannot be saved or the folder cannot be
+  // made; then nothing of the placement is left, and the job is as it was.
+  function recordPartDir(job, root, fields = {}) {
+    mkdirSync(root, { recursive: true })
+    const partDir = { dir: freePartDir(root), token: randomUUID() }
+    const before = Object.fromEntries(
+      [...Object.keys(fields), 'partDir'].map((key) => [key, job[key]])
+    )
+    const restore = () => {
+      for (const [key, value] of Object.entries(before)) {
+        if (value === undefined) delete job[key]
+        else job[key] = value
+      }
+    }
+    Object.assign(job, fields, { partDir })
+    if (!saveJobs()) {
+      restore()
+      throw new Error(
+        'The job list could not be saved, so no file was moved. The download is kept.'
+      )
+    }
+    let made = false
+    try {
+      mkdirSync(partDir.dir, { mode: 0o700 })
+      made = true
+      writeFileSync(join(partDir.dir, PART_OWNER), partDir.token)
+      return partDir
+    } catch (err) {
+      // The record goes with the folder. If this save fails, the record of a folder that is not there goes at the next
+      // start that finds the import folder.
+      if (!made || removeEmptyDir(partDir.dir)) {
+        restore()
+        saveJobs()
+      }
+      throw err
+    }
+  }
+
+  // A name for a new temp folder in `root` that no file takes.
+  function freePartDir(root) {
+    for (;;) {
+      const name = [...randomBytes(6)].map((byte) => PART_NAME_CHARS[byte % 62]).join('')
+      const dir = join(root, `${PART_DIR_PREFIX}${name}`)
+      if (!isThere(dir)) return dir
+    }
+  }
+
+  // Removes a temp folder that this placement just made, with the part of its owner file that was written. Answers
+  // whether the folder is gone.
+  function removeEmptyDir(dir) {
+    try {
+      rmSync(join(dir, PART_OWNER), { force: true })
+      rmdirSync(dir)
+      return true
+    } catch (err) {
+      logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      return false
+    }
   }
 
   // Removes the two files that a placement puts in its temp folder, then the folder if it is empty. A folder is the
-  // placement's only when it is directly in the import folder and its `owner` file holds the recorded token. Any other
-  // folder, and any other file in the folder, stays.
-  function removePartDir(record) {
+  // placement's only when it is directly in the import folder `root` and its `owner` file holds the recorded token.
+  // Any other folder, and any other file in the folder, stays. Answers whether nothing of the placement can be left
+  // there: false while a file of the folder does not go, or the folder is not found without proof that the drive is
+  // there.
+  function removePartDir(record, root = stagingRoot) {
     const dir = record?.dir
-    if (
-      typeof dir !== 'string' ||
-      typeof record.token !== 'string' ||
-      dirname(resolve(dir)) !== resolve(stagingRoot) ||
-      !PART_DIR_NAME.test(basename(dir))
-    )
-      return
+    if (!partDirIn(record, root)) return true
     try {
-      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return
+      if (readFileSync(join(dir, PART_OWNER), 'utf8') !== record.token) return true
+      // The note of a copy that landed is the only proof that the file at its name is that download: the folder and
+      // its record stay until the source goes and the list holds the file (`landStoppedMove`), which lets it go.
+      if (landedNote(record)) return false
+      // The note goes first: a note without its part copy says that the copy landed.
+      rmSync(join(dir, PART_INTO), { force: true })
       rmSync(join(dir, PART_FILE), { force: true })
       rmSync(join(dir, PART_OWNER))
       rmdirSync(dir)
+      return true
     } catch (err) {
-      if (err?.code !== 'ENOENT')
-        logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      // A folder that is not found is gone only while the import folder is there (`importFolderUp`): an unmounted
+      // drive leaves no folder or an empty one, and the drive still holds the temp folder.
+      if (err?.code === 'ENOENT') return importFolderUp(root)
+      logger.warn('soulseek temp folder removal failed:', err?.message || err)
+      return false
+    }
+  }
+
+  // Whether `record` names a temp folder directly in the import folder `root`, with a temp folder's name.
+  function partDirIn(record, root) {
+    return (
+      typeof record?.dir === 'string' &&
+      typeof record.token === 'string' &&
+      dirname(resolve(record.dir)) === resolve(root) &&
+      PART_DIR_NAME.test(basename(record.dir))
+    )
+  }
+
+  // Removes the temp folder that a stopped placement of `placing` left, before the placement is tried again: its part
+  // copy can take the room that the new copy needs. The folder is in the import folder of the plan. A move across file
+  // systems that stopped after its copy landed is finished first (`landStoppedMove`). Answers whether the record can
+  // go.
+  function removeStalePartDir(record, placing, workDir) {
+    const root = (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
+    landStoppedMove(record, placing, workDir, root)
+    return removePartDir(record, root)
+  }
+
+  // The note of the move whose copy landed in the placement's temp folder `record`, or null. The copy landed when the
+  // folder holds the note of the move and no part copy (only the rename onto `to` takes it), and a file of the copy's
+  // size is at the noted name. No note, or one that a stop cut: the copy did not land. A lookup that fails other than
+  // by a missing path (`found`) throws, and is never a copy that did not land: the note stays.
+  function landedNote(record) {
+    const owner = found(() => readFileSync(join(record.dir, PART_OWNER), 'utf8'))
+    if (owner !== record.token || isThere(join(record.dir, PART_FILE))) return null
+    const text = found(() => readFileSync(join(record.dir, PART_INTO), 'utf8'))
+    if (text === null) return null
+    let note
+    try {
+      note = JSON.parse(text)
+    } catch {
+      return null
+    }
+    if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
+    const stat = found(() => lstatSync(note.to))
+    return stat?.isFile() && stat.size === note.size ? note : null
+  }
+
+  // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy, or whose source did not
+  // go, left both files. When the temp folder holds the note of a copy that landed (`landedNote`) in the import folder
+  // `root`, the source in the download folder `workDir` goes, then the steps that follow a move: the sidecar and the
+  // list of mirrored files, and only then the note (`listPlaced`). The plan entry names where the file is, so the
+  // placement does not copy it again. A source that does not go, or a list that is not written, keeps the note, and
+  // the placement waits.
+  function landStoppedMove(record, placing, workDir, root) {
+    if (!Array.isArray(placing) || !partDirIn(record, root)) return
+    let note
+    try {
+      note = landedNote(record)
+    } catch (err) {
+      logger.warn('soulseek finding a stopped move failed:', err?.message || err)
+      return
+    }
+    const to = note && resolve(note.to)
+    const p = placing.find(
+      (p) =>
+        typeof p?.from === 'string' &&
+        p.from === basename(p.from) &&
+        resolve(workDir, p.from) === note?.from
+    )
+    if (!p || !to.startsWith(resolve(root) + sep)) return
+    try {
+      rmSync(note.from, { force: true })
+    } catch (err) {
+      logger.warn('soulseek source removal failed:', err?.message || err)
+      return
+    }
+    p.to = relative(resolve(root), to)
+    setIdentity(p, fileIdentity(to))
+    try {
+      if (typeof p.sidecar === 'string') writeSidecar(to, p.sidecar)
+      listPlaced(dirname(to), basename(to), record.dir)
+    } catch (err) {
+      logger.warn('soulseek finishing a stopped move failed:', err?.message || err)
     }
   }
 
   // Moves one saved download `src` to its `planned` name, or to a free name (`freePath`) when a file or a sidecar in
-  // the folder, or a path in `reserved`, takes that name in any case or Unicode form. Returns where it went. Returns
-  // null when `src` is gone: nothing then shows which file at the planned name is this download, so no file there is
-  // marked as mirrored or gets a sidecar. A file at the planned name is never taken as this download, even with the
-  // same bytes: only a file that this call moved is the provider's, and only that file can be removed.
-  function placeSaved(src, planned, reserved, partDir) {
-    if (!existsSync(src)) return null
+  // the folder, or a path in `reserved`, takes that name in any case or Unicode form; `renamed` takes that free name
+  // before the move, and a throw keeps the download where it is. Returns where it went. Returns
+  // null when `src` is gone: then only the plan's `identity` (`fileIdentity`) shows which file at the planned name is
+  // this download. A file at the planned name is never taken as this download for its bytes alone: only a file that
+  // this placement moved is the provider's, and only that file can be removed.
+  function placeSaved(src, planned, reserved, partDir, renamed) {
+    if (!isThere(src)) return null
     const dst = freePath(dirname(planned), basename(planned), reserved)
+    if (dst !== planned) renamed(dst)
     mkdirSync(dirname(dst), { recursive: true })
     moveFile(src, dst, partDir)
     return dst
@@ -1319,38 +1628,40 @@ export function createSoulseekPlugin({
         const moves = downloaded.map((d, i) => ({ d, dst: dsts[i] }))
         // The plan is saved before the first file moves: a process that stops between two moves, or before the next
         // save, comes back with `placing` and finishes the moves (`finishPlacing`). It must not download again: the
-        // next import adds the files.
-        job.placing = moves.map(({ d, dst }) => ({
-          from: basename(d.tmpPath),
-          to: relative(stagingRoot, dst),
-          ...(sidecar ? { sidecar } : {})
-        }))
-        // The temp folder is recorded with the plan, before any copy into it.
-        const wasSaved = job.saved
-        job.partDir = makePartDir()
-        Object.assign(job, { phase: 'importing', saved: true })
-        // A plan that is not saved cannot finish after a stop between two moves: no file moves, and the downloads
-        // stay in the download folder.
-        if (!saveJobs()) {
-          removePartDir(job.partDir)
-          delete job.partDir
-          delete job.placing
-          job.saved = wasSaved
-          throw new Error(
-            'The job list could not be saved, so no file was moved. The download is kept.'
-          )
-        }
+        // next import adds the files. `root` is the import folder at plan time: a restart can sweep another folder
+        // (this one was read-only or gone), and the files still go here.
+        const placing = moves.map(({ d, dst }) => {
+          const p = {
+            from: basename(d.tmpPath),
+            to: relative(stagingRoot, dst),
+            root: resolve(stagingRoot),
+            ...(sidecar ? { sidecar } : {})
+          }
+          setIdentity(p, fileIdentity(d.tmpPath))
+          return p
+        })
+        // The plan, its temp folder and `saved` are saved in one step: a job with a plan is saved, so it is never
+        // downloaded again (`retryJob`). A plan that is not saved cannot finish after a stop between two moves: no
+        // file moves, the job keeps no plan and may still be retried, and the downloads stay in the download folder.
+        recordPartDir(job, stagingRoot, { placing, phase: 'importing', saved: true })
         try {
-          for (const { d, dst } of moves) {
+          for (const [i, { d, dst }] of moves.entries()) {
             placed.add(basename(dst))
             moveFile(d.tmpPath, dst, job.partDir.dir)
-            if (sidecar) writeFileSync(`${dst}.json`, sidecar)
+            // A copy across file systems is a new file: the plan takes its identity, so a list write that fails below
+            // leaves the proof of which file at `to` is this download (the failed job's save writes the plan).
+            setIdentity(job.placing[i], fileIdentity(dst))
+            // The sidecar, then the list, before the note of a copy goes: once the note is gone, a restart's
+            // `finishPlacing` that finds this file's download gone skips it, so what it would write must be on the
+            // disk already. Noted as it lands: only the list keeps the file on the list of files the relay mirrored.
+            if (sidecar) writeSidecar(dst, sidecar)
+            listPlaced(finalAlbumDir, basename(dst), job.partDir.dir)
           }
         } finally {
-          removePartDir(job.partDir)
-          delete job.partDir
+          // A temp folder that does not go (the drive went offline) keeps its record, so a restart removes the copy
+          // that a stopped move left in it.
+          if (removePartDir(job.partDir, stagingRoot)) delete job.partDir
         }
-        noteMirrored(finalAlbumDir, placed)
         delete job.placing
         saveJobs()
         cleanupDir(workDir)
@@ -1657,14 +1968,16 @@ export function createSoulseekPlugin({
     if (j.status !== 'announcing') {
       // A job with files not yet placed holds the only full copy: it goes only once the moves succeed.
       if (j.placing && meta) {
-        const failure = finishPlacing(meta.workDir, j.placing)
+        // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves
+        // need.
+        if (removeStalePartDir(j.partDir, j.placing, meta.workDir)) delete j.partDir
+        const failure = finishPlacing(j, meta.workDir)
         if (failure) {
           j.error = placingError(failure)
           saveJobs()
           onchange?.()
           return publicSlskJob(j)
         }
-        delete j.placing
       }
       if (persistJobs && meta?.workDir) cleanupDir(meta.workDir)
       jobs.delete(jobId)

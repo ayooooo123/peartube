@@ -298,7 +298,7 @@ export function createAutoMirrorController({
   isShuttingDown
 }) {
   let task = null
-  let again = false
+  let queued = null
   // Aborted by a pause: stops the running scan before its next outside request.
   let stop = null
   let activeKey = ''
@@ -307,7 +307,7 @@ export function createAutoMirrorController({
   const mirroring = () =>
     cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
-  async function run(node) {
+  async function run(node, resume) {
     stop = createAbortController()
     const { signal } = stop
     const saved = readSavedMetaChannel()
@@ -322,7 +322,13 @@ export function createAutoMirrorController({
       let reason = 'it opened read-only'
       let writable = false
       try {
-        writable = Boolean((await node.meta.addSource(metaKey))?.writable)
+        // A follow already opened its source. A later DELETE may be closing it now;
+        // never queue another open behind that removal.
+        const source = resume
+          ? node.meta.listSources().find((s) => s.key === metaKey)
+          : await node.meta.addSource(metaKey)
+        if (resume && !source) return
+        writable = Boolean(source?.writable)
       } catch (err) {
         reason = reasonOf(err)
       }
@@ -334,7 +340,7 @@ export function createAutoMirrorController({
         return
       }
     } else {
-      if (!mirroring()) return
+      if (resume || !mirroring()) return
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
       activeKey = metaKey
       saveMetaChannelKey(metaKey)
@@ -349,22 +355,23 @@ export function createAutoMirrorController({
   }
 
   // Opens the own channel and, when the auto-mirror is on, mirrors into it. A call during a run runs once more after it.
-  function trigger() {
+  function trigger(resume = false) {
     if (isShuttingDown() || !getStateNode()?.meta) return
     if (task) {
-      again = true
+      queued = resume
       return
     }
-    const cur = run(getStateNode())
+    const cur = run(getStateNode(), resume)
       .catch((err) => {
         console.error(JSON.stringify({ msg: 'auto-mirror metadata failed', error: reasonOf(err) }))
       })
       .finally(() => {
         if (task !== cur) return
         task = null
-        if (again) {
-          again = false
-          trigger()
+        if (queued !== null) {
+          const next = queued
+          queued = null
+          trigger(next)
         }
       })
     task = cur
@@ -387,10 +394,11 @@ export function createAutoMirrorController({
     else if (removedKey === saved.key) followed = false
     else return
     if (followed) {
+      if (!sources.some((s) => metaKeyOf(s.key) === saved.key)) return
       if (!saved.paused && channelStatus?.state !== 'paused') return
       if (saved.paused) saveMetaChannelKey(saved.key)
       channelStatus = null
-      trigger()
+      trigger(true)
       return
     }
     stop?.abort()

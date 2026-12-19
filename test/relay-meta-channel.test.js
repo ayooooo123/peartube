@@ -45,12 +45,14 @@ function relay(t, { saved, open: firstOpen, catalog = [], onLookup = () => {} })
   const calls = []
   // Each catalog record the mirror looks up without a card is then fetched from Cinemeta.
   const lookups = []
+  let followedSources = []
   const node = {
     search: async () => {
       calls.push('mirror')
       return catalog.map((id) => ({ id }))
     },
     meta: {
+      listSources: () => followedSources,
       getCard: async (id) => {
         lookups.push(id)
         await onLookup(lookups.length, r)
@@ -84,10 +86,8 @@ function relay(t, { saved, open: firstOpen, catalog = [], onLookup = () => {} })
   }
   // The meta UI follows (`added`) or unfollows (`removed`) one source; `keys` is the followed list after it.
   async function follow({ keys, ...change }) {
-    ctrl.noteMetaSources?.(
-      keys.map((key) => ({ key })),
-      change
-    )
+    followedSources = keys.map((key) => ({ key, writable: true }))
+    ctrl.noteMetaSources?.(followedSources, change)
     await ctrl.wait()
   }
   // A restart with the corestore restored: the saved channel opens as `nextOpen` answers.
@@ -204,7 +204,7 @@ const LIFECYCLE = [
     followed: [],
     open: writable,
     steps: [{ keys: [OLD], added: `peartube://meta/${OLD}` }],
-    calls: [`addSource ${OLD}`, 'mirror'],
+    calls: ['mirror'],
     file: { key: OLD },
     status: { key: OLD, state: 'ok', error: '' }
   }
@@ -284,6 +284,91 @@ for (const refollow of [false, true]) {
     assert.equal(list.find((s) => s.key === OLD)?.alias, refollow ? 'new owner' : undefined)
     assert.equal(list.find((s) => s.key === other.key)?.alias, 'unrelated')
     assert.equal(result.removed, true)
+  })
+}
+
+for (const refollow of [false, true]) {
+  test(`owner DELETE overtakes paused-channel follow; later follow=${refollow}`, async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'meta-owner-'))
+    const node = await createNode({ storage, bootstrap: [] })
+    t.after(async () => {
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const { key } = await node.meta.createChannel({ alias: 'Local Relay' })
+    await node.meta.removeSource(key)
+    const persistence = createRelayPersistence({
+      storage,
+      env: {},
+      cfg: () => false,
+      getNode: () => node
+    })
+    persistence.saveMetaChannelKey(key, { paused: true })
+    const ctrl = createAutoMirrorController({
+      ...persistence,
+      cfg: (name) => ON[name],
+      getStateNode: () => node,
+      isShuttingDown: () => false
+    })
+    ctrl.trigger()
+    await ctrl.wait()
+    // Hold the POST while DELETE queues its removal. Deliver the POST notification
+    // first, with its source snapshot, as the real per-key queue permits.
+    const opened = Promise.withResolvers()
+    const removing = Promise.withResolvers()
+    const notified = Promise.withResolvers()
+    let snapshot
+    const meta = {
+      ...node.meta,
+      listSources: () => snapshot ?? node.meta.listSources(),
+      async addSource(...args) {
+        const source = await node.meta.addSource(...args)
+        snapshot = node.meta.listSources()
+        opened.resolve()
+        await removing.promise
+        return source
+      },
+      async removeSource(k) {
+        const result = await node.meta.removeSource(k)
+        removing.resolve()
+        await notified.promise
+        snapshot = null
+        return result
+      }
+    }
+    const api = createApi({
+      node: { meta },
+      apiToken: TOKEN,
+      onMetaSourcesChanged: (list, change) => {
+        ctrl.noteMetaSources?.(list, change)
+        if (!change?.removed) notified.resolve()
+      }
+    })
+    await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+    t.after(() => api.close())
+    const url = `http://127.0.0.1:${api.address().port}/v1/meta/sources`
+    const headers = { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' }
+    const follow = () => fetch(url, { method: 'POST', headers, body: JSON.stringify({ key }) })
+    const first = follow()
+    await opened.promise
+    const deletion = fetch(`${url}/${key}`, { method: 'DELETE', headers })
+    assert.equal((await first).status, 200)
+    assert.equal((await deletion).status, 200)
+    await ctrl.wait()
+    assert.equal(
+      node.meta.listSources().some((s) => s.key === key),
+      false
+    )
+    assert.equal(ctrl.status?.()?.state, 'paused')
+    if (refollow) {
+      assert.equal((await follow()).status, 200)
+      await ctrl.wait()
+      assert.equal(
+        node.meta.listSources().some((s) => s.key === key),
+        true
+      )
+      assert.equal(ctrl.status()?.state, 'ok')
+    }
   })
 }
 

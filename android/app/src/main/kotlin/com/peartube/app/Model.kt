@@ -1226,6 +1226,30 @@ data class AccountNetworkPrefsMergePlan(
     }
 }
 
+/**
+ * One library collection (Liked Songs, followed artists) merged per item by Account Sync: [put] holds account
+ * records this device lacks or holds older, [remove] the ids another device removed later, and [upload] the ids
+ * only this device holds, to write to the account.
+ */
+data class AccountLibrarySetPlan(
+    val put: List<JSONObject> = emptyList(),
+    val remove: List<String> = emptyList(),
+    val upload: List<String> = emptyList(),
+) {
+    companion object {
+        fun from(json: JSONObject?): AccountLibrarySetPlan {
+            if (json == null) return AccountLibrarySetPlan()
+            val putArr = json.optJSONArray("put")
+            val put = if (putArr == null) emptyList() else (0 until putArr.length()).mapNotNull { putArr.optJSONObject(it) }
+            return AccountLibrarySetPlan(
+                put = put,
+                remove = json.optJSONArray("remove").strings().map { it.trim() }.filter { it.isNotEmpty() },
+                upload = json.optJSONArray("upload").strings().map { it.trim() }.filter { it.isNotEmpty() },
+            )
+        }
+    }
+}
+
 data class AccountMergePlan(
     val sources: AccountSourcesMergePlan = AccountSourcesMergePlan(),
     val watchHistory: AccountWatchMergePlan = AccountWatchMergePlan(),
@@ -1236,6 +1260,8 @@ data class AccountMergePlan(
     val visitedShelves: AccountVisitedShelvesMergePlan = AccountVisitedShelvesMergePlan(),
     val networkPrefs: AccountNetworkPrefsMergePlan = AccountNetworkPrefsMergePlan(),
     val albumArt: Map<String, JSONObject> = emptyMap(),
+    val likedSongs: AccountLibrarySetPlan = AccountLibrarySetPlan(),
+    val followedArtists: AccountLibrarySetPlan = AccountLibrarySetPlan(),
 ) {
     companion object {
         fun from(json: JSONObject?): AccountMergePlan {
@@ -1260,6 +1286,8 @@ data class AccountMergePlan(
                 visitedShelves = AccountVisitedShelvesMergePlan.from(json.optJSONObject("visitedShelves")),
                 networkPrefs = AccountNetworkPrefsMergePlan.from(json.optJSONObject("networkPrefs")),
                 albumArt = parsedAlbumArt,
+                likedSongs = AccountLibrarySetPlan.from(json.optJSONObject("likedSongs")),
+                followedArtists = AccountLibrarySetPlan.from(json.optJSONObject("followedArtists")),
             )
         }
     }

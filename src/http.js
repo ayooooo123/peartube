@@ -570,6 +570,11 @@ export function createApi(state) {
       const n = requireNode(node)
       if (req.method === 'GET' && path === '/v1/account/status') return n.accountSyncStatus()
       if (req.method === 'GET' && path === '/v1/account/state') return n.accountState()
+      // The page's own library state (Liked Songs) against the account's: what to add, drop and upload.
+      if (req.method === 'POST' && path === '/v1/account/merge-plan') {
+        const { localSnapshot } = await body(req)
+        return n.accountMergePlan(localSnapshot || {})
+      }
       if (req.method === 'PUT' && path === '/v1/account/item') {
         const { key, value } = await body(req)
         const res = await n.accountPut(key, value)

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
@@ -147,6 +148,32 @@ pub struct SavedSongRecord {
 }
 
 impl SavedSongRecord {
+    /// The Account Sync record of a liked song: metadata only, so every device can list it and find a copy.
+    pub fn to_like_account_value(&self) -> Value {
+        let mut value = json!({
+            "id": self.id,
+            "title": self.title,
+            "artist": self.artist,
+            "album": self.album,
+            "albumKey": self.album_key,
+            "entryKey": self.entry_key,
+            "artUrl": self.art_url,
+            "externalVideoId": self.external_video_id,
+            "likedAt": self.timestamp_ms,
+        });
+        if let Some(source) = self.external_stream_source.as_deref().filter(|s| !s.is_empty()) {
+            value["externalStreamSource"] = json!(source);
+        }
+        value
+    }
+
+    /// Reads an Account Sync like record ([`Self::to_like_account_value`]).
+    pub fn from_like_account_value(value: &Value) -> Option<Self> {
+        let mut record: Self = serde_json::from_value(value.clone()).ok()?;
+        record.timestamp_ms = value.get("likedAt").and_then(Value::as_u64).unwrap_or(0);
+        normalize_record(record)
+    }
+
     pub fn monogram_text(&self) -> String {
         let src = if self.album.trim().is_empty() {
             &self.title
@@ -276,35 +303,39 @@ fn default_version() -> u32 {
     1
 }
 
+fn normalize_record(mut item: SavedSongRecord) -> Option<SavedSongRecord> {
+    item.title = item.title.trim().to_string();
+    item.artist = item.artist.trim().to_string();
+    item.album = item.album.trim().to_string();
+    if item.id.trim().is_empty() {
+        item.id = canonical_song_id_with_fallback(
+            &item.title,
+            &item.artist,
+            &item.album,
+            &item.entry_key,
+            &item.external_video_id,
+        );
+    }
+    if item.id.is_empty() || item.title.is_empty() {
+        return None;
+    }
+    if item.seed == 0 {
+        item.seed = sleeve_hash(&format!("{}|{}|{}|{}", item.artist, item.album, item.title, item.id));
+        item.hue = item.seed % 360;
+    }
+    if item.play_count == 0 {
+        item.play_count = 1;
+    }
+    Some(item)
+}
+
 fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
     let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
         return Vec::new();
     };
     let mut seen = HashSet::with_capacity(env.items.len());
     let mut out = Vec::with_capacity(env.items.len());
-    for mut item in env.items {
-        item.title = item.title.trim().to_string();
-        item.artist = item.artist.trim().to_string();
-        item.album = item.album.trim().to_string();
-        if item.id.trim().is_empty() {
-            item.id = canonical_song_id_with_fallback(
-                &item.title,
-                &item.artist,
-                &item.album,
-                &item.entry_key,
-                &item.external_video_id,
-            );
-        }
-        if item.id.is_empty() || item.title.is_empty() {
-            continue;
-        }
-        if item.seed == 0 {
-            item.seed = sleeve_hash(&format!("{}|{}|{}|{}", item.artist, item.album, item.title, item.id));
-            item.hue = item.seed % 360;
-        }
-        if item.play_count == 0 {
-            item.play_count = 1;
-        }
+    for item in env.items.into_iter().filter_map(normalize_record) {
         if seen.insert(item.id.clone()) {
             out.push(item);
         }
@@ -367,6 +398,35 @@ pub fn toggle_liked(
         items.insert(0, record);
         (true, None)
     }
+}
+
+/// Account Sync key of one liked song.
+pub fn like_account_key(id: &str) -> String {
+    format!("like:{id}")
+}
+
+/// Applies an Account Sync Liked Songs plan. Returns whether `items` changed. A record the device holds keeps
+/// its sleeve colour and play count.
+pub fn apply_liked_plan(items: &mut Vec<SavedSongRecord>, put: &[Value], remove: &[String]) -> bool {
+    if put.is_empty() && remove.is_empty() {
+        return false;
+    }
+    let drop: HashSet<&str> = remove.iter().map(String::as_str).collect();
+    items.retain(|r| !drop.contains(r.id.as_str()));
+    for value in put {
+        let Some(mut record) = SavedSongRecord::from_like_account_value(value) else {
+            continue;
+        };
+        if let Some(pos) = items.iter().position(|r| r.id == record.id) {
+            let held = items.remove(pos);
+            record.hue = held.hue;
+            record.seed = held.seed;
+            record.play_count = held.play_count;
+        }
+        items.push(record);
+    }
+    items.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    true
 }
 
 pub fn restore_liked(items: &mut Vec<SavedSongRecord>, record: SavedSongRecord) {
@@ -502,5 +562,56 @@ mod tests {
             assert!(row.saved);
             assert!(!row.is_yt);
         }
+    }
+
+    #[test]
+    fn account_liked_plan_adds_other_devices_likes_and_drops_their_unlikes() {
+        let held = SavedSongRecord {
+            id: "sig:delete|payback".into(),
+            title: "Payback".into(),
+            artist: "Delete".into(),
+            hue: 7,
+            seed: 7,
+            timestamp_ms: 100,
+            play_count: 3,
+            ..SavedSongRecord::default()
+        };
+        let unliked = SavedSongRecord {
+            id: "sig:delete|formula".into(),
+            title: "Formula".into(),
+            artist: "Delete".into(),
+            timestamp_ms: 90,
+            ..SavedSongRecord::default()
+        };
+        let from_phone = SavedSongRecord {
+            id: "sig:delete|orbit".into(),
+            title: "Orbit".into(),
+            artist: "Delete".into(),
+            album: "Lift".into(),
+            timestamp_ms: 300,
+            ..SavedSongRecord::default()
+        };
+        let refreshed = SavedSongRecord {
+            album: "Lift".into(),
+            timestamp_ms: 200,
+            ..held.clone()
+        };
+        let plan: crate::worker::AccountMergePlan = serde_json::from_value(json!({
+            "likedSongs": {
+                "put": [from_phone.to_like_account_value(), refreshed.to_like_account_value()],
+                "remove": [unliked.id.clone()],
+                "upload": ["sig:delete|local"]
+            }
+        }))
+        .expect("AccountMergePlan");
+        let mut items = vec![held, unliked];
+
+        assert!(apply_liked_plan(&mut items, &plan.liked_songs.put, &plan.liked_songs.remove));
+
+        let ids: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["sig:delete|orbit", "sig:delete|payback"]);
+        assert_eq!((items[0].album.as_str(), items[0].timestamp_ms), ("Lift", 300));
+        assert_eq!((items[1].hue, items[1].play_count, items[1].album.as_str()), (7, 3, "Lift"));
+        assert_eq!(plan.liked_songs.upload, vec!["sig:delete|local".to_string()]);
     }
 }

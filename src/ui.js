@@ -2516,6 +2516,8 @@ async function refresh () {
     noticeJobs(!S.loaded)
     S.loaded = true
     restoreMusic()
+    migrateLegacyLiked()
+    syncLikedWithAccount()
   } catch (err) {
     S.offline = !needsToken
   }
@@ -3114,12 +3116,19 @@ function toggleAlbum (t) {
 const LIKED_KEY = 'peartube.likedSongs.v1'
 const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
 const likedMap = new Map()
+// Likes saved before song ids matched the apps' ids, keyed by the old id until the library lists their song.
+const legacyLiked = new Set()
 function loadLiked () {
   try {
     const raw = JSON.parse(localStorage.getItem(LIKED_KEY) || '[]')
     if (!Array.isArray(raw)) return
     for (const item of raw) {
-      if (item && typeof item.id === 'string' && item.id) likedMap.set(item.id, item)
+      if (!item || typeof item.id !== 'string' || !item.id) continue
+      if (item.id.startsWith('song:')) {
+        const id = songSigId(item.artist, item.title)
+        if (id) likedMap.set(id, { ...item, id })
+        else { likedMap.set(item.id, item); legacyLiked.add(item.id) }
+      } else likedMap.set(item.id, item)
     }
   } catch (err) { /* ignore storage errors */ }
 }
@@ -3128,19 +3137,73 @@ function saveLiked () {
   const list = [...likedMap.values()].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0))
   try { localStorage.setItem(LIKED_KEY, JSON.stringify(list)) } catch (err) { /* ignore storage errors */ }
 }
+// Re-keys the old likes of songs with no artist once the library lists them. Until then they stay on this page.
+let legacyScanned = -1
+function migrateLegacyLiked () {
+  if (!legacyLiked.size || legacyScanned === S.entries.length) return
+  legacyScanned = S.entries.length
+  let changed = false
+  for (const e of S.entries) {
+    const old = 'song:|' + fold(stripFeat(trackName(e)))
+    if (!legacyLiked.has(old)) continue
+    const id = canonicalSongId(e, tileOf(e))
+    if (!likedMap.has(id)) likedMap.set(id, { ...likedMap.get(old), id, entryKey: e.key || '' })
+    likedMap.delete(old)
+    legacyLiked.delete(old)
+    changed = true
+  }
+  if (changed) saveLiked()
+}
+// Liked Songs belong to the account: each like or unlike is one account record (like:<song id>), so every device
+// of the account shows the same hearts. The page keeps its own copy and merges the account's on each refresh.
+const likeRecord = r => ({ id: r.id, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '', likedAt: r.addedAt || 0 })
+function putLikedToAccount (r) {
+  return api('/v1/account/item', { method: 'PUT', body: { key: 'like:' + r.id, value: likeRecord(r) } })
+}
+function deleteLikedFromAccount (id) {
+  api('/v1/account/item?key=' + encodeURIComponent('like:' + id), { method: 'DELETE' }).catch(() => {})
+}
+let likedSyncAt = 0
+let likedSyncing = false
+async function syncLikedWithAccount () {
+  if (likedSyncing || !S.settings || needsToken || (S.vault && S.vault.locked) || Date.now() < likedSyncAt) return
+  likedSyncing = true
+  likedSyncAt = Date.now() + 5000
+  try {
+    const mine = [...likedMap.values()].filter(r => !legacyLiked.has(r.id))
+    const localSnapshot = { likedSongs: mine.map(r => ({ id: r.id, likedAt: r.addedAt || 0 })) }
+    const plan = (await api('/v1/account/merge-plan', { body: { localSnapshot } })).likedSongs || {}
+    let changed = false
+    for (const id of plan.remove || []) changed = likedMap.delete(id) || changed
+    for (const r of plan.put || []) {
+      likedMap.set(r.id, { id: r.id, addedAt: r.likedAt || 0, title: r.title || '', artist: r.artist || '', album: r.album || '', albumKey: r.albumKey || '', entryKey: r.entryKey || '' })
+      changed = true
+    }
+    if (changed) { saveLiked(); syncLikedUi() }
+    for (const id of plan.upload || []) if (likedMap.has(id)) await putLikedToAccount(likedMap.get(id))
+  } catch (err) {
+    // No account on this relay yet, or it refused a write: ask again in a minute, not on every refresh.
+    likedSyncAt = Date.now() + 60000
+  } finally {
+    likedSyncing = false
+  }
+}
 function stripFeat (s) {
   return String(s || '')
     .replace(/\\s*[\\(\\[]\\s*(?:feat\\.?|ft\\.?|featuring)\\b[^\\)\\]]*[\\)\\]]/gi, '')
     .replace(/\\s+(?:feat\\.?|ft\\.?|featuring)\\b.+$/i, '')
     .trim()
 }
+// The apps' song id: sig:<artist>|<title without featured credits>, so a heart matches on every device.
+function songSigId (artist, title) {
+  const a = fold(artist)
+  const t = fold(stripFeat(title))
+  return a && t ? 'sig:' + a + '|' + t : ''
+}
 function canonicalSongId (e, t) {
   if (!e) return ''
   const rawArtist = (e.music && e.music.artist) || (t && t.artist) || ''
-  const artist = fold(stripFeat(rawArtist))
-  const title = fold(stripFeat(trackName(e)))
-  if (artist || title) return 'song:' + artist + '|' + title
-  return 'key:' + String(e.key || '')
+  return songSigId(rawArtist, trackName(e)) || 'key:' + String(e.key || '')
 }
 function isLiked (e, t) {
   const id = canonicalSongId(e, t)
@@ -3201,26 +3264,32 @@ function toggleLiked (e, t, btn) {
     likedMap.delete(id)
     saveLiked()
     syncLikedUi()
+    deleteLikedFromAccount(id)
     toast('Removed “' + name + '” from Liked Songs', {
       label: 'Undo',
       onclick: () => {
         likedMap.set(id, prev)
         saveLiked()
         syncLikedUi()
+        putLikedToAccount(prev).catch(() => {})
         toast('Restored “' + name + '” to Liked Songs')
       }
     })
     return
   }
-  likedMap.set(id, {
+  const liked = {
     id,
     addedAt: Date.now(),
     title: name,
     artist: (e.music && e.music.artist) || (resolvedTile && resolvedTile.artist) || '',
-    albumKey: resolvedTile ? resolvedTile.key : ''
-  })
+    album: (e.music && e.music.album) || (resolvedTile && resolvedTile.title) || '',
+    albumKey: resolvedTile ? resolvedTile.key : '',
+    entryKey: e.key || ''
+  }
+  likedMap.set(id, liked)
   saveLiked()
   syncLikedUi()
+  putLikedToAccount(liked).catch(() => {})
   if (btn && btn.isConnected) {
     btn.classList.remove('pop')
     void btn.offsetWidth

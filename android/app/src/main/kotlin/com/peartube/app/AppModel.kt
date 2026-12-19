@@ -1595,6 +1595,12 @@ class AppModel(private val app: Application) {
         scope.launch(Dispatchers.IO) {
             likedSongsStore.save(updated)
         }
+        val liked = updated.firstOrNull { it.id == record.id }
+        if (nowLiked && liked != null) {
+            pushAccountPut(LibrarySyncReducer.likeKey(liked.id), liked.toLikeAccountJson())
+        } else if (!nowLiked) {
+            pushAccountDelete(LibrarySyncReducer.likeKey(record.id))
+        }
         return nowLiked
     }
 
@@ -1603,6 +1609,9 @@ class AppModel(private val app: Application) {
         likedSongs.value = updated
         scope.launch(Dispatchers.IO) {
             likedSongsStore.save(updated)
+        }
+        updated.firstOrNull { it.id == record.id }?.let {
+            pushAccountPut(LibrarySyncReducer.likeKey(it.id), it.toLikeAccountJson())
         }
     }
 
@@ -1653,10 +1662,18 @@ class AppModel(private val app: Application) {
             subscribers = subscribers.trim(),
             songs = savedSongs,
         )
+        val unfollowed = favoriteArtists.value.filter { it.matches(record.browseId, record.name) }
         val (updated, nowFavorited) = FavoriteArtistReducer.toggleFavorite(favoriteArtists.value, record)
         favoriteArtists.value = updated
         scope.launch(Dispatchers.IO) {
             favoriteArtistsStore.save(updated)
+        }
+        if (nowFavorited) {
+            updated.firstOrNull { it.matches(record.browseId, record.name) }?.let {
+                pushAccountPut(LibrarySyncReducer.artistKey(it.accountId), it.toAccountJson())
+            }
+        } else {
+            unfollowed.forEach { pushAccountDelete(LibrarySyncReducer.artistKey(it.accountId)) }
         }
         if (nowFavorited && savedSongs.size < 10) {
             // Backfill the artist's full discography so "Include followed artists" in Liked Songs has all tracks.
@@ -10488,6 +10505,12 @@ class AppModel(private val app: Application) {
             .put("privateRouting", curSettings.privateRouting)
             .put("relayThrough", JSONArray(curSettings.relayThrough))
             .put("bootstrap", JSONArray(curSettings.bootstrap))
+        val likedArr = JSONArray().apply {
+            likedSongs.value.forEach { put(JSONObject().put("id", it.id).put("likedAt", it.timestampMs)) }
+        }
+        val artistsArr = JSONArray().apply {
+            favoriteArtists.value.forEach { put(JSONObject().put("id", it.accountId).put("followedAt", it.favoritedAtMs)) }
+        }
 
         return JSONObject()
             .put("ownChannel", ownChannel.lowercase(Locale.ROOT))
@@ -10502,6 +10525,8 @@ class AppModel(private val app: Application) {
             .put("soulseek", slskObj)
             .put("visitedShelves", shelvesArr)
             .put("networkPrefs", netObj)
+            .put("likedSongs", likedArr)
+            .put("followedArtists", artistsArr)
     }
 
     suspend fun syncFromAccount(unlockVaultKey: String? = null) {
@@ -10523,8 +10548,39 @@ class AppModel(private val app: Application) {
             }
             mergeRemoteAlbumArt(plan.albumArt)
             plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
+            applyRemoteLibraryPlans(plan)
         } finally {
             applyingRemoteSync = false
+        }
+        uploadLocalLibraryItems(plan)
+    }
+
+    private fun applyRemoteLibraryPlans(plan: AccountMergePlan) {
+        val liked = LibrarySyncReducer.applyLiked(likedSongs.value, plan.likedSongs)
+        if (liked !== likedSongs.value) {
+            likedSongs.value = liked
+            scope.launch(Dispatchers.IO) { likedSongsStore.save(liked) }
+        }
+        val artists = LibrarySyncReducer.applyArtists(favoriteArtists.value, plan.followedArtists)
+        if (artists !== favoriteArtists.value) {
+            favoriteArtists.value = artists
+            scope.launch(Dispatchers.IO) { favoriteArtistsStore.save(artists) }
+        }
+    }
+
+    /** Writes the likes and follows only this device holds (made before they synced, or while a write failed). */
+    private fun uploadLocalLibraryItems(plan: AccountMergePlan) {
+        if (plan.likedSongs.upload.isNotEmpty()) {
+            val byId = likedSongs.value.associateBy { it.id }
+            plan.likedSongs.upload.forEach { id ->
+                byId[id]?.let { pushAccountPut(LibrarySyncReducer.likeKey(id), it.toLikeAccountJson()) }
+            }
+        }
+        if (plan.followedArtists.upload.isNotEmpty()) {
+            val byId = favoriteArtists.value.associateBy { it.accountId }
+            plan.followedArtists.upload.forEach { id ->
+                byId[id]?.let { pushAccountPut(LibrarySyncReducer.artistKey(id), it.toAccountJson()) }
+            }
         }
     }
 

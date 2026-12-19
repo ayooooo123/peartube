@@ -5,6 +5,12 @@ import {
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import {
+  LIBRARY_SETS,
+  canonicalizeLibraryKey,
+  normalizeLibraryValue,
+  planLibrarySet
+} from './account-library.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
@@ -93,6 +99,8 @@ export function canonicalizeAccountKey(logicalKey) {
     if (!peer) throw new Error('Account shelf key requires a peer')
     return `shelf:${peer}`
   }
+  const libraryKey = canonicalizeLibraryKey(trimmed, lower)
+  if (libraryKey) return libraryKey
   if (lower.startsWith('device:')) {
     const writer = lower.slice(7).trim()
     if (!HEX64.test(writer)) throw new Error('Account device key must be 64 hex characters')
@@ -264,6 +272,8 @@ export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) 
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
   if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
+  const libraryValue = normalizeLibraryValue(key, obj, now, normalizeTsMs)
+  if (libraryValue) return { key, value: libraryValue }
   if (isPlainObj(value))
     return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
   return { key, value }
@@ -303,6 +313,7 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     externalConfig: null,
     albumArt: {},
     devices: {},
+    ...Object.fromEntries(LIBRARY_SETS.map((set) => [set.name, []])),
     tombstones: normalizeTombstones(tombstones),
     raw: {}
   }
@@ -329,6 +340,10 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     else if (key === 'external:config') out.externalConfig = value
     else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
     else if (key.startsWith('device:')) out.devices[key.slice(7)] = value
+    else {
+      const set = LIBRARY_SETS.find((s) => key.startsWith(s.prefix))
+      if (set) out[set.name].push(value)
+    }
   }
   return out
 }
@@ -501,6 +516,12 @@ export function accountMergePlan(localSnapshot = {}, remoteState = {}) {
     visitedShelves: planVisitedShelves(local, remote, tombstones, normalizeShelfValue),
     networkPrefs: planNetworkPrefs(local, remote, tombstones),
     externalConfig: isPlainObj(remote.externalConfig) ? remote.externalConfig : null,
-    albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {}
+    albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {},
+    ...Object.fromEntries(
+      LIBRARY_SETS.map((set) => [
+        set.name,
+        planLibrarySet(set, local[set.name], remote[set.name], tombstones, normalizeTsMs)
+      ])
+    )
   }
 }

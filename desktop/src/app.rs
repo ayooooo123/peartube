@@ -27,7 +27,7 @@ use peartube::media_source::{DownloadSource, download_source};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::worker::{
-    AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
+    AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountLibrarySetPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
     AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource,
     Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
@@ -54,8 +54,8 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
-    restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
+    SavedSongRecord, apply_liked_plan, canonical_song_id, like_account_key, load_liked_songs,
+    load_recent_songs, record_recent, restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
 use crate::mini_drag::{
@@ -2867,12 +2867,18 @@ impl PearTube {
     }
 
     pub fn toggle_like_record(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) -> bool {
+        let key = like_account_key(&record.id);
+        let id = record.id.clone();
         let (added, removed) = toggle_liked(&mut self.liked_songs, record);
         save_liked_songs(&self.liked_songs);
         if added {
+            if let Some(liked) = self.liked_songs.iter().find(|r| r.id == id) {
+                self.push_account_put(key, liked.to_like_account_value(), cx);
+            }
             self.liked_undo = None;
             self.liked_undo_dismiss_task = None;
         } else {
+            self.push_account_delete(key, cx);
             self.liked_undo = removed;
             self.liked_undo_dismiss_task = self.liked_undo.is_some().then(|| {
                 cx.spawn(async move |this, cx| {
@@ -2919,8 +2925,12 @@ impl PearTube {
     }
 
     pub fn restore_liked_song(&mut self, record: SavedSongRecord, cx: &mut Context<Self>) {
+        let id = record.id.clone();
         restore_liked(&mut self.liked_songs, record);
         save_liked_songs(&self.liked_songs);
+        if let Some(liked) = self.liked_songs.iter().find(|r| r.id == id) {
+            self.push_account_put(like_account_key(&id), liked.to_like_account_value(), cx);
+        }
         self.liked_undo = None;
         self.liked_undo_dismiss_task = None;
         cx.notify();
@@ -7246,6 +7256,11 @@ impl PearTube {
                 Value::Object(obj)
             })
             .collect();
+        let liked_songs: Vec<Value> = self
+            .liked_songs
+            .iter()
+            .map(|r| json!({ "id": r.id, "likedAt": r.timestamp_ms }))
+            .collect();
 
         json!({
             "ownChannel": own_channel,
@@ -7262,7 +7277,8 @@ impl PearTube {
                 "privateRouting": self.settings.private_routing,
                 "relayThrough": self.settings.relay_through,
                 "bootstrap": self.settings.bootstrap,
-            }
+            },
+            "likedSongs": liked_songs,
         })
     }
 
@@ -7278,6 +7294,7 @@ impl PearTube {
         self.apply_account_album_art(&plan.album_art, cx);
         let (net_changed, net_restart_needed) = self.apply_account_network_plan(plan.network_prefs);
         settings_changed |= net_changed;
+        self.apply_account_liked_plan(plan.liked_songs, cx);
 
         if settings_changed {
             let _ = self.settings.save_for_vault(self.vault.configured);
@@ -7285,6 +7302,19 @@ impl PearTube {
         if net_restart_needed && !matches!(self.screen, Screen::Play(_)) {
             let next = self.settings.clone();
             self.start(next, cx);
+        }
+    }
+
+    /// Applies likes and unlikes made on the account's other devices, then writes the likes only this device
+    /// holds (made before Liked Songs synced, or while a write failed).
+    fn apply_account_liked_plan(&mut self, plan: AccountLibrarySetPlan, cx: &mut Context<Self>) {
+        if apply_liked_plan(&mut self.liked_songs, &plan.put, &plan.remove) {
+            save_liked_songs(&self.liked_songs);
+        }
+        for id in &plan.upload {
+            if let Some(liked) = self.liked_songs.iter().find(|r| &r.id == id) {
+                self.push_account_put(like_account_key(id), liked.to_like_account_value(), cx);
+            }
         }
     }
 

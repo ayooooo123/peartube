@@ -1,5 +1,7 @@
 package com.peartube.app
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -101,5 +103,48 @@ class LikedSongsStoreTest {
         val (unfollowed, afterToggle) = FavoriteArtistReducer.toggleFavorite(roundTrip, deleteArtist)
         assertFalse(afterToggle)
         assertTrue(unfollowed.isEmpty())
+    }
+
+    @Test
+    fun accountLikePlanAddsAnotherDevicesLikeAndDropsItsUnlike() {
+        val held = SavedSongRecord(id = "sig:delete|payback", title = "Payback", artist = "Delete", hue = 7, seed = 7L, timestampMs = 100L)
+        val unliked = SavedSongRecord(id = "sig:delete|formula", title = "Formula", artist = "Delete", timestampMs = 90L)
+        val fromPhone = SavedSongRecord(id = "sig:delete|orbit", title = "Orbit", artist = "Delete", album = "Lift", timestampMs = 300L)
+        val planJson = JSONObject()
+            .put("likedSongs", JSONObject()
+                .put("put", JSONArray()
+                    .put(fromPhone.toLikeAccountJson())
+                    .put(held.copy(album = "Lift", timestampMs = 200L).toLikeAccountJson()))
+                .put("remove", JSONArray().put(unliked.id))
+                .put("upload", JSONArray().put("sig:delete|local")))
+        val plan = AccountMergePlan.from(planJson)
+
+        val next = LibrarySyncReducer.applyLiked(listOf(held, unliked), plan.likedSongs)
+
+        assertEquals(listOf(fromPhone.id, held.id), next.map { it.id })
+        assertEquals("Lift", next[0].album)
+        assertEquals(300L, next[0].timestampMs)
+        assertEquals(7, next[1].hue)
+        assertEquals("Lift", next[1].album)
+        assertEquals(listOf("sig:delete|local"), plan.likedSongs.upload)
+    }
+
+    @Test
+    fun accountArtistPlanKeepsCachedSongsAndMatchesByNameAfterBrowseIdBackfill() {
+        val song = SavedSongRecord(id = "sig:delete|payback", title = "Payback", artist = "Delete")
+        val nameOnly = FavoriteArtistRecord(browseId = "", name = "Délete", favoritedAtMs = 10L, songs = listOf(song))
+        val withBrowseId = nameOnly.copy(browseId = "UCA2FXEWJelEn11VtIVlpnJA")
+        assertEquals(nameOnly.accountId, withBrowseId.accountId)
+
+        val followedElsewhere = FavoriteArtistRecord(browseId = "UCA2FXEWJelEn11VtIVlpnJA", name = "Delete", favoritedAtMs = 50L)
+        val other = FavoriteArtistRecord(browseId = "UCother", name = "Other", favoritedAtMs = 20L)
+        val plan = AccountLibrarySetPlan(put = listOf(followedElsewhere.toAccountJson()), remove = listOf(other.accountId))
+
+        val next = LibrarySyncReducer.applyArtists(listOf(nameOnly, other), plan)
+
+        assertEquals(1, next.size)
+        assertEquals("UCA2FXEWJelEn11VtIVlpnJA", next[0].browseId)
+        assertEquals(50L, next[0].favoritedAtMs)
+        assertEquals(listOf(song.id), next[0].songs.map { it.id })
     }
 }

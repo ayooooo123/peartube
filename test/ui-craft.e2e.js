@@ -321,7 +321,7 @@ test('Socratic Craft & Liked Songs real browser E2E', { timeout: 120_000 }, asyn
 
     const storedLiked = await evaluate(`JSON.parse(localStorage.getItem('peartube.likedSongs.v1') || '[]')`)
     assert.equal(storedLiked.length, 1, 'one liked song stored in localStorage')
-    assert.equal(storedLiked[0].id, 'song:test band|dawn', 'canonicalSongId stripped (feat. Guest)')
+    assert.equal(storedLiked[0].id, 'sig:test band|dawn', 'canonicalSongId stripped (feat. Guest)')
 
     // Reload and verify heart persists
     await evaluate(`window.__beforeReload = true`)

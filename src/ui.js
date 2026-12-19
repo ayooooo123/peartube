@@ -10366,7 +10366,7 @@ function fillMetaCard (box) {
   let mirrorNote = envNote('autoMirrorMetadata')
   if (priv) mirrorNote = 'Off with private routing'
   else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
-  else if (st.metaChannel && st.metaChannel.state === 'lost') mirrorNote = st.metaChannel.error
+  else if (st.metaChannel && st.metaChannel.state === 'lost') mirrorNote = st.metaChannel.error || 'Stopped: this relay’s own metadata channel is lost. Open the relay as its owner for details'
   else if (st.metaChannel && st.metaChannel.state === 'paused') mirrorNote = 'Paused: you unfollowed this relay’s own metadata channel; follow it again to resume'
   const rows = [
     h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),

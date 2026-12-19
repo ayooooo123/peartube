@@ -150,16 +150,6 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
     writeJsonState(metaChannelFile, paused ? { key, paused } : { key }, { mode: 0o600 })
   }
 
-  // The followed metadata sources changed. Unfollowing the relay's own channel pauses its mirroring; following it
-  // again resumes it. Neither creates nor forgets a channel.
-  function noteMetaSources(list) {
-    const saved = readSavedMetaChannel()
-    if (!saved) return
-    const followed = list.some((s) => s.key === saved.key)
-    if (followed === !saved.paused) return
-    saveMetaChannelKey(saved.key, { paused: !followed })
-  }
-
   return {
     jobsFile,
     metaChannelFile,
@@ -168,8 +158,7 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
     syncDirectory,
     fallbackJobs,
     readSavedMetaChannel,
-    saveMetaChannelKey,
-    noteMetaSources
+    saveMetaChannelKey
   }
 }
 
@@ -284,8 +273,13 @@ export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   return { stopGuard, applyGuard, status }
 }
 
-// A channel is founded only on first setup, when no channel is saved; the operator asks for a new one by deleting the
-// saved record. A saved channel that is lost (its corestore gone) or paused is reported in `status()`, never replaced.
+// The public status names the state and a fixed code; the key, the saved file's path and the open error are the owner's.
+const META_CHANNEL_CODES = { lost: 'meta_channel_lost', paused: 'meta_channel_paused' }
+
+// The relay's own metadata channel. Every open of it goes through `run`: the node opens only the other followed
+// sources (`nodeMetaSources`), so a channel whose corestore is gone is reported as lost instead of stopping startup.
+// A channel is founded only on first setup, when no channel is saved, and only for the auto-mirror; the operator asks
+// for a new one by deleting the saved record. A saved channel that is lost or paused is reported, never replaced.
 export function createAutoMirrorController({
   cfg,
   metaChannelFile,
@@ -295,8 +289,11 @@ export function createAutoMirrorController({
   isShuttingDown
 }) {
   let task = null
+  let again = false
   // `{ key, state: 'ok' | 'paused' | 'lost', error }` once a run has looked at the channel.
   let channelStatus = null
+  const mirroring = () =>
+    cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
   async function run(node) {
     const saved = readSavedMetaChannel()
@@ -320,11 +317,12 @@ export function createAutoMirrorController({
         return
       }
     } else {
+      if (!mirroring()) return
       metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
       saveMetaChannelKey(metaKey)
     }
     channelStatus = { key: metaKey, state: 'ok', error: '' }
-    if (isShuttingDown() || getStateNode() !== node) return
+    if (!mirroring() || isShuttingDown() || getStateNode() !== node) return
     const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl') })
     const res = await mirror.mirrorNodeCatalog({ limit: 25 })
     if (!isShuttingDown() && getStateNode() === node && res.mirrored > 0) {
@@ -332,21 +330,57 @@ export function createAutoMirrorController({
     }
   }
 
+  // Opens the own channel and, when the auto-mirror is on, mirrors into it. A call during a run runs once more after it.
   function trigger() {
-    if (isShuttingDown() || task || !getStateNode()?.meta) return
-    if (!cfg('autoMirrorMetadata') || cfg('privateRouting') || cfg('p2pOnlyMetadata')) return
+    if (isShuttingDown() || !getStateNode()?.meta) return
+    if (task) {
+      again = true
+      return
+    }
     const cur = run(getStateNode())
       .catch((err) => {
         console.error(JSON.stringify({ msg: 'auto-mirror metadata failed', error: reasonOf(err) }))
       })
       .finally(() => {
-        if (task === cur) task = null
+        if (task !== cur) return
+        task = null
+        if (again) {
+          again = false
+          trigger()
+        }
       })
     task = cur
   }
 
+  // The followed metadata sources changed. Unfollowing the relay's own channel pauses it; following it again resumes
+  // it at once. Neither creates nor forgets a channel.
+  function noteMetaSources(list) {
+    const saved = readSavedMetaChannel()
+    if (!saved) return
+    const followed = list.some((s) => s.key === saved.key)
+    if (followed === !saved.paused) return
+    saveMetaChannelKey(saved.key, { paused: !followed })
+    if (followed) {
+      channelStatus = null
+      trigger()
+    } else channelStatus = { key: saved.key, state: 'paused', error: '' }
+  }
+
+  // The followed sources the node opens itself: every one but the relay's own channel.
+  function nodeMetaSources(keys) {
+    const own = readSavedMetaChannel()?.key
+    return (keys || []).filter((key) => key !== own)
+  }
+
+  function status({ owner = false } = {}) {
+    if (!channelStatus) return null
+    if (owner) return channelStatus
+    const code = META_CHANNEL_CODES[channelStatus.state]
+    return code ? { state: channelStatus.state, code } : { state: channelStatus.state }
+  }
+
   async function wait() {
-    if (task) {
+    while (task) {
       await task.catch((err) => {
         console.error(
           JSON.stringify({ msg: 'auto-mirror metadata wait failed', error: reasonOf(err) })
@@ -355,7 +389,7 @@ export function createAutoMirrorController({
     }
   }
 
-  return { trigger, wait, status: () => channelStatus }
+  return { trigger, wait, noteMetaSources, nodeMetaSources, status }
 }
 
 export async function applyLiveRelaySettings({
@@ -369,6 +403,7 @@ export async function applyLiveRelaySettings({
   mirrorConfig,
   searchServe,
   triggerAutoMirrorMetadata,
+  nodeMetaSources,
   lanHost,
   lanFactory
 }) {
@@ -412,7 +447,7 @@ export async function applyLiveRelaySettings({
   }
   if (has('globalSearch')) node.serveSearch(searchServe())
   if (has('metaSources') && node.meta) {
-    const want = new Set(cfg('metaSources'))
+    const want = new Set(nodeMetaSources(cfg('metaSources')))
     for (const s of node.meta.listSources()) {
       if (!want.has(s.key) && !s.writable) await node.meta.removeSource(s.key)
     }

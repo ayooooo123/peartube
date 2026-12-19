@@ -3,154 +3,184 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createApi } from '../src/http.js'
 import { createAutoMirrorController, createRelayPersistence } from '../src/relay-helpers.js'
 
 const OLD = 'ab'.repeat(32)
 const NEW = 'cd'.repeat(32)
+const TOKEN = 'relay-meta-channel-token'
 const ON = { autoMirrorMetadata: true, privateRouting: false, p2pOnlyMetadata: false }
-
-function storageWith(t, saved) {
-  const storage = mkdtempSync(join(tmpdir(), 'relay-meta-channel-'))
-  t.after(() => rmSync(storage, { recursive: true, force: true }))
-  if (saved) writeFileSync(join(storage, 'meta-channel.json'), JSON.stringify(saved))
-  return storage
-}
 
 const savedFile = (storage) => {
   const file = join(storage, 'meta-channel.json')
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
 }
 
-// A relay's own metadata channel is founded only when none is saved. A saved one that cannot be written (its corestore
-// is gone) or that the operator unfollowed is reported and never replaced: subscribers follow its key.
-test('the auto-mirror founds a metadata channel only on first setup and reports a lost or paused one', async (t) => {
-  const cases = [
-    {
-      name: 'first setup',
-      saved: null,
-      open: null,
-      calls: ['createChannel'],
-      file: { key: NEW },
-      state: 'ok',
-      key: NEW
+// A relay as bin/relay.js wires it: createNode opens the followed metadata sources it is given (src/node/meta.js),
+// then the controller runs; the meta UI's follow and unfollow land in the controller. `open` answers each open of the
+// saved channel; `calls` records every open, every founding and every mirror run.
+function relay(t, { saved, open }) {
+  const storage = mkdtempSync(join(tmpdir(), 'relay-meta-channel-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  if (saved) writeFileSync(join(storage, 'meta-channel.json'), JSON.stringify(saved))
+  const persistence = createRelayPersistence({
+    storage,
+    env: {},
+    cfg: () => false,
+    getNode: () => null
+  })
+  const calls = []
+  const node = {
+    search: async () => {
+      calls.push('mirror')
+      return []
     },
-    {
-      name: 'writable saved channel',
-      saved: { key: OLD },
-      open: () => ({ writable: true }),
-      calls: [`addSource ${OLD}`],
-      file: { key: OLD },
-      state: 'ok',
-      key: OLD
-    },
-    {
-      name: 'read-only saved channel',
-      saved: { key: OLD },
-      open: () => ({ writable: false }),
-      calls: [`addSource ${OLD}`],
-      file: { key: OLD },
-      state: 'lost',
-      key: OLD,
-      error: /not writable here \(it opened read-only\)/
-    },
-    {
-      name: 'saved channel that fails to open',
-      saved: { key: OLD },
-      open: () => {
-        throw new Error('boom')
+    meta: {
+      addSource: async (key) => {
+        calls.push(`addSource ${key}`)
+        return open(key)
       },
-      calls: [`addSource ${OLD}`],
-      file: { key: OLD },
-      state: 'lost',
-      key: OLD,
-      error: /not writable here \(boom\)/
-    },
-    {
-      name: 'unfollowed saved channel',
-      saved: { key: OLD, paused: true },
-      open: () => ({ writable: true }),
-      calls: [],
-      file: { key: OLD, paused: true },
-      state: 'paused',
-      key: OLD
-    }
-  ]
-  for (const c of cases) {
-    const storage = storageWith(t, c.saved)
-    const persistence = createRelayPersistence({
-      storage,
-      env: {},
-      cfg: () => false,
-      getNode: () => null
-    })
-    const calls = []
-    // Mirroring itself is out of scope: the fake node "shuts down" once the channel step is done.
-    let stopped = false
-    const node = {
-      meta: {
-        addSource: async (key) => {
-          calls.push(`addSource ${key}`)
-          stopped = true
-          return c.open(key)
-        },
-        createChannel: async () => {
-          calls.push('createChannel')
-          stopped = true
-          return { key: NEW }
-        }
+      createChannel: async () => {
+        calls.push('createChannel')
+        return { key: NEW }
       }
     }
-    const ctrl = createAutoMirrorController({
-      cfg: (k) => ON[k],
-      ...persistence,
-      getStateNode: () => node,
-      isShuttingDown: () => stopped
-    })
+  }
+  const ctrl = createAutoMirrorController({
+    cfg: (k) => ON[k],
+    ...persistence,
+    getStateNode: () => node,
+    isShuttingDown: () => false
+  })
+  async function start(followed) {
+    const opened = ctrl.nodeMetaSources ? ctrl.nodeMetaSources(followed) : followed
+    for (const key of opened) await node.meta.addSource(key)
     ctrl.trigger()
     await ctrl.wait()
-    assert.deepEqual(calls, c.calls, c.name)
-    assert.deepEqual(savedFile(storage), c.file, c.name)
-    const status = ctrl.status?.()
-    assert.equal(status?.state, c.state, c.name)
-    assert.equal(status?.key, c.key, c.name)
-    if (c.error) {
-      assert.match(status.error, c.error, c.name)
-      assert.ok(status.error.includes(join(storage, 'meta-channel.json')), c.name)
-    } else assert.equal(status.error, '', c.name)
   }
-})
+  async function follow(keys) {
+    ctrl.noteMetaSources?.(keys.map((key) => ({ key })))
+    await ctrl.wait()
+  }
+  return { storage, calls, ctrl, start, follow }
+}
 
-test('unfollowing the own metadata channel pauses it instead of forgetting its key', (t) => {
+const writable = () => ({ writable: true })
+const readOnly = () => ({ writable: false })
+const failing = () => {
+  throw new Error('boom')
+}
+
+// A relay's own metadata channel is founded only when none is saved. A saved one that cannot be written (its corestore
+// is gone) or that the operator unfollowed is reported and never replaced: subscribers follow its key.
+const LIFECYCLE = [
+  {
+    name: 'first setup founds a channel and mirrors into it',
+    saved: null,
+    followed: [],
+    open: writable,
+    calls: ['createChannel', 'mirror'],
+    file: { key: NEW },
+    status: { key: NEW, state: 'ok', error: '' }
+  },
+  {
+    name: 'a saved writable channel opens once and mirrors',
+    saved: { key: OLD },
+    followed: [OLD],
+    open: writable,
+    calls: [`addSource ${OLD}`, 'mirror'],
+    file: { key: OLD },
+    status: { key: OLD, state: 'ok', error: '' }
+  },
+  {
+    name: 'a saved channel that fails to open at startup is lost, and startup goes on',
+    saved: { key: OLD },
+    followed: [OLD, NEW],
+    open: (key) => (key === OLD ? failing() : { writable: false }),
+    calls: [`addSource ${NEW}`, `addSource ${OLD}`],
+    file: { key: OLD },
+    status: { key: OLD, state: 'lost' },
+    error: /not writable here \(boom\)/
+  },
+  {
+    name: 'a saved read-only channel is lost, never replaced',
+    saved: { key: OLD },
+    followed: [OLD],
+    open: readOnly,
+    calls: [`addSource ${OLD}`],
+    file: { key: OLD },
+    status: { key: OLD, state: 'lost' },
+    error: /not writable here \(it opened read-only\)/
+  },
+  {
+    name: 'unfollowing pauses the channel and keeps its key',
+    saved: { key: OLD },
+    followed: [OLD],
+    open: writable,
+    refollow: [],
+    calls: [`addSource ${OLD}`, 'mirror'],
+    file: { key: OLD, paused: true },
+    status: { key: OLD, state: 'paused', error: '' }
+  },
+  {
+    name: 'following again resumes mirroring at once',
+    saved: { key: OLD, paused: true },
+    followed: [],
+    open: writable,
+    refollow: [OLD],
+    calls: [`addSource ${OLD}`, 'mirror'],
+    file: { key: OLD },
+    status: { key: OLD, state: 'ok', error: '' }
+  }
+]
+
+for (const c of LIFECYCLE) {
+  test(`relay metadata channel: ${c.name}`, async (t) => {
+    const r = relay(t, c)
+    await assert.doesNotReject(r.start(c.followed), 'startup')
+    if (c.refollow) await r.follow(c.refollow)
+    assert.deepEqual(r.calls, c.calls, 'opens, foundings and mirror runs')
+    assert.deepEqual(savedFile(r.storage), c.file, 'saved channel')
+    const status = r.ctrl.status?.({ owner: true })
+    assert.deepEqual(
+      { key: status?.key, state: status?.state },
+      { key: c.status.key, state: c.status.state }
+    )
+    if (c.error) {
+      assert.match(status.error, c.error)
+      assert.ok(status.error.includes(join(r.storage, 'meta-channel.json')), 'owner sees the file')
+    } else assert.equal(status.error, c.status.error)
+  })
+}
+
+// The public status names the state and a fixed code; the key, the saved file's path and the raw error are the owner's.
+test('a lost metadata channel shows its path and error only to the owner', async (t) => {
+  const r = relay(t, { saved: { key: OLD }, open: readOnly })
+  await r.start([OLD])
+  const api = createApi({
+    node: { status: () => ({ peers: 0 }) },
+    apiToken: TOKEN,
+    extraStatus: (opts) => ({ metaChannel: r.ctrl.status?.(opts) ?? null })
+  })
+  await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
+  t.after(() => api.close())
+  const url = `http://127.0.0.1:${api.address().port}/v1/status`
   const cases = [
-    {
-      name: 'unfollowed',
-      saved: { key: OLD },
-      list: [{ key: NEW }],
-      file: { key: OLD, paused: true }
-    },
-    {
-      name: 'followed again',
-      saved: { key: OLD, paused: true },
-      list: [{ key: OLD }],
-      file: { key: OLD }
-    },
-    { name: 'still followed', saved: { key: OLD }, list: [{ key: OLD }], file: { key: OLD } },
-    { name: 'no own channel', saved: null, list: [], file: null }
+    { name: 'public', headers: {}, owner: false },
+    { name: 'owner', headers: { authorization: `Bearer ${TOKEN}` }, owner: true }
   ]
   for (const c of cases) {
-    const storage = storageWith(t, c.saved)
-    const persistence = createRelayPersistence({
-      storage,
-      env: {},
-      cfg: () => false,
-      getNode: () => null
-    })
-    assert.equal(
-      typeof persistence.noteMetaSources,
-      'function',
-      'relay persistence must expose noteMetaSources'
-    )
-    persistence.noteMetaSources(c.list)
-    assert.deepEqual(savedFile(storage), c.file, c.name)
+    const text = await (await fetch(url, { headers: c.headers })).text()
+    const { metaChannel } = JSON.parse(text)
+    if (c.owner) {
+      assert.equal(metaChannel?.state, 'lost', c.name)
+      assert.equal(metaChannel?.key, OLD, c.name)
+      assert.match(metaChannel?.error ?? '', /opened read-only/, c.name)
+      assert.ok(text.includes(r.storage), `${c.name} sees the path`)
+    } else {
+      assert.deepEqual(metaChannel, { state: 'lost', code: 'meta_channel_lost' }, c.name)
+      assert.equal(text.includes(r.storage), false, `${c.name} body names no local path`)
+      assert.equal(text.includes('read-only'), false, `${c.name} body has no raw error`)
+    }
   }
 })

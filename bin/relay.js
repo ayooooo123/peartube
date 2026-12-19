@@ -94,14 +94,13 @@ const {
   syncDirectory,
   fallbackJobs,
   readSavedMetaChannel,
-  saveMetaChannelKey,
-  noteMetaSources
+  saveMetaChannelKey
 } = createRelayPersistence({ storage, env, cfg, getNode: () => state.node })
 state.onSourcesChanged = saveSources
 state.fallbackJobs = fallbackJobs
 state.onMetaSourcesChanged = (list) => {
   try {
-    noteMetaSources(list)
+    autoMirror.noteMetaSources(list)
   } catch (err) {
     console.error(JSON.stringify({ msg: 'meta-channel pause update failed', error: reasonOf(err) }))
   }
@@ -302,7 +301,7 @@ async function start() {
     dhtPort: cfg('dhtPort') || undefined,
     privateRouting: cfg('privateRouting'),
     relayThrough: list(cfg('relayThrough')),
-    metaSources: cfg('metaSources'),
+    metaSources: autoMirror.nodeMetaSources(cfg('metaSources')),
     p2pOnlyMetadata: cfg('p2pOnlyMetadata'),
     seedFullMetadata: cfg('seedFullMetadata'),
     lan: lanFactory(),
@@ -472,13 +471,13 @@ async function reopen() {
   await start()
 }
 
-state.extraStatus = () => {
+state.extraStatus = ({ owner = false } = {}) => {
   const lan = state.node?.lanEndpoint()
   return {
     lan: lan ? { host: lan.host, port: lan.port } : null,
     privateRouting: Boolean(state.node?.privateRouting),
     privateGuard: guardCtrl.status(),
-    metaChannel: autoMirror.status()
+    metaChannel: autoMirror.status({ owner })
   }
 }
 // Live settings apply in place; any other change reopens the node. A failed reopen leaves its keys in `restartNeeded`.
@@ -500,6 +499,7 @@ state.applySettings = (changed) =>
         mirrorConfig,
         searchServe,
         triggerAutoMirrorMetadata,
+        nodeMetaSources: autoMirror.nodeMetaSources,
         lanHost,
         lanFactory
       })

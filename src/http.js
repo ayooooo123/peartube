@@ -453,7 +453,9 @@ export function createApi(state) {
     const settingsOpen =
       Boolean(state.apiToken) || (PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
     if (req.method === 'GET' && path === '/v1/status') {
-      const st = node ? { ...node.status(), ...state.extraStatus?.() } : state.fallbackStatus
+      const st = node
+        ? { ...node.status(), ...state.extraStatus?.({ owner: isOwner(req) }) }
+        : state.fallbackStatus
       return { ...st, tokenRequired: Boolean(state.apiToken), settingsOpen }
     }
     if (req.method === 'GET' && path === '/v1/diagnostics') return diagnosticsReport(state)

@@ -1695,8 +1695,9 @@ pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// Where each tracker's Corestore lives. The app only reads, so its stores hold
 /// nothing peers cannot serve again, and they can be large: keep them out of
-/// backups (Time Machine skips Library/Caches).
-static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+/// backups (Time Machine skips Library/Caches). The OTA updater keeps its store
+/// here too (update.rs).
+pub static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Caches/{}", app_dir_name()))
 });
 

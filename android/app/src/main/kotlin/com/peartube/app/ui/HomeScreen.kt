@@ -71,7 +71,9 @@ import com.peartube.app.AppModel
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalImageCache
+import com.peartube.app.FollowedChannel
 import com.peartube.app.HomeScope
+import com.peartube.app.ListenTab
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -154,6 +156,7 @@ fun HomeScreen(
     heroTopInset: Dp = 64.dp,
     bottomPadding: Dp = 24.dp,
     onHeroBleedChanged: (Boolean) -> Unit = {},
+    scope: HomeScope = HomeScope.Music,
 ) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
@@ -174,7 +177,6 @@ fun HomeScreen(
     val recentWatches by model.recentWatches.collectAsState()
     val haptics = LocalHapticFeedback.current
 
-    val scope by model.homeScope.collectAsState()
     var showAllPorchPeople by rememberSaveable { mutableStateOf(false) }
     val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
 
@@ -230,15 +232,14 @@ fun HomeScreen(
         becauseYouWatchedShelves.take(3)
     }
     // Wave 2 #4: The Porch — one equal slot per followed channel ordered by latest drop, zero probes.
-    val allPorchRows = remember(catalog.tiles, entries, status, settings) {
-        buildPorchRows(catalog, entries, status, settings)
-    }
-    val scopedPorchRows = remember(allPorchRows, scope) {
-        when (scope) {
-            HomeScope.Music -> allPorchRows.filter { it.featuredTile.kind == LibraryKind.Album }
-            HomeScope.Watch -> allPorchRows.filter { it.featuredTile.kind != LibraryKind.Album }
-            else -> allPorchRows
+    val followedChannels by model.followedChannels.collectAsState()
+    val scopedPorchRows = remember(catalog.tiles, entries, followedChannels, scope) {
+        val kind = when (scope) {
+            HomeScope.Music -> PorchKind.Music
+            HomeScope.Watch -> PorchKind.Video
+            else -> PorchKind.Any
         }
+        buildPorchRows(catalog, entries, followedChannels, kind)
     }
     val films = remember(catalog.movies, catalog.series) {
         (catalog.movies + catalog.series).sortedBy { it.title.lowercase() }
@@ -310,34 +311,6 @@ fun HomeScreen(
 
     val contentTop = if (topPadding > 0.dp) topPadding else heroTopInset
 
-    if (scope == HomeScope.Liked) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = contentTop),
-        ) {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { model.selectHomeScope(it) },
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                LikedSongsContent(
-                    model = model,
-                    catalog = catalog,
-                    onOpenAlbum = onOpenAlbum,
-                    onOpenArtist = onOpenArtist,
-                    topPadding = 4.dp,
-                    bottomPadding = bottomPadding,
-                    showHeader = true,
-                    onExploreMusic = { model.selectHomeScope(HomeScope.Music) },
-                )
-            }
-        }
-        return
-    }
-
     if (!hasAnyContent && !musicDiscoverLoading && !cinemaLoading) {
         Box(
             Modifier
@@ -362,7 +335,7 @@ fun HomeScreen(
                     text = if (settings.hasSources && status == null) {
                         "Connecting to your channels…"
                     } else {
-                        "Explore Watch, Listen, or Find, or paste a link to add to your library."
+                        "Explore Music, Watch, or Search, or paste a link to add to your library."
                     },
                     color = Dim,
                     fontSize = 14.sp,
@@ -478,15 +451,6 @@ fun HomeScreen(
             }
         }
 
-        // Band 1: Unboxed editorial mode tabs (All · Music · Liked · Watch)
-        item(key = "home-scope-pills") {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { model.selectHomeScope(it) },
-            )
-        }
-
         // Band 1.4: Upfront 1-tap Global Radio Play/Shuffle hero
         if (showMusic) {
             item(key = "home-global-radio-hero") {
@@ -561,7 +525,7 @@ fun HomeScreen(
                 } else {
                     EditorialVinylRotationShelf(
                         tiles = quickGridTiles,
-                        onSeeAll = { model.selectRoom(Room.Listen) },
+                        onSeeAll = { model.openMusicLibrary(ListenTab.Albums) },
                     )
                 }
             }
@@ -598,7 +562,7 @@ fun HomeScreen(
             }
         }
 
-        // Band 4: Compact Quick Picks launchpad preview (full Mood Explorer lives in Listen)
+        // Band 4: Quick Picks with its mood chips (they moved here from Listen › For You)
         if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
             item(key = "home-quick-picks") {
                 QuickPicksPagerSection(
@@ -607,7 +571,7 @@ fun HomeScreen(
                     activeTrackId = activeTrackId,
                     likedIds = likedIds,
                     loading = musicDiscoverLoading,
-                    showMoodPills = false,
+                    showMoodPills = true,
                     selectedMood = musicMood,
                     privateRouting = settings.privateRouting,
                     onSelectMood = { model.loadMusicDiscover(mood = it, query = "") },
@@ -646,8 +610,8 @@ fun HomeScreen(
                             ),
                         )
                     },
-                    actionLabel = "Listen",
-                    onAction = { model.selectRoom(Room.Listen) },
+                    actionLabel = "Library",
+                    onAction = { model.openMusicLibrary() },
                 )
             }
         }
@@ -692,7 +656,7 @@ fun HomeScreen(
                     title = "Artists",
                     artists = homeArtists,
                     actionLabel = "See all",
-                    onAction = { model.selectRoom(Room.Listen) },
+                    onAction = { model.openMusicLibrary(ListenTab.Artists) },
                 )
             }
         }
@@ -704,7 +668,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (homeAlbums.isNotEmpty()) "Albums" else "Albums to Explore",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Listen) },
+                        onAction = { model.openMusicLibrary(ListenTab.Albums) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -844,7 +808,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (showingClipsOnly) "Videos" else "Movies & TV",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Watch) },
+                        onAction = { model.selectRoom(Room.Watch, tab = 0) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -932,65 +896,6 @@ fun HomeScreen(
                         onSelect = { model.openCinemaDetail(it) },
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeScopeStrip(
-    selected: HomeScope,
-    likedCount: Int,
-    onSelect: (HomeScope) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(22.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(HomeScope.entries, key = { it.name }) { item ->
-            val active = item == selected
-            val label = if (item == HomeScope.Liked && likedCount > 0) "Liked · $likedCount" else item.label
-            Column(
-                modifier = Modifier
-                    .clickable { onSelect(item) }
-                    .padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (item == HomeScope.Liked) {
-                        Icon(
-                            imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
-                            contentDescription = null,
-                            tint = when {
-                                active -> Pearl
-                                likedCount > 0 -> BrandHover
-                                else -> Dim
-                            },
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                    Text(
-                        text = label,
-                        color = if (active) Pearl else Dim,
-                        fontSize = 14.5.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .width(20.dp)
-                        .height(2.dp)
-                        .clip(PillShape)
-                        .background(if (active) Pearl else Color.Transparent),
-                )
             }
         }
     }
@@ -1382,7 +1287,7 @@ private fun EditorialVinylRotationShelf(
     ) {
         SectionHeader(
             title = "In Rotation",
-            actionLabel = "Listen",
+            actionLabel = "Library",
             onAction = onSeeAll,
         )
         LazyRow(
@@ -2117,35 +2022,58 @@ internal data class PorchPersonRow(
     val latestOrder: Int,
 )
 
+/** Which items a Porch row features: Music › Home shows each channel's latest album, Creators its latest video. */
+internal enum class PorchKind {
+    Any, Music, Video;
+
+    fun includes(tileKind: LibraryKind): Boolean = when (this) {
+        Any -> true
+        Music -> tileKind == LibraryKind.Album
+        Video -> tileKind != LibraryKind.Album
+    }
+}
+
+/** A channel's latest item: its tile, and that item's position in catalog order. */
+internal data class LatestItem(val tile: LibraryTile, val order: Int)
+
+/**
+ * The one "latest" picker: [channelKey]'s latest item of [kind] among [tiles], the tile holding its entry that is last
+ * in catalog order ([entryOrder], index in `entries`), as on main. The catalog carries no publication order yet, so
+ * a new follower can see an older upload as latest (known, predates S1); when it does, only this function changes.
+ */
+internal fun latestOf(
+    tiles: List<LibraryTile>,
+    channelKey: String,
+    kind: PorchKind,
+    entryOrder: Map<String, Int>,
+): LatestItem? {
+    var best: LatestItem? = null
+    for (t in tiles) {
+        if (!kind.includes(t.kind)) continue
+        val order = t.items
+            .filter { it.entry.source.trim().lowercase(Locale.ROOT) == channelKey }
+            .maxOfOrNull { entryOrder[it.entry.key] ?: -1 }
+            ?: continue
+        if (best == null || order > best.order) best = LatestItem(t, order)
+    }
+    return best
+}
+
 /**
  * Wave 2 #4 — The Porch (`From People You Follow`):
- * Every followed channel with catalog entries receives exactly one equal slot ordered by latest drop.
- * Zero per-file probes; pure derivation from synced channel metadata & catalog tiles.
+ * Every followed native channel ([FollowedChannels], the one list of follows) with catalog entries of [kind]
+ * receives exactly one equal slot, showing its latest item of that kind, ordered by latest drop. A channel with both
+ * music and videos shows in both rooms. Zero per-file probes; pure derivation from the follows & catalog tiles.
  */
 internal fun buildPorchRows(
     catalog: LibraryCatalog,
     entries: List<Entry>,
-    status: Status?,
-    settings: Settings,
+    followed: List<FollowedChannel>,
+    kind: PorchKind = PorchKind.Any,
 ): List<PorchPersonRow> {
     if (catalog.tiles.isEmpty()) return emptyList()
 
-    val ownKeys = HashSet<String>()
-    status?.channel?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.tracker?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.sources.orEmpty()
-        .filter { it.primary && it.key.isNotBlank() }
-        .forEach { ownKeys.add(it.key.trim().lowercase(Locale.ROOT)) }
-
-    val aliasByKey = LinkedHashMap<String, String>()
-    for (s in settings.sources) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
-    for (s in status?.sources.orEmpty()) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
+    val nameByKey = followed.filter { it.nativeKey.isNotEmpty() }.associate { it.nativeKey to it.name }
 
     val entryOrderByKey = HashMap<String, Int>(entries.size)
     entries.forEachIndexed { idx, e -> entryOrderByKey[e.key] = idx }
@@ -2154,7 +2082,7 @@ internal fun buildPorchRows(
     for (tile in catalog.tiles) {
         val sourcesForTile = tile.items
             .map { it.entry.source.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() && it !in ownKeys }
+            .filter { it in nameByKey }
             .distinct()
         for (src in sourcesForTile) {
             tilesBySource.getOrPut(src) { mutableListOf() }.add(tile)
@@ -2162,20 +2090,9 @@ internal fun buildPorchRows(
     }
     if (tilesBySource.isEmpty()) return emptyList()
 
-    return tilesBySource.entries.map { (srcKey, tiles) ->
-        val name = aliasByKey[srcKey]?.takeIf { it.isNotBlank() } ?: "Channel ${srcKey.take(6)}"
-        var bestTile = tiles.first()
-        var bestOrder = -1
-        for (t in tiles) {
-            val tileOrder = t.items
-                .filter { it.entry.source.trim().lowercase(Locale.ROOT) == srcKey }
-                .maxOfOrNull { entryOrderByKey[it.entry.key] ?: -1 }
-                ?: -1
-            if (tileOrder > bestOrder) {
-                bestOrder = tileOrder
-                bestTile = t
-            }
-        }
+    return tilesBySource.entries.mapNotNull { (srcKey, tiles) ->
+        val name = nameByKey.getValue(srcKey)
+        val (bestTile, bestOrder) = latestOf(tiles, srcKey, kind, entryOrderByKey) ?: return@mapNotNull null
         val albumCount = tiles.count { it.kind == LibraryKind.Album }
         val movieCount = tiles.count { it.kind == LibraryKind.Movie }
         val seriesCount = tiles.count { it.kind == LibraryKind.Series }
@@ -2392,12 +2309,14 @@ private fun CinemaSeatCard(
  * typography left, constant 96×84dp right optical artwork slot (`76×76` square, `56×84` poster, `96×54` wide).
  */
 @Composable
-private fun ThePorchSection(
+internal fun ThePorchSection(
     rows: List<PorchPersonRow>,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenTitle: (String) -> Unit,
+    title: String = "From People You Follow",
+    tag: String = "home.the_porch",
 ) {
     val cap = if (rows.size <= 5) rows.size else 4
     val shownRows = if (expanded) rows else rows.take(cap)
@@ -2406,11 +2325,11 @@ private fun ThePorchSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("home.the_porch"),
+            .testTag(tag),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         SectionHeader(
-            title = "From People You Follow",
+            title = title,
             actionLabel = if (hasMore) {
                 if (expanded) "Show less" else "All ${rows.size} people →"
             } else {

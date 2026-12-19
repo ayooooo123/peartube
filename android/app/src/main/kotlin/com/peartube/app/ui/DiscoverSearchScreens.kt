@@ -5029,7 +5029,7 @@ fun SearchScreen(
                                                         previewTracks.forEachIndexed { idx, row ->
                                                             SearchTrackRow(
                                                                 row = row,
-                                                                active = row.entry.key == activeKey,
+                                                                active = row.item.matches(activeKey),
                                                                 showDivider = idx < previewTracks.lastIndex,
                                                                 onClick = {
                                                                     model.music.playTrackList(
@@ -5714,7 +5714,7 @@ fun SearchScreen(
                                     itemsIndexed(shownTracks, key = { idx, r -> "lt-${r.entry.key}-$idx" }) { idx, row ->
                                         SearchTrackRow(
                                             row = row,
-                                            active = row.entry.key == activeKey,
+                                            active = row.item.matches(activeKey),
                                             showDivider = idx < shownTracks.lastIndex,
                                             onClick = {
                                                 model.music.playTrackList(

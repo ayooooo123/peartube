@@ -178,9 +178,14 @@ internal fun albumMetaLine(album: LibraryTile, durationSec: Double?): String = l
  */
 internal fun bandChannelKeys(catalog: LibraryCatalog, followed: List<FollowedChannel>, artistKey: String): Set<String> =
     followed.map { it.nativeKey.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.filter { key ->
-        val albums = catalog.albums.filter { album -> album.items.any { it.entry.source.trim().lowercase(Locale.ROOT) == key } }
+        // Every copy counts, including one that moved into a track's alts when albums merged.
+        val albums = catalog.albums.filter { album ->
+            album.items.any { item -> item.entry.isFrom(key) || item.alts.any { it.isFrom(key) } }
+        }
         albums.isNotEmpty() && albums.all { libraryArtistKey(it.artist) == artistKey }
     }.toSet()
+
+private fun Entry.isFrom(channelKey: String) = source.trim().lowercase(Locale.ROOT) == channelKey
 
 /** The artist page's "Music videos and live": the videos the band's own channels hold. */
 internal fun artistVideos(catalog: LibraryCatalog, bandKeys: Set<String>): List<LibraryTile> =
@@ -993,7 +998,7 @@ fun ListenScreen(
                                 val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
                                 FlatTrackRow(
                                     row = row,
-                                    isPlaying = row.entry.key == activeKey,
+                                    isPlaying = row.item.matches(activeKey),
                                     liked = rowId in likedIds,
                                     onToggleLike = { model.toggleLikeTrackRow(row) },
                                     onPlay = {
@@ -1462,7 +1467,7 @@ fun AlbumDetailScreen(
 
             itemsIndexed(album.items, key = { idx, item -> "${item.entry.key}-$idx" }) { idx, item ->
                 val e = item.entry
-                val isPlaying = e.key == activeKey
+                val isPlaying = item.matches(activeKey)
                 val isDl = downloads.containsKey(e.key)
                 val canDelete = status?.let { it.writable && it.channel.isNotEmpty() && it.channel == e.source } == true
                 val metaParts = listOfNotNull(
@@ -1868,7 +1873,7 @@ fun ArtistDetailScreen(
                 val rowId = canonicalSongId(row.name, row.artist, entryKey = row.entry.key)
                 FlatTrackRow(
                     row = row,
-                    isPlaying = row.entry.key == activeKey,
+                    isPlaying = row.item.matches(activeKey),
                     liked = rowId in likedIds,
                     onToggleLike = { model.toggleLikeTrackRow(row) },
                     onPlay = {

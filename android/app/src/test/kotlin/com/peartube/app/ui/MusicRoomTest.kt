@@ -16,6 +16,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.FavoriteArtistFileStore
 import com.peartube.app.FavoriteArtistRecord
 import com.peartube.app.FavoriteArtistReducer
+import com.peartube.app.LibraryCatalog
 import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
 import com.peartube.app.player.PlayerHost
@@ -443,5 +444,33 @@ class MusicRoomTest {
         model.entries.value = listOf(song("a-1", "Song 1", source = "band-a"), song("b-1", "Song 3", artist = "Artist B", album = "Album B", source = "band-a"), clip)
         rule.waitForIdle()
         assertFalse("a mixed channel's videos are not the artist's", exists(hasText("Music videos and live")))
+    }
+
+    // Another source's saved copy of Song 3 wins the merge, so band-a's copy moves into the track's alts.
+    private fun mergedAlbumB() = listOf(
+        song("b-1", "Song 3", artist = "Artist B", album = "Album B", source = "band-a", local = false),
+        song("c-1", "Song 3", artist = "Artist B", album = "Album B", source = "other"),
+    )
+
+    @Test fun aMixedChannelWithAMergedAlbumIsNotABand() {
+        val clip = Entry(
+            key = "clip-1", id = "clip-1", title = "Clip 1", size = 1_000_000L, sha256 = "sha-clip", local = true,
+            streamUrl = "", sourceKind = "channel", source = "band-a",
+        )
+        val model = start {
+            it.settings.value = it.settings.value.copy(sources = listOf(SourceSpec("band-a", alias = "Band A")))
+            it.entries.value = listOf(song("a-1", "Song 1", source = "band-a")) + mergedAlbumB() + clip
+        }
+        val albumB = model.catalog.value.albums.single { it.album == "Album B" }
+        assertEquals("band-a's copy is an alternate", listOf("b-1"), albumB.items.single().alts.map { it.key })
+        model.pushScreen(Screen.ArtistDetail(fold("Artist A")))
+        rule.waitForIdle()
+        assertFalse("a mixed channel's videos are not the artist's", exists(hasText("Music videos and live")))
+    }
+
+    @Test fun jumpBackInFindsAnAlbumPlayedUnderItsAlternateKey() {
+        val catalog = LibraryCatalog.build(listOf(song("a-1", "Song 1")) + mergedAlbumB())
+        val played = SavedSongRecord(id = "r-1", title = "Song 3", artist = "Artist B", entryKey = "b-1")
+        assertEquals("Album B", jumpBackInAlbum(catalog, listOf(played))?.album)
     }
 }

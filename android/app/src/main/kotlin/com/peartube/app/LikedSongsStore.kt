@@ -83,7 +83,7 @@ data class SavedSongRecord(
     fun toPlayableTrackItem(catalog: LibraryCatalog): TrackItem {
         val playableTracks = catalog.allTracks.filter { isPlayableMusicEntry(it.entry) }
         val byKey = entryKey.takeIf { it.isNotBlank() }?.let { key ->
-            playableTracks.firstOrNull { it.entry.key == key }
+            playableTracks.firstOrNull { it.item.matches(key) }
         }
         val bySig = if (byKey == null && artist.isNotBlank() && title.isNotBlank()) {
             val targetArtist = fold(artist)

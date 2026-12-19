@@ -1448,7 +1448,7 @@ fun TrackDetailActionSheet(
         effectiveArtist.isNotBlank() && favoriteArtists.any { it.matches(target.artistBrowseId, effectiveArtist) }
     }
     val localAlbumMatch = remember(catalog.albums, target.albumKey, effectiveAlbum, effectiveArtist) {
-        target.albumKey.takeIf { it.isNotBlank() }?.let { catalog.albumByKey(it) }
+        target.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumFor)
             ?: effectiveAlbum.takeIf { it.isNotBlank() }?.let { alb ->
                 catalog.albums.firstOrNull {
                     fold(it.album.ifBlank { it.title }) == fold(alb) &&

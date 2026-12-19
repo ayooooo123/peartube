@@ -773,10 +773,12 @@ fun LikedSongsContent(
                         } else {
                             null
                         },
-                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank()) {
+                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank() || song.entryKey.isNotBlank()) {
                             {
-                                if (song.albumKey.isNotBlank() && catalog.albumByKey(song.albumKey) != null) {
-                                    onOpenAlbum(song.albumKey)
+                                val local = song.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumFor)
+                                    ?: song.entryKey.takeIf { it.isNotBlank() }?.let(catalog::albumFor)
+                                if (local != null) {
+                                    onOpenAlbum(local.key)
                                 } else if (song.album.isNotBlank()) {
                                     model.openExternalAlbum(
                                         browseId = song.albumBrowseId,

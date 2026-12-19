@@ -501,7 +501,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
                                         AlbumDetailScreen(
                                             model = model,
-                                            album = catalog.albumByKey(current.albumKey),
+                                            album = catalog.albumFor(current.albumKey),
                                             catalog = catalog,
                                             onBack = { model.popScreen() },
                                             onOpenArtist = { model.pushScreen(Screen.ArtistDetail(it)) },
@@ -570,7 +570,7 @@ fun App(model: AppModel, player: PlayerHost) {
                                     Box(Modifier.weight(1f).fillMaxWidth()) {
                                         TitleDetailScreen(
                                             model = model,
-                                            tile = catalog.tileByKey(current.titleKey),
+                                            tile = catalog.tileFor(current.titleKey),
                                             onBack = { model.popScreen() },
                                         )
                                     }

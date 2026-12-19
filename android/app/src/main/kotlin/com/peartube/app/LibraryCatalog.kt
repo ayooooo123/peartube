@@ -29,7 +29,10 @@ data class TileItem(
     val episode: Int? = null,
     val copies: Int = 1,
     val alts: List<Entry> = emptyList(),
-)
+) {
+    /** A track answers to its own entry key and the key of every copy merged into it. */
+    fun matches(key: String?): Boolean = key != null && (entry.key == key || alts.any { it.key == key })
+}
 
 data class LibraryTile(
     val key: String,
@@ -40,6 +43,8 @@ data class LibraryTile(
     val album: String = "",
     val releases: Int = 1,
     val keys: List<String> = emptyList(),
+    /** The keys of every release merged into this album; [key] is the first. */
+    val releaseKeys: List<String> = emptyList(),
     val items: List<TileItem> = emptyList(),
     val saved: Int = 0,
     val partial: Boolean = false,
@@ -51,6 +56,13 @@ data class LibraryTile(
     val isYoutubeOnly: Boolean get() = kind == LibraryKind.Album && items.isNotEmpty() && items.all { isYt(it.entry) }
     val monogramText: String get() = monogram(if (kind == LibraryKind.Album) album.ifBlank { title } else title)
     val year: String? get() = items.firstNotNullOfOrNull { it.entry.year }
+
+    /**
+     * The one identity rule for a tile: its key, any release merged into it, or any copy's entry key,
+     * including copies that moved into a track's alts.
+     */
+    fun matches(key: String): Boolean =
+        this.key == key || key in releaseKeys || key in keys || items.any { it.matches(key) }
 }
 
 data class ArtistGroup(
@@ -99,14 +111,15 @@ data class LibraryCatalog(
     val artists: List<ArtistGroup>,
     val allTracks: List<TrackRow>,
 ) {
-    fun tileByKey(key: String): LibraryTile? = tiles.firstOrNull { it.key == key }
-    fun albumByKey(key: String): LibraryTile? = albums.firstOrNull { it.key == key }
+    /** The tile [key] names, whether it is the tile's key, a merged release's key or a copy's entry key. */
+    fun tileFor(key: String): LibraryTile? = tiles.firstOrNull { it.key == key } ?: tiles.firstOrNull { it.matches(key) }
+    fun albumFor(key: String): LibraryTile? = albums.firstOrNull { it.key == key } ?: albums.firstOrNull { it.matches(key) }
     fun artistByKey(key: String): ArtistGroup? = artists.firstOrNull { it.key == key }
     /** The library artist with songs under [name], if any: the one membership rule for follows. */
     fun libraryArtist(name: String): ArtistGroup? = artistByKey(libraryArtistKey(name))
     fun albumsByArtist(artistName: String, excludeKey: String? = null): List<LibraryTile> {
         val key = libraryArtistKey(artistName)
-        return albums.filter { libraryArtistKey(it.artist) == key && it.key != excludeKey }
+        return albums.filter { libraryArtistKey(it.artist) == key && (excludeKey == null || !it.matches(excludeKey)) }
     }
     fun findAlbumByMeta(title: String, artist: String = ""): LibraryTile? {
         val foldedTitle = fold(title)
@@ -123,8 +136,6 @@ data class LibraryCatalog(
             compareBy<LibraryTile>({ it.allSaved }, { it.saved }, { it.items.size }),
         )
     }
-    fun tileForEntry(entryKey: String): LibraryTile? =
-        tiles.firstOrNull { t -> t.keys.contains(entryKey) || t.items.any { it.entry.key == entryKey || it.alts.any { a -> a.key == entryKey } } }
 
     companion object {
         val Empty = LibraryCatalog(
@@ -605,6 +616,7 @@ private fun mergeAlbums(rawAlbums: List<RawTile>): List<LibraryTile> {
             album = album,
             releases = parts.count { p -> !p.items.all { isYt(it.entry) } },
             keys = parts.flatMap { p -> p.items.map { it.entry.key } },
+            releaseKeys = parts.map { it.key },
             items = rows,
             saved = rows.count { isSaved(it.entry) },
             partial = rows.any { !isSaved(it.entry) && it.entry.cachedBytes > 0L },

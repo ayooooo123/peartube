@@ -12,24 +12,31 @@ function slice(from, to) {
 }
 
 // Fullscreen playback defers the full refresh. Drive the page's own jobs poll one tick at a time.
-function discoverPlayer() {
+function discoverPlayer({ mini = false, post, list } = {}) {
   const button = {}
   const watch = { acquireId: 'yt:clip', title: 'Clip', inLibrary: false }
   const entry = { _discoverWatch: watch }
   const job = { jobId: 'first', id: watch.acquireId, status: 'queued' }
   const timers = []
   const entries = []
+  const modal = { classList: { contains: () => mini } }
+  let requests = 0
   const ctx = {
     playerEntry: entry,
     player: { entry },
     S: { entries: [], jobs: [] },
     discState: { pendingAcquire: new Set() },
-    $: (id) => (id === 'pSavePtBtn' ? button : {}),
+    $: (id) => (id === 'pSavePtBtn' ? button : id === 'playerModal' ? modal : {}),
     document: {},
     api: async (path) => {
-      if (path === '/v1/acquire') return { ...job }
-      if (path === '/v1/jobs') return { jobs: [{ ...job }] }
+      if (path === '/v1/acquire') return post ? post.promise : { ...job }
+      if (path === '/v1/jobs') {
+        requests++
+        if (list && requests === 1) return list.promise
+        return { jobs: [{ ...job }] }
+      }
       if (path === '/v1/entries') return { results: entries }
+      if (['/v1/status', '/v1/sources', '/v1/plugins'].includes(path)) return {}
       throw new Error(path)
     },
     setTimeout: (fn) => timers.push(fn),
@@ -37,12 +44,21 @@ function discoverPlayer() {
     pressing: false,
     noticeJobs() {},
     renderMirrors() {},
-    refresh() {},
+    needsToken: false,
+    refreshQueued: false,
+    tab: 'discover',
+    videoQueue: [],
+    restoreMusic() {},
+    paintBoot() {},
+    renderDiscoverV2() {},
+    render() {},
     toast() {}
   }
   const open = vm.runInNewContext(
     [
       slice('async function act (', 'function copyText'),
+      slice('const playerBlocking', 'let settingsShown ='),
+      slice('async function acquireDiscoverItem', 'let discoverWatchSeq'),
       slice('const DISC_ACTIVE_JOB', 'const DISC_THUMBS_MAX'),
       slice('function discLibraryEntry', 'function discErrorText'),
       slice('function discItemState', 'let discoverV2Shown'),
@@ -58,6 +74,10 @@ function discoverPlayer() {
     button,
     watch,
     reopen,
+    job,
+    card: () => ctx.acquireDiscoverItem(watch, false, {}),
+    refresh: () => ctx.refresh(),
+    requests: () => requests,
     async save() {
       button.onclick({ currentTarget: button })
       await setImmediate()
@@ -70,6 +90,60 @@ function discoverPlayer() {
     }
   }
 }
+
+test('Watch opened during a rejected Discover card save restores Save', async () => {
+  const post = Promise.withResolvers()
+  const view = discoverPlayer({ post })
+  const saving = view.card()
+  view.reopen()
+  assert.equal(view.button.disabled, true)
+  post.reject(new Error('Save refused'))
+  await saving
+  assert.equal(view.button.disabled, false)
+  assert.equal(view.button.textContent, 'Save to PearTube')
+})
+
+test('a mini-player refresh during a pending save does not request jobs again', async () => {
+  const post = Promise.withResolvers()
+  const list = Promise.withResolvers()
+  const view = discoverPlayer({ mini: true, post, list })
+  const saving = view.card()
+  const refreshing = view.refresh()
+  list.resolve({ jobs: [] })
+  await refreshing
+  const requests = view.requests()
+  post.reject(new Error('Save refused'))
+  await saving
+  assert.equal(requests, 1)
+  assert.equal(view.button.disabled, false)
+})
+
+test('a refresh begun before Save cannot erase a newly accepted job', async () => {
+  const list = Promise.withResolvers()
+  const view = discoverPlayer({ mini: true, list })
+  const stale = view.refresh()
+  await view.save()
+  list.resolve({ jobs: [] })
+  await stale
+  assert.equal(view.button.disabled, true)
+  await view.finish('done', true)
+  assert.equal(view.button.hidden, true)
+})
+
+test('fullscreen Save follows a requeued retry until it finishes', async () => {
+  const view = discoverPlayer()
+  await view.save()
+  assert.equal(view.button.disabled, true)
+  await view.finish('failed', false)
+  assert.equal(view.button.disabled, false)
+  view.job.status = 'queued'
+  await view.refresh()
+  assert.equal(view.button.disabled, true)
+  await view.finish('retrying', false)
+  assert.equal(view.button.disabled, true)
+  await view.finish('done', true)
+  assert.equal(view.button.hidden, true)
+})
 
 for (const [status, landed] of [
   ['failed', false],

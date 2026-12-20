@@ -2501,10 +2501,32 @@ function paintBoot () {
   document.body.classList.toggle('loaded', !!S.loaded)
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
+// A slow refresh or poll must not replace a newer job list or an accepted save.
+let jobsRequest = 0, jobsApplied = 0
+function applyJobs (request, asked, jobs, entries) {
+  if (request <= jobsApplied) return
+  jobsApplied = request
+  S.jobs = jobs
+  S.jobsAsked = asked
+  if (entries) S.entries = entries
+  if (player?.entry?._discoverWatch) renderPlayerSave(player.entry)
+}
 async function refresh () {
-  if (pressing || playerBlocking()) { refreshQueued = true; return }
+  if (pressing || playerBlocking()) {
+    refreshQueued = true
+    const dw = player?.entry?._discoverWatch
+    // shortcut: the relay reports unmarked backoff as failed; watch for a requeue on the normal refresh tick.
+    if (!pressing && dw && !slskPolling && discItemState(dw) === 'new') {
+      const failed = S.jobs.find(j => j.id === (dw.acquireId || dw.id) && j.status === 'failed')
+      if (failed) {
+        try { await pollJobs(failed) } catch { S.offline = !needsToken }
+      }
+    }
+    return
+  }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
+    const request = ++jobsRequest
     const asked = Date.now()
     const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
       api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
@@ -2516,8 +2538,8 @@ async function refresh () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
-    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
-    if (player?.entry?._discoverWatch) renderPlayerSave(player.entry)
+    Object.assign(S, { status: st, sources: src, plugins: pl.plugins || [], offline: false })
+    applyJobs(request, asked, jb.jobs || [], ent.results || [])
     if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -6403,7 +6425,7 @@ const hueOf = s => [...String(s)].reduce((n, c) => (n * 31 + c.codePointAt(0)) %
 const DISC_TOPICS = ['Music', 'Tech', 'Science', 'Podcasts', 'Gaming', 'Documentary']
 const DISC_SOURCES = [['', 'All'], ['youtube', 'YouTube'], ['soundcloud', 'SoundCloud'], ['rumble', 'Rumble']]
 const DISC_BROWSE_SOURCES = ['youtube', 'soundcloud', 'rumble']
-const DISC_ACTIVE_JOB = new Set(['queued', 'copying', 'running', 'transferring', 'announcing'])
+const DISC_ACTIVE_JOB = new Set(['queued', 'active', 'copying', 'running', 'transferring', 'announcing', 'retrying'])
 const DISC_THUMBS_MAX = 256
 
 const discState = {
@@ -6688,19 +6710,29 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   } else if (item.music) {
     payload.music = item.music
   }
-  discState.pendingAcquire.add(item.acquireId)
-  renderDiscoverV2(true)
+  return saveDiscover(btn, payload, item.source)
+}
+
+async function saveDiscover (btn, payload, source) {
+  if (discItemState(payload) !== 'new') return
+  const update = () => {
+    if (playerEntry?._discoverWatch) renderPlayerSave(playerEntry)
+    if (tab === 'discover') renderDiscoverV2(false)
+  }
+  discState.pendingAcquire.add(payload.id)
   try {
+    update()
     await act(btn, async () => {
       const job = await api('/v1/acquire', { body: payload })
-      if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
-      if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-      toast('Adding “' + item.title + '” to PearTube')
+      jobsApplied = ++jobsRequest
+      if (job?.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+      if (!payload.source.audio && source === 'youtube') rememberEntrySource(payload.id, payload.source.url)
+      toast('Saving “' + payload.title + '” to PearTube')
       refresh()
     })
   } finally {
-    discState.pendingAcquire.delete(item.acquireId)
-    renderDiscoverV2(true)
+    discState.pendingAcquire.delete(payload.id)
+    update()
   }
 }
 
@@ -7269,6 +7301,18 @@ function renderMirrors () {
 // Cheap and independent of the full refresh, which holds still while a film plays. When the last mirror ends, one
 // full refresh loads the new album's tracks so its card can open it.
 let slskPolling = false
+async function pollJobs (failed) {
+  const request = ++jobsRequest
+  const asked = Date.now()
+  const jobs = (await api('/v1/jobs')).jobs || []
+  if (request <= jobsApplied) return
+  const dw = playerEntry?._discoverWatch
+  // Fullscreen defers the library refresh. A retry may already have completed between ticks.
+  const retried = failed && jobs.some(j => j.jobId === failed.jobId && j.status === 'done')
+  const ended = dw && !discActiveJob(dw, jobs) && (discActiveJob(dw) || retried)
+  const entries = ended ? (await api('/v1/entries')).results || [] : null
+  applyJobs(request, asked, jobs, entries)
+}
 async function pollMirrors () {
   if (slskPolling) return
   slskPolling = true
@@ -7276,20 +7320,13 @@ async function pollMirrors () {
   try {
     while (S.jobs.some(srcActive) || discActiveJob(playerEntry?._discoverWatch)) {
       await new Promise(resolve => setTimeout(resolve, 1000))
-      const asked = Date.now()
       try {
-        const jobs = (await api('/v1/jobs')).jobs || []
-        // Fullscreen playback defers refresh. Check the library once when this save ends.
-        const dw = playerEntry?._discoverWatch
-        if (dw && discActiveJob(dw) && !discActiveJob(dw, jobs)) S.entries = (await api('/v1/entries')).results || []
-        S.jobs = jobs
-        S.jobsAsked = asked
+        await pollJobs()
       } catch {
         if (player && discActiveJob(player.entry?._discoverWatch)) continue
         failed = true
         break
       }
-      if (playerEntry?._discoverWatch) renderPlayerSave(playerEntry)
       noticeJobs(false)
       if (!pressing) renderMirrors()
     }
@@ -11628,7 +11665,7 @@ function renderPlayerSave (entry) {
   btn.hidden = state ? state === 'lib' : !external
   btn.disabled = state === 'add'
   btn.textContent = btn.disabled ? 'Saving to PearTube…' : external && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
-  if (btn.disabled) pollMirrors()
+  if (btn.disabled && discActiveJob(entry._discoverWatch)) pollMirrors()
 }
 
 if ($('pSavePtBtn')) {
@@ -11644,18 +11681,7 @@ if ($('pSavePtBtn')) {
         source: { url: dw.webpageUrl || playerEntry.id, page: true, audio: useAudio }
       }
       if (useAudio) payload.music = { title: payload.title, artist: dw.creator?.name || 'SoundCloud' }
-      discState.pendingAcquire.add(payload.id)
-      act(btn, async () => {
-        const job = await api('/v1/acquire', { body: payload })
-        if (!useAudio && dw.source === 'youtube' && payload.id && dw.webpageUrl) rememberEntrySource(payload.id, dw.webpageUrl)
-        if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-        toast('Saving “' + payload.title + '” to PearTube')
-        refresh()
-      }).finally(() => {
-        discState.pendingAcquire.delete(payload.id)
-        if (playerEntry?._discoverWatch) renderPlayerSave(playerEntry)
-      })
-      return
+      return saveDiscover(btn, payload, dw.source)
     }
     if (!playerEntry.externalToken) return
     saveExternalStream({

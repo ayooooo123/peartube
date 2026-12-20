@@ -6012,10 +6012,14 @@ class AppModel(private val app: Application) {
         }
         // The player of a Discover video shows the save state of its video by the rule of the video page, also after
         // the page moved on to another video: Save turns off while a save of the video runs, and comes back when the
-        // save fails or the item leaves the library. Download progress alone does not change that state.
+        // save fails or the item leaves the library. A session written back from an older copy, as by playback
+        // recovery, gets the current state too. Download progress alone does not change that state.
         scope.launch {
             val activeAcquireIds = acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
-            combine(externalSaves, activeAcquireIds.distinctUntilChanged(), entries) { _, _, _ -> }.collect {
+            val changes = combine(
+                activeExternalPlayback, externalSaves, activeAcquireIds.distinctUntilChanged(), entries,
+            ) { _, _, _, _ -> }
+            changes.collect {
                 val active = activeExternalPlayback.value ?: return@collect
                 val watch = active.discoverWatch ?: return@collect
                 val saved = externalVideoSaveStarted(watch)

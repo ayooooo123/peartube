@@ -2,12 +2,18 @@
 // mark everything it writes synthetic, and must not run on the public swarm.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { randomBytes } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { createNode } from '../src/index.js'
+
+const PUBLISHER = fileURLToPath(new URL('../scripts/publish-fixture.mjs', import.meta.url))
+const publishFixture = (...args) =>
+  spawnSync(process.execPath, [PUBLISHER, ...args], { encoding: 'utf8', timeout: 60_000 })
 
 const open = (storage, extra = {}) =>
   createNode({ storage, bootstrap: [], worklet: true, streamServer: false, ...extra })
@@ -47,6 +53,26 @@ test('a fixture node marks its media synthetic so normal browsing never lists it
   } finally {
     await normal.close()
   }
+})
+
+test('the fixture publisher marks its title synthetic and leaves no storage behind', () => {
+  const before = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith('peartube-fixture-')))
+  const run = publishFixture('--bootstrap', 'none', '--title', 'Pin Test Film', '--once')
+  assert.equal(run.status, 0, `publisher exited ${run.status}: ${run.stderr}`)
+  const { channel, entry } = JSON.parse(run.stdout.trim().split('\n').at(-1))
+  assert.match(channel, /^[0-9a-f]{64}$/)
+  assert.equal(entry.title, 'Pin Test Film')
+  assert.equal(entry.synthetic, true, 'the published entry is marked synthetic')
+  const left = readdirSync(tmpdir()).filter(
+    (f) => f.startsWith('peartube-fixture-') && !before.has(f)
+  )
+  assert.deepEqual(left, [], 'the temp storage is removed')
+})
+
+test('the fixture publisher refuses to run without a test swarm', () => {
+  const run = publishFixture('--once')
+  assert.notEqual(run.status, 0)
+  assert.match(run.stderr, /--bootstrap is required/)
 })
 
 test('a fixture node refuses to start without a test swarm', async (t) => {

@@ -166,4 +166,12 @@ class TvPlayerSaveTest {
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
+
+    // The relay matches library items by title, so an audio copy of the video in the library sets inLibrary of the
+    // watch result. With no save and no library item of the video, a tap on Save in the player must save the video.
+    @Test fun tapSavesTheVideoWhenOnlyAnAudioCopyIsInTheLibrary() {
+        model.playExternalVideoStream(watch.copy(inLibrary = true))
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
 }

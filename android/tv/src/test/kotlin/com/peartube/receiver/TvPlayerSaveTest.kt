@@ -3,10 +3,15 @@ package com.peartube.receiver
 import android.app.Application
 import android.content.Context
 import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.DiscoverWatchResult
 import com.peartube.app.Entry
-import com.peartube.app.ExternalSaveState
 import com.peartube.app.MusicMeta
 import com.peartube.app.Settings
 import kotlinx.coroutines.CompletableDeferred
@@ -16,10 +21,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -51,6 +59,9 @@ class TvPlayerSaveTest {
         Settings(tracker = "a".repeat(64)).save(File(ctx.noBackupFilesDir, "cast"))
         TvModel(ctx, ReceiverWorker(ctx), librarySearch = { searchTheLibrary() })
     }
+
+    // Reads the video page that onThePage renders.
+    @get:Rule val compose = createEmptyComposeRule()
 
     // The local relay. It takes each save as job j1 and lists that job with the status that the test sets. A relay
     // that restored j1 after a restart lists it before any save. With audioSave, j1 is an audio save: the engine keeps
@@ -146,11 +157,30 @@ class TvPlayerSaveTest {
         return model.activePlayback.value?.external?.saved
     }
 
-    // The state of the Save button of the video page for the video or its audio, as the page computes it.
-    private fun pageState(audioOnly: Boolean): ExternalSaveState {
-        shadowOf(Looper.getMainLooper()).idle()
-        return model.discoverSaveState(watch, watch.webpageUrl, watch.title, audioOnly)
+    // Renders the video page of the watch result as the TV shows it, runs [check] on it, and closes the page. The tests
+    // that call it run with a TV screen, so the page shows its Save buttons.
+    private fun onThePage(check: () -> Unit) {
+        @Suppress("UNCHECKED_CAST")
+        (model.field("_externalVideoWatch") as MutableStateFlow<DiscoverWatchResult?>).value = watch
+        val page = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            page.setup().get().setContent {
+                TvExternalVideoDetailScreen(
+                    model,
+                    TvRoute.ExternalVideo(url = watch.webpageUrl, fallbackTitle = watch.title),
+                )
+            }
+            compose.waitForIdle()
+            check()
+        } finally {
+            // Also after a failed assertion.
+            page.destroy()
+        }
     }
+
+    // True when the video page shows [text]: "In PearTube Library" or "Save to PearTube" for the video, "Audio saved"
+    // or "Save Audio" for its audio, and "Saving…" while a save of the video runs.
+    private fun pageShows(text: String): Boolean = compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
 
     // The URLs whose save request runs now. A tap that starts a save adds its URL at once.
     @Suppress("UNCHECKED_CAST")
@@ -444,30 +474,36 @@ class TvPlayerSaveTest {
 
     // The video page shows the state of the player (A1): a restored done save of the video counts as in the library
     // before the fresh library list, and after it while the list holds the video. Its audio is another item.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
     @Test fun pageShowsARestoredDoneSaveInTheLibrary() {
         restored = true
         jobStatus = "done"
         val freshList = holdSearches()
         readTheJob("done") { it.isDone }
-        assertEquals("video, before the fresh library list", ExternalSaveState.Saved, pageState(audioOnly = false))
-        assertEquals("audio, before the fresh library list", ExternalSaveState.Unsaved, pageState(audioOnly = true))
+        onThePage {
+            assertTrue("video, before the fresh library list", pageShows("In PearTube Library"))
+            assertTrue("audio, before the fresh library list", pageShows("Save Audio"))
 
-        freshList.complete(Unit)
-        waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
-        assertEquals("video, in the library", ExternalSaveState.Saved, pageState(audioOnly = false))
+            freshList.complete(Unit)
+            waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
+            assertTrue("video, in the library", pageShows("In PearTube Library"))
+        }
     }
 
     // The video page shows the state of the player (B1): the fresh library list lacks the video of a restored done
-    // save, so the page offers Save to PearTube, and its tap saves the video.
+    // save, so the page offers Save to PearTube, and a tap on that button saves the video.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
     @Test fun pageOffersSaveWhenTheFreshListLacksTheVideo() {
         restored = true
         jobStatus = "done"
         removed = true
         readTheJob("done") { it.isDone }
-        waitFor("the page offers Save to PearTube") { pageState(audioOnly = false) == ExternalSaveState.Unsaved }
-        jobStatus = "downloading"
-        model.saveExternalVideo(watch.webpageUrl, watch.title, audioOnly = false, watch = watch)
-        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
-        waitFor("the page shows the save") { pageState(audioOnly = false) == ExternalSaveState.Saving }
+        onThePage {
+            waitFor("the page offers Save to PearTube") { pageShows("Save to PearTube") }
+            jobStatus = "downloading"
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+            waitFor("the page shows the save") { pageShows("Saving…") }
+        }
     }
 }

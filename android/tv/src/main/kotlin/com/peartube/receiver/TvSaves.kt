@@ -46,7 +46,7 @@ sealed interface TvSave {
  * Save button comes back when the item leaves the library.
  *
  * A job list that does not show a job that a save follows ends nothing alone: the TV asks the engine for the job
- * ([unlisted]) and applies the answers with the list ([jobs]). The engine holds a job from before it answers the save
+ * ([unlisted]) and applies the answer on its own ([answered]). The engine holds a job from before it answers the save
  * request until the user dismisses the job, so a job that it does not hold is done or dismissed, and its item waits
  * for a library list like a done save.
  *
@@ -55,8 +55,8 @@ sealed interface TvSave {
 data class TvSaves(
     val running: Map<TvSaveItem, TvSave> = emptyMap(),
     val done: Map<TvSaveItem, Long> = emptyMap(),
-    // The done jobs of the newest job list: a done job holds its item once, at the first job list that shows it done,
-    // and not again after a library list decided the item.
+    // The done jobs of the newest job list and of the answers since: a done job holds its item once, at the first job
+    // list or answer that shows it done, and not again after a library list decided the item.
     val doneJobs: Set<String> = emptySet(),
 ) {
     /** True while the TV follows a save: a save runs, or a done save waits for a library list. */
@@ -95,7 +95,8 @@ data class TvSaves(
 
     /**
      * The jobs that saves follow and that [list], the job list of request number [snapshot], does not show. The caller
-     * asks the engine for them, at the pace that [JobLookups] sets, and gives the answers to [jobs] with [list].
+     * asks the engine for them, at the pace that [JobLookups] sets, and gives each answer to [answered] unless a newer
+     * job list made it stale.
      */
     fun unlisted(list: List<AcquireJob>, snapshot: Long): List<String> {
         if (running.isEmpty()) return emptyList()
@@ -106,24 +107,17 @@ data class TvSaves(
     }
 
     /**
-     * Applies [list], the job list of request number [snapshot], with [answers]: the answers of the engine for the jobs
-     * of [unlisted], each the job or null when the engine holds no such job. A job without an answer is missing. The
-     * caller drops a list older than one that it applied, with its answers. [mark] is the library mark() now, after
-     * the answers. The order of the jobs in [list] changes nothing.
+     * Applies [list], the job list of request number [snapshot]. The caller drops a list older than one that it
+     * applied. [mark] is the library mark() now. The order of the jobs in [list] changes nothing.
      *
      * A save that runs follows its job. A job list that started before the save request returned can miss the job,
-     * and changes nothing. A job that the list does not show counts as the engine answered for it, and without an
-     * answer changes nothing. A failed or cancelled job ends the save. A done job, or a job that the engine does not
-     * hold, ends the save, and its item waits for a library list. Other jobs count for the item that their acquire id
-     * and music tags name: a running job as the save of the item when no save of it runs or only its save request
-     * runs, and a done job as a done save, once: at the first job list that shows it done.
+     * and changes nothing. A job that the list does not show changes nothing: only the answer of the engine for it can
+     * end the save ([answered]). A failed or cancelled job ends the save. A done job ends the save, and its item waits
+     * for a library list. Other jobs count for the item that their acquire id and music tags name: a running job as
+     * the save of the item when no save of it runs or only its save request runs, and a done job as a done save,
+     * once: at the first job list that shows it done.
      */
-    fun jobs(
-        list: List<AcquireJob>,
-        snapshot: Long,
-        mark: Long,
-        answers: Map<String, AcquireJob?> = emptyMap(),
-    ): TvSaves {
+    fun jobs(list: List<AcquireJob>, snapshot: Long, mark: Long): TvSaves {
         val nextRunning = LinkedHashMap(running)
         val nextDone = LinkedHashMap(done)
         val byJob = list.associateBy { it.jobId }
@@ -133,15 +127,11 @@ data class TvSaves(
             if (save !is TvSave.Running) continue
             followed += save.jobId
             if (snapshot < save.after) continue
-            val listed = byJob[save.jobId]
-            if (listed == null && save.jobId !in answers) continue
-            val job = listed ?: answers[save.jobId]
+            val job = byJob[save.jobId] ?: continue
             when {
-                job == null || job.isDone -> {
+                job.isDone -> {
                     nextRunning.remove(item)
                     nextDone[item] = mark
-                    // A later job list can show the done job: it holds the item only once.
-                    if (job != null) doneNow += job.jobId
                 }
                 !job.isActive -> nextRunning.remove(item)
             }
@@ -163,6 +153,27 @@ data class TvSaves(
         }
         val result = TvSaves(nextRunning, nextDone, doneNow)
         return if (result == this) this else result
+    }
+
+    /**
+     * Applies the answer of the engine for job [jobId] of [unlisted]: [job], or null when the engine holds no such
+     * job. [mark] is the library mark() now. The caller drops an answer that a newer job list made stale. When no save
+     * follows [jobId] any more, the answer changes nothing. A running job changes nothing. A failed or cancelled job
+     * ends the save. A done job, or a job that the engine does not hold, ends the save, and its item waits for a
+     * library list.
+     */
+    fun answered(jobId: String, job: AcquireJob?, mark: Long): TvSaves {
+        val item = running.entries.firstOrNull { (it.value as? TvSave.Running)?.jobId == jobId }?.key ?: return this
+        return when {
+            // A later job list can show the done job: it holds the item only once.
+            job == null || job.isDone -> copy(
+                running = running - item,
+                done = done + (item to mark),
+                doneJobs = if (job == null) doneJobs else doneJobs + jobId,
+            )
+            job.isActive -> this
+            else -> copy(running = running - item)
+        }
     }
 
     /**

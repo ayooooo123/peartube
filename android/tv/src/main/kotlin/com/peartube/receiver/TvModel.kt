@@ -3181,35 +3181,30 @@ class TvModel(
     private suspend fun loadAcquireJobs() {
         val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { jobs ->
-            // A list that does not show a job that a save follows ends nothing alone: only an answer of the engine
-            // for the job can (askForJobs). The answers count only with their list, so a newer list that the TV
-            // applied meanwhile drops both.
-            val answers = askForJobs(_saves.value.unlisted(jobs, snapshot))
             if (!jobLists.accept(snapshot)) return@onSuccess
-            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark(), answers))
+            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark()))
             _acquireJobs.value = jobs
+            // A list that does not show a job that a save follows ends nothing alone: only an answer of the engine
+            // for the job can (askForJobs). No job list waits for those answers.
+            askForJobs(_saves.value.unlisted(jobs, snapshot))
             if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
         }
     }
 
     /**
-     * The answer of the engine for each job of [jobIds] that [jobLookups] lets the TV ask for now: the job, or null
-     * when the engine holds no such job. The lookups run side by side, each within the timeout of its request. A
-     * lookup that fails gives no answer, so a later read of the job list asks again when [jobLookups] lets it.
+     * Asks the engine for each job of [jobIds] that [jobLookups] lets the TV ask for now, and applies each answer as
+     * it arrives: the job, or null when the engine holds no such job. Each lookup runs within the timeout of its
+     * request. [jobLookups] drops an answer when a job list showed the job, or no save followed it, while the lookup
+     * ran. A lookup that fails gives no answer, so a later read of the job list asks again when [jobLookups] lets it.
      */
-    private suspend fun askForJobs(jobIds: List<String>): Map<String, AcquireJob?> {
-        val due = jobLookups.start(jobIds)
-        if (due.isEmpty()) return emptyMap()
-        val answers = HashMap<String, AcquireJob?>()
-        coroutineScope {
-            for (jobId in due) {
-                launch {
-                    loopbackApi.getJob(jobId).onSuccess { answers[jobId] = it }
-                    jobLookups.ended(jobId)
-                }
+    private fun askForJobs(jobIds: List<String>) {
+        for (jobId in jobLookups.start(jobIds)) {
+            scope.launch {
+                val answer = loopbackApi.getJob(jobId)
+                if (!jobLookups.ended(jobId)) return@launch
+                answer.onSuccess { updateSaves(_saves.value.answered(jobId, it, library.mark())) }
             }
         }
-        return answers
     }
 
     /**

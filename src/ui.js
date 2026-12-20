@@ -2503,12 +2503,20 @@ function paintBoot () {
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 // A slow refresh or poll must not replace a newer job list or an accepted save.
 let jobsRequest = 0, jobsApplied = 0
-function applyJobs (request, asked, jobs, entries) {
-  if (request <= jobsApplied) return
-  jobsApplied = request
-  S.jobs = jobs
-  S.jobsAsked = asked
-  if (entries) S.entries = entries
+let entriesRequest = 0, entriesApplied = 0
+async function refreshEntries () {
+  const request = ++entriesRequest
+  const entries = (await api('/v1/entries')).results || []
+  if (request <= entriesApplied) return
+  entriesApplied = request
+  S.entries = entries
+}
+function applyJobs (request, asked, jobs) {
+  if (request > jobsApplied) {
+    jobsApplied = request
+    S.jobs = jobs
+    S.jobsAsked = asked
+  }
   if (player?.entry?._discoverWatch) renderPlayerSave(player.entry)
 }
 async function refresh () {
@@ -2528,8 +2536,8 @@ async function refresh () {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const request = ++jobsRequest
     const asked = Date.now()
-    const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
-      api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
+    const [st, src, , jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
+      api('/v1/status'), api('/v1/sources'), refreshEntries(), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
@@ -2539,7 +2547,7 @@ async function refresh () {
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, plugins: pl.plugins || [], offline: false })
-    applyJobs(request, asked, jb.jobs || [], ent.results || [])
+    applyJobs(request, asked, jb.jobs || [])
     if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -6729,15 +6737,16 @@ async function saveDiscover (btn, payload, source) {
         const request = ++jobsRequest
         const asked = Date.now()
         const jobs = (await api('/v1/jobs')).jobs || []
-        const entries = (await api('/v1/entries')).results || []
-        applyJobs(request, asked, jobs, entries)
-        if (discActiveJob(payload) || discEntryInLibrary(payload)) return
-        // Retire any remaining retry timer before replacing its job.
+        applyJobs(request, asked, jobs)
+        if (discActiveJob(payload)) return
+        // Retire retry timers before waiting on the library; a retry can finish during that read.
         for (const old of S.jobs) {
           if (!failed(old)) continue
           try { await api('/v1/jobs/' + encodeURIComponent(old.jobId), { method: 'DELETE' }) }
           catch (err) { if (err.status !== 404) throw err }
         }
+        await refreshEntries()
+        if (discEntryInLibrary(payload) || discActiveJob(payload)) return
       }
       const job = await api('/v1/acquire', { body: payload })
       jobsApplied = ++jobsRequest
@@ -7326,28 +7335,28 @@ async function pollJobs (failed) {
   // Fullscreen defers the library refresh. A retry may already have completed between ticks.
   const retried = failed && jobs.some(j => j.jobId === failed.jobId && j.status === 'done')
   const ended = dw && !discActiveJob(dw, jobs) && (discActiveJob(dw) || retried)
-  const entries = ended ? (await api('/v1/entries')).results || [] : null
-  applyJobs(request, asked, jobs, entries)
+  if (ended) await refreshEntries()
+  applyJobs(request, asked, jobs)
 }
 async function pollMirrors () {
   if (slskPolling) return
   slskPolling = true
-  let failed = false
+  const active = () => S.jobs.some(srcActive) || (player && discActiveJob(player.entry?._discoverWatch))
   try {
-    while (S.jobs.some(srcActive) || discActiveJob(playerEntry?._discoverWatch)) {
+    do {
       await new Promise(resolve => setTimeout(resolve, 1000))
+      if (!active()) return
       try {
         await pollJobs()
       } catch {
         if (player && discActiveJob(player.entry?._discoverWatch)) continue
-        failed = true
-        break
+        return
       }
       noticeJobs(false)
       if (!pressing) renderMirrors()
-    }
+    } while (active())
   } finally { slskPolling = false }
-  if (!failed) refresh()
+  refresh()
 }
 
 // The port peers send files to. The relay cannot test its own public port, so the strong warning waits for evidence:

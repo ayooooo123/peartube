@@ -93,12 +93,14 @@ function discoverPlayer({ mini = false, post, list, acquirer, entries = [] } = {
     button,
     watch,
     reopen,
+    ctx,
+    timers,
     job,
     card: () => ctx.acquireDiscoverItem(watch, false, {}),
     refresh: () => ctx.refresh(),
     requests: () => requests,
     async save() {
-      button.onclick({ currentTarget: button })
+      await button.onclick({ currentTarget: button })
       await setImmediate()
     },
     async finish(status, landed) {
@@ -149,6 +151,37 @@ test('a refresh begun before Save cannot erase a newly accepted job', async () =
   assert.equal(view.button.hidden, true)
 })
 
+test('jobs-only polls cannot discard overlapping library refreshes', async () => {
+  const view = discoverPlayer({ mini: true })
+  const { ctx } = view
+  const api = ctx.api
+  ctx.srcActive = (job) => job.status === 'transferring'
+  const library = []
+  for (const id of ['first', 'second', 'third']) {
+    const entries = Promise.withResolvers()
+    ctx.api = (path) => (path === '/v1/entries' ? entries.promise : api(path))
+    const refreshing = view.refresh()
+    view.job.status = 'transferring'
+    ctx.S.jobs = [{ ...view.job }]
+    ctx.pollMirrors()
+    await view.finish('transferring', false)
+    library.push({ id })
+    entries.resolve({ results: library.slice() })
+    await refreshing
+  }
+  assert.deepEqual(ctx.S.entries, library)
+})
+
+test('closing Watch stops the Discover poll even while announcing', async () => {
+  const view = discoverPlayer()
+  await view.save()
+  assert.equal(view.button.disabled, true)
+  await view.finish('announcing', false)
+  view.ctx.player = null
+  await view.finish('announcing', false)
+  assert.equal(view.timers.length, 0, 'no further one-second wakeups')
+})
+
 test('fullscreen Save follows a requeued retry until it finishes', async () => {
   const view = discoverPlayer()
   await view.save()
@@ -182,8 +215,8 @@ async function failedSave(t, node, entries = []) {
   return { view, acquirer, first }
 }
 
-for (const state of ['announcing', 'done']) {
-  test(`Save sees a retry already ${state} before the next refresh`, async (t) => {
+for (const state of ['announcing', 'done', 'during library read']) {
+  test(`Save sees a retry ${state} before the next refresh`, async (t) => {
     const entries = []
     const write = Promise.withResolvers()
     let puts = 0
@@ -200,6 +233,21 @@ for (const state of ['announcing', 'done']) {
       }
     }
     const { view, acquirer, first } = await failedSave(t, node, entries)
+    if (state === 'during library read') {
+      const api = view.ctx.api
+      view.ctx.api = async (path, options) => {
+        const snapshot = await api(path, options)
+        if (path === '/v1/entries') {
+          t.mock.timers.tick(15_000)
+          await setImmediate()
+        }
+        return snapshot
+      }
+      await view.save()
+      assert.equal(appends, 1)
+      assert.equal(puts, 2)
+      return
+    }
     t.mock.timers.tick(15_000)
     await setImmediate()
     assert.equal(acquirer.get(first.jobId).status, state)

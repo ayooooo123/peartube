@@ -370,6 +370,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val externalSaves by model.externalSaves.collectAsState()
     val entries by model.entries.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
+    val finishedVideoSaves by model.finishedVideoSaves.collectAsState()
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(route.url, route.source) {
@@ -383,8 +384,9 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
         }
     }
 
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
+    // A finished video save counts as in the library until the library shows its video (TvModel.finishedVideoSaves).
+    val libraryIds = remember(entries, finishedVideoSaves) {
+        entries.map { it.id.lowercase(Locale.ROOT) }.toSet() + finishedVideoSaves
     }
     val activeAcquireIds = remember(acquireJobs) {
         acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()

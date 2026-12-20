@@ -2544,6 +2544,14 @@ class TvModel(
     /** Saves started on the external video page, keyed by [externalSaveKey] of the page URL. */
     private val _externalSaves = MutableStateFlow(ExternalSaves())
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
+
+    /**
+     * Lowercase acquire ids of video saves that a job list showed running and a later list showed done, also a save
+     * that the engine restored after a restart and that has no save in this TV. The library can lag behind a finished
+     * job, so the video page and the player count such a save as in the library until the library shows its video.
+     */
+    private val _finishedVideoSaves = MutableStateFlow<Set<String>>(emptySet())
+    val finishedVideoSaves: StateFlow<Set<String>> = _finishedVideoSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
 
@@ -2551,13 +2559,16 @@ class TvModel(
         // A finished external save follows the library once the library shows its item. An audio copy of a video can
         // have the acquire id of the video, so a video save waits for a library item without music tags.
         scope.launch {
-            combine(_entries, _externalSaves) { list, saves -> list.takeIf { saves.unlisted } }.collect { list ->
+            combine(_entries, _externalSaves, _finishedVideoSaves) { list, saves, finished ->
+                list.takeIf { saves.unlisted || finished.isNotEmpty() }
+            }.collect { list ->
                 if (list == null) return@collect
                 val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
                 val videoIds = list.mapNotNullTo(HashSet(list.size)) { entry ->
                     entry.id.lowercase(Locale.ROOT).takeIf { entry.music == null }
                 }
                 _externalSaves.value = _externalSaves.value.library(ids, videoIds)
+                if (_finishedVideoSaves.value.any { it in videoIds }) _finishedVideoSaves.value -= videoIds
             }
         }
     }
@@ -2741,8 +2752,8 @@ class TvModel(
         scope.launch {
             val activeAcquireIds = _acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
             val changes = combine(
-                _activePlayback, _externalSaves, activeAcquireIds.distinctUntilChanged(), _entries,
-            ) { _, _, _, _ -> }
+                _activePlayback, _externalSaves, activeAcquireIds.distinctUntilChanged(), _entries, _finishedVideoSaves,
+            ) { _, _, _, _, _ -> }
             changes.collect {
                 val current = _activePlayback.value ?: return@collect
                 val ext = current.external ?: return@collect
@@ -3192,6 +3203,12 @@ class TvModel(
         loopbackApi.listJobs().onSuccess { jobs ->
             if (!jobLists.accept(snapshot)) return@onSuccess
             _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
+            // Video jobs that the last list showed running and this list shows done: see finishedVideoSaves.
+            val running = _acquireJobs.value.filter { it.isActive && it.music == null }.mapTo(HashSet()) { it.jobId }
+            val finished = jobs.mapNotNull { job ->
+                job.id.trim().lowercase(Locale.ROOT).takeIf { job.isDone && job.jobId in running && it.isNotEmpty() }
+            }
+            if (finished.isNotEmpty()) _finishedVideoSaves.value += finished
             _acquireJobs.value = jobs
             if (jobs.any { it.isActive }) pollExternalSaves()
         }
@@ -3739,12 +3756,14 @@ class TvModel(
      * from this state and follows it (see the collector in init), also in a player that plays the video again.
      * With [videoOnly], only a save of the video itself counts. The inLibrary flag of the watch result does not
      * count: the relay matches library items by title. Audio saves and their items do not count: an audio save on
-     * the web keeps the acquire id of the video.
+     * the web keeps the acquire id of the video. A finished video save counts as in the library until the library
+     * shows its video ([finishedVideoSaves]).
      */
     private fun externalVideoSaveStarted(watch: DiscoverWatchResult, videoOnly: Boolean = false): Boolean {
         val libraryIds = _entries.value.mapNotNullTo(HashSet()) { entry ->
             entry.id.lowercase(Locale.ROOT).takeIf { !videoOnly || entry.music == null }
         }
+        libraryIds += _finishedVideoSaves.value
         val activeAcquireIds = _acquireJobs.value.mapNotNullTo(HashSet()) { job ->
             job.id.lowercase(Locale.ROOT).takeIf { job.isActive && (!videoOnly || job.music == null) }
         }

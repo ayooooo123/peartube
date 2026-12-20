@@ -140,6 +140,7 @@ import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
 import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
+import com.peartube.app.isBitTorrentStream
 import com.peartube.app.Entry
 import com.peartube.app.LocalStreamProxy
 import com.peartube.app.MiniCorner
@@ -242,6 +243,7 @@ fun VideoSessionHost(
         if (entry.sourceKind == "external") entry
         else entries.firstOrNull { it.key == entry.key } ?: entries.firstOrNull { it.id == entry.id } ?: entry
     }
+    val isBitTorrent = liveEntry.isBitTorrentStream
     var handle by remember { mutableLongStateOf(0L) }
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
@@ -277,7 +279,7 @@ fun VideoSessionHost(
         }
     }
 
-    DisposableEffect(playbackId, liveEntry.streamUrl) {
+    DisposableEffect(playbackId, liveEntry.streamUrl, isBitTorrent) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -306,6 +308,7 @@ fun VideoSessionHost(
                         "auto",
                         frameRateMode,
                         false,
+                        isBitTorrent = isBitTorrent,
                     )
                 }
             } catch (e: Exception) {
@@ -509,8 +512,6 @@ fun VideoSessionHost(
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
-        val extProvider = model.activeExternalPlayback.value?.provider.orEmpty()
-        val isBitTorrent = extProvider.equals("bittorrent", ignoreCase = true)
         val startTimeoutMs = when {
             liveEntry.sourceKind != "external" || isBitTorrent -> 90_000L
             else -> 35_000L

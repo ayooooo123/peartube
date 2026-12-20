@@ -68,9 +68,15 @@ class VideoPageTest {
             var subtitle = -1
             var position = 5_000L
             var background = false
+            var waitingForPeers = false
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
-            @JvmStatic @Implementation fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean) = 1L
+            // The proof also exercises the old five-argument call.
+            @JvmStatic @JvmOverloads @Implementation
+            fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
+                waitingForPeers = isBitTorrent
+                return 1L
+            }
             @JvmStatic @Implementation fun close(handle: Long) {}
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
@@ -151,6 +157,11 @@ class VideoPageTest {
     private fun samplePlayer() {
         rule.mainClock.advanceTimeBy(300)
         rule.waitForIdle()
+    }
+
+    @Test fun externalTorrentOpensWithPeerWaitWithoutAnActiveProviderSession() {
+        show(ActiveVideo(video.entry.copy(source = "BitTorrent")))
+        assertTrue(Player.waitingForPeers)
     }
 
     @Test fun pickerBackReturnsToSettingsAndOffDisablesTheSelectedStream() {

@@ -1520,10 +1520,16 @@ enum InlineSaveState: Equatable {
 struct LoopbackApi {
     let baseURL: URL
     private let session: URLSession
+    private let transportProvider: () -> WorkerRPCTransport?
 
-    init(baseURL: URL, session: URLSession = .shared) {
+    init(
+        baseURL: URL,
+        session: URLSession = .shared,
+        transportProvider: @escaping () -> WorkerRPCTransport? = { WorkerRPCTransport.current }
+    ) {
         self.baseURL = baseURL
         self.session = session
+        self.transportProvider = transportProvider
     }
 
     func identify(url: String) async throws -> IdentifyResult {
@@ -1901,7 +1907,7 @@ struct LoopbackApi {
         timeout: TimeInterval
     ) async throws -> Data {
         if session === URLSession.shared,
-           let transport = WorkerRPCTransport.current,
+           let transport = transportProvider(),
            let ipcResult = try await Self.dispatchViaHRPC(
                transport: transport,
                method: method,

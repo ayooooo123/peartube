@@ -212,6 +212,11 @@ final class Worker {
 
     private func handleFatal(_ message: String) {
         guard !closed else { return }
+        bonjour.close()
+        closed = true
+        let active = transport
+        transport = nil
+        active?.close()
         onEvent?(["event": "fatal", "error": message])
     }
 

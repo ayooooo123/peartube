@@ -232,8 +232,10 @@ final class IpcMigrationTests: XCTestCase {
     }
 
     func testLoopbackApiNeverFallsThroughToURLSessionForVirtualIpcHost() async {
-        XCTAssertNil(WorkerRPCTransport.current)
-        let api = LoopbackApi(baseURL: URL(string: "http://peartube.ipc")!)
+        let api = LoopbackApi(
+            baseURL: URL(string: "http://peartube.ipc")!,
+            transportProvider: { nil }
+        )
         do {
             _ = try await api.requestRaw(method: "GET", path: "/v1/external/config", body: nil, timeout: 5)
             XCTFail("Expected virtual IPC host request without active transport to fail before URLSession")

@@ -61,6 +61,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -115,8 +116,15 @@ class MusicRoomTest {
     // Waits for a background save without touching it (an AtomicFile read mid-write restores the backup).
     private fun awaitSave(file: File, done: (String) -> Boolean) {
         val backup = File(file.path + ".bak")
+        fun committed(): Boolean {
+            if (backup.exists()) return false
+            // startWrite can rename the file to its backup just before we open it.
+            val text = try { file.readText() } catch (_: FileNotFoundException) { return false }
+            return !backup.exists() && done(text)
+        }
         val deadline = System.currentTimeMillis() + 5_000
-        while (!(!backup.exists() && file.exists() && done(file.readText())) && System.currentTimeMillis() < deadline) {
+        while (!committed()) {
+            assertTrue("Timed out waiting for ${file.name} to be saved", System.currentTimeMillis() < deadline)
             Thread.sleep(50)
         }
         Thread.sleep(200) // a late racing save would land here

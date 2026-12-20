@@ -306,3 +306,131 @@ test('a seeder that leaves before the flush ends keeps the round from settling',
     'a seeder lost before the flush ended keeps the blob discovering'
   )
 })
+
+test('a topic added to a peer that is already connected counts for the round, also when the peer leaves before the flush ends', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  const seeder = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  seeder.on('connection', (conn) => conn.on('error', () => {}))
+  net.swarm.on('connection', (conn) => conn.on('error', () => {}))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await seeder.destroy()
+    await testnet.destroy()
+  })
+
+  // The seeder serves two blobs.
+  const first = keyHex()
+  const hex = keyHex()
+  await seeder
+    .join(hypercoreCrypto.discoveryKey(b4a.from(first, 'hex')), { server: true, client: false })
+    .flushed()
+  await seeder
+    .join(hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex')), { server: true, client: false })
+    .flushed()
+
+  // The first lookup connects to the seeder.
+  net.lookupContent(first)
+  await until(() => net.isDiscoverySettled(first) && net.discoveredPeers(first).length === 1)
+  assert.equal(net.discoveredPeers(first).length, 1, 'the first lookup found the seeder')
+  assert.equal(net.swarm.connections.size, 1, 'the node is connected to the seeder')
+
+  // The second round finds the seeder on the open connection. Hyperswarm adds the topic to its
+  // record and opens no connection.
+  let opened = 0
+  net.swarm.on('connection', () => opened++)
+  const flushes = []
+  net.swarm.flush = () => new Promise((resolve) => flushes.push(resolve))
+  net.lookupContent(hex)
+  await until(() => flushes.length === 1 && net.discoveredPeers(hex).length === 1)
+  assert.equal(flushes.length, 1, 'the round reached its flush')
+  assert.equal(
+    net.discoveredPeers(hex).length,
+    1,
+    'the round found the seeder on the open connection'
+  )
+  assert.equal(opened, 0, 'no new connection opened, so the connection handler did not run')
+
+  // The seeder leaves before the flush ends. Only the note taken when the connection closes
+  // records the second topic for the round.
+  await seeder.destroy()
+  await until(() => net.discoveredPeers(hex).length === 0)
+  assert.equal(net.discoveredPeers(hex).length, 0, 'the seeder disconnected')
+  flushes[0](true)
+  for (let i = 0; i < 20; i++) await tick()
+  assert.equal(
+    net.isDiscoverySettled(hex),
+    false,
+    'a peer found on an open connection and lost before the flush ended keeps the blob discovering'
+  )
+})
+
+test('a peer that joins a round briefly keeps the blob discovering until a later round runs without it', async (t) => {
+  const testnet = await createTestnet(4)
+  const net = await createNetwork(makeNetCtx({ bootstrap: testnet.bootstrap }))
+  const seeder = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  const brief = new Hyperswarm({ bootstrap: testnet.bootstrap })
+  seeder.on('connection', (conn) => conn.on('error', () => {}))
+  brief.on('connection', (conn) => conn.on('error', () => {}))
+  net.swarm.on('connection', (conn) => conn.on('error', () => {}))
+  t.after(async () => {
+    clearInterval(net.rotateTimer)
+    clearInterval(net.refreshTimer)
+    await net.destroySwarm()
+    await seeder.destroy()
+    await brief.destroy()
+    await testnet.destroy()
+  })
+
+  // Two peers serve the blob.
+  const hex = keyHex()
+  const topic = hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex'))
+  await seeder.join(topic, { server: true, client: false }).flushed()
+  await brief.join(topic, { server: true, client: false }).flushed()
+
+  // The round connects to both peers, then holds at its flush.
+  const flushes = []
+  net.swarm.flush = () => new Promise((resolve) => flushes.push(resolve))
+  net.lookupContent(hex)
+  await until(() => flushes.length === 1 && net.discoveredPeers(hex).length === 2)
+  assert.equal(flushes.length, 1, 'the round reached its flush')
+  assert.equal(net.discoveredPeers(hex).length, 2, 'the round connected to both peers')
+
+  // One peer leaves before the flush ends. Only the seeder is still connected.
+  await brief.destroy()
+  await until(() => net.discoveredPeers(hex).length === 1)
+  assert.deepEqual(
+    net.discoveredPeers(hex).map((key) => b4a.toString(key, 'hex')),
+    [b4a.toString(seeder.keyPair.publicKey, 'hex')],
+    'only the seeder is still connected'
+  )
+
+  // The round found the brief peer, so its verdict does not stand.
+  flushes[0](true)
+  for (let i = 0; i < 20; i++) await tick()
+  assert.equal(
+    net.isDiscoverySettled(hex),
+    false,
+    'the peer that joined briefly keeps the blob discovering'
+  )
+
+  // A later round runs with the real flush. It finds only the seeder.
+  delete net.swarm.flush
+  const later = Date.now() + 6_000
+  const clock = t.mock.method(Date, 'now', () => later)
+  net.lookupContent(hex)
+  clock.mock.restore()
+  await until(() => net.isDiscoverySettled(hex))
+  assert.equal(
+    net.isDiscoverySettled(hex),
+    true,
+    'a later round without the brief peer settles the blob'
+  )
+  assert.deepEqual(
+    net.discoveredPeers(hex).map((key) => b4a.toString(key, 'hex')),
+    [b4a.toString(seeder.keyPair.publicKey, 'hex')],
+    'the later round lists only the seeder'
+  )
+})

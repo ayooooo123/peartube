@@ -10368,6 +10368,8 @@ class AppModel(private val app: Application) {
 
     private fun pushAccountPut(key: String, value: JSONObject) {
         if (applyingRemoteSync) return
+        // A refused write is sealed again only for the account that sent it (Worker.vaultSealPending).
+        val owner = vaultStatus.value.sealPublicKey
         scope.launch {
             runCatching { worker.accountPut(key, value) }.onSuccess { res ->
                 if (res.optBoolean("queued", false)) {
@@ -10384,6 +10386,7 @@ class AppModel(private val app: Application) {
                                 .put("type", "put")
                                 .put("key", key)
                                 .put("value", value),
+                            owner,
                         )
                     }.onSuccess { pending ->
                         if (pending >= 0) {
@@ -10397,6 +10400,8 @@ class AppModel(private val app: Application) {
 
     private fun pushAccountDelete(key: String) {
         if (applyingRemoteSync) return
+        // A refused delete is sealed again only for the account that sent it (Worker.vaultSealPending).
+        val owner = vaultStatus.value.sealPublicKey
         scope.launch {
             runCatching { worker.accountDelete(key) }.onSuccess { res ->
                 if (res.optBoolean("queued", false)) {
@@ -10412,6 +10417,7 @@ class AppModel(private val app: Application) {
                             JSONObject()
                                 .put("type", "del")
                                 .put("key", key),
+                            owner,
                         )
                     }.onSuccess { pending ->
                         if (pending >= 0) {

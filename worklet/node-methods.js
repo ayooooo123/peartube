@@ -119,7 +119,14 @@ export function createNodeMethods({
       update()
       return res
     },
-    vaultSealPending: async ({ record } = {}) => (await current()).sealPending(record),
+    // `owner`: the vault's seal key when the app sent the refused write that it now retries ('': not known). After an
+    // account switch the vault seals for the new account, whose unlock would replay the record into that account.
+    vaultSealPending: async ({ record, owner = '' } = {}) => {
+      const n = await current()
+      if (owner && owner !== n.vaultStatus().sealPublicKey)
+        throw new Error('Account changed since the write began')
+      return n.sealPending(record)
+    },
     accountSyncStatus: async () => (await current()).accountSyncStatus(),
     accountState: async () => (await current()).accountState(),
     accountGet: async ({ key } = {}) => (await current()).accountGet(key),

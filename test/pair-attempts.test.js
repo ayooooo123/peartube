@@ -979,6 +979,92 @@ async function runGrantThenEndCell(cell) {
   return found
 }
 
+test('a second scan of a TV QR whose accept still connects shows that TV code', async () => {
+  const phone = fakeDevice()
+  const tv = fakeDevice()
+  const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
+  const first = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 3_000 })
+  const second = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 3_000 })
+  const linked = await link(phone, tv)
+  const [a, b] = [await settled(first), await settled(second)]
+  assert.ok(showsCodeOf(phone, tv), `the phone shows no TV code: ${a.error}`)
+  assert.equal(a.error || b.error, undefined, `a scan failed: ${a.error || b.error}`)
+  phone.pairing.cancel('cancelled')
+  linked.close()
+  phone.pairing.close()
+  tv.pairing.close()
+})
+
+test('a single-use invite takes no second request while its approve grants the first', async () => {
+  const grants = []
+  // The grant waits for `release`.
+  let release
+  const granting = new Promise((resolve) => (release = resolve))
+  const inviter = fakeDevice({ grants, inWriterOrder: (fn) => granting.then(fn) })
+  const invite = parsePairInvite(inviter.pairing.start({ deviceName: 'Inviter' }).uri)
+  const keys = derivePairKeys(invite.inviteSecret)
+  const links = []
+  // A device played by hand: its request, sent with the invite.
+  async function request(byte) {
+    const device = NoiseSecretStream.keyPair()
+    const conn = await noiseLink(inviter.keyPair, device)
+    inviter.attach(conn.a)
+    const ctrl = await openChannel(
+      conn.b,
+      { spec: PAIR, label: 'HandDevice', refused: 'r', duplicate: 'd', timedOut: 't' },
+      STEP_MS
+    )
+    links.push(ctrl, conn)
+    const nonceC = b4a.alloc(32, byte)
+    const answer = ctrl.call(
+      'request',
+      {
+        sessionId: invite.sessionId,
+        nonceC,
+        mac: computePairRequestMac(keys.inviteAuthKey, {
+          sessionId: invite.sessionId,
+          candidatePub: device.publicKey,
+          inviterPub: inviter.keyPair.publicKey,
+          nonceC,
+          deviceName: 'Device'
+        }),
+        deviceName: 'Device',
+        channelWriterKey: b4a.alloc(32, byte),
+        accountWriterKey: b4a.alloc(32)
+      },
+      STEP_MS
+    )
+    answer.catch(() => {})
+    return answer
+  }
+  const first = request(1)
+  assert.ok(
+    await eventually(() => inviter.pairing.status().pendingRequest),
+    'the first request waits'
+  )
+  const approving = inviter.pairing.approve(inviter.pairing.status().pendingRequest.requestId)
+  // The second request comes while the grant runs.
+  let answered = false
+  const second = request(2).finally(() => (answered = true))
+  await eventually(() => answered || inviter.pairing.status().pendingRequest)
+  assert.equal(
+    inviter.pairing.status().pendingRequest,
+    null,
+    'no second request waits on the used invite'
+  )
+  release()
+  assert.equal((await first).approved, true, 'the first device is approved')
+  assert.equal((await second).approved, false, 'the second device is not approved')
+  await approving
+  assert.deepEqual(
+    grants,
+    [b4a.toString(b4a.alloc(32, 1), 'hex')],
+    'only the first writer is granted'
+  )
+  for (const l of links) l.close()
+  inviter.pairing.close()
+})
+
 test('overlapping pairing attempts keep the pairing invariants', async (t) => {
   const alive = setInterval(() => {}, 1_000)
   t.after(() => clearInterval(alive))

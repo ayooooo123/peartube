@@ -323,6 +323,19 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     }
   }
 
+  // A second scan of the QR whose accept still connects joins that accept: a new one would end it
+  // and then find the TV's channel already open.
+  let connecting = null // { uri, promise }
+  function acceptOnce(opts = {}) {
+    if (connecting && connecting.uri === opts.uri) return connecting.promise
+    const run = { uri: opts.uri }
+    run.promise = accept(opts).finally(() => {
+      if (connecting === run) connecting = null
+    })
+    connecting = run
+    return run.promise
+  }
+
   async function approve(requestId = '') {
     const cur = accepting
     if (!cur || (requestId && cur.requestId !== requestId && cur.sessionIdHex !== requestId)) {
@@ -458,7 +471,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   }
 
   return {
-    accept,
+    accept: acceptOnce,
     approve,
     deny,
     cancel: (reason = 'cancelled') => {

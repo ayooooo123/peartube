@@ -159,7 +159,7 @@ export function createDevicePairing(
       handlers: {
         async request(req, control) {
           const cur = active
-          if (!cur || Date.now() > cur.expiresAt) {
+          if (!cur || cur.consumed || Date.now() > cur.expiresAt) {
             return {
               approved: false,
               nonce: ZERO_NONCE,
@@ -353,8 +353,10 @@ export function createDevicePairing(
     }
     // The request is this approve's from here, before its first await: a cancel, a vault lock, a
     // close or the request's timer sent behind it no longer deny it, so the device is approved
-    // exactly when its writer is granted and this approve says so.
+    // exactly when its writer is granted and this approve says so. The single-use invite takes no
+    // other request while the grant runs.
     cur.pending = null
+    cur.consumed = true
     req.stopTimer()
     if (
       ctx.channel?.channel?.writable &&

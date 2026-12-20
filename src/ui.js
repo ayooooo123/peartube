@@ -6723,11 +6723,21 @@ async function saveDiscover (btn, payload, source) {
   try {
     update()
     await act(btn, async () => {
-      // A failed job may still have a retry timer. Retire it before replacing it, even if it just requeued.
-      for (const old of S.jobs) {
-        if (old.id !== payload.id || old.status !== 'failed' || old.private) continue
-        try { await api('/v1/jobs/' + encodeURIComponent(old.jobId), { method: 'DELETE' }) }
-        catch (err) { if (err.status !== 404) throw err }
+      const failed = j => j.id === payload.id && j.status === 'failed' && !j.private
+      if (S.jobs.some(failed)) {
+        // An automatic retry may already be writing or in the library. Ignore our own pending marker.
+        const request = ++jobsRequest
+        const asked = Date.now()
+        const jobs = (await api('/v1/jobs')).jobs || []
+        const entries = (await api('/v1/entries')).results || []
+        applyJobs(request, asked, jobs, entries)
+        if (discActiveJob(payload) || discEntryInLibrary(payload)) return
+        // Retire any remaining retry timer before replacing its job.
+        for (const old of S.jobs) {
+          if (!failed(old)) continue
+          try { await api('/v1/jobs/' + encodeURIComponent(old.jobId), { method: 'DELETE' }) }
+          catch (err) { if (err.status !== 404) throw err }
+        }
       }
       const job = await api('/v1/acquire', { body: payload })
       jobsApplied = ++jobsRequest

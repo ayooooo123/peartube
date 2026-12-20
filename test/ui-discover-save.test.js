@@ -16,7 +16,7 @@ function slice(from, to) {
 }
 
 // Fullscreen playback defers the full refresh. Drive the page's own jobs poll one tick at a time.
-function discoverPlayer({ mini = false, post, list, acquirer } = {}) {
+function discoverPlayer({ mini = false, post, list, acquirer, entries = [] } = {}) {
   const button = {}
   const watch = {
     acquireId: 'yt:clip',
@@ -27,7 +27,6 @@ function discoverPlayer({ mini = false, post, list, acquirer } = {}) {
   const entry = { _discoverWatch: watch }
   const job = { jobId: 'first', id: watch.acquireId, status: 'queued' }
   const timers = []
-  const entries = []
   const modal = { classList: { contains: () => mini } }
   let requests = 0
   const ctx = {
@@ -55,7 +54,7 @@ function discoverPlayer({ mini = false, post, list, acquirer } = {}) {
         if (list && requests === 1) return list.promise
         return { jobs: [{ ...job }] }
       }
-      if (path === '/v1/entries') return { results: entries }
+      if (path === '/v1/entries') return { results: entries.slice() }
       if (['/v1/status', '/v1/sources', '/v1/plugins'].includes(path)) return {}
       throw new Error(path)
     },
@@ -165,10 +164,63 @@ test('fullscreen Save follows a requeued retry until it finishes', async () => {
   assert.equal(view.button.hidden, true)
 })
 
+async function failedSave(t, node, entries = []) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const dir = mkdtempSync(join(tmpdir(), 'discover-save-'))
+  const acquirer = createAcquirer(node, join(dir, 'jobs.json'))
+  t.after(() => {
+    acquirer.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const view = discoverPlayer({ acquirer, entries })
+  await view.save()
+  const first = acquirer.list()[0]
+  assert.equal(first.status, 'failed')
+  assert.equal(view.button.disabled, true)
+  await view.finish('failed', false)
+  assert.equal(view.button.disabled, false)
+  return { view, acquirer, first }
+}
+
+for (const state of ['announcing', 'done']) {
+  test(`Save sees a retry already ${state} before the next refresh`, async (t) => {
+    const entries = []
+    const write = Promise.withResolvers()
+    let puts = 0
+    let appends = 0
+    const node = {
+      async put({ id }) {
+        if (++puts === 1) throw Object.assign(new Error('Source unavailable'), { status: 503 })
+        return { id, type: 'announce' }
+      },
+      async append({ id }) {
+        appends++
+        if (state === 'announcing') await write.promise
+        entries.push({ id })
+      }
+    }
+    const { view, acquirer, first } = await failedSave(t, node, entries)
+    t.mock.timers.tick(15_000)
+    await setImmediate()
+    assert.equal(acquirer.get(first.jobId).status, state)
+    assert.equal(view.button.disabled, false, 'the player still shows the earlier failure')
+    await view.save()
+    assert.equal(appends, 1)
+    assert.equal(puts, 2, 'only the original attempt and its automatic retry ran')
+    assert.equal(acquirer.get(first.jobId)?.status, state)
+    if (state === 'announcing') {
+      assert.equal(view.button.disabled, true)
+      assert.match(view.button.textContent, /Saving/)
+      write.resolve()
+      await setImmediate()
+      await view.finish('done', false)
+    }
+    assert.equal(view.button.hidden, true)
+  })
+}
+
 for (const state of ['backoff', 'requeued', 'terminal', 'dismissed']) {
   test(`Save again after ${state} leaves only one download`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout'] })
-    const dir = mkdtempSync(join(tmpdir(), 'discover-save-'))
     let starts = 0
     const node = {
       async put() {
@@ -178,18 +230,7 @@ for (const state of ['backoff', 'requeued', 'terminal', 'dismissed']) {
         })
       }
     }
-    const acquirer = createAcquirer(node, join(dir, 'jobs.json'))
-    t.after(() => {
-      acquirer.close()
-      rmSync(dir, { recursive: true, force: true })
-    })
-    const view = discoverPlayer({ acquirer })
-    await view.save()
-    const first = acquirer.list()[0]
-    assert.equal(first.status, 'failed')
-    assert.equal(view.button.disabled, true)
-    await view.finish('failed', false)
-    assert.equal(view.button.disabled, false)
+    const { view, acquirer, first } = await failedSave(t, node)
     acquirer.setConcurrency(0)
     if (state === 'requeued') t.mock.timers.tick(15_000)
     if (state === 'dismissed') acquirer.cancel(first.jobId)
@@ -197,11 +238,15 @@ for (const state of ['backoff', 'requeued', 'terminal', 'dismissed']) {
     t.mock.timers.tick(15_000)
     const queued = acquirer.list().filter((job) => job.status === 'queued')
     assert.equal(queued.length, 1)
-    assert.notEqual(queued[0].jobId, first.jobId)
-    assert.equal(acquirer.get(first.jobId)?.status, state === 'requeued' ? 'cancelled' : undefined)
+    if (state === 'requeued') {
+      assert.equal(queued[0].jobId, first.jobId, 'the existing retry keeps its queue place')
+    } else {
+      assert.notEqual(queued[0].jobId, first.jobId)
+      assert.equal(acquirer.get(first.jobId), null)
+    }
     acquirer.setConcurrency(2)
     await setImmediate()
-    assert.equal(starts, 2, 'only the original and its replacement ran')
+    assert.equal(starts, 2, 'only the original and one retry ran')
   })
 }
 

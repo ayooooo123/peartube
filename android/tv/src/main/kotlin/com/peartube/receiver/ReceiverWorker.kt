@@ -716,8 +716,7 @@ class ReceiverWorkletSession(
     }
 }
 
-// `engine` stands in for the worklet in unit tests.
-class ReceiverWorker(private val appContext: Context, private val engine: EngineTransport? = null) {
+class ReceiverWorker(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "peartube-tv-worklet") }.asCoroutineDispatcher()
     private val ready = CompletableDeferred<StowIpc?>()
@@ -726,7 +725,7 @@ class ReceiverWorker(private val appContext: Context, private val engine: Engine
 
     private val session = ReceiverWorkletSession(
         storeDir = appContext.noBackupFilesDir,
-        transport = engine ?: if (native) NativeTransport() else IpcTransport(ready) { worklet },
+        transport = if (native) NativeTransport() else IpcTransport(ready) { worklet },
         pickPeerDir = ::pickPeerStorageDir,
         listExternalPeerDirs = ::listExternalPeerStorageDirs,
         onCommandWake = ::wakeActivityForCast,
@@ -762,7 +761,7 @@ class ReceiverWorker(private val appContext: Context, private val engine: Engine
     fun hasExistingIdentityOnDisk(): Boolean = session.hasExistingIdentityOnDisk()
 
     init {
-        if (native || engine != null) {
+        if (native) {
             scope.launch(lifecycle) { session.readLoop() }
         } else {
             scope.launch(lifecycle) {

@@ -5,6 +5,11 @@ import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.shared.EngineTransport
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,6 +20,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.Duration
+import java.util.concurrent.Executors
 
 // An engine that answers every call; `searchGlobal` returns `late` only to a cached read, as a relay that answered
 // after the search returned would.
@@ -61,6 +67,22 @@ private val HARBOUR = JSONArray().put(
         .put("magnetUrl", "peartube://watch/aa"),
 )
 
+// A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
+private fun workerOn(ctx: Context, engine: EngineTransport): ReceiverWorker {
+    val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
+    val unsafe = unsafeField.get(null)
+    val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)
+    val worker = allocate.invoke(unsafe, ReceiverWorker::class.java) as ReceiverWorker
+    fun set(name: String, value: Any) =
+        ReceiverWorker::class.java.getDeclaredField(name).apply { isAccessible = true }.set(worker, value)
+    set("appContext", ctx)
+    set("scope", CoroutineScope(SupervisorJob() + Dispatchers.Default))
+    set("lifecycle", Executors.newSingleThreadExecutor().asCoroutineDispatcher())
+    set("ready", CompletableDeferred<Any?>())
+    set("session", ReceiverWorkletSession(storeDir = ctx.noBackupFilesDir, transport = engine, autoRead = true))
+    return worker
+}
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TvLateGlobalHitsTest {
@@ -75,7 +97,7 @@ class TvLateGlobalHitsTest {
 
     private fun searchOnScreen(engine: LateHitEngine): TvModel {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val model = TvModel(ctx, ReceiverWorker(ctx, engine))
+        val model = TvModel(ctx, workerOn(ctx, engine))
         model.updateSearchQuery("harbour light")
         pump { model.globalSearch.value.let { it.query == "harbour light" && !it.busy && engine.searches.isNotEmpty() } }
         assertEquals(emptyList<String>(), model.globalSearch.value.rows.map { it.title })

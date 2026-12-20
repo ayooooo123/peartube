@@ -6,11 +6,12 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.DiscoverWatchResult
 import com.peartube.app.Entry
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.MusicMeta
 import com.peartube.app.Settings
-import com.peartube.app.externalSaveKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -32,7 +33,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
-/** The Save to PearTube button of the TV player for an external video. */
+/** The Save to PearTube button of the TV player for an external video, and the Save buttons of its video page. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class)
 class TvPlayerSaveTest {
@@ -43,7 +44,6 @@ class TvPlayerSaveTest {
         acquireId = "clip:abcdef0123456789",
         streamUrl = "/v1/discover/stream/abc123def45",
     )
-    private val saveKey = externalSaveKey(watch.webpageUrl, audioOnly = false)
 
     // A saved channel makes the TV start as a linked TV, which can save. The TV searches the library of the engine
     // below (searchTheLibrary).
@@ -100,14 +100,17 @@ class TvPlayerSaveTest {
 
     // The library of the engine. The engine marks a save done only after the item of the save is in its library, so a
     // search that starts after the relay showed job j1 as done finds the item of j1, unless the user removed it since.
-    // libraryBefore holds the other items. While a test holds searches, a search waits for its gate.
+    // libraryBefore holds the other items. While a test holds searches, a search waits for its gate. With searchFails,
+    // a search fails.
     @Volatile private var removed = false
+    @Volatile private var searchFails = false
     private var libraryBefore: List<Entry> = emptyList()
     private var searchGate: CompletableDeferred<Unit>? = null
 
     private suspend fun searchTheLibrary(): List<Entry> {
         val afterDone = doneListed
         searchGate?.await()
+        if (searchFails) throw IOException("the engine did not answer")
         return if (afterDone && !removed) libraryBefore + (if (audioSave) audioCopy else videoItem) else libraryBefore
     }
 
@@ -143,6 +146,12 @@ class TvPlayerSaveTest {
         return model.activePlayback.value?.external?.saved
     }
 
+    // The state of the Save button of the video page for the video or its audio, as the page computes it.
+    private fun pageState(audioOnly: Boolean): ExternalSaveState {
+        shadowOf(Looper.getMainLooper()).idle()
+        return model.discoverSaveState(watch, watch.webpageUrl, watch.title, audioOnly)
+    }
+
     // The URLs whose save request runs now. A tap that starts a save adds its URL at once.
     @Suppress("UNCHECKED_CAST")
     private fun savingUrls() = (model.field("_discoverSavingUrls") as MutableStateFlow<Set<String>>).value
@@ -160,6 +169,17 @@ class TvPlayerSaveTest {
         waitFor("the TV read job j1") { model.acquireJobs.value.any { it.jobId == "j1" } }
     }
 
+    private fun readTheJob(what: String, status: (com.peartube.app.AcquireJob) -> Boolean) {
+        model.refreshAcquireJobs()
+        waitFor("the TV read the $what job") { model.acquireJobs.value.any { it.jobId == "j1" && status(it) } }
+    }
+
+    // The library screen loads the library list; the list holds libraryBefore.
+    private fun showTheLibrary() {
+        model.retryLibrary()
+        waitFor("the library list is on screen") { model.entries.value == libraryBefore }
+    }
+
     // An audio save on the web keeps the acquire id of the video, and the engine keeps its music tags on the library
     // item of such an audio copy. The library item of the video has no music tags.
     private val audioCopy = Entry(
@@ -167,12 +187,9 @@ class TvPlayerSaveTest {
         streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
     )
     private val videoItem = audioCopy.copy(key = "c".repeat(64), streamUrl = "/v1/stream/video", music = null)
-
-    // The library of the TV now holds these items.
-    private fun library(vararg items: Entry) {
-        @Suppress("UNCHECKED_CAST")
-        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = items.toList()
-    }
+    private val otherVideo = videoItem.copy(
+        key = "d".repeat(64), id = "clip:0123456789abcdef", title = "Another video", streamUrl = "/v1/stream/other",
+    )
 
     // Watch Now on the video page plays the video again while the player's save of it runs. The new player must
     // show Saved to PearTube, and a tap on that button must not start a second job.
@@ -183,8 +200,7 @@ class TvPlayerSaveTest {
 
         model.playExternalVideoStream(watch)
         assertEquals("while the job downloads", true, playerSaved())
-        model.saveActiveExternalStream(target = "local")
-        waitFor("no save request runs") { model.externalSaves.value.jobs[saveKey]?.jobId == "j1" }
+        tapSaveInThePlayer()
         assertEquals("saves after a tap on Saved to PearTube", 1, saves.get())
     }
 
@@ -222,7 +238,8 @@ class TvPlayerSaveTest {
     // so an audio copy of the video in the library sets inLibrary of the watch result. With no save and no library
     // item of the video, a tap on Save in the player must save the video.
     @Test fun tapSavesTheVideoWhenOnlyAnAudioCopyIsInTheLibrary() {
-        library(audioCopy)
+        libraryBefore = listOf(audioCopy)
+        showTheLibrary()
         model.playExternalVideoStream(watch.copy(inLibrary = true))
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
@@ -236,49 +253,6 @@ class TvPlayerSaveTest {
         model.refreshAcquireJobs()
         waitFor("the TV read the audio save") { model.acquireJobs.value.any { it.jobId == "j1" && it.isActive } }
         model.playExternalVideoStream(watch)
-        model.saveActiveExternalStream(target = "local")
-        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
-    }
-
-    // A finished save of the video counts until the library shows the video. The audio copy has the acquire id of the
-    // video, but it is not the video: a tap on Save before the video arrives must not start a second save.
-    @Test fun tapDoesNotSaveAgainBeforeTheLibraryShowsTheSavedVideo() {
-        library(audioCopy)
-        model.playExternalVideoStream(watch)
-        saveFromThePlayer()
-
-        jobStatus = "done"
-        model.refreshAcquireJobs()
-        waitFor("the TV read the finished save") { model.externalSaves.value.saved[saveKey] != null }
-        assertEquals("after the save finished", true, playerSaved())
-        model.saveActiveExternalStream(target = "local")
-        waitFor("no save request runs") { model.externalSaves.value.saved[saveKey] != null }
-        assertEquals("saves after a tap before the library shows the video", 1, saves.get())
-    }
-
-    // After a restart, the engine runs an unfinished save of the video again. When that save is done, the library can
-    // lag behind it: a tap on Save before the library shows the video must not start a second save. When the video
-    // then leaves the library, the player offers Save again, and a tap saves the video.
-    @Test fun tapAfterARestoredSaveIsDoneWaitsForTheLibrary() {
-        restored = true
-        model.refreshAcquireJobs()
-        waitFor("the TV read the restored job") { model.acquireJobs.value.any { it.jobId == "j1" && it.isActive } }
-        model.playExternalVideoStream(watch)
-
-        jobStatus = "done"
-        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
-        waitFor("the TV read the finished restored job") {
-            model.acquireJobs.value.any { it.jobId == "j1" && it.isDone }
-        }
-        model.saveActiveExternalStream(target = "local")
-        waitFor("no save request runs") { model.externalSaves.value.jobs[saveKey] == null }
-        assertEquals("saves after a tap before the library shows the video", 0, saves.get())
-        assertEquals("before the library shows the video", true, playerSaved())
-
-        library(videoItem)
-        assertEquals("while the library shows the video", true, playerSaved())
-        library()
-        assertEquals("after the video left the library", false, playerSaved())
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
@@ -305,6 +279,44 @@ class TvPlayerSaveTest {
         assertEquals("saves after a tap on Saved", 0, saves.get())
     }
 
+    // B1. After a restart, the engine lists a save of the video that is done, but the user removed the video since.
+    // The library search that starts after the TV read that list has no video: the player offers Save, and a tap saves
+    // the video.
+    @Test fun playerOffersSaveWhenARestoredDoneSaveLeftTheLibrary() {
+        restored = true
+        jobStatus = "done"
+        removed = true
+        readTheJob("done") { it.isDone }
+        model.playExternalVideoStream(watch)
+        waitFor("the player offers Save") { playerSaved() == false }
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // A2. The player's save of the video ends while the library list holds only an audio copy with the acquire id of
+    // the video. A tap on Save before a library search that started after the TV read the done job ends must not start
+    // a second save. That search shows the video, and the player stays on Saved.
+    @Test fun tapAfterThePlayerSaveEndsWaitsForAFreshLibraryList() {
+        libraryBefore = listOf(audioCopy)
+        showTheLibrary()
+        model.playExternalVideoStream(watch)
+        saveFromThePlayer()
+
+        val freshList = holdSearches()
+        jobStatus = "done"
+        readTheJob("done") { it.isDone }
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap before the fresh library list", 1, saves.get())
+        assertEquals("before the fresh library list", true, playerSaved())
+
+        freshList.complete(Unit)
+        waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
+        assertEquals("while the library shows the video", true, playerSaved())
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap on Saved", 1, saves.get())
+    }
+
     // B2. A save of the video ends while the TV follows its job, but the user removed the video before the TV saw it in
     // the library, on another device or on the web. The library search that starts after the TV read the done job has
     // no video, also when its list equals the list that the TV shows already: the player offers Save again, and a tap
@@ -324,5 +336,138 @@ class TvPlayerSaveTest {
         jobStatus = "downloading"
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // B3. A save of the video ends after the user removed the video, and the fresh library list holds an audio copy
+    // with the acquire id of the video. The audio copy is not the video: the player offers Save again, and a tap saves
+    // the video.
+    @Test fun playerOffersSaveAgainWhenTheFreshListHoldsOnlyAnAudioCopy() {
+        libraryBefore = listOf(audioCopy)
+        restored = true
+        readTheJob("running") { it.isActive }
+        model.playExternalVideoStream(watch)
+        assertEquals("while the job downloads", true, playerSaved())
+
+        removed = true
+        jobStatus = "done"
+        readTheJob("done") { it.isDone }
+        waitFor("the fresh library list is on screen") { model.entries.value == listOf(audioCopy) }
+        waitFor("the player offers Save again") { playerSaved() == false }
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // The library search after the done read returns a list equal to the list on screen, without the video. That list
+    // is the answer, though the list on screen does not change: the player offers Save again, and a tap saves the
+    // video.
+    @Test fun aFreshListEqualToTheListOnScreenDecidesToo() {
+        libraryBefore = listOf(otherVideo)
+        showTheLibrary()
+        restored = true
+        readTheJob("running") { it.isActive }
+        model.playExternalVideoStream(watch)
+        assertEquals("while the job downloads", true, playerSaved())
+
+        removed = true
+        jobStatus = "done"
+        readTheJob("done") { it.isDone }
+        waitFor("the player offers Save again") { playerSaved() == false }
+        assertEquals("the list on screen", listOf(otherVideo), model.entries.value)
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // Once a fresh library list showed the video, the library list alone decides: when the video leaves the library,
+    // the player offers Save again, and a tap saves the video.
+    @Test fun playerOffersSaveAgainWhenTheVideoLeavesTheLibrary() {
+        restored = true
+        jobStatus = "done"
+        model.refreshAcquireJobs()
+        waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
+        model.playExternalVideoStream(watch)
+        assertEquals("while the library shows the video", true, playerSaved())
+
+        removed = true
+        model.retryLibrary()
+        waitFor("the player offers Save again") { playerSaved() == false }
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // The link flow fetches a library list and shows it when the link is saved. A list whose fetch started before the
+    // TV read the done job can go on screen after that read. It cannot show whether the video is in the library, so
+    // the save waits for the fresh list.
+    @Test fun aLibraryListFetchedBeforeTheDoneReadDecidesNothing() {
+        libraryBefore = listOf(otherVideo)
+        restored = true
+        jobStatus = "done"
+        val loader = model.field("library") as TvLibraryLoader
+        val linkFetch = loader.mark()
+        val freshList = holdSearches()
+        readTheJob("done") { it.isDone }
+        model.playExternalVideoStream(watch)
+        runBlocking { loader.apply(listOf(otherVideo), since = linkFetch) }
+        assertEquals("the list of the link flow", listOf(otherVideo), model.entries.value)
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap with the list of the link flow", 0, saves.get())
+        assertEquals("with the list of the link flow", true, playerSaved())
+
+        freshList.complete(Unit)
+        waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
+        assertEquals("while the library shows the video", true, playerSaved())
+    }
+
+    // The library search after the done read fails. The save waits: a tap starts no save. The TV searches again at
+    // the next read of the job list, and that list decides.
+    @Test fun aFailedLibrarySearchKeepsTheSaveUntilASearchDecides() {
+        restored = true
+        jobStatus = "done"
+        removed = true
+        searchFails = true
+        model.refreshAcquireJobs()
+        waitFor("the library search failed") { model.libraryLoad.value.failed }
+        model.playExternalVideoStream(watch)
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap after the failed search", 0, saves.get())
+        assertEquals("after the failed search", true, playerSaved())
+
+        searchFails = false
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        waitFor("the player offers Save again") { playerSaved() == false }
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // The video page shows the state of the player (A1): a restored done save of the video counts as in the library
+    // before the fresh library list, and after it while the list holds the video. Its audio is another item.
+    @Test fun pageShowsARestoredDoneSaveInTheLibrary() {
+        restored = true
+        jobStatus = "done"
+        val freshList = holdSearches()
+        readTheJob("done") { it.isDone }
+        assertEquals("video, before the fresh library list", ExternalSaveState.Saved, pageState(audioOnly = false))
+        assertEquals("audio, before the fresh library list", ExternalSaveState.Unsaved, pageState(audioOnly = true))
+
+        freshList.complete(Unit)
+        waitFor("the fresh library list showed the video") { videoItem in model.entries.value }
+        assertEquals("video, in the library", ExternalSaveState.Saved, pageState(audioOnly = false))
+    }
+
+    // The video page shows the state of the player (B1): the fresh library list lacks the video of a restored done
+    // save, so the page offers Save to PearTube, and its tap saves the video.
+    @Test fun pageOffersSaveWhenTheFreshListLacksTheVideo() {
+        restored = true
+        jobStatus = "done"
+        removed = true
+        readTheJob("done") { it.isDone }
+        waitFor("the page offers Save to PearTube") { pageState(audioOnly = false) == ExternalSaveState.Unsaved }
+        jobStatus = "downloading"
+        model.saveExternalVideo(watch.webpageUrl, watch.title, audioOnly = false, watch = watch)
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+        waitFor("the page shows the save") { pageState(audioOnly = false) == ExternalSaveState.Saving }
     }
 }

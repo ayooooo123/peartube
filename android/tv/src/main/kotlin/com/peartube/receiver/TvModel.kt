@@ -27,12 +27,9 @@ import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
 import com.peartube.app.ExternalSaveState
-import com.peartube.app.ExternalSaves
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
-import com.peartube.app.externalSaveKey
-import com.peartube.app.externalSaveStatus
 import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
@@ -91,6 +88,7 @@ import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -2229,6 +2227,9 @@ class TvModel(
             _entries.value = list
             _catalog.value = built
         },
+        // Each list decides the done saves whose job the TV read before its search started, also a list that equals
+        // the list on screen.
+        shown = { number -> _saves.value = _saves.value.listed(number) },
     )
     val libraryLoad: StateFlow<TvLibraryLoad> = library.state
     private val libraryLinking = TvLibraryLinking(library)
@@ -2541,37 +2542,14 @@ class TvModel(
 
     private val _discoverSavingUrls = MutableStateFlow<Set<String>>(emptySet())
 
-    /** Saves started on the external video page, keyed by [externalSaveKey] of the page URL. */
-    private val _externalSaves = MutableStateFlow(ExternalSaves())
-    val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
-
     /**
-     * Lowercase acquire ids of video saves that a job list showed running and a later list showed done, also a save
-     * that the engine restored after a restart and that has no save in this TV. The library can lag behind a finished
-     * job, so the video page and the player count such a save as in the library until the library shows its video.
+     * The saves of Discover videos that the TV follows. The video page, its Save buttons and the player show
+     * discoverSaveState, which reads them with the library list on screen.
      */
-    private val _finishedVideoSaves = MutableStateFlow<Set<String>>(emptySet())
-    val finishedVideoSaves: StateFlow<Set<String>> = _finishedVideoSaves.asStateFlow()
+    private val _saves = MutableStateFlow(TvSaves())
+    val saves: StateFlow<TvSaves> = _saves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
-
-    init {
-        // A finished external save follows the library once the library shows its item. An audio copy of a video can
-        // have the acquire id of the video, so a video save waits for a library item without music tags.
-        scope.launch {
-            combine(_entries, _externalSaves, _finishedVideoSaves) { list, saves, finished ->
-                list.takeIf { saves.unlisted || finished.isNotEmpty() }
-            }.collect { list ->
-                if (list == null) return@collect
-                val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
-                val videoIds = list.mapNotNullTo(HashSet(list.size)) { entry ->
-                    entry.id.lowercase(Locale.ROOT).takeIf { entry.music == null }
-                }
-                _externalSaves.value = _externalSaves.value.library(ids, videoIds)
-                if (_finishedVideoSaves.value.any { it in videoIds }) _finishedVideoSaves.value -= videoIds
-            }
-        }
-    }
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -2746,19 +2724,19 @@ class TvModel(
                 castLoads.video(playback?.takeIf { it.kind == TvPlaybackKind.Cast }?.castCommandSeq)
             }
         }
-        // The player of a Discover video shows the save state of its video by the rule of the video page: Saved while
-        // a save of the video runs or after it is done, and Save again when the save fails or the item leaves the
-        // library. Download progress alone does not change that state.
+        // The player of a Discover video shows the state of the video page (discoverSaveState): Saved while a save of
+        // the video runs, while a done save waits for a fresh library list, or while the library list holds the video.
+        // Download progress alone does not change that state.
         scope.launch {
-            val activeAcquireIds = _acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
-            val changes = combine(
-                _activePlayback, _externalSaves, activeAcquireIds.distinctUntilChanged(), _entries, _finishedVideoSaves,
-            ) { _, _, _, _, _ -> }
-            changes.collect {
+            val playing = _activePlayback.map { playback ->
+                playback?.external?.let { ext -> ext.discoverWatch?.let { Triple(it, ext.discoverUrl, ext.title) } }
+            }.distinctUntilChanged()
+            combine(playing, _saves, _entries) { _, _, _ -> }.collect {
                 val current = _activePlayback.value ?: return@collect
                 val ext = current.external ?: return@collect
                 val watch = ext.discoverWatch ?: return@collect
-                val saved = externalVideoSaveStarted(watch)
+                val state = discoverSaveState(watch, ext.discoverUrl, ext.title, audioOnly = false)
+                val saved = state != ExternalSaveState.Unsaved
                 if (ext.saved != saved) _activePlayback.value = current.copy(external = ext.copy(saved = saved))
             }
         }
@@ -3202,29 +3180,37 @@ class TvModel(
         val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { jobs ->
             if (!jobLists.accept(snapshot)) return@onSuccess
-            _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
-            // Video jobs that the last list showed running and this list shows done: see finishedVideoSaves.
-            val running = _acquireJobs.value.filter { it.isActive && it.music == null }.mapTo(HashSet()) { it.jobId }
-            val finished = jobs.mapNotNull { job ->
-                job.id.trim().lowercase(Locale.ROOT).takeIf { job.isDone && job.jobId in running && it.isNotEmpty() }
-            }
-            if (finished.isNotEmpty()) _finishedVideoSaves.value += finished
+            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark()))
             _acquireJobs.value = jobs
-            if (jobs.any { it.isActive }) pollExternalSaves()
+            if (_saves.value.items.isNotEmpty() || jobs.any { it.isActive }) pollExternalSaves()
         }
     }
 
     /**
-     * Reads the job list every 2 s while a save from the external video page runs or a job is active, as the phone
-     * does, so the Save buttons of the page and the player follow it. A job that the engine restored after a restart
-     * has no save in this TV.
+     * Sets the saves to [next]. A done save waits for a library list from a search that started after the TV read its
+     * job, so a search starts at once when none started since.
+     */
+    private fun updateSaves(next: TvSaves) {
+        _saves.value = next
+        // Undispatched, the search takes its number now: a second done save before it runs needs no second search.
+        if (next.needsSearch(library.mark())) scope.launch(start = CoroutineStart.UNDISPATCHED) { library.refresh() }
+    }
+
+    /**
+     * Reads the job list every 2 s while the TV follows a save or a job is active, as the phone does, so the Save
+     * buttons of the page and the player follow it. While a done save waits for a library list and no search runs,
+     * as after a search that failed, each tick starts a search.
      */
     private fun pollExternalSaves() {
         if (externalSavesPoll?.isActive == true) return
         externalSavesPoll = scope.launch {
-            while (_externalSaves.value.pending || _acquireJobs.value.any { it.isActive }) {
+            while (_saves.value.items.isNotEmpty() || _acquireJobs.value.any { it.isActive }) {
                 delay(2_000L)
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
+                val load = library.state.value
+                if (_saves.value.awaitsLibrary && !load.refreshing && !load.unlinked) {
+                    scope.launch { library.refresh() }
+                }
             }
         }
     }
@@ -3752,30 +3738,51 @@ class TvModel(
     }
 
     /**
-     * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
-     * from this state and follows it (see the collector in init), also in a player that plays the video again.
-     * With [videoOnly], only a save of the video itself counts. The inLibrary flag of the watch result does not
-     * count: the relay matches library items by title. Audio saves and their items do not count: an audio save on
-     * the web keeps the acquire id of the video. A finished video save counts as in the library until the library
-     * shows its video ([finishedVideoSaves]).
+     * The save state of the Discover video at [url] as video or as audio: the one state that the video page, the
+     * player and a tap on Save follow (TvSaves.state). [watch] gives the acquire id and the creator when it is the
+     * watch result of [url]. The page passes the [saves] and [entries] that it collects. The inLibrary flag of the
+     * watch result does not count: the relay matches library items by title, also an audio copy of the video.
      */
-    private fun externalVideoSaveStarted(watch: DiscoverWatchResult, videoOnly: Boolean = false): Boolean {
-        val libraryIds = _entries.value.mapNotNullTo(HashSet()) { entry ->
-            entry.id.lowercase(Locale.ROOT).takeIf { !videoOnly || entry.music == null }
-        }
-        libraryIds += _finishedVideoSaves.value
-        val activeAcquireIds = _acquireJobs.value.mapNotNullTo(HashSet()) { job ->
-            job.id.lowercase(Locale.ROOT).takeIf { job.isActive && (!videoOnly || job.music == null) }
-        }
-        val status = externalSaveStatus(
-            watch = if (videoOnly) watch.copy(inLibrary = false) else watch,
-            pageId = watch.webpageUrl.trim(),
-            saves = _externalSaves.value,
-            libraryIds = libraryIds,
-            activeAcquireIds = activeAcquireIds,
-        )
-        return status.video != ExternalSaveState.Unsaved
+    fun discoverSaveState(
+        watch: DiscoverWatchResult?,
+        url: String,
+        title: String,
+        audioOnly: Boolean,
+        saves: TvSaves = _saves.value,
+        entries: List<Entry> = _entries.value,
+    ): ExternalSaveState = saves.state(discoverSaveNames(watch, url, title, audioOnly), entries)
+
+    // The items that name a save of the video at [url]: the item that a save from this TV makes, and for a video also
+    // the item with the acquire id of the watch result, which another device can save.
+    private fun discoverSaveNames(
+        watch: DiscoverWatchResult?,
+        url: String,
+        title: String,
+        audioOnly: Boolean,
+    ): List<TvSaveItem> {
+        val cleanUrl = url.trim()
+        val matching = watch?.takeIf { it.webpageUrl.equals(cleanUrl, ignoreCase = true) }
+        val cleanTitle = title.trim().ifBlank { cleanUrl }
+        val saved = TvSaveItem.of(discoverAcquireId(matching, cleanUrl, cleanTitle, audioOnly), audioOnly)
+        val rawId = matching?.acquireId?.trim().orEmpty()
+        if (audioOnly || rawId.isEmpty()) return listOf(saved)
+        val raw = TvSaveItem.of(rawId, audio = false)
+        return if (raw == saved) listOf(saved) else listOf(saved, raw)
     }
+
+    // The acquire id that a save of the video at [cleanUrl] sends. [matching] is the watch result of [cleanUrl].
+    private fun discoverAcquireId(
+        matching: DiscoverWatchResult?,
+        cleanUrl: String,
+        cleanTitle: String,
+        audioOnly: Boolean,
+    ): String = TvStateLogic.normalizeDiscoverAcquireId(
+        rawId = matching?.acquireId.orEmpty(),
+        title = cleanTitle,
+        creatorName = matching?.creator?.displayName.orEmpty(),
+        url = cleanUrl,
+        audioOnly = audioOnly,
+    )
 
     fun playExternalVideoStream(
         watch: DiscoverWatchResult,
@@ -3862,7 +3869,8 @@ class TvModel(
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = externalVideoSaveStarted(watch),
+            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false) !=
+                ExternalSaveState.Unsaved,
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
@@ -3917,23 +3925,24 @@ class TvModel(
         }
     }
 
-    fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false) {
+    /**
+     * Saves the Discover video at [url] to the library, as video or as audio. [watch] is the watch result of the page
+     * or the player; without it, the watch result of the video page counts if it is of [url].
+     */
+    fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false, watch: DiscoverWatchResult? = null) {
         if (_firstRunState.value.accountMode.isGuestLike) return
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return
         if (cleanUrl in _discoverSavingUrls.value) return
         val cleanTitle = title.trim().ifBlank { cleanUrl }
-        val matchingWatch = _externalVideoWatch.value?.takeIf {
+        val matchingWatch = (watch ?: _externalVideoWatch.value)?.takeIf {
             it.webpageUrl.equals(cleanUrl, ignoreCase = true)
         }
+        // The page, the player and this tap follow one state: a tap starts no save while a save of the item runs,
+        // while a done save waits for a fresh library list, or while the library list holds the item.
+        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly) != ExternalSaveState.Unsaved) return
         val creatorName = matchingWatch?.creator?.displayName.orEmpty()
-        val acquireId = TvStateLogic.normalizeDiscoverAcquireId(
-            rawId = matchingWatch?.acquireId.orEmpty(),
-            title = cleanTitle,
-            creatorName = creatorName,
-            url = cleanUrl,
-            audioOnly = audioOnly,
-        )
+        val acquireId = discoverAcquireId(matchingWatch, cleanUrl, cleanTitle, audioOnly)
         val music = if (audioOnly) {
             MusicMeta(
                 title = cleanTitle,
@@ -3942,9 +3951,9 @@ class TvModel(
         } else {
             null
         }
-        val saveKey = externalSaveKey(cleanUrl, audioOnly)
+        val item = TvSaveItem.of(acquireId, audioOnly)
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
-        _externalSaves.value = _externalSaves.value.requested(saveKey)
+        _saves.value = _saves.value.requested(item)
         scope.launch {
             try {
                 loopbackApi.acquire(
@@ -3960,7 +3969,7 @@ class TvModel(
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobLists.next)
+                    updateSaves(_saves.value.submitted(item, job, nextList = jobLists.next, mark = library.mark()))
                     refreshAcquireJobs()
                     pollExternalSaves()
                 }.onFailure { err ->
@@ -3968,7 +3977,7 @@ class TvModel(
                 }
             } finally {
                 _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
-                _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
+                _saves.value = _saves.value.requestEnded(item)
             }
         }
     }
@@ -5952,10 +5961,14 @@ class TvModel(
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
         if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
-            // The player follows this save by its job, as the video page does (see the collector in init). A tap starts
-            // no second job while a save of the video runs or after it is done. An audio copy does not stop the tap.
-            val started = activeExt.discoverWatch?.let { externalVideoSaveStarted(it, videoOnly = true) } == true
-            if (!started) saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
+            // The player shows the state of the video page, and saveExternalVideo starts no second save while that
+            // state is not Unsaved. An audio copy does not stop the tap.
+            saveExternalVideo(
+                url = activeExt.discoverUrl,
+                title = activeExt.title,
+                audioOnly = false,
+                watch = activeExt.discoverWatch,
+            )
             return
         }
         _externalSaveBusy.value = true

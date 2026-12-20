@@ -44,6 +44,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -494,7 +495,7 @@ fun ExternalVideoWatchScreen(
                                     }
                                 }
                                 when (saveStatus.audio) {
-                                    ExternalSaveState.Saved -> SaveDonePill("Audio saved")
+                                    ExternalSaveState.Saved -> SaveDonePill("In library", AudioIcon, iconLabel = "Audio")
                                     ExternalSaveState.Saving -> SaveBusyPill("Saving audio…")
                                     ExternalSaveState.Unsaved -> if (saveStatus.video != ExternalSaveState.Saving) {
                                         QuietActionButton(
@@ -1595,7 +1596,7 @@ private fun ChannelVideoCard(
 }
 
 @Composable
-private fun SaveDonePill(text: String) {
+private fun SaveDonePill(text: String, icon: ImageVector = CheckIcon, iconLabel: String? = null) {
     Row(
         modifier = Modifier
             .clip(PillShape)
@@ -1605,7 +1606,7 @@ private fun SaveDonePill(text: String) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Icon(CheckIcon, null, tint = Accent, modifier = Modifier.size(16.dp))
+        Icon(icon, iconLabel, tint = Accent, modifier = Modifier.size(16.dp))
         Text(text, color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     }
 }

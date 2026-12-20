@@ -86,7 +86,8 @@ async function vaultNodeOfB(t) {
   }
   t.after(() => app.node.close())
   await app.node.setupVault({ kind: 'passphrase', ...CREDS, iterations: 10_000, label: 'Phone' })
-  for (const key of [WATCHED, REMOVED]) await app.node.accountPut(`watch:${key}`, progress(key, 7_000))
+  for (const key of [WATCHED, REMOVED])
+    await app.node.accountPut(`watch:${key}`, progress(key, 7_000))
   return app
 }
 

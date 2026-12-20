@@ -1805,6 +1805,29 @@ test('a restart never lists a copy that was edited in place after its list write
   }
 })
 
+test('a restart never claims a track whose link landed before its download went, once it is edited', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-link-kept-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  mkdirSync(root, { recursive: true })
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'linked',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root, sha256: sha(track(1)) }]
+  })
+  writeJobs(storage, [job.entry])
+  // The link landed and the download did not go: both names are one file, and an edit in place changes both.
+  const to = join(root, name)
+  fs.linkSync(join(job.workDir, name), to)
+  writeFileSync(to, track(2))
+  await plugin(storage).stop()
+  assert.equal(shaAt(to), sha(track(2)), 'the other bytes stay')
+  const list = join(root, MIRRORED_LIST)
+  const listed = existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
+  assert.equal(listed.includes(name), false, 'the edited file is not listed as the download')
+})
+
 test('a restart never claims a linked track that was edited in place after its list write failed', async (t) => {
   // Another program edits the track in place: the same file, other bytes of the same length or another length.
   for (const theirs of [track(2), Buffer.concat([track(2), Buffer.from('tags')])]) {

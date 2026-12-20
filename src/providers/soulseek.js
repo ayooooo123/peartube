@@ -1176,7 +1176,8 @@ export function createSoulseekPlugin({
         try {
           // This file's own planned name is not reserved against itself.
           const others = reserved.filter((_, j) => j !== i)
-          let dst = placeSaved(join(workDir, p.from), planned, others, partDir.dir, (free) => {
+          const saved = { src: join(workDir, p.from), sha256: p.sha256 }
+          let dst = placeSaved(saved, planned, others, partDir.dir, (free) => {
             // A new name goes into the plan before the move: after a stop past the rename, the file at that name
             // is this download by the identity in the plan, and the next start lists it.
             const to = p.to
@@ -1458,11 +1459,13 @@ export function createSoulseekPlugin({
   // null when `src` is gone: then only the plan's `identity` (`fileIdentity`) shows which file at the planned name is
   // this download. A file at the planned name is never taken as this download for its bytes alone: only a file that
   // this placement moved is the provider's, and only that file can be removed.
-  function placeSaved(src, planned, reserved, partDir, renamed) {
+  function placeSaved({ src, sha256 }, planned, reserved, partDir, renamed) {
     if (!isThere(src)) return null
-    // A link that landed before its source could go (`moveIntoPlace`): the planned name is this download.
+    // A link that landed before its source could go (`moveIntoPlace`): the planned name is this download while it holds
+    // the download's bytes. An edit in place changes both names: null leaves the claim to `heldByPlan`.
     const identity = identityAt(src)
     if (identity && identityAt(planned) === identity) {
+      if (!holdsCopy(planned, sha256)) return null
       rmSync(src)
       return planned
     }

@@ -26,11 +26,13 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.ExternalSaves
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
 import com.peartube.app.externalSaveKey
+import com.peartube.app.externalSaveStatus
 import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
@@ -101,6 +103,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -216,6 +220,8 @@ data class ActiveExternalPlayback(
     val discoverCreatorName: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
     val discoverStoryboard: VideoStoryboard? = null,
+    /** The watch result that opened a Discover video. The save state of that video decides [saved]. */
+    val discoverWatch: DiscoverWatchResult? = null,
     val imdbId: String = "",
     val mediaType: String = "movie",
     val season: Int? = null,
@@ -2725,6 +2731,22 @@ class TvModel(
                 castLoads.video(playback?.takeIf { it.kind == TvPlaybackKind.Cast }?.castCommandSeq)
             }
         }
+        // The player of a Discover video shows the save state of its video by the rule of the video page: Saved while
+        // a save of the video runs or after it is done, and Save again when the save fails or the item leaves the
+        // library. Download progress alone does not change that state.
+        scope.launch {
+            val activeAcquireIds = _acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
+            val changes = combine(
+                _activePlayback, _externalSaves, activeAcquireIds.distinctUntilChanged(), _entries,
+            ) { _, _, _, _ -> }
+            changes.collect {
+                val current = _activePlayback.value ?: return@collect
+                val ext = current.external ?: return@collect
+                val watch = ext.discoverWatch ?: return@collect
+                val saved = externalVideoSaveStarted(watch)
+                if (ext.saved != saved) _activePlayback.value = current.copy(external = ext.copy(saved = saved))
+            }
+        }
 
         scope.launch {
             worker.info.collect { recInfo ->
@@ -3703,6 +3725,25 @@ class TvModel(
         }
     }
 
+    /**
+     * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
+     * from this state and follows it (see the collector in init), also in a player that plays the video again.
+     */
+    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
+        val libraryIds = _entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
+        val activeAcquireIds = _acquireJobs.value.mapNotNullTo(HashSet()) { job ->
+            job.id.lowercase(Locale.ROOT).takeIf { job.isActive }
+        }
+        val status = externalSaveStatus(
+            watch = watch,
+            pageId = watch.webpageUrl.trim(),
+            saves = _externalSaves.value,
+            libraryIds = libraryIds,
+            activeAcquireIds = activeAcquireIds,
+        )
+        return status.video != ExternalSaveState.Unsaved
+    }
+
     fun playExternalVideoStream(
         watch: DiscoverWatchResult,
         qualityId: String? = null,
@@ -3788,12 +3829,13 @@ class TvModel(
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = watch.inLibrary,
+            saved = externalVideoSaveStarted(watch),
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
             discoverChapters = watch.chapters,
             discoverStoryboard = watch.storyboard,
+            discoverWatch = watch,
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         recordRecentWatch(
@@ -5877,14 +5919,9 @@ class TvModel(
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
         if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
-            saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
-            _activePlayback.value = _activePlayback.value?.let { cur ->
-                if (cur.sessionId == currentPlay.sessionId) {
-                    cur.copy(external = activeExt.copy(saved = true, savedTarget = "local"))
-                } else {
-                    cur
-                }
-            }
+            // The player follows this save by its job, as the video page does (see the collector in init). While the
+            // player shows Saved, a tap starts no second job.
+            if (!activeExt.saved) saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
             return
         }
         _externalSaveBusy.value = true

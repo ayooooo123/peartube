@@ -37,12 +37,25 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
     return true
   }
 
+  // A handshake begun under `session` that a vault restart outran attaches nothing, and the restart's own auth found its
+  // channel still open: once that channel closed, auth starts again under the current session.
+  function reauthIfStale(conn, session) {
+    const { accountStore } = getSession()
+    if (session && accountStore && accountStore !== session && !authPeers.has(conn))
+      initiateAuthOnConn(conn, true).catch(() => {})
+  }
+
   function serveAuthOnConn(conn) {
     if (servedConns.has(conn) || conn.destroyed) return
     servedConns.add(conn)
+    let session = null // the store the served handshake began with
     serveChannel(conn, {
       spec: ACCOUNT_AUTH,
       label: 'AccountAuth',
+      onClose() {
+        reauthIfStale(conn, session)
+        session = null
+      },
       handlers: {
         hello({ nonce: nonceA }) {
           const authKey = authKeyForSession()
@@ -50,6 +63,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
           if (!authKey || !accountStore || !conn.remotePublicKey)
             throw new Error('Account sync unavailable')
           const nonceB = randomBytes(32)
+          session = accountStore
           pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB, accountStore })
           const mac = computeAccountAuthMac(authKey, {
             role: 'resp',
@@ -140,6 +154,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
     } finally {
       b4a.fill(authKey, 0)
       ctrl?.close()
+      reauthIfStale(conn, accountStore)
     }
   }
 

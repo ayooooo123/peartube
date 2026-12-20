@@ -6723,6 +6723,12 @@ async function saveDiscover (btn, payload, source) {
   try {
     update()
     await act(btn, async () => {
+      // A failed job may still have a retry timer. Retire it before replacing it, even if it just requeued.
+      for (const old of S.jobs) {
+        if (old.id !== payload.id || old.status !== 'failed' || old.private) continue
+        try { await api('/v1/jobs/' + encodeURIComponent(old.jobId), { method: 'DELETE' }) }
+        catch (err) { if (err.status !== 404) throw err }
+      }
       const job = await api('/v1/acquire', { body: payload })
       jobsApplied = ++jobsRequest
       if (job?.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)

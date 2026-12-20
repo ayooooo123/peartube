@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import vm from 'node:vm'
 import { setImmediate } from 'node:timers/promises'
+import { createAcquirer } from '../src/acquire.js'
 import { page } from '../src/ui.js'
 
 function slice(from, to) {
@@ -12,9 +16,14 @@ function slice(from, to) {
 }
 
 // Fullscreen playback defers the full refresh. Drive the page's own jobs poll one tick at a time.
-function discoverPlayer({ mini = false, post, list } = {}) {
+function discoverPlayer({ mini = false, post, list, acquirer } = {}) {
   const button = {}
-  const watch = { acquireId: 'yt:clip', title: 'Clip', inLibrary: false }
+  const watch = {
+    acquireId: 'yt:clip',
+    title: 'Clip',
+    webpageUrl: 'https://example.invalid/clip',
+    inLibrary: false
+  }
   const entry = { _discoverWatch: watch }
   const job = { jobId: 'first', id: watch.acquireId, status: 'queued' }
   const timers = []
@@ -28,7 +37,18 @@ function discoverPlayer({ mini = false, post, list } = {}) {
     discState: { pendingAcquire: new Set() },
     $: (id) => (id === 'pSavePtBtn' ? button : id === 'playerModal' ? modal : {}),
     document: {},
-    api: async (path) => {
+    api: async (path, { method, body } = {}) => {
+      if (acquirer) {
+        // Exercise the real queue and backoff with a local put instead of spawning a page downloader.
+        if (path === '/v1/acquire')
+          return acquirer.add({ ...body, source: { url: body.source.url } })
+        if (path === '/v1/jobs') return { jobs: acquirer.list() }
+        if (method === 'DELETE' && path.startsWith('/v1/jobs/')) {
+          const removed = acquirer.cancel(path.slice('/v1/jobs/'.length))
+          if (!removed) throw Object.assign(new Error('Not found'), { status: 404 })
+          return removed
+        }
+      }
       if (path === '/v1/acquire') return post ? post.promise : { ...job }
       if (path === '/v1/jobs') {
         requests++
@@ -144,6 +164,46 @@ test('fullscreen Save follows a requeued retry until it finishes', async () => {
   await view.finish('done', true)
   assert.equal(view.button.hidden, true)
 })
+
+for (const state of ['backoff', 'requeued', 'terminal', 'dismissed']) {
+  test(`Save again after ${state} leaves only one download`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const dir = mkdtempSync(join(tmpdir(), 'discover-save-'))
+    let starts = 0
+    const node = {
+      async put() {
+        starts++
+        throw Object.assign(new Error('Source unavailable'), {
+          status: state === 'terminal' ? 403 : 503
+        })
+      }
+    }
+    const acquirer = createAcquirer(node, join(dir, 'jobs.json'))
+    t.after(() => {
+      acquirer.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const view = discoverPlayer({ acquirer })
+    await view.save()
+    const first = acquirer.list()[0]
+    assert.equal(first.status, 'failed')
+    assert.equal(view.button.disabled, true)
+    await view.finish('failed', false)
+    assert.equal(view.button.disabled, false)
+    acquirer.setConcurrency(0)
+    if (state === 'requeued') t.mock.timers.tick(15_000)
+    if (state === 'dismissed') acquirer.cancel(first.jobId)
+    await view.save()
+    t.mock.timers.tick(15_000)
+    const queued = acquirer.list().filter((job) => job.status === 'queued')
+    assert.equal(queued.length, 1)
+    assert.notEqual(queued[0].jobId, first.jobId)
+    assert.equal(acquirer.get(first.jobId)?.status, state === 'requeued' ? 'cancelled' : undefined)
+    acquirer.setConcurrency(2)
+    await setImmediate()
+    assert.equal(starts, 2, 'only the original and its replacement ran')
+  })
+}
 
 for (const [status, landed] of [
   ['failed', false],

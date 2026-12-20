@@ -3200,7 +3200,8 @@ object ExternalDiscoveryApi {
         pageUrl: String = "",
         fallbackVideoId: String = "",
     ): ResolvedAudioStream? {
-        val encodedJson = BANDCAMP_TRALBUM_RE.find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        // No trim: Rust hands the raw attribute to its JSON parser, which rejects padding such as U+00A0.
+        val encodedJson = BANDCAMP_TRALBUM_RE.find(pageHtml)?.groupValues?.getOrNull(1).orEmpty()
         if (encodedJson.isEmpty()) return null
         val jsonText = unescapeHtmlEntities(encodedJson)
         val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null

@@ -123,12 +123,12 @@ function holdsCopy(path, sha256) {
 }
 
 // Whether the file at `planned` is the download of the plan entry `p`: it has the identity in the plan and still the
-// download's bytes (`holdsCopy`). A file with the identity and other bytes was edited in place: the plan forgets it.
+// download's bytes (`holdsCopy`). A file with the identity and other bytes was edited in place: the plan forgets it,
+// and keeps the download's SHA-256, so a later start never takes the edited bytes as the download's.
 function heldByPlan(p, planned) {
   if (typeof p.identity !== 'string' || identityAt(planned) !== p.identity) return false
   if (holdsCopy(planned, p.sha256)) return true
   delete p.identity
-  delete p.sha256
   return false
 }
 

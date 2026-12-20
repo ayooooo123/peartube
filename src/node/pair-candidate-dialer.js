@@ -34,13 +34,21 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let accepting = null
   let dials = 0 // the last dial's number, which names its LAN topic hold
   // The live accept's generation. A newer accept, a cancel, the vault lock and the close each end
-  // it (`endedBy` says which), so a handshake still under way then fails instead of showing its code.
-  let generation = 0
-  let endedBy = ''
+  // it (its `endedBy` says which), so a handshake still under way then fails instead of showing its code.
+  let generation = { endedBy: '' }
+  // A second scan of the QR whose accept still connects joins that accept: a new one would end it
+  // and then find the TV's channel already open. An ended accept is never joined.
+  let connecting = null // { uri, promise }
+
+  const endError = ({ endedBy }) =>
+    endedBy === 'vault_locked'
+      ? lockedVaultError()
+      : Object.assign(new Error(endedBy), { code: endedBy })
 
   function endCurrent(reason) {
-    generation++
-    endedBy = reason
+    generation.endedBy = reason
+    generation = { endedBy: '' }
+    connecting = null
   }
 
   function cleanup(cur, { notifyPeerReason = '' } = {}) {
@@ -142,6 +150,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           timedOut: 'Timed out opening candidate pairing channel',
           unreachableMessage:
             'Could not reach the TV. Check the QR code and keep both devices online.',
+          // An accept that ended while it waited for the TV opens no channel: the accept after it opens one.
+          ended: () => gen !== generation && endError(gen),
           events: { result: onRemoteResult },
           onClose(_conn, closedCtrl) {
             if (accepting && accepting.ctrl === closedCtrl) {
@@ -258,14 +268,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       // its TV hears why, and no code shows. The newest accept took any earlier session when it
       // started.
       if (gen !== generation) {
-        const reason = endedBy
+        const reason = gen.endedBy
         try {
           opened.ch.emit('result', { linked: false, reason, rolledBack: false })
           // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
         } catch {}
-        throw reason === 'vault_locked'
-          ? lockedVaultError()
-          : Object.assign(new Error(reason), { code: reason })
+        throw endError(gen)
       }
       accepting = {
         lanTopicName,
@@ -323,9 +331,6 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     }
   }
 
-  // A second scan of the QR whose accept still connects joins that accept: a new one would end it
-  // and then find the TV's channel already open.
-  let connecting = null // { uri, promise }
   function acceptOnce(opts = {}) {
     if (connecting && connecting.uri === opts.uri) return connecting.promise
     const run = { uri: opts.uri }

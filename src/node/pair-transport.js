@@ -90,7 +90,9 @@ export async function openPairProtoChannel(ctx, opts) {
     timedOut,
     unreachableMessage,
     events = {},
-    onClose = null
+    onClose = null,
+    // Returns the error to end with once the caller no longer wants a channel.
+    ended = () => null
   } = opts
   const hasTarget = Boolean(invite.peerKey)
   while (true) {
@@ -105,6 +107,8 @@ export async function openPairProtoChannel(ctx, opts) {
       skipConns,
       unreachableMessage
     })
+    const end = ended()
+    if (end) throw end
     if (conn.destroyed || conn.destroying) {
       skipConns.add(conn)
       continue

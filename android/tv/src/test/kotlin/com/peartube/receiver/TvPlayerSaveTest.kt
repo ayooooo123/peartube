@@ -25,6 +25,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -47,10 +48,12 @@ class TvPlayerSaveTest {
         TvModel(ctx, ReceiverWorker(ctx))
     }
 
-    // The local relay. It takes each save as job j1 and lists that job with the status that the test sets.
+    // The local relay. It takes each save as job j1 and lists that job with the status that the test sets. A relay
+    // that restored j1 after a restart lists it before any save.
     private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     private val saves = AtomicInteger()
     @Volatile private var jobStatus = "downloading"
+    @Volatile private var restored = false
     private val relayThread = thread(isDaemon = true) {
         while (true) {
             val client = try { relay.accept() } catch (_: SocketException) { break }
@@ -72,7 +75,7 @@ class TvPlayerSaveTest {
         val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
         val reply = when (head.toString().substringBefore(" HTTP/")) {
             "POST /v1/acquire" -> job.also { saves.incrementAndGet() }
-            "GET /v1/jobs" -> JSONObject().put("jobs", if (saves.get() > 0) JSONArray().put(job) else JSONArray())
+            "GET /v1/jobs" -> JSONObject().put("jobs", if (restored || saves.get() > 0) JSONArray().put(job) else JSONArray())
             else -> null
         }
         val body = (reply ?: JSONObject().put("error", "not in this test")).toString().toByteArray()
@@ -144,5 +147,23 @@ class TvPlayerSaveTest {
         model.refreshAcquireJobs()
         waitFor("the TV read the failed job") { model.acquireJobs.value.any { it.jobId == "j1" && it.isFailed } }
         assertEquals("after the download failed", false, playerSaved())
+    }
+
+    // After a restart, the engine runs an unfinished save of the video again, and the TV reads the job list when it
+    // finds the engine. The TV must read the list again until that job ends. When the download fails, the player
+    // offers Save again, and a tap on it starts a new save.
+    @Test fun playerOffersSaveAgainWhenARestoredSaveFails() {
+        restored = true
+        model.refreshAcquireJobs()
+        waitFor("the TV read the restored job") { model.acquireJobs.value.any { it.jobId == "j1" } }
+        model.playExternalVideoStream(watch)
+        assertEquals("while the restored job downloads", true, playerSaved())
+
+        jobStatus = "failed"
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        waitFor("the player offers Save again after the restored download failed") { playerSaved() == false }
+        jobStatus = "downloading"
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
 }

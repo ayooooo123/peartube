@@ -171,4 +171,27 @@ class PlayerSaveTest {
         assertNotEquals("the page played the video again", saving, model.activeVideo.value?.playbackId)
         assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
     }
+
+    // Save video on the page starts a save, and Watch opens the player while the job downloads, so the player has
+    // Save off. When the download fails, the page offers Save video again, and the open player offers Save again.
+    @Test fun playerOffersSaveAgainWhenThePageSaveFails() {
+        openPage()
+        rule.onNodeWithText("Save video").performClick()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            model.discoverSubmittingIds.value.isEmpty()
+        }
+        assertTrue("the relay took the save", saveTaken)
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
+
+        jobStatus = "failed"
+        model.refreshAcquireJobs()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            count(hasText("Save video")) == 1
+        }
+        assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
+    }
 }

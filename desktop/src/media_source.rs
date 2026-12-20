@@ -373,6 +373,17 @@ pub fn download_p2p_entry(
     w.media_close_async(opened.handle);
     drop(file);
 
+    // A read cut short (a cache clear, a closed session) must not be saved as complete.
+    let res = res.and_then(|_| {
+        if opened.size > 0 && written != opened.size as u64 {
+            Err(format!(
+                "Download ended early: {written} of {} bytes",
+                opened.size
+            ))
+        } else {
+            Ok(())
+        }
+    });
     if let Err(err) = res {
         let _ = std::fs::remove_file(&part_path);
         return Err(err);

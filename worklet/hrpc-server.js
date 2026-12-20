@@ -131,8 +131,8 @@ export function attachHrpcServer(stream, handlers) {
     } catch (err) {
       if (!outStream.destroyed) outStream.destroy(err)
     } finally {
+      // The error listener stays: `destroy(err)` emits after this, and an unheard error throws.
       outStream.removeListener('close', abort)
-      outStream.removeListener('error', abort)
     }
   })
 

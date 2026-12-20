@@ -614,6 +614,46 @@ test('Late slot removal ends only the selected reader before deleting its blocks
   assert.deepEqual(Buffer.concat([first, last]), bytes)
 })
 
+// Download writes what a read emits and saves it once the read ends without an error.
+test('Late slot removal fails a download already in progress instead of ending it early', async (t) => {
+  const { a } = await twoNodes(t)
+  const film = await legacyFilm(a, 'imdb:tt0088763', randomBytes(3 * 65536))
+  const { blobSpecEncoding, createMediaSessionManager } = await import('../src/media-session.js')
+  const media = createMediaSessionManager({
+    getStore: () => a.store.session(),
+    resolveBlob: a.resolveBlob
+  })
+  a.registerMediaSessions(media)
+  t.after(() => media.abortAll())
+  const { handle } = await media.open({
+    kind: 'p2p',
+    key: film.key,
+    blobs: film.blobs,
+    blobSpec: (await import('compact-encoding')).default.encode(blobSpecEncoding, film.blob),
+    purpose: 'download'
+  })
+  const writing = Promise.withResolvers(),
+    written = Promise.withResolvers()
+  let bytes = 0
+  const download = media.readStream({ handle, offset: 0, length: 3 * 65536 }, async (chunk) => {
+    bytes += chunk.byteLength
+    writing.resolve()
+    await written.promise
+  })
+  await writing.promise
+  const removing = a.removeSavedMedia({ include: [film.key] })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  written.resolve()
+  const ended = await settle(download, 5_000)
+  await removing
+  assert.ok(bytes < 3 * 65536, `the download was cut short (${bytes} bytes)`)
+  assert.equal(
+    ended?.code,
+    'MEDIA_INTERRUPTED',
+    `the download ended as: ${ended?.message ?? ended}`
+  )
+})
+
 test('Late slot clear leaves unrelated pinned playback readable', async (t) => {
   const { a, b, links } = await twoNodes(t)
   const film = await legacyFilm(a, 'imdb:tt0088763', randomBytes(3 * 65536))

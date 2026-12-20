@@ -429,7 +429,8 @@ export function createMediaSessionManager(opts = {}) {
     const session = sessions.get(Number(handle))
     if (!session) return { ok: false }
     sessions.delete(session.handle)
-    for (const abortRead of [...session.activeReads]) abortRead()
+    // A read cut short must fail, or a download saves the truncated file as complete.
+    for (const abortRead of [...session.activeReads]) abortRead(interruptedError())
     session.activeReads.clear()
     if (session.core)
       await session.core.close().catch((err) => {
@@ -464,6 +465,11 @@ export function createMediaSessionManager(opts = {}) {
     }
     await Promise.allSettled(targets.map(async (h) => close(h)))
   }
+
+  const interruptedError = () =>
+    Object.assign(new Error('Media read interrupted: session closed'), {
+      code: 'MEDIA_INTERRUPTED'
+    })
 
   const suspendedError = () =>
     Object.assign(new Error('Media read stopped: the node is suspending'), {

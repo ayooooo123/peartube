@@ -50,8 +50,8 @@ bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "75d723
 compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "6710122591c1ee8a5bdab17ef369a49665001b2d", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "6710122591c1ee8a5bdab17ef369a49665001b2d" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "71fd6b9fc486685ea89095fc630f4770112d6039", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "71fd6b9fc486685ea89095fc630f4770112d6039" }
 oxideav-core = "*"
 
 [dev-dependencies]

@@ -22,8 +22,8 @@ serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the platform
 # video decoders. sync-player.py keeps this rev and the pins below in step
 # with desktop/Cargo.toml.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "6710122591c1ee8a5bdab17ef369a49665001b2d" }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "6710122591c1ee8a5bdab17ef369a49665001b2d", default-features = false, features = ["android"] }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "71fd6b9fc486685ea89095fc630f4770112d6039" }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "71fd6b9fc486685ea89095fc630f4770112d6039", default-features = false, features = ["android"] }
 oxideav-core = "*"
 
 # Stripped, fat LTO, one codegen unit. LTO drops code nothing references;

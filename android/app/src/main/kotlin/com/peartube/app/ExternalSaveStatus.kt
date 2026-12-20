@@ -52,10 +52,11 @@ data class ExternalSaveJob(
 data class ExternalSaved(val acquireId: String, val listed: Boolean = false)
 
 /**
- * Saves that started on an external video page. [jobs] maps a save key to its running save. A key moves to
- * [saved] when its job is done. The library can lag behind a finished job, so a save counts as saved until
- * the library shows its item ([library]). After that it follows the library, so the Save button comes back
- * when the item leaves it: removed here, on another device, or with a new library after a settings change.
+ * Saves that started on an external video page, or in the player of its video while the page is open.
+ * [jobs] maps a save key to its running save. A key moves to [saved] when its job is done. The library can
+ * lag behind a finished job, so a save counts as saved until the library shows its item ([library]).
+ * After that it follows the library, so the Save button comes back when the item leaves it: removed here,
+ * on another device, or with a new library after a settings change.
  *
  * The page cannot use the acquire id of the watch result for this: an audio save gets a different acquire
  * id (a music track id), so only the job id that the acquire request returns identifies the save.

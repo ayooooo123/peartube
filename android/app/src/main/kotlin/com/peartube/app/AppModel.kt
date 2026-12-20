@@ -11376,12 +11376,16 @@ class AppModel(private val app: Application) {
                         audio = false,
                     )
                     acquireRes.onSuccess { job ->
+                        // The open page of this video follows the save by its job, as after its own Save video
+                        // button: it shows In library only when the job is done.
+                        _externalVideoWatch.value?.takeIf { it.webpageUrl == active.discoverUrl }?.let { page ->
+                            val key = externalSaveKey(page.id.ifBlank { page.webpageUrl.trim() }, audioOnly = false)
+                            externalSaves.value = externalSaves.value.requested(key)
+                                .submitted(key, job, after = jobLists.next)
+                        }
                         recordSubmittedJob(job)
                         if (activeExternalPlayback.value?.discoverUrl == active.discoverUrl) {
                             activeExternalPlayback.value = active.copy(saved = true)
-                        }
-                        if (_externalVideoWatch.value?.webpageUrl == active.discoverUrl) {
-                            _externalVideoWatch.value = _externalVideoWatch.value?.copy(inLibrary = true)
                         }
                         notice.value = "Saving \"${active.title}\" to PearTube…"
                     }.onFailure { err ->

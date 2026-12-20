@@ -1,0 +1,142 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import com.peartube.app.ActiveExternalPlayback
+import com.peartube.app.AppModel
+import com.peartube.app.DiscoverWatchResult
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.Status
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import kotlin.concurrent.thread
+
+/** The external video page while the player of its video saves the video. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h844dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class PlayerSaveTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
+    private val activity = controller.get()
+    private val model = AppModel(activity.application)
+    private val watch = DiscoverWatchResult(
+        id = "youtube:abc123def45",
+        title = "Sample video",
+        webpageUrl = "https://www.youtube.com/watch?v=abc123def45",
+        acquireId = "clip:abcdef0123456789",
+    )
+
+    // The local relay. It takes the save as job j1 and lists that job with the status that the test sets.
+    private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    @Volatile private var saveTaken = false
+    @Volatile private var jobStatus = "downloading"
+    private val relayThread = thread(isDaemon = true) {
+        while (true) {
+            val client = try { relay.accept() } catch (_: SocketException) { break }
+            // A client that hangs up early ends only its own request.
+            try { client.use { answer(it) } } catch (_: IOException) { continue }
+        }
+    }
+
+    private fun answer(client: Socket) {
+        val input = client.getInputStream().buffered()
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next < 0) return
+            head.append(next.toChar())
+        }
+        val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+        repeat(length) { input.read() }
+        val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
+        val reply = when (head.toString().substringBefore(" HTTP/")) {
+            "POST /v1/acquire" -> job.also { saveTaken = true }
+            "GET /v1/jobs" -> JSONObject().put("jobs", if (saveTaken) JSONArray().put(job) else JSONArray())
+            else -> null
+        }
+        val body = (reply ?: JSONObject().put("error", "not in this test")).toString().toByteArray()
+        val status = if (reply == null) "404 Not Found" else "200 OK"
+        val header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        client.getOutputStream().apply {
+            write(header.toByteArray() + body)
+            flush()
+        }
+    }
+
+    @Before fun offline() {
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("offline") }
+    }
+
+    private fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+
+    @After fun dispose() {
+        controller.pause().stop().destroy()
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        ExternalDiscoveryApi.clearnetRequestHook = null
+        relay.close()
+        relayThread.join(3_000)
+    }
+
+    private fun count(target: SemanticsMatcher) = rule.onAllNodes(target).fetchSemanticsNodes().size
+
+    // The player saves the video whose page is open below it. As after Save video on the page, the page follows
+    // the save by its job: it reads Saving… while the relay downloads, and In library once the job is done.
+    @Test fun pageShowsInLibraryWhenThePlayerSaveEndsNotWhenItStarts() {
+        val apiUrl = "http://127.0.0.1:${relay.localPort}"
+        // The engine started long before the save: skip the start-up loads that a new apiUrl runs.
+        model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
+        model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl))
+        @Suppress("UNCHECKED_CAST")
+        val page = model.field("_externalVideoWatch") as MutableStateFlow<DiscoverWatchResult?>
+        page.value = watch
+        model.activeExternalPlayback.value = ActiveExternalPlayback(
+            token = "", id = watch.acquireId, title = watch.title, canSaveToPearTube = true,
+            discoverUrl = watch.webpageUrl,
+        )
+        activity.setContent { ExternalVideoWatchScreen(model, url = watch.webpageUrl, onBack = {}) }
+        rule.waitForIdle()
+
+        model.saveActiveExternalStream()
+        rule.waitUntil(5_000) { !model.externalSaveBusy.value }
+        assertTrue("the relay took the save", saveTaken)
+        assertEquals("while the job downloads", 0, count(hasText("In library")))
+        assertEquals("while the job downloads", 1, count(hasText("Saving…")))
+
+        jobStatus = "done"
+        model.refreshAcquireJobs()
+        rule.waitUntil(5_000) { count(hasText("In library")) == 1 }
+    }
+}

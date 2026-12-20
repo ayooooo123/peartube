@@ -1181,8 +1181,33 @@ test('a mirror between file systems copies through a temp folder that it makes a
   await second.stop()
 })
 
-test('unsupported links keep the download pending until retry', async (t) => {
-  for (const code of ['ENOTSUP', 'EPERM', 'EXDEV', 'EACCES']) {
+// Replaces the `fs` functions named in `patch` (each a function of the original) while `run` runs.
+async function withFs(patch, run) {
+  const saved = Object.fromEntries(Object.keys(patch).map((key) => [key, fs[key]]))
+  for (const [key, make] of Object.entries(patch)) fs[key] = make(saved[key])
+  syncBuiltinESMExports()
+  try {
+    return await run()
+  } finally {
+    Object.assign(fs, saved)
+    syncBuiltinESMExports()
+  }
+}
+// A volume without links (exFAT): every link() fails with `code`.
+const noLink =
+  (code = 'EXDEV') =>
+  () =>
+  () => {
+    throw Object.assign(new Error(code), { code })
+  }
+const exdev = () => Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+const crossDeviceMove = (from, to, dir) => moveIntoPlace(from, to, dir, crossDeviceRename)
+const partDirs = (root) => readdirSync(root).filter((n) => n.startsWith('.slsk-part-'))
+const savedJobs = (storage) =>
+  JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs
+
+test('a volume without links publishes the copy through its temp folder', async (t) => {
+  for (const code of ['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EXDEV']) {
     const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-'))
     t.after(() => rmSync(storage, { recursive: true, force: true }))
     const root = join(storage, 'staging')
@@ -1194,26 +1219,138 @@ test('unsupported links keep the download pending until retry', async (t) => {
       placing: [{ from: name, to: name, root }]
     })
     writeJobs(storage, [job.entry])
-    const link = fs.linkSync
-    fs.linkSync = () => {
-      throw Object.assign(new Error(code), { code })
-    }
-    syncBuiltinESMExports()
-    try {
-      const move = (from, to, dir) => moveIntoPlace(from, to, dir, crossDeviceRename)
-      await plugin(storage, { move }).stop()
-    } finally {
-      fs.linkSync = link
-      syncBuiltinESMExports()
-    }
-    assert.equal(existsSync(join(root, name)), false)
-    assert.equal(shaAt(join(job.workDir, name)), sha(track(1)))
-    const { jobs } = JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8'))
-    assert.equal(jobs[0].placing[0].to, name)
-    await plugin(storage).stop()
-    assert.equal(shaAt(join(root, name)), sha(track(1)))
+    await withFs({ linkSync: noLink(code) }, () =>
+      plugin(storage, { move: crossDeviceMove }).stop()
+    )
+    assert.equal(shaAt(join(root, name)), sha(track(1)), `${code}: the copy arrived whole`)
+    assert.equal(existsSync(join(job.workDir, name)), false, `${code}: the download moved`)
+    assert.deepEqual(partDirs(root), [], `${code}: no temp folder is left`)
+    assert.equal(savedJobs(storage)[0].placing, undefined, `${code}: the plan finished`)
     assert.equal(existsSync(join(root, '01 - One (2).flac')), false)
   }
+})
+
+test('a stop between the copy and its rename publishes once after a restart without links', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-stop-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  const dir = join(root, '.slsk-part-Ab12Cd')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'owner'), 'token')
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }],
+    partDir: { dir, token: 'token' }
+  })
+  writeJobs(storage, [job.entry])
+  const from = join(job.workDir, name)
+  const to = join(root, name)
+  await withFs(
+    {
+      linkSync: noLink(),
+      renameSync: (rename) => (src, dst) => {
+        if (src === join(dir, 'part')) throw new Error('the process stopped')
+        rename(src, dst)
+      }
+    },
+    () => assert.throws(() => crossDeviceMove(from, to, dir), /the process stopped/)
+  )
+  assert.ok(existsSync(join(dir, 'part')), 'the stop left the synced copy in the temp folder')
+  assert.equal(existsSync(to), false)
+  await withFs({ linkSync: noLink() }, () => plugin(storage, { move: crossDeviceMove }).stop())
+  assert.equal(shaAt(to), sha(track(1)), 'the restart published the download')
+  assert.equal(existsSync(join(root, '01 - One (2).flac')), false, 'under its own name, once')
+  assert.equal(existsSync(from), false)
+  assert.deepEqual(partDirs(root), [], 'the stale temp folder went')
+  assert.equal(savedJobs(storage)[0].placing, undefined)
+})
+
+test('a file that appears before the rename keeps its bytes, and the temp copy goes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-race-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const part = join(dir, '.slsk-part-Ab12Cd')
+  mkdirSync(part)
+  const from = join(dir, '.slsk-job-copy')
+  const to = join(dir, 'track.flac')
+  writeFileSync(from, 'ours')
+  await withFs(
+    {
+      linkSync: () => (_src, dst) => {
+        writeFileSync(dst, 'theirs')
+        throw exdev()
+      }
+    },
+    () => assert.throws(() => crossDeviceMove(from, to, part), { code: 'EEXIST' })
+  )
+  assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the other file keeps its bytes')
+  assert.equal(readFileSync(from, 'utf8'), 'ours', 'the download keeps its bytes')
+  assert.deepEqual(readdirSync(part), [], 'the temp copy and its note went')
+})
+
+test('a temp folder on another volume than the album keeps the job pending', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-xdev-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  mkdirSync(root)
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }]
+  })
+  writeJobs(storage, [job.entry])
+  await withFs(
+    {
+      linkSync: noLink(),
+      renameSync: (rename) => (src, dst) => {
+        if (basename(src) === 'part') throw exdev()
+        rename(src, dst)
+      }
+    },
+    () => plugin(storage, { move: crossDeviceMove }).stop()
+  )
+  assert.equal(existsSync(join(root, name)), false, 'nothing is written at the album name')
+  assert.equal(shaAt(join(job.workDir, name)), sha(track(1)), 'the download is kept')
+  const [saved] = savedJobs(storage)
+  assert.equal(saved.placing[0].to, name, 'the job stays pending')
+  assert.match(saved.error, /another drive/)
+  assert.deepEqual(partDirs(root), [], 'the temp copy went')
+})
+
+test('a manual retry finishes the moves of a saved job without links', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-retry-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  mkdirSync(root)
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'pending',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }]
+  })
+  writeJobs(storage, [job.entry])
+  await withFs({ linkSync: noLink() }, async () => {
+    const moves = { fail: true }
+    const p = plugin(storage, { moves, move: crossDeviceMove })
+    try {
+      assert.equal(existsSync(join(root, name)), false, 'the start could not move it')
+      assert.equal(
+        p.getJob('pending').retryable,
+        true,
+        'a saved job with moves left can be retried'
+      )
+      moves.fail = false
+      const after = p.retryJob('pending')
+      assert.equal(after.retryable, undefined, 'no move is left')
+    } finally {
+      await p.stop()
+    }
+  })
+  assert.equal(shaAt(join(root, name)), sha(track(1)), 'the retry placed the file')
+  assert.equal(existsSync(join(job.workDir, name)), false)
+  assert.equal(savedJobs(storage)[0].placing, undefined)
 })
 
 test('a copy collision during hashing preserves both files', (t) => {

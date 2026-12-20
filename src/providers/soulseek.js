@@ -200,10 +200,56 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       sha256: copyDigest(part)
     })
   )
-  // A direct copy would expose incomplete media to the scanner. Without links the job stays pending.
-  linkSync(part, to)
-  rmSync(part)
+  publishPart(part, into, to)
   rmSync(from, { force: true })
+}
+
+// Errors of a link() that the volume does not support (exFAT, FAT, some network shares).
+const LINK_UNSUPPORTED = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'])
+
+// Publishes the whole, synced copy `part` at `to`; a direct copy would expose incomplete media to the scanner. A link
+// fails on a file at `to`. A volume without links takes a rename of the temp file on the same volume: a file at `to`
+// keeps its bytes (EEXIST) and the note and the copy go; a rename across volumes is never replaced by a copy at `to`,
+// and the job waits.
+function publishPart(part, into, to) {
+  try {
+    linkSync(part, to)
+    rmSync(part)
+    return
+  } catch (err) {
+    if (!LINK_UNSUPPORTED.has(err?.code)) throw err
+  }
+  if (found(() => lstatSync(to)) !== null) {
+    // The note goes first: a note without its part copy says that the copy landed.
+    rmSync(into, { force: true })
+    rmSync(part, { force: true })
+    throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
+  }
+  try {
+    renameSync(part, to)
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err
+    throw Object.assign(
+      new Error(
+        `the temp folder is on another drive than ${dirname(to)}, so ${basename(to)} cannot be published whole`
+      ),
+      { code: 'EXDEV' }
+    )
+  }
+  syncDir(dirname(to))
+}
+
+// Makes a rename in `dir` durable where the platform can sync a folder.
+function syncDir(dir) {
+  let fd
+  try {
+    fd = openSync(dir, 'r')
+    fsyncSync(fd)
+  } catch {
+    // Windows and some file systems cannot open or sync a folder.
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
 }
 
 // Puts the file `name`, which a placement moved into `dir`, on the list of mirrored files, which removal reads. Only
@@ -1964,11 +2010,13 @@ export function createSoulseekPlugin({
 
   // `idleMs`: how long a waiting or transferring job has gone without a phase change or a new byte, so a client can
   // tell a slow peer from a stuck one without comparing clocks.
-  function publicSlskJob({ cancelled: _c, progressAt, placing: _p, partDir: _d, ...rest }) {
+  function publicSlskJob({ cancelled: _c, progressAt, placing, partDir: _d, ...rest }) {
     const waiting = rest.status === 'queued' || rest.status === 'transferring'
     return {
       ...rest,
-      ...(persistJobs && rest.status === 'failed' && !rest.saved ? { retryable: true } : {}),
+      ...(persistJobs && rest.status === 'failed' && (!rest.saved || placing)
+        ? { retryable: true }
+        : {}),
       idleMs: waiting ? Date.now() - progressAt : null
     }
   }
@@ -2030,7 +2078,20 @@ export function createSoulseekPlugin({
     const j = jobs.get(jobId)
     const meta = jobMeta.get(jobId)
     if (!j || !meta) return null
-    if (j.status !== 'failed' || j.saved || meta.activeRunner) return publicSlskJob(j)
+    if (j.status !== 'failed' || meta.activeRunner) return publicSlskJob(j)
+    // A saved job holds its downloads: a retry finishes their moves into the import folder and never downloads again.
+    if (j.saved) {
+      if (!j.placing) return publicSlskJob(j)
+      // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves need.
+      if (removeStalePartDir(j.partDir, j.placing, meta.workDir)) delete j.partDir
+      const failure = finishPlacing(j, meta.workDir)
+      j.error = failure
+        ? placingError(failure)
+        : 'The files are in the import folder. The next import adds them.'
+      saveJobs()
+      onchange?.()
+      return publicSlskJob(j)
+    }
     Object.assign(j, {
       status: 'queued',
       phase: 'queued',

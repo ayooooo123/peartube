@@ -3182,7 +3182,7 @@ class TvModel(
             if (!jobLists.accept(snapshot)) return@onSuccess
             updateSaves(_saves.value.jobs(jobs, snapshot, library.mark()))
             _acquireJobs.value = jobs
-            if (_saves.value.items.isNotEmpty() || jobs.any { it.isActive }) pollExternalSaves()
+            if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
         }
     }
 
@@ -3204,7 +3204,7 @@ class TvModel(
     private fun pollExternalSaves() {
         if (externalSavesPoll?.isActive == true) return
         externalSavesPoll = scope.launch {
-            while (_saves.value.items.isNotEmpty() || _acquireJobs.value.any { it.isActive }) {
+            while (_saves.value.follows || _acquireJobs.value.any { it.isActive }) {
                 delay(2_000L)
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
                 val load = library.state.value

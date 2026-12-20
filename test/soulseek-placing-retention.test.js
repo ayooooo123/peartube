@@ -1828,6 +1828,58 @@ test('a restart never claims a track whose link landed before its download went,
   assert.equal(listed.includes(name), false, 'the edited file is not listed as the download')
 })
 
+test('a second restart or a retry never claims an edited linked track while another track fails', async (t) => {
+  for (const next of ['restart', 'retry'])
+    await t.test(next, async (t) => {
+      const storage = mkdtempSync(join(tmpdir(), `pt-link-${next}-`))
+      t.after(() => rmSync(storage, { recursive: true, force: true }))
+      // A watch folder of the host, not the storage's own staging folder.
+      const root = join(storage, 'watch')
+      mkdirSync(root, { recursive: true })
+      const [one, two] = ['01 - One.flac', '02 - Two.flac']
+      const job = jobFixture(storage, {
+        id: 'pending',
+        files: { [one]: track(1), [two]: track(2) },
+        placing: [
+          { from: one, to: one, root, sha256: sha(track(1)) },
+          { from: two, to: two, root, sha256: sha(track(2)) }
+        ]
+      })
+      writeJobs(storage, [job.entry])
+      const to = join(root, one)
+      fs.linkSync(join(job.workDir, one), to)
+      writeFileSync(to, track(3))
+      const listed = () => {
+        const list = join(root, MIRRORED_LIST)
+        return existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
+      }
+      // The first restart cannot move the other track (a full disk), so the plan stays.
+      const moves = { fail: true }
+      const p = plugin(storage, { moves, stagingRoot: root })
+      try {
+        assert.equal(
+          listed().includes(one),
+          false,
+          'the first restart does not list the edited file'
+        )
+        if (next === 'retry') {
+          moves.fail = false
+          p.retryJob('pending')
+          assert.equal(shaAt(join(root, two)), sha(track(2)), 'the retry placed the other track')
+        }
+      } finally {
+        await p.stop()
+      }
+      if (next === 'restart') await plugin(storage, { moves, stagingRoot: root }).stop()
+      assert.equal(shaAt(to), sha(track(3)), `${next}: the other bytes stay`)
+      assert.equal(
+        listed().includes(one),
+        false,
+        `${next}: the edited file is not listed as the download`
+      )
+    })
+})
+
 test('a restart never claims a linked track that was edited in place after its list write failed', async (t) => {
   // Another program edits the track in place: the same file, other bytes of the same length or another length.
   for (const theirs of [track(2), Buffer.concat([track(2), Buffer.from('tags')])]) {

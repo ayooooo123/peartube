@@ -995,6 +995,24 @@ test('a second scan of a TV QR whose accept still connects shows that TV code', 
   tv.pairing.close()
 })
 
+test('a scan after a Cancel starts its own accept and shows the TV code', async () => {
+  const phone = fakeDevice()
+  const tv = fakeDevice()
+  const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
+  const first = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 3_000 })
+  phone.pairing.cancel('cancelled')
+  const second = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 3_000 })
+  const linked = await link(phone, tv)
+  const [a, b] = [await settled(first), await settled(second)]
+  assert.equal(a.error, 'cancelled', 'the cancelled scan ends')
+  assert.equal(b.error, undefined, `the new scan failed: ${b.error}`)
+  assert.ok(showsCodeOf(phone, tv), 'the phone shows the TV code')
+  phone.pairing.cancel('cancelled')
+  linked.close()
+  phone.pairing.close()
+  tv.pairing.close()
+})
+
 test('a single-use invite takes no second request while its approve grants the first', async () => {
   const grants = []
   // The grant waits for `release`.

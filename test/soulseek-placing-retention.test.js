@@ -1258,7 +1258,11 @@ test('a stop between the copy and its rename publishes once after a restart with
     () => assert.throws(() => crossDeviceMove(from, to, dir), /the process stopped/)
   )
   assert.ok(existsSync(join(dir, 'part')), 'the stop left the synced copy in the temp folder')
-  assert.equal(fs.statSync(to).size, 0, 'and the empty file that holds its name')
+  assert.equal(
+    fs.statSync(to, { throwIfNoEntry: false })?.size,
+    0,
+    'and the empty file that holds its name'
+  )
   await withFs({ linkSync: noLink() }, () => plugin(storage, { move: crossDeviceMove }).stop())
   assert.equal(shaAt(to), sha(track(1)), 'the restart published the download')
   assert.equal(existsSync(join(root, '01 - One (2).flac')), false, 'under its own name, once')

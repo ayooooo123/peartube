@@ -3083,7 +3083,18 @@ struct AddToLibrarySheet: View {
         audioOnly = preview.audioOnly
     }
 
+    @ViewBuilder
     private func jobRow(_ job: AcquireJob) -> some View {
+        if job.isRecoveryNotice {
+            Text("This save has no account information. Recover it from the original account.")
+                .font(.caption)
+                .foregroundStyle(PTColor.dim)
+        } else {
+            transferRow(job)
+        }
+    }
+
+    private func transferRow(_ job: AcquireJob) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {

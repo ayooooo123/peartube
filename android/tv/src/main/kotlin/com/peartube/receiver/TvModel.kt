@@ -35,6 +35,8 @@ import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
 import com.peartube.app.JobListOrder
+import com.peartube.app.JobListView
+import com.peartube.app.JobSessions
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -2540,6 +2542,8 @@ class TvModel(
     val externalSaves: StateFlow<ExternalSaves> = _externalSaves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
+    private val jobSessions = JobSessions()
+    private var jobsRedacted = false
 
     init {
         // A finished external save follows the library once the library shows its item.
@@ -2767,6 +2771,7 @@ class TvModel(
                         if (ev.status.configured) scrubLocalPersonalFiles()
                         if (!ev.status.locked && prevLocked) {
                             syncFromAccount()
+                            refreshAcquireJobs()
                             loadExternalConfig()
                         }
                     }
@@ -3162,21 +3167,36 @@ class TvModel(
     }
 
     private suspend fun loadAcquireJobs() {
+        val channel = _status.value?.channel.orEmpty()
+        val url = _apiUrl.value
         val snapshot = jobLists.start()
-        loopbackApi.listJobs().onSuccess { jobs ->
-            if (!jobLists.accept(snapshot)) return@onSuccess
-            _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
-            _acquireJobs.value = jobs
+        loopbackApi.listJobs().onSuccess { answer ->
+            if (channel != _status.value?.channel.orEmpty() || url != _apiUrl.value || !jobLists.accept(snapshot)) return@onSuccess
+            val current = JobListView(jobs = _acquireJobs.value, saves = _externalSaves.value)
+            jobsRedacted = answer.locked
+            if (answer.locked) {
+                jobSessions.hide(channel, current)
+                _discoverSavingUrls.value = emptySet()
+                _externalSaves.value = ExternalSaves()
+                _acquireJobs.value = emptyList()
+                return@onSuccess
+            }
+            val view = jobSessions.resume(channel, current).apply(answer.jobs, answer.complete, snapshot).view
+            _externalSaves.value = view.saves
+            _acquireJobs.value = view.jobs
+            if (view.saves.pending) pollExternalSaves()
         }
     }
 
     /** Reads the job list every 2 s while a save from the external video page runs, so its button follows it. */
     private fun pollExternalSaves() {
-        if (externalSavesPoll?.isActive == true) return
+        fun pending() = _externalSaves.value.pending && _status.value?.guest != true &&
+            !_firstRunState.value.accountMode.isGuestLike && !_apiUrl.value.isNullOrBlank()
+        if (externalSavesPoll?.isActive == true || !pending()) return
         externalSavesPoll = scope.launch {
-            while (_externalSaves.value.pending) {
+            while (pending()) {
                 delay(2_000L)
-                if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
+                if (pending()) loadAcquireJobs()
             }
         }
     }
@@ -3868,10 +3888,16 @@ class TvModel(
             null
         }
         val saveKey = externalSaveKey(cleanUrl, audioOnly)
+        val owner = _status.value?.channel.orEmpty()
+        if (jobsRedacted || jobSessions.awaitingRestore(owner) || saveKey in _externalSaves.value.jobs) return
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
         _externalSaves.value = _externalSaves.value.requested(saveKey)
+        val request = _externalSaves.value.jobs.getValue(saveKey)
+        fun current() = owner == _status.value?.channel.orEmpty() && _externalSaves.value.jobs[saveKey] === request
         scope.launch {
+            var submitted: AcquireJob? = null
             try {
+                if (!current()) return@launch
                 loopbackApi.acquire(
                     id = acquireId,
                     title = cleanTitle,
@@ -3880,20 +3906,25 @@ class TvModel(
                     audio = audioOnly,
                     music = music,
                 ).onSuccess { job ->
+                    submitted = job
+                    if (!current()) return@onSuccess
+                    _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, jobLists.next)
                     _notice.value = if (audioOnly) {
                         "Saving audio for \"$cleanTitle\" to PearTube…"
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    _externalSaves.value = _externalSaves.value.submitted(saveKey, job, after = jobLists.next)
                     refreshAcquireJobs()
                     pollExternalSaves()
                 }.onFailure { err ->
-                    _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
+                    if (current()) _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
                 }
             } finally {
-                _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
-                _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
+                if (!jobSessions.settleHidden(owner, saveKey, request, submitted, jobLists.next) && current()) {
+                    _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                    _externalSaves.value = _externalSaves.value.requestEnded(saveKey)
+                }
             }
         }
     }

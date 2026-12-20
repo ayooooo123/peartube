@@ -25,6 +25,11 @@ class JobListOrder {
 
     fun start(): Long = ++started
 
+    /** Ignore answers started before a local submission or owner transition. */
+    fun invalidate() {
+        applied = started
+    }
+
     /** True when the answer of request [snapshot] is newer than every answer applied so far. */
     fun accept(snapshot: Long): Boolean {
         if (snapshot <= applied) return false
@@ -35,13 +40,12 @@ class JobListOrder {
 
 /**
  * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
- * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
+ * started at snapshot [after] or later can show the job.
  * [acquireId] is the lowercase id that the saved item gets in the library.
  */
 data class ExternalSaveJob(
     val jobId: String = "",
     val after: Long = 0L,
-    val seen: Boolean = false,
     val acquireId: String = "",
 )
 
@@ -115,11 +119,12 @@ data class ExternalSaves(
     fun requestEnded(key: String): ExternalSaves = if (jobs[key]?.jobId == "") copy(jobs = jobs - key) else this
 
     /**
-     * Applies the job list of request [snapshot]. A job that this list no longer shows, after an earlier
-     * list showed it running, counts as done. A failed or cancelled job drops its key, so the button comes
-     * back.
+     * Applies the job list of request [snapshot]. Only a done job counts as saved. A failed or cancelled job
+     * drops its key. Only a complete answer can drop a bound job that is missing. A request still
+     * waiting for its own reply is not bound yet; its callback owns that transition.
      */
-    fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
+    @JvmOverloads
+    fun reconcile(listed: List<AcquireJob>, snapshot: Long, complete: Boolean = true): ExternalSaves {
         if (jobs.isEmpty()) return this
         val byId = listed.associateBy { it.jobId }
         val left = LinkedHashMap<String, ExternalSaveJob>(jobs.size)
@@ -131,8 +136,8 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (save.seen) done[key] = ExternalSaved(save.acquireId) else left[key] = save
-                job.isActive -> left[key] = save.copy(seen = true)
+                job == null -> if (!complete) left[key] = save
+                job.isActive -> left[key] = save
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }

@@ -39,6 +39,7 @@ function asText(body) {
 }
 
 export function createRumblePlugin({
+  node,
   storage,
   stagingRoot = join(storage, 'staging'),
   stagingLabel = 'storage',
@@ -49,20 +50,19 @@ export function createRumblePlugin({
   searchBase = 'https://rumble.com/search/video',
   siteOrigin = 'https://rumble.com',
   searchTimeoutMs = 20_000,
-  onchange = null
+  onchange: notify = null
 }) {
   const canSearch = typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange })
-  const { publicJob, listJobs, getJob, cancelJob } = saveJobs
+  const saveJobs = createSaveJobs({ onchange: notify, storage, node, name: NAME })
+  const { listJobs, getJob, cancelJob, changed: onchange } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
   const workRoot = join(storage, 'rumble-work')
   // Whatever a killed relay left half-downloaded.
   if (canSave) removeScratch(workRoot, NAME)
   let closed = false
-  let chain = Promise.resolve()
   let lastSearchAt = null
   let lastResultCount = null
   let lastError = null
@@ -154,7 +154,8 @@ export function createRumblePlugin({
     return ''
   }
 
-  async function mirror(payload = {}, ctx) {
+  // `resumed` (`{ jobId, created }`): a job that a restart runs again.
+  async function mirror(payload = {}, ctx, resumed = null) {
     if (!canSave) throw unavailable()
     const audio = Boolean(payload.audio)
     const yearMatch = /^(1[89]\d{2}|20\d{2})$/.exec(String(payload.year ?? '').trim())
@@ -243,7 +244,7 @@ export function createRumblePlugin({
           ) + ext
         : safeSegment(item.title, 'Video') + ext
     const defaultExt = audio ? '.m4a' : '.mp4'
-    const jobId = randomUUID()
+    const jobId = resumed?.jobId || randomUUID()
     const job = {
       jobId,
       id: entryId,
@@ -255,7 +256,7 @@ export function createRumblePlugin({
       private: false,
       status: 'queued',
       phase: 'queued',
-      created: Date.now(),
+      created: resumed?.created || Date.now(),
       peer: null,
       queuePlace: null,
       file: fileOf(items[0], defaultExt),
@@ -270,7 +271,6 @@ export function createRumblePlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
 
     const run = async () => {
       let workDir = null
@@ -282,6 +282,7 @@ export function createRumblePlugin({
         let doneBytes = 0
         for (const [i, item] of items.entries()) {
           if (job.controller.aborted || closed) throw new Error('Cancelled')
+          saveJobs.checkOwner(job)
           Object.assign(job, {
             status: 'transferring',
             phase: 'downloading',
@@ -342,9 +343,12 @@ export function createRumblePlugin({
             name: fileOf(g.item, g.ext),
             sidecar: audio ? null : sidecarOf(g.item)
           }))
-          placeFiles({ finalDir, folderName, pin, files, placed })
-          job.phase = 'importing'
-          onchange?.()
+          // Saved before the first file moves: a restart never runs a job again that may have placed files. A failed
+          // save fails the job here, before any move.
+          saveJobs.beforePlacing(job)
+          notify?.()
+          saveJobs.checkOwner(job)
+          placeFiles({ finalDir, folderName, pin, files, placed, accountKey: job.accountKey })
         }
         Object.assign(job, {
           status: 'announcing',
@@ -380,11 +384,7 @@ export function createRumblePlugin({
       }
     }
 
-    const result = chain.then(run)
-    chain = result.catch(() => {})
-    if (payload.wait === true) return result
-    result.catch(() => {})
-    return { queued: true, job: publicJob(job) }
+    return saveJobs.enqueue(job, payload, ctx, resumed, run)
   }
 
   function info() {
@@ -428,8 +428,7 @@ export function createRumblePlugin({
 
   async function stop() {
     closed = true
-    saveJobs.abortAll()
-    await chain
+    await saveJobs.stop()
   }
 
   return {
@@ -448,9 +447,17 @@ export function createRumblePlugin({
     },
     search,
     mirror,
+    jobsReady: saveJobs.jobsReady,
     listJobs,
     getJob,
     cancelJob,
+    // Runs the jobs that the last close interrupted again (`createSaveJobs`).
+    wakeJobs(ctx) {
+      this.resumePersisted(ctx)
+    },
+    resumePersisted(ctx) {
+      saveJobs.resume((request, resumed) => mirror(request, ctx, resumed))
+    },
     thumbnail,
     status: info,
     info,

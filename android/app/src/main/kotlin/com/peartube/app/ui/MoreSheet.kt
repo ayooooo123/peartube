@@ -110,7 +110,7 @@ internal fun moreDownloadRows(
     } + jobs.filterNot { it.isActive }.asReversed().map { job ->
         MoreDownloadRow(
             key = "job:${job.jobId}",
-            title = job.title.ifBlank { job.id },
+            title = if (job.isRecoveryNotice) "Save recovery" else job.title.ifBlank { job.id },
             fraction = null,
             detail = job.statusLabel(),
         )

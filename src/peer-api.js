@@ -79,7 +79,6 @@ export async function openPeerApi({
   let serverBoundAll = false
   let bridgeInit = null
   let url = null
-  let mirrorHost = null
   let suspended = false
 
   const notify = (event = 'update') => {
@@ -284,6 +283,7 @@ export async function openPeerApi({
   }
 
   const mirrorStarting = createMirrorHost({
+    apiState: state,
     node,
     storage,
     acquirer,
@@ -306,20 +306,11 @@ export async function openPeerApi({
     },
     pluginsDir: null,
     pollIntervalMs: 0,
-    onchange: emitUpdate,
-    onstarting: (host) => {
-      mirrorHost = host
-    }
-  }).then(
-    (mirror) => {
-      state.mirror = mirror
-      return mirror
-    },
-    (err) => {
-      console.error('peer-api mirror failed to start:', err?.message || String(err))
-      return null
-    }
-  )
+    onchange: emitUpdate
+  }).catch((err) => {
+    console.error('peer-api mirror failed to start:', err?.cause?.message || err.message)
+    return null
+  })
 
   if (listen) {
     url = await listenHost(server, preferredPort, '127.0.0.1')
@@ -378,13 +369,13 @@ export async function openPeerApi({
       })
     }
     try {
-      await mirrorHost?.close()
+      const host = state.mirror || (await mirrorStarting)
+      await host?.close()
     } catch (err) {
       console.error('peer-api mirror close failed:', err?.message || String(err))
     }
     await mirrorStarting
     state.mirror = null
-    mirrorHost = null
     unsubAcqUnlock?.()
     unsubDiscoverLock?.()
     unsubDiscoverSetup?.()

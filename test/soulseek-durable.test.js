@@ -5,18 +5,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSoulseekPlugin } from '../src/providers/soulseek.js'
 
-function makeFakeAddon (calls, scripts) {
+function makeFakeAddon(calls, scripts) {
   return async () => ({
     Soulseek: class {
-      state () {
+      state() {
         return { connected: true, logged_in: true, listen_port: 0 }
       }
 
-      async login () {
+      async login() {
         return { connected: true, logged_in: true, listen_port: 0 }
       }
 
-      async download (_user, filename, dest, onProgress) {
+      async download(_user, filename, dest, onProgress) {
         calls.push(filename)
         const queue = scripts.get(filename)
         if (!queue || !queue.length) throw new Error('unexpected download call')
@@ -28,7 +28,7 @@ function makeFakeAddon (calls, scripts) {
         return { size: data.length }
       }
 
-      close () {}
+      close() {}
     }
   })
 }
@@ -41,20 +41,19 @@ test('durable soulseek job persists progress on failure and resumes across resta
       ['Music\\Album\\01 - First.flac', [{ data: 'track-one-bytes' }]],
       [
         'Music\\Album\\02 - Second.flac',
-        [
-          { error: 'upload denied by peer: temporarily unavailable' },
-          { data: 'track-two-bytes!' }
-        ]
+        [{ error: 'upload denied by peer: temporarily unavailable' }, { data: 'track-two-bytes!' }]
       ]
     ])
 
-    const makePlugin = () => createSoulseekPlugin({
-      storage: dir,
-      slskUser: 'tester',
-      slskPass: 'secret',
-      persistJobs: true,
-      loadAddon: makeFakeAddon(calls, scripts)
-    })
+    const makePlugin = () =>
+      createSoulseekPlugin({
+        storage: dir,
+        node: { accountKey: 'tester' },
+        slskUser: 'tester',
+        slskPass: 'secret',
+        persistJobs: true,
+        loadAddon: makeFakeAddon(calls, scripts)
+      })
 
     const first = makePlugin()
     await assert.rejects(
@@ -91,7 +90,7 @@ test('durable soulseek job persists progress on failure and resumes across resta
 
     const deadline = Date.now() + 5000
     while (Date.now() < deadline && second.getJob(jobId)?.status !== 'done') {
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await new Promise((resolve) => setTimeout(resolve, 25))
     }
     const done = second.getJob(jobId)
     assert.equal(done.status, 'done')
@@ -115,14 +114,12 @@ test('durable soulseek job wakes immediately from retry backoff on wakeJobs', as
     const scripts = new Map([
       [
         'Music\\Single\\01 - Wake.flac',
-        [
-          { error: 'peer stopped sending: stalled' },
-          { data: 'resumed-audio' }
-        ]
+        [{ error: 'peer stopped sending: stalled' }, { data: 'resumed-audio' }]
       ]
     ])
     const plug = createSoulseekPlugin({
       storage: dir,
+      node: { accountKey: 'tester' },
       slskUser: 'tester',
       slskPass: 'secret',
       persistJobs: true,
@@ -138,7 +135,7 @@ test('durable soulseek job wakes immediately from retry backoff on wakeJobs', as
 
     const waitRetrying = Date.now() + 2000
     while (Date.now() < waitRetrying && plug.getJob(jobId)?.phase !== 'retrying') {
-      await new Promise(resolve => setTimeout(resolve, 15))
+      await new Promise((resolve) => setTimeout(resolve, 15))
     }
     assert.equal(plug.getJob(jobId)?.phase, 'retrying')
 
@@ -147,7 +144,7 @@ test('durable soulseek job wakes immediately from retry backoff on wakeJobs', as
 
     const waitDone = Date.now() + 2000
     while (Date.now() < waitDone && plug.getJob(jobId)?.status !== 'done') {
-      await new Promise(resolve => setTimeout(resolve, 15))
+      await new Promise((resolve) => setTimeout(resolve, 15))
     }
     assert.equal(plug.getJob(jobId)?.status, 'done')
     assert.equal(calls.length, 2)

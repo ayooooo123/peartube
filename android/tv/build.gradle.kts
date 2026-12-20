@@ -302,6 +302,7 @@ val sharedAppTask = tasks.register<TvSharedAppTask>("syncSharedAppModels") {
         sharedAppDir.resolve("PipPolicy.kt"),
         sharedAppDir.resolve("SafeDirScanner.kt"),
         sharedAppDir.resolve("ExternalSaveStatus.kt"),
+        sharedAppDir.resolve("JobListView.kt"),
     )
     outDir.set(layout.buildDirectory.dir("generated/shared-app/kotlin"))
 }

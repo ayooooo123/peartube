@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { page } from './ui.js'
+import { listJobs } from './providers/job-owner.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
 import {
@@ -409,6 +410,12 @@ export function createApi(state) {
     } catch {
       throw Object.assign(new Error('Body must be JSON'), { status: 400 })
     }
+  }
+
+  function requireMirror() {
+    if (state.mirror) return state.mirror
+    if (state.mirrorError?.code === 'MIRROR_STARTUP_FAILED') throw state.mirrorError
+    throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
   }
 
   function requireNode(node) {
@@ -969,11 +976,7 @@ export function createApi(state) {
       } = await body(req)
       return acquirer.add({ id, title, source, channel, private: isPrivate, music })
     }
-    if (req.method === 'GET' && path === '/v1/jobs') {
-      const base = acquirer ? acquirer.list() : state.fallbackJobs?.() || []
-      const extra = state.mirror?.listProviderJobs?.() || []
-      return { jobs: extra.length ? [...base, ...extra] : base }
-    }
+    if (req.method === 'GET' && path === '/v1/jobs') return listJobs(state)
     const match = path.match(/^\/v1\/jobs\/([0-9a-f-]{36})$/)
     if (match && req.method === 'GET') {
       return (
@@ -1005,27 +1008,22 @@ export function createApi(state) {
     }
     const plugMatch = req.method === 'POST' && path.match(/^\/v1\/plugins\/([^/]+)\/run$/)
     if (plugMatch) {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
-      return state.mirror.run(decodeURIComponent(plugMatch[1]), await body(req))
+      return requireMirror().run(decodeURIComponent(plugMatch[1]), await body(req))
     }
     if (req.method === 'POST' && path === '/v1/mirror') {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
       const { plugin = 'http-acquire', ...payload } = await body(req)
-      return state.mirror.run(plugin, payload)
+      return requireMirror().run(plugin, payload)
     }
     const provMatch =
       req.method === 'POST' && path.match(/^\/v1\/providers\/([^/]+)\/(search|browse|mirror)$/)
     if (provMatch) {
-      if (!state.mirror)
-        throw Object.assign(new Error('Mirror host unavailable on read-only peer'), { status: 404 })
+      const mirror = requireMirror()
       const name = decodeURIComponent(provMatch[1])
       const action = provMatch[2]
       const payload = await body(req)
-      if (action === 'search') return state.mirror.searchProvider(name, payload)
-      if (action === 'browse') return state.mirror.browseProvider(name, payload)
-      return state.mirror.mirrorProvider(name, payload)
+      if (action === 'search') return mirror.searchProvider(name, payload)
+      if (action === 'browse') return mirror.browseProvider(name, payload)
+      return mirror.mirrorProvider(name, payload)
     }
 
     if (state.cast && path.startsWith('/v1/cast/')) {
@@ -1483,6 +1481,7 @@ export function createApi(state) {
       payload = {
         error: err.message,
         ...(err.code ? { code: err.code } : {}),
+        ...(err.jobId ? { jobId: err.jobId } : {}),
         ...(Array.isArray(err.formats) ? { formats: err.formats } : {}),
         ...(err.profile ? { profile: err.profile } : {})
       }

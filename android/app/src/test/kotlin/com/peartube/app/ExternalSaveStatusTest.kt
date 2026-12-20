@@ -156,15 +156,34 @@ class ExternalSaveStatusTest {
         assertEquals("the audio button stays", "Unsaved", audio(saves, listOf(done)))
     }
 
+    // A job that leaves the list was dismissed or dropped, not finished: an engine that restarts mid-transfer lists
+    // its jobs again, and only a done job is saved.
     @Test
-    fun jobThatLeavesTheListAfterRunningCountsAsDone() {
+    fun jobThatLeavesTheListAfterRunningIsNotSaved() {
         val key = Api.key(pageId, audioOnly = true)
         val running = job("j3", "yt:x:s01e01", "downloading")
         val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
-        assertEquals("never listed", "Saving", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
+        assertEquals("missing from the first complete list after submission", "Unsaved", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
         val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
-        assertEquals("gone after running", "Saved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
+        assertEquals("gone after running", "Unsaved", audio(Api.reconcile(listed, emptyList(), snapshot = 2)))
+    }
+
+    // The same through the reducer that base already has, for each job kind: the answer of a restarting engine
+    // (no jobs) or of a slow start (only the acquirer's jobs) never makes a running save "Saved".
+    @Test
+    fun noJobKindIsSavedByAnAnswerThatLacksIt() {
+        val acquirerOnly = listOf(AcquireJob(jobId = "http-1", plugin = "http-acquire", status = "done"))
+        for (kind in listOf("soulseek", "youtube", "soundcloud", "rumble")) {
+            for ((case, answer) in listOf("engine restart" to emptyList(), "slow backfill" to acquirerOnly)) {
+                val key = Api.key(pageId, audioOnly = true)
+                val running = AcquireJob(jobId = "$kind-1", id = "yt:x:s01e01", plugin = kind, status = "transferring")
+                val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
+                val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
+                val after = audio(Api.reconcile(listed, answer, snapshot = 2))
+                assertTrue("$kind, $case: the save is not Saved (was $after)", after != "Saved")
+            }
+        }
     }
 
     // A job list request that started before the acquire request returned cannot show the new job. Its late
@@ -216,7 +235,7 @@ class ExternalSaveStatusTest {
         var saves = Api.submitted(Api.requested(Api.empty(), audioKey), audioKey, audioJob, after = 1)
         saves = Api.submitted(Api.requested(saves, videoKey), videoKey, clipJob, after = 1)
         saves = Api.reconcile(saves, listOf(audioJob, clipJob), snapshot = 1)
-        saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done")), snapshot = 2)
+        saves = Api.reconcile(saves, listOf(audioJob.copy(status = "done"), clipJob.copy(status = "done")), snapshot = 2)
         assertEquals("audio saved, library not loaded yet", "Saved", audio(saves))
         assertEquals("video saved, library not loaded yet", "Saved", video(saves))
 

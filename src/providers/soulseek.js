@@ -206,20 +206,26 @@ export function moveIntoPlace(from, to, partDir, link = linkSync) {
     // name for it: a file that appears at the name keeps its bytes. The note says `reserved` once the empty file is
     // ours, so a stop before the rename leaves an empty file that the next start fills (`landStoppedMove`).
     if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(err?.code)) throw err
+    let ours = true
     try {
       closeSync(openSync(to, 'wx'))
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err
+      ours = false
+    }
+    if (ours) {
+      const reserved = { ...note, reserved: true, reservedIdentity: fileIdentity(to) }
+      writeFileSync(into, JSON.stringify(reserved))
+      syncFile(into)
+      // The name may have changed hands while the note synced.
+      ours = holdsReservation(reserved)
+    }
+    if (!ours) {
       // The note goes first: a note without its part copy says that the copy landed.
       rmSync(into, { force: true })
       rmSync(part, { force: true })
-      free()
+      throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
     }
-    writeFileSync(
-      into,
-      JSON.stringify({ ...note, reserved: true, reservedIdentity: fileIdentity(to) })
-    )
-    syncFile(into)
     try {
       renameSync(part, to)
     } catch (err) {
@@ -1394,6 +1400,12 @@ export function createSoulseekPlugin({
   // this placement moved is the provider's, and only that file can be removed.
   function placeSaved(src, planned, reserved, partDir, renamed) {
     if (!isThere(src)) return null
+    // A link that landed before its source could go (`moveIntoPlace`): the planned name is this download.
+    const identity = identityAt(src)
+    if (identity && identityAt(planned) === identity) {
+      rmSync(src)
+      return planned
+    }
     const dst = freePath(dirname(planned), basename(planned), reserved)
     if (dst !== planned) renamed(dst)
     mkdirSync(dirname(dst), { recursive: true })

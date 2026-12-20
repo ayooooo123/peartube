@@ -1408,8 +1408,8 @@ test('a file that appears before the rename keeps its bytes, and the temp copy g
   const from = join(dir, '.slsk-job-copy')
   const to = join(dir, 'track.flac')
   writeFileSync(from, 'ours')
-  // The other file appears as the move, after the failed link, looks at the name: just after a check, or just before
-  // an exclusive create.
+  // The other file appears as the move, after its copy, looks at the name: just after a check, or just before an
+  // exclusive create.
   let racing = false
   const appear = () => {
     racing = false
@@ -1418,14 +1418,19 @@ test('a file that appears before the rename keeps its bytes, and the temp copy g
   await withFs(
     {
       linkSync: () => () => {
-        racing = true
         throw exdev()
       },
-      statSync:
-        (stat) =>
+      copyFileSync:
+        (copy) =>
+        (...args) => {
+          copy(...args)
+          racing = true
+        },
+      existsSync:
+        (exists) =>
         (path, ...rest) => {
           try {
-            return stat(path, ...rest)
+            return exists(path, ...rest)
           } finally {
             if (racing && path === to) appear()
           }
@@ -1442,6 +1447,67 @@ test('a file that appears before the rename keeps its bytes, and the temp copy g
   assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the other file keeps its bytes')
   assert.equal(readFileSync(from, 'utf8'), 'ours', 'the download keeps its bytes')
   assert.deepEqual(readdirSync(part), [], 'the temp copy and its note went')
+})
+
+test('a file that replaces the reserved name while the note syncs keeps its bytes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-sync-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const part = join(dir, '.slsk-part-Ab12Cd')
+  mkdirSync(part)
+  const from = join(dir, '.slsk-job-copy')
+  const to = join(dir, 'track.flac')
+  writeFileSync(from, 'ours')
+  // Another program replaces the name while the note syncs, or, without a note, just before the rename.
+  let replaced = false
+  const replace = () => {
+    replaced = true
+    rmSync(to, { force: true })
+    writeFileSync(to, 'theirs')
+  }
+  await withFs(
+    {
+      linkSync: noLink(),
+      openSync:
+        (open) =>
+        (path, ...rest) => {
+          if (!replaced && path === join(part, 'into') && rest[0] === 'r+') replace()
+          return open(path, ...rest)
+        },
+      renameSync: (rename) => (src, dst) => {
+        if (!replaced && dst === to) replace()
+        rename(src, dst)
+      }
+    },
+    () => assert.throws(() => crossDeviceMove(from, to, part), { code: 'EEXIST' })
+  )
+  assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the other file keeps its bytes')
+  assert.equal(readFileSync(from, 'utf8'), 'ours', 'the download keeps its bytes')
+  assert.deepEqual(readdirSync(part), [], 'the temp copy and its note went')
+})
+
+test('a retry finishes a move whose link landed before its source could go', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-linked-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  mkdirSync(root)
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }]
+  })
+  writeJobs(storage, [job.entry])
+  // The link lands, and the source does not go.
+  await plugin(storage, {
+    move: (from, to) => {
+      fs.linkSync(from, to)
+      throw new Error('the source could not be removed')
+    }
+  }).stop()
+  await plugin(storage).stop()
+  assert.equal(shaAt(join(root, name)), sha(track(1)), 'the download is at its name')
+  assert.equal(existsSync(join(root, '01 - One (2).flac')), false, 'once')
+  assert.equal(existsSync(join(job.workDir, name)), false, 'the source went')
 })
 
 test('a temp folder on another volume than the album keeps the job pending', async (t) => {

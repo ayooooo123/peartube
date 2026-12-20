@@ -42,7 +42,7 @@ import {
   noteMirrored,
   safeSegment
 } from './staging.js'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { readJsonState, syncParentDir, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
 // Maximum normalised file candidates returned by `POST /v1/providers/soulseek/search` after ranking.
@@ -200,56 +200,28 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       sha256: copyDigest(part)
     })
   )
-  publishPart(part, into, to)
-  rmSync(from, { force: true })
-}
-
-// Errors of a link() that the volume does not support (exFAT, FAT, some network shares).
-const LINK_UNSUPPORTED = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'])
-
-// Publishes the whole, synced copy `part` at `to`; a direct copy would expose incomplete media to the scanner. A link
-// fails on a file at `to`. A volume without links takes a rename of the temp file on the same volume: a file at `to`
-// keeps its bytes (EEXIST) and the note and the copy go; a rename across volumes is never replaced by a copy at `to`,
-// and the job waits.
-function publishPart(part, into, to) {
+  // A direct copy would expose incomplete media to the scanner: the whole, synced copy is linked, or renamed.
   try {
     linkSync(part, to)
     rmSync(part)
-    return
   } catch (err) {
-    if (!LINK_UNSUPPORTED.has(err?.code)) throw err
+    // A volume without links (exFAT) takes a rename of the copy within the volume.
+    if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(err?.code)) throw err
+    if (isThere(to)) {
+      // The note goes first: a note without its part copy says that the copy landed.
+      rmSync(into, { force: true })
+      rmSync(part, { force: true })
+      free()
+    }
+    try {
+      renameSync(part, to)
+    } catch (err) {
+      if (err?.code !== 'EXDEV') throw err
+      throw new Error(`the temp folder is on another drive than ${dirname(to)}`)
+    }
+    syncParentDir(dirname(to))
   }
-  if (found(() => lstatSync(to)) !== null) {
-    // The note goes first: a note without its part copy says that the copy landed.
-    rmSync(into, { force: true })
-    rmSync(part, { force: true })
-    throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
-  }
-  try {
-    renameSync(part, to)
-  } catch (err) {
-    if (err?.code !== 'EXDEV') throw err
-    throw Object.assign(
-      new Error(
-        `the temp folder is on another drive than ${dirname(to)}, so ${basename(to)} cannot be published whole`
-      ),
-      { code: 'EXDEV' }
-    )
-  }
-  syncDir(dirname(to))
-}
-
-// Makes a rename in `dir` durable where the platform can sync a folder.
-function syncDir(dir) {
-  let fd
-  try {
-    fd = openSync(dir, 'r')
-    fsyncSync(fd)
-  } catch {
-    // Windows and some file systems cannot open or sync a folder.
-  } finally {
-    if (fd !== undefined) closeSync(fd)
-  }
+  rmSync(from, { force: true })
 }
 
 // Puts the file `name`, which a placement moved into `dir`, on the list of mirrored files, which removal reads. Only

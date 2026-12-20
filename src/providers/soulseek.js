@@ -205,9 +205,14 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
     linkSync(part, to)
     rmSync(part)
   } catch (err) {
-    // A volume without links (exFAT) takes a rename of the copy within the volume.
+    // A volume without links (exFAT) takes a rename of the copy within the volume, over an empty file that holds the
+    // name for it: a file that appears at the name keeps its bytes. A stop before the rename leaves the empty file,
+    // which the next start fills (`landedNote`).
     if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(err?.code)) throw err
-    if (isThere(to)) {
+    try {
+      closeSync(openSync(to, 'wx'))
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
       // The note goes first: a note without its part copy says that the copy landed.
       rmSync(into, { force: true })
       rmSync(part, { force: true })
@@ -217,6 +222,7 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       renameSync(part, to)
     } catch (err) {
       if (err?.code !== 'EXDEV') throw err
+      rmSync(to)
       throw new Error(`the temp folder is on another drive than ${dirname(to)}`)
     }
     syncParentDir(dirname(to))
@@ -1297,8 +1303,14 @@ export function createSoulseekPlugin({
     if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
     const part = join(record.dir, PART_FILE)
     if (isThere(part)) {
-      const identity = identityAt(part)
-      if (!identity || identity !== identityAt(note.to)) return null
+      if (found(() => lstatSync(note.to))?.size === 0) {
+        // The empty file that held the name for a rename without links (`moveIntoPlace`).
+        renameSync(part, note.to)
+        syncParentDir(dirname(note.to))
+      } else {
+        const identity = identityAt(part)
+        if (!identity || identity !== identityAt(note.to)) return null
+      }
     }
     const stat = found(() => lstatSync(note.to))
     return stat?.isFile() && stat.size === note.size ? note : null

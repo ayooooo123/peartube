@@ -3,15 +3,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync
 } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
@@ -111,4 +114,42 @@ test('remove keeps a different file that replaced the staged copy at the same pa
     assert.ok(existsSync(`${p}.json`), 'the replacement sidecar survives')
   }
   assert.equal(existsSync(join(staging, 'same.mp4')), false, 'the unchanged staged copy is deleted')
+})
+
+test('remove keeps a file that replaced the staged copy while it was hashed', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-remove-mid-hash-'))
+  const staging = join(storage, 'staging')
+  mkdirSync(staging)
+  const path = join(staging, 'swapped.mp4')
+  writeFileSync(path, randomBytes(SIZE))
+  const node = await createNode({ storage, bootstrap: [] })
+  const mirror = await createMirrorHost({ node, storage, acquirer: null, pollIntervalMs: 0 })
+  const read = fs.createReadStream
+  t.after(async () => {
+    fs.createReadStream = read
+    syncBuiltinESMExports()
+    await mirror.close()
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const swapped = (await node.search()).find((e) => e.title === 'swapped')
+  assert.ok(swapped, 'startup imports the staged file')
+  const replacement = randomBytes(SIZE)
+  // The hash reads the recorded file while another file takes its path.
+  fs.createReadStream = (file, ...rest) => {
+    const stream = read(file, ...rest)
+    if (file === path)
+      stream.once('open', () => {
+        writeFileSync(`${path}.new`, replacement)
+        renameSync(`${path}.new`, path)
+        writeFileSync(`${path}.json`, '{}')
+      })
+    return stream
+  }
+  syncBuiltinESMExports()
+
+  const fate = await mirror.forgetImported([{ id: swapped.id, sha256: swapped.sha256 }])
+  assert.equal(fate.get(`${swapped.id}/${swapped.sha256}`), 'kept')
+  assert.deepEqual(readFileSync(path), replacement, 'the replacement keeps its bytes')
+  assert.ok(existsSync(`${path}.json`), 'and its sidecar')
 })

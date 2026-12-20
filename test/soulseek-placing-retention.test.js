@@ -1258,7 +1258,7 @@ test('a stop between the copy and its rename publishes once after a restart with
     () => assert.throws(() => crossDeviceMove(from, to, dir), /the process stopped/)
   )
   assert.ok(existsSync(join(dir, 'part')), 'the stop left the synced copy in the temp folder')
-  assert.equal(existsSync(to), false)
+  assert.equal(fs.statSync(to).size, 0, 'and the empty file that holds its name')
   await withFs({ linkSync: noLink() }, () => plugin(storage, { move: crossDeviceMove }).stop())
   assert.equal(shaAt(to), sha(track(1)), 'the restart published the download')
   assert.equal(existsSync(join(root, '01 - One (2).flac')), false, 'under its own name, once')
@@ -1275,12 +1275,34 @@ test('a file that appears before the rename keeps its bytes, and the temp copy g
   const from = join(dir, '.slsk-job-copy')
   const to = join(dir, 'track.flac')
   writeFileSync(from, 'ours')
+  // The other file appears as the move, after the failed link, looks at the name: just after a check, or just before
+  // an exclusive create.
+  let racing = false
+  const appear = () => {
+    racing = false
+    writeFileSync(to, 'theirs')
+  }
   await withFs(
     {
-      linkSync: () => (_src, dst) => {
-        writeFileSync(dst, 'theirs')
+      linkSync: () => () => {
+        racing = true
         throw exdev()
-      }
+      },
+      statSync:
+        (stat) =>
+        (path, ...rest) => {
+          try {
+            return stat(path, ...rest)
+          } finally {
+            if (racing && path === to) appear()
+          }
+        },
+      openSync:
+        (open) =>
+        (path, ...rest) => {
+          if (racing && path === to) appear()
+          return open(path, ...rest)
+        }
     },
     () => assert.throws(() => crossDeviceMove(from, to, part), { code: 'EEXIST' })
   )

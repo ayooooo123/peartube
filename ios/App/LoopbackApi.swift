@@ -1913,6 +1913,9 @@ struct LoopbackApi {
             return ipcResult
         }
         let url = try makeURL(path: path, queryItems: queryItems, percentEncodedTail: percentEncodedTail)
+        if session === URLSession.shared, url.host?.lowercased() == "peartube.ipc" {
+            throw WorkerError(message: "The P2P worker is closed.")
+        }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")

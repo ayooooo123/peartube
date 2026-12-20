@@ -1,20 +1,14 @@
 const EventEmitter = require('bare-events')
-const b4a = require('b4a')
-const { USER } = require('bare-stow-protocol')
 
 // iOS resolves the two declared service types through the system Bonjour daemon.
 // This implements the BonjourAdapter dependency without a multicast entitlement.
-// worklet/worker.js attaches bare-stow-runtime framing to Bare.IPC, so Bonjour
-// messages must use the same 5-byte length+tag USER frame (4-byte LE uint32 + 0x01).
+// worklet/hrpc-server.js listens on Bare's 'workerEvent' bus so Bonjour messages
+// travel through the active HRPC (or NDJSON) protocol bridge instead of writing
+// raw bytes onto Bare.IPC and corrupting binary HRPC framing.
 let next = 0
 const handles = new Map()
 const send = (msg) => {
-  const payload = b4a.from(JSON.stringify({ event: 'bonjour', ...msg }) + '\n')
-  const frame = b4a.allocUnsafe(5 + payload.byteLength)
-  b4a.writeUInt32LE(frame, payload.byteLength + 1, 0)
-  frame[4] = USER
-  b4a.copy(payload, frame, 5)
-  Bare.IPC.write(frame)
+  Bare.emit('workerEvent', { event: 'bonjour', ...msg })
 }
 Bare.on('appEvent', msg => {
   if (msg.event !== 'bonjour') return

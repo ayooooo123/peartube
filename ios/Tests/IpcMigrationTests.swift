@@ -230,4 +230,17 @@ final class IpcMigrationTests: XCTestCase {
         XCTAssertEqual(title?.params["id"] as? String, "tt0133093")
         XCTAssertEqual(title?.params["type"] as? String, "movie")
     }
+
+    func testLoopbackApiNeverFallsThroughToURLSessionForVirtualIpcHost() async {
+        XCTAssertNil(WorkerRPCTransport.current)
+        let api = LoopbackApi(baseURL: URL(string: "http://peartube.ipc")!)
+        do {
+            _ = try await api.requestRaw(method: "GET", path: "/v1/external/config", body: nil, timeout: 5)
+            XCTFail("Expected virtual IPC host request without active transport to fail before URLSession")
+        } catch let err as WorkerError {
+            XCTAssertEqual(err.message, "The P2P worker is closed.")
+        } catch {
+            XCTFail("Expected WorkerError instead of URLSession/ATS error: \(error)")
+        }
+    }
 }

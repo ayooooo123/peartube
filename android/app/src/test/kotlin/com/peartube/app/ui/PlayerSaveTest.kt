@@ -6,6 +6,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.peartube.app.ActiveExternalPlayback
 import com.peartube.app.AppModel
 import com.peartube.app.DiscoverWatchResult
@@ -21,6 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -52,6 +55,7 @@ class PlayerSaveTest {
         title = "Sample video",
         webpageUrl = "https://www.youtube.com/watch?v=abc123def45",
         acquireId = "clip:abcdef0123456789",
+        streamUrl = "/v1/discover/stream/abc123def45",
     )
 
     // The local relay. It takes the save as job j1 and lists that job with the status that the test sets.
@@ -112,34 +116,59 @@ class PlayerSaveTest {
 
     private fun count(target: SemanticsMatcher) = rule.onAllNodes(target).fetchSemanticsNodes().size
 
-    // The player saves the video whose page is open below it. As after Save video on the page, the page follows
-    // the save by its job: it reads Saving… while the relay downloads, and In library once the job is done.
-    @Test fun pageShowsInLibraryWhenThePlayerSaveEndsNotWhenItStarts() {
+    // The engine runs the relay above, and the page of the video is open.
+    private fun openPage() {
         val apiUrl = "http://127.0.0.1:${relay.localPort}"
         // The engine started long before the save: skip the start-up loads that a new apiUrl runs.
         model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
         model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl))
         @Suppress("UNCHECKED_CAST")
-        val page = model.field("_externalVideoWatch") as MutableStateFlow<DiscoverWatchResult?>
-        page.value = watch
-        model.activeExternalPlayback.value = ActiveExternalPlayback(
-            token = "", id = watch.acquireId, title = watch.title, canSaveToPearTube = true,
-            discoverUrl = watch.webpageUrl,
-        )
+        (model.field("_externalVideoWatch") as MutableStateFlow<DiscoverWatchResult?>).value = watch
         activity.setContent { ExternalVideoWatchScreen(model, url = watch.webpageUrl, onBack = {}) }
         rule.waitForIdle()
+    }
 
+    // The player saves its video, and the relay takes the save as job j1.
+    private fun saveFromThePlayer() {
         model.saveActiveExternalStream()
         rule.waitUntil(5_000) {
             rule.waitForIdle()
             !model.externalSaveBusy.value
         }
         assertTrue("the relay took the save", saveTaken)
+    }
+
+    // The player saves the video whose page is open below it. As after Save video on the page, the page follows
+    // the save by its job: it reads Saving… while the relay downloads, and In library once the job is done.
+    @Test fun pageShowsInLibraryWhenThePlayerSaveEndsNotWhenItStarts() {
+        openPage()
+        model.activeExternalPlayback.value = ActiveExternalPlayback(
+            token = "", id = watch.acquireId, title = watch.title, canSaveToPearTube = true,
+            discoverUrl = watch.webpageUrl,
+        )
+
+        saveFromThePlayer()
         assertEquals("while the job downloads", 0, count(hasText("In library")))
         assertEquals("while the job downloads", 1, count(hasText("Saving…")))
 
         jobStatus = "done"
         model.refreshAcquireJobs()
         rule.waitUntil(5_000) { count(hasText("In library")) == 1 }
+    }
+
+    // Watch on the page plays the video again while the player's save of it runs. The new player starts from
+    // the state of the page, Saving…, so its Save button stays off and cannot start a second job.
+    @Test fun replayWhileThePlayerSaveRunsKeepsSaveOff() {
+        openPage()
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        assertEquals("before the save", false, model.activeExternalPlayback.value?.saved)
+
+        saveFromThePlayer()
+        val saving = model.activeVideo.value?.playbackId
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        assertNotEquals("the page played the video again", saving, model.activeVideo.value?.playbackId)
+        assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
     }
 }

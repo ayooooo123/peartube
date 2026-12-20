@@ -5,6 +5,8 @@ import android.content.Context
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.DiscoverWatchResult
+import com.peartube.app.Entry
+import com.peartube.app.MusicMeta
 import com.peartube.app.Settings
 import com.peartube.app.externalSaveKey
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,11 +51,13 @@ class TvPlayerSaveTest {
     }
 
     // The local relay. It takes each save as job j1 and lists that job with the status that the test sets. A relay
-    // that restored j1 after a restart lists it before any save.
+    // that restored j1 after a restart lists it before any save. With audioSave, j1 is an audio save: the engine keeps
+    // the music tags of an audio save on its job.
     private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     private val saves = AtomicInteger()
     @Volatile private var jobStatus = "downloading"
     @Volatile private var restored = false
+    @Volatile private var audioSave = false
     private val relayThread = thread(isDaemon = true) {
         while (true) {
             val client = try { relay.accept() } catch (_: SocketException) { break }
@@ -73,6 +77,7 @@ class TvPlayerSaveTest {
         val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
         repeat(length) { input.read() }
         val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
+        if (audioSave) job.put("music", JSONObject().put("title", watch.title))
         val reply = when (head.toString().substringBefore(" HTTP/")) {
             "POST /v1/acquire" -> job.also { saves.incrementAndGet() }
             "GET /v1/jobs" -> JSONObject().put("jobs", if (restored || saves.get() > 0) JSONArray().put(job) else JSONArray())
@@ -167,10 +172,29 @@ class TvPlayerSaveTest {
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
 
-    // The relay matches library items by title, so an audio copy of the video in the library sets inLibrary of the
-    // watch result. With no save and no library item of the video, a tap on Save in the player must save the video.
+    // An audio save on the web keeps the acquire id of the video, and the relay matches library items by title too,
+    // so an audio copy of the video in the library sets inLibrary of the watch result. With no save and no library
+    // item of the video, a tap on Save in the player must save the video.
     @Test fun tapSavesTheVideoWhenOnlyAnAudioCopyIsInTheLibrary() {
+        val audioCopy = Entry(
+            key = "b".repeat(64), id = watch.acquireId, title = watch.title, size = 1L, sha256 = "", local = true,
+            streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
+        )
+        @Suppress("UNCHECKED_CAST")
+        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = listOf(audioCopy)
         model.playExternalVideoStream(watch.copy(inLibrary = true))
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // While an audio save of the video runs, its job has the acquire id of the video. A tap on Save in the player must
+    // still save the video.
+    @Test fun tapSavesTheVideoWhileAnAudioSaveOfItRuns() {
+        restored = true
+        audioSave = true
+        model.refreshAcquireJobs()
+        waitFor("the TV read the audio save") { model.acquireJobs.value.any { it.jobId == "j1" && it.isActive } }
+        model.playExternalVideoStream(watch)
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }

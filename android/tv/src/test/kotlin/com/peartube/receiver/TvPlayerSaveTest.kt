@@ -129,14 +129,17 @@ class TvPlayerSaveTest {
     }
 
     // An audio save on the web keeps the acquire id of the video, and the engine keeps its music tags on the library
-    // item. Puts such an audio copy of the video in the library of the TV.
-    private fun putAnAudioCopyInTheLibrary() {
-        val audioCopy = Entry(
-            key = "b".repeat(64), id = watch.acquireId, title = watch.title, size = 1L, sha256 = "", local = true,
-            streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
-        )
+    // item of such an audio copy. The library item of the video has no music tags.
+    private val audioCopy = Entry(
+        key = "b".repeat(64), id = watch.acquireId, title = watch.title, size = 1L, sha256 = "", local = true,
+        streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
+    )
+    private val videoItem = audioCopy.copy(key = "c".repeat(64), streamUrl = "/v1/stream/video", music = null)
+
+    // The library of the TV now holds these items.
+    private fun library(vararg items: Entry) {
         @Suppress("UNCHECKED_CAST")
-        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = listOf(audioCopy)
+        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = items.toList()
     }
 
     // Watch Now on the video page plays the video again while the player's save of it runs. The new player must
@@ -187,7 +190,7 @@ class TvPlayerSaveTest {
     // so an audio copy of the video in the library sets inLibrary of the watch result. With no save and no library
     // item of the video, a tap on Save in the player must save the video.
     @Test fun tapSavesTheVideoWhenOnlyAnAudioCopyIsInTheLibrary() {
-        putAnAudioCopyInTheLibrary()
+        library(audioCopy)
         model.playExternalVideoStream(watch.copy(inLibrary = true))
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
@@ -208,7 +211,7 @@ class TvPlayerSaveTest {
     // A finished save of the video counts until the library shows the video. The audio copy has the acquire id of the
     // video, but it is not the video: a tap on Save before the video arrives must not start a second save.
     @Test fun tapDoesNotSaveAgainBeforeTheLibraryShowsTheSavedVideo() {
-        putAnAudioCopyInTheLibrary()
+        library(audioCopy)
         model.playExternalVideoStream(watch)
         saveFromThePlayer()
 
@@ -219,5 +222,32 @@ class TvPlayerSaveTest {
         model.saveActiveExternalStream(target = "local")
         waitFor("no save request runs") { model.externalSaves.value.saved[saveKey] != null }
         assertEquals("saves after a tap before the library shows the video", 1, saves.get())
+    }
+
+    // After a restart, the engine runs an unfinished save of the video again. When that save is done, the library can
+    // lag behind it: a tap on Save before the library shows the video must not start a second save. When the video
+    // then leaves the library, the player offers Save again, and a tap saves the video.
+    @Test fun tapAfterARestoredSaveIsDoneWaitsForTheLibrary() {
+        restored = true
+        model.refreshAcquireJobs()
+        waitFor("the TV read the restored job") { model.acquireJobs.value.any { it.jobId == "j1" && it.isActive } }
+        model.playExternalVideoStream(watch)
+
+        jobStatus = "done"
+        shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+        waitFor("the TV read the finished restored job") {
+            model.acquireJobs.value.any { it.jobId == "j1" && it.isDone }
+        }
+        model.saveActiveExternalStream(target = "local")
+        waitFor("no save request runs") { model.externalSaves.value.jobs[saveKey] == null }
+        assertEquals("saves after a tap before the library shows the video", 0, saves.get())
+        assertEquals("before the library shows the video", true, playerSaved())
+
+        library(videoItem)
+        assertEquals("while the library shows the video", true, playerSaved())
+        library()
+        assertEquals("after the video left the library", false, playerSaved())
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
 }

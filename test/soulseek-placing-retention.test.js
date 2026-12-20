@@ -1133,23 +1133,21 @@ test('a move on one volume never replaces a file that appears after the check', 
   writeFileSync(from, track(1))
   const partDir = mkdtempSync(join(root, '.slsk-part-'))
   let appeared = false
-  await withFs(
-    {
-      statSync:
-        (stat) =>
-        (path, ...rest) => {
-          try {
-            return stat(path, ...rest)
-          } finally {
-            // Another program makes the file just after the check.
-            if (path === to && !appeared) {
-              appeared = true
-              writeFileSync(to, 'theirs')
-            }
-          }
+  const appearAfter =
+    (check) =>
+    (path, ...rest) => {
+      try {
+        return check(path, ...rest)
+      } finally {
+        // Another program makes the file just after the check.
+        if (path === to && !appeared) {
+          appeared = true
+          writeFileSync(to, 'theirs')
         }
-    },
-    () => assert.throws(() => moveIntoPlace(from, to, partDir), { code: 'EEXIST' })
+      }
+    }
+  await withFs({ statSync: appearAfter, existsSync: appearAfter }, () =>
+    assert.throws(() => moveIntoPlace(from, to, partDir), { code: 'EEXIST' })
   )
   assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the file of the other program keeps its bytes')
   assert.equal(shaAt(from), sha(track(1)), 'the download keeps its bytes')
@@ -1642,6 +1640,57 @@ test('a stopped copy never takes a same-size replacement as its own', async (t) 
     if (replaced) assert.equal(shaAt(from), sha(track(1)))
     else assert.equal(existsSync(from), false)
   }
+})
+
+test('a restart never removes the download for a file that replaced its copy while it was read', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-copy-hash-race-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  const dir = join(root, '.slsk-part-Ab1234')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'owner'), 'token')
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }],
+    partDir: { dir, token: 'token' }
+  })
+  writeJobs(storage, [job.entry])
+  const from = join(job.workDir, name)
+  const to = join(root, name)
+  // The move stops after it published the copy, before the download went.
+  await withFs(
+    {
+      rmSync:
+        (remove) =>
+        (path, ...args) => {
+          if (path === from) throw new Error('stop after publish')
+          remove(path, ...args)
+        }
+    },
+    () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
+  )
+  // While the restart reads the copy, another program replaces it.
+  let replaced = false
+  await withFs(
+    {
+      openSync:
+        (open) =>
+        (path, ...rest) => {
+          const fd = open(path, ...rest)
+          if (!replaced && path === to) {
+            replaced = true
+            rmSync(to)
+            writeFileSync(to, track(2))
+          }
+          return fd
+        }
+    },
+    () => plugin(storage).stop()
+  )
+  assert.equal(shaAt(to), sha(track(2)), 'the other file keeps its bytes')
+  assert.equal(shaAt(from), sha(track(1)), 'the download stays')
 })
 
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned

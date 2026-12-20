@@ -1369,14 +1369,15 @@ export function createSoulseekPlugin({
       const expected = note.sha256 ?? source
       const part = join(record.dir, PART_FILE)
       const held = note.reserved === true && isThere(part)
+      const before = held ? null : identityAt(to)
       if (!expected || (source && source !== expected) || copyDigest(held ? part : to) !== expected)
         return
+      // The name may have changed hands while the files were read.
       if (held) {
-        // The name may have changed hands while the files were read.
         if (!holdsReservation(note)) return
         renameSync(part, to)
         syncParentDir(dirname(to))
-      }
+      } else if (identityAt(to) !== before) return
       rmSync(note.from, { force: true })
     } catch (err) {
       logger.warn('soulseek source removal failed:', err?.message || err)

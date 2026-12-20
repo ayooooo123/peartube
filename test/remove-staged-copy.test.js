@@ -11,6 +11,7 @@ import fs, {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync
 } from 'node:fs'
@@ -115,6 +116,38 @@ test('remove keeps a different file that replaced the staged copy at the same pa
   }
   assert.equal(existsSync(join(staging, 'same.mp4')), false, 'the unchanged staged copy is deleted')
 })
+
+test(
+  'remove keeps a staged copy whose album folder was moved out and linked back',
+  {
+    skip: process.platform === 'win32'
+  },
+  async (t) => {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-remove-linked-album-'))
+    const staging = join(storage, 'staging')
+    const album = join(staging, 'Album')
+    mkdirSync(album, { recursive: true })
+    writeFileSync(join(album, 'moved.mp4'), randomBytes(SIZE))
+    const node = await createNode({ storage, bootstrap: [] })
+    const mirror = await createMirrorHost({ node, storage, acquirer: null, pollIntervalMs: 0 })
+    t.after(async () => {
+      await mirror.close()
+      await node.close()
+      rmSync(storage, { recursive: true, force: true })
+    })
+    const moved = (await node.search()).find((e) => e.title === 'moved')
+    assert.ok(moved, 'startup imports the staged file')
+
+    // The album folder moves out of staging, and a link takes its place.
+    const outside = join(storage, 'elsewhere')
+    renameSync(album, outside)
+    symlinkSync(outside, album)
+
+    const fate = await mirror.forgetImported([{ id: moved.id, sha256: moved.sha256 }])
+    assert.equal(fate.get(`${moved.id}/${moved.sha256}`), 'kept')
+    assert.ok(existsSync(join(outside, 'moved.mp4')), 'the file outside staging survives')
+  }
+)
 
 test('remove keeps a file that replaced the staged copy while it was hashed', async (t) => {
   const storage = mkdtempSync(join(tmpdir(), 'pt-remove-mid-hash-'))

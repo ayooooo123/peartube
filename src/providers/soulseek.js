@@ -1369,7 +1369,12 @@ export function createSoulseekPlugin({
       const expected = note.sha256 ?? source
       const part = join(record.dir, PART_FILE)
       const held = note.reserved === true && isThere(part)
-      const before = held ? null : identityAt(to)
+      // The file at the name as it is read: a new file or an edit in place changes it.
+      const stamp = () => {
+        const st = lstatSync(to)
+        return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`
+      }
+      const before = held ? null : stamp()
       if (!expected || (source && source !== expected) || copyDigest(held ? part : to) !== expected)
         return
       // The name may have changed hands while the files were read.
@@ -1377,7 +1382,7 @@ export function createSoulseekPlugin({
         if (!holdsReservation(note)) return
         renameSync(part, to)
         syncParentDir(dirname(to))
-      } else if (identityAt(to) !== before) return
+      } else if (stamp() !== before) return
       rmSync(note.from, { force: true })
     } catch (err) {
       logger.warn('soulseek source removal failed:', err?.message || err)

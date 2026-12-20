@@ -244,10 +244,11 @@ function writableDir(dir) {
 // Whether `full` is still the file a ledger `row` recorded: a plain file of its size, mtime and sha256, in a folder
 // that a link does not redirect out of `root`.
 async function isRecordedFile(full, row, root) {
-  const st = lstatSync(full)
+  // The folder first: a missing file behind a redirected folder must not count as gone.
   const real = realpathSync(dirname(full))
   const realRoot = realpathSync(root)
   if (real !== realRoot && !real.startsWith(realRoot + sep)) return false
+  const st = lstatSync(full)
   if (!st.isFile() || st.size !== row.size || Math.trunc(st.mtimeMs) !== row.mtimeMs) return false
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(full)) hash.update(chunk)

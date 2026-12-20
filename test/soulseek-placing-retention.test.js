@@ -1671,21 +1671,34 @@ test('a restart never removes the download for a file that replaced its copy whi
     },
     () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
   )
-  // While the restart reads the copy, another program replaces it.
-  let replaced = false
+  // Another program edits the copy in place once the restart has read it, or, without a read, when the restart looks
+  // for the download.
+  let edited = false
+  let read = null
+  const edit = () => {
+    edited = true
+    // Same size, same file, a later mtime: only the time tells the edit apart.
+    writeFileSync(to, track(2))
+    const later = new Date(Date.now() + 5000)
+    fs.utimesSync(to, later, later)
+  }
   await withFs(
     {
       openSync:
         (open) =>
         (path, ...rest) => {
           const fd = open(path, ...rest)
-          if (!replaced && path === to) {
-            replaced = true
-            rmSync(to)
-            writeFileSync(to, track(2))
-          }
+          if (!edited && path === to) read = fd
           return fd
-        }
+        },
+      closeSync: (close) => (fd) => {
+        close(fd)
+        if (!edited && fd === read) edit()
+      },
+      existsSync: (exists) => (path) => {
+        if (!edited && path === from) edit()
+        return exists(path)
+      }
     },
     () => plugin(storage).stop()
   )

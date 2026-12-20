@@ -128,6 +128,7 @@ test(
     const album = join(staging, 'Album')
     mkdirSync(album, { recursive: true })
     writeFileSync(join(album, 'moved.mp4'), randomBytes(SIZE))
+    writeFileSync(join(album, 'missing.mp4'), randomBytes(SIZE))
     const node = await createNode({ storage, bootstrap: [] })
     const mirror = await createMirrorHost({ node, storage, acquirer: null, pollIntervalMs: 0 })
     t.after(async () => {
@@ -135,16 +136,25 @@ test(
       await node.close()
       rmSync(storage, { recursive: true, force: true })
     })
-    const moved = (await node.search()).find((e) => e.title === 'moved')
-    assert.ok(moved, 'startup imports the staged file')
+    const entries = await node.search()
+    const moved = entries.find((e) => e.title === 'moved')
+    const missing = entries.find((e) => e.title === 'missing')
+    assert.ok(moved && missing, 'startup imports the staged files')
 
     // The album folder moves out of staging, and a link takes its place.
     const outside = join(storage, 'elsewhere')
     renameSync(album, outside)
     symlinkSync(outside, album)
+    // One file is gone from the moved folder; its sidecar is still there.
+    rmSync(join(outside, 'missing.mp4'))
+    writeFileSync(join(outside, 'missing.mp4.json'), '{}')
 
-    const fate = await mirror.forgetImported([{ id: moved.id, sha256: moved.sha256 }])
+    const fate = await mirror.forgetImported(
+      [moved, missing].map(({ id, sha256 }) => ({ id, sha256 }))
+    )
     assert.equal(fate.get(`${moved.id}/${moved.sha256}`), 'kept')
+    assert.equal(fate.get(`${missing.id}/${missing.sha256}`), 'kept')
+    assert.ok(existsSync(join(outside, 'missing.mp4.json')), 'the sidecar outside staging survives')
     assert.ok(existsSync(join(outside, 'moved.mp4')), 'the file outside staging survives')
   }
 )

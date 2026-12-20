@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -1026,6 +1027,8 @@ data class ActiveExternalPlayback(
     val discoverStoryboard: VideoStoryboard? = null,
     /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
     val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
+    /** The watch result that opened a Discover video. The save state of that video decides [saved]. */
+    val discoverWatch: DiscoverWatchResult? = null,
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -6007,14 +6010,15 @@ class AppModel(private val app: Application) {
                 externalSaves.value = externalSaves.value.library(ids)
             }
         }
-        // While the page of the playing video is open, the player shows the save state of that page: Save turns off
-        // while the page saves the video, and comes back when the save fails or its item leaves the library.
+        // The player of a Discover video shows the save state of its video by the rule of the video page, also after
+        // the page moved on to another video: Save turns off while a save of the video runs, and comes back when the
+        // save fails or the item leaves the library. Download progress alone does not change that state.
         scope.launch {
-            val pages = combine(_externalVideoWatch, externalSaves, acquireJobs, entries) { page, _, _, _ -> page }
-            pages.collect { page ->
-                val active = activeExternalPlayback.value?.takeIf { it.isDiscoverVideo } ?: return@collect
-                if (page == null || page.webpageUrl != active.discoverUrl) return@collect
-                val saved = externalVideoSaveStarted(page)
+            val activeAcquireIds = acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
+            combine(externalSaves, activeAcquireIds.distinctUntilChanged(), entries) { _, _, _ -> }.collect {
+                val active = activeExternalPlayback.value ?: return@collect
+                val watch = active.discoverWatch ?: return@collect
+                val saved = externalVideoSaveStarted(watch)
                 if (active.saved != saved) activeExternalPlayback.value = active.copy(saved = saved)
             }
         }
@@ -9296,14 +9300,15 @@ class AppModel(private val app: Application) {
             discoverCaptions = watch.subtitles.mapNotNull { track ->
                 resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) }
             },
+            discoverWatch = watch,
         )
         return selectedEntry to session
     }
 
     /**
      * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
-     * from this state, so playing the video again while its save runs keeps the Save button off.
-     * While the page is open, the player follows this state (see the collector in init).
+     * from this state and follows it (see the collector in init): its Save button stays off while a save of the
+     * video runs, also in a player that plays the video again, and comes back when the save fails.
      */
     private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
         val libraryIds = entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
@@ -11407,17 +11412,15 @@ class AppModel(private val app: Application) {
                         audio = false,
                     )
                     acquireRes.onSuccess { job ->
-                        // The open page of this video follows the save by its job, as after its own Save video
-                        // button: it shows In library only when the job is done.
-                        _externalVideoWatch.value?.takeIf { it.webpageUrl == active.discoverUrl }?.let { page ->
-                            val key = externalSaveKey(page.id.ifBlank { page.webpageUrl.trim() }, audioOnly = false)
+                        // The page and the player of this video follow the save by its job, as after Save video
+                        // on the page: the page shows In library only when the job is done, and the player offers
+                        // Save again when the job fails.
+                        active.discoverWatch?.let { watch ->
+                            val key = externalSaveKey(watch.id.ifBlank { watch.webpageUrl.trim() }, audioOnly = false)
                             externalSaves.value = externalSaves.value.requested(key)
                                 .submitted(key, job, after = jobLists.next)
                         }
                         recordSubmittedJob(job)
-                        if (activeExternalPlayback.value?.discoverUrl == active.discoverUrl) {
-                            activeExternalPlayback.value = active.copy(saved = true)
-                        }
                         notice.value = "Saving \"${active.title}\" to PearTube…"
                     }.onFailure { err ->
                         notice.value = err.message ?: "Could not save video."

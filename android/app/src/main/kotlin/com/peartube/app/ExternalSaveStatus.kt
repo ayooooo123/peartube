@@ -52,7 +52,7 @@ data class ExternalSaveJob(
 data class ExternalSaved(val acquireId: String, val listed: Boolean = false)
 
 /**
- * Saves that started on an external video page, or in the player of its video while the page is open.
+ * Saves of external videos that started on the video page or in the player of the video.
  * [jobs] maps a save key to its running save. A key moves to [saved] when its job is done. The library can
  * lag behind a finished job, so a save counts as saved until the library shows its item ([library]).
  * After that it follows the library, so the Save button comes back when the item leaves it: removed here,

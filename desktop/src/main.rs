@@ -23,6 +23,7 @@ mod qr;
 mod settings_screen;
 mod sleeves;
 mod theme;
+mod ui_trace;
 mod video;
 mod watch;
 

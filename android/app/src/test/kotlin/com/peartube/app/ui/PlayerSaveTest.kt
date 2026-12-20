@@ -130,7 +130,10 @@ class PlayerSaveTest {
         rule.waitForIdle()
 
         model.saveActiveExternalStream()
-        rule.waitUntil(5_000) { !model.externalSaveBusy.value }
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            !model.externalSaveBusy.value
+        }
         assertTrue("the relay took the save", saveTaken)
         assertEquals("while the job downloads", 0, count(hasText("In library")))
         assertEquals("while the job downloads", 1, count(hasText("Saving…")))

@@ -2548,12 +2548,16 @@ class TvModel(
     private val jobLists = JobListOrder()
 
     init {
-        // A finished external save follows the library once the library shows its item.
+        // A finished external save follows the library once the library shows its item. An audio copy of a video can
+        // have the acquire id of the video, so a video save waits for a library item without music tags.
         scope.launch {
             combine(_entries, _externalSaves) { list, saves -> list.takeIf { saves.unlisted } }.collect { list ->
                 if (list == null) return@collect
                 val ids = list.mapTo(HashSet(list.size)) { it.id.lowercase(Locale.ROOT) }
-                _externalSaves.value = _externalSaves.value.library(ids)
+                val videoIds = list.mapNotNullTo(HashSet(list.size)) { entry ->
+                    entry.id.lowercase(Locale.ROOT).takeIf { entry.music == null }
+                }
+                _externalSaves.value = _externalSaves.value.library(ids, videoIds)
             }
         }
     }

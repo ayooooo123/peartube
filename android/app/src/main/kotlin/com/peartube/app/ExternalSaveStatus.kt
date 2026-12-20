@@ -10,7 +10,9 @@ data class ExternalSaveStatus(val video: ExternalSaveState, val audio: ExternalS
 
 /** The key for one save of the page [pageId] (watch id or page URL), as video or as audio. */
 fun externalSaveKey(pageId: String, audioOnly: Boolean): String =
-    (if (audioOnly) "audio|" else "video|") + pageId.trim().lowercase(Locale.ROOT)
+    (if (audioOnly) "audio|" else VIDEO_SAVE_KEY) + pageId.trim().lowercase(Locale.ROOT)
+
+private const val VIDEO_SAVE_KEY = "video|"
 
 /**
  * Numbers the requests for the job list in the order they start. An answer older than one already applied
@@ -102,9 +104,15 @@ data class ExternalSaves(
     /** True when the library has shown a finished save of [key], also before a later new save of it. */
     fun listed(key: String): Boolean = key in listedKeys
 
-    /** Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. */
-    fun library(libraryIds: Set<String>): ExternalSaves {
-        val shown = saved.filterValues { !it.listed && it.acquireId in libraryIds }.keys
+    /**
+     * Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. A video save counts
+     * only [videoIds], the ids of video items: an audio copy of a video can have the acquire id of the video.
+     */
+    @JvmOverloads
+    fun library(libraryIds: Set<String>, videoIds: Set<String> = libraryIds): ExternalSaves {
+        val shown = saved.filter { (key, done) ->
+            !done.listed && done.acquireId in (if (key.startsWith(VIDEO_SAVE_KEY)) videoIds else libraryIds)
+        }.keys
         if (shown.isEmpty()) return this
         return copy(
             saved = saved.mapValues { (key, done) -> if (key in shown) done.copy(listed = true) else done },

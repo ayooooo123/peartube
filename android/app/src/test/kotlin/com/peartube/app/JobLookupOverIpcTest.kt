@@ -113,6 +113,38 @@ class JobLookupOverIpcTest {
         }
     }
 
+    /**
+     * The engine fails the lookup with an error that only looks like the one for a job that it lacks: the lookup fails
+     * without a status. Only the exact error of the engines shows that the engine holds no such job.
+     */
+    @Test fun aLookupThatFailsWithAnotherNotFoundErrorHasNoStatus() {
+        for (message in listOf("Job not found.", "job not found", "Peer not found")) {
+            val engine = Engine { _, _ -> Answer.Error(message) }
+            withEngine(engine) { api ->
+                val failure = api.requestJson("GET", "/v1/jobs/j1").exceptionOrNull()
+                val calls = engine.calls.toList()
+                assertEquals("the calls that reached the engine, for \"$message\"", listOf(LOOKUP_OF_J1), calls)
+                assertTrue("the lookup fails, for \"$message\": $failure", failure is LoopbackApiException)
+                val status = (failure as LoopbackApiException).statusCode
+                assertNull("the status of the failed lookup, for \"$message\"", status)
+            }
+        }
+    }
+
+    /**
+     * The engine answers "Job not found" to a call that is not a lookup: the dismissal of job j1 (DELETE /v1/jobs/{id},
+     * the HRPC call jobs.delete) fails without a status. Only the answer to a lookup shows that the engine holds no
+     * such job.
+     */
+    @Test fun aDismissalThatTheEngineAnswersWithJobNotFoundHasNoStatus() {
+        val engine = Engine { _, _ -> Answer.Error("Job not found") }
+        withEngine(engine) { api ->
+            val result = api.requestJson("DELETE", "/v1/jobs/j1")
+            assertEquals("the calls that reached the engine", listOf(DISMISSAL_OF_J1), engine.calls.toList())
+            assertNoStatus(result)
+        }
+    }
+
     /** The engine does not answer: the lookup fails at its timeout, without a status. */
     @Test fun aLookupThatTheEngineDoesNotAnswerFailsAtItsTimeout() {
         val engine = Engine { _, _ -> Answer.Never }
@@ -158,6 +190,7 @@ class JobLookupOverIpcTest {
 
     private companion object {
         const val LOOKUP_OF_J1 = "jobs.get {\"id\":\"j1\"}"
+        const val DISMISSAL_OF_J1 = "jobs.delete {\"id\":\"j1\"}"
 
         /** The bare-rpc response to request [id] with [data]. */
         fun jobFrame(id: Long, data: ByteArray): ByteArray {

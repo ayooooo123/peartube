@@ -56,12 +56,36 @@ async function engine(t, onDone) {
 const listed = (acq, jobId) => acq.list().find((job) => job.jobId === jobId)?.status
 
 test('a save shows done only after its item is in the library', { timeout: 120_000 }, async (t) => {
-  // The first moment that a job list can show the job done. A library search that starts here must find the item.
+  // A library search that starts when the job turns done must find the item.
   let atDone = null
-  const { acq, url } = await engine(t, (node, job) => {
+  const { acq, node, url } = await engine(t, (node, job) => {
     atDone = { job, entries: node.search() }
   })
+  // The library write of the saved file waits until the test releases it. Until then the job list must not show the
+  // job done: the TV reads that list, and a library search that it starts after a done job must find the item.
+  let release
+  const held = new Promise((resolve) => {
+    release = resolve
+  })
+  let writing = false
+  const append = node.append
+  node.append = async function (op, ...rest) {
+    if (op?.sha256 === SHA256) {
+      writing = true
+      await held
+    }
+    return append.call(this, op, ...rest)
+  }
   const added = acq.add({ id: 'imdb:tt9900201', title: 'Done Order', source: { url } })
+  await until(() => writing, 60_000, 'the library write of the saved file')
+  // A job that shows done before its item is in the library shows it within this time.
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.notEqual(
+    listed(acq, added.jobId),
+    'done',
+    'the job list shows the save done while its library write waits'
+  )
+  release()
   await until(() => atDone, 60_000, 'the save to end')
 
   assert.equal(atDone.job.jobId, added.jobId)

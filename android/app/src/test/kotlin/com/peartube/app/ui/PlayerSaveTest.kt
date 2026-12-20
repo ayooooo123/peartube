@@ -37,6 +37,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** The save state of an external video on its page and in its player. */
@@ -69,11 +71,17 @@ class PlayerSaveTest {
     private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     @Volatile private var saveTaken = false
     @Volatile private var jobStatus = "downloading"
+    // The relay holds a request for a watch result until the test opens this gate, then answers that it has none.
+    private val watchAsked = CountDownLatch(1)
+    private val watchGate = CountDownLatch(1)
     private val relayThread = thread(isDaemon = true) {
         while (true) {
             val client = try { relay.accept() } catch (_: SocketException) { break }
-            // A client that hangs up early ends only its own request.
-            try { client.use { answer(it) } } catch (_: IOException) { continue }
+            // Each request has its own thread, so a held request does not delay the others. A client that hangs up
+            // early ends only its own request.
+            thread(isDaemon = true) {
+                try { client.use { answer(it) } } catch (_: IOException) { return@thread }
+            }
         }
     }
 
@@ -87,8 +95,13 @@ class PlayerSaveTest {
         }
         val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
         repeat(length) { input.read() }
+        val request = head.toString().substringBefore(" HTTP/")
+        if (request == "POST /v1/discover/watch") {
+            watchAsked.countDown()
+            watchGate.await(5, TimeUnit.SECONDS)
+        }
         val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
-        val reply = when (head.toString().substringBefore(" HTTP/")) {
+        val reply = when (request) {
             "POST /v1/acquire" -> job.also { saveTaken = true }
             "GET /v1/jobs" -> JSONObject().put("jobs", if (saveTaken) JSONArray().put(job) else JSONArray())
             else -> null
@@ -251,5 +264,33 @@ class PlayerSaveTest {
         assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
         failTheJob()
         assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
+    }
+
+    // Save video on the page, then Watch. Playback recovery asks the relay for the watch result again, and the
+    // download fails while that request runs. The request fails too, so recovery reopens the player with the session
+    // from before the download failed. The player must still offer Save again.
+    @Test fun playbackRecoveryAfterAFailedSaveOffersSaveAgain() {
+        openPage()
+        saveFromThePage()
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
+
+        val video = checkNotNull(model.activeVideo.value)
+        model.recoverActiveVideo(
+            entry = video.entry, playbackId = video.playbackId, errorText = "Connection reset",
+            resumePositionMs = 0L, manualRetry = true,
+        )
+        assertTrue("recovery asked for the watch result", watchAsked.await(5, TimeUnit.SECONDS))
+        failTheJob()
+        assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
+
+        watchGate.countDown()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            model.activeVideo.value?.playbackId != video.playbackId
+        }
+        rule.waitForIdle()
+        assertEquals("after recovery reopened the player", false, model.activeExternalPlayback.value?.saved)
     }
 }

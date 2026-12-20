@@ -1320,18 +1320,8 @@ export function createSoulseekPlugin({
   // folder holds the note and either no part copy or a second link to the same file, and a file of the copy's
   // size is at the noted name. No note, or one that a stop cut: the copy did not land. A lookup that fails other than
   // by a missing path (`found`) throws, and is never a copy that did not land: the note stays.
-  function landedNote(record) {
-    const owner = found(() => readFileSync(join(record.dir, PART_OWNER), 'utf8'))
-    if (owner !== record.token) return null
-    const text = found(() => readFileSync(join(record.dir, PART_INTO), 'utf8'))
-    if (text === null) return null
-    let note
-    try {
-      note = JSON.parse(text)
-    } catch {
-      return null
-    }
-    if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
+  function landedNote(record, note = moveNote(record)) {
+    if (!note) return null
     const part = join(record.dir, PART_FILE)
     const stat = found(() => lstatSync(note.to))
     if (isThere(part)) {
@@ -1343,6 +1333,21 @@ export function createSoulseekPlugin({
     return stat?.isFile() && stat.size === note.size ? note : null
   }
 
+  // The note of a move in the placement's temp folder `record`, or null.
+  function moveNote(record) {
+    const owner = found(() => readFileSync(join(record.dir, PART_OWNER), 'utf8'))
+    if (owner !== record.token) return null
+    const text = found(() => readFileSync(join(record.dir, PART_INTO), 'utf8'))
+    if (text === null) return null
+    let note
+    try {
+      note = JSON.parse(text)
+    } catch {
+      return null
+    }
+    return typeof note?.from === 'string' && typeof note.to === 'string' ? note : null
+  }
+
   // A move across file systems (`moveIntoPlace`) that stopped after the rename of its copy, or whose source did not
   // go, left both files. When the temp folder holds the note of a copy that landed (`landedNote`) in the import folder
   // `root`, the source in the download folder `workDir` goes, then the steps that follow a move: the sidecar and the
@@ -1351,9 +1356,11 @@ export function createSoulseekPlugin({
   // the placement waits.
   function landStoppedMove(record, placing, workDir, root) {
     if (!Array.isArray(placing) || !partDirIn(record, root)) return
-    let note
+    let note, landed, published
     try {
-      note = landedNote(record)
+      note = moveNote(record)
+      landed = landedNote(record, note)
+      published = !!note && !isThere(join(record.dir, PART_FILE))
     } catch (err) {
       logger.warn('soulseek finding a stopped move failed:', err?.message || err)
       return
@@ -1366,6 +1373,12 @@ export function createSoulseekPlugin({
         resolve(workDir, p.from) === note?.from
     )
     if (!p || !to.startsWith(resolve(root) + sep)) return
+    // A published copy that is no longer whole at the name is not this download: the plan forgets its identity, and
+    // the note goes with the temp folder (`removePartDir`).
+    if (!landed) {
+      if (published) delete p.identity
+      return
+    }
     try {
       // Old notes need the original download as proof. Keep both paths and the note on mismatch.
       const source = found(() => copyDigest(note.from))

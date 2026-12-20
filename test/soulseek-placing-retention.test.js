@@ -1765,38 +1765,44 @@ test('a part copy that does not go after its link keeps the note, and the restar
 })
 
 test('a restart never lists a copy that was edited in place after its list write failed', async (t) => {
-  const { storage, root, dir, name, from, to, listed } = stoppedCopyFixture(t, 'pt-copy-edited-')
-  // The move stops after it published the copy, before the download went.
-  await withFs(
-    {
-      rmSync:
-        (remove) =>
-        (path, ...args) => {
-          if (path === from) throw new Error('stop after publish')
-          remove(path, ...args)
+  // Another program edits the copy in place: the same file, other bytes of the same length or another length.
+  for (const theirs of [track(2), Buffer.concat([track(2), Buffer.from('tags')])]) {
+    const { storage, root, dir, name, from, to, listed } = stoppedCopyFixture(t, 'pt-copy-edited-')
+    // The move stops after it published the copy, before the download went.
+    await withFs(
+      {
+        rmSync:
+          (remove) =>
+          (path, ...args) => {
+            if (path === from) throw new Error('stop after publish')
+            remove(path, ...args)
+          }
+      },
+      () =>
+        assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
+    )
+    // The restart takes the copy as the download, and the disk is full for the list.
+    const list = join(root, MIRRORED_LIST)
+    await withFs(
+      {
+        renameSync: (rename) => (src, dst) => {
+          if (dst === list)
+            throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+          return rename(src, dst)
         }
-    },
-    () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
-  )
-  // The restart takes the copy as the download, and the disk is full for the list.
-  const list = join(root, MIRRORED_LIST)
-  await withFs(
-    {
-      renameSync: (rename) => (src, dst) => {
-        if (dst === list)
-          throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-        return rename(src, dst)
-      }
-    },
-    () => plugin(storage).stop()
-  )
-  assert.equal(existsSync(from), false, 'the copy is the download')
-  assert.ok(existsSync(join(dir, 'into')), 'the note waits for the list')
-  // Another program edits the copy in place: the same file, other bytes.
-  writeFileSync(to, track(2))
-  await plugin(storage).stop()
-  assert.equal(shaAt(to), sha(track(2)), 'the other bytes stay')
-  assert.equal(listed().includes(name), false, 'the edited file is not listed as the download')
+      },
+      () => plugin(storage).stop()
+    )
+    assert.equal(existsSync(from), false, 'the copy is the download')
+    assert.ok(existsSync(join(dir, 'into')), 'the note waits for the list')
+    writeFileSync(to, theirs)
+    // Neither the restart that finds the edit nor the next one lists it.
+    for (let start = 0; start < 2; start++) {
+      await plugin(storage).stop()
+      assert.equal(shaAt(to), sha(theirs), 'the other bytes stay')
+      assert.equal(listed().includes(name), false, 'the edited file is not listed as the download')
+    }
+  }
 })
 
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned

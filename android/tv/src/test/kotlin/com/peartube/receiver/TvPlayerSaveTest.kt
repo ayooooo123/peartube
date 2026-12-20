@@ -71,8 +71,9 @@ class TvPlayerSaveTest {
     // lists, list-1, list-2 and so on, so the test sees which list the TV read (readJobs).
     // Asked for one job (GET /v1/jobs/{id}), the relay answers with that job as the engine holds it: from engineJobs,
     // or from the jobs that its job lists show while engineJobs is null. It answers 404 when it holds no such job, as
-    // the engines do; lookups counts these requests. A test can hold save requests and these answers (holdSaves,
-    // holdAnswers). With saveFails, the relay takes a save and then answers it with an error.
+    // the engines do; lookups counts these requests. With lookupFails, it answers these requests with an error, as
+    // when the engine does not answer them. A test can hold save requests and these answers (holdSaves, holdAnswers).
+    // With saveFails, the relay takes a save and then answers it with an error.
     private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     private val saves = AtomicInteger()
     @Volatile private var jobStatus = "downloading"
@@ -83,6 +84,7 @@ class TvPlayerSaveTest {
     @Volatile private var saveFails = false
     @Volatile private var saveGate: CountDownLatch? = null
     @Volatile private var answerGate: CountDownLatch? = null
+    @Volatile private var lookupFails = false
     private val lists = AtomicInteger()
     private val lookups = AtomicInteger()
     // True once the relay has shown job j1 as done, in the job list or in its answer to a save.
@@ -125,6 +127,9 @@ class TvPlayerSaveTest {
                 val held = oneJob(request.removePrefix("GET /v1/jobs/"), j1)
                 lookups.incrementAndGet()
                 answerGate?.await(10, TimeUnit.SECONDS)
+                if (lookupFails) {
+                    return respond(client, "503 Service Unavailable", JSONObject().put("error", "no answer"))
+                }
                 held ?: return respond(client, "404 Not Found", JSONObject().put("error", "not found"))
             }
             else -> null
@@ -282,6 +287,13 @@ class TvPlayerSaveTest {
     // True when the TV has applied job list number [number] or a newer one.
     private fun listApplied(number: Int): Boolean =
         model.acquireJobs.value.any { (it.jobId.removePrefix("list-").toIntOrNull() ?: 0) >= number }
+
+    // Lets [ms] milliseconds pass on the TV, and returns when the TV has applied the job list of its next poll.
+    private fun pollAfter(ms: Long) {
+        val next = lists.get() + 1
+        shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS)
+        waitFor("the TV polled the job list") { listApplied(next) }
+    }
 
     // The library screen loads the library list; the list holds libraryBefore.
     private fun showTheLibrary() {
@@ -767,6 +779,66 @@ class TvPlayerSaveTest {
             assertTrue("after the late answer", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while j1 runs", 1, saves.get())
+        }
+    }
+
+    // The engine holds job j1 running, but its job lists do not show j1. While the TV waits for the answer of the
+    // engine about j1, more job lists without j1 arrive: the TV applies each one at once and does not ask for j1 again.
+    // Then the engine answers that it holds j1: the page goes on showing Saving…, and a tap starts no second save.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageAsksForAJobOnceWhileTheEngineHasNotAnsweredForIt() {
+        jobs = emptyList()
+        engineJobs = listOf(job("j1", "downloading"))
+        val answer = holdAnswers()
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            model.refreshAcquireJobs()
+            waitFor("the TV asked the engine for j1") { lookups.get() >= 1 }
+            repeat(3) { readJobs("a job list without j1 while the TV waits for the answer about j1") }
+            assertEquals("lookups of j1 while one runs", 1, lookups.get())
+
+            answer.countDown()
+            assertTrue("after the answer", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while j1 runs", 1, saves.get())
+        }
+    }
+
+    // The engine finished save j1 and the user dismissed its job before the TV read a job list, but the engine does
+    // not answer when the TV asks for j1. The page goes on showing Saving…, a tap starts no second save, and while the
+    // TV polls the job list every 2 s, it waits longer before each next lookup of j1. Then the engine answers again:
+    // it holds no job j1, so the next lookup ends the save, and the page shows the video in the library.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageAsksLessOftenForAJobThatTheEngineDoesNotAnswerFor() {
+        jobs = emptyList()
+        lookupFails = true
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            readJobs("a job list without j1")
+            assertTrue("after a lookup that failed", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while the engine does not answer for j1", 1, saves.get())
+
+            // The numbers of the job lists that the TV read with a lookup of j1.
+            val askedAt = mutableListOf<Int>()
+            repeat(30) {
+                val asked = lookups.get()
+                pollAfter(2_000)
+                if (lookups.get() > asked) askedAt += lists.get()
+            }
+            val gaps = askedAt.zipWithNext { a, b -> b - a }
+            assertTrue(
+                "the TV waits longer before each lookup of j1; it asked with the job lists $askedAt",
+                gaps.size >= 3 && gaps.zipWithNext().all { (a, b) -> b > a },
+            )
+
+            lookupFails = false
+            libraryBefore = listOf(videoItem)
+            val asked = lookups.get()
+            repeat(30) { if (lookups.get() == asked) pollAfter(2_000) }
+            waitFor("the page shows the video in the library") { pageShows("In PearTube Library") }
         }
     }
 }

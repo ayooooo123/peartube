@@ -2,6 +2,9 @@
 // (TvSaves). Two facts of the engine make that sound: a save shows done only after its item is in the library, so such
 // a search finds the item; and a done save stays done after the user removes its item, so a done job alone does not
 // show that the item is in the library.
+// When no job list shows the job of a save, the TV asks the engine for that job (jobs.get). Over IPC, the TV takes only
+// the exact error 'Job not found' to mean that the engine holds no such job (hrpcFailureStatus in PearTubeIpc.kt), so
+// the engine must answer that way for a job that the user dismissed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -12,6 +15,7 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
+import { createPeerCommands } from '../src/peer-commands.js'
 
 // The source is a loopback HTTP server: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
@@ -110,4 +114,18 @@ test('a done save stays done after its item is removed', { timeout: 120_000 }, a
     'the library no longer lists the item'
   )
   assert.equal(listed(acq, added.jobId), 'done', 'the job list still shows the save done')
+})
+
+test('a lookup of a dismissed job fails with Job not found', { timeout: 120_000 }, async (t) => {
+  const { acq, url } = await engine(t)
+  const commands = createPeerCommands(() => ({ acquirer: acq }))
+  const added = acq.add({ id: 'imdb:tt9900203', title: 'Done Then Dismissed', source: { url } })
+  await until(() => listed(acq, added.jobId) === 'done', 60_000, 'the save to end')
+  const held = await commands.dispatchControl('jobs.get', { id: added.jobId })
+  assert.equal(held?.status, 'done', 'the engine answers with the done job while it holds it')
+
+  acq.cancel(added.jobId)
+  await assert.rejects(commands.dispatchControl('jobs.get', { id: added.jobId }), {
+    message: 'Job not found'
+  })
 })

@@ -198,9 +198,11 @@ export function moveIntoPlace(from, to, partDir, link = linkSync) {
   }
   writeFileSync(into, JSON.stringify(note))
   // A direct copy would expose incomplete media to the scanner: the whole, synced copy is linked, or renamed.
+  // Only a failed link takes the fallback: a part that does not go after a link keeps its note for the restart.
+  let published = false
   try {
     linkSync(part, to)
-    rmSync(part)
+    published = true
   } catch (err) {
     // A volume without links (exFAT) takes a rename of the copy within the volume, over an empty file that holds the
     // name for it: a file that appears at the name keeps its bytes. The note says `reserved` once the empty file is
@@ -235,6 +237,7 @@ export function moveIntoPlace(from, to, partDir, link = linkSync) {
     }
     syncParentDir(dirname(to))
   }
+  if (published) rmSync(part)
   rmSync(from, { force: true })
 }
 
@@ -1376,7 +1379,10 @@ export function createSoulseekPlugin({
       }
       // The file at the name is not this copy: the note goes, so the temp folder can go and the download takes a free
       // name. The download stays.
-      const notOurs = () => rmSync(join(record.dir, PART_INTO))
+      const notOurs = () => {
+        delete p.identity
+        rmSync(join(record.dir, PART_INTO))
+      }
       const before = held ? null : stamp()
       if (!expected || (source && source !== expected)) return
       if (copyDigest(held ? part : to) !== expected) return held ? undefined : notOurs()

@@ -1717,6 +1717,88 @@ test('a restart never removes the download for a file that replaced its copy whi
   assert.equal(existsSync(dir), false, 'the temp folder goes')
 })
 
+// A stopped copy in its own temp folder, with the job that saved it: the restart finds it there.
+function stoppedCopyFixture(t, prefix) {
+  const storage = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  const dir = join(root, '.slsk-part-Ab1234')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'owner'), 'token')
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }],
+    partDir: { dir, token: 'token' }
+  })
+  writeJobs(storage, [job.entry])
+  const listed = () => {
+    const list = join(root, MIRRORED_LIST)
+    return existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
+  }
+  return { storage, root, dir, name, from: join(job.workDir, name), to: join(root, name), listed }
+}
+
+test('a part copy that does not go after its link keeps the note, and the restart lists the copy once', async (t) => {
+  const { storage, root, dir, name, from, to, listed } = stoppedCopyFixture(
+    t,
+    'pt-copy-part-stays-'
+  )
+  await withFs(
+    {
+      rmSync:
+        (remove) =>
+        (path, ...args) => {
+          if (path === join(dir, 'part'))
+            throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+          remove(path, ...args)
+        }
+    },
+    () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), { code: 'EPERM' })
+  )
+  assert.ok(existsSync(join(dir, 'into')), 'the note stays')
+  await plugin(storage).stop()
+  assert.equal(shaAt(to), sha(track(1)), 'the linked copy is the download')
+  assert.equal(existsSync(join(root, '01 - One (2).flac')), false, 'once')
+  assert.ok(listed().includes(name), 'the restart lists the copy')
+})
+
+test('a restart never lists a copy that was edited in place after its list write failed', async (t) => {
+  const { storage, root, dir, name, from, to, listed } = stoppedCopyFixture(t, 'pt-copy-edited-')
+  // The move stops after it published the copy, before the download went.
+  await withFs(
+    {
+      rmSync:
+        (remove) =>
+        (path, ...args) => {
+          if (path === from) throw new Error('stop after publish')
+          remove(path, ...args)
+        }
+    },
+    () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
+  )
+  // The restart takes the copy as the download, and the disk is full for the list.
+  const list = join(root, MIRRORED_LIST)
+  await withFs(
+    {
+      renameSync: (rename) => (src, dst) => {
+        if (dst === list)
+          throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+        return rename(src, dst)
+      }
+    },
+    () => plugin(storage).stop()
+  )
+  assert.equal(existsSync(from), false, 'the copy is the download')
+  assert.ok(existsSync(join(dir, 'into')), 'the note waits for the list')
+  // Another program edits the copy in place: the same file, other bytes.
+  writeFileSync(to, track(2))
+  await plugin(storage).stop()
+  assert.equal(shaAt(to), sha(track(2)), 'the other bytes stay')
+  assert.equal(listed().includes(name), false, 'the edited file is not listed as the download')
+})
+
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned
 // name is a new file that the saved plan does not know. Its note stays until the file is on the list of mirrored files,
 // so the restart lists it, and removal can delete it.

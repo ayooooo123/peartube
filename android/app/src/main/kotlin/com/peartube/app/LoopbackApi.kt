@@ -3,6 +3,7 @@ package com.peartube.app
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.formatBytes
+import com.peartube.shared.hrpcFailureStatus
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1855,10 +1856,10 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
-        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list", "meta.segments")
+        private val HRPC_BOUNDED_METHODS = setOf("meta.search", "meta.list", "meta.segments", "jobs.get")
 
         internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
-            hrpcMethod in HRPC_BOUNDED_META_METHODS
+            hrpcMethod in HRPC_BOUNDED_METHODS
 
         internal fun buildAcquirePayload(
             id: String,
@@ -1911,8 +1912,9 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     ).mapCatching { json -> AcquireJob.listFrom(json) }
 
     /**
-     * The job [jobId] as the engine holds it, or null when the engine holds no such job (404). The engine holds a job
-     * from before it answers the save request until the user dismisses the job.
+     * The job [jobId] as the engine holds it, or null when the engine holds no such job: 404 over HTTP, and the error
+     * "Job not found" over IPC. The engine holds a job from before it answers the save request until the user dismisses
+     * the job. Any other failure, such as no answer within 10 s, does not show whether the engine holds the job.
      */
     suspend fun getJob(jobId: String): Result<AcquireJob?> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -2679,7 +2681,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     throw e
                 } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-                    Result.failure(LoopbackApiException(msg))
+                    Result.failure(LoopbackApiException(msg, hrpcFailureStatus(mapped.first, e)))
                 }
             }
         }

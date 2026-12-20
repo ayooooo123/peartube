@@ -95,7 +95,7 @@ data class TvSaves(
 
     /**
      * The jobs that saves follow and that [list], the job list of request number [snapshot], does not show. The caller
-     * asks the engine for each of them and gives the answers to [jobs] with [list].
+     * asks the engine for them, at the pace that [JobLookups] sets, and gives the answers to [jobs] with [list].
      */
     fun unlisted(list: List<AcquireJob>, snapshot: Long): List<String> {
         if (running.isEmpty()) return emptyList()

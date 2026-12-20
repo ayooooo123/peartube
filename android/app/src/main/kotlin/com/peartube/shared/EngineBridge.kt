@@ -14,7 +14,8 @@ import org.json.JSONTokener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class WorkerException(message: String) : Exception(message)
+/** A failed engine call. Its [cause] is the error that the engine sent ([BareRpcRemoteException]), when it sent one. */
+class WorkerException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /** The engine is gone: the transport has nothing to send to. */
 class EngineClosedException(cause: Throwable? = null) : Exception(cause)
@@ -156,7 +157,7 @@ class EngineBridge(
             )
             ControlRes.decode(replyBytes).resultJson
         } catch (e: BareRpcRemoteException) {
-            throw WorkerException(e.message)
+            throw WorkerException(e.message, e)
         }
     }
 

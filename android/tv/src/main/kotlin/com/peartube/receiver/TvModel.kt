@@ -5,6 +5,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
 import com.peartube.app.AccountState
@@ -2550,6 +2551,7 @@ class TvModel(
     val saves: StateFlow<TvSaves> = _saves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
+    private val jobLookups = JobLookups { SystemClock.elapsedRealtime() }
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -3179,8 +3181,9 @@ class TvModel(
     private suspend fun loadAcquireJobs() {
         val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { jobs ->
-            // A list that does not show a job that a save follows ends nothing alone: the engine answers for the job
-            // first. The answers count only with their list, so a newer list that the TV applied meanwhile drops both.
+            // A list that does not show a job that a save follows ends nothing alone: only an answer of the engine
+            // for the job can (askForJobs). The answers count only with their list, so a newer list that the TV
+            // applied meanwhile drops both.
             val answers = askForJobs(_saves.value.unlisted(jobs, snapshot))
             if (!jobLists.accept(snapshot)) return@onSuccess
             updateSaves(_saves.value.jobs(jobs, snapshot, library.mark(), answers))
@@ -3190,13 +3193,22 @@ class TvModel(
     }
 
     /**
-     * The answer of the engine for each job of [jobIds]: the job, or null when the engine holds no such job. A request
-     * that fails gives no answer, so the next read of the job list asks again.
+     * The answer of the engine for each job of [jobIds] that [jobLookups] lets the TV ask for now: the job, or null
+     * when the engine holds no such job. The lookups run side by side, each within the timeout of its request. A
+     * lookup that fails gives no answer, so a later read of the job list asks again when [jobLookups] lets it.
      */
     private suspend fun askForJobs(jobIds: List<String>): Map<String, AcquireJob?> {
-        if (jobIds.isEmpty()) return emptyMap()
+        val due = jobLookups.start(jobIds)
+        if (due.isEmpty()) return emptyMap()
         val answers = HashMap<String, AcquireJob?>()
-        for (jobId in jobIds) loopbackApi.getJob(jobId).onSuccess { answers[jobId] = it }
+        coroutineScope {
+            for (jobId in due) {
+                launch {
+                    loopbackApi.getJob(jobId).onSuccess { answers[jobId] = it }
+                    jobLookups.ended(jobId)
+                }
+            }
+        }
         return answers
     }
 

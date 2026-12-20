@@ -11,9 +11,10 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
   const pendingNonces = new WeakMap()
   const servedConns = new WeakSet()
 
-  function attachReplicatedConn(conn) {
+  // Attaches `conn` to the account of `session`, the store its auth began with; a later session never takes it.
+  function attachReplicatedConn(conn, session) {
     const { accountStore, accountWakeup, accountBee } = getSession()
-    if (!accountStore || !accountWakeup || conn.destroyed) return
+    if (!session || accountStore !== session || !accountWakeup || conn.destroyed) return false
     if (!authPeers.has(conn)) {
       authPeers.add(conn)
       conn.once('close', () => {
@@ -33,6 +34,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       accountBee.update().catch(() => {})
     }
     notifyChange()
+    return true
   }
 
   function serveAuthOnConn(conn) {
@@ -48,7 +50,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
           if (!authKey || !accountStore || !conn.remotePublicKey)
             throw new Error('Account sync unavailable')
           const nonceB = randomBytes(32)
-          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB })
+          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB, accountStore })
           const mac = computeAccountAuthMac(authKey, {
             role: 'resp',
             initiatorPub: conn.remotePublicKey,
@@ -74,8 +76,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
             nonceB
           })
           if (!bufEqual(expected, mac)) return { ok: false }
-          attachReplicatedConn(conn)
-          return { ok: true }
+          return { ok: attachReplicatedConn(conn, saved.accountStore) }
         }
       }
     })
@@ -133,7 +134,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
         nonceB: res.nonce
       })
       const ack = await ctrl.call('confirm', { nonceA, nonceB: res.nonce, mac: macA }, 5_000)
-      if (ack?.ok) attachReplicatedConn(conn)
+      if (ack?.ok) attachReplicatedConn(conn, accountStore)
       // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
     } catch {
     } finally {

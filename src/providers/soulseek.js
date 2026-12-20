@@ -155,28 +155,32 @@ function setIdentity(p, identity) {
   else delete p.identity
 }
 
-// Moves `from` to `to`, and never replaces a file at `to`. When a rename cannot move it (another file system), it copies
+// Moves `from` to `to`, and never replaces a file at `to`. When a link cannot move it (another file system), it copies
 // into `partDir`, the placement's own temp folder on the side of `to`, and publishes without replacing a racing file.
 // The copy is on the disk before the source can go. Before publication, a
 // note in the temp folder (`PART_INTO`) names the source, `to` and the copy's size: a stop after publication leaves a
 // new file that the saved plan does not know, and the next placement finds by the note that the copy landed
 // (`landStoppedMove`). The note stays after the move: only `listPlaced` lets it go, once the file is on the list of
-// mirrored files. A temp folder that still holds a note takes no other move. `rename` is for tests.
-export function moveIntoPlace(from, to, partDir, rename = renameSync) {
+// mirrored files. A temp folder that still holds a note takes no other move. `link` is for tests.
+export function moveIntoPlace(from, to, partDir, link = linkSync) {
   const free = () => {
     if (isThere(to))
       throw Object.assign(new Error(`${basename(to)} is already in the folder`), { code: 'EEXIST' })
   }
   free()
+  // A link, unlike a rename, fails on a file that appears at `to` after the check.
+  let linked = true
   try {
-    rename(from, to)
-    return
+    link(from, to)
   } catch (err) {
+    if (err?.code === 'EEXIST') free()
+    linked = false
     logger.debug(
-      `soulseek rename of ${basename(from)} failed, copying it instead:`,
+      `soulseek link of ${basename(from)} failed, copying it instead:`,
       err?.message || err
     )
   }
+  if (linked) return rmSync(from, { force: true })
   const part = join(partDir, PART_FILE)
   const into = join(partDir, PART_INTO)
   if (isThere(into))
@@ -211,7 +215,10 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       rmSync(part, { force: true })
       free()
     }
-    writeFileSync(into, JSON.stringify({ ...note, reserved: true }))
+    writeFileSync(
+      into,
+      JSON.stringify({ ...note, reserved: true, reservedIdentity: fileIdentity(to) })
+    )
     syncFile(into)
     try {
       renameSync(part, to)
@@ -223,6 +230,16 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
     syncParentDir(dirname(to))
   }
   rmSync(from, { force: true })
+}
+
+// Whether the noted name is still the empty file that the move reserved (`moveIntoPlace`).
+function holdsReservation(note) {
+  const st = found(() => lstatSync(note.to))
+  return (
+    !!st?.isFile() &&
+    st.size === 0 &&
+    (!note.reservedIdentity || identityAt(note.to) === note.reservedIdentity)
+  )
 }
 
 // Puts the bytes of the file `path` on the disk.
@@ -1310,7 +1327,7 @@ export function createSoulseekPlugin({
     const stat = found(() => lstatSync(note.to))
     if (isThere(part)) {
       // A stop before the rename over the empty file that the move reserved (`moveIntoPlace`): the copy is the part.
-      if (note.reserved === true) return stat?.isFile() && stat.size === 0 ? note : null
+      if (note.reserved === true) return holdsReservation(note) ? note : null
       const identity = identityAt(part)
       if (!identity || identity !== identityAt(note.to)) return null
     }
@@ -1349,6 +1366,8 @@ export function createSoulseekPlugin({
       if (!expected || (source && source !== expected) || copyDigest(held ? part : to) !== expected)
         return
       if (held) {
+        // The name may have changed hands while the files were read.
+        if (!holdsReservation(note)) return
         renameSync(part, to)
         syncParentDir(dirname(to))
       }

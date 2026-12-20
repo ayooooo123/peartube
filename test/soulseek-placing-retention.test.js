@@ -1123,6 +1123,38 @@ test('a move between file systems copies through its own temp folder and never r
   assert.equal(shaAt(from), sha(ours), 'the download keeps its bytes')
 })
 
+test('a move on one volume never replaces a file that appears after the check', async (t) => {
+  const { moveIntoPlace } = await import('../src/providers/soulseek.js')
+  const root = mkdtempSync(join(tmpdir(), 'pt-slsk-same-volume-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const from = join(root, 'One.flac')
+  const to = join(root, 'Album', 'One.flac')
+  mkdirSync(dirname(to))
+  writeFileSync(from, track(1))
+  const partDir = mkdtempSync(join(root, '.slsk-part-'))
+  let appeared = false
+  await withFs(
+    {
+      statSync:
+        (stat) =>
+        (path, ...rest) => {
+          try {
+            return stat(path, ...rest)
+          } finally {
+            // Another program makes the file just after the check.
+            if (path === to && !appeared) {
+              appeared = true
+              writeFileSync(to, 'theirs')
+            }
+          }
+        }
+    },
+    () => assert.throws(() => moveIntoPlace(from, to, partDir), { code: 'EEXIST' })
+  )
+  assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the file of the other program keeps its bytes')
+  assert.equal(shaAt(from), sha(track(1)), 'the download keeps its bytes')
+})
+
 test('a mirror between file systems copies through a temp folder that it makes and then removes', async (t) => {
   const { moveIntoPlace } = await import('../src/providers/soulseek.js')
   assert.equal(typeof moveIntoPlace, 'function', 'the plugin exports the move that it uses')
@@ -1269,6 +1301,60 @@ test('a stop between the copy and its rename publishes once after a restart with
   assert.equal(existsSync(from), false)
   assert.deepEqual(partDirs(root), [], 'the stale temp folder went')
   assert.equal(savedJobs(storage)[0].placing, undefined)
+})
+
+test('a restart never renames the copy over a file that took the reserved name while it was read', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-taken-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  const dir = join(root, '.slsk-part-Ab12Cd')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'owner'), 'token')
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }],
+    partDir: { dir, token: 'token' }
+  })
+  writeJobs(storage, [job.entry])
+  const from = join(job.workDir, name)
+  const to = join(root, name)
+  const part = join(dir, 'part')
+  await withFs(
+    {
+      linkSync: noLink(),
+      renameSync: (rename) => (src, dst) => {
+        if (src === part) throw new Error('the process stopped')
+        rename(src, dst)
+      }
+    },
+    () => assert.throws(() => crossDeviceMove(from, to, dir), /the process stopped/)
+  )
+  // While the restart reads the copy, another program puts its file at the name.
+  let taken = false
+  await withFs(
+    {
+      linkSync: noLink(),
+      openSync:
+        (open) =>
+        (path, ...rest) => {
+          if (path === part && !taken) {
+            taken = true
+            rmSync(to)
+            writeFileSync(to, 'theirs')
+          }
+          return open(path, ...rest)
+        }
+    },
+    () => plugin(storage, { move: crossDeviceMove }).stop()
+  )
+  assert.equal(readFileSync(to, 'utf8'), 'theirs', 'the file that took the name keeps its bytes')
+  assert.equal(
+    shaAt(join(root, '01 - One (2).flac')),
+    sha(track(1)),
+    'the download takes a free name'
+  )
 })
 
 test('a restart keeps an empty file that the move never reserved', async (t) => {

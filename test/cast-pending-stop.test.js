@@ -7,7 +7,9 @@ import SecretStream from '@hyperswarm/secret-stream'
 import Protomux from 'protomux'
 import { createCastController, createReceiver } from '../src/cast.js'
 
-async function setup(t, { batchClose = false, beforeDial } = {}) {
+// `reuse` dials as the node does: an open connection to the TV is the one a dial returns. `onStop` runs before the TV
+// answers a Stop.
+async function setup(t, { batchClose = false, beforeDial, reuse = false, onStop } = {}) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-pending-stop-'))
   t.after(() => rmSync(storage, { recursive: true, force: true }))
   const loaded = Promise.withResolvers()
@@ -16,6 +18,7 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
   let serve
   let dials = 0
   let firstChannel
+  let live = null
   const node = {
     peerKey: 'ab'.repeat(32),
     joinLanTopic() {},
@@ -32,7 +35,9 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
     async connectPeer() {
       const n = ++dials
       if (beforeDial) await beforeDial(n)
+      if (reuse && live && !live.destroyed) return live
       const sender = new SecretStream(true)
+      live = sender
       const receiver = new SecretStream(false)
       sender.rawStream.pipe(receiver.rawStream).pipe(sender.rawStream)
       sender.on('error', () => {})
@@ -53,6 +58,7 @@ async function setup(t, { batchClose = false, beforeDial } = {}) {
     openAuth: true,
     async onCommand(cmd) {
       commands.push(cmd.action)
+      if (cmd.action === 'stop') await onStop?.()
       if (cmd.action === 'load' && commands.length === 1) {
         loaded.resolve()
         await reply.promise
@@ -251,6 +257,34 @@ for (const outcome of ['stop', 'unreachable', 'new play']) {
     }
   })
 }
+
+test('a Play sent while a Stop-only dial waits on the TV plays once that Stop ends', async (t) => {
+  const stopping = Promise.withResolvers()
+  const held = Promise.withResolvers()
+  const { cast, tv, first, reply, play, commands } = await setup(t, {
+    batchClose: true,
+    reuse: true,
+    async beforeDial(n) {
+      if (n === 2) throw new Error('The peer did not connect')
+    },
+    async onStop() {
+      stopping.resolve()
+      await held.promise
+    }
+  })
+  reply.resolve()
+  await first
+  const stop = cast.castStop()
+  await stopping.promise
+  const next = Promise.allSettled([play('B')])
+  held.resolve()
+  await stop
+  const [b] = await next
+  assert.equal(b.status, 'fulfilled', b.reason?.message)
+  assert.deepEqual(commands, ['load', 'stop', 'load'])
+  assert.equal(tv.state().entry.title, 'B')
+  assert.equal(tv.state().playing, true)
+})
 
 test('a stalled reconnect bounds Stop and cannot deliver it after the deadline', async (t) => {
   const dial = Promise.withResolvers()

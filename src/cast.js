@@ -1822,7 +1822,16 @@ export function createCastController({
         if (reply) return reply
       }
       stillCurrent(!expired && mine === attempt)
-      return withReceiver(session.target, {}, send)
+      // The dial holds the TV's cast channel: a newer cast to that TV waits for it, as for an opening, and no attach
+      // shares it.
+      const done = withReceiver(session.target, {}, send)
+      const dialing = { done, attempt: null }
+      opening.set(session.receiverId, dialing)
+      const settle = () => {
+        if (opening.get(session.receiverId) === dialing) opening.delete(session.receiverId)
+      }
+      done.then(settle, settle)
+      return done
     }
     try {
       await Promise.race([

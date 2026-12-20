@@ -1572,27 +1572,31 @@ test('a manual retry finishes the moves of a saved job without links', async (t)
   assert.equal(savedJobs(storage)[0].placing, undefined)
 })
 
-test('a copy collision during hashing preserves both files', (t) => {
+test('a copy collision during hashing preserves both files', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-collision-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const from = join(dir, '.slsk-job-source')
   const to = join(dir, 'track')
   writeFileSync(from, 'ours')
-  const read = fs.readSync
-  fs.readSync = (...args) => {
-    if (!existsSync(to)) writeFileSync(to, 'theirs')
-    return read(...args)
-  }
-  syncBuiltinESMExports()
+  // Another program makes the file just after the check that follows the copy.
+  let checks = 0
+  const appearAfterCopy =
+    (check) =>
+    (path, ...rest) => {
+      try {
+        return check(path, ...rest)
+      } finally {
+        if (path === to && ++checks === 2) writeFileSync(to, 'theirs')
+      }
+    }
   let failure
-  try {
-    moveIntoPlace(from, to, dir, crossDeviceRename)
-  } catch (err) {
-    failure = err
-  } finally {
-    fs.readSync = read
-    syncBuiltinESMExports()
-  }
+  await withFs({ statSync: appearAfterCopy, existsSync: appearAfterCopy }, () => {
+    try {
+      moveIntoPlace(from, to, dir, crossDeviceRename)
+    } catch (err) {
+      failure = err
+    }
+  })
   assert.equal(readFileSync(to, 'utf8'), 'theirs')
   assert.equal(readFileSync(from, 'utf8'), 'ours')
   assert.equal(failure?.code, 'EEXIST')
@@ -1637,8 +1641,10 @@ test('a stopped copy never takes a same-size replacement as its own', async (t) 
     const list = join(root, MIRRORED_LIST)
     const names = existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
     assert.equal(names.includes(name), !replaced)
-    if (replaced) assert.equal(shaAt(from), sha(track(1)))
-    else assert.equal(existsSync(from), false)
+    // The download is not the file at the name: it takes a free name, and the temp folder goes.
+    if (replaced) assert.equal(shaAt(join(root, '01 - One (2).flac')), sha(track(1)))
+    assert.equal(existsSync(from), false)
+    assert.equal(existsSync(dir), false, 'the temp folder goes')
   }
 })
 
@@ -1677,10 +1683,10 @@ test('a restart never removes the download for a file that replaced its copy whi
   let read = null
   const edit = () => {
     edited = true
-    // Same size, same file, a later mtime: only the time tells the edit apart.
+    // Same size, same file, and the times put back as a tag editor does: only the change time tells the edit apart.
+    const { atimeMs, mtimeMs } = fs.statSync(to)
     writeFileSync(to, track(2))
-    const later = new Date(Date.now() + 5000)
-    fs.utimesSync(to, later, later)
+    fs.utimesSync(to, atimeMs / 1000, mtimeMs / 1000)
   }
   await withFs(
     {
@@ -1703,7 +1709,12 @@ test('a restart never removes the download for a file that replaced its copy whi
     () => plugin(storage).stop()
   )
   assert.equal(shaAt(to), sha(track(2)), 'the other file keeps its bytes')
-  assert.equal(shaAt(from), sha(track(1)), 'the download stays')
+  assert.equal(
+    shaAt(join(root, '01 - One (2).flac')),
+    sha(track(1)),
+    'the download takes a free name'
+  )
+  assert.equal(existsSync(dir), false, 'the temp folder goes')
 })
 
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned

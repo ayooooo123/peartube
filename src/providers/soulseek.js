@@ -1372,17 +1372,20 @@ export function createSoulseekPlugin({
       // The file at the name as it is read: a new file or an edit in place changes it.
       const stamp = () => {
         const st = lstatSync(to)
-        return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`
+        return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
       }
+      // The file at the name is not this copy: the note goes, so the temp folder can go and the download takes a free
+      // name. The download stays.
+      const notOurs = () => rmSync(join(record.dir, PART_INTO))
       const before = held ? null : stamp()
-      if (!expected || (source && source !== expected) || copyDigest(held ? part : to) !== expected)
-        return
+      if (!expected || (source && source !== expected)) return
+      if (copyDigest(held ? part : to) !== expected) return held ? undefined : notOurs()
       // The name may have changed hands while the files were read.
       if (held) {
         if (!holdsReservation(note)) return
         renameSync(part, to)
         syncParentDir(dirname(to))
-      } else if (stamp() !== before) return
+      } else if (stamp() !== before) return notOurs()
       rmSync(note.from, { force: true })
     } catch (err) {
       logger.warn('soulseek source removal failed:', err?.message || err)

@@ -210,6 +210,8 @@ data class AcquireJob(
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
     val idleMs: Long = 0L,
+    // The music tags of an audio save. The engine keeps them on the job and on the library item.
+    val music: MusicMeta? = null,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
@@ -293,6 +295,7 @@ data class AcquireJob(
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
                 idleMs = json.optLong("idleMs", 0L).coerceAtLeast(0L),
+                music = MusicMeta.from(json.optJSONObject("music")),
             )
         }
 

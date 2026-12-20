@@ -3733,14 +3733,19 @@ class TvModel(
     /**
      * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
      * from this state and follows it (see the collector in init), also in a player that plays the video again.
+     * With [videoOnly], only a save of the video itself counts. The inLibrary flag of the watch result does not
+     * count: the relay matches library items by title. Audio saves and their items do not count: an audio save on
+     * the web keeps the acquire id of the video.
      */
-    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
-        val libraryIds = _entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
+    private fun externalVideoSaveStarted(watch: DiscoverWatchResult, videoOnly: Boolean = false): Boolean {
+        val libraryIds = _entries.value.mapNotNullTo(HashSet()) { entry ->
+            entry.id.lowercase(Locale.ROOT).takeIf { !videoOnly || entry.music == null }
+        }
         val activeAcquireIds = _acquireJobs.value.mapNotNullTo(HashSet()) { job ->
-            job.id.lowercase(Locale.ROOT).takeIf { job.isActive }
+            job.id.lowercase(Locale.ROOT).takeIf { job.isActive && (!videoOnly || job.music == null) }
         }
         val status = externalSaveStatus(
-            watch = watch,
+            watch = if (videoOnly) watch.copy(inLibrary = false) else watch,
             pageId = watch.webpageUrl.trim(),
             saves = _externalSaves.value,
             libraryIds = libraryIds,
@@ -5925,9 +5930,8 @@ class TvModel(
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
         if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
             // The player follows this save by its job, as the video page does (see the collector in init). A tap starts
-            // no second job while a save of the video runs or after it is done. The inLibrary flag of the watch result
-            // alone does not stop the tap: the relay matches library items by title, so an audio copy sets it too.
-            val started = activeExt.discoverWatch?.let { externalVideoSaveStarted(it.copy(inLibrary = false)) } == true
+            // no second job while a save of the video runs or after it is done. An audio copy does not stop the tap.
+            val started = activeExt.discoverWatch?.let { externalVideoSaveStarted(it, videoOnly = true) } == true
             if (!started) saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
             return
         }

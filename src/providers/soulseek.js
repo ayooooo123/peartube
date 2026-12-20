@@ -184,30 +184,23 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       code: 'EEXIST'
     })
   copyFileSync(from, part)
-  const fd = openSync(part, 'r+')
-  try {
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
+  syncFile(part)
   free()
-  writeFileSync(
-    into,
-    JSON.stringify({
-      from: resolve(from),
-      to: resolve(to),
-      size: statSync(part).size,
-      sha256: copyDigest(part)
-    })
-  )
+  const note = {
+    from: resolve(from),
+    to: resolve(to),
+    size: statSync(part).size,
+    sha256: copyDigest(part)
+  }
+  writeFileSync(into, JSON.stringify(note))
   // A direct copy would expose incomplete media to the scanner: the whole, synced copy is linked, or renamed.
   try {
     linkSync(part, to)
     rmSync(part)
   } catch (err) {
     // A volume without links (exFAT) takes a rename of the copy within the volume, over an empty file that holds the
-    // name for it: a file that appears at the name keeps its bytes. A stop before the rename leaves the empty file,
-    // which the next start fills (`landedNote`).
+    // name for it: a file that appears at the name keeps its bytes. The note says `reserved` once the empty file is
+    // ours, so a stop before the rename leaves an empty file that the next start fills (`landStoppedMove`).
     if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM'].includes(err?.code)) throw err
     try {
       closeSync(openSync(to, 'wx'))
@@ -218,6 +211,8 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
       rmSync(part, { force: true })
       free()
     }
+    writeFileSync(into, JSON.stringify({ ...note, reserved: true }))
+    syncFile(into)
     try {
       renameSync(part, to)
     } catch (err) {
@@ -228,6 +223,16 @@ export function moveIntoPlace(from, to, partDir, rename = renameSync) {
     syncParentDir(dirname(to))
   }
   rmSync(from, { force: true })
+}
+
+// Puts the bytes of the file `path` on the disk.
+function syncFile(path) {
+  const fd = openSync(path, 'r+')
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 // Puts the file `name`, which a placement moved into `dir`, on the list of mirrored files, which removal reads. Only
@@ -1302,17 +1307,13 @@ export function createSoulseekPlugin({
     }
     if (typeof note?.from !== 'string' || typeof note.to !== 'string') return null
     const part = join(record.dir, PART_FILE)
-    if (isThere(part)) {
-      if (found(() => lstatSync(note.to))?.size === 0) {
-        // The empty file that held the name for a rename without links (`moveIntoPlace`).
-        renameSync(part, note.to)
-        syncParentDir(dirname(note.to))
-      } else {
-        const identity = identityAt(part)
-        if (!identity || identity !== identityAt(note.to)) return null
-      }
-    }
     const stat = found(() => lstatSync(note.to))
+    if (isThere(part)) {
+      // A stop before the rename over the empty file that the move reserved (`moveIntoPlace`): the copy is the part.
+      if (note.reserved === true) return stat?.isFile() && stat.size === 0 ? note : null
+      const identity = identityAt(part)
+      if (!identity || identity !== identityAt(note.to)) return null
+    }
     return stat?.isFile() && stat.size === note.size ? note : null
   }
 
@@ -1343,7 +1344,14 @@ export function createSoulseekPlugin({
       // Old notes need the original download as proof. Keep both paths and the note on mismatch.
       const source = found(() => copyDigest(note.from))
       const expected = note.sha256 ?? source
-      if (!expected || (source && source !== expected) || copyDigest(to) !== expected) return
+      const part = join(record.dir, PART_FILE)
+      const held = note.reserved === true && isThere(part)
+      if (!expected || (source && source !== expected) || copyDigest(held ? part : to) !== expected)
+        return
+      if (held) {
+        renameSync(part, to)
+        syncParentDir(dirname(to))
+      }
       rmSync(note.from, { force: true })
     } catch (err) {
       logger.warn('soulseek source removal failed:', err?.message || err)

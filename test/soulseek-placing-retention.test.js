@@ -1267,6 +1267,49 @@ test('a stop between the copy and its rename publishes once after a restart with
   assert.equal(savedJobs(storage)[0].placing, undefined)
 })
 
+test('a restart keeps an empty file that the move never reserved', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-unreserved-'))
+  t.after(() => rmSync(storage, { recursive: true, force: true }))
+  const root = join(storage, 'staging')
+  const dir = join(root, '.slsk-part-Ab12Cd')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'owner'), 'token')
+  const name = '01 - One.flac'
+  const job = jobFixture(storage, {
+    id: 'copy',
+    files: { [name]: track(1) },
+    placing: [{ from: name, to: name, root }],
+    partDir: { dir, token: 'token' }
+  })
+  writeJobs(storage, [job.entry])
+  const from = join(job.workDir, name)
+  const to = join(root, name)
+  // A stop after the note and before the move holds the name; then another program makes an empty file there.
+  await withFs(
+    {
+      linkSync: noLink(),
+      openSync:
+        (open) =>
+        (path, ...rest) => {
+          if (path === to) throw new Error('the process stopped')
+          return open(path, ...rest)
+        }
+    },
+    () => assert.throws(() => crossDeviceMove(from, to, dir), /the process stopped/)
+  )
+  writeFileSync(to, '')
+  const { ino } = fs.statSync(to)
+  await withFs({ linkSync: noLink() }, () => plugin(storage, { move: crossDeviceMove }).stop())
+  const after = fs.statSync(to)
+  assert.equal(after.ino, ino, 'the empty file is the same file')
+  assert.equal(after.size, 0, 'and keeps its bytes')
+  assert.equal(
+    shaAt(join(root, '01 - One (2).flac')),
+    sha(track(1)),
+    'the download takes a free name, as for any file at its name'
+  )
+})
+
 test('a file that appears before the rename keeps its bytes, and the temp copy goes', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'pt-slsk-no-link-race-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))

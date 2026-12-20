@@ -3179,11 +3179,25 @@ class TvModel(
     private suspend fun loadAcquireJobs() {
         val snapshot = jobLists.start()
         loopbackApi.listJobs().onSuccess { jobs ->
+            // A list that does not show a job that a save follows ends nothing alone: the engine answers for the job
+            // first. The answers count only with their list, so a newer list that the TV applied meanwhile drops both.
+            val answers = askForJobs(_saves.value.unlisted(jobs, snapshot))
             if (!jobLists.accept(snapshot)) return@onSuccess
-            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark()))
+            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark(), answers))
             _acquireJobs.value = jobs
             if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
         }
+    }
+
+    /**
+     * The answer of the engine for each job of [jobIds]: the job, or null when the engine holds no such job. A request
+     * that fails gives no answer, so the next read of the job list asks again.
+     */
+    private suspend fun askForJobs(jobIds: List<String>): Map<String, AcquireJob?> {
+        if (jobIds.isEmpty()) return emptyMap()
+        val answers = HashMap<String, AcquireJob?>()
+        for (jobId in jobIds) loopbackApi.getJob(jobId).onSuccess { answers[jobId] = it }
+        return answers
     }
 
     /**

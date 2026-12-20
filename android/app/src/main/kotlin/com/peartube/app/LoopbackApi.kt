@@ -1910,6 +1910,20 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         readTimeoutMs = 10_000,
     ).mapCatching { json -> AcquireJob.listFrom(json) }
 
+    /**
+     * The job [jobId] as the engine holds it, or null when the engine holds no such job (404). The engine holds a job
+     * from before it answers the save request until the user dismisses the job.
+     */
+    suspend fun getJob(jobId: String): Result<AcquireJob?> {
+        val encoded = URLEncoder.encode(jobId, "UTF-8")
+        return requestJson(
+            method = "GET",
+            path = "/v1/jobs/$encoded",
+            readTimeoutMs = 10_000,
+        ).mapCatching { AcquireJob.from(it) }
+            .recoverCatching { error -> if ((error as? LoopbackApiException)?.statusCode == 404) null else throw error }
+    }
+
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
         return requestJson(

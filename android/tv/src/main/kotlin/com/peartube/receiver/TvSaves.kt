@@ -25,11 +25,8 @@ sealed interface TvSave {
     /** The save request runs and has no job yet. */
     data object Requested : TvSave
 
-    /**
-     * The job [jobId] runs. Only a job list whose request started at number [after] or later can show the job.
-     * [seen] is true once such a list showed it running.
-     */
-    data class Running(val jobId: String, val after: Long, val seen: Boolean) : TvSave
+    /** The job [jobId] runs. Only a job list whose request started at number [after] or later can show the job. */
+    data class Running(val jobId: String, val after: Long) : TvSave
 }
 
 /**
@@ -47,6 +44,11 @@ sealed interface TvSave {
  * mark() when the TV read the done job: only a library list from a search that started after it shows whether the
  * item is there. That list decides the done save ([listed]), and from then on the library list alone decides, so the
  * Save button comes back when the item leaves the library.
+ *
+ * A job list that does not show a job that a save follows ends nothing alone: the TV asks the engine for the job
+ * ([unlisted]) and applies the answers with the list ([jobs]). The engine holds a job from before it answers the save
+ * request until the user dismisses the job, so a job that it does not hold is done or dismissed, and its item waits
+ * for a library list like a done save.
  *
  * Use it from one thread only.
  */
@@ -68,54 +70,82 @@ data class TvSaves(
 
     fun requested(item: TvSaveItem): TvSaves = copy(running = running + (item to TvSave.Requested))
 
-    /** Drops the save of [item] when its save request ended without a job: an error, or a cancel. */
+    /**
+     * Drops the save of [item] when its save request ended without a job: an error, or a cancel. A job that a job list
+     * showed for the item while the request ran stays.
+     */
     fun requestEnded(item: TvSaveItem): TvSaves =
         if (running[item] == TvSave.Requested) copy(running = running - item) else this
 
     /**
      * The save request of [item] returned [job]. [nextList] is the number of the next job list request that starts,
-     * and [mark] is the library mark() now.
+     * and [mark] is the library mark() now. A job list can show another job of the item while the request runs: the
+     * save then goes on with that job, unless [job] runs.
      */
-    fun submitted(item: TvSaveItem, job: AcquireJob, nextList: Long, mark: Long): TvSaves = when {
-        job.isActive -> copy(running = running + (item to TvSave.Running(job.jobId, nextList, seen = false)))
-        job.isDone -> copy(running = running - item, done = done + (item to mark), doneJobs = doneJobs + job.jobId)
-        else -> copy(running = running - item)
+    fun submitted(item: TvSaveItem, job: AcquireJob, nextList: Long, mark: Long): TvSaves {
+        val current = running[item] as? TvSave.Running
+        val rest = if (current != null && current.jobId != job.jobId) running else running - item
+        return when {
+            job.isActive && current?.jobId == job.jobId -> this
+            job.isActive -> copy(running = running + (item to TvSave.Running(job.jobId, nextList)))
+            job.isDone -> copy(running = rest, done = done + (item to mark), doneJobs = doneJobs + job.jobId)
+            else -> copy(running = rest)
+        }
     }
 
     /**
-     * Applies [list], the job list of request number [snapshot]. The caller drops a list older than one that it
-     * applied. [mark] is the library mark() now. The order of the jobs in [list] changes nothing.
+     * The jobs that saves follow and that [list], the job list of request number [snapshot], does not show. The caller
+     * asks the engine for each of them and gives the answers to [jobs] with [list].
+     */
+    fun unlisted(list: List<AcquireJob>, snapshot: Long): List<String> {
+        if (running.isEmpty()) return emptyList()
+        val listed = list.mapTo(HashSet()) { it.jobId }
+        return running.values.filterIsInstance<TvSave.Running>()
+            .filter { snapshot >= it.after && it.jobId !in listed }
+            .map { it.jobId }
+    }
+
+    /**
+     * Applies [list], the job list of request number [snapshot], with [answers]: the answers of the engine for the jobs
+     * of [unlisted], each the job or null when the engine holds no such job. A job without an answer is missing. The
+     * caller drops a list older than one that it applied, with its answers. [mark] is the library mark() now, after
+     * the answers. The order of the jobs in [list] changes nothing.
      *
      * A save that runs follows its job. A job list that started before the save request returned can miss the job,
-     * and changes nothing. A failed or cancelled job ends the save. A done job, or a job that left the list after a
-     * list showed it running, ends the save, and its item waits for a library list. Other jobs count for the item
-     * that their acquire id and music tags name: a running job as the save of the item that runs, when no save of it
+     * and changes nothing. A job that the list does not show counts as the engine answered for it, and without an
+     * answer changes nothing. A failed or cancelled job ends the save. A done job, or a job that the engine does not
+     * hold, ends the save, and its item waits for a library list. Other jobs count for the item that their acquire id
+     * and music tags name: a running job as the save of the item when no save of it runs or only its save request
      * runs, and a done job as a done save, once: at the first job list that shows it done.
      */
-    fun jobs(list: List<AcquireJob>, snapshot: Long, mark: Long): TvSaves {
+    fun jobs(
+        list: List<AcquireJob>,
+        snapshot: Long,
+        mark: Long,
+        answers: Map<String, AcquireJob?> = emptyMap(),
+    ): TvSaves {
         val nextRunning = LinkedHashMap(running)
         val nextDone = LinkedHashMap(done)
         val byJob = list.associateBy { it.jobId }
         val followed = HashSet<String>()
+        val doneNow = HashSet<String>()
         for ((item, save) in running) {
             if (save !is TvSave.Running) continue
             followed += save.jobId
             if (snapshot < save.after) continue
-            val job = byJob[save.jobId]
+            val listed = byJob[save.jobId]
+            if (listed == null && save.jobId !in answers) continue
+            val job = listed ?: answers[save.jobId]
             when {
-                job == null -> if (save.seen) {
+                job == null || job.isDone -> {
                     nextRunning.remove(item)
                     nextDone[item] = mark
+                    // A later job list can show the done job: it holds the item only once.
+                    if (job != null) doneNow += job.jobId
                 }
-                job.isActive -> if (!save.seen) nextRunning[item] = save.copy(seen = true)
-                job.isDone -> {
-                    nextRunning.remove(item)
-                    nextDone[item] = mark
-                }
-                else -> nextRunning.remove(item)
+                !job.isActive -> nextRunning.remove(item)
             }
         }
-        val doneNow = HashSet<String>()
         for (job in list) {
             if (job.isDone) doneNow += job.jobId
             if (job.jobId in followed) continue
@@ -123,8 +153,11 @@ data class TvSaves(
             if (id.isEmpty()) continue
             val item = TvSaveItem.of(id, audio = job.music != null)
             when {
-                job.isActive ->
-                    if (item !in nextRunning) nextRunning[item] = TvSave.Running(job.jobId, snapshot, seen = true)
+                // A job list can show the job of a save request that still runs: the save follows that job, so it
+                // goes on when the request fails.
+                job.isActive -> if (nextRunning[item].let { it == null || it == TvSave.Requested }) {
+                    nextRunning[item] = TvSave.Running(job.jobId, snapshot)
+                }
                 job.isDone && job.jobId !in doneJobs -> nextDone[item] = mark
             }
         }

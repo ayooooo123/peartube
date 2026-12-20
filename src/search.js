@@ -64,7 +64,8 @@ export function createGlobalSearch({
   let session = null // the searcher's client lookup on the topic
   let announce = null // the relay's server announce on the topic
   let idleTimer = null
-  let current = null // the newest search, asked of connections that open while it lasts
+  let current = null // the user's newest search, asked of connections that open while it lasts
+  let prewarm = null // a background search still collecting, asked of them after `current`
   let lastRefresh = 0
   const runs = new Map() // query key -> run, newest last
   const controls = new Map() // conn -> Promise<control>
@@ -356,12 +357,13 @@ export function createGlobalSearch({
       refusedConns.delete(conn)
     })
     pruneRefused()
-    if (current && !isRefused(conn)) ask(current, conn, true)
+    // The user's search first, then a prewarm still collecting; never a cached or ended search (4 queries per 10 s).
+    for (const run of [current, prewarm]) if (run) ask(run, conn, true)
   }
   function onConnection(conn) {
     pair(conn)
     pruneRefused()
-    if (session && current && isLan(conn) && !isRefused(conn)) ask(current, conn, false)
+    if (session && isLan(conn)) for (const run of [current, prewarm]) if (run) ask(run, conn, false)
   }
   swarm.on('connection', onSwarmConnection)
   connListeners.add(onConnection)
@@ -401,7 +403,7 @@ export function createGlobalSearch({
     clearTimeout(idleTimer)
     idleTimer = null
     const prev = current
-    current = null
+    current = prewarm = null
     lastRefresh = 0
     session?.destroy().catch((err) => {
       void err
@@ -458,7 +460,8 @@ export function createGlobalSearch({
 
   // Rows for `query` (words in any order) and/or `id`, after asks answer or COLLECT_MS. Asked again within FRESH_MS
   // it returns the answers that arrived since; after that it is a new search, so a file published or removed since is seen.
-  async function searchGlobal({ query = '', id = null, limit = MAX_HITS } = {}) {
+  // `background` (a prewarm) does not replace the user's search; `cached` returns the rows in hand and asks no one.
+  async function searchGlobal({ query = '', id = null, limit, background, cached } = {}) {
     if (closed) throw new Error('Node is closing')
     if (isPrivate()) throw new Error('Global search is off while traffic is routed privately')
     const ws = words(query)
@@ -466,9 +469,11 @@ export function createGlobalSearch({
     if (!ws.length && !mid) throw new Error('Type at least 2 letters')
     const q = ws.join(' ')
     const runKey = `${q}\n${mid || ''}`
+    const max = Math.min(MAX_HITS * ASK_TOPIC, Math.max(1, Number(limit) || MAX_HITS))
     let run = runs.get(runKey)
+    if (cached) return run && Date.now() - run.at <= FRESH_MS ? rows(run, max) : []
     runs.delete(runKey)
-    if (!run || Date.now() - run.at > FRESH_MS || !run.rows.size) {
+    if (!run || Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending)) {
       run = {
         q,
         mid,
@@ -490,7 +495,7 @@ export function createGlobalSearch({
       if (runs.size <= KEEP_RUNS) break
       runs.delete(k)
     }
-    current = run
+    background ? (prewarm = run) : (current = run)
     const now = Date.now()
     const topics = eligibleTopicConns(now)
     const join = !session
@@ -513,8 +518,9 @@ export function createGlobalSearch({
     if (closed) throw new Error('Node is closing')
     if (!session) return []
     if (!waitForHits && run.rows.size === 0 && !(await fallbackRefresh(run))) return []
+    if (prewarm === run) prewarm = null
     run.delivered = true
-    return rows(run, Math.min(MAX_HITS * ASK_TOPIC, Math.max(1, Number(limit) || MAX_HITS)))
+    return rows(run, max)
   }
 
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,

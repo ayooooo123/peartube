@@ -3133,8 +3133,30 @@ class TvModel(
             // runCatching above also catches a cancel; recoverWith ends a cancelled refresh before its search, so it
             // does not replace a newer library search.
             library.refresh()
+            showLateGlobalHits()
             refreshAccountDetailsInternal()
         }
+    }
+
+    // Hits a relay sent after the search on screen returned: read from the rows the engine holds, asking no relay or
+    // provider again, and shown only while that same search or sources picker is still on screen.
+    private suspend fun showLateGlobalHits() {
+        val gs = _globalSearch.value
+        if (gs.query.isNotBlank() && !gs.busy) {
+            val hits = runCatching { worker.searchGlobal(gs.query, cached = true) }.getOrNull().orEmpty()
+            if (hits.size > gs.rows.size && _globalSearch.value == gs) _globalSearch.value = gs.copy(rows = hits)
+        }
+        val ps = _externalSearchState.value
+        val res = ps.result ?: return
+        if (ps.target == null || ps.busy) return
+        // The engine searched relays with the request's words and id; the response names the id as its query when it had no words.
+        val query = res.query.takeIf { it != res.id }.orEmpty()
+        val hits = runCatching { worker.searchGlobal(query, id = res.id, cached = true) }.getOrNull().orEmpty()
+        if (hits.size <= res.peartube.global.size || _externalSearchState.value != ps) return
+        val global = hits.map {
+            ExternalGlobalHit(key = it.key, id = it.id, title = it.title, magnetUrl = it.magnetUrl, size = it.size, relays = it.relays)
+        }
+        _externalSearchState.value = ps.copy(result = res.copy(peartube = res.peartube.copy(global = global)))
     }
 
     // Searches the library again; the Retry of the library screen. A search still running gives way to this one.

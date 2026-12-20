@@ -183,8 +183,10 @@ class Worker(context: Context) {
     suspend fun vaultRemoveSlot(id: String, force: Boolean = false): JSONObject =
         (call("vaultRemoveSlot", JSONObject().put("id", id).put("force", force)) as? JSONObject) ?: JSONObject()
 
-    suspend fun vaultSealPending(record: JSONObject): Int {
-        val res = call("vaultSealPending", JSONObject().put("record", record)) as? JSONObject
+    // `owner`: the vault's seal key when the refused write was sent. The worklet refuses the record once the vault
+    // seals for another account, so a retry that outlives an account switch stays out of the new account.
+    suspend fun vaultSealPending(record: JSONObject, owner: String = ""): Int {
+        val res = call("vaultSealPending", JSONObject().put("record", record).put("owner", owner)) as? JSONObject
         return res?.optInt("pendingCount", 0) ?: 0
     }
 

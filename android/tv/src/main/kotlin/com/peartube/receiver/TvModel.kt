@@ -5924,9 +5924,11 @@ class TvModel(
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
         if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
-            // The player follows this save by its job, as the video page does (see the collector in init). While the
-            // player shows Saved, a tap starts no second job.
-            if (!activeExt.saved) saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
+            // The player follows this save by its job, as the video page does (see the collector in init). A tap starts
+            // no second job while a save of the video runs or after it is done. The inLibrary flag of the watch result
+            // alone does not stop the tap: the relay matches library items by title, so an audio copy sets it too.
+            val started = activeExt.discoverWatch?.let { externalVideoSaveStarted(it.copy(inLibrary = false)) } == true
+            if (!started) saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
             return
         }
         _externalSaveBusy.value = true

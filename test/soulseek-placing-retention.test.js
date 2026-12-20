@@ -1805,6 +1805,81 @@ test('a restart never lists a copy that was edited in place after its list write
   }
 })
 
+test('a restart never claims a linked track that was edited in place after its list write failed', async (t) => {
+  // Another program edits the track in place: the same file, other bytes of the same length or another length.
+  for (const theirs of [track(2), Buffer.concat([track(2), Buffer.from('tags')])]) {
+    const storage = mkdtempSync(join(tmpdir(), 'pt-link-edited-'))
+    t.after(() => rmSync(storage, { recursive: true, force: true }))
+    const root = join(storage, 'staging')
+    mkdirSync(root, { recursive: true })
+    const name = '01 - One.flac'
+    const sidecar = JSON.stringify({ id: 'a'.repeat(64), title: 'One' })
+    const job = jobFixture(storage, {
+      id: 'linked',
+      files: { [name]: track(1) },
+      placing: [{ from: name, to: name, root, sidecar }]
+    })
+    writeJobs(storage, [job.entry])
+    const to = join(root, name)
+    const list = join(root, MIRRORED_LIST)
+    // The restart links the track into place on its own volume, and the disk is full for its sidecar and the list.
+    await withFs(
+      {
+        renameSync: (rename) => (src, dst) => {
+          if (dst === list || dst === `${to}.json`)
+            throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+          return rename(src, dst)
+        }
+      },
+      () =>
+        plugin(storage, { move: (from, dst, partDir) => moveIntoPlace(from, dst, partDir) }).stop()
+    )
+    assert.equal(existsSync(join(job.workDir, name)), false, 'the track is in place')
+    assert.equal(shaAt(to), sha(track(1)))
+    writeFileSync(to, theirs)
+    await plugin(storage).stop()
+    assert.equal(shaAt(to), sha(theirs), 'the other bytes stay')
+    assert.equal(existsSync(`${to}.json`), false, 'no sidecar claims the edited file')
+    const listed = existsSync(list) ? JSON.parse(readFileSync(list, 'utf8')) : []
+    assert.equal(listed.includes(name), false, 'the edited file is not listed as the download')
+  }
+})
+
+test('a copy that is not ours keeps its note while the job list cannot be saved', async (t) => {
+  const { storage, dir, from, to, name, listed } = stoppedCopyFixture(t, 'pt-copy-unsaved-')
+  // The move stops after it published the copy, before the download went; then the copy is edited in place.
+  await withFs(
+    {
+      rmSync:
+        (remove) =>
+        (path, ...args) => {
+          if (path === from) throw new Error('stop after publish')
+          remove(path, ...args)
+        }
+    },
+    () => assert.throws(() => moveIntoPlace(from, to, dir, crossDeviceRename), /stop after publish/)
+  )
+  writeFileSync(to, track(2))
+  const jobsFile = join(storage, 'soulseek-jobs.json')
+  await withFs(
+    {
+      renameSync: (rename) => (src, dst) => {
+        if (dst === jobsFile)
+          throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+        return rename(src, dst)
+      }
+    },
+    () => plugin(storage).stop()
+  )
+  assert.ok(
+    existsSync(join(dir, 'into')),
+    'the note stays while the job list holds the old identity'
+  )
+  await plugin(storage).stop()
+  assert.equal(shaAt(to), sha(track(2)), 'the other bytes stay')
+  assert.equal(listed().includes(name), false, 'the edited file is not listed as the download')
+})
+
 // A mirror whose move across file systems stops right after the move: the download is gone, and the copy at the planned
 // name is a new file that the saved plan does not know. Its note stays until the file is on the list of mirrored files,
 // so the restart lists it, and removal can delete it.

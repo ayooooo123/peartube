@@ -107,6 +107,31 @@ function fileIdentity(path) {
   }
 }
 
+// The file at `path` as it is read: a new file or an edit in place changes it.
+function stampAt(path) {
+  const st = lstatSync(path)
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
+}
+
+// Whether the file at `path` holds the bytes whose SHA-256 is `sha256`, unchanged while they were read. An edit in
+// place keeps a file's identity, so only its bytes show that it is still the download. No `sha256` (a plan of an
+// earlier version) proves nothing.
+function holdsCopy(path, sha256) {
+  if (typeof sha256 !== 'string') return false
+  const before = stampAt(path)
+  return copyDigest(path) === sha256 && stampAt(path) === before
+}
+
+// Whether the file at `planned` is the download of the plan entry `p`: it has the identity in the plan and still the
+// download's bytes (`holdsCopy`). A file with the identity and other bytes was edited in place: the plan forgets it.
+function heldByPlan(p, planned) {
+  if (typeof p.identity !== 'string' || identityAt(planned) !== p.identity) return false
+  if (holdsCopy(planned, p.sha256)) return true
+  delete p.identity
+  delete p.sha256
+  return false
+}
+
 // `fileIdentity` for a recovery: a lookup that fails other than by a missing path (`found`) throws, and is never
 // another file.
 function identityAt(path) {
@@ -1006,13 +1031,8 @@ export function createSoulseekPlugin({
       const saved = Boolean(entry.saved) || Array.isArray(entry.placing)
       const closedWhileSaving = saved && status === 'queued'
       if (closedWhileSaving) status = 'failed'
-      // The temp folder that a stopped placement left goes before the placement is tried again. Its record stays while
-      // the folder does not go (the drive is offline or read-only): it is the only way to find the copy that a stopped
-      // move left there.
-      const partDir =
-        entry.partDir && !removeStalePartDir(entry.partDir, entry.placing, workDir)
-          ? entry.partDir
-          : null
+      // The temp folder that a stopped placement left goes once every job is loaded (below).
+      const partDir = entry.partDir || null
       // A plan is finished once every job is loaded (below): its temp folder goes on the saved job list first.
       const placing = Array.isArray(entry.placing) ? entry.placing : null
       let error = entry.error || null
@@ -1091,8 +1111,14 @@ export function createSoulseekPlugin({
       })
     }
     for (const [id, job] of jobs) {
+      const { workDir } = jobMeta.get(id)
+      // The temp folder that a stopped placement left goes before the placement is tried again. Its record stays while
+      // the folder does not go (the drive is offline or read-only): it is the only way to find the copy that a stopped
+      // move left there.
+      if (job.partDir && removeStalePartDir(job.partDir, job.placing, workDir, saveJobs))
+        delete job.partDir
       if (!job.placing) continue
-      const unplaced = finishPlacing(job, jobMeta.get(id).workDir)
+      const unplaced = finishPlacing(job, workDir)
       if (unplaced) job.error = placingError(unplaced)
     }
     if (jobs.size > 0) saveJobs()
@@ -1115,14 +1141,18 @@ export function createSoulseekPlugin({
       // A plan from before plans named their import folder takes the one it places into, in the same save as the
       // record of the temp folder: a later start that falls back to another folder (the drive is offline) still
       // looks for the temp folder, and places, there.
-      // A plan entry without an identity (an earlier version wrote none) takes its download's in the same save: a
-      // rename keeps it, so a stop after the move and before the next save still finds which file at `to` is this
-      // download, and lists it as mirrored.
+      // A plan entry without an identity or a SHA-256 (an earlier version wrote none) takes its download's in the
+      // same save: a rename keeps both, so a stop after the move and before the next save still finds which file at
+      // `to` is this download, and lists it as mirrored.
       partDir = recordPartDir(job, root, {
         placing: job.placing.map((p) => {
           const entry = named ? { ...p } : { ...p, root }
-          if (!entry.identity && typeof p?.from === 'string' && p.from === basename(p.from))
-            setIdentity(entry, fileIdentity(join(workDir, p.from)))
+          if (typeof p?.from === 'string' && p.from === basename(p.from)) {
+            const src = join(workDir, p.from)
+            if (!entry.identity) setIdentity(entry, fileIdentity(src))
+            const digest = typeof entry.sha256 === 'string' ? null : found(() => copyDigest(src))
+            if (digest) entry.sha256 = digest
+          }
           return entry
         })
       })
@@ -1164,10 +1194,9 @@ export function createSoulseekPlugin({
             // A copy across file systems is a new file: a list write that fails below keeps the proof of which file
             // at `to` is this download.
             setIdentity(p, fileIdentity(dst))
-          } else if (typeof p.identity === 'string' && identityAt(planned) === p.identity) {
-            // The download moved before the stop, and the list write after it may not have landed: the file at the
-            // planned name is this download only when it has the identity in the plan. A lookup that fails (an album
-            // folder that denies access) keeps the plan for the next start.
+          } else if (heldByPlan(p, planned)) {
+            // The download moved before the stop, and the list write after it may not have landed. A lookup that fails
+            // (an album folder that denies access) keeps the plan for the next start.
             dst = planned
           } else continue
           if (typeof p.sidecar === 'string') writeSidecar(dst, p.sidecar)
@@ -1308,12 +1337,13 @@ export function createSoulseekPlugin({
 
   // Removes the temp folder that a stopped placement of `placing` left, before the placement is tried again: its part
   // copy can take the room that the new copy needs. The folder is in the import folder of the plan. A move across file
-  // systems that stopped after its copy landed is finished first (`landStoppedMove`). Answers whether the record can
-  // go.
-  function removeStalePartDir(record, placing, workDir) {
+  // systems that stopped after its copy landed is finished first (`landStoppedMove`, which `save`s the job list).
+  // Answers whether the record can go.
+  function removeStalePartDir(record, placing, workDir, save) {
     const root = (Array.isArray(placing) && planRoot(placing)) || resolve(stagingRoot)
-    landStoppedMove(record, placing, workDir, root)
-    return removePartDir(record, root)
+    return (
+      landStoppedMove(record, placing, workDir, root, save) !== false && removePartDir(record, root)
+    )
   }
 
   // The note of the move whose copy landed in the placement's temp folder `record`, or null. The copy landed when the
@@ -1354,7 +1384,7 @@ export function createSoulseekPlugin({
   // list of mirrored files, and only then the note (`listPlaced`). The plan entry names where the file is, so the
   // placement does not copy it again. A source that does not go, or a list that is not written, keeps the note, and
   // the placement waits.
-  function landStoppedMove(record, placing, workDir, root) {
+  function landStoppedMove(record, placing, workDir, root, save) {
     if (!Array.isArray(placing) || !partDirIn(record, root)) return
     let note, landed, published
     try {
@@ -1373,27 +1403,28 @@ export function createSoulseekPlugin({
         resolve(workDir, p.from) === note?.from
     )
     if (!p || !to.startsWith(resolve(root) + sep)) return
-    // A published copy that is no longer whole at the name is not this download: the plan forgets its identity, and
-    // the note goes with the temp folder (`removePartDir`).
-    if (!landed) {
-      if (published) delete p.identity
-      return
+    // The plan forgets which file at the name is this download, on the saved job list first: the note is the proof
+    // that the saved identity is wrong, so it stays (false) while the list cannot be saved.
+    const forget = () => {
+      delete p.identity
+      delete p.sha256
+      return save()
     }
+    // A published copy that is no longer whole at the name is not this download: the note goes with the temp folder
+    // (`removePartDir`).
+    if (!landed) return published ? forget() : undefined
+    let expected
     try {
       // Old notes need the original download as proof. Keep both paths and the note on mismatch.
       const source = found(() => copyDigest(note.from))
-      const expected = note.sha256 ?? source
+      expected = note.sha256 ?? source
       const part = join(record.dir, PART_FILE)
       const held = note.reserved === true && isThere(part)
-      // The file at the name as it is read: a new file or an edit in place changes it.
-      const stamp = () => {
-        const st = lstatSync(to)
-        return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
-      }
+      const stamp = () => stampAt(to)
       // The file at the name is not this copy: the note goes, so the temp folder can go and the download takes a free
       // name. The download stays.
       const notOurs = () => {
-        delete p.identity
+        if (!forget()) return false
         rmSync(join(record.dir, PART_INTO))
       }
       const before = held ? null : stamp()
@@ -1412,6 +1443,7 @@ export function createSoulseekPlugin({
     }
     p.to = relative(resolve(root), to)
     setIdentity(p, fileIdentity(to))
+    p.sha256 = expected
     try {
       if (typeof p.sidecar === 'string') writeSidecar(to, p.sidecar)
       listPlaced(dirname(to), basename(to), record.dir)
@@ -1767,7 +1799,10 @@ export function createSoulseekPlugin({
             from: basename(d.tmpPath),
             to: relative(stagingRoot, dst),
             root: resolve(stagingRoot),
-            ...(sidecar ? { sidecar } : {})
+            ...(sidecar ? { sidecar } : {}),
+            // The download's bytes: a restart claims a file at `to` as this download only while it holds them
+            // (`holdsCopy`), since an edit in place keeps the identity.
+            sha256: copyDigest(d.tmpPath)
           }
           setIdentity(p, fileIdentity(d.tmpPath))
           return p
@@ -2104,7 +2139,7 @@ export function createSoulseekPlugin({
       if (j.placing && meta) {
         // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves
         // need.
-        if (removeStalePartDir(j.partDir, j.placing, meta.workDir)) delete j.partDir
+        if (removeStalePartDir(j.partDir, j.placing, meta.workDir, saveJobs)) delete j.partDir
         const failure = finishPlacing(j, meta.workDir)
         if (failure) {
           j.error = placingError(failure)
@@ -2134,7 +2169,7 @@ export function createSoulseekPlugin({
     if (j.saved) {
       if (!j.placing) return publicSlskJob(j)
       // A temp folder that a restart could not remove goes first: its part copy can take the room that the moves need.
-      if (removeStalePartDir(j.partDir, j.placing, meta.workDir)) delete j.partDir
+      if (removeStalePartDir(j.partDir, j.placing, meta.workDir, saveJobs)) delete j.partDir
       const failure = finishPlacing(j, meta.workDir)
       j.error = failure
         ? placingError(failure)

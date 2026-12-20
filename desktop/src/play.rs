@@ -33,6 +33,7 @@ use crate::playback_continuity::{
     detect_skip_intro_prompt, normalize_chapters,
 };
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, float_edge, over_video_edge};
+use crate::ui_trace;
 use crate::video::VideoView;
 use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
@@ -315,8 +316,10 @@ impl PlayScreen {
         if !self.transparent_applied {
             self.transparent_applied = true;
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            ui_trace::event("window_background", "transparent (mini)", Some(self.state.position));
         }
         if let Some(video) = &self.video {
+            ui_trace::state("overlay", "show (mini)", Some(self.state.position));
             video.set_overlay_visible(true);
         }
     }
@@ -326,6 +329,7 @@ impl PlayScreen {
             && let Some(video) = &self.video
         {
             video.set_frame([0.0, 0.0, 0.0, 0.0]);
+            ui_trace::event("video_frame", "hidden (mini)", Some(self.state.position));
         }
     }
 
@@ -384,8 +388,36 @@ impl PlayScreen {
             );
         self.fast_tick.store(visible || self.pending_seek_ms.is_some(), Ordering::Relaxed);
         if let Some(video) = &self.video {
+            if ui_trace::enabled() {
+                self.trace_overlay(visible);
+            }
             video.set_overlay_visible(visible);
         }
+    }
+
+    /// Records one `set_overlay_visible` call with the inputs that decided it.
+    fn trace_overlay(&self, visible: bool) {
+        let pos = Some(self.state.position);
+        ui_trace::event(
+            "set_overlay_visible",
+            format_args!(
+                "{} minimized={} skip_prompt={} has_picture={} buffering={} error={} controls_shown={} playing={}",
+                if visible { "show" } else { "hide" },
+                self.minimized,
+                self.active_skip_prompt().is_some(),
+                self.has_picture(),
+                self.state.buffering,
+                self.state.error.is_some() || self.open_error.is_some(),
+                self.controls_shown(),
+                self.state.playing,
+            ),
+            pos,
+        );
+        ui_trace::state("overlay", if visible { "show" } else { "hide" }, pos);
+        ui_trace::state("has_picture", self.has_picture(), pos);
+        ui_trace::state("controls_shown", self.controls_shown(), pos);
+        ui_trace::state("playing", self.state.playing, pos);
+        ui_trace::state("buffering", self.state.buffering, pos);
     }
 
     pub fn new(entry: Entry, start_pos_ms: u64, episodes: Vec<Entry>, formats: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -511,6 +543,7 @@ impl PlayScreen {
         }
         let shown = self.controls_shown() || self.minimized;
         self.controls_drawn = shown;
+        ui_trace::state("controls_drawn", shown, Some(self.state.position));
         if shown && !self.minimized {
             self.sync_seek(window, cx);
         }
@@ -623,6 +656,7 @@ impl PlayScreen {
         let hidden = !self.controls_shown();
         self.controls_until = Instant::now() + SHOW_FOR;
         self.controls_drawn = true;
+        ui_trace::state("controls_drawn", true, Some(self.state.position));
         if hidden {
             if let Some(p) = &self.player {
                 self.state = p.state();
@@ -778,6 +812,7 @@ impl PlayScreen {
         if pic && !self.transparent_applied {
             self.transparent_applied = true;
             window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+            ui_trace::event("window_background", "transparent", Some(self.state.position));
         }
         self.sync_overlay();
     }
@@ -1810,6 +1845,19 @@ impl Render for PlayScreen {
         let skip_prompt = (!self.info_open && !self.queue_open && !self.cast_open)
             .then(|| self.active_skip_prompt())
             .flatten();
+        if ui_trace::enabled() {
+            let pos = Some(st.position);
+            ui_trace::state("draw.black_cover", !has_pic, pos);
+            ui_trace::state("draw.spinner", busy || (!has_pic && error.is_none()), pos);
+            ui_trace::state("draw.error_cover", error.is_some(), pos);
+            ui_trace::state("draw.controls", self.controls_shown(), pos);
+            ui_trace::state("draw.next_prompt", skip_prompt.as_ref().map_or("none", |p| p.label.as_str()), pos);
+            ui_trace::state("draw.info_drawer", self.info_open, pos);
+            ui_trace::state("draw.queue_drawer", self.queue_open, pos);
+            ui_trace::state("draw.menu", self.menu_open, pos);
+            ui_trace::state("draw.cast_open", self.cast_open, pos);
+            ui_trace::state("draw.fullscreen", fullscreen, pos);
+        }
         let slot = div()
             .id("video")
             .relative()

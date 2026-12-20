@@ -919,6 +919,13 @@ impl PearTube {
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
         peartube::keychain::configure_main_window_metal_memory();
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if crate::ui_trace::enabled() {
+                let pos = match &this.screen {
+                    Screen::Play(play) => Some(play.read(cx).position()),
+                    _ => None,
+                };
+                crate::ui_trace::state("window_active", window.is_window_active(), pos);
+            }
             if window.is_window_active() {
                 this.idle_trim_task = None;
                 this.prefetch_visible_room_art(cx);
@@ -10510,6 +10517,30 @@ impl Render for PearTube {
         };
         let transparent_video = matches!(&self.screen, Screen::Play(play) if play.read(cx).has_picture());
         let transparent_root = transparent_video || video_mini_bar.is_some();
+        if crate::ui_trace::enabled() {
+            use crate::ui_trace::state;
+            let pos = match &self.screen {
+                Screen::Play(play) => Some(play.read(cx).position()),
+                _ => None,
+            };
+            let screen_name = match &self.screen {
+                Screen::Welcome => "welcome",
+                Screen::List => "list",
+                Screen::Settings(_) => "settings",
+                Screen::Play(_) => "play",
+            };
+            state("app.screen", screen_name, pos);
+            state("app.root_bg", if transparent_root { "transparent" } else { "opaque" }, pos);
+            state("app.window_active", window.is_window_active(), pos);
+            state("app.error_banner", self.error.is_some(), pos);
+            state("app.notice_banner", self.notice.is_some(), pos);
+            state("app.pair_banner", global_pair_banner.is_some(), pos);
+            state("app.modal.cast", cast_popup.is_some(), pos);
+            state("app.modal.add", add_popup.is_some(), pos);
+            state("app.modal.sources", sources_popup.is_some(), pos);
+            state("app.modal.migration", migration_popup.is_some(), pos);
+            state("app.mini_bar", video_mini_bar.is_some(), pos);
+        }
         let remote_bar = if !is_video && !is_welcome {
             self.render_cast_remote_bar(cx).map(IntoElement::into_any_element)
         } else {

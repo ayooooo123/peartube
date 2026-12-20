@@ -9274,7 +9274,7 @@ class AppModel(private val app: Application) {
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = watch.inLibrary,
+            saved = externalVideoSaveStarted(watch),
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
@@ -9287,6 +9287,25 @@ class AppModel(private val app: Application) {
             },
         )
         return selectedEntry to session
+    }
+
+    /**
+     * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
+     * from this state, so playing the video again while its save runs keeps the Save button off.
+     */
+    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
+        val libraryIds = entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
+        val activeAcquireIds = acquireJobs.value.mapNotNullTo(HashSet()) { job ->
+            job.id.lowercase(Locale.ROOT).takeIf { job.isActive }
+        }
+        val status = externalSaveStatus(
+            watch = watch,
+            pageId = watch.id.ifBlank { watch.webpageUrl.trim() },
+            saves = externalSaves.value,
+            libraryIds = libraryIds,
+            activeAcquireIds = activeAcquireIds,
+        )
+        return status.video != ExternalSaveState.Unsaved
     }
 
     fun playExternalVideoStream(

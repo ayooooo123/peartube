@@ -1,0 +1,148 @@
+package com.peartube.receiver
+
+import android.app.Application
+import android.content.Context
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import com.peartube.app.DiscoverWatchResult
+import com.peartube.app.Settings
+import com.peartube.app.externalSaveKey
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/** The Save to PearTube button of the TV player for an external video. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class)
+class TvPlayerSaveTest {
+    private val watch = DiscoverWatchResult(
+        id = "youtube:abc123def45",
+        title = "Sample video",
+        webpageUrl = "https://www.youtube.com/watch?v=abc123def45",
+        acquireId = "clip:abcdef0123456789",
+        streamUrl = "/v1/discover/stream/abc123def45",
+    )
+    private val saveKey = externalSaveKey(watch.webpageUrl, audioOnly = false)
+
+    // A saved channel makes the TV start as a linked TV, which can save.
+    private val model = ApplicationProvider.getApplicationContext<Context>().let { ctx ->
+        Settings(tracker = "a".repeat(64)).save(File(ctx.noBackupFilesDir, "cast"))
+        TvModel(ctx, ReceiverWorker(ctx))
+    }
+
+    // The local relay. It takes each save as job j1 and lists that job with the status that the test sets.
+    private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    private val saves = AtomicInteger()
+    @Volatile private var jobStatus = "downloading"
+    private val relayThread = thread(isDaemon = true) {
+        while (true) {
+            val client = try { relay.accept() } catch (_: SocketException) { break }
+            // A client that hangs up early ends only its own request.
+            try { client.use { answer(it) } } catch (_: IOException) { continue }
+        }
+    }
+
+    private fun answer(client: Socket) {
+        val input = client.getInputStream().buffered()
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next < 0) return
+            head.append(next.toChar())
+        }
+        val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+        repeat(length) { input.read() }
+        val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
+        val reply = when (head.toString().substringBefore(" HTTP/")) {
+            "POST /v1/acquire" -> job.also { saves.incrementAndGet() }
+            "GET /v1/jobs" -> JSONObject().put("jobs", if (saves.get() > 0) JSONArray().put(job) else JSONArray())
+            else -> null
+        }
+        val body = (reply ?: JSONObject().put("error", "not in this test")).toString().toByteArray()
+        val status = if (reply == null) "404 Not Found" else "200 OK"
+        val header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        client.getOutputStream().apply {
+            write(header.toByteArray() + body)
+            flush()
+        }
+    }
+
+    private fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+
+    // The engine runs the relay above.
+    @Before fun useTheRelay() {
+        @Suppress("UNCHECKED_CAST")
+        (model.field("_apiUrl") as MutableStateFlow<String?>).value = "http://127.0.0.1:${relay.localPort}"
+    }
+
+    @After fun closeTheRelay() {
+        relay.close()
+        relayThread.join(3_000)
+    }
+
+    // The model goes on after each answer of the relay on the main looper, which runs only when the test runs it.
+    private fun waitFor(what: String, done: () -> Boolean) {
+        repeat(500) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (done()) return
+            Thread.sleep(10)
+        }
+        fail("timed out: $what")
+    }
+
+    // True when the player shows Saved to PearTube.
+    private fun playerSaved(): Boolean? {
+        shadowOf(Looper.getMainLooper()).idle()
+        return model.activePlayback.value?.external?.saved
+    }
+
+    // Save to PearTube in the player. The relay takes the save as job j1, and the TV reads the job list.
+    private fun saveFromThePlayer() {
+        model.saveActiveExternalStream(target = "local")
+        waitFor("the TV read job j1") { model.acquireJobs.value.any { it.jobId == "j1" } }
+    }
+
+    // Watch Now on the video page plays the video again while the player's save of it runs. The new player must
+    // show Saved to PearTube, and a tap on that button must not start a second job.
+    @Test fun replayWhileThePlayerSaveRunsShowsSaved() {
+        model.playExternalVideoStream(watch)
+        assertEquals("before the save", false, playerSaved())
+        saveFromThePlayer()
+
+        model.playExternalVideoStream(watch)
+        assertEquals("while the job downloads", true, playerSaved())
+        model.saveActiveExternalStream(target = "local")
+        waitFor("no save request runs") { model.externalSaves.value.jobs[saveKey]?.jobId == "j1" }
+        assertEquals("saves after a tap on Saved to PearTube", 1, saves.get())
+    }
+
+    // Save to PearTube in the player starts a save. When the download fails, the player offers Save again.
+    @Test fun playerOffersSaveAgainWhenItsSaveFails() {
+        model.playExternalVideoStream(watch)
+        saveFromThePlayer()
+        assertEquals("while the job downloads", true, playerSaved())
+
+        jobStatus = "failed"
+        model.refreshAcquireJobs()
+        waitFor("the TV read the failed job") { model.acquireJobs.value.any { it.jobId == "j1" && it.isFailed } }
+        assertEquals("after the download failed", false, playerSaved())
+    }
+}

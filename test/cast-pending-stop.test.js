@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import SecretStream from '@hyperswarm/secret-stream'
 import Protomux from 'protomux'
 import { createCastController, createReceiver } from '../src/cast.js'
@@ -258,6 +259,14 @@ for (const outcome of ['stop', 'unreachable', 'new play']) {
   })
 }
 
+// Fails by assertion, not by the test's timeout, when `promise` stalls.
+async function within(promise, what) {
+  const stalled = Symbol('stalled')
+  const value = await Promise.race([promise, delay(5000, stalled, { ref: false })])
+  assert.notEqual(value, stalled, `${what} stalled`)
+  return value
+}
+
 test('a Play sent while a Stop-only dial waits on the TV plays once that Stop ends', async (t) => {
   const stopping = Promise.withResolvers()
   const held = Promise.withResolvers()
@@ -273,13 +282,13 @@ test('a Play sent while a Stop-only dial waits on the TV plays once that Stop en
     }
   })
   reply.resolve()
-  await first
+  await within(first, 'the first Play')
   const stop = cast.castStop()
-  await stopping.promise
+  await within(stopping.promise, 'the Stop-only dial')
   const next = Promise.allSettled([play('B')])
   held.resolve()
-  await stop
-  const [b] = await next
+  await within(stop, 'Stop')
+  const [b] = await within(next, 'the Play')
   assert.equal(b.status, 'fulfilled', b.reason?.message)
   assert.deepEqual(commands, ['load', 'stop', 'load'])
   assert.equal(tv.state().entry.title, 'B')

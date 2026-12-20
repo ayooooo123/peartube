@@ -8,7 +8,6 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import com.peartube.app.ActiveExternalPlayback
 import com.peartube.app.AppModel
 import com.peartube.app.DiscoverWatchResult
 import com.peartube.app.ExternalDiscoveryApi
@@ -40,7 +39,7 @@ import java.net.Socket
 import java.net.SocketException
 import kotlin.concurrent.thread
 
-/** The external video page while the player of its video saves the video. */
+/** The save state of an external video on its page and in its player. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h844dp-xhdpi",
     shadows = [ShadowNoEngineBridge::class], instrumentedPackages = ["com.peartube.shared"])
@@ -56,6 +55,14 @@ class PlayerSaveTest {
         webpageUrl = "https://www.youtube.com/watch?v=abc123def45",
         acquireId = "clip:abcdef0123456789",
         streamUrl = "/v1/discover/stream/abc123def45",
+    )
+    // A related video. The page can move on to it while the player keeps the video above.
+    private val related = DiscoverWatchResult(
+        id = "youtube:bcd234efg56",
+        title = "Related video",
+        webpageUrl = "https://www.youtube.com/watch?v=bcd234efg56",
+        acquireId = "clip:1122334455667788",
+        streamUrl = "/v1/discover/stream/bcd234efg56",
     )
 
     // The local relay. It takes the save as job j1 and lists that job with the status that the test sets.
@@ -138,14 +145,41 @@ class PlayerSaveTest {
         assertTrue("the relay took the save", saveTaken)
     }
 
+    // Save video on the page starts a save, and the relay takes the save as job j1.
+    private fun saveFromThePage() {
+        rule.onNodeWithText("Save video").performClick()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            model.discoverSubmittingIds.value.isEmpty()
+        }
+        assertTrue("the relay took the save", saveTaken)
+    }
+
+    // The page moves on to the related video, as after a tap on it. The player keeps its video.
+    private fun openRelatedPage() {
+        @Suppress("UNCHECKED_CAST")
+        (model.field("_externalVideoWatch") as MutableStateFlow<DiscoverWatchResult?>).value = related
+        activity.setContent { ExternalVideoWatchScreen(model, url = related.webpageUrl, onBack = {}) }
+        rule.waitForIdle()
+    }
+
+    // The download of job j1 fails, and the app reads a job list that shows the failure.
+    private fun failTheJob() {
+        jobStatus = "failed"
+        model.refreshAcquireJobs()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            model.acquireJobs.value.any { it.jobId == "j1" && it.isFailed }
+        }
+        rule.waitForIdle()
+    }
+
     // The player saves the video whose page is open below it. As after Save video on the page, the page follows
     // the save by its job: it reads Saving… while the relay downloads, and In library once the job is done.
     @Test fun pageShowsInLibraryWhenThePlayerSaveEndsNotWhenItStarts() {
         openPage()
-        model.activeExternalPlayback.value = ActiveExternalPlayback(
-            token = "", id = watch.acquireId, title = watch.title, canSaveToPearTube = true,
-            discoverUrl = watch.webpageUrl,
-        )
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
 
         saveFromThePlayer()
         assertEquals("while the job downloads", 0, count(hasText("In library")))
@@ -176,12 +210,7 @@ class PlayerSaveTest {
     // Save off. When the download fails, the page offers Save video again, and the open player offers Save again.
     @Test fun playerOffersSaveAgainWhenThePageSaveFails() {
         openPage()
-        rule.onNodeWithText("Save video").performClick()
-        rule.waitUntil(5_000) {
-            rule.waitForIdle()
-            model.discoverSubmittingIds.value.isEmpty()
-        }
-        assertTrue("the relay took the save", saveTaken)
+        saveFromThePage()
         rule.onNodeWithText("Watch").performClick()
         rule.waitForIdle()
         assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
@@ -192,6 +221,35 @@ class PlayerSaveTest {
             rule.waitForIdle()
             count(hasText("Save video")) == 1
         }
+        assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
+    }
+
+    // Save video on the page of video A, then Watch. The page moves on to the related video B while the player of
+    // A stays open, for example minimized. When the download of A fails, the player of A offers Save again.
+    @Test fun playerOffersSaveAgainWhenThePageSaveFailsAfterThePageMovedOn() {
+        openPage()
+        saveFromThePage()
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
+
+        openRelatedPage()
+        failTheJob()
+        assertEquals("the player keeps video A", watch.webpageUrl, model.activeExternalPlayback.value?.discoverUrl)
+        assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
+    }
+
+    // The player of video A saves A while the page shows the related video B. When the download fails, the player
+    // offers Save again.
+    @Test fun playerOffersSaveAgainWhenItsSaveFailsWhileThePageShowsAnotherVideo() {
+        openPage()
+        rule.onNodeWithText("Watch").performClick()
+        rule.waitForIdle()
+        openRelatedPage()
+
+        saveFromThePlayer()
+        assertEquals("while the job downloads", true, model.activeExternalPlayback.value?.saved)
+        failTheJob()
         assertEquals("after the download failed", false, model.activeExternalPlayback.value?.saved)
     }
 }

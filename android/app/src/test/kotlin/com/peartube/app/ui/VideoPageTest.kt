@@ -43,7 +43,9 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
+import java.time.Duration
 import kotlin.math.abs
 
 /** A synthetic paused video. Only the JNI boundary and the offline worker are shadowed. */
@@ -68,9 +70,15 @@ class VideoPageTest {
             var subtitle = -1
             var position = 5_000L
             var background = false
+            var waitingForPeers = false
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
-            @JvmStatic @Implementation fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean) = 1L
+            // The proof also exercises the old five-argument call.
+            @JvmStatic @JvmOverloads @Implementation
+            fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
+                waitingForPeers = isBitTorrent
+                return 1L
+            }
             @JvmStatic @Implementation fun close(handle: Long) {}
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
@@ -78,7 +86,9 @@ class VideoPageTest {
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) { subtitle = stream }
             @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { position = ms }
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
-            @JvmStatic @Implementation fun state(handle: Long) = """{
+            @JvmStatic @Implementation fun state(handle: Long) = if (position == 0L) {
+                """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
+            } else """{
                 "positionMs":$position,"durationMs":120000,"playing":false,"buffering":false,"ended":false,
                 "videoWidth":1280,"audio":$audio,"subtitle":$subtitle,
                 "tracks":[{"kind":"audio","stream":3,"title":"Main","codec":"aac"},
@@ -102,11 +112,11 @@ class VideoPageTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    private fun show(current: ActiveVideo = video, library: List<Entry> = emptyList()) {
+    private fun show(current: ActiveVideo = video, library: List<Entry> = emptyList(), buffering: Boolean = false) {
         activity.actionBar?.hide()
         Player.audio = 5
         Player.subtitle = -1
-        Player.position = 5_000L
+        Player.position = if (buffering) 0L else 5_000L
         Player.background = false
         model.activeVideo.value = current
         model.videoMode.value = VideoDisplayMode.Fullscreen
@@ -121,12 +131,12 @@ class VideoPageTest {
         } else {
             activity.setContent {
                 val mode = model.videoMode.collectAsState().value
-                if (mode != VideoDisplayMode.Closed) VideoSessionHost(model, host, current.entry, mode = mode)
+                if (mode != VideoDisplayMode.Closed) VideoSessionHost(model, host, current.entry, playbackId = current.playbackId, mode = mode)
             }
         }
         rule.waitUntil(5_000) {
             rule.waitForIdle()
-            model.videoDurationMs.value == 120_000L
+            if (buffering) model.videoBuffering.value else model.videoDurationMs.value == 120_000L
         }
         rule.waitForIdle()
     }
@@ -151,6 +161,25 @@ class VideoPageTest {
     private fun samplePlayer() {
         rule.mainClock.advanceTimeBy(300)
         rule.waitForIdle()
+    }
+
+    @Test fun externalTorrentOpensWithPeerWaitWithoutAnActiveProviderSession() {
+        show(ActiveVideo(video.entry.copy(source = "BitTorrent")))
+        assertTrue(Player.waitingForPeers)
+    }
+
+    @Test fun torrentFirstFrameAfterTwoMinutesKeepsTheSamePlayback() {
+        val torrent = video.entry.copy(source = "bittorrent")
+        model.activeExternalPlayback.value = ActiveExternalPlayback("", torrent.id, torrent.title, provider = torrent.source)
+        show(ActiveVideo(torrent, playbackId = 42L), buffering = true)
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(2))
+        samplePlayer()
+        rule.onNode(hasText("Connecting to BitTorrent peers…")).assertExists()
+        assertEquals(42L, model.activeVideo.value?.playbackId)
+        Player.position = 1_000L
+        samplePlayer()
+        assertTrue(model.playStarted)
+        assertEquals(42L, model.activeVideo.value?.playbackId)
     }
 
     @Test fun pickerBackReturnsToSettingsAndOffDisablesTheSelectedStream() {

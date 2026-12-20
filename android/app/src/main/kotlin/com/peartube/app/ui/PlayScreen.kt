@@ -140,6 +140,7 @@ import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ResumeSeekController
 import com.peartube.app.copyableVideoSourceLink
 import com.peartube.app.discoverBufferingStallTracker
+import com.peartube.app.isBitTorrentStream
 import com.peartube.app.Entry
 import com.peartube.app.LocalStreamProxy
 import com.peartube.app.MiniCorner
@@ -242,6 +243,7 @@ fun VideoSessionHost(
         if (entry.sourceKind == "external") entry
         else entries.firstOrNull { it.key == entry.key } ?: entries.firstOrNull { it.id == entry.id } ?: entry
     }
+    val isBitTorrent = liveEntry.isBitTorrentStream
     var handle by remember { mutableLongStateOf(0L) }
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
@@ -277,7 +279,7 @@ fun VideoSessionHost(
         }
     }
 
-    DisposableEffect(playbackId, liveEntry.streamUrl) {
+    DisposableEffect(playbackId, liveEntry.streamUrl, isBitTorrent) {
         model.playStarted = false
         openError = null
         model.setPlayerActive(true)
@@ -306,6 +308,7 @@ fun VideoSessionHost(
                         "auto",
                         frameRateMode,
                         false,
+                        isBitTorrent = isBitTorrent,
                     )
                 }
             } catch (e: Exception) {
@@ -509,16 +512,11 @@ fun VideoSessionHost(
         var waitingSince = SystemClock.uptimeMillis()
         var healthySince = 0L
         var markedHealthy = false
-        val extProvider = model.activeExternalPlayback.value?.provider.orEmpty()
-        val isBitTorrent = extProvider.equals("bittorrent", ignoreCase = true)
-        val startTimeoutMs = when {
-            liveEntry.sourceKind != "external" || isBitTorrent -> 90_000L
-            else -> 35_000L
-        }
-        val startTimeoutMsg = when {
-            isBitTorrent -> "Still waiting for BitTorrent peers to deliver this stream."
-            liveEntry.sourceKind == "external" -> "Upstream stream timed out waiting to start."
-            else -> "Still waiting for peers to send this video."
+        val startTimeoutMs = if (liveEntry.sourceKind == "external") 35_000L else 90_000L
+        val startTimeoutMsg = if (liveEntry.sourceKind == "external") {
+            "Upstream stream timed out waiting to start."
+        } else {
+            "Still waiting for peers to send this video."
         }
         val extSession = model.activeExternalPlayback.value
         val stallTracker = if (extSession?.isDiscoverVideo == true) {
@@ -565,7 +563,8 @@ fun VideoSessionHost(
             }
             if (st.positionMs > 0 || st.durationMs != null) waitingSince = nowMs
             val waiting = nowMs - waitingSince
-            if (st.positionMs == 0L && st.durationMs == null && st.error == null) {
+            // Reopening a torrent here would interrupt the native player's longer first-byte wait.
+            if (!isBitTorrent && st.positionMs == 0L && st.durationMs == null && st.error == null) {
                 if (waiting > startTimeoutMs && openError != startTimeoutMsg) {
                     openError = startTimeoutMsg
                 }
@@ -1213,7 +1212,7 @@ fun VideoSessionHost(
                     val src = ext?.discoverSource.orEmpty().trim()
                     val prov = ext?.provider.orEmpty().trim()
                     when {
-                        prov.equals("bittorrent", ignoreCase = true) -> "Connecting to BitTorrent peers…"
+                        isBitTorrent -> "Connecting to BitTorrent peers…"
                         src.isNotEmpty() -> {
                             val nice = src.replaceFirstChar { it.uppercaseChar() }
                             val q = ext?.selectedQualityId.orEmpty().trim()

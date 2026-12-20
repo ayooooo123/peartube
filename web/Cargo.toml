@@ -51,13 +51,13 @@ oxideav-ac3 = { version = "*", optional = true }
 oxideav-opus = { version = "*", optional = true }
 oxideav-mp3 = { version = "*", optional = true }
 oxideav-flac = { version = "*", optional = true }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
-audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a" }
-codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
-codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
-codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
-subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
-subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "d68ad1a988891d133d6a30b17870e4059400351a", optional = true }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
+audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87" }
+codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
+codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
+codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
+subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
+subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "9efd4adc81eb2ac2f3d1f27386c538fdce406a87", optional = true }
 
 [lints.clippy]
 todo = "deny"

@@ -128,6 +128,17 @@ class TvPlayerSaveTest {
         waitFor("the TV read job j1") { model.acquireJobs.value.any { it.jobId == "j1" } }
     }
 
+    // An audio save on the web keeps the acquire id of the video, and the engine keeps its music tags on the library
+    // item. Puts such an audio copy of the video in the library of the TV.
+    private fun putAnAudioCopyInTheLibrary() {
+        val audioCopy = Entry(
+            key = "b".repeat(64), id = watch.acquireId, title = watch.title, size = 1L, sha256 = "", local = true,
+            streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
+        )
+        @Suppress("UNCHECKED_CAST")
+        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = listOf(audioCopy)
+    }
+
     // Watch Now on the video page plays the video again while the player's save of it runs. The new player must
     // show Saved to PearTube, and a tap on that button must not start a second job.
     @Test fun replayWhileThePlayerSaveRunsShowsSaved() {
@@ -176,12 +187,7 @@ class TvPlayerSaveTest {
     // so an audio copy of the video in the library sets inLibrary of the watch result. With no save and no library
     // item of the video, a tap on Save in the player must save the video.
     @Test fun tapSavesTheVideoWhenOnlyAnAudioCopyIsInTheLibrary() {
-        val audioCopy = Entry(
-            key = "b".repeat(64), id = watch.acquireId, title = watch.title, size = 1L, sha256 = "", local = true,
-            streamUrl = "/v1/stream/audio", music = MusicMeta(title = watch.title),
-        )
-        @Suppress("UNCHECKED_CAST")
-        (model.field("_entries") as MutableStateFlow<List<Entry>>).value = listOf(audioCopy)
+        putAnAudioCopyInTheLibrary()
         model.playExternalVideoStream(watch.copy(inLibrary = true))
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
@@ -197,5 +203,21 @@ class TvPlayerSaveTest {
         model.playExternalVideoStream(watch)
         model.saveActiveExternalStream(target = "local")
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
+    }
+
+    // A finished save of the video counts until the library shows the video. The audio copy has the acquire id of the
+    // video, but it is not the video: a tap on Save before the video arrives must not start a second save.
+    @Test fun tapDoesNotSaveAgainBeforeTheLibraryShowsTheSavedVideo() {
+        putAnAudioCopyInTheLibrary()
+        model.playExternalVideoStream(watch)
+        saveFromThePlayer()
+
+        jobStatus = "done"
+        model.refreshAcquireJobs()
+        waitFor("the TV read the finished save") { model.externalSaves.value.saved[saveKey] != null }
+        assertEquals("after the save finished", true, playerSaved())
+        model.saveActiveExternalStream(target = "local")
+        waitFor("no save request runs") { model.externalSaves.value.saved[saveKey] != null }
+        assertEquals("saves after a tap before the library shows the video", 1, saves.get())
     }
 }

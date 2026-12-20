@@ -163,7 +163,14 @@ jobs:
           path: ~/Library/Caches/peartube
           key: bare-kit-darwin-${{ hashFiles('worklet/bare-kit.sh', 'worklet/patches/*') }}
       - run: sh worklet/bare-kit.sh darwin
-      - run: sh desktop/bundle.sh --engine js
+      - run: sh desktop/bundle.sh --engine js --zip
+      # Diagnostic only (traced build, PR "do not merge"): the ditto zip keeps exec bits, links and signatures.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: peartube-traced-macos
+          path: desktop/target/release/PearTube-*-macos-*.zip
+          if-no-files-found: error
+          retention-days: 7
       - run: sh desktop/bundle.sh --receiver --engine js
       - name: Run G3 desktop state-file loader unit tests
         run: cargo test --manifest-path desktop/Cargo.toml --lib state_file

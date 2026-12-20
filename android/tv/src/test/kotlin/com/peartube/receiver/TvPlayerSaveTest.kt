@@ -65,12 +65,16 @@ class TvPlayerSaveTest {
 
     // The local relay. It takes each save as job j1 and lists that job with the status that the test sets. A relay
     // that restored j1 after a restart lists it before any save. With audioSave, j1 is an audio save: the engine keeps
-    // the music tags of an audio save on its job.
+    // the music tags of an audio save on its job. A test that sets jobs sets each job list itself: the relay lists
+    // jobs as they are when the TV reads the list, and then a failed save of another video whose job id counts the
+    // lists, list-1, list-2 and so on, so the test sees which list the TV read (readJobs).
     private val relay = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
     private val saves = AtomicInteger()
     @Volatile private var jobStatus = "downloading"
     @Volatile private var restored = false
     @Volatile private var audioSave = false
+    @Volatile private var jobs: List<JSONObject>? = null
+    private val lists = AtomicInteger()
     // True once the relay has shown job j1 as done, in the job list or in its answer to a save.
     @Volatile private var doneListed = false
     private val relayThread = thread(isDaemon = true) {
@@ -91,11 +95,10 @@ class TvPlayerSaveTest {
         }
         val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
         repeat(length) { input.read() }
-        val job = JSONObject().put("jobId", "j1").put("id", watch.acquireId).put("status", jobStatus)
-        if (audioSave) job.put("music", JSONObject().put("title", watch.title))
+        val j1 = job("j1", jobStatus, audio = audioSave)
         val reply = when (head.toString().substringBefore(" HTTP/")) {
-            "POST /v1/acquire" -> job.also { saves.incrementAndGet() }
-            "GET /v1/jobs" -> JSONObject().put("jobs", if (restored || saves.get() > 0) JSONArray().put(job) else JSONArray())
+            "POST /v1/acquire" -> j1.also { saves.incrementAndGet() }
+            "GET /v1/jobs" -> JSONObject().put("jobs", jobList(j1))
             else -> null
         }
         if (reply != null && jobStatus == "done" && (restored || saves.get() > 0)) doneListed = true
@@ -109,10 +112,23 @@ class TvPlayerSaveTest {
         }
     }
 
+    // A job of the relay: a save of the video unless [id] names another item. An audio save has music tags.
+    private fun job(jobId: String, status: String, id: String = watch.acquireId, audio: Boolean = false): JSONObject =
+        JSONObject().put("jobId", jobId).put("id", id).put("status", status).apply {
+            if (audio) put("music", JSONObject().put("title", watch.title))
+        }
+
+    private fun jobList(j1: JSONObject): JSONArray {
+        // The count comes first, so list n holds jobs as the test set them before it asked for list n.
+        val number = lists.incrementAndGet()
+        val set = jobs ?: return if (restored || saves.get() > 0) JSONArray().put(j1) else JSONArray()
+        return JSONArray(set + job("list-$number", "failed", id = otherVideo.id))
+    }
+
     // The library of the engine. The engine marks a save done only after the item of the save is in its library, so a
     // search that starts after the relay showed job j1 as done finds the item of j1, unless the user removed it since.
     // libraryBefore holds the other items. While a test holds searches, a search waits for its gate. With searchFails,
-    // a search fails.
+    // a search fails. The jobs that a test sets add no item: that test sets libraryBefore.
     @Volatile private var removed = false
     @Volatile private var searchFails = false
     private var libraryBefore: List<Entry> = emptyList()
@@ -193,6 +209,12 @@ class TvPlayerSaveTest {
         waitFor("the tap ended") { watch.webpageUrl !in savingUrls() }
     }
 
+    // A tap on Save to PearTube on the video page: the call of that button. Returns when the tap has ended.
+    private fun tapSaveOnThePage() {
+        model.saveExternalVideo(url = watch.webpageUrl, title = watch.title)
+        waitFor("the tap ended") { watch.webpageUrl !in savingUrls() }
+    }
+
     // Save to PearTube in the player. The relay takes the save as job j1, and the TV reads the job list.
     private fun saveFromThePlayer() {
         model.saveActiveExternalStream(target = "local")
@@ -202,6 +224,15 @@ class TvPlayerSaveTest {
     private fun readTheJob(what: String, status: (com.peartube.app.AcquireJob) -> Boolean) {
         model.refreshAcquireJobs()
         waitFor("the TV read the $what job") { model.acquireJobs.value.any { it.jobId == "j1" && status(it) } }
+    }
+
+    // The TV reads the job list, and the relay answers jobs. Returns when the TV has applied that list or a newer one.
+    private fun readJobs(what: String) {
+        val next = lists.get() + 1
+        model.refreshAcquireJobs()
+        waitFor("the TV read $what") {
+            model.acquireJobs.value.any { (it.jobId.removePrefix("list-").toIntOrNull() ?: 0) >= next }
+        }
     }
 
     // The library screen loads the library list; the list holds libraryBefore.
@@ -220,6 +251,12 @@ class TvPlayerSaveTest {
     private val otherVideo = videoItem.copy(
         key = "d".repeat(64), id = "clip:0123456789abcdef", title = "Another video", streamUrl = "/v1/stream/other",
     )
+
+    // An audio save of the video from this TV sends its own acquire id, and its library item has music tags.
+    private val audioId = TvStateLogic.normalizeDiscoverAcquireId(
+        watch.acquireId, watch.title, watch.creator.displayName, watch.webpageUrl, audioOnly = true,
+    )
+    private val audioItem = audioCopy.copy(key = "e".repeat(64), id = audioId)
 
     // Watch Now on the video page plays the video again while the player's save of it runs. The new player must
     // show Saved to PearTube, and a tap on that button must not start a second job.
@@ -472,6 +509,44 @@ class TvPlayerSaveTest {
         waitFor("the tap on Save reached the relay") { saves.get() == 1 }
     }
 
+    // After the user removed the video and saved it again, the engine lists the old done save of the video and the new
+    // save that runs, in either order. The new save runs, so the library search after that read, which has no video,
+    // does not free the Save button: a tap before the next read of the job list starts no save.
+    @Test fun aSaveThatRunsCountsWhenAnOldDoneSaveIsListedFirst() = newSaveBesideAnOldDoneSave(oldFirst = true)
+
+    @Test fun aSaveThatRunsCountsWhenAnOldDoneSaveIsListedLast() = newSaveBesideAnOldDoneSave(oldFirst = false)
+
+    private fun newSaveBesideAnOldDoneSave(oldFirst: Boolean) {
+        libraryBefore = listOf(otherVideo)
+        removed = true
+        val old = job("j0", "done")
+        val new = job("j1", "downloading")
+        jobs = if (oldFirst) listOf(old, new) else listOf(new, old)
+        readJobs("the old done save and the new save")
+        showTheLibrary()
+        model.playExternalVideoStream(watch)
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap while the new save runs", 0, saves.get())
+        assertEquals("while the new save runs", true, playerSaved())
+    }
+
+    // The engine lists a done job until it forgets it. Once a fresh library list decided the video of a done job, the
+    // same job list again must not hold the video: the player keeps offering Save, also while a library search runs,
+    // and a tap saves the video.
+    @Test fun aDoneJobListedAgainAfterTheLibraryDecidedHoldsNothing() {
+        removed = true
+        jobs = listOf(job("j0", "done"))
+        readJobs("the done job")
+        model.playExternalVideoStream(watch)
+        waitFor("the player offers Save") { playerSaved() == false }
+
+        holdSearches()
+        readJobs("the same done job again")
+        assertEquals("after the same done job again", false, playerSaved())
+        tapSaveInThePlayer()
+        assertEquals("saves after a tap on Save", 1, saves.get())
+    }
+
     // The video page shows the state of the player (A1): a restored done save of the video counts as in the library
     // before the fresh library list, and after it while the list holds the video. Its audio is another item.
     @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
@@ -504,6 +579,63 @@ class TvPlayerSaveTest {
             compose.onNodeWithText("Save to PearTube").performClick()
             waitFor("the tap on Save reached the relay") { saves.get() == 1 }
             waitFor("the page shows the save") { pageShows("Saving…") }
+        }
+    }
+
+    // The save request returned job j1, but the job lists of the relay do not show j1 yet. A list without j1 does not
+    // end the save: the page shows Saving…, and a tap starts no second save.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageShowsASaveWhoseJobTheJobListsDoNotShowYet() {
+        jobs = emptyList()
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            readJobs("a job list without j1")
+            assertTrue("after a job list without j1", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while the save runs", 1, saves.get())
+        }
+    }
+
+    // Once a job list showed job j1 running, a list without j1 means that the job ended and the engine forgot it. The
+    // save then waits for a library list from a search that started after that read: until that list, the page shows
+    // the video in the library, and a tap starts no save. That list has no video: the page offers Save again.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageWaitsForAFreshLibraryListWhenTheJobLeftTheJobList() {
+        jobs = listOf(job("j1", "downloading"))
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            readJobs("j1 running")
+            assertTrue("while j1 runs", pageShows("Saving…"))
+
+            val freshList = holdSearches()
+            jobs = emptyList()
+            readJobs("a job list without j1")
+            assertTrue("before the fresh library list", pageShows("In PearTube Library"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap before the fresh library list", 1, saves.get())
+
+            freshList.complete(Unit)
+            waitFor("the page offers Save to PearTube") { pageShows("Save to PearTube") }
+        }
+    }
+
+    // An audio save of the video is its own item: the audio acquire id of this TV, with music tags. While a job of it
+    // runs, the page shows Saving audio… on the audio button; once the library list holds its item, Audio saved. The
+    // video button offers Save to PearTube all along.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageShowsAnAudioSaveOnTheAudioButtonOnly() {
+        jobs = listOf(job("a1", "downloading", id = audioId, audio = true))
+        readJobs("the audio save")
+        onThePage {
+            assertTrue("audio, while its save runs", pageShows("Saving audio…"))
+            assertTrue("video, while the audio save runs", pageShows("Save to PearTube"))
+
+            libraryBefore = listOf(audioItem)
+            showTheLibrary()
+            assertTrue("audio, in the library", pageShows("Audio saved"))
+            assertTrue("video, with the audio item in the library", pageShows("Save to PearTube"))
         }
     }
 }

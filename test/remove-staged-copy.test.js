@@ -3,7 +3,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createNode } from '../src/index.js'
@@ -56,4 +64,51 @@ test('remove deletes the staged copy of the removed item and keeps the others', 
     'no staged copy is left without its library row'
   )
   assert.ok(updates > 0, 'the app is told to refresh')
+})
+
+test('remove keeps a different file that replaced the staged copy at the same path', async (t) => {
+  const storage = mkdtempSync(join(tmpdir(), 'pt-remove-replaced-'))
+  const staging = join(storage, 'staging')
+  mkdirSync(staging)
+  for (const name of ['resized.mp4', 'rewritten.mp4', 'same.mp4'])
+    writeFileSync(join(staging, name), randomBytes(SIZE))
+  const node = await createNode({ storage, bootstrap: [] })
+  const mirror = await createMirrorHost({ node, storage, acquirer: null, pollIntervalMs: 0 })
+  t.after(async () => {
+    await mirror.close()
+    await node.close()
+    rmSync(storage, { recursive: true, force: true })
+  })
+  const entries = await node.search()
+  const entry = (title) => {
+    const e = entries.find((x) => x.title === title)
+    assert.ok(e, `startup imports ${title}`)
+    return e
+  }
+  const resized = entry('resized')
+  const rewritten = entry('rewritten')
+  const same = entry('same')
+
+  // A different file now sits at each path and its import never ran, so the old ledger row stays.
+  const resizedPath = join(staging, 'resized.mp4')
+  writeFileSync(resizedPath, randomBytes(SIZE + 1))
+  writeFileSync(`${resizedPath}.json`, '{}')
+  // Same size and mtime, different bytes: only the hash tells them apart.
+  const rewrittenPath = join(staging, 'rewritten.mp4')
+  const { mtime } = statSync(rewrittenPath)
+  writeFileSync(rewrittenPath, randomBytes(SIZE))
+  utimesSync(rewrittenPath, mtime, mtime)
+  writeFileSync(`${rewrittenPath}.json`, '{}')
+
+  const fate = await mirror.forgetImported(
+    [resized, rewritten, same].map(({ id, sha256 }) => ({ id, sha256 }))
+  )
+  assert.equal(fate.get(`${resized.id}/${resized.sha256}`), 'kept')
+  assert.equal(fate.get(`${rewritten.id}/${rewritten.sha256}`), 'kept')
+  assert.equal(fate.get(`${same.id}/${same.sha256}`), 'deleted')
+  for (const p of [resizedPath, rewrittenPath]) {
+    assert.ok(existsSync(p), 'the replacement file survives')
+    assert.ok(existsSync(`${p}.json`), 'the replacement sidecar survives')
+  }
+  assert.equal(existsSync(join(staging, 'same.mp4')), false, 'the unchanged staged copy is deleted')
 })

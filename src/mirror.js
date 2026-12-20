@@ -1899,7 +1899,19 @@ export async function createMirrorHost({
           if (!out.has(fk)) out.set(fk, 'kept')
           continue
         }
+        // Another file may have replaced the recorded one at this path; delete only the recorded bytes.
         try {
+          const st = lstatSync(full)
+          if (!st.isFile() || st.size !== row.size || Math.trunc(st.mtimeMs) !== row.mtimeMs) {
+            if (!out.has(fk)) out.set(fk, 'kept')
+            continue
+          }
+          const hash = createHash('sha256')
+          for await (const chunk of createReadStream(full)) hash.update(chunk)
+          if (hash.digest('hex') !== row.sha256) {
+            if (!out.has(fk)) out.set(fk, 'kept')
+            continue
+          }
           unlinkSync(full)
         } catch (err) {
           if (err?.code !== 'ENOENT') {

@@ -3189,14 +3189,19 @@ class TvModel(
             if (!jobLists.accept(snapshot)) return@onSuccess
             _externalSaves.value = _externalSaves.value.reconcile(jobs, snapshot)
             _acquireJobs.value = jobs
+            if (jobs.any { it.isActive }) pollExternalSaves()
         }
     }
 
-    /** Reads the job list every 2 s while a save from the external video page runs, so its button follows it. */
+    /**
+     * Reads the job list every 2 s while a save from the external video page runs or a job is active, as the phone
+     * does, so the Save buttons of the page and the player follow it. A job that the engine restored after a restart
+     * has no save in this TV.
+     */
     private fun pollExternalSaves() {
         if (externalSavesPoll?.isActive == true) return
         externalSavesPoll = scope.launch {
-            while (_externalSaves.value.pending) {
+            while (_externalSaves.value.pending || _acquireJobs.value.any { it.isActive }) {
                 delay(2_000L)
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
             }

@@ -213,6 +213,9 @@ internal object TrackMatchVerifier {
         else -> false
     }
 
+    /** Trims Unicode White_Space like Rust `str::trim`; Kotlin `trim()` keeps U+0085 and drops U+001C–U+001F. */
+    internal fun trimWhiteSpace(raw: String): String = raw.trim { isWhiteSpace(it) }
+
     /** Splits on White_Space, drops empty pieces, and joins with one space. */
     private fun collapseWhiteSpace(raw: CharSequence): String = buildString(raw.length) {
         var gap = false
@@ -265,14 +268,14 @@ internal object TrackMatchVerifier {
      * engine, so a one-character CJK name before " & " still counts as an artist.
      */
     internal fun primaryArtist(rawArtist: String): String {
-        val trimmed = rawArtist.trim()
+        val trimmed = trimWhiteSpace(rawArtist)
         if (trimmed.isEmpty()) return ""
         val low = asciiLower(trimmed)
         for (sep in PRIMARY_ARTIST_SEPARATORS) {
             val idx = low.indexOf(sep)
             if (idx < 0) continue
             val head = trimmed.substring(0, idx)
-            if (head.toByteArray(Charsets.UTF_8).size >= 2) return head.trim()
+            if (head.toByteArray(Charsets.UTF_8).size >= 2) return trimWhiteSpace(head)
         }
         return trimmed
     }
@@ -280,7 +283,6 @@ internal object TrackMatchVerifier {
     internal fun meaningfulTokens(raw: String): List<String> {
         val cleaned = asciiLower(stripEditionParens(raw))
         return TOKEN_SPLIT_RE.split(cleaned)
-            .map { it.trim() }
             .filter { tok ->
                 tok.isNotEmpty() &&
                     tok !in STOP_WORDS &&
@@ -296,7 +298,7 @@ internal object TrackMatchVerifier {
         val cleaned = asciiLower(stripEditionParens(raw))
             .replace("'", "")
             .replace("\u2019", "")
-        val rawToks = TOKEN_SPLIT_RE.split(cleaned).map { it.trim() }.filter { it.isNotEmpty() }
+        val rawToks = TOKEN_SPLIT_RE.split(cleaned).filter { it.isNotEmpty() }
         val out = ArrayList<String>(rawToks.size)
         val seen = HashSet<String>(rawToks.size)
         val parts = HashSet<String>()
@@ -325,11 +327,11 @@ internal object TrackMatchVerifier {
             val leftIsArtist = leftToks.isNotEmpty() &&
                 artistTokens.all { it in leftToks } &&
                 leftToks.size <= artistTokens.size + 2
-            if (leftIsArtist && right.isNotBlank()) return right.trim()
+            if (leftIsArtist && trimWhiteSpace(right).isNotEmpty()) return trimWhiteSpace(right)
             val rightIsArtist = rightToks.isNotEmpty() &&
                 artistTokens.all { it in rightToks } &&
                 rightToks.size <= artistTokens.size + 2
-            if (rightIsArtist && left.isNotBlank()) return left.trim()
+            if (rightIsArtist && trimWhiteSpace(left).isNotEmpty()) return trimWhiteSpace(left)
         }
         return candTitle
     }
@@ -357,10 +359,10 @@ internal object TrackMatchVerifier {
         expectedDurationSec: Int = 0,
         strictArtistField: Boolean = false,
     ): Boolean {
-        val tTitle = targetTitle.trim()
-        val tArtist = targetArtist.trim()
-        val cTitle = candTitle.trim()
-        val cArtist = candArtist.trim()
+        val tTitle = trimWhiteSpace(targetTitle)
+        val tArtist = trimWhiteSpace(targetArtist)
+        val cTitle = trimWhiteSpace(candTitle)
+        val cArtist = trimWhiteSpace(candArtist)
         if (cTitle.isEmpty()) return false
 
         // Duration guard: reject short snippets and tracks whose runtime diverges sharply.

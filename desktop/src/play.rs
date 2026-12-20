@@ -509,6 +509,7 @@ impl PlayScreen {
     }
 
     fn tick(&mut self, ended: bool, window: &mut Window, cx: &mut Context<Self>) {
+        ui_trace::heartbeat(Some(self.state.position));
         let Some(player) = &self.player else { return };
         let prev_shown = self.controls_drawn || self.minimized;
         let prev = (

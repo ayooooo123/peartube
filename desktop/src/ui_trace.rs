@@ -2,6 +2,8 @@
 //!
 //! Set `PEARTUBE_UI_TRACE=<path>` to append one line per event to `<path>`:
 //! `mono_ms=<since first event> unix_ms=<wall clock> pos_ms=<media position or -> <key>=<value>`.
+//! While set, `heartbeat` adds `hb=1 overlay=<..> controls_drawn=<..>` at most once
+//! per second so a steady stretch still proves the trace was live.
 //! The variable is read once; when unset every call returns after one
 //! `LazyLock` load and formats nothing.
 
@@ -16,12 +18,15 @@ struct Trace {
     file: File,
     start: Instant,
     last: HashMap<&'static str, String>,
+    last_hb: Option<Instant>,
 }
+
+const HEARTBEAT: Duration = Duration::from_secs(1);
 
 static TRACE: LazyLock<Option<Mutex<Trace>>> = LazyLock::new(|| {
     let path = std::env::var_os("PEARTUBE_UI_TRACE")?;
     let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
-    Some(Mutex::new(Trace { file, start: Instant::now(), last: HashMap::new() }))
+    Some(Mutex::new(Trace { file, start: Instant::now(), last: HashMap::new(), last_hb: None }))
 });
 
 fn trace() -> Option<&'static Mutex<Trace>> {
@@ -51,6 +56,23 @@ pub fn event(key: &str, value: impl Display, pos: Option<Duration>) {
         && let Ok(mut trace) = trace.lock()
     {
         trace.write(pos, key, &value);
+    }
+}
+
+/// Logs `hb=1` with the last logged overlay/controls_drawn state, at most once per second.
+pub fn heartbeat(pos: Option<Duration>) {
+    if let Some(trace) = trace()
+        && let Ok(mut trace) = trace.lock()
+    {
+        let now = Instant::now();
+        if trace.last_hb.is_some_and(|t| now.duration_since(t) < HEARTBEAT) {
+            return;
+        }
+        trace.last_hb = Some(now);
+        let overlay = trace.last.get("overlay").map_or("-", String::as_str);
+        let controls = trace.last.get("controls_drawn").map_or("-", String::as_str);
+        let value = format!("1 overlay={overlay} controls_drawn={controls}");
+        trace.write(pos, "hb", &value);
     }
 }
 

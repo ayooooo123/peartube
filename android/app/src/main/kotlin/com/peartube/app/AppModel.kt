@@ -6007,6 +6007,17 @@ class AppModel(private val app: Application) {
                 externalSaves.value = externalSaves.value.library(ids)
             }
         }
+        // While the page of the playing video is open, the player shows the save state of that page: Save turns off
+        // while the page saves the video, and comes back when the save fails or its item leaves the library.
+        scope.launch {
+            val pages = combine(_externalVideoWatch, externalSaves, acquireJobs, entries) { page, _, _, _ -> page }
+            pages.collect { page ->
+                val active = activeExternalPlayback.value?.takeIf { it.isDiscoverVideo } ?: return@collect
+                if (page == null || page.webpageUrl != active.discoverUrl) return@collect
+                val saved = externalVideoSaveStarted(page)
+                if (active.saved != saved) activeExternalPlayback.value = active.copy(saved = saved)
+            }
+        }
         // Pins download in the engine; poll them so the background policy sees each one finish.
         scope.launch {
             while (true) {
@@ -9292,6 +9303,7 @@ class AppModel(private val app: Application) {
     /**
      * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
      * from this state, so playing the video again while its save runs keeps the Save button off.
+     * While the page is open, the player follows this state (see the collector in init).
      */
     private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
         val libraryIds = entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }

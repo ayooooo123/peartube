@@ -390,9 +390,14 @@ private const val JOB_NOT_FOUND = "Job not found"
  * The HTTP status that the local route of the HRPC call [method] answers for [error], or null when it has none. Only
  * the answer of the engine to `jobs.get` that it holds no such job has one: 404, as over HTTP. A timeout, a stopped
  * engine or any other error does not show whether the engine holds the job.
+ *
+ * The answer of the engine can sit below the first cause: on its way up, coroutines can copy an exception and keep
+ * the original as the cause of the copy (stack trace recovery).
  */
-fun hrpcFailureStatus(method: String, error: Throwable): Int? =
-    if (method == "jobs.get" && (error.cause as? BareRpcRemoteException)?.message == JOB_NOT_FOUND) 404 else null
+fun hrpcFailureStatus(method: String, error: Throwable): Int? {
+    val remote = generateSequence(error) { it.cause }.firstNotNullOfOrNull { it as? BareRpcRemoteException }
+    return if (method == "jobs.get" && remote?.message == JOB_NOT_FOUND) 404 else null
+}
 
 /** Pure route mapper from local `/v1/...` peer routes onto HRPC `controlCall` methods and JSON params. */
 fun mapLoopbackRouteToHrpc(

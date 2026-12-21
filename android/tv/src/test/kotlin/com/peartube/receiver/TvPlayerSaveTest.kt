@@ -251,8 +251,13 @@ class TvPlayerSaveTest {
         fail("timed out: $what")
     }
 
-    // Lets the TV act for about 1.5 s on what it read, or until [changed] holds. A TV that changes the page after a
-    // reply of the relay has, by then, the answers to the requests that the reply made it send.
+    // The jobs that the saves of the TV follow now.
+    private fun followedJobs(): List<String> =
+        model.saves.value.running.values.mapNotNull { (it as? TvSave.Running)?.jobId }
+
+    // Lets the TV act for about 1.5 s on what it read, or until [changed] holds. A TV that changes its saves after a
+    // reply of the relay has, by then, the answers to the requests that the reply made it send. [changed] reads the
+    // model only: a check of the page renders it, and rendering can move the clock of the TV, so a poll could run.
     private fun letTheTvSettle(changed: () -> Boolean) {
         repeat(150) {
             shadowOf(Looper.getMainLooper()).idle()
@@ -818,8 +823,7 @@ class TvPlayerSaveTest {
             jobs = listOf(job("j2", "downloading"))
             readJobs("a job list with j2 running and without j1")
             waitFor("the save of j1 ended, and a library list decided it") {
-                model.saves.value.running.values.none { (it as? TvSave.Running)?.jobId == "j1" } &&
-                    !model.saves.value.awaitsLibrary
+                "j1" !in followedJobs() && !model.saves.value.awaitsLibrary
             }
             assertTrue("while j2 runs", pageShows("Saving…"))
             tapSaveOnThePage()
@@ -840,7 +844,8 @@ class TvPlayerSaveTest {
 
             jobs = emptyList()
             readJobs("a job list without s1")
-            letTheTvSettle { pageShows("Save to PearTube") }
+            letTheTvSettle { "s1" !in followedJobs() }
+            assertEquals("the jobs that saves follow after a job list without s1", listOf("s1"), followedJobs())
             assertTrue("after a job list without s1", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while s1 runs", 0, saves.get())
@@ -871,7 +876,8 @@ class TvPlayerSaveTest {
                 val read = lists.get() + 1
                 model.refreshAcquireJobs()
                 waitFor("the relay answered $reply") { lists.get() >= read }
-                letTheTvSettle { pageShows("Save to PearTube") }
+                letTheTvSettle { "j1" !in followedJobs() }
+                assertEquals("the jobs that saves follow after the reply $reply", listOf("j1"), followedJobs())
                 assertTrue("after the reply $reply", pageShows("Saving…"))
                 tapSaveOnThePage()
                 assertEquals("saves after a tap after the reply $reply", 1, saves.get())
@@ -901,10 +907,11 @@ class TvPlayerSaveTest {
             waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
             waitFor("the TV read the job list after the save") { lists.get() == first + 1 }
 
+            // The TV applies a job list to its saves before it shows the jobs of the list, and the list after the save
+            // stays held: nothing but the list from before the save can have changed the save here.
             beforeTheSave.countDown()
             waitFor("the TV applied the list from before the save") { listApplied(first) }
-            letTheTvSettle { pageShows("Save to PearTube") }
-            assertTrue("after the list from before the save", pageShows("Saving…"))
+            assertEquals("the jobs that saves follow after the list from before the save", listOf("j1"), followedJobs())
             tapSaveOnThePage()
             assertEquals("saves after a tap while j1 runs", 1, saves.get())
 

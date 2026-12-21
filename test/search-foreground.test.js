@@ -264,6 +264,81 @@ test(
   }
 )
 
+// Two callers of one run, one relay answering empty at once and one answering with the hit after the second joined.
+for (const renewed of [false, true]) {
+  test(
+    `both callers of a ${renewed ? 'renewed' : 'first'} run get the hit of a slow relay after another answered empty`,
+    { timeout: 20_000 },
+    async (t) => {
+      const cells = await Promise.all(
+        ['foreground', 'background'].map(async (first) => {
+          const { gs, connectRelay } = setup(t)
+          const empty = await connectRelay({ has: () => false })
+          const holder = await connectRelay({ delayMs: 400 })
+          if (renewed) assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+          return { first, gs, empty, holder }
+        })
+      )
+      if (renewed) jumpClock(t, 10_500)
+      const got = await Promise.all(
+        cells.map(async ({ first, gs, empty, holder }) => {
+          const a = gs.searchGlobal({ ...ARGS, background: first === 'background' })
+          await sleep(50)
+          const b = gs.searchGlobal({ ...ARGS, background: first !== 'background' })
+          const [gotA, gotB] = (await Promise.all([a, b])).map(titles)
+          return { first, a: gotA, b: gotB, asks: [asks(empty), asks(holder)] }
+        })
+      )
+      const hit = ['Harbour Light']
+      const each = renewed ? 2 : 1
+      assert.deepEqual(
+        got,
+        cells.map(({ first }) => ({ first, a: hit, b: hit, asks: [each, each] }))
+      )
+    }
+  )
+}
+
+// A renewal that finds nothing: the second caller returns once both relays answered, the first waits on for a new one.
+async function sharedRenewal(t) {
+  const { gs, connectRelay } = setup(t)
+  let has = true
+  await connectRelay({ has: () => false })
+  await connectRelay({ has: () => has, delayMs: 300 })
+  assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+  has = false
+  jumpClock(t, 10_500)
+  let settled = false
+  const first = gs.searchGlobal(ARGS).finally(() => (settled = true))
+  await sleep(50)
+  assert.deepEqual(await gs.searchGlobal({ ...ARGS, background: true }), [])
+  assert.equal(settled, false, 'the first caller still waits')
+  return { gs, first }
+}
+
+test(
+  'a cast tap finds the old relay until the last caller of a shared refresh returns',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, first } = await sharedRenewal(t)
+    assert.equal(gs.holdersOf(FILE).length, 1, 'one caller returned, the other still waits')
+    assert.deepEqual(await first, [])
+    assert.equal(gs.holdersOf(FILE).length, 0, 'gone once the last caller returned without it')
+  }
+)
+
+test(
+  'a shared refresh that a caller still waits on keeps the old relay for at most 60 s',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, first } = await sharedRenewal(t)
+    assert.equal(gs.holdersOf(FILE).length, 1)
+    jumpClock(t, 60_000)
+    assert.equal(gs.holdersOf(FILE).length, 0)
+    await first
+  }
+)
+
 test('asked again after an empty answer, the relay is asked again and its new file is found', async (t) => {
   const { gs, connectRelay } = setup(t)
   let has = false

@@ -52,6 +52,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -343,6 +344,22 @@ class MusicRoomTest {
         awaitSave(file) { FavoriteArtistReducer.decode(it).singleOrNull()?.browseId == "artist-x" }
         assertEquals("only the external follow survives restart", listOf("artist-x"),
             FavoriteArtistFileStore(file).load().map { it.browseId })
+    }
+
+    // Screens compare catalog lists on the main thread; an unchanged album must stay the same object to keep that cheap.
+    @Test fun aRefreshKeepsUnchangedAlbumsAsTheSameObjects() {
+        val a = song("a-1", "Song 1")
+        val b = song("b-1", "Song 2", artist = "Artist B", album = "Album B")
+        val model = start { it.entries.value = listOf(a, b) }
+        val before = model.catalog.value
+        // A refresh parses every entry into a new object; only the Album B song found a seeder.
+        model.entries.value = listOf(a.copy(), b.copy(seeders = 1))
+        rule.waitForIdle()
+        val after = model.catalog.value
+        assertEquals("the catalog shows the new seeder", 1,
+            after.albums.single { it.artist == "Artist B" }.items.single().entry.seeders)
+        assertSame("Album A did not change", before.albums.single { it.artist == "Artist A" },
+            after.albums.single { it.artist == "Artist A" })
     }
 
     @Test fun independentlyLikedCopiesMergeIntoOnePlayingRowAndQueueEntry() {

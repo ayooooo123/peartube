@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -1188,8 +1189,9 @@ class AppModel(private val app: Application) {
         .map { it.lastOrNull() ?: Screen.Main }
         .stateIn(scope, SharingStarted.Eagerly, Screen.Main)
 
+    // Each rebuild keeps the previous catalog's unchanged tiles, so screens compare catalog lists by identity.
     val catalog: StateFlow<LibraryCatalog> = entries
-        .map { LibraryCatalog.build(it) }
+        .runningFold(LibraryCatalog.Empty) { previous, list -> LibraryCatalog.build(list, previous) }
         .stateIn(scope, SharingStarted.Eagerly, LibraryCatalog.Empty)
 
     val cast = MutableStateFlow(CastStatus())

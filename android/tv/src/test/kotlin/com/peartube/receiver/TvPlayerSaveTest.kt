@@ -70,7 +70,9 @@ class TvPlayerSaveTest {
     // that restored j1 after a restart lists it before any save. With audioSave, j1 is an audio save: the engine keeps
     // the music tags of an audio save on its job. A test that sets jobs sets each job list itself: the relay lists
     // jobs as they are when the TV reads the list, and then a failed save of another video whose job id counts the
-    // lists, list-1, list-2 and so on, so the test sees which list the TV read (readJobs).
+    // lists, list-1, list-2 and so on, so the test sees which list the TV read (readJobs). With listReply, the relay
+    // answers each read of the job list with that reply as it is. A test can hold the answer to one read of the job
+    // list (holdList): the relay makes that list when the read arrives, and sends it when the test lets it.
     // Asked for one job (GET /v1/jobs/{id}), the relay answers with that job as the engine holds it: from engineJobs,
     // or from the jobs that its job lists show while engineJobs is null. It answers 404 when it holds no such job, as
     // the engines do. lookups counts these requests, askedFor holds the jobs that they ask for, and lookupLists the
@@ -89,6 +91,8 @@ class TvPlayerSaveTest {
     @Volatile private var saveGate: CountDownLatch? = null
     @Volatile private var answerGate: CountDownLatch? = null
     @Volatile private var lookupFails = false
+    @Volatile private var listReply: JSONObject? = null
+    private val listGates = ConcurrentHashMap<Int, CountDownLatch>()
     private val lists = AtomicInteger()
     private val lookups = AtomicInteger()
     private val askedFor: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -129,7 +133,13 @@ class TvPlayerSaveTest {
                 }
                 j1
             }
-            request == "GET /v1/jobs" -> JSONObject().put("jobs", jobList(j1))
+            request == "GET /v1/jobs" -> {
+                // The count comes first, so list n holds jobs as the test set them before it asked for list n.
+                val number = lists.incrementAndGet()
+                val list = listReply ?: JSONObject().put("jobs", jobList(j1, number))
+                listGates[number]?.await(10, TimeUnit.SECONDS)
+                list
+            }
             request.startsWith("GET /v1/jobs/") -> {
                 // The answer is the job as the engine holds it when the request arrives. The count of lookups grows
                 // last, so a test that sees it grow sees the other records of the request too.
@@ -163,19 +173,25 @@ class TvPlayerSaveTest {
         }
     }
 
-    // A job of the relay: a save of the video unless [id] names another item. An audio save has music tags.
-    private fun job(jobId: String, status: String, id: String = watch.acquireId, audio: Boolean = false): JSONObject =
-        JSONObject().put("jobId", jobId).put("id", id).put("status", status).apply {
-            if (audio) put("music", JSONObject().put("title", watch.title))
-        }
+    // A job of the relay: a save of the video unless [id] names another item. An audio save has music tags. [plugin]
+    // names the provider that runs the job, as the engine lists it.
+    private fun job(
+        jobId: String,
+        status: String,
+        id: String = watch.acquireId,
+        audio: Boolean = false,
+        plugin: String? = null,
+    ): JSONObject = JSONObject().put("jobId", jobId).put("id", id).put("status", status).apply {
+        if (audio) put("music", JSONObject().put("title", watch.title))
+        if (plugin != null) put("plugin", plugin)
+    }
 
     // The jobs that the job lists show: [set], the jobs that the test set, or else j1 after a save or a restart.
     private fun listed(set: List<JSONObject>?, j1: JSONObject): List<JSONObject> =
         set ?: if (restored || saves.get() > 0) listOf(j1) else emptyList()
 
-    private fun jobList(j1: JSONObject): JSONArray {
-        // The count comes first, so list n holds jobs as the test set them before it asked for list n.
-        val number = lists.incrementAndGet()
+    // Job list [number].
+    private fun jobList(j1: JSONObject, number: Int): JSONArray {
         val set = jobs ?: return JSONArray(listed(null, j1))
         return JSONArray(set + job("list-$number", "failed", id = otherVideo.id))
     }
@@ -189,6 +205,9 @@ class TvPlayerSaveTest {
 
     // Answers for one job wait from now on until the test counts down the returned gate.
     private fun holdAnswers() = CountDownLatch(1).also { answerGate = it }
+
+    // The answer to read [number] of the job list waits until the test counts down the returned gate.
+    private fun holdList(number: Int) = CountDownLatch(1).also { listGates[number] = it }
 
     // The library of the engine. The engine marks a save done only after the item of the save is in its library, so a
     // search that starts after the relay showed job j1 as done finds the item of j1, unless the user removed it since.
@@ -230,6 +249,16 @@ class TvPlayerSaveTest {
             Thread.sleep(10)
         }
         fail("timed out: $what")
+    }
+
+    // Lets the TV act for about 1.5 s on what it read, or until [changed] holds. A TV that changes the page after a
+    // reply of the relay has, by then, the answers to the requests that the reply made it send.
+    private fun letTheTvSettle(changed: () -> Boolean) {
+        repeat(150) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (changed()) return
+            Thread.sleep(10)
+        }
     }
 
     // True when the player shows Saved to PearTube.
@@ -771,6 +800,118 @@ class TvPlayerSaveTest {
             assertTrue("after the failed save request", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while j1 runs", 1, saves.get())
+        }
+    }
+
+    // The save request returned j1, and a job list showed j1 running. Then a job list leaves j1 out and shows job j2
+    // of the same video running: the engine forgot j1, and j2 saves the video again, as a save from another device
+    // does. The save of j1 waits for a library list, and that list has no video. j2 still runs: the page shows
+    // Saving…, and a tap starts no second save.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageKeepsSavingWhileAnotherJobOfTheVideoRunsAfterItsJobLeftTheJobList() {
+        jobs = listOf(job("j1", "downloading"))
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            readJobs("j1 running")
+
+            jobs = listOf(job("j2", "downloading"))
+            readJobs("a job list with j2 running and without j1")
+            waitFor("the save of j1 ended, and a library list decided it") {
+                model.saves.value.running.values.none { (it as? TvSave.Running)?.jobId == "j1" } &&
+                    !model.saves.value.awaitsLibrary
+            }
+            assertTrue("while j2 runs", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while j2 runs", 1, saves.get())
+        }
+    }
+
+    // The engine restored job s1, a Soulseek save of the video: Soulseek keeps its jobs on disk. A job list showed s1
+    // running. Then the engine starts its providers again, as after the account link reopened the node: until they
+    // run, the job lists of the engine, and its answer for a job, leave out every provider job, s1 too. A job list
+    // without s1 then ends nothing: the page goes on showing Saving…, and a tap starts no save.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageKeepsASoulseekSaveThatAJobListLeavesOutWhileTheProvidersStart() {
+        jobs = listOf(job("s1", "transferring", plugin = "soulseek"))
+        readJobs("the restored Soulseek save")
+        onThePage {
+            assertTrue("while s1 runs", pageShows("Saving…"))
+
+            jobs = emptyList()
+            readJobs("a job list without s1")
+            letTheTvSettle { pageShows("Save to PearTube") }
+            assertTrue("after a job list without s1", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while s1 runs", 0, saves.get())
+        }
+    }
+
+    // The save request returned j1, and a job list showed j1 running. Then the engine forgot j1, but the replies to the
+    // next reads of the job list are no job lists: no jobs, jobs that are no list, a job that is no object, provider
+    // jobs that are no list. Such a reply shows nothing about j1: the page goes on showing Saving…, and a tap starts
+    // no second save. Then a job list that holds no job ends the save.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageKeepsTheSaveWhenAReplyToAJobListReadIsNoJobList() {
+        jobs = listOf(job("j1", "downloading"))
+        onThePage {
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            readJobs("j1 running")
+
+            jobs = emptyList()
+            val replies = listOf(
+                JSONObject(),
+                JSONObject().put("jobs", JSONObject()),
+                JSONObject().put("jobs", JSONArray().put(1)),
+                JSONObject().put("jobs", JSONArray()).put("providerJobs", "none"),
+            )
+            for (reply in replies) {
+                listReply = reply
+                val read = lists.get() + 1
+                model.refreshAcquireJobs()
+                waitFor("the relay answered $reply") { lists.get() >= read }
+                letTheTvSettle { pageShows("Save to PearTube") }
+                assertTrue("after the reply $reply", pageShows("Saving…"))
+                tapSaveOnThePage()
+                assertEquals("saves after a tap after the reply $reply", 1, saves.get())
+            }
+
+            listReply = JSONObject().put("jobs", JSONArray())
+            model.refreshAcquireJobs()
+            waitFor("the page offers Save to PearTube after a job list with no job") { pageShows("Save to PearTube") }
+        }
+    }
+
+    // The TV reads the job list, and then the user taps Save, and the engine takes the save as j1. The list from that
+    // first read has no job of the video and arrives only after the save request returned j1: that read started
+    // before the save, so its list shows nothing about j1. The page goes on showing Saving…, and a tap starts no
+    // second save. The list from the read that started after the save has no j1 either: the engine forgot j1, and the
+    // page offers Save again.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun aJobListFromAReadBeforeTheSaveEndsNothing() {
+        jobs = emptyList()
+        val first = lists.get() + 1
+        val beforeTheSave = holdList(first)
+        val afterTheSave = holdList(first + 1)
+        onThePage {
+            model.refreshAcquireJobs()
+            waitFor("the TV read the job list before the save") { lists.get() == first }
+            compose.onNodeWithText("Save to PearTube").performClick()
+            waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
+            waitFor("the TV read the job list after the save") { lists.get() == first + 1 }
+
+            beforeTheSave.countDown()
+            waitFor("the TV applied the list from before the save") { listApplied(first) }
+            letTheTvSettle { pageShows("Save to PearTube") }
+            assertTrue("after the list from before the save", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap while j1 runs", 1, saves.get())
+
+            afterTheSave.countDown()
+            waitFor("the page offers Save to PearTube after the list from after the save") {
+                pageShows("Save to PearTube")
+            }
         }
     }
 

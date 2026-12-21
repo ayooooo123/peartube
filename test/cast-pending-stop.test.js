@@ -259,6 +259,29 @@ for (const outcome of ['stop', 'unreachable', 'new play']) {
   })
 }
 
+test('Stop reaches the TV on the reconnect in flight when no later dial connects', async (t) => {
+  const dial = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const { cast, tv, first, reply, commands } = await setup(t, {
+    batchClose: true,
+    async beforeDial(n) {
+      if (n === 1) return
+      if (n > 2) throw new Error('The peer did not connect')
+      dial.resolve()
+      await resume.promise
+    }
+  })
+  reply.resolve()
+  await Promise.race([dial.promise, first])
+  const stop = Promise.allSettled([cast.castControl({ action: 'stop' })])
+  resume.resolve()
+  const [result] = await stop
+  await first
+  assert.equal(tv.state().playing, false)
+  assert.equal(result.status, 'fulfilled', result.reason?.message)
+  assert.deepEqual(commands, ['load', 'stop'])
+})
+
 // Fails by assertion, not by the test's timeout, when `promise` stalls.
 async function within(promise, what) {
   const stalled = Symbol('stalled')

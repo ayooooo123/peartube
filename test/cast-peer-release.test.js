@@ -12,6 +12,7 @@ import { describe, test } from 'node:test'
 import SecretStream from '@hyperswarm/secret-stream'
 import { createCastController, idleCastState } from '../src/cast.js'
 import { pairedToWire, serveControl, stateToWire } from '../src/cast-control.js'
+import { createCastStreamRelay } from '../src/cast-relay.js'
 import { createNodeMethods } from '../worklet/node-methods.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -135,17 +136,57 @@ function worker(t, { lan, at } = {}) {
   return { methods, node }
 }
 
-test('Stop during worker LAN setup prevents playback on the TV', async (t) => {
-  const lan = Promise.withResolvers()
-  const { methods, node } = worker(t, { lan: lan.promise })
-  const play = methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/film.mp4' })
-  await methods.castStop()
-  lan.resolve()
-  const [result] = await Promise.allSettled([play])
-  assert.deepEqual(node.commands, [])
-  assert.equal(node.playing, undefined)
-  assert.equal(result.status, 'rejected')
-})
+for (const method of ['castStop', 'castControl']) {
+  test(`${method} during worker LAN setup prevents playback on the TV`, async (t) => {
+    const lan = Promise.withResolvers()
+    const { methods, node } = worker(t, { lan: lan.promise })
+    const play = methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/film.mp4' })
+    // castControl has no session to stop yet and says so; it must still cancel the Play.
+    await Promise.allSettled([methods[method]({ action: 'stop' })])
+    lan.resolve()
+    const [result] = await Promise.allSettled([play])
+    assert.deepEqual(node.commands, [])
+    assert.equal(node.playing, undefined)
+    assert.equal(result.status, 'rejected')
+  })
+}
+
+for (const point of ['subscribe', 'load']) {
+  test(`Stop succeeds when the TV answers a pending ${point} before it`, async (t) => {
+    const waiting = Promise.withResolvers()
+    const answer = Promise.withResolvers()
+    const stopping = Promise.withResolvers()
+    const stopped = Promise.withResolvers()
+    const { methods, node } = worker(t, {
+      async at(where, n) {
+        if (where === point && n === 2) {
+          waiting.resolve()
+          await answer.promise
+        }
+        if (where === 'stop') {
+          stopping.resolve()
+          await stopped.promise
+        }
+      }
+    })
+    await methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/A' })
+    const next = Promise.allSettled([
+      methods.castPlay({ receiverId: 'tv', streamUrl: 'https://media.example/B' })
+    ])
+    await waiting.promise
+    const stop = Promise.allSettled([methods.castControl({ action: 'stop' })])
+    await stopping.promise
+    answer.resolve()
+    // The replaced Play may only end, and close the channel, once the TV has answered Stop.
+    await Promise.race([next, sleep(200)])
+    stopped.resolve()
+    const [result] = await stop
+    assert.equal(result.status, 'fulfilled', result.reason?.message)
+    assert.equal((await next)[0].status, 'rejected')
+    assert.equal(node.commands.at(-1).action, 'stop')
+    assert.equal((await methods.castStatus()).session, null)
+  })
+}
 
 async function serveFilm(t, bytes) {
   const server = createServer((req, res) => res.end(bytes))
@@ -153,6 +194,21 @@ async function serveFilm(t, bytes) {
   t.after(() => server.close())
   return `http://127.0.0.1:${server.address().port}/film`
 }
+
+test('a replaced Play neither exposes its stream nor revokes the one on the TV', async (t) => {
+  const relay = createCastStreamRelay()
+  t.after(() => relay.close())
+  const url = await relay.expose(await serveFilm(t, 'film B'), '192.168.1.25')
+  const [old] = await Promise.allSettled([
+    relay.expose(await serveFilm(t, 'film A'), '192.168.1.25', () => {
+      throw new Error('A newer cast or stop replaced this one')
+    })
+  ])
+  const response = await fetch(url.replace('192.168.1.25', '127.0.0.1'))
+  assert.equal(response.status, 200)
+  assert.equal(await response.text(), 'film B')
+  assert.equal(old.status, 'rejected')
+})
 
 test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
   const warming = Promise.withResolvers()

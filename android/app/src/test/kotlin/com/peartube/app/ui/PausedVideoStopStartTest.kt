@@ -318,6 +318,21 @@ class PausedVideoStopStartTest {
     }
 
     @Test
+    fun stopPressedWhileAwayAtTheStartSavesTheStart() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        model.dispatchMediaAction(MediaAction.SeekTo, seekPositionMs = 0L)
+        Player.positionMs = 0L // the player reached the start
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        // The user went back to the start, so the next open starts there; no older position may come back.
+        assertEquals(0L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
     fun playingVideoIsNotSuspended() {
         show(playing = true)
 

@@ -1,6 +1,7 @@
 package com.peartube.app.ui
 
 import android.app.Application
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
@@ -13,6 +14,7 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.MediaAction
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.VideoDisplayMode
+import com.peartube.app.VideoQueueItem
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.shared.RecentWatchEntry
@@ -30,6 +32,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -51,6 +54,9 @@ class PausedVideoStopStartTest {
     private val host = PlayerHost(activity)
     private val model = AppModel(activity.application)
     private val video = ActiveVideo(Entry("test", "video", "Sample film", 0L, "", false, streamUrl = "", sourceKind = "external"))
+
+    /** Next in the queue after [video]: a video on the device that the live catalog lists, so it opens at once. */
+    private val nextFilm = Entry("next", "video2", "Next film", 0L, "", true, streamUrl = "http://127.0.0.1:9/next")
 
     /**
      * The JNI boundary with the engine's transport (`peartube-media` `crates/player/src/engine/mod.rs`): `play` and
@@ -154,6 +160,27 @@ class PausedVideoStopStartTest {
     private fun returnToApp() {
         controller.start().resume()
         rule.waitForIdle()
+    }
+
+    /** Puts [nextFilm] after [video] in the queue, as Add to queue does while [video] plays. */
+    private fun queueNextFilm() {
+        model.entries.value = listOf(nextFilm)
+        model.enqueueVideo(VideoQueueItem(entry = nextFilm, title = nextFilm.title))
+        assertTrue("the queue has a next video", model.videoQueue.value.hasNext)
+    }
+
+    /**
+     * Runs the main looper, not Compose, until [done] or for 5 s. The app does not recompose while it is stopped, so a test
+     * of the app away must not make it recompose.
+     */
+    private fun awaitWhileAway(done: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!done()) {
+            if (System.nanoTime() > deadline) return false
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10L)
+        }
+        return true
     }
 
     @Test
@@ -437,5 +464,56 @@ class PausedVideoStopStartTest {
         returnToApp()
 
         assertEquals(emptyList<String>(), Player.calls)
+    }
+
+    @Test
+    fun nextPressedWhileAwayStopsTheOldVideoAndSavesWhereItPlayed() {
+        show(playing = true)
+        queueNextFilm()
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        // The lockscreen and notification Next buttons go through the media service.
+        model.dispatchMediaAction(MediaAction.Next)
+        assertEquals("the queue moved on", nextFilm.key, model.activeVideo.value?.entry?.key)
+
+        assertEquals("the old video's saved position", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        assertTrue(
+            "the old video stops at once: ${Player.calls}",
+            Player.calls.any { it == "suspend 1" || it == "pause 1" || it == "close 1" },
+        )
+        returnToApp()
+
+        assertEquals("after the return", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun nextPressedWhileAwayPlaysTheNextVideoBeforeTheAppReturns() {
+        show(playing = true)
+        queueNextFilm()
+
+        leaveApp()
+        model.dispatchMediaAction(MediaAction.Next)
+        assertEquals("the queue moved on", nextFilm.key, model.activeVideo.value?.entry?.key)
+
+        assertTrue("the next video has its own player before the app returns", awaitWhileAway { Player.opened.get() == 2L })
+    }
+
+    @Test
+    fun videoEndingWhileAwayInBackgroundAudioPlaysTheNextVideoBeforeTheAppReturns() {
+        show(playing = true)
+        model.videoMode.value = VideoDisplayMode.BackgroundAudio
+        rule.waitForIdle()
+        queueNextFilm()
+
+        leaveApp()
+        Player.positionMs = 120_000L // the video played to its end
+        Player.playing = false
+        // Outside full screen the poll loop of the player screen calls this at the end. The harness does not run that loop
+        // while the app is away.
+        model.onVideoPlaybackEnded()
+        assertEquals("the queue moved on", nextFilm.key, model.activeVideo.value?.entry?.key)
+
+        assertTrue("the next video has its own player before the app returns", awaitWhileAway { Player.opened.get() == 2L })
     }
 }

@@ -26,12 +26,14 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -153,6 +155,19 @@ class TvPlayerRouteTest {
         assertEquals(listOf("pause", "close"), ShadowPlayer.commands)
         launcher.assertDoesNotExist()
         rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+    }
+
+    @Test
+    fun switchingTheReceiverOffGivesUpWakingTheTv() {
+        val screen = shadowOf(controller.get())
+        app.setKeepReceiverAvailable(true)
+        settle()
+        assertTrue(screen.showWhenLocked)
+        assertTrue(screen.turnScreenOn)
+        app.setKeepReceiverAvailable(false)
+        settle()
+        assertFalse(screen.showWhenLocked)
+        assertFalse(screen.turnScreenOn)
     }
 
     @Test

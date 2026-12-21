@@ -81,6 +81,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.peartube.app.BufferingStallTracker
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.LocalStreamProxy
+import androidx.lifecycle.lifecycleScope
 import com.peartube.app.MediaSegments
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
@@ -137,9 +138,14 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
         val app = application as ReceiverApp
+        // Off also gives up waking the TV and showing over its lock screen.
+        lifecycleScope.launch {
+            app.keepReceiverAvailable.collect { available ->
+                setShowWhenLocked(available)
+                setTurnScreenOn(available)
+            }
+        }
         player = PlayerHost(this)
         setContent {
             MaterialTheme(

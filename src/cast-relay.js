@@ -112,7 +112,7 @@ export function createCastStreamRelay() {
   }
 
   return {
-    async expose(targetUrl, lanHost) {
+    async expose(targetUrl, lanHost, checkIntent) {
       if (!isHttpStreamUrl(targetUrl) || !urlIsLoopback(targetUrl)) {
         throw new Error('Only local loopback stream URLs can be relayed.')
       }
@@ -121,9 +121,17 @@ export function createCastStreamRelay() {
         throw new Error('Connect to the same Wi-Fi/LAN as your TV to cast external streams.')
       }
       const listeningPort = await ensureListening()
+      checkIntent?.()
       const token = b4a.toString(hypercoreCrypto.randomBytes(16), 'hex')
       active = { token, target: new URL(targetUrl) }
       return `http://${host}:${listeningPort}/cast-relay/${token}`
+    },
+    // Stop can outlive this stream. Its cleanup must not revoke a replacement.
+    captureRelease() {
+      const stream = active
+      return () => {
+        if (active === stream) active = null
+      }
     },
     clear() {
       active = null

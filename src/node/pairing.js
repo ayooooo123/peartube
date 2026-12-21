@@ -26,10 +26,20 @@ const ZERO_NONCE = b4a.alloc(24)
 
 export function createDevicePairing(
   ctx,
-  { claimWithSeed = null, claimWithMnemonic = null, verifyCandidateLink = null } = {}
+  {
+    claimWithSeed = null,
+    claimWithMnemonic = null,
+    verifyCandidateLink = null,
+    inWriterOrder = (fn) => fn()
+  } = {}
 ) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
-  let joining = null // { sasCode, deviceName, startedAt }
+  // Each live pairJoin attempt's verification code ({ sasCode, deviceName, startedAt } or null),
+  // in start order. Attempts run side by side (a retry with another code while the first still
+  // looks for its inviter): the device shows the newest attempt's code, so a late answer of an
+  // older one neither replaces it nor clears it.
+  const joinCodes = new Map()
+  let joinAttempts = 0
   let lastEvent = null
   const changeListeners = new Set()
   const eventListeners = new Set()
@@ -59,13 +69,19 @@ export function createDevicePairing(
   const candHost = createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLink })
   const candDialer = createCandidateDialer(ctx, { notify, emitEvent })
 
+  function shownJoining() {
+    let newest = null
+    for (const code of joinCodes.values()) newest = code
+    return newest ? { ...newest } : null
+  }
+
   function status() {
     const hostSt = candHost.status()
     const acceptSt = candDialer.status()
     if (hostSt) {
       return {
         ...hostSt,
-        joining: joining ? { ...joining } : null,
+        joining: shownJoining(),
         accepting: acceptSt,
         lastEvent
       }
@@ -92,7 +108,7 @@ export function createDevicePairing(
               : null
           }
         : {}),
-      joining: joining ? { ...joining } : null,
+      joining: shownJoining(),
       accepting: acceptSt,
       lastEvent
     }
@@ -143,7 +159,7 @@ export function createDevicePairing(
       handlers: {
         async request(req, control) {
           const cur = active
-          if (!cur || Date.now() > cur.expiresAt) {
+          if (!cur || cur.consumed || Date.now() > cur.expiresAt) {
             return {
               approved: false,
               nonce: ZERO_NONCE,
@@ -230,6 +246,7 @@ export function createDevicePairing(
               nonceC: b4a.from(req.nonceC),
               channelWriterKeyHex: b4a.toString(req.channelWriterKey, 'hex'),
               accountWriterKeyHex: b4a.toString(req.accountWriterKey, 'hex'),
+              stopTimer: () => clearTimeout(reqTimer),
               resolve: (decision) => {
                 clearTimeout(reqTimer)
                 resolve(decision)
@@ -323,36 +340,51 @@ export function createDevicePairing(
       nonceC: req.nonceC
     })
     const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
+    let encrypted
     try {
-      if (
-        ctx.channel?.channel?.writable &&
-        ctx.channel.primaryKey === accountChannelKey &&
-        req.channelWriterKeyHex &&
-        !/^0+$/.test(req.channelWriterKeyHex) &&
-        req.channelWriterKeyHex !== ctx.channel.primaryKey
-      ) {
-        await ctx.channel
-          .grantWriter(req.channelWriterKeyHex, {
-            role: 'owner',
-            alias: req.deviceName,
-            indexer: true
-          })
-          .catch(() => {})
-      }
-      const { nonce, ciphertext } = encryptPairPayload(sessionKey, {
+      encrypted = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
         channelKey: accountChannelKey,
         accountKey: idVault.accountKey,
         inviterName: cur.deviceName
       })
-      const resolve = req.resolve
-      cur.pending = null
-      resolve({ approved: true, nonce, ciphertext, error: '' })
-      endActive('Pairing completed')
-      return { approved: true, deviceName: req.deviceName, sasCode: req.sasCode }
     } finally {
       zeroizeBuf(sessionKey)
     }
+    // The request is this approve's from here, before its first await: a cancel, a vault lock, a
+    // close or the request's timer sent behind it no longer deny it, so the device is approved
+    // exactly when its writer is granted and this approve says so. The single-use invite takes no
+    // other request while the grant runs.
+    cur.pending = null
+    cur.consumed = true
+    req.stopTimer()
+    if (
+      ctx.channel?.channel?.writable &&
+      ctx.channel.primaryKey === accountChannelKey &&
+      req.channelWriterKeyHex &&
+      !/^0+$/.test(req.channelWriterKeyHex) &&
+      req.channelWriterKeyHex !== ctx.channel.primaryKey
+    ) {
+      // A writer change, in the node's order of them: a rename of this writer reads its role
+      // after this grant, or writes before it.
+      await inWriterOrder(() =>
+        ctx.channel.grantWriter(req.channelWriterKeyHex, {
+          role: 'owner',
+          alias: req.deviceName,
+          indexer: true
+        })
+      ).catch(() => {})
+    }
+    req.resolve({
+      approved: true,
+      nonce: encrypted.nonce,
+      ciphertext: encrypted.ciphertext,
+      error: ''
+    })
+    // An end that ran during the grant ended this session already; a session started since is not
+    // this approve's to end.
+    if (active === cur) endActive('Pairing completed')
+    return { approved: true, deviceName: req.deviceName, sasCode: req.sasCode }
   }
 
   function deny(requestId, reason = 'denied') {
@@ -377,18 +409,24 @@ export function createDevicePairing(
   }
 
   function join(opts = {}) {
+    const attempt = ++joinAttempts
+    joinCodes.set(attempt, null)
     return runPairJoin(
       ctx,
       {
         claimWithSeed,
         claimWithMnemonic,
+        lanTopicName: `pair:join:${attempt}`,
         setJoining: (next) => {
-          joining = next
+          if (joinCodes.has(attempt)) joinCodes.set(attempt, next || null)
         },
         notify
       },
       opts
-    )
+    ).finally(() => {
+      joinCodes.delete(attempt)
+      notify()
+    })
   }
 
   return {

@@ -359,8 +359,9 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     const unpair = serveChannel(conn, {
       spec: PAIR_CANDIDATE,
       label: 'DevicePairCandidate',
-      onClose() {
-        if (active?.peer?.conn !== conn || active.delivering) return
+      // The phone's close and `result` end the session only on the channel its offer came on.
+      onClose(control) {
+        if (active?.peer?.control !== control || active.delivering) return
         failActive('disconnected', 'connection')
       },
       handlers: {
@@ -369,8 +370,8 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
         deliver: (req) => handleDeliver(conn, req)
       },
       events: {
-        result(res) {
-          if (active?.peer?.conn !== conn || active.delivering) return
+        result(res, control) {
+          if (active?.peer?.control !== control || active.delivering) return
           const reason = capUtf8Bytes(res?.reason || 'denied', PAIR_CANDIDATE_MAX_ERROR_BYTES)
           failActive(reason, 'approval', { rolledBack: Boolean(res?.rolledBack) })
         }

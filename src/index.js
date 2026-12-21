@@ -19,12 +19,7 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import {
-  overlayDeviceNames,
-  recordSelfDeviceLink,
-  renameDevice,
-  revokeDevice
-} from './node/devices.js'
+import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -259,6 +254,8 @@ async function openNode(
     return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
   }
 
+  const writerChanges = createWriterChanges(ctx)
+
   async function rotateEpoch() {
     if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
     if (!ctx.identity.idVault) throw new Error('Account vault required to rotate subscriber epochs')
@@ -308,7 +305,11 @@ async function openNode(
     }
   }
 
-  ctx.pairing = createDevicePairing(ctx, { claimWithSeed, claimWithMnemonic })
+  ctx.pairing = createDevicePairing(ctx, {
+    claimWithSeed,
+    claimWithMnemonic,
+    inWriterOrder: writerChanges.inWriterOrder
+  })
   undo.push(() => ctx.pairing.close())
   ctx.migrator = createMigrator(ctx)
   await ctx.net.initLan(createLan)
@@ -487,9 +488,9 @@ async function openNode(
     pairAccept: ctx.pairing.accept,
     onPairChange: ctx.pairing.onChange,
     onPairEvent: ctx.pairing.onEvent,
-    grantWriter: ctx.channel.grantWriter,
-    renameWriter: (writerKey, name) => renameDevice(ctx, writerKey, name),
-    revokeWriter: (writerKey, opts) => revokeDevice(ctx, writerKey, opts),
+    grantWriter: writerChanges.grantWriter,
+    renameWriter: writerChanges.renameWriter,
+    revokeWriter: writerChanges.revokeWriter,
     claimWithSeed,
     claimWithMnemonic,
     generateRecoveryPhrase,

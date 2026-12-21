@@ -32,6 +32,18 @@ export function createNodeMethods({
   castOnLan,
   getStorageContext
 }) {
+  // LAN setup can finish after Stop or a newer Play, before the controller even sees this request.
+  let intent = 0
+  async function openCast(method, params) {
+    const mine = intent
+    const controller = await castOnLan()
+    const check = () => {
+      if (mine !== intent) throw new Error('A newer cast or stop replaced this one')
+    }
+    check()
+    return controller[method](params, check)
+  }
+
   return {
     // `downloadUrl` saves a film through the loopback API, which names it by sniffing its container
     // (Content-Disposition), so the apps save with the right extension without sniffing bytes themselves.
@@ -244,10 +256,19 @@ export function createNodeMethods({
       c.removeReceiver(id)
       return c.status()
     },
-    castPlay: async (params) => (await castOnLan()).castPlay(params),
-    castAttach: async (params) => (await castOnLan()).castAttach(params),
-    castControl: async (params) => (await ensureCast()).castControl(params),
-    castStop: async (params) => (await ensureCast()).castStop(params),
+    castPlay: (params) => {
+      intent++
+      return openCast('castPlay', params)
+    },
+    castAttach: (params) => openCast('castAttach', params),
+    castControl: async (params) => {
+      if (params.action === 'stop') intent++
+      return (await ensureCast()).castControl(params)
+    },
+    castStop: async (params) => {
+      intent++
+      return (await ensureCast()).castStop(params)
+    },
     receiverReportState: async (params) =>
       (await ensureCast()).reportLocalReceiverState(params.state || params)
   }

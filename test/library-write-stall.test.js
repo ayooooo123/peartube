@@ -444,7 +444,7 @@ test(
       job(eighth).error,
       /Moving the saved files into the import folder failed: disk is full/
     )
-    assert.equal(job(eighth).retryable, undefined)
+    assert.equal(job(eighth).retryable, true, 'a Retry finishes the moves and downloads nothing')
     assert.deepEqual(readdirSync(workDir), [left], 'the only full copy is kept')
     assert.equal(files('Eighth').length, 1, 'the part copy is not imported')
     await until(async () => {

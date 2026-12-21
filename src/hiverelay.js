@@ -12,6 +12,7 @@ import c from 'compact-encoding'
 import sodium from 'sodium-native'
 import b4a from 'b4a'
 import { guardedFrame } from './guarded-frame.js'
+import * as peerRefs from './node/peer-refs.js'
 
 const HEX64 = /^[0-9a-f]{64}$/i
 const SEED_PROTOCOL_NAME = 'hiverelay-seed'
@@ -595,10 +596,9 @@ export function createHiverelaySeeder({
       }
     }
     if (!pubkey) return null
-    const pkBuf = b4a.from(pubkey, 'hex')
     if (!joinedPeers.has(pubkey)) {
       joinedPeers.add(pubkey)
-      node.swarm.joinPeer(pkBuf)
+      peerRefs.joinPeer(node.swarm, 'relay', pubkey)
     }
     const hasPeer = () =>
       [...node.peerConnections()].some(
@@ -611,12 +611,8 @@ export function createHiverelaySeeder({
     let nextRejoin = started + 10_000
     while (!closed && !hasPeer() && Date.now() - started < 45_000) {
       if (Date.now() >= nextRejoin) {
-        try {
-          node.swarm.leavePeer(pkBuf)
-          node.swarm.joinPeer(pkBuf)
-        } catch (err) {
-          void err
-        }
+        peerRefs.leavePeer(node.swarm, 'relay', pubkey)
+        peerRefs.joinPeer(node.swarm, 'relay', pubkey)
         nextRejoin = Date.now() + 10_000
       }
       await new Promise((resolve) => setTimeout(resolve, 150))
@@ -846,13 +842,7 @@ export function createHiverelaySeeder({
     epochTimer = null
     detachConnections?.()
     detachConnections = null
-    for (const pubkey of joinedPeers) {
-      try {
-        node.swarm.leavePeer(b4a.from(pubkey, 'hex'))
-      } catch (err) {
-        void err
-      }
-    }
+    for (const pubkey of joinedPeers) peerRefs.leavePeer(node.swarm, 'relay', pubkey)
     joinedPeers.clear()
     // Shutdown path: start the public leave/destroy calls but don't wait on DHT unannounces;
     // the node's swarm.destroy({ force: true }) right after ends them.

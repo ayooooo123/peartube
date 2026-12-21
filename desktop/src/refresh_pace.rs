@@ -1,13 +1,22 @@
-//! When the app reloads its library after the engine's `update` events.
+//! When the app reloads its library after the engine's `update` events. The engine sends one every
+//! 2 s while any peer is connected: keep-alive bytes count as traffic (worklet/worker.js,
+//! `transferTimer`). A reload costs it a full catalog listing, so an idle app must not answer each.
 
 #![forbid(unsafe_code)]
 
 use std::time::{Duration, Instant};
 
-/// Paces the library reloads that engine `update` events ask for.
+const FASTEST: Duration = Duration::from_secs(2);
+const SLOWEST: Duration = Duration::from_secs(16);
+
+/// Paces the library reloads that engine `update` events ask for. Each reload that finds nothing
+/// new doubles the gap to the next one, up to 16 s; one that finds something, or the window coming
+/// back, ends the wait. While nobody watches, updates only leave the library marked stale.
 #[derive(Debug, Default)]
 pub struct RefreshPace {
     pending: bool,
+    /// The last reload and the gap to keep after it. `None`: the next update reloads at once.
+    last: Option<(Instant, Duration)>,
 }
 
 impl RefreshPace {
@@ -16,18 +25,26 @@ impl RefreshPace {
         self.pending = true;
     }
 
-    /// The window came back into view.
-    pub fn hurry(&mut self) {}
+    /// The window came back, or the engine named a real change: a stale library is due now.
+    pub fn hurry(&mut self) {
+        self.last = None;
+    }
 
     /// How long until the library must be reloaded, or `None` while nothing asks for it.
     /// `watched`: the window can be seen, or music plays from the library.
-    pub fn due_in(&self, _now: Instant, _watched: bool) -> Option<Duration> {
-        self.pending.then_some(Duration::ZERO)
+    pub fn due_in(&self, now: Instant, watched: bool) -> Option<Duration> {
+        (self.pending && watched)
+            .then(|| self.last.map_or(Duration::ZERO, |(at, gap)| (at + gap).saturating_duration_since(now)))
     }
 
     /// The library was reloaded; `changed` tells whether that brought anything new.
-    pub fn reloaded(&mut self, _now: Instant, _changed: bool) {
+    pub fn reloaded(&mut self, now: Instant, changed: bool) {
         self.pending = false;
+        self.last = match self.last {
+            _ if changed => None,
+            Some((_, gap)) => Some((now, (gap * 2).min(SLOWEST))),
+            None => Some((now, FASTEST)),
+        };
     }
 }
 

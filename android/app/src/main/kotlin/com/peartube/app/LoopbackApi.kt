@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -210,6 +211,8 @@ data class AcquireJob(
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
     val idleMs: Long = 0L,
+    // The music tags of an audio save. The engine keeps them on the job and on the library item.
+    val music: MusicMeta? = null,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
@@ -293,23 +296,39 @@ data class AcquireJob(
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
                 idleMs = json.optLong("idleMs", 0L).coerceAtLeast(0L),
+                music = MusicMeta.from(json.optJSONObject("music")),
             )
         }
 
-        fun listFrom(json: JSONObject): List<AcquireJob> {
+        /**
+         * The jobs of a job list reply: `jobs`, then `providerJobs`. [strict] rejects a reply that is no job list:
+         * `jobs` is missing or no array, `providerJobs` is there and no array (null too), an entry is no object, or an
+         * entry has no `jobId` and no `id`. A caller that ends a save when the list leaves out its job needs that, so a
+         * reply that is no job list ends nothing.
+         */
+        fun listFrom(json: JSONObject, strict: Boolean = false): List<AcquireJob> {
             val out = ArrayList<AcquireJob>()
             val seen = HashSet<String>()
-            fun collect(arr: JSONArray?) {
-                if (arr == null) return
+            fun collect(name: String, required: Boolean) {
+                val arr = json.opt(name) as? JSONArray
+                if (arr == null) {
+                    if (strict && (required || json.has(name))) throw JSONException("$name is no array")
+                    return
+                }
                 for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
+                    val obj = arr.optJSONObject(i)
+                    if (obj == null) {
+                        if (strict) throw JSONException("$name[$i] is no object")
+                        continue
+                    }
                     val job = from(obj)
+                    if (strict && job.jobId.isBlank()) throw JSONException("$name[$i] has no job id")
                     val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
                     if (seen.add(key)) out.add(job)
                 }
             }
-            collect(json.optJSONArray("jobs"))
-            collect(json.optJSONArray("providerJobs"))
+            collect("jobs", required = true)
+            collect("providerJobs", required = false)
             return out
         }
     }
@@ -1901,11 +1920,12 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }
     }
 
-    suspend fun listJobs(): Result<List<AcquireJob>> = requestJson(
+    /** The job list of the engine. [strict]: see [AcquireJob.listFrom]. */
+    suspend fun listJobs(strict: Boolean = false): Result<List<AcquireJob>> = requestJson(
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json -> AcquireJob.listFrom(json) }
+    ).mapCatching { json -> AcquireJob.listFrom(json, strict) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")

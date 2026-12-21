@@ -64,7 +64,7 @@ const HARBOUR = formatWatchUri({
 })
 
 // A searcher on a LAN with no peers yet, and a way to connect a relay to it later.
-function setup(t) {
+function setup(t, opts = {}) {
   const swarm = fakeSwarm()
   const conns = new Set()
   const listeners = new Set()
@@ -79,7 +79,8 @@ function setup(t) {
     publicEntries: async () => [],
     onUpdate: () => {
       updates++
-    }
+    },
+    ...opts
   })
   t.after(() => gs.close())
   // The relay holds Harbour Light while `has()`, answers after `delayMs`, never if `silent()`, and like a real relay
@@ -118,6 +119,8 @@ function setup(t) {
 
 // Moves the clock `ms` ahead and keeps it running, so waits measured with Date.now() still end.
 function jumpClock(t, ms) {
+  if (t.ticking) return t.mock.timers.tick(ms)
+  t.ticking = true
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + ms })
   const tick = setInterval(() => t.mock.timers.tick(50), 50)
   t.after(() => clearInterval(tick))
@@ -207,39 +210,56 @@ test(
 )
 
 // Every order of: the user's search and a prewarm with the same words and id starting, the first one returning
-// (empty when no relay is there yet), the relay connecting, and 8 other prewarms filling the cache. In each the relay
-// is asked once, the search on screen shows its hit, and a cast link still names the relay.
+// (empty when no relay is there yet), the relay (answering in 450 ms) connecting, and 8 other prewarms filling the
+// cache between the two or after. In each the relay is asked once per run, both callers get the hit unless the first
+// returned before any relay, the search on screen shows it, and a cast link still names the relay.
 test(
   'a search and a prewarm with the same words share one run in every order',
   { timeout: 30_000 },
   async (t) => {
+    const others = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh'].map((w) => `${w} episode`)
     const cells = []
     for (const first of ['foreground', 'background'])
       for (const snapshot of [false, true])
         for (const peer of ['before', 'between', 'after'])
-          for (const evict of [false, true]) cells.push({ first, snapshot, peer, evict })
+          for (const evict of ['none', 'between', 'after'])
+            cells.push({ first, snapshot, peer, evict })
     const run = async ({ first, snapshot, peer, evict }) => {
       const { gs, connectRelay } = setup(t)
       let queries = null
-      const connect = async () => (queries = await connectRelay({ max: Infinity }))
+      const connect = async () => (queries = await connectRelay({ delayMs: 450, max: Infinity }))
+      const fill = () =>
+        Promise.all(others.map((query) => gs.searchGlobal({ query, background: true })))
+      let filled = null
       if (peer === 'before') await connect()
       const a = gs.searchGlobal({ ...ARGS, background: first === 'background' })
       if (snapshot) await a
       else await sleep(50)
+      if (evict === 'between') filled = fill()
       if (peer === 'between') await connect()
       const b = gs.searchGlobal({ ...ARGS, background: first !== 'background' })
       await sleep(50)
       if (peer === 'after') await connect()
-      await Promise.all([a, b])
-      if (evict) {
-        const others = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh'].map((w) => `${w} episode`)
-        await Promise.all(others.map((query) => gs.searchGlobal({ query, background: true })))
-      }
+      const [gotA, gotB] = (await Promise.all([a, b])).map(titles)
+      await filled
+      if (evict === 'after') await fill()
       const shown = titles(await gs.searchGlobal({ ...ARGS, cached: true }))
-      return { asks: asks(queries), shown, holders: gs.holdersOf(FILE).length }
+      return { a: gotA, b: gotB, asks: asks(queries), shown, holders: gs.holdersOf(FILE).length }
     }
     const got = await Promise.all(cells.map(async (c) => ({ ...c, ...(await run(c)) })))
-    const want = got.map((c) => ({ ...c, asks: 1, shown: ['Harbour Light'], holders: 1 }))
+    const hit = ['Harbour Light']
+    const want = got.map((c) => ({
+      ...c,
+      a: c.snapshot && c.peer !== 'before' ? [] : hit,
+      b: hit,
+      // A prewarm that already returned and was pushed out of the cache has ended: the search after it is a new run.
+      asks:
+        c.first === 'background' && c.snapshot && c.peer === 'before' && c.evict === 'between'
+          ? 2
+          : 1,
+      shown: hit,
+      holders: 1
+    }))
     assert.deepEqual(got, want)
   }
 )
@@ -274,7 +294,7 @@ test(
 )
 
 test(
-  'past 10 s a refresh no relay answers keeps the hit on screen and the relay that answered it',
+  'past 10 s a refresh no relay answers shows nothing old, but a cast of the row still shown finds its relay until it returns',
   { timeout: 20_000 },
   async (t) => {
     const { gs, connectRelay } = setup(t)
@@ -283,13 +303,93 @@ test(
     assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
     silent = true
     jumpClock(t, 10_500)
-    gs.searchGlobal({ ...ARGS, background: true }).catch(() => {})
+    const refresh = gs.searchGlobal({ ...ARGS, background: true })
     await sleep(100)
     assert.equal(asks(queries), 2)
-    assert.deepEqual(titles(await gs.searchGlobal({ ...ARGS, cached: true })), ['Harbour Light'])
-    assert.equal(gs.holdersOf(FILE).length, 1)
+    assert.deepEqual(
+      await gs.searchGlobal({ ...ARGS, cached: true }),
+      [],
+      'no old hit in the new run'
+    )
+    assert.equal(gs.holdersOf(FILE).length, 1, 'the cast tap still finds the relay')
+    assert.deepEqual(await refresh, [])
+    assert.equal(gs.holdersOf(FILE).length, 0, 'gone once the refresh returned without it')
   }
 )
+
+test(
+  'with two relays, one answering a refresh empty and one still answering, a cast tap finds the relay until it returns',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay } = setup(t)
+    let has = true
+    const empty = await connectRelay({ has: () => false })
+    const holder = await connectRelay({ has: () => has, delayMs: 300 })
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    has = false
+    jumpClock(t, 10_500)
+    const refresh = gs.searchGlobal(ARGS)
+    await sleep(100)
+    assert.equal(asks(empty), 2, 'the empty relay answered the refresh')
+    assert.equal(gs.holdersOf(FILE).length, 1, 'the other is still answering: the tap finds it')
+    assert.deepEqual(await refresh, [])
+    assert.equal(asks(holder), 2)
+    assert.equal(gs.holdersOf(FILE).length, 0, 'it answered without the file')
+  }
+)
+
+test(
+  'a search asked again after a refresh that found nothing brings back no old hit or relay',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay } = setup(t)
+    let has = true
+    let silent = false
+    const queries = await connectRelay({ has: () => has, silent: () => silent })
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    has = false
+    jumpClock(t, 10_500)
+    assert.deepEqual(await gs.searchGlobal(ARGS), [])
+    silent = true
+    gs.searchGlobal(ARGS).catch(() => {})
+    await sleep(100)
+    assert.equal(asks(queries), 3)
+    assert.deepEqual(await gs.searchGlobal({ ...ARGS, cached: true }), [])
+    assert.equal(gs.holdersOf(FILE).length, 0)
+  }
+)
+
+// After the lookup ends (suspend, the idle timeout, or suspend after another search took the screen), a search
+// started 61 s later that no relay answers yet brings back no old hit or relay.
+for (const end of ['suspend', 'idle', 'another search, then suspend']) {
+  test(
+    `a search after the lookup ended (${end}) brings back no old hit or relay`,
+    { timeout: 20_000 },
+    async (t) => {
+      const { gs, connectRelay } = setup(t, end === 'idle' ? { idleMs: 150 } : {})
+      let silent = false
+      const queries = await connectRelay({ silent: () => silent })
+      assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+      silent = true
+      if (end === 'another search, then suspend') {
+        jumpClock(t, 10_500)
+        gs.searchGlobal(ARGS).catch(() => {})
+        await sleep(100)
+        gs.searchGlobal({ query: 'other film' }).catch(() => {})
+        await sleep(100)
+      }
+      if (end === 'idle') await sleep(400)
+      else gs.suspend()
+      await sleep(100)
+      jumpClock(t, 61_000)
+      gs.searchGlobal(ARGS).catch(() => {})
+      await sleep(100)
+      assert.ok(asks(queries) >= 2)
+      assert.deepEqual(await gs.searchGlobal({ ...ARGS, cached: true }), [])
+      assert.equal(gs.holdersOf(FILE).length, 0)
+    }
+  )
+}
 
 test(
   'past 10 s a refresh that finds nothing shows nothing, and asked again it asks the relay again',

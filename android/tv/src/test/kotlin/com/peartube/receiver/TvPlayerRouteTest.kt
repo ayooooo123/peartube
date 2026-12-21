@@ -2,13 +2,20 @@ package com.peartube.receiver
 
 import android.view.KeyEvent
 import android.view.Surface
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.filterToOne
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.peartube.app.Settings
@@ -18,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -51,6 +59,8 @@ class TvPlayerRouteTest {
     private val launcher get() = rule.onNodeWithTag("tv.nowPlaying")
     private val expand get() = rule.onNodeWithTag("tv.mini.expand")
     private fun action(label: String) = rule.onNodeWithContentDescription(label)
+    private fun tab(tab: TvTab) = rule.onAllNodes(hasText(tab.label) and hasClickAction())
+        .filterToOne(SemanticsMatcher("is in the top bar") { it.boundsInWindow.top < 100f })
 
     @Before
     fun open() {
@@ -143,6 +153,36 @@ class TvPlayerRouteTest {
         assertEquals(listOf("pause", "close"), ShadowPlayer.commands)
         launcher.assertDoesNotExist()
         rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+    }
+
+    @Test
+    fun closeInTheCornerEndsTheVideoAndReturnsToTheTab() {
+        play()
+        repeat(2) { press(KeyEvent.KEYCODE_BACK) }
+        goToLauncher()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        repeat(2) { press(KeyEvent.KEYCODE_DPAD_RIGHT) }
+        rule.onNodeWithTag("tv.mini.close").assertIsFocused()
+        ShadowPlayer.commands.clear()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals(listOf("close"), ShadowPlayer.commands)
+        mini.assertDoesNotExist()
+        launcher.assertDoesNotExist()
+        tab(TvTab.Library).assertIsFocused()
+    }
+
+    @Test
+    fun choosingATabWhileWatchingNeverThrowsFocusToNowPlaying() {
+        play()
+        repeat(2) { press(KeyEvent.KEYCODE_BACK) }
+        for (next in TvTab.entries) {
+            tab(next).performSemanticsAction(SemanticsActions.RequestFocus)
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            assertEquals(next, app.model.navState.value.activeTab)
+            mini.assertIsDisplayed()
+            assertFalse("${next.label} moved focus to Now playing",
+                launcher.fetchSemanticsNode().config[SemanticsProperties.Focused])
+        }
     }
 
     @Test

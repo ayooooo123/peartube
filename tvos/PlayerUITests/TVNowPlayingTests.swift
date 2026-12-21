@@ -102,6 +102,54 @@ final class TVNowPlayingTests: XCTestCase {
         XCTAssertTrue(home.isSelected)
         attachScreen("tv-production-after-stop")
     }
+    /// Close must give focus back to the tab in use, not only to Home.
+    @MainActor
+    func testClosingTheCornerOnAnotherTabReturnsToThatTab() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let remote = XCUIRemote.shared
+        app.launchArguments = ["production-root"]
+        app.launch()
+        let status = app.staticTexts["test.focusPoint"]
+        let account = app.buttons["nav.account"], providers = app.buttons["nav.providers"]
+        let launcher = app.buttons["tv.nowPlaying"]
+        let transport = app.buttons["tv.transport.toggle"]
+        func expectFocus(_ button: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(button.waitForExistence(timeout: 5), file: file, line: line)
+            XCTAssertTrue(holdsFocus(button, status: status, within: 5),
+                          "\(button.identifier): got \(String(describing: status.value))", file: file, line: line)
+        }
+
+        XCTAssertTrue(transport.waitForExistence(timeout: 10))
+        remote.press(.playPause)
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Play", timeout: 3))
+        remote.press(.menu)
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        remote.press(.menu)
+        expectFocus(launcher)
+        remote.press(.left)
+        expectFocus(account)
+        remote.press(.select)
+        XCTAssertTrue(account.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        expectFocus(account)
+        remote.press(.right)
+        expectFocus(launcher)
+        remote.press(.select)
+        for name in ["expand", "toggle", "close"] {
+            if name != "expand" { remote.press(.right) }
+            expectFocus(app.buttons["tv.mini.\(name)"])
+        }
+        remote.press(.select)
+        XCTAssertTrue(launcher.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["tv.mini"].exists)
+        XCTAssertTrue(account.isSelected)
+        expectFocus(account)
+        // The next arrow still works.
+        remote.press(.left)
+        expectFocus(providers)
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
     /// The controls hide by themselves, then the host pauses the way a phone command does.
     @MainActor
     func testAPhonePauseShowsTheHiddenControls() {

@@ -26,6 +26,8 @@ import java.io.File
 import java.net.ConnectException
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ReceiverAvailabilityTest {
     private val transitions = mutableListOf<Boolean>()
@@ -257,35 +259,61 @@ class ReceiverAvailabilityTest {
 @Config(sdk = [29], application = Application::class)
 class ReceiverAvailabilityAndroidTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
+    private val advertisers = CopyOnWriteArrayList<Thread>()
+    private val traced = object : ContextWrapper(context) {
+        override fun getSystemService(name: String): Any? {
+            if (name == Context.NSD_SERVICE) advertisers.add(Thread.currentThread())
+            return super.getSystemService(name)
+        }
+    }
+
+    private fun await(what: String, done: () -> Boolean) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!done()) {
+            assertTrue(what, System.nanoTime() < deadline)
+            Thread.sleep(5)
+        }
+    }
+
+    @Test
+    fun aNameLearnedDuringStartIsKeptAndAdvertisedOffTheMainThread() {
+        val opening = CountDownLatch(1)
+        val server = TvRemoteServer(traced, { JSONObject() }, {}, {})
+        try {
+            server.start {
+                opening.await(5, TimeUnit.SECONDS)
+                "Google TV"
+            }
+            server.updateIdentity("Living room", "receiver")
+            opening.countDown()
+            await("The real name must replace the default") {
+                server.listeningPort != 0 && server.deviceName == "Living room" && advertisers.size == 2
+            }
+            assertEquals("receiver", server.deviceId)
+            server.updateIdentity("Bedroom", "receiver")
+            server.stop()
+            await("Stop must win over the rename before it") { server.listeningPort == 0 }
+            assertEquals("Bedroom", server.deviceName)
+            assertFalse("Advertised on the main thread", Thread.currentThread() in advertisers)
+        } finally {
+            server.stop()
+        }
+    }
 
     @Test
     fun listeningNeverBlocksTheMainThreadAndTheLastRequestWins() {
-        val advertisers = CopyOnWriteArrayList<Thread>()
-        val traced = object : ContextWrapper(context) {
-            override fun getSystemService(name: String): Any? {
-                if (name == Context.NSD_SERVICE) advertisers.add(Thread.currentThread())
-                return super.getSystemService(name)
-            }
-        }
         val server = TvRemoteServer(traced, { JSONObject() }, {}, {})
-        fun await(what: String, done: () -> Boolean) {
-            val deadline = System.nanoTime() + 5_000_000_000L
-            while (!done()) {
-                assertTrue(what, System.nanoTime() < deadline)
-                Thread.sleep(5)
-            }
-        }
         try {
             repeat(3) {
-                server.start("Living room")
+                server.start { "Living room" }
                 server.stop()
             }
-            server.start("Living room")
+            server.start { "Living room" }
             await("The last start must listen") { advertisers.size == 4 && server.listeningPort != 0 }
             assertFalse("Bound on the main thread", Thread.currentThread() in advertisers)
             val port = server.listeningPort
             Socket("127.0.0.1", port).close()
-            server.start("Living room")
+            server.start { "Living room" }
             server.stop()
             await("The last stop must close the port") { server.listeningPort == 0 }
             assertThrows(ConnectException::class.java) { Socket("127.0.0.1", port).close() }
@@ -296,16 +324,17 @@ class ReceiverAvailabilityAndroidTest {
 
     @Test
     fun identityUpdatesWhileStoppedNeverBindOrAdvertise() {
-        val server = TvRemoteServer(context, { JSONObject() }, {}, {})
+        val server = TvRemoteServer(traced, { JSONObject() }, {}, {})
         try {
             server.updateIdentity("Living room", "receiver")
+            await("The name must change") { server.deviceName == "Living room" }
             assertEquals(0, server.listeningPort)
-            assertEquals("Living room", server.deviceName)
             server.stop()
             server.updateIdentity("", "new-receiver")
+            await("The id must change") { server.deviceId == "new-receiver" }
             assertEquals(0, server.listeningPort)
-            assertEquals("new-receiver", server.deviceId)
             assertEquals("Living room", server.deviceName)
+            assertTrue("A stopped receiver advertised itself", advertisers.isEmpty())
         } finally {
             server.stop()
         }

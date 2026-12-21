@@ -8,6 +8,9 @@ import android.graphics.Canvas
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -127,7 +130,7 @@ class ReceiverSettingsTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java)
         try {
             val activity = controller.setup().windowFocusChanged(true).get()
-            activity.setContent { TvAccountScreen(app.model) }
+            activity.setContent { Box(Modifier.background(TvBg)) { TvAccountScreen(app.model) } }
             val label = "Keep receiver available"
             rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
             val receiver = rule.onNodeWithText(label)

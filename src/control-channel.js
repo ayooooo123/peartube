@@ -301,9 +301,10 @@ export function serveChannel(
 // serve the protocol (another version included) refuses the channel, which rejects with `refused`; a connection that
 // closes first rejects with "<label> connection closed", and no answer in time with `timedOut`. With `handlers`, this
 // side also answers the other side's requests on the same channel, so two peers that both serve can ask each other.
+// `onCreate` takes the channel before it opens, so that its owner can close it while it waits.
 export function openChannel(
   conn,
-  { spec, label, handlers, events, onClose = null, refused, duplicate, timedOut },
+  { spec, label, handlers, events, onCreate = null, onClose = null, refused, duplicate, timedOut },
   timeoutMs = 10_000
 ) {
   return new Promise((resolve, reject) => {
@@ -331,6 +332,7 @@ export function openChannel(
       }
     })
     if (!control) return reject(new Error(duplicate))
+    onCreate?.(control)
     const timer = setTimeout(() => {
       refuse(timedOut) // before the close, whose hook would report a refusal
       control.close()

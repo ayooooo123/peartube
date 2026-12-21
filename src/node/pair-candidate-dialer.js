@@ -35,7 +35,9 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let dials = 0 // the last dial's number, which names its LAN topic hold
   // The live accept's generation. A newer accept, a cancel, the vault lock and the close each end
   // it (its `endedBy` says which), so a handshake still under way then fails instead of showing its code.
-  let generation = { endedBy: '' }
+  // Its `ch` is the pairing channel it opens: the end closes it, also before the TV answered, so
+  // the TV hears nothing more of it and the accept after it can open its own.
+  let generation = { endedBy: '', ch: null }
   // A second scan of the QR whose accept still connects joins that accept: a new one would end it
   // and then find the TV's channel already open. An ended accept is never joined.
   let connecting = null // { uri, promise }
@@ -46,9 +48,16 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       : Object.assign(new Error(endedBy), { code: endedBy })
 
   function endCurrent(reason) {
+    const { ch } = generation
     generation.endedBy = reason
-    generation = { endedBy: '' }
+    generation = { endedBy: '', ch: null }
     connecting = null
+    if (!ch) return
+    try {
+      ch.emit('result', { linked: false, reason, rolledBack: false })
+      // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+    } catch {}
+    ch.close()
   }
 
   function cleanup(cur, { notifyPeerReason = '' } = {}) {
@@ -132,6 +141,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       notify()
     }
 
+    // An accept that a later accept, a cancel, the vault lock or the close ended sends nothing more
+    // (its end told the TV why and closed its channel), and no code shows.
+    const stopIfEnded = () => {
+      if (gen !== generation) throw endError(gen)
+    }
+
     try {
       let ack = null
       let nonceOCommit = null
@@ -152,6 +167,9 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
             'Could not reach the TV. Check the QR code and keep both devices online.',
           // An accept that ended while it waited for the TV opens no channel: the accept after it opens one.
           ended: () => gen !== generation && endError(gen),
+          opening: (ch) => {
+            gen.ch = ch
+          },
           events: { result: onRemoteResult },
           onClose(_conn, closedCtrl) {
             if (accepting && accepting.ctrl === closedCtrl) {
@@ -179,6 +197,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           phoneName: cleanPhoneName
         })
         try {
+          stopIfEnded()
           ack = await opened.ch.call(
             'offer',
             {
@@ -196,7 +215,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           opened = null
           zeroizeBuf(nonceO)
           nonceO = null
-          if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, failedConn))
+          if (
+            gen !== generation ||
+            ctx.life.closing ||
+            Date.now() >= deadline ||
+            !isConnClosedErr(err, failedConn)
+          )
             throw err
           skipConns.add(failedConn)
           continue
@@ -234,6 +258,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         throw Object.assign(new Error('auth_failed'), { code: 'auth_failed' })
       }
 
+      stopIfEnded()
       const revealAck = await opened.ch.call(
         'reveal',
         { sessionId: invite.sessionId, nonceO },
@@ -264,17 +289,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         cleanName(ack.deviceName, 'PearTube TV'),
         PAIR_CANDIDATE_MAX_NAME_BYTES
       )
-      // A later accept, a cancel, the vault lock or the close ended this one while it connected:
-      // its TV hears why, and no code shows. The newest accept took any earlier session when it
-      // started.
-      if (gen !== generation) {
-        const reason = gen.endedBy
-        try {
-          opened.ch.emit('result', { linked: false, reason, rolledBack: false })
-          // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
-        } catch {}
-        throw endError(gen)
-      }
+      // The newest accept took any earlier session when it started.
+      stopIfEnded()
       accepting = {
         lanTopicName,
         requestId,
@@ -297,6 +313,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         abortedReason: ''
       }
       kept = true
+      gen.ch = null // the session's now: its end tells the TV
 
       emitEvent({
         type: 'sas',
@@ -318,6 +335,9 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         peerKey: accepting.peerKey,
         state: 'sas'
       }
+    } catch (err) {
+      // An accept that ended fails with why it ended, whatever its closed channel failed with.
+      throw gen !== generation ? endError(gen) : err
     } finally {
       if (!kept) {
         opened?.ch?.close()

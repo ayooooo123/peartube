@@ -92,7 +92,9 @@ export async function openPairProtoChannel(ctx, opts) {
     events = {},
     onClose = null,
     // Returns the error to end with once the caller no longer wants a channel.
-    ended = () => null
+    ended = () => null,
+    // Takes each channel as it starts to open, so that the caller can close it before it opens.
+    opening = null
   } = opts
   const hasTarget = Boolean(invite.peerKey)
   while (true) {
@@ -124,12 +126,15 @@ export async function openPairProtoChannel(ctx, opts) {
           duplicate,
           timedOut,
           events,
+          onCreate: opening,
           onClose: onClose ? (ctrl) => onClose(conn, ctrl) : null
         },
         openMs
       )
       return { conn, ch }
     } catch (err) {
+      const end = ended()
+      if (end) throw end
       const retryable =
         isConnClosedErr(err, conn) ||
         (!hasTarget &&

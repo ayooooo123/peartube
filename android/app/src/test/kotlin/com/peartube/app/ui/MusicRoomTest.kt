@@ -139,7 +139,7 @@ class MusicRoomTest {
 
     @Test fun captureMusicFrames() {
         val model = start {
-            it.entries.value = listOf(song("a-1", "Song 1", local = false))
+            it.entries.value = listOf(song("a-1", "Song 1", local = false).copy(healthOpen = true))
             it.recentSongs.value = listOf(SavedSongRecord(id = "r-1", title = "Song 1", artist = "Artist A", entryKey = "a-1"))
         }
         fun capture(frame: Int) {
@@ -162,6 +162,70 @@ class MusicRoomTest {
         assertTrue("an unmeasured song stays Checking", exists(hasContentDescription("Still checking who has a copy.")))
     }
 
+    private val anyCheck = hasContentDescription("checking", substring = true, ignoreCase = true)
+
+    @Test fun savedAndRestingSongsClaimNoRunningCheckInAnyMusicList() {
+        // What an engine reports for a closed file: 'discovering', though no lookup runs.
+        val model = start {
+            it.entries.value = listOf(song("a-1", "Song 1"), song("b-1", "Song 2", album = "Album B", local = false))
+            it.openMusicLibrary(ListenTab.Albums)
+        }
+        fun capture(name: String) {
+            rule.waitForIdle()
+            val window = activity.window.decorView
+            val image = android.graphics.Bitmap.createBitmap(window.width, window.height, android.graphics.Bitmap.Config.ARGB_8888)
+            rule.runOnIdle { window.draw(android.graphics.Canvas(image)) }
+            File("build/music").apply { mkdirs() }.resolve("$name.png").outputStream().use {
+                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            image.recycle()
+        }
+        capture("resting-albums")
+        assertTrue("the album list shows both albums", exists(hasText("Album A")) && exists(hasText("Album B")))
+        assertFalse("the album list claims a running check", exists(anyCheck))
+        assertTrue("the saved album is here", exists(hasContentDescription("On this phone.")))
+        for (album in listOf("Album A", "Album B")) {
+            press(hasText(album))
+            assertFalse("the page of $album claims a running check", exists(anyCheck))
+            model.popScreen()
+        }
+        model.openMusicLibrary(ListenTab.Tracks)
+        capture("resting-tracks")
+        assertTrue("the song list shows both songs", exists(hasText("Song 1")) && exists(hasText("Song 2")))
+        assertFalse("the song list claims a running check", exists(anyCheck))
+    }
+
+    @Test fun aLookupThatNeverAnswersStopsReadingChecking() {
+        val model = start { it.openMusicLibrary(ListenTab.Tracks) }
+        // By name, so this file compiles on main, where the engine's list goes on screen with no limit.
+        val showEntries = AppModel::class.java.declaredMethods.firstOrNull { it.name == "showEntries" }
+        assertTrue("a list from the engine has a limit on its lookups", showEntries != null)
+        showEntries!!.isAccessible = true
+        val looking = song("a-1", "Song 1", local = false).copy(healthOpen = true)
+        fun read(entry: Entry) {
+            rule.runOnIdle { showEntries.invoke(model, listOf(entry)) }
+            rule.waitForIdle()
+            assertTrue("the song is listed", exists(hasText("Song 1")))
+        }
+        fun pass(seconds: Long) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(seconds))
+            rule.waitForIdle()
+            assertTrue("the song is still listed", exists(hasText("Song 1")))
+        }
+        read(looking)
+        assertTrue("a running lookup reads Checking", exists(anyCheck))
+        pass(12)
+        read(looking.copy(cachedBytes = 1))
+        assertTrue("the lookup still runs", exists(anyCheck))
+        pass(9)
+        assertFalse("a new list must not start the time over", exists(anyCheck))
+        read(looking)
+        assertFalse("the same lookup must not read Checking again", exists(anyCheck))
+        read(looking.copy(healthOpen = false))
+        read(looking)
+        assertTrue("a new lookup reads Checking", exists(anyCheck))
+    }
+
     @Test fun onlyAnExplicitLibraryDestinationLeavesOnThisPhone() {
         val model = start { it.entries.value = listOf(song("a-1", "Song 1")) }
         model.listenSavedOnly.value = true
@@ -175,7 +239,7 @@ class MusicRoomTest {
 
     @Test fun everyPhoneStateSurfaceAgreesOnWhatIsOnThisPhone() {
         fun state(key: String, title: String, album: String, local: Boolean, cached: Long) =
-            song(key, title, album = album, local = local).copy(cachedBytes = cached)
+            song(key, title, album = album, local = local).copy(cachedBytes = cached, healthOpen = !local)
         val model = start {
             it.entries.value = listOf(
                 state("a-1", "Saved Song", "Album A", local = true, cached = 1_000_000L).copy(id = "yt:a:s01e01"),
@@ -185,7 +249,7 @@ class MusicRoomTest {
             )
             it.openMusicLibrary(ListenTab.Albums)
         }
-        val here = hasContentDescription("On this phone. Still checking who else has a copy.")
+        val here = hasContentDescription("On this phone.")
         fun count(m: SemanticsMatcher) = rule.onAllNodes(m, useUnmergedTree = true).fetchSemanticsNodes().size
         assertEquals("the saved YouTube album is here", 1, count(here))
         assertEquals("the three others are still checking", 3, count(hasContentDescription("Still checking who has a copy.")))

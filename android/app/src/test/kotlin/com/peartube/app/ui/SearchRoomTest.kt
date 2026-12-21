@@ -206,6 +206,28 @@ class SearchRoomTest {
         open(Room.Music, SearchScope.Music, "Arc song")
     }
 
+    @Test fun savedAndRestingHitsClaimNoRunningCheck() {
+        fun hits(key: String, word: String, local: Boolean) = listOf(
+            entry("song-$key", "Artist A · Album $word").copy(music = MusicMeta("Arc song $word", "Artist A")),
+            entry("imdb:tt$key", "Arc film $word"),
+        ).map { it.copy(local = local, swarmState = "discovering") }
+        // What an engine reports for a closed file: 'discovering', though no lookup runs.
+        showSearch(Room.Music, hits("1", "one", local = true) + hits("2", "two", local = false))
+        rule.onNode(hasSetTextAction()).performTextReplacement("Arc")
+        fun count(label: String) = rule.onAllNodes(hasContentDescription(label, substring = true, ignoreCase = true),
+            useUnmergedTree = true).fetchSemanticsNodes().size
+        for ((scope, title) in listOf(SearchScope.Music to "Arc song", SearchScope.MoviesTv to "Arc film",
+            SearchScope.Library to "Arc film")) {
+            model.searchScope.value = scope
+            rule.waitForIdle()
+            result("$title one")
+            assertTrue("$scope: the saved hit is here", count("On this phone.") > 0)
+            assertEquals("$scope: a hit claims a running check", 0, count("checking"))
+            result("$title two")
+            assertEquals("$scope: a hit claims a running check", 0, count("checking"))
+        }
+    }
+
     @Test fun secondaryFiltersRemainReachableAndCanReturnToARoomWithTheSameQuery() {
         showSearch(Room.Music)
         rule.onNode(hasSetTextAction()).performTextReplacement("Arc")

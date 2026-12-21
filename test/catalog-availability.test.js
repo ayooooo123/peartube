@@ -31,6 +31,7 @@ export function makeAvailabilityCtx(specs) {
       open: s.open,
       wholePeers: s.wholePeers,
       discoverySettled: s.settled,
+      discovering: s.discovering,
       rangesKnown: s.rangesKnown
     })
     ownTopic.set(hex, s.ownTopicSettled ?? s.settled)
@@ -124,7 +125,11 @@ test('catalog availability: exact open/seeders/swarmState/playable across every 
   let n = 0
   for (const s of states) {
     for (const swarm of swarms) {
-      for (const settled of [false, true]) {
+      for (const [settled, discovering] of [
+        [false, false],
+        [false, true],
+        [true, false]
+      ]) {
         const id = `mb:avail${n.toString(16)}:s01e01`
         specs.push({
           id,
@@ -132,6 +137,7 @@ test('catalog availability: exact open/seeders/swarmState/playable across every 
           cached: s.cached,
           ...swarm,
           settled,
+          discovering,
           entry: {
             type: 'announce',
             id,
@@ -173,7 +179,10 @@ test('catalog availability: exact open/seeders/swarmState/playable across every 
     const fullCache = s.cached >= SIZE && SIZE > 0
     const seeders = s.open ? s.wholePeers : 0
     // A seeder whose ranges have not arrived reads as 0 whole peers, so only known ranges settle the entry.
-    const swarmState = s.open && s.settled && s.rangesKnown ? 'settled' : 'discovering'
+    // Without a verdict, only an open core whose lookup runs is discovering.
+    let swarmState = 'idle'
+    if (s.open && s.settled && s.rangesKnown) swarmState = 'settled'
+    else if (s.open && s.discovering) swarmState = 'discovering'
     const playable = Boolean(s.owned || fullCache || (s.open && seeders > 0))
     assert.equal(r.open, s.open, `open for ${s.id}`)
     assert.equal(r.seeders, seeders, `seeders for ${s.id}`)
@@ -246,7 +255,7 @@ test('a complete local copy plays offline regardless of open/seeders/discovery',
   const r = results[0]
   assert.equal(r.open, false)
   assert.equal(r.seeders, 0)
-  assert.equal(r.swarmState, 'discovering')
+  assert.equal(r.swarmState, 'idle')
   assert.equal(r.playable, true)
 })
 
@@ -260,6 +269,7 @@ test('after a failover, the swarm state follows the copy that serves, not the li
       open: true,
       wholePeers: 0,
       settled,
+      discovering: !settled,
       ownTopicSettled,
       rangesKnown: true,
       entry: {

@@ -406,7 +406,11 @@ fun VideoSessionHost(
                         suspendedByLifecycle = false
                         // The lockscreen, headset, notification and PiP controls stay live while stopped: follow their
                         // latest Play or Pause. resume plays; resumePaused brings the source back with the video paused.
-                        val playing = runCatching { PlayerState.parse(NativePlayer.state(h)).playing }.getOrDefault(false)
+                        // Compose does not recompose while stopped, so this observer still runs for a video that was
+                        // closed or replaced meanwhile. That video never plays; resumePaused keeps it usable if it lives.
+                        val live = model.activeVideo.value?.playbackId == playbackId
+                        val playing = live &&
+                            runCatching { PlayerState.parse(NativePlayer.state(h)).playing }.getOrDefault(false)
                         if (playing) NativePlayer.resume(h) else NativePlayer.resumePaused(h)
                     }
                 }

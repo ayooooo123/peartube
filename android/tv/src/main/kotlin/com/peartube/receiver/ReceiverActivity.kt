@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -102,6 +101,9 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import com.peartube.app.plural
+import com.peartube.player.tv.MiniPlayer
+import com.peartube.player.tv.TvPlayer
+import com.peartube.player.tv.TvTransport
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import com.peartube.shared.prettyCodec
@@ -119,8 +121,11 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private typealias VideoMediaKeys = (KeyEvent) -> Boolean
+
 class ReceiverActivity : ComponentActivity() {
     private lateinit var player: PlayerHost
+    private var miniMediaKeys: VideoMediaKeys? = null
     internal val playerLifecycle by lazy {
         TvPlayerLifecycle(sessionPause = (application as ReceiverApp).model.playbackPauseState)
     }
@@ -135,8 +140,6 @@ class ReceiverActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
-        // Opening the app must never be what keeps the receiver alive.
-        ReceiverService.start(this)
         val app = application as ReceiverApp
         player = PlayerHost(this)
         setContent {
@@ -155,6 +158,7 @@ class ReceiverActivity : ComponentActivity() {
                         model = app.model,
                         worker = app.worker,
                         host = player,
+                        setMiniMediaKeys = { miniMediaKeys = it },
                     )
                 }
             }
@@ -193,6 +197,8 @@ class ReceiverActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
+            // The browse route owns focus in mini mode, not the video surface.
+            if (activePlayerHandle != 0L && miniMediaKeys?.invoke(event) == true) return true
             if (activePlayerHandle == 0L) {
                 val model = (application as ReceiverApp).model
                 if (model.musicState.value.isActive) {
@@ -631,6 +637,7 @@ private fun TvAppRoot(
     model: TvModel,
     worker: ReceiverWorker,
     host: PlayerHost,
+    setMiniMediaKeys: (VideoMediaKeys?) -> Unit,
 ) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -652,11 +659,12 @@ private fun TvAppRoot(
     var promptReadiness by remember { mutableStateOf(TvPromptReadinessState()) }
     var hudVisible by remember { mutableStateOf(true) }
     var hudTouches by remember { mutableIntStateOf(0) }
-    var quickSeekTargetMs by remember(handle) { mutableStateOf<Long?>(null) }
-    var quickSeekDeltaMs by remember(handle) { mutableLongStateOf(0L) }
-    var quickSeekTapCount by remember(handle) { mutableIntStateOf(0) }
-    var quickSeekCommitJob by remember(handle) { mutableStateOf<Job?>(null) }
-    var quickSeekHideJob by remember(handle) { mutableStateOf<Job?>(null) }
+    // The activity-lifetime remote controller must see the current jobs and snapshot on Stop.
+    var quickSeekTargetMs by remember { mutableStateOf<Long?>(null) }
+    var quickSeekDeltaMs by remember { mutableLongStateOf(0L) }
+    var quickSeekTapCount by remember { mutableIntStateOf(0) }
+    var quickSeekCommitJob by remember { mutableStateOf<Job?>(null) }
+    var quickSeekHideJob by remember { mutableStateOf<Job?>(null) }
     var overlaySheet by remember { mutableStateOf<TvOverlaySheet?>(null) }
     var upNextCountdown by remember { mutableStateOf<TvUpNextCountdown?>(null) }
     var dismissedSkipKeys by remember(loadedPlayback?.sessionId) { mutableStateOf(emptySet<String>()) }
@@ -670,7 +678,10 @@ private fun TvAppRoot(
     val errorRetryFocus = remember { FocusRequester() }
     val skipPillFocus = remember { FocusRequester() }
 
-    val latestHolder = remember(handle) { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
+    val presentation = TvPlayer.start(loadedPlayback?.sessionId ?: 0L)
+    val canMinimize = state.error == null && !state.ended && upNextCountdown == null && !playbackRecovery.active
+    val minimized = presentation.minimized && canMinimize
+    val latestHolder = remember { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
     val activeControllerHolder = remember { object { var controller: TvRemoteVideoController? = null } }
 
     fun syncStateSoon() {
@@ -826,6 +837,9 @@ private fun TvAppRoot(
         val h = handle
         val closingPlay = loadedPlayback
         val lastSnap = latestHolder.snap
+        clearQuickSeekUi()
+        latestHolder.snap = null
+        latestHolder.reportedTracksSig = ""
         val closeAction = TvStateLogic.planStreamClose(
             handle = h,
             closingPlayback = closingPlay,
@@ -954,19 +968,6 @@ private fun TvAppRoot(
         }
         activeControllerHolder.controller = controller
         model.remoteVideoController = controller
-        scope.launch {
-            runCatching {
-                worker.ensureStarted(
-                    name = model.defaultTvName(),
-                    openAuth = true,
-                    settings = model.bootSettings(model.settings.value),
-                    forceRefreshStorage = true,
-                    guest = model.shouldBootAsGuest(),
-                    storageDirOverride = model.linkedStorageDirOrNull(),
-                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
-                )
-            }.onFailure { openError = it.message }
-        }
         onDispose {
             val ownsController = model.remoteVideoController === controller
             if (ownsController) {
@@ -1078,6 +1079,11 @@ private fun TvAppRoot(
         }
     }
 
+    // Terminal UI and the queue countdown belong to fullscreen, even if playback ended in the corner.
+    LaunchedEffect(presentation, canMinimize) {
+        if (!canMinimize) presentation.expand()
+    }
+
     LaunchedEffect(state.error, loadedPlayback?.sessionId) {
         val errTxt = state.error?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         val curPlay = loadedPlayback ?: return@LaunchedEffect
@@ -1117,7 +1123,7 @@ private fun TvAppRoot(
     DisposableEffect(handle != 0L) {
         val playingVideo = handle != 0L
         activity.setImmersive(playingVideo, view)
-        if (playingVideo) {
+        if (playingVideo && !minimized) {
             view.requestFocus()
             runCatching { playBtnFocus.requestFocus() }
         }
@@ -1204,8 +1210,12 @@ private fun TvAppRoot(
     }
     val latestActivePromptKey by rememberUpdatedState(activeSkipPrompt?.key)
 
-    LaunchedEffect(hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active, activeSkipPrompt?.key) {
-        if (upNextCountdown != null) return@LaunchedEffect
+    LaunchedEffect(minimized, hudVisible, overlaySheet, handle, navState.overlay, upNextCountdown != null, state.error, playbackRecovery.active, activeSkipPrompt?.key) {
+        if (minimized || upNextCountdown != null) return@LaunchedEffect
+        if (activeSkipPrompt == null) {
+            skipPillPrimaryFocused = false
+            skipPillDismissFocused = false
+        }
         if (state.error != null && !playbackRecovery.active) return@LaunchedEffect
         if (overlaySheet != null && navState.overlay == TvOverlay.None) {
             delay(80)
@@ -1224,8 +1234,8 @@ private fun TvAppRoot(
 
     // Incoming Cast commands are consumed in arrival order by process-scoped TvModel.
 
-    LaunchedEffect(hudVisible, overlaySheet, handle) {
-        if ((hudVisible || overlaySheet != null) && handle != 0L) {
+    LaunchedEffect(minimized, hudVisible, overlaySheet, handle) {
+        if (!minimized && (hudVisible || overlaySheet != null) && handle != 0L) {
             val snap = runCatching { PlayerState.parse(NativePlayer.state(handle)) }.getOrNull() ?: latestHolder.snap
             if (snap != null) {
                 latestHolder.snap = snap
@@ -1246,7 +1256,15 @@ private fun TvAppRoot(
             curPlay.external?.isDiscoverVideo != true &&
             curPlay.external?.hasSearchTarget == true
         while (handle == h) {
-            val uiOpen = hudVisible || overlaySheet != null
+            if (!worker.isActive) {
+                // Home is not a buffering stall. Recheck the handle before touching the player again.
+                stallTracker.reset()
+                worker.awaitActive()
+                continue
+            }
+            // Read presentation inside the session loop: moving the surface must not restart its timers.
+            val inCorner = presentation.minimized
+            val uiOpen = !inCorner && (hudVisible || overlaySheet != null)
             val fast = uiOpen ||
                 promptReadiness.pendingSeekMs != null ||
                 !promptReadiness.hasPresentedFrame ||
@@ -1318,6 +1336,7 @@ private fun TvAppRoot(
                             )?.key
                     }
                     val visibleChange = uiOpen ||
+                        (inCorner && snap.positionMs != state.positionMs) ||
                         readinessChanged ||
                         snapPromptKey != latestActivePromptKey ||
                         snapPromptKey != lastAppliedPromptKey ||
@@ -1419,15 +1438,12 @@ private fun TvAppRoot(
         }
     }
 
-    LaunchedEffect(hudVisible, hudTouches, state.playing, overlaySheet, handle, navState.overlay, upNextCountdown != null) {
-        if (handle != 0L && hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None && upNextCountdown == null && state.playing && state.error == null) {
+    LaunchedEffect(minimized, hudVisible, hudTouches, state.playing, state.error, overlaySheet, handle, navState.overlay, upNextCountdown != null, scrubPendingMs != null) {
+        if (!minimized && handle != 0L && hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None &&
+            upNextCountdown == null && scrubPendingMs == null && state.playing && state.error == null
+        ) {
             delay(5000)
             hudVisible = false
-            if (activeSkipPrompt != null) {
-                runCatching { skipPillFocus.requestFocus() }
-            } else {
-                runCatching { stageFocus.requestFocus() }
-            }
         }
     }
 
@@ -1484,6 +1500,106 @@ private fun TvAppRoot(
             }
         }
         return
+    }
+
+    val showHud = (hudVisible || overlaySheet != null || state.ended || state.error != null) &&
+        navState.overlay == TvOverlay.None && upNextCountdown == null
+    var browserObscured by remember(presentation) { mutableStateOf(false) }
+
+    fun handleMediaKey(event: KeyEvent): Boolean {
+        if (handle == 0L || currentPlay?.sessionId != model.activePlayback.value?.sessionId) return false
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (currentPlay?.kind == TvPlaybackKind.Cast || !model.videoQueue.value.hasNext) return false
+                if (event.repeatCount == 0) {
+                    if (!minimized) touchHud()
+                    upNextCountdown = null
+                    model.playNextInVideoQueue()
+                }
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (event.repeatCount == 0) {
+                    if (!minimized) touchHud()
+                    when (event.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PLAY -> playActiveStream()
+                        KeyEvent.KEYCODE_MEDIA_PAUSE -> pauseActiveStream()
+                        else -> toggleActiveStreamPlayPause()
+                    }
+                }
+            }
+            KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                val direction = if (event.keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) -1 else 1
+                if (!minimized && !showHud) {
+                    triggerQuickSeek(direction, event.repeatCount)
+                } else {
+                    val delta = direction * TvClockLogic.seekStepMs(event.repeatCount)
+                    if (minimized) {
+                        activeControllerHolder.controller?.skipBy(delta)
+                    } else {
+                        touchHud()
+                        issueUserSeek(state.positionMs + delta)
+                    }
+                }
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> stopPlayback()
+            KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
+                if (minimized && (browserObscured || model.navState.value.overlay != TvOverlay.None)) return false
+                if (event.repeatCount == 0) {
+                    presentation.expand()
+                    touchHud()
+                    val sheet = if (event.keyCode == KeyEvent.KEYCODE_CAPTIONS) TvOverlaySheet.Subtitles else TvOverlaySheet.Audio
+                    overlaySheet = if (overlaySheet == sheet) null else sheet
+                }
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    if (minimized && currentPlay != null) {
+        DisposableEffect(host, presentation) {
+            setMiniMediaKeys(::handleMediaKey)
+            onDispose {
+                setMiniMediaKeys(null)
+                host.setMiniMode(false)
+            }
+        }
+        presentation.MiniPlayer(
+            title = currentPlay.title.ifBlank { "PearTube" },
+            playing = state.playing,
+            buffering = state.buffering,
+            positionMs = state.positionMs,
+            durationMs = state.durationMs ?: 0L,
+            onToggle = ::toggleActiveStreamPlayPause,
+            onClose = ::stopPlayback,
+            onBounds = { left, top, width, height, radiusPx ->
+                host.setMiniMode(true, radiusPx)
+                host.place(left, top, width, height)
+            },
+            obscured = browserObscured || navState.overlay != TvOverlay.None,
+        ) {
+            TvRootScreen(
+                model = model,
+                onExitApp = { activity.finish() },
+                onOpenVideoPlayer = { if (!browserObscured && navState.overlay == TvOverlay.None) presentation.showControls() },
+                onVideoObscured = { obscured ->
+                    browserObscured = obscured
+                    if (obscured) presentation.dismissControls()
+                },
+            )
+        }
+        return
+    }
+
+    fun minimizePlayback() {
+        if (!canMinimize || handle == 0L) return
+        clearQuickSeekUi()
+        scrubPendingMs = null
+        skipPillPrimaryFocused = false
+        skipPillDismissFocused = false
+        // Restore the transport on expansion without touching playback or committing a seek.
+        hudVisible = true
+        presentation.minimize()
     }
 
     fun triggerSkipPrompt(prompt: SkipPrompt) {
@@ -1558,31 +1674,43 @@ private fun TvAppRoot(
             runCatching { stageFocus.requestFocus() }
         }
     }
-    BackHandler(enabled = true) {
-        when {
-            navState.overlay != TvOverlay.None -> model.dismissOverlay()
-            upNextCountdown != null -> {
-                upNextCountdown = null
-                stopPlayback()
+    fun handlePlayerBack() {
+        if (handle == 0L || presentation.minimized) return
+        if (navState.overlay != TvOverlay.None) {
+            model.dismissOverlay()
+            return
+        }
+        val action = TvStateLogic.playerBackAction(
+            scrubPending = scrubPendingMs != null || (quickSeekTargetMs != null && upNextCountdown == null && overlaySheet == null),
+            upNextCountdown = upNextCountdown != null,
+            sheetOpen = overlaySheet != null,
+            skipPromptWithHudHidden = activeSkipPrompt != null && !hudVisible,
+            hudVisibleWhilePlaying = hudVisible && canMinimize,
+        )
+        when (action) {
+            TvStateLogic.PlayerBack.CancelScrub -> {
+                clearQuickSeekUi()
+                if (scrubPendingMs != null) {
+                    scrubPendingMs = null
+                    touchHud()
+                } else {
+                    runCatching { stageFocus.requestFocus() }
+                }
             }
-            overlaySheet != null -> {
+            TvStateLogic.PlayerBack.CancelUpNext -> stopPlayback()
+            TvStateLogic.PlayerBack.CloseSheet -> {
                 overlaySheet = null
                 touchHud()
             }
-            quickSeekTargetMs != null -> {
-                clearQuickSeekUi()
-                runCatching { stageFocus.requestFocus() }
-            }
-            activeSkipPrompt != null && !hudVisible -> {
-                dismissSkipPrompt(activeSkipPrompt)
-            }
-            hudVisible && state.playing && state.error == null -> {
+            TvStateLogic.PlayerBack.DismissSkip -> activeSkipPrompt?.let { dismissSkipPrompt(it) }
+            TvStateLogic.PlayerBack.HideHud -> {
                 hudVisible = false
                 runCatching { stageFocus.requestFocus() }
             }
-            else -> stopPlayback()
+            TvStateLogic.PlayerBack.Stop -> if (canMinimize) minimizePlayback() else stopPlayback()
         }
     }
+    BackHandler(onBack = ::handlePlayerBack)
 
     val effectiveMode = info?.mode ?: currentPlay?.mode ?: "http"
     val badgeTxt = when (currentPlay?.kind) {
@@ -1602,22 +1730,6 @@ private fun TvAppRoot(
     val subTracks = remember(state.tracks) { state.tracks.filter { it.kind == "subtitle" } }
     val activeAudio = audioTracks.firstOrNull { it.stream == state.audio } ?: audioTracks.firstOrNull()
     val activeSub = subTracks.firstOrNull { it.stream == state.subtitle }
-    val showHud = (hudVisible || overlaySheet != null || !state.playing || state.error != null) &&
-        navState.overlay == TvOverlay.None &&
-        upNextCountdown == null
-
-    LaunchedEffect(activeSkipPrompt?.key) {
-        if (activeSkipPrompt != null) {
-            delay(60)
-            runCatching { skipPillFocus.requestFocus() }
-        } else {
-            skipPillPrimaryFocused = false
-            skipPillDismissFocused = false
-            if (handle != 0L && !hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None && upNextCountdown == null) {
-                runCatching { stageFocus.requestFocus() }
-            }
-        }
-    }
 
     Box(
         Modifier
@@ -1627,98 +1739,11 @@ private fun TvAppRoot(
                 if (navState.overlay != TvOverlay.None) return@onPreviewKeyEvent false
                 if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 val code = ev.nativeKeyEvent.keyCode
-                when (code) {
-                    KeyEvent.KEYCODE_BACK,
-                    KeyEvent.KEYCODE_ESCAPE -> {
-                        if (ev.nativeKeyEvent.repeatCount == 0) {
-                            val action = TvStateLogic.playerBackAction(
-                                scrubPending = scrubPendingMs != null,
-                                upNextCountdown = upNextCountdown != null,
-                                sheetOpen = overlaySheet != null,
-                                skipPromptWithHudHidden = activeSkipPrompt != null && !hudVisible,
-                                hudVisibleWhilePlaying = hudVisible && state.playing && state.error == null,
-                            )
-                            when (action) {
-                                TvStateLogic.PlayerBack.CancelScrub -> {
-                                    scrubPendingMs = null
-                                    touchHud()
-                                }
-                                TvStateLogic.PlayerBack.CancelUpNext -> {
-                                    upNextCountdown = null
-                                    stopPlayback()
-                                }
-                                TvStateLogic.PlayerBack.CloseSheet -> {
-                                    overlaySheet = null
-                                    touchHud()
-                                }
-                                TvStateLogic.PlayerBack.DismissSkip -> activeSkipPrompt?.let { dismissSkipPrompt(it) }
-                                TvStateLogic.PlayerBack.HideHud -> {
-                                    hudVisible = false
-                                    runCatching { stageFocus.requestFocus() }
-                                }
-                                TvStateLogic.PlayerBack.Stop -> stopPlayback()
-                            }
-                        }
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                        if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
-                            touchHud()
-                            upNextCountdown = null
-                            model.playNextInVideoQueue()
-                            return@onPreviewKeyEvent true
-                        }
-                    }
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        touchHud()
-                        toggleActiveStreamPlayPause()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                        touchHud()
-                        playActiveStream()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                        touchHud()
-                        pauseActiveStream()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        if (!showHud) {
-                            triggerQuickSeek(-1, ev.nativeKeyEvent.repeatCount)
-                        } else {
-                            touchHud()
-                            val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            issueUserSeek((state.positionMs - stepMs).coerceAtLeast(0L))
-                        }
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        if (!showHud) {
-                            triggerQuickSeek(+1, ev.nativeKeyEvent.repeatCount)
-                        } else {
-                            touchHud()
-                            val stepMs = TvClockLogic.seekStepMs(ev.nativeKeyEvent.repeatCount)
-                            issueUserSeek(state.positionMs + stepMs)
-                        }
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_STOP -> {
-                        stopPlayback()
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_CAPTIONS -> {
-                        touchHud()
-                        overlaySheet = if (overlaySheet == TvOverlaySheet.Subtitles) null else TvOverlaySheet.Subtitles
-                        return@onPreviewKeyEvent true
-                    }
-                    KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
-                        touchHud()
-                        overlaySheet = if (overlaySheet == TvOverlaySheet.Audio) null else TvOverlaySheet.Audio
-                        return@onPreviewKeyEvent true
-                    }
+                if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+                    if (ev.nativeKeyEvent.repeatCount == 0) handlePlayerBack()
+                    return@onPreviewKeyEvent true
                 }
+                if (handleMediaKey(ev.nativeKeyEvent)) return@onPreviewKeyEvent true
                 if (!showHud && upNextCountdown == null) {
                     val promptNow = activeSkipPrompt
                     when (code) {
@@ -1779,10 +1804,7 @@ private fun TvAppRoot(
                     overlaySheet = null
                 } else {
                     hudVisible = !hudVisible
-                    if (hudVisible) {
-                        hudTouches++
-                        scope.launch { delay(30); runCatching { playBtnFocus.requestFocus() } }
-                    }
+                    if (hudVisible) hudTouches++
                 }
             },
     ) {
@@ -2063,26 +2085,22 @@ private fun TvAppRoot(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            if (canMinimize) {
+                                TvTransport(
+                                    playing = state.playing,
+                                    onToggle = ::toggleActiveStreamPlayPause,
+                                    onSkip = { delta -> issueUserSeek(state.positionMs + delta) },
+                                    onMinimize = ::minimizePlayback,
+                                    playModifier = Modifier.focusRequester(playBtnFocus),
+                                    onInteraction = ::touchHud,
+                                )
+                            }
                             TvHudButton(
-                                label = if (state.playing) "Pause" else "Play",
-                                primary = true,
+                                label = "Stop",
+                                accent = TvDanger,
+                                modifier = if (canMinimize) Modifier else Modifier.focusRequester(playBtnFocus),
                                 onInteraction = ::touchHud,
-                                onClick = { toggleActiveStreamPlayPause() },
-                                modifier = Modifier.focusRequester(playBtnFocus),
-                            )
-                            TvHudButton(
-                                label = "-10s",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    issueUserSeek((state.positionMs - 10_000L).coerceAtLeast(0L))
-                                },
-                            )
-                            TvHudButton(
-                                label = "+10s",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    issueUserSeek(state.positionMs + 10_000L)
-                                },
+                                onClick = ::stopPlayback,
                             )
                             if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
                                 TvHudButton(
@@ -2215,13 +2233,6 @@ private fun TvAppRoot(
                             onClick = {
                                 overlaySheet = if (overlaySheet == TvOverlaySheet.Info) null else TvOverlaySheet.Info
                             },
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        TvHudButton(
-                            label = "Stop",
-                            accent = TvDanger,
-                            onInteraction = ::touchHud,
-                            onClick = ::stopPlayback,
                         )
                         }
                     }

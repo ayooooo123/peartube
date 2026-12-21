@@ -836,7 +836,7 @@ test(
       rmSync(root, { recursive: true, force: true })
     })
 
-    // As ReceiverWorker.kt starts the worklet, then starts the node before the receiver reuses it.
+    // A permanent receiver can still opt out of suspension. Android TV no longer does.
     tv = await spawnProductionWorklet({ argv: ['--receiver'] })
     const guest = await tv.call('start', {
       trackersDir: join(root, 'tv'),
@@ -865,3 +865,23 @@ test(
     assert.equal(blobGcCutoff(own.storageDir), '0.250000', 'the phone node')
   }
 )
+
+test('A switchable TV receiver opens suspend-safe guest and linked stores', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'pt-tv-switchable-'))
+  const tv = await spawnProductionWorklet()
+  t.after(async () => {
+    await tv.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const options = {
+    trackersDir: root,
+    defaultFolder: 'channels-v2',
+    settings: { join: false, lan: false, bootstrap: [] },
+    useReceiverKey: true
+  }
+  const guest = await tv.call('start', { ...options, guest: true })
+  assert.equal(blobGcCutoff(guest.storageDir), '0.250000', 'suspendable guest')
+  const linked = await tv.call('start', { ...options, guest: false, storageDir: join(root, 'linked') })
+  assert.equal(blobGcCutoff(linked.storageDir), '0.250000', 'suspendable linked account')
+})

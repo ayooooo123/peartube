@@ -34,6 +34,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -276,6 +281,18 @@ fun TvAccountScreen(model: TvModel) {
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     TvSectionHeader("Network & Storage")
+                    val app = LocalContext.current.applicationContext as ReceiverApp
+                    val keepReceiverAvailable by app.keepReceiverAvailable.collectAsState()
+                    TvSwitchRow(
+                        title = "Keep receiver available",
+                        subtitle = "Receive casts and remote commands after you press Home. Video pauses.",
+                        checked = keepReceiverAvailable,
+                        onToggle = app::setKeepReceiverAvailable,
+                        modifier = Modifier.semantics {
+                            role = Role.Switch
+                            toggleableState = ToggleableState(keepReceiverAvailable)
+                        },
+                    )
                     TvSwitchRow(
                         title = "LAN Discovery & Direct Cast",
                         subtitle = "Discover peers and cast devices over local Wi-Fi/Ethernet.",

@@ -355,6 +355,7 @@ tasks.withType<Test>().configureEach {
 
 dependencies {
     robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    implementation(project(":player-tv"))
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")

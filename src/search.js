@@ -503,7 +503,8 @@ export function createGlobalSearch({
       idleTimer.unref?.()
       askCurrentPeers(run, topics)
       const waitForHits = join || refresh
-      if (run.answered === 0 || (waitForHits && run.rows.size === 0))
+      // Rows in hand return at once; with none, a call that joined this run also waits for the relays still asked.
+      if (!run.rows.size && (waitForHits || run.pending || !run.answered))
         await waitForAsks(run, waitForHits)
       if (closed) throw new Error('Node is closing')
       if (!session) return []
@@ -512,19 +513,22 @@ export function createGlobalSearch({
       run.delivered = true
       return rows(run, max)
     } finally {
-      run.before = null
-      if (!--run.busy) inFlight.delete(runKey)
+      if (!--run.busy) {
+        run.before = null
+        inFlight.delete(runKey)
+      }
     }
   }
 
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,
   // then the newest: a cast link names them, so the TV can ask them for it. Searches still live count even if pushed
-  // out of `runs`, and a renewed run keeps the old one's relays (a screen may still show its rows) until it returns.
+  // out of `runs`, and a renewed run keeps the old one's relays (a screen may still show its rows) until its last
+  // waiting call returns, the lookup ends or `idleMs` passes.
   const holdersOf = (file) => {
     const live = new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf))
     const kept = [...runs.values(), ...inFlight.values(), current, prewarm].filter(Boolean)
-    const all = kept.flatMap((r) => [r.gen === gen && r.before, r]).filter(Boolean)
-    return holdersIn(new Set(all), file, live)
+    const old = kept.filter((r) => r.gen === gen && Date.now() - r.at < idleMs && r.before)
+    return holdersIn(new Set([...old.map((r) => r.before), ...kept]), file, live)
   }
 
   // Asks the peer on `conn` for one file by its id and title. A relay lets the asker read the core of each file it

@@ -34,6 +34,10 @@ enum class PlaybackFailureKind {
     Unknown,
 }
 
+// All external providers can use the same loopback URL. Only torrents wait for peers.
+internal val Entry.isBitTorrentStream: Boolean
+    get() = sourceKind == "external" && source.equals("bittorrent", ignoreCase = true)
+
 sealed class StreamRecoveryAction {
     data class RetryCurrent(
         val attempt: Int,

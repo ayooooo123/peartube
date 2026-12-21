@@ -52,6 +52,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -61,6 +62,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -115,8 +117,15 @@ class MusicRoomTest {
     // Waits for a background save without touching it (an AtomicFile read mid-write restores the backup).
     private fun awaitSave(file: File, done: (String) -> Boolean) {
         val backup = File(file.path + ".bak")
+        fun committed(): Boolean {
+            if (backup.exists()) return false
+            // startWrite can rename the file to its backup just before we open it.
+            val text = try { file.readText() } catch (_: FileNotFoundException) { return false }
+            return !backup.exists() && done(text)
+        }
         val deadline = System.currentTimeMillis() + 5_000
-        while (!(!backup.exists() && file.exists() && done(file.readText())) && System.currentTimeMillis() < deadline) {
+        while (!committed()) {
+            assertTrue("Timed out waiting for ${file.name} to be saved", System.currentTimeMillis() < deadline)
             Thread.sleep(50)
         }
         Thread.sleep(200) // a late racing save would land here
@@ -335,6 +344,27 @@ class MusicRoomTest {
         awaitSave(file) { FavoriteArtistReducer.decode(it).singleOrNull()?.browseId == "artist-x" }
         assertEquals("only the external follow survives restart", listOf("artist-x"),
             FavoriteArtistFileStore(file).load().map { it.browseId })
+    }
+
+    // Screens compare catalog lists on the main thread; an unchanged tile must stay the same object to keep that cheap.
+    @Test fun aRefreshKeepsUnchangedTilesAsTheSameObjects() {
+        val a = song("a-1", "Song 1")
+        val b = song("b-1", "Song 2", artist = "Artist B", album = "Album B")
+        val clip = Entry(
+            key = "clip-1", id = "clip-1", title = "Clip 1", size = 1_000_000L, sha256 = "sha-clip", local = true,
+            streamUrl = "", sourceKind = "channel", source = "",
+        )
+        val model = start { it.entries.value = listOf(a, b, clip) }
+        val before = model.catalog.value
+        // A refresh parses every entry into a new object; only the Album B song found a seeder.
+        model.entries.value = listOf(a.copy(), b.copy(seeders = 1), clip.copy())
+        rule.waitForIdle()
+        val after = model.catalog.value
+        assertEquals("the catalog shows the new seeder", 1,
+            after.albums.single { it.artist == "Artist B" }.items.single().entry.seeders)
+        assertSame("Album A did not change", before.albums.single { it.artist == "Artist A" },
+            after.albums.single { it.artist == "Artist A" })
+        assertSame("the clip did not change", before.clips.single(), after.clips.single())
     }
 
     @Test fun independentlyLikedCopiesMergeIntoOnePlayingRowAndQueueEntry() {

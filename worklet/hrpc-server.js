@@ -331,14 +331,6 @@ export function createProtocolBridge(channel, handlers) {
     drainLines()
   })
 
-  channel.on('end', () => {
-    if (hrpcPipe) hrpcPipe.push(null)
-  })
-
-  channel.on('close', () => {
-    if (hrpcPipe && !hrpcPipe.destroyed) hrpcPipe.destroy()
-  })
-
   function send(msg) {
     if (mode === null) {
       if (pendingEvents.length < 64) pendingEvents.push(msg)
@@ -346,6 +338,24 @@ export function createProtocolBridge(channel, handlers) {
     }
     emitMessage(msg)
   }
+
+  // Platform shims (such as ios/bonjour.cjs) cannot import the bridge directly;
+  // route their host-bound events through Bare's event bus so they use HRPC or NDJSON
+  // framing instead of writing raw bytes onto Bare.IPC.
+  const onWorkerEvent = (msg) => {
+    if (msg && typeof msg.event === 'string') send(msg)
+  }
+  const bare = globalThis.Bare
+  bare?.on?.('workerEvent', onWorkerEvent)
+
+  channel.on('end', () => {
+    if (hrpcPipe) hrpcPipe.push(null)
+  })
+
+  channel.on('close', () => {
+    bare?.off?.('workerEvent', onWorkerEvent)
+    if (hrpcPipe && !hrpcPipe.destroyed) hrpcPipe.destroy()
+  })
 
   return { send, getMode: () => mode }
 }

@@ -48,7 +48,7 @@ final class Worker {
             },
             onFatal: { [weak self] message in
                 Task { @MainActor [weak self] in
-                    self?.handleFatal(message)
+                    self?.handleTransportDisconnect(message)
                 }
             }
         )
@@ -204,14 +204,21 @@ final class Worker {
         if name == "bonjour" {
             bonjour.handle(message)
         } else if name == "fatal" {
-            handleFatal(message["error"] as? String ?? "P2P runtime failed")
+            // worklet/worker.js sends recoverable background warnings as "fatal" events
+            // while keeping the HRPC stream and node alive; forward without tearing down.
+            onEvent?(["event": "fatal", "error": message["error"] as? String ?? "P2P runtime failed"])
         } else {
             onEvent?(message)
         }
     }
 
-    private func handleFatal(_ message: String) {
+    private func handleTransportDisconnect(_ message: String) {
         guard !closed else { return }
+        bonjour.close()
+        closed = true
+        let active = transport
+        transport = nil
+        active?.close()
         onEvent?(["event": "fatal", "error": message])
     }
 

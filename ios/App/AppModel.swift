@@ -757,7 +757,12 @@ final class AppModel: ObservableObject {
             settings.sources = event.objects("sources").map(SourceSpec.init)
             do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
             Task { await refresh() }
-        case "fatal": error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
+        case "fatal":
+            error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
+            if WorkerRPCTransport.current == nil {
+                node = .idle
+                status = [:]
+            }
         default: break
         }
         writeEvidence(force: true)
@@ -800,7 +805,12 @@ final class AppModel: ObservableObject {
     }
     var apiBaseURL: URL? {
         let raw = status.string("apiUrl")
-        if !raw.isEmpty, let url = URL(string: raw) { return url }
+        if !raw.isEmpty, let url = URL(string: raw) {
+            if url.host?.lowercased() == "peartube.ipc" && WorkerRPCTransport.current == nil {
+                return nil
+            }
+            return url
+        }
         if running && WorkerRPCTransport.current != nil {
             return URL(string: "http://peartube.ipc")
         }

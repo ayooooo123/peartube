@@ -211,7 +211,11 @@ impl PearTube {
                         .when(!first_run, |this| this.child(self.render_account_devices_card(cx)))
                         .child(card_section(
                             "Channels & Account",
-                            "Follow creator channels or connect a primary channel key. To pair devices, use Account & Devices above.",
+                            if first_run {
+                                "Follow creator channels or connect a primary channel key. To link this Mac to your account, go Back to Welcome, choose Link to an existing device, then paste the invite code or pairing link."
+                            } else {
+                                "Follow creator channels or connect a primary channel key. To pair devices, use Account & Devices above."
+                            },
                             v_flex()
                                 .gap_3()
                                 .child(

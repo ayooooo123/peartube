@@ -52,8 +52,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -1026,6 +1028,8 @@ data class ActiveExternalPlayback(
     val discoverStoryboard: VideoStoryboard? = null,
     /** Timed caption tracks of a Discover video, with URLs the app can open; empty in a privacy mode. */
     val discoverCaptions: List<VideoSubtitleTrack> = emptyList(),
+    /** The watch result that opened a Discover video. The save state of that video decides [saved]. */
+    val discoverWatch: DiscoverWatchResult? = null,
 ) {
     val isDiscoverVideo: Boolean
         get() = discoverUrl.isNotBlank()
@@ -1185,8 +1189,9 @@ class AppModel(private val app: Application) {
         .map { it.lastOrNull() ?: Screen.Main }
         .stateIn(scope, SharingStarted.Eagerly, Screen.Main)
 
+    // Each rebuild keeps the previous catalog's unchanged tiles, so screens compare catalog lists by identity.
     val catalog: StateFlow<LibraryCatalog> = entries
-        .map { LibraryCatalog.build(it) }
+        .runningFold(LibraryCatalog.Empty) { previous, list -> LibraryCatalog.build(list, previous) }
         .stateIn(scope, SharingStarted.Eagerly, LibraryCatalog.Empty)
 
     val cast = MutableStateFlow(CastStatus())
@@ -1326,6 +1331,10 @@ class AppModel(private val app: Application) {
     private val visitedShelvesFile = AtomicFile(File(dataDir, "visited-shelves.json"))
     val visitedShelves = MutableStateFlow(loadVisitedShelves())
     private val syncedAlbumArtUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Account album-art records already written to the art cache, by record key, as artist, album and URL. */
+    private val mergedRemoteAlbumArt = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Account syncs can overlap, so their album-art merges run one at a time: each record then matches its file. */
+    private val albumArtIo = Dispatchers.IO.limitedParallelism(1)
     val shelfState = MutableStateFlow(ShelfBrowserState())
     val soulseekSettings = MutableStateFlow(SoulseekPeerSettings())
     val soulseekBusy = MutableStateFlow(false)
@@ -2687,8 +2696,15 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
-        if (positionMs <= 0) return
+    /** [atStart]: the user went back to the start, so a [positionMs] of 0 is the resume point, not a missing one. */
+    fun recordWatchProgress(
+        entry: Entry,
+        positionMs: Long,
+        durationMs: Long?,
+        forceSync: Boolean = false,
+        atStart: Boolean = false,
+    ) {
+        if (positionMs <= 0 && !atStart) return
         val now = System.currentTimeMillis()
         val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         val locked = vaultStatus.value.locked
@@ -2700,7 +2716,7 @@ class AppModel(private val app: Application) {
                 furthestStore.raise(entry.key, progress.furthestMs)
                 if (forceSync) scope.launch { flushVaultFurthest() } else furthestWrites.trySend(Unit)
             }
-            updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync)
+            updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync, atStart = atStart)
         }
         markOnboardingCompleted()
         val lastSynced = lastWatchSyncAt[entry.key] ?: 0L
@@ -6007,6 +6023,22 @@ class AppModel(private val app: Application) {
                 externalSaves.value = externalSaves.value.library(ids)
             }
         }
+        // The player of a Discover video shows the save state of its video by the rule of the video page, also after
+        // the page moved on to another video: Save turns off while a save of the video runs, and comes back when the
+        // save fails or the item leaves the library. A session written back from an older copy, as by playback
+        // recovery, gets the current state too. Download progress alone does not change that state.
+        scope.launch {
+            val activeAcquireIds = acquireJobs.map { jobs -> jobs.filter { it.isActive }.map { it.id } }
+            val changes = combine(
+                activeExternalPlayback, externalSaves, activeAcquireIds.distinctUntilChanged(), entries,
+            ) { _, _, _, _ -> }
+            changes.collect {
+                val active = activeExternalPlayback.value ?: return@collect
+                val watch = active.discoverWatch ?: return@collect
+                val saved = externalVideoSaveStarted(watch)
+                if (active.saved != saved) activeExternalPlayback.value = active.copy(saved = saved)
+            }
+        }
         // Pins download in the engine; poll them so the background policy sees each one finish.
         scope.launch {
             while (true) {
@@ -6927,6 +6959,8 @@ class AppModel(private val app: Application) {
                                 }
                                 extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
                                 extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                // The purge deletes the art files that account records wrote: the next sync writes them again.
+                                mergedRemoteAlbumArt.clear()
                                 extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
                                 extra
                             }
@@ -9274,7 +9308,7 @@ class AppModel(private val app: Application) {
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = watch.inLibrary,
+            saved = externalVideoSaveStarted(watch),
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
@@ -9285,8 +9319,29 @@ class AppModel(private val app: Application) {
             discoverCaptions = watch.subtitles.mapNotNull { track ->
                 resolveLoopbackStreamUrl(base, track.url).takeIf { it.isNotEmpty() }?.let { track.copy(url = it) }
             },
+            discoverWatch = watch,
         )
         return selectedEntry to session
+    }
+
+    /**
+     * True when the page of [watch] shows its video as saving or in the library. A player of the video starts
+     * from this state and follows it (see the collector in init): its Save button stays off while a save of the
+     * video runs, also in a player that plays the video again, and comes back when the save fails.
+     */
+    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
+        val libraryIds = entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
+        val activeAcquireIds = acquireJobs.value.mapNotNullTo(HashSet()) { job ->
+            job.id.lowercase(Locale.ROOT).takeIf { job.isActive }
+        }
+        val status = externalSaveStatus(
+            watch = watch,
+            pageId = watch.id.ifBlank { watch.webpageUrl.trim() },
+            saves = externalSaves.value,
+            libraryIds = libraryIds,
+            activeAcquireIds = activeAcquireIds,
+        )
+        return status.video != ExternalSaveState.Unsaved
     }
 
     fun playExternalVideoStream(
@@ -10368,6 +10423,8 @@ class AppModel(private val app: Application) {
 
     private fun pushAccountPut(key: String, value: JSONObject) {
         if (applyingRemoteSync) return
+        // A refused write is sealed again only for the account that sent it (Worker.vaultSealPending).
+        val owner = vaultStatus.value.sealPublicKey
         scope.launch {
             runCatching { worker.accountPut(key, value) }.onSuccess { res ->
                 if (res.optBoolean("queued", false)) {
@@ -10384,6 +10441,7 @@ class AppModel(private val app: Application) {
                                 .put("type", "put")
                                 .put("key", key)
                                 .put("value", value),
+                            owner,
                         )
                     }.onSuccess { pending ->
                         if (pending >= 0) {
@@ -10397,6 +10455,8 @@ class AppModel(private val app: Application) {
 
     private fun pushAccountDelete(key: String) {
         if (applyingRemoteSync) return
+        // A refused delete is sealed again only for the account that sent it (Worker.vaultSealPending).
+        val owner = vaultStatus.value.sealPublicKey
         scope.launch {
             runCatching { worker.accountDelete(key) }.onSuccess { res ->
                 if (res.optBoolean("queued", false)) {
@@ -10412,6 +10472,7 @@ class AppModel(private val app: Application) {
                             JSONObject()
                                 .put("type", "del")
                                 .put("key", key),
+                            owner,
                         )
                     }.onSuccess { pending ->
                         if (pending >= 0) {
@@ -10573,11 +10634,13 @@ class AppModel(private val app: Application) {
                 visitedShelves.value = plan.visitedShelves.list
                 persistVisitedShelves(plan.visitedShelves.list)
             }
-            mergeRemoteAlbumArt(plan.albumArt)
             plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
         } finally {
             applyingRemoteSync = false
         }
+        // Album art parses URLs and writes a file per record, which held the main thread for seconds. It pushes
+        // nothing back to the account, so it also needs no place in the window that holds back pushes.
+        withContext(albumArtIo) { mergeRemoteAlbumArt(plan.albumArt) }
     }
 
     private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {
@@ -10752,13 +10815,18 @@ class AppModel(private val app: Application) {
         if (remoteArt.isEmpty()) return
         for ((rawKey, obj) in remoteArt) {
             val url = obj.optString("url").trim()
-            if (!url.startsWith("https://", ignoreCase = true) || !ExternalImageCache.isAllowedUrl(url)) continue
             val artist = obj.optString("artist").trim()
             val album = obj.optString("album").trim()
+            // Every merge plan lists every record: write only the ones that are new or changed since the last merge.
+            val record = "$artist\n$album\n$url"
+            if (mergedRemoteAlbumArt.put(rawKey, record) == record) continue
+            if (!url.startsWith("https://", ignoreCase = true) || !ExternalImageCache.isAllowedUrl(url)) continue
             val syncKey = ExternalDiscoveryApi.albumArtSyncKey(artist, album) ?: "art:${rawKey.trim()}"
             syncedAlbumArtUrls[syncKey] = url
-            if (album.isNotEmpty()) {
-                ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)
+            if (album.isEmpty()) continue
+            // An art file that did not reach the disk leaves its record unmerged, so the next sync writes it again.
+            if (!ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)) {
+                mergedRemoteAlbumArt.remove(rawKey, record)
             }
         }
     }
@@ -11376,13 +11444,15 @@ class AppModel(private val app: Application) {
                         audio = false,
                     )
                     acquireRes.onSuccess { job ->
+                        // The page and the player of this video follow the save by its job, as after Save video
+                        // on the page: the page shows In library only when the job is done, and the player offers
+                        // Save again when the job fails.
+                        active.discoverWatch?.let { watch ->
+                            val key = externalSaveKey(watch.id.ifBlank { watch.webpageUrl.trim() }, audioOnly = false)
+                            externalSaves.value = externalSaves.value.requested(key)
+                                .submitted(key, job, after = jobLists.next)
+                        }
                         recordSubmittedJob(job)
-                        if (activeExternalPlayback.value?.discoverUrl == active.discoverUrl) {
-                            activeExternalPlayback.value = active.copy(saved = true)
-                        }
-                        if (_externalVideoWatch.value?.webpageUrl == active.discoverUrl) {
-                            _externalVideoWatch.value = _externalVideoWatch.value?.copy(inLibrary = true)
-                        }
                         notice.value = "Saving \"${active.title}\" to PearTube…"
                     }.onFailure { err ->
                         notice.value = err.message ?: "Could not save video."
@@ -12188,6 +12258,7 @@ class AppModel(private val app: Application) {
         positionMs: Long,
         durationMs: Long,
         forcePersist: Boolean,
+        atStart: Boolean,
     ) {
         val current = _recentWatches.value
         if (current.isEmpty()) return
@@ -12218,6 +12289,7 @@ class AppModel(private val app: Application) {
                 durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
                 watchedAtMs = now,
             ),
+            atStart = atStart,
         )
         _recentWatches.value = updated
         if (forcePersist || now - lastRecentWatchPersistAt >= 8_000L) {

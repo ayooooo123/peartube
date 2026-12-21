@@ -82,8 +82,14 @@ function setup(t) {
     }
   })
   t.after(() => gs.close())
-  // The relay holds Harbour Light, answers after `delayMs`, and like a real relay answers at most 4 queries in 10 s.
-  async function connectRelay({ delayMs = 0 } = {}) {
+  // The relay holds Harbour Light while `has()`, answers after `delayMs`, never if `silent()`, and like a real relay
+  // answers at most `max` (4) queries in 10 s.
+  async function connectRelay({
+    delayMs = 0,
+    has = () => true,
+    silent = () => false,
+    max = 4
+  } = {}) {
     const [clientConn, serverConn] = await noisePair()
     t.after(() => {
       clientConn.destroy()
@@ -96,9 +102,10 @@ function setup(t) {
       handlers: {
         query: async ({ q }) => {
           queries.push(q)
-          if (queries.length > 4) throw new Error('busy')
+          if (queries.length > max) throw new Error('busy')
+          if (silent()) await new Promise(() => {})
           await sleep(delayMs)
-          return { hits: 'harbour light'.includes(q) ? [{ uri: HARBOUR }] : [] }
+          return { hits: has() && 'harbour light'.includes(q) ? [{ uri: HARBOUR }] : [] }
         }
       }
     })
@@ -108,6 +115,18 @@ function setup(t) {
   }
   return { gs, connectRelay, updates: () => updates }
 }
+
+// Moves the clock `ms` ahead and keeps it running, so waits measured with Date.now() still end.
+function jumpClock(t, ms) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + ms })
+  const tick = setInterval(() => t.mock.timers.tick(50), 50)
+  t.after(() => clearInterval(tick))
+}
+
+const ARGS = { query: 'harbour light', id: 'imdb:tt1234567' }
+const FILE = `${'a'.repeat(64)}:0`
+const asks = (queries) => queries.filter((q) => q === 'harbour light').length
+const titles = (found) => found.map((r) => r.title)
 
 test(
   'a relay that connects 3 s into a search is asked once and its late hit is shown',
@@ -187,26 +206,107 @@ test(
   }
 )
 
-for (const first of ['foreground', 'background']) {
-  test(
-    `a ${first} search and one the other way with the same words, before any relay, share one ask`,
-    { timeout: 20_000 },
-    async (t) => {
+// Every order of: the user's search and a prewarm with the same words and id starting, the first one returning
+// (empty when no relay is there yet), the relay connecting, and 8 other prewarms filling the cache. In each the relay
+// is asked once, the search on screen shows its hit, and a cast link still names the relay.
+test(
+  'a search and a prewarm with the same words share one run in every order',
+  { timeout: 30_000 },
+  async (t) => {
+    const cells = []
+    for (const first of ['foreground', 'background'])
+      for (const snapshot of [false, true])
+        for (const peer of ['before', 'between', 'after'])
+          for (const evict of [false, true]) cells.push({ first, snapshot, peer, evict })
+    const run = async ({ first, snapshot, peer, evict }) => {
       const { gs, connectRelay } = setup(t)
-      const args = { query: 'harbour light', id: 'imdb:tt1234567' }
-      const a = gs.searchGlobal({ ...args, background: first === 'background' })
-      const b = gs.searchGlobal({ ...args, background: first !== 'background' })
+      let queries = null
+      const connect = async () => (queries = await connectRelay({ max: Infinity }))
+      if (peer === 'before') await connect()
+      const a = gs.searchGlobal({ ...ARGS, background: first === 'background' })
+      if (snapshot) await a
+      else await sleep(50)
+      if (peer === 'between') await connect()
+      const b = gs.searchGlobal({ ...ARGS, background: first !== 'background' })
       await sleep(50)
-      const queries = await connectRelay()
-      for (const found of await Promise.all([a, b]))
-        assert.deepEqual(
-          found.map((r) => r.title),
-          ['Harbour Light']
-        )
-      assert.deepEqual(queries, ['harbour light'], 'one query, not one per search')
+      if (peer === 'after') await connect()
+      await Promise.all([a, b])
+      if (evict) {
+        const others = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh'].map((w) => `${w} episode`)
+        await Promise.all(others.map((query) => gs.searchGlobal({ query, background: true })))
+      }
+      const shown = titles(await gs.searchGlobal({ ...ARGS, cached: true }))
+      return { asks: asks(queries), shown, holders: gs.holdersOf(FILE).length }
     }
-  )
-}
+    const got = await Promise.all(cells.map(async (c) => ({ ...c, ...(await run(c)) })))
+    const want = got.map((c) => ({ ...c, asks: 1, shown: ['Harbour Light'], holders: 1 }))
+    assert.deepEqual(got, want)
+  }
+)
+
+test('asked again after an empty answer, the relay is asked again and its new file is found', async (t) => {
+  const { gs, connectRelay } = setup(t)
+  let has = false
+  const queries = await connectRelay({ has: () => has })
+  assert.deepEqual(await gs.searchGlobal(ARGS), [])
+  has = true
+  const again = gs.searchGlobal({ ...ARGS, background: true })
+  assert.deepEqual(titles(await again), ['Harbour Light'])
+  assert.equal(asks(queries), 2)
+  assert.deepEqual(titles(await gs.searchGlobal({ ...ARGS, cached: true })), ['Harbour Light'])
+})
+
+test(
+  'past 10 s a prewarm starts a new run that the search on screen shares: a new relay is asked once',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay } = setup(t)
+    const first = await connectRelay({ delayMs: 300 })
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    jumpClock(t, 10_500)
+    const prewarm = gs.searchGlobal({ ...ARGS, background: true })
+    await sleep(50)
+    const second = await connectRelay()
+    assert.deepEqual(titles(await prewarm), ['Harbour Light'])
+    assert.equal(asks(first), 2, 'the new run asks the first relay again')
+    assert.equal(asks(second), 1, 'one ask for the shared run, not one per slot')
+  }
+)
+
+test(
+  'past 10 s a refresh no relay answers keeps the hit on screen and the relay that answered it',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay } = setup(t)
+    let silent = false
+    const queries = await connectRelay({ silent: () => silent })
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    silent = true
+    jumpClock(t, 10_500)
+    gs.searchGlobal({ ...ARGS, background: true }).catch(() => {})
+    await sleep(100)
+    assert.equal(asks(queries), 2)
+    assert.deepEqual(titles(await gs.searchGlobal({ ...ARGS, cached: true })), ['Harbour Light'])
+    assert.equal(gs.holdersOf(FILE).length, 1)
+  }
+)
+
+test(
+  'past 10 s a refresh that finds nothing shows nothing, and asked again it asks the relay again',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay } = setup(t)
+    let has = true
+    const queries = await connectRelay({ has: () => has })
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    has = false
+    jumpClock(t, 10_500)
+    assert.deepEqual(await gs.searchGlobal(ARGS), [])
+    has = true
+    assert.deepEqual(titles(await gs.searchGlobal(ARGS)), ['Harbour Light'])
+    assert.equal(asks(queries), 3)
+  }
+)
 
 test(
   'the search on screen stays readable past 10 s while it takes late answers; an older one does not',

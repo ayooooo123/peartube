@@ -187,6 +187,27 @@ test(
   }
 )
 
+for (const first of ['foreground', 'background']) {
+  test(
+    `a ${first} search and one the other way with the same words, before any relay, share one ask`,
+    { timeout: 20_000 },
+    async (t) => {
+      const { gs, connectRelay } = setup(t)
+      const args = { query: 'harbour light', id: 'imdb:tt1234567' }
+      const a = gs.searchGlobal({ ...args, background: first === 'background' })
+      const b = gs.searchGlobal({ ...args, background: first !== 'background' })
+      await sleep(50)
+      const queries = await connectRelay()
+      for (const found of await Promise.all([a, b]))
+        assert.deepEqual(
+          found.map((r) => r.title),
+          ['Harbour Light']
+        )
+      assert.deepEqual(queries, ['harbour light'], 'one query, not one per search')
+    }
+  )
+}
+
 test(
   'the search on screen stays readable past 10 s while it takes late answers; an older one does not',
   { timeout: 20_000 },
@@ -225,6 +246,8 @@ test(
       shown.map((r) => r.title),
       ['Harbour Light']
     )
+    // A cast link for that hit still names the relay that answered it.
+    assert.equal(gs.holdersOf(`${'a'.repeat(64)}:0`).length, 1)
   }
 )
 

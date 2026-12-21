@@ -1550,16 +1550,19 @@ object ExternalImageCache {
         return File(dir, "${sha256Hex(diskCacheKey(url))}.img")
     }
 
-    internal fun writeDiskAtomic(target: File?, bytes: ByteArray) {
-        val file = target ?: return
-        val dir = file.parentFile ?: return
+    /** Writes [bytes] to [target] through a unique temp file beside it. Returns true when the rename succeeds. */
+    internal fun writeDiskAtomic(target: File?, bytes: ByteArray): Boolean {
+        val file = target ?: return false
+        val dir = file.parentFile ?: return false
         var tmp: File? = null
+        var written = false
         runCatching {
             if (!dir.exists()) dir.mkdirs()
             val created = File.createTempFile("${file.name}.", ".tmp", dir)
             tmp = created
             created.writeBytes(bytes)
-            if (!created.renameTo(file)) {
+            written = created.renameTo(file)
+            if (!written) {
                 runCatching { created.delete() }
             }
             if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
@@ -1568,6 +1571,7 @@ object ExternalImageCache {
         }.onFailure {
             tmp?.let { runCatching { it.delete() } }
         }
+        return written
     }
 
     private fun pruneDiskCacheIfNeeded(dir: File) {
@@ -5498,9 +5502,13 @@ object ExternalDiscoveryApi {
         return "art:$a::$b"
     }
 
-    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true) {
+    /**
+     * Remembers [artUrl] as the art of [album]. Returns false when the URL is empty or not allowed, when there is no
+     * art cache folder, or when a write to that folder fails.
+     */
+    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true): Boolean {
         val cleanUrl = artUrl.trim()
-        if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return
+        if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return false
         val keys = LinkedHashSet<String>(2)
         albumArtCacheKey(artist, album)?.let { keys.add(it) }
         val primary = extractPrimaryArtist(artist)
@@ -5508,11 +5516,12 @@ object ExternalDiscoveryApi {
             albumArtCacheKey(primary, album)?.let { keys.add(it) }
         }
         val diskDir = ExternalImageCache.diskDirectory()
+        var onDisk = diskDir != null
         for (key in keys) {
             albumArtUrlCache[key] = cleanUrl
             albumArtNegativeCache.remove(key)
             if (diskDir != null) {
-                runCatching {
+                val written = runCatching {
                     diskDir.mkdirs()
                     // Each write gets its own temp file: the account merge writes here from an IO thread
                     // while players write from the main thread.
@@ -5520,12 +5529,14 @@ object ExternalDiscoveryApi {
                         File(diskDir, "alb_${ExternalImageCache.sha256Hex(key)}.url"),
                         cleanUrl.toByteArray(Charsets.UTF_8),
                     )
-                }
+                }.getOrDefault(false)
+                if (!written) onDisk = false
             }
         }
         if (notifySync && cleanUrl.startsWith("https://", ignoreCase = true)) {
             onAlbumArtRemembered?.invoke(artist, album, cleanUrl)
         }
+        return onDisk
     }
 
     internal fun clearAlbumArtMemoryCacheForTesting() {

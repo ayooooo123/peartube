@@ -137,6 +137,26 @@ class AccountAlbumArtSyncModelTest {
         }
     }
 
+    // A failed art write must not count as merged. Each later sync skipped such a record, so its art file stayed
+    // missing until the app started again.
+    @Test
+    fun aSyncWritesTheAlbumArtThatAnEarlierSyncFailedToWrite() {
+        ShadowAccountArtEngineBridge.albums = mapOf("Album A" to ART_A)
+        val artDir = ArtDir(tmp.root)
+        withModel(artDir) { model ->
+            // A file in place of the art folder makes every art write fail.
+            assertTrue(artDir.createNewFile())
+            runBlocking { model.syncFromAccount() }
+            assertTrue(artDir.delete())
+
+            runBlocking { model.syncFromAccount() }
+            val names = artDir.list().orEmpty().toList()
+            assertEquals("no temp file is left: $names", emptyList<String>(), names.filter { it.endsWith(".tmp") })
+            val artFiles = artDir.listFiles { f -> f.name.endsWith(".url") }.orEmpty()
+            assertEquals("the art URL is on disk", listOf(ART_A), artFiles.map { it.readText(Charsets.UTF_8) })
+        }
+    }
+
     /** Runs [block] with a new model whose art cache is [artDir], then shuts the model down. */
     private fun withModel(artDir: ArtDir, block: (AppModel) -> Unit) {
         val model = AppModel(RuntimeEnvironment.getApplication())

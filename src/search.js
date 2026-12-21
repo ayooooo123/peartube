@@ -470,8 +470,8 @@ export function createGlobalSearch({
     const q = ws.join(' ')
     const runKey = `${q}\n${mid || ''}`
     const max = Math.min(MAX_HITS * ASK_TOPIC, Math.max(1, Number(limit) || MAX_HITS))
-    let run = runs.get(runKey)
-    // The user's search stays readable while it takes late answers; other runs only while fresh.
+    // The user's search, even pushed out of `runs`, stays readable while it takes late answers; others while fresh.
+    let run = current?.q === q && current.mid === mid ? current : runs.get(runKey)
     if (cached) return run === current || run?.at >= Date.now() - FRESH_MS ? rows(run, max) : []
     runs.delete(runKey)
     if (!run || Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending)) {

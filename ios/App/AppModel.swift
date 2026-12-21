@@ -377,12 +377,12 @@ final class AppModel: ObservableObject {
     let music = MusicController()
     private(set) var storage: AppStorage?
     private var worker: Worker?
-    /// The worklet's one-time `init`; `liveWorker` awaits it so it reaches the worklet first.
+    /// The worklet's one-time `init`; `openWorkerIfClosed` awaits it so it reaches the worklet first.
     private var workerInit: Task<Void, Never>?
-    /// How many more closed workers may be replaced, so a worker that dies on every start does not loop.
+    /// How many more times a closed worker may reopen, so a worker that dies on every start does not loop.
     private var workerRestartsLeft = AppModel.workerRestartLimit
     private static let workerRestartLimit = 3
-    private var workerSpawnedAt = Date.distantPast
+    private var workerOpenedAt = Date.distantPast
     /// The node's lifecycle. A second start while one runs waits for it instead of reopening the node.
     private enum NodePhase { case idle, starting(Task<Void, Never>), running }
     private var node = NodePhase.idle {
@@ -606,7 +606,9 @@ final class AppModel: ObservableObject {
                 self.entries = seedEntries
             }
 
-            try spawnWorker()
+            let worker = try Worker(); self.worker = worker
+            worker.onEvent = { [weak self] event in self?.receive(event) }
+            workerOpened(worker)
             if onboardingCompleted {
                 Task { await start() }
             }
@@ -631,32 +633,26 @@ final class AppModel: ObservableObject {
         } catch { self.error = error.localizedDescription; showSettings = true }
     }
 
-    private func spawnWorker() throws {
-        let worker = try Worker(); self.worker = worker
-        workerSpawnedAt = Date()
-        worker.onEvent = { [weak self] event in self?.receive(event) }
+    private func workerOpened(_ worker: Worker) {
+        workerOpenedAt = Date()
         // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
-        // phone send it the moment their worker exists). `liveWorker` waits for this.
+        // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
         let castStorage = self.castStorage
         workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
         if workerSuspendedInModel { worker.suspend() }
     }
 
-    /// The initialized worker. Replaces a closed one first, as often as `workerRestartsLeft` allows.
-    private func liveWorker() async throws -> Worker {
-        if let old = worker, let reason = old.closeReason {
+    /// Returns once the worker is open and initialized. Reopens it as often as `workerRestartsLeft` allows.
+    private func openWorkerIfClosed(_ worker: Worker) async throws {
+        if let reason = worker.closeReason {
             guard workerRestartsLeft > 0 else { throw WorkerError(message: reason) }
             workerRestartsLeft -= 1
-            try await old.waitForExit()
-            // Another caller can have replaced it during the wait.
-            if worker === old {
-                try spawnWorker()
-                if error == old.closeReason { error = nil }
+            try await worker.reopen {
+                workerOpened(worker)
+                if error == reason { error = nil }
             }
         }
         _ = await workerInit?.value
-        guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-        return worker
     }
 
     func normalizeSettings(_ raw: [String: Any], requireChannel: Bool = false) async throws -> Settings {
@@ -698,10 +694,10 @@ final class AppModel: ObservableObject {
     }
     private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
         defer { writeEvidence(force: true) }
-        guard worker != nil, let storage else { node = .idle; return }
+        guard let worker, let storage else { node = .idle; return }
         while true {
             do {
-                let worker = try await liveWorker()
+                try await openWorkerIfClosed(worker)
                 try await applyLaunchArguments()
                 var startSettings = settings.json
                 if let transientMnemonic, !transientMnemonic.isEmpty {
@@ -715,9 +711,9 @@ final class AppModel: ObservableObject {
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
                 break
             } catch {
-                if worker?.isClosed == true && workerRestartsLeft > 0 { continue }
+                if worker.isClosed && workerRestartsLeft > 0 { continue }
                 node = .idle
-                self.error = worker?.closeReason ?? error.localizedDescription
+                self.error = worker.closeReason ?? error.localizedDescription
                 return
             }
         }
@@ -799,8 +795,8 @@ final class AppModel: ObservableObject {
             error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
             if worker?.isClosed == true {
                 status = [:]
-                // Only a worker that dies soon after it was created uses up the tries.
-                if Date().timeIntervalSince(workerSpawnedAt) > 60 { workerRestartsLeft = Self.workerRestartLimit }
+                // Only a worker that dies soon after it opened uses up the tries.
+                if Date().timeIntervalSince(workerOpenedAt) > 60 { workerRestartsLeft = Self.workerRestartLimit }
                 // While the node is starting, `runStart` handles the closed worker.
                 if running {
                     node = .idle
@@ -1948,8 +1944,9 @@ final class AppModel: ObservableObject {
 
         let input = trimmed
         do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
-            guard running, let worker else { throw AppFailure("The P2P worker has not started.") }
+            guard running else { throw AppFailure("The P2P worker has not started.") }
             let result = try await worker.openUri(input)
             if let spec = result.source {
                 settings.add(spec); settings.configured = true
@@ -4481,9 +4478,8 @@ final class AppModel: ObservableObject {
     }
     func addSource(_ spec: SourceSpec) async {
         do {
+            guard let worker else { return }
             if !running { await start() }
-            // A failed start has already shown its error.
-            guard running, let worker else { return }
             _ = try await worker.request("addSource", spec.json)
             settings.add(spec); settings.configured = true
             markOnboardingCompleted()
@@ -4558,8 +4554,9 @@ final class AppModel: ObservableObject {
         vaultError = nil
         defer { vaultBusy = false }
         do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
-            guard running, let worker else { throw AppFailure("The P2P worker has not started.") }
+            guard running else { throw AppFailure("The P2P worker has not started.") }
             var vmkData = try VaultKeychain.generateVmkHexData()
             defer { VaultKeychain.zeroize(&vmkData) }
             guard let vmkHex = String(data: vmkData, encoding: .utf8), vmkHex.count == 64 else {
@@ -4595,6 +4592,7 @@ final class AppModel: ObservableObject {
         vaultError = nil
         defer { vaultBusy = false }
         do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
             var vmkData = try await VaultKeychain.loadKey(prompt: "Unlock your PearTube recovery vault")
@@ -4606,8 +4604,6 @@ final class AppModel: ObservableObject {
             guard vmkHex.count == 64 else {
                 throw AppFailure("Stored vault key has an invalid length.")
             }
-            // Read after the prompt: the worker can be replaced while it shows.
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
@@ -4747,7 +4743,9 @@ final class AppModel: ObservableObject {
         error = nil
         defer { onboardingBusy = false }
         do {
-            onboardingPhrase = try await liveWorker().generateRecoveryPhrase(wordCount: 12)
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            try await openWorkerIfClosed(worker)
+            onboardingPhrase = try await worker.generateRecoveryPhrase(wordCount: 12)
         } catch {
             self.error = error.localizedDescription
         }
@@ -5193,6 +5191,7 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
             if vault.configured && vault.locked {
@@ -5201,7 +5200,6 @@ final class AppModel: ObservableObject {
                     throw AppFailure("Unlock your vault before adding a device.")
                 }
             }
-            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             pairStatus = try await worker.pairStart(deviceName: UIDevice.current.name, ttlMs: 300_000)
         } catch {
             pairError = error.localizedDescription
@@ -5273,8 +5271,9 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
-            guard running, let worker else { throw AppFailure("The P2P worker has not started.") }
+            guard running else { throw AppFailure("The P2P worker has not started.") }
             let localPublished = localPublishedEntries()
             let currentChannel = status.string("channel")
             let result = try await worker.pairJoin(
@@ -5326,7 +5325,7 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
-            _ = try await liveWorker()
+            if let worker { try await openWorkerIfClosed(worker) }
             var raw = settings.json
             raw["mnemonic"] = phrase
             let normalized = try await normalizeSettings(raw, requireChannel: false)

@@ -464,6 +464,16 @@ pub struct AccountNetworkPrefsPlan {
     pub restart_needed: bool,
 }
 
+/// One library collection merged per item: `put` holds account records this device lacks or holds older,
+/// `remove` the ids another device removed later, `upload` the ids only this device holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountLibrarySetPlan {
+    pub put: Vec<Value>,
+    pub remove: Vec<String>,
+    pub upload: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AccountMergePlan {
@@ -477,6 +487,7 @@ pub struct AccountMergePlan {
     pub visited_shelves: AccountVisitedShelvesPlan,
     pub network_prefs: AccountNetworkPrefsPlan,
     pub album_art: HashMap<String, Value>,
+    pub liked_songs: AccountLibrarySetPlan,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

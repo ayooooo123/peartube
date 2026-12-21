@@ -1,14 +1,30 @@
-import { isBootstrapNode } from './app-settings.js'
 import {
   normalizeDiscoverValue,
   planDiscoverCreators,
   planSoulseek,
   planVisitedShelves
 } from './account-discover.js'
+import {
+  LIBRARY_SETS,
+  canonicalizeLibraryKey,
+  checkAccountKeyLength,
+  normalizeLibraryValue,
+  planLibrarySet
+} from './account-library.js'
+import {
+  normalizeDeviceValue,
+  normalizeNetworkPrefsValue,
+  normalizeShelfValue,
+  normalizeSoulseekValue,
+  normalizeTsMs,
+  uniqueBootstrapList,
+  uniqueHex64List
+} from './account-settings.js'
 import { formatAccessUri } from './mnemonic.js'
 import { HEX64, cleanText } from './protocol.js'
 
-const MAX_KEY_LEN = 512
+export { normalizeTsMs }
+
 const MAX_QUEUE_KEYS = 500
 const isPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -16,28 +32,6 @@ function clampNonNegInt(v, fallback = 0) {
   const n = Number(v)
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback
 }
-
-function uniqueFiltered(arr, mapFn, keepFn) {
-  if (!Array.isArray(arr)) return []
-  const out = []
-  const seen = new Set()
-  for (const raw of arr) {
-    const s = mapFn(raw)
-    if (!s || !keepFn(s) || seen.has(s)) continue
-    seen.add(s)
-    out.push(s)
-  }
-  return out
-}
-
-const uniqueHex64List = (arr) =>
-  uniqueFiltered(
-    arr,
-    (r) => (typeof r === 'string' ? r.trim().toLowerCase() : ''),
-    (s) => HEX64.test(s)
-  )
-const uniqueBootstrapList = (arr) =>
-  uniqueFiltered(arr, (r) => (typeof r === 'string' ? r.trim() : ''), isBootstrapNode)
 
 function arraysEqual(a, b) {
   if (a.length !== b.length) return false
@@ -47,17 +41,10 @@ function arraysEqual(a, b) {
   return true
 }
 
-export function normalizeTsMs(ts, fallbackMs = 0) {
-  const n = Number(ts)
-  if (!Number.isFinite(n) || n <= 0) return fallbackMs
-  if (n >= 1e9 && n < 1e11) return Math.floor(n * 1000)
-  return Math.floor(n)
-}
-
 export function canonicalizeAccountKey(logicalKey) {
   if (typeof logicalKey !== 'string') throw new Error('Account key must be a string')
   const trimmed = logicalKey.trim()
-  if (!trimmed || trimmed.length > MAX_KEY_LEN) throw new Error('Invalid logical account key')
+  checkAccountKeyLength(trimmed)
   const lower = trimmed.toLowerCase()
   if (lower === 'music:state' || lower === 'soulseek:config' || lower === 'prefs:network')
     return lower
@@ -92,6 +79,11 @@ export function canonicalizeAccountKey(logicalKey) {
     const peer = trimmed.slice(6).trim()
     if (!peer) throw new Error('Account shelf key requires a peer')
     return `shelf:${peer}`
+  }
+  const libraryKey = canonicalizeLibraryKey(trimmed, lower)
+  if (libraryKey) {
+    checkAccountKeyLength(libraryKey)
+    return libraryKey
   }
   if (lower.startsWith('device:')) {
     const writer = lower.slice(7).trim()
@@ -189,67 +181,6 @@ function normalizeAccessValue(key, obj, now) {
   }
 }
 
-function normalizeSoulseekValue(obj, now) {
-  const username = cleanText(obj.username ?? obj.user ?? '').trim()
-  const password =
-    typeof obj.password === 'string' && obj.password.length > 0 ? obj.password : undefined
-  const server = typeof obj.server === 'string' ? obj.server.trim() : ''
-  const sharePublicMusic = Boolean(obj.sharePublicMusic ?? obj.share)
-  return {
-    username,
-    ...(password !== undefined ? { password } : {}),
-    server,
-    sharePublicMusic,
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
-function normalizeShelfValue(keyPeer, obj, now) {
-  const peer = cleanText(obj.peer || keyPeer).trim() || keyPeer
-  const out = {
-    peer,
-    label: cleanText(obj.label || peer),
-    visitedAt: normalizeTsMs(obj.visitedAt ?? obj.updatedAt, now)
-  }
-  if (
-    obj.trackCount !== undefined &&
-    obj.trackCount !== null &&
-    Number.isFinite(Number(obj.trackCount)) &&
-    Number(obj.trackCount) >= 0
-  ) {
-    out.trackCount = Math.floor(Number(obj.trackCount))
-  }
-  if (
-    obj.folderCount !== undefined &&
-    obj.folderCount !== null &&
-    Number.isFinite(Number(obj.folderCount)) &&
-    Number(obj.folderCount) >= 0
-  ) {
-    out.folderCount = Math.floor(Number(obj.folderCount))
-  }
-  return out
-}
-
-function normalizeNetworkPrefsValue(obj, now) {
-  return {
-    privateRouting: Boolean(obj.privateRouting),
-    relayThrough: uniqueHex64List(obj.relayThrough),
-    bootstrap: uniqueBootstrapList(obj.bootstrap),
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
-function normalizeDeviceValue(writerHex, obj, now) {
-  const acc =
-    typeof obj.accountWriterKey === 'string' ? obj.accountWriterKey.trim().toLowerCase() : ''
-  return {
-    key: writerHex,
-    name: cleanText(obj.name || ''),
-    ...(HEX64.test(acc) ? { accountWriterKey: acc } : {}),
-    updatedAt: normalizeTsMs(obj.updatedAt, now)
-  }
-}
-
 export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) {
   const key = canonicalizeAccountKey(logicalKey)
   const now = normalizeTsMs(nowMs, Date.now())
@@ -264,6 +195,8 @@ export function canonicalizeAccountWrite(logicalKey, value, nowMs = Date.now()) 
   if (key.startsWith('shelf:')) return { key, value: normalizeShelfValue(key.slice(6), obj, now) }
   if (key.startsWith('device:')) return { key, value: normalizeDeviceValue(key.slice(7), obj, now) }
   if (key === 'prefs:network') return { key, value: normalizeNetworkPrefsValue(obj, now) }
+  const libraryValue = normalizeLibraryValue(key, obj, now, normalizeTsMs)
+  if (libraryValue) return { key, value: libraryValue }
   if (isPlainObj(value))
     return { key, value: { ...value, updatedAt: normalizeTsMs(value.updatedAt, now) } }
   return { key, value }
@@ -303,6 +236,7 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     externalConfig: null,
     albumArt: {},
     devices: {},
+    ...Object.fromEntries(LIBRARY_SETS.map((set) => [set.name, []])),
     tombstones: normalizeTombstones(tombstones),
     raw: {}
   }
@@ -329,6 +263,10 @@ export function groupAccountRecords(decrypted, tombstones = null) {
     else if (key === 'external:config') out.externalConfig = value
     else if (key.startsWith('art:')) out.albumArt[key.slice(4)] = value
     else if (key.startsWith('device:')) out.devices[key.slice(7)] = value
+    else {
+      const set = LIBRARY_SETS.find((s) => key.startsWith(s.prefix))
+      if (set) out[set.name].push(value)
+    }
   }
   return out
 }
@@ -501,6 +439,12 @@ export function accountMergePlan(localSnapshot = {}, remoteState = {}) {
     visitedShelves: planVisitedShelves(local, remote, tombstones, normalizeShelfValue),
     networkPrefs: planNetworkPrefs(local, remote, tombstones),
     externalConfig: isPlainObj(remote.externalConfig) ? remote.externalConfig : null,
-    albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {}
+    albumArt: isPlainObj(remote.albumArt) ? remote.albumArt : {},
+    ...Object.fromEntries(
+      LIBRARY_SETS.map((set) => [
+        set.name,
+        planLibrarySet(set, local[set.name], remote[set.name], tombstones, normalizeTsMs)
+      ])
+    )
   }
 }

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
-use crate::liked_songs::{SavedSongRecord, canonical_song_id_with_fallback};
+use crate::liked_songs::{SavedSongRecord, canonical_song_id_with_fallback, discover_provider};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,26 +147,31 @@ impl TrackItem {
         }
     }
 
+    fn saved_like_id(&self) -> Option<&str> {
+        self.entry.key.strip_prefix("discover-song:saved-").filter(|id| id.contains(':'))
+    }
+
+    pub fn is_liked_in(&self, likes: &[SavedSongRecord]) -> bool {
+        if let Some(id) = self.saved_like_id() {
+            return likes.iter().any(|r| r.id == id);
+        }
+        let provider_key = self.entry.key.strip_prefix("discover-song:").map(|id| format!("discover:{id}"));
+        let key = provider_key.as_deref().unwrap_or(&self.entry.key);
+        let id = canonical_song_id_with_fallback(&self.title, &self.artist, key, "");
+        likes.iter().any(|r| r.id == id || (!key.is_empty() && r.entry_key == key))
+    }
+
     pub fn to_saved_song_record(&self) -> Option<SavedSongRecord> {
-        let is_discover = self.entry.key.starts_with("discover-song:");
-        let ext_vid = self
-            .entry
-            .key
-            .strip_prefix("discover-song:")
-            .unwrap_or("")
-            .to_string();
-        let entry_key = if is_discover {
-            String::new()
-        } else {
-            self.entry.key.trim().to_string()
+        let raw = self.entry.key.strip_prefix("discover-song:");
+        let saved = self.saved_like_id();
+        let entry_key = match (saved, raw) {
+            (Some(id), _) => id.strip_prefix("key:").unwrap_or_default().to_string(),
+            (_, Some(provider_id)) => format!("discover:{provider_id}"),
+            _ => self.entry.key.trim().to_string(),
         };
-        let id = canonical_song_id_with_fallback(
-            &self.title,
-            &self.artist,
-            &self.album,
-            &entry_key,
-            &ext_vid,
-        );
+        let id = saved.map(str::to_string).unwrap_or_else(|| {
+            canonical_song_id_with_fallback(&self.title, &self.artist, &entry_key, "")
+        });
         if id.is_empty() || self.title.trim().is_empty() {
             return None;
         }
@@ -178,8 +183,8 @@ impl TrackItem {
             album_key: self.album_key.trim().to_string(),
             entry_key,
             art_url: String::new(),
-            external_video_id: ext_vid,
-            external_stream_source: is_discover.then(|| "Discover".to_string()),
+            external_video_id: saved.and_then(|id| id.strip_prefix("vid:")).unwrap_or_default().to_string(),
+            external_stream_source: raw.filter(|_| saved.is_none()).map(|id| discover_provider(id).into()),
             hue: self.hue,
             seed: self.seed,
             timestamp_ms: now_epoch_ms(),
@@ -950,6 +955,27 @@ impl MusicAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_playback_unlikes_only_the_original_artistless_song_after_restart() {
+        let mut likes: Vec<_> = ["key:first", "key:second", "vid:AbC_12-xyz9"].into_iter().map(|id| {
+            SavedSongRecord::from_like_account_value(&json!({"id": id, "title": "Dawn"})).expect("synced song")
+        }).collect();
+        let mut player = track(1);
+        let song = likes[1].to_suggested_song();
+        player.entry.key = format!("discover-song:{}", song.id);
+        player.title = song.title;
+        player.artist = song.artist;
+        let restarted: TrackItem = serde_json::from_slice(&serde_json::to_vec(&player).expect("save")).expect("restart");
+        assert!(restarted.is_liked_in(&likes));
+        let record = restarted.to_saved_song_record().expect("playing song");
+        assert_eq!(record.id, "key:second");
+        let (added, removed) = crate::liked_songs::toggle_liked(&mut likes, record);
+        assert!(!added);
+        assert_eq!(removed.expect("unliked").id, "key:second");
+        assert!(!restarted.is_liked_in(&likes));
+        assert_eq!(likes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["key:first", "vid:AbC_12-xyz9"]);
+    }
 
     fn track(n: usize) -> TrackItem {
         TrackItem {

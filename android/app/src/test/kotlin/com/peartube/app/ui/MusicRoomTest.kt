@@ -39,6 +39,8 @@ import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ThreadContextElement
@@ -480,6 +482,163 @@ class MusicRoomTest {
         val file = File(activity.filesDir, "favorite-artists.json")
         assertTrue("the unfollow reached disk", file.exists())
         assertTrue("unfollow survives restart", FavoriteArtistFileStore(file).load().isEmpty())
+    }
+
+    private fun AppModel.receiveExternalFollow(id: String, name: String, channel: String = "aaaa") {
+        val select = javaClass.declaredMethods.singleOrNull { it.name == "selectLibrary" }
+        assertTrue("account library selection is supported", select != null)
+        select!!.apply { isAccessible = true }.invoke(this, channel, false)
+        javaClass.getDeclaredMethod("buildAccountLocalSnapshot").apply { isAccessible = true }.invoke(this)
+        val artist = JSONObject().put("name", name).put("browseId", id).put("followedAt", 123L)
+        val plan = com.peartube.app.AccountMergePlan.from(
+            JSONObject().put("followedArtists", JSONObject().put("put", org.json.JSONArray().put(artist))),
+        )
+        javaClass.getDeclaredMethod("applyRemoteLibraryPlans", plan.javaClass)
+            .apply { isAccessible = true }.invoke(this, plan)
+    }
+
+    @Test fun artworkBeforeRemoteUnfollowCannotRepublishTheFollow() = checkArtworkRace(removeFirst = false)
+
+    @Test fun artworkAfterRemoteUnfollowCannotRestoreTheArtist() = checkArtworkRace(removeFirst = true)
+
+    private fun checkArtworkRace(removeFirst: Boolean) {
+        val model = start {}
+        val id = "UCArtworkRace"
+        val name = "Artwork Race"
+        @Suppress("UNCHECKED_CAST")
+        val pages = ExternalDiscoveryApi::class.java.getDeclaredField("ytmArtistCache")
+            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, YtmArtistPage>>
+        val song = YtmSongItem(videoId = "externalso1", title = "Received Track", artist = name)
+        val page = YtmArtistPage(id, name, artUrl = "https://example.org/cover.jpg", topSongs = listOf(song))
+        val previous = pages.put(id, System.currentTimeMillis() to page)
+        val scope = AppModel::class.java.getDeclaredField("scope").apply { isAccessible = true }
+        val original = scope.get(model) as CoroutineScope
+        val release = CountDownLatch(1)
+        val gate = object : ThreadContextElement<Unit> {
+            override val key = object : CoroutineContext.Key<ThreadContextElement<Unit>> {}
+            override fun updateThreadContext(context: CoroutineContext) {
+                // Hold even a cache hit before the lookup can return to Main.
+                if (context[ContinuationInterceptor] === Dispatchers.IO) release.await(10, TimeUnit.SECONDS)
+            }
+            override fun restoreThreadContext(context: CoroutineContext, oldState: Unit) = Unit
+        }
+        try {
+            scope.set(model, CoroutineScope(original.coroutineContext + gate))
+            model.receiveExternalFollow(id, name)
+            scope.set(model, original)
+            fun field(key: String) = model.javaClass.getDeclaredField(key).apply { isAccessible = true }.get(model)
+            val hydration = field("artistHydration") as Job
+            assertTrue(hydration.isActive)
+            val snapshot = model.javaClass.getDeclaredMethod("buildAccountLocalSnapshot")
+                .apply { isAccessible = true }.invoke(model) as JSONObject
+            val artistId = snapshot.getJSONArray("followedArtists").getJSONObject(0).getString("id")
+            val removal = com.peartube.app.AccountMergePlan.from(
+                JSONObject().put("followedArtists", JSONObject().put("remove", org.json.JSONArray().put(artistId))),
+            )
+            fun remove() {
+                model.javaClass.getDeclaredMethod("applyRemoteLibraryPlans", removal.javaClass)
+                    .apply { isAccessible = true }.invoke(model, removal)
+            }
+            if (removeFirst) remove()
+            release.countDown()
+            rule.waitUntil(5_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                hydration.isCompleted
+            }
+            if (!removeFirst) {
+                assertEquals(page.artUrl, model.favoriteArtists.value.single().artUrl)
+                remove()
+            }
+            assertEquals("hydration never submits an account edit", emptySet<String>(), field("libraryMergeEdits"))
+            assertTrue("remote unfollow survives the artwork response", model.favoriteArtists.value.isEmpty())
+            val queue = field("libraryWrites")!!
+            assertEquals(emptySet<String>(), queue.javaClass.getMethod("pendingKeys").invoke(queue))
+        } finally {
+            scope.set(model, original)
+            release.countDown()
+            if (previous == null) pages.remove(id) else pages[id] = previous
+        }
+    }
+
+    @Test fun syncedExternalFollowFillsRowsAndShuffleWithoutOpeningArtist() {
+        val model = start { it.entries.value = listOf(song("a-1", "Unrelated")) }
+        val id = "UCSyncedArtist"
+        val name = "Synced Artist"
+        @Suppress("UNCHECKED_CAST")
+        val pages = ExternalDiscoveryApi::class.java.getDeclaredField("ytmArtistCache")
+            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, YtmArtistPage>>
+        val track = YtmSongItem(videoId = "externalso1", title = "Received Track", artist = name)
+        val previous = pages.put(id, System.currentTimeMillis() to YtmArtistPage(id, name, topSongs = listOf(track)))
+        try {
+            model.setIncludeFollowedArtistsInLiked(true)
+            model.receiveExternalFollow(id, name)
+            model.pushScreen(Screen.LikedSongs)
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            rule.waitUntil(7_000) { model.favoriteArtists.value.single().songs.isNotEmpty() || System.nanoTime() > deadline }
+            rule.waitForIdle()
+            val rows = rule.onAllNodes(hasText(track.title)).fetchSemanticsNodes().size
+            model.shuffleLikedMusic()
+            assertEquals(1 to listOf(track.title), rows to model.musicState.value.queue.map { it.title })
+        } finally {
+            if (previous == null) pages.remove(id) else pages[id] = previous
+        }
+    }
+
+    @Test fun privateFollowDoesNotFetchAndChannelReplacementCancelsHydration() {
+        val model = start { it.settings.value = it.settings.value.copy(privateRouting = true) }
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        ExternalDiscoveryApi.clearnetRequestHook = {
+            started.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            throw CancellationException("network disabled in test")
+        }
+        try {
+            model.receiveExternalFollow("UCPrivateFollow", "Private Follow")
+            assertFalse(started.await(300, TimeUnit.MILLISECONDS))
+            model.settings.value = model.settings.value.copy(privateRouting = false)
+            model.receiveExternalFollow("UCHeldFollow", "Held Follow")
+            assertTrue("external hydration started", started.await(5, TimeUnit.SECONDS))
+            val job = model.javaClass.getDeclaredField("artistHydration").apply { isAccessible = true }.get(model) as Job
+            model.javaClass.getDeclaredMethod("selectLibrary", String::class.java, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }.invoke(model, "bbbb", false)
+            assertTrue(job.isCancelled)
+            release.countDown()
+            rule.waitForIdle()
+            assertTrue(model.favoriteArtists.value.isEmpty())
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test fun syncedLibraryFollowUsesReceivingCatalogForRowsAndShuffle() {
+        val model = start {
+            it.entries.value = listOf(
+                song("a-1", "First Song"), song("a-2", "Second Song"),
+                song("b-1", "Unrelated Song", "Artist B", "Album B"),
+            )
+        }
+        // CI overlays this test on the pre-sync app, which lacks the account decoder.
+        val decode = FavoriteArtistRecord.Companion.javaClass.methods.singleOrNull { it.name == "fromAccountJson" }
+        assertTrue("the account can receive artist follows", decode != null)
+        fun received(id: String, browseId: String = "") = decode!!.invoke(
+            FavoriteArtistRecord.Companion,
+            JSONObject().put("id", id).put("name", "Artist A").put("browseId", browseId),
+        ) as FavoriteArtistRecord
+        val local = received("library:artist a")
+        val external = received("external:6974756e65733a313233", "itunes:123")
+        model.favoriteArtists.value = listOf(local, external)
+        model.setIncludeFollowedArtistsInLiked(true)
+        model.pushScreen(Screen.LikedSongs)
+        rule.waitForIdle()
+        val rows = listOf("First Song", "Second Song", "Unrelated Song").map { rule.onAllNodes(hasText(it)).fetchSemanticsNodes().size }
+        model.shuffleLikedMusic()
+        assertEquals(listOf(1, 1, 0) to listOf("a-1", "a-2"), rows to model.musicState.value.queue.map { it.key }.sorted())
+        model.toggleFavoriteArtist(local.source, "", local.name)
+        rule.waitForIdle()
+        assertEquals("itunes:123", model.favoriteArtists.value.single().browseId)
+        // The player still shows a queued song; check the playlist itself.
+        assertTrue(exists(hasText("No liked songs yet")))
     }
 
     @Test fun followedAlternateAndLikedWinnerAppearOnceInRowsAndQueue() {

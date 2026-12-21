@@ -1,0 +1,230 @@
+{
+  "version": 1,
+  "about": "The song id every client gives a song (src/song-id.js songId): sig:<fold(artist)>|<fold(title without featured credits, or the title when that is empty)> when both are non-empty; the album never counts. Else vid:<trimmed video id>, else key:<trimmed entry key>, else title:<folded title>, else the empty string. fold lowercases, applies NFKD, drops the accents of Latin and Greek letters, maps ı to i and ς to σ, turns each run of non-letter, non-digit, non-mark characters into one space and trims. migrations (src/song-id.js likedSongId): a stored like keeps its stored id and never computes it again from its stored fields, since a record may lack an input its id came from. Only an id of an older rule takes the id of its stored fields (externalVideoId, entryKey) when that is non-empty: an empty id, a song: id, and a sig: id that does not start with sig:<fold(artist)>|. Shared by src/song-id.js, the Android app (LikedSongsStoreTest) and the desktop app (liked_songs tests).",
+  "ids": [
+    {
+      "case": "artist and title; the album never counts",
+      "title": "Dawn (feat. Guest)",
+      "artist": "Test Band",
+      "album": "First Light",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:test band|dawn"
+    },
+    {
+      "case": "no album",
+      "title": "Dawn",
+      "artist": "Test Band",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:test band|dawn"
+    },
+    {
+      "case": "case and whitespace fold",
+      "title": "  DAWN  ",
+      "artist": "  test   BAND ",
+      "album": "x",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:test band|dawn"
+    },
+    {
+      "case": "trailing featured credit",
+      "title": "Horizon ft. Someone",
+      "artist": "Test Band",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:test band|horizon"
+    },
+    {
+      "case": "bracketed featuring credit",
+      "title": "Midnight City [Featuring Big Black Delta]",
+      "artist": "M83",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:m83|midnight city"
+    },
+    {
+      "case": "a title that is only a credit keeps it",
+      "title": "(feat. Guest)",
+      "artist": "Test Band",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:test band|feat guest"
+    },
+    {
+      "case": "no artist: the entry key, not the album",
+      "title": "Dawn",
+      "artist": "",
+      "album": "First Light",
+      "videoId": "",
+      "entryKey": "k:0123456789abcdef",
+      "id": "key:k:0123456789abcdef"
+    },
+    {
+      "case": "no artist: the video id before the entry key",
+      "title": "Dawn",
+      "artist": "  ",
+      "album": "First Light",
+      "videoId": "AbC_12-xyz9",
+      "entryKey": "k:0123456789abcdef",
+      "id": "vid:AbC_12-xyz9"
+    },
+    {
+      "case": "no artist and no album or keys: the title",
+      "title": "Dawn (feat. Guest)",
+      "artist": "",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "title:dawn"
+    },
+    {
+      "case": "video id keeps its case and loses its spaces",
+      "title": "",
+      "artist": "Test Band",
+      "album": "",
+      "videoId": "  AbC_12-xyz9  ",
+      "entryKey": "",
+      "id": "vid:AbC_12-xyz9"
+    },
+    {
+      "case": "latin accents fold",
+      "title": "Déjà Vu",
+      "artist": "Beyoncé",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:beyonce|deja vu"
+    },
+    {
+      "case": "punctuation folds",
+      "title": "Don't Stop Me Now!",
+      "artist": "Queen",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:queen|don t stop me now"
+    },
+    {
+      "case": "cyrillic composed ё keeps its mark, in the decomposed form",
+      "title": "Прованс",
+      "artist": "\u0401лка",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:\u0435\u0308лка|прованс"
+    },
+    {
+      "case": "cyrillic е with a combining diaeresis is the same song as composed ё",
+      "title": "Прованс",
+      "artist": "\u0415\u0308лка",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:\u0435\u0308лка|прованс"
+    },
+    {
+      "case": "latin decomposed accents fold like composed ones",
+      "title": "De\u0301ja\u0300 Vu",
+      "artist": "Beyonce\u0301",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:beyonce|deja vu"
+    },
+    {
+      "case": "a latin letter with no decomposition keeps its form",
+      "title": "Eple",
+      "artist": "R\u00f8yksopp",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:r\u00f8yksopp|eple"
+    },
+    {
+      "case": "full-width letters fold to their plain form",
+      "title": "\uFF37\uFF41\uFF54\uFF45\uFF52\uFF4C\uFF4F\uFF4F",
+      "artist": "\uFF21\uFF22\uFF22\uFF21",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": "sig:abba|waterloo"
+    },
+    {
+      "case": "nothing to name the song",
+      "title": "  ",
+      "artist": "Test Band",
+      "album": "",
+      "videoId": "",
+      "entryKey": "",
+      "id": ""
+    }
+  ],
+  "migrations": [
+    {
+      "case": "an artist-less like the desktop app keyed by album moves to its entry key",
+      "stored": {
+        "id": "sig:first light|dawn",
+        "title": "Dawn",
+        "artist": "",
+        "album": "First Light",
+        "externalVideoId": "",
+        "entryKey": "k:0123456789abcdef"
+      },
+      "id": "key:k:0123456789abcdef"
+    },
+    {
+      "case": "a web page like under its old song: id moves to the sig: id",
+      "stored": {
+        "id": "song:test band|dawn",
+        "title": "Dawn (feat. Guest)",
+        "artist": "Test Band",
+        "album": "",
+        "externalVideoId": "",
+        "entryKey": ""
+      },
+      "id": "sig:test band|dawn"
+    },
+    {
+      "case": "a like already under the current rule keeps its id",
+      "stored": {
+        "id": "vid:AbC_12-xyz9",
+        "title": "Dawn",
+        "artist": "",
+        "album": "",
+        "externalVideoId": "AbC_12-xyz9",
+        "entryKey": ""
+      },
+      "id": "vid:AbC_12-xyz9"
+    },
+    {
+      "case": "an artist-less like synced without its video id keeps its vid: id",
+      "stored": {
+        "id": "vid:AbC_12-xyz9",
+        "title": "Dawn",
+        "artist": "",
+        "album": "",
+        "externalVideoId": "",
+        "entryKey": "k:0123456789abcdef"
+      },
+      "id": "vid:AbC_12-xyz9"
+    },
+    {
+      "case": "an artist-less like keyed by its entry keeps its key: id once its record gains a video id",
+      "stored": {
+        "id": "key:k:0123456789abcdef",
+        "title": "Dawn",
+        "artist": "",
+        "album": "",
+        "externalVideoId": "AbC_12-xyz9",
+        "entryKey": "k:0123456789abcdef"
+      },
+      "id": "key:k:0123456789abcdef"
+    }
+  ]
+}

@@ -40,6 +40,35 @@ fun canonicalSongId(
     return if (normTitle.isNotEmpty()) "title:$normTitle" else ""
 }
 
+/**
+ * The id of a stored like (src/song-id.js likedSongId). A like keeps the id it was saved under: its record may lack
+ * an input the id came from, so the id is never computed again from less. Only an id of an older rule moves to the
+ * current one: an empty id, the web page's song: id, and a sig: id whose artist part is not the like's artist.
+ */
+fun likedSongId(storedId: String, title: String, artist: String, entryKey: String, externalVideoId: String): String {
+    val id = storedId.trim()
+    val older = id.isEmpty() || id.startsWith("song:") || (id.startsWith("sig:") && !id.startsWith("sig:${fold(artist)}|"))
+    if (!older) return id
+    return canonicalSongId(title, artist, entryKey, externalVideoId).ifEmpty { id }
+}
+
+private val youtubeId = Regex("[A-Za-z0-9_-]{11}")
+
+internal fun discoverProvider(source: String?): Boolean =
+    source.equals("Discover", true) || source.equals("Deezer", true) || source.equals("iTunes", true)
+
+internal inline fun resolveSaveVideoId(track: TrackItem, lookup: (String, String) -> String): String {
+    val id = track.externalVideoId.trim()
+    if (!discoverProvider(track.externalStreamSource) && youtubeId.matches(id) &&
+        (track.externalSaveKind.isNullOrBlank() || track.externalSaveKind.equals("youtube", true))
+    ) return id
+    return lookup(track.artist.trim(), track.title.trim()).takeIf(youtubeId::matches).orEmpty()
+}
+
+internal fun SavedSongRecord.canSaveToLibrary(): Boolean =
+    externalVideoId.isNotBlank() || (title.isNotBlank() &&
+        (discoverProvider(externalStreamSource) || entryKey.startsWith("discover:")))
+
 data class SavedSongRecord(
     val id: String,
     val title: String,
@@ -76,6 +105,22 @@ data class SavedSongRecord(
         .put("timestampMs", timestampMs)
         .put("playCount", playCount)
 
+    /** The Account Sync record of a liked song: metadata only, so every device can list it and find a copy. */
+    fun toLikeAccountJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("title", title)
+        .put("artist", artist)
+        .put("album", album)
+        .put("albumKey", albumKey)
+        .put("entryKey", entryKey)
+        .put("artUrl", artUrl)
+        .put("albumBrowseId", albumBrowseId)
+        .put("externalVideoId", externalVideoId)
+        .apply {
+            externalStreamSource?.takeIf { it.isNotBlank() }?.let { put("externalStreamSource", it) }
+        }
+        .put("likedAt", timestampMs)
+
     /**
      * Resolves to the highest-priority library copy when present in [catalog], falling back to a
      * streamable [TrackItem] that [MusicPlayerController] resolves on demand.
@@ -104,8 +149,9 @@ data class SavedSongRecord(
                 if (item.artUrl.isBlank() && artUrl.isNotBlank()) item.copy(artUrl = artUrl) else item
             }
         }
+        val videoId = externalVideoId.takeIf { !discoverProvider(externalStreamSource) && youtubeId.matches(it) }.orEmpty()
         val resolvedKey = when {
-            externalVideoId.isNotBlank() -> "ext:ytm:$externalVideoId"
+            videoId.isNotBlank() -> "ext:ytm:$videoId"
             entryKey.isNotBlank() -> entryKey
             else -> "ext:saved:${id.hashCode().toUInt()}"
         }
@@ -142,20 +188,29 @@ data class SavedSongRecord(
             artUrl = artUrl,
             albumBrowseId = albumBrowseId,
             externalStreamSource = if (isLibraryRecord) null else (externalStreamSource?.ifBlank { null } ?: "Streaming"),
-            externalSaveUrl = externalVideoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
+            externalSaveUrl = videoId.takeIf { it.isNotBlank() }?.let { "https://www.youtube.com/watch?v=$it" },
             externalSaveKind = if (isLibraryRecord) null else "youtube",
-            externalVideoId = externalVideoId,
+            externalVideoId = videoId,
         )
     }
 
     companion object {
+        /** Reads an Account Sync like record ([toLikeAccountJson]). */
+        fun fromLikeAccountJson(json: JSONObject): SavedSongRecord? =
+            fromJson(json)?.copy(timestampMs = json.optLong("likedAt", 0L))
+
         fun fromJson(json: JSONObject): SavedSongRecord? {
             val title = json.optString("title").trim()
             val artist = json.optString("artist").trim()
-            val entryKey = json.optString("entryKey").trim()
-            val videoId = json.optString("externalVideoId").trim()
-            val rawId = json.optString("id").trim()
-            val id = rawId.ifBlank { canonicalSongId(title, artist, entryKey, videoId) }
+            val source = if (json.isNull("externalStreamSource")) null else json.optString("externalStreamSource").trim().ifEmpty { null }
+            val rawId = json.optString("externalVideoId").trim()
+            val discover = discoverProvider(source) || rawId.startsWith("dz:") ||
+                (source == null && rawId.isNotEmpty() && rawId.all(Char::isDigit))
+            val entryKey = json.optString("entryKey").trim().ifEmpty {
+                if (discover && rawId.isNotEmpty()) "discover:$rawId" else ""
+            }
+            val videoId = if (discover) "" else rawId
+            val id = likedSongId(json.optString("id"), title, artist, entryKey, videoId)
             if (id.isBlank() || title.isBlank()) return null
             val album = json.optString("album").trim()
             val seed = json.optLong("seed", 0L).let { if (it != 0L) it else sleeveHash("$artist|$album|$title|$id") }
@@ -170,11 +225,7 @@ data class SavedSongRecord(
                 artUrl = json.optString("artUrl").trim(),
                 albumBrowseId = json.optString("albumBrowseId").trim(),
                 externalVideoId = videoId,
-                externalStreamSource = if (json.isNull("externalStreamSource")) {
-                    null
-                } else {
-                    json.optString("externalStreamSource").trim().takeIf { it.isNotEmpty() }
-                },
+                externalStreamSource = if (discover && source == null) "Discover" else source,
                 hue = hue,
                 seed = seed,
                 timestampMs = json.optLong("timestampMs", 0L),
@@ -196,7 +247,7 @@ data class SavedSongRecord(
                 artist = track.artist.trim(),
                 album = track.album.trim(),
                 albumKey = track.albumKey.trim(),
-                entryKey = if (track.isExternalStream) "" else track.key.trim(),
+                entryKey = if (track.isExternalStream && !track.key.startsWith("discover:")) "" else track.key.trim(),
                 artUrl = track.artUrl.trim(),
                 albumBrowseId = track.albumBrowseId.trim(),
                 externalVideoId = track.externalVideoId.trim(),
@@ -387,6 +438,13 @@ const val BACKFILLED_ARTIST_SONG_LIMIT = 300
 /** Where a follow's songs come from: the library's own tracks, or YouTube Music (files without a source). */
 enum class FollowSource(val id: String) { Library("library"), External("external") }
 
+// Account keys fold case. Encode case-sensitive browse ids before they reach the relay.
+private fun followAccountId(source: FollowSource, name: String, browseId: String): String = when {
+    source == FollowSource.Library -> "library:${libraryArtistKey(name)}"
+    browseId.isBlank() -> "name:${fold(name)}"
+    else -> "external:" + browseId.trim().toByteArray().joinToString("") { "%02x".format(it) }
+}
+
 /** A followed/favorited artist with a cached snapshot of their songs for instant Liked Songs blending. */
 data class FavoriteArtistRecord(
     val browseId: String = "",
@@ -396,12 +454,21 @@ data class FavoriteArtistRecord(
     val favoritedAtMs: Long = 0L,
     val songs: List<SavedSongRecord> = emptyList(),
     val source: FollowSource = FollowSource.External,
+    // Metadata copies may resolve a browse ID, but never move the follow to another account slot.
+    val accountId: String = followAccountId(source, name, browseId),
 ) {
     val stableKey: String
         get() = when (source) {
             FollowSource.Library -> "library:${libraryArtistKey(name)}"
             FollowSource.External -> if (browseId.isBlank()) "name:${fold(name)}" else "external:${browseId.trim()}"
         }
+
+    fun toAccountJson(): JSONObject = JSONObject()
+        .put("id", accountId)
+        .put("browseId", browseId)
+        .put("name", name)
+        .put("artUrl", artUrl)
+        .put("followedAt", favoritedAtMs)
 
     fun toJson(): JSONObject = JSONObject()
         .put("browseId", browseId)
@@ -410,6 +477,7 @@ data class FavoriteArtistRecord(
         .put("subscribers", subscribers)
         .put("favoritedAtMs", favoritedAtMs)
         .put("source", source.id)
+        .put("accountId", accountId)
         .put(
             "songs",
             JSONArray().apply {
@@ -431,14 +499,33 @@ data class FavoriteArtistRecord(
                     }
                 }
             }
+            val source = if (json.optString("source") == FollowSource.Library.id) FollowSource.Library else FollowSource.External
+            val browseId = json.optString("browseId").trim()
             return FavoriteArtistRecord(
-                browseId = json.optString("browseId").trim(),
+                browseId = browseId,
                 name = name,
                 artUrl = json.optString("artUrl").trim(),
                 subscribers = json.optString("subscribers").trim(),
                 favoritedAtMs = json.optLong("favoritedAtMs", 0L),
                 songs = parsedSongs,
-                source = if (json.optString("source") == FollowSource.Library.id) FollowSource.Library else FollowSource.External,
+                source = source,
+                accountId = json.optString("accountId").ifBlank { followAccountId(source, name, browseId) },
+            )
+        }
+
+        /** Reads an Account Sync artist record ([toAccountJson]). */
+        fun fromAccountJson(json: JSONObject): FavoriteArtistRecord? {
+            val name = json.optString("name").trim()
+            if (name.isEmpty()) return null
+            return FavoriteArtistRecord(
+                browseId = json.optString("browseId").trim(),
+                name = name,
+                artUrl = json.optString("artUrl").trim(),
+                favoritedAtMs = json.optLong("followedAt", 0L),
+                source = if (json.optString("id").startsWith("library:")) FollowSource.Library else FollowSource.External,
+                accountId = json.optString("id").ifBlank {
+                    followAccountId(FollowSource.External, name, json.optString("browseId"))
+                },
             )
         }
     }
@@ -527,8 +614,18 @@ object FavoriteArtistReducer {
             if (catalog.addLikeId(seen, s.id)) merged.add(s)
         }
         for (artist in favoriteArtists) {
-            for (s in artist.songs) {
-                if (catalog.addLikeId(seen, s.id)) merged.add(s)
+            // Account follows carry no tracks. Resolve library artists on this device;
+            // a namesake from an external provider must use its own discography.
+            val local = if (artist.source == FollowSource.Library) catalog.libraryArtist(artist.name) else null
+            if (local != null) {
+                for (track in local.tracks) {
+                    val song = SavedSongRecord.fromTrackRow(track) ?: continue
+                    if (catalog.addLikeId(seen, song.id)) merged.add(song)
+                }
+            } else {
+                for (song in artist.songs) {
+                    if (catalog.addLikeId(seen, song.id)) merged.add(song)
+                }
             }
         }
         return merged
@@ -552,6 +649,80 @@ object FavoriteArtistReducer {
         }
         out
     }.getOrDefault(emptyList())
+}
+
+/** Applies an Account Sync library plan to this device's Liked Songs and followed artists. */
+object LibrarySyncReducer {
+    fun likeKey(id: String): String = "like:$id"
+
+    fun artistKey(id: String): String = "artist:$id"
+
+    /**
+     * [plan] without the items of [prefix] whose own write still waits for the account ([pending] keys): the device
+     * keeps what it last did to them, so a pending unlike never shows the song liked again.
+     */
+    fun withoutPending(plan: AccountLibrarySetPlan, prefix: String, pending: Set<String>): AccountLibrarySetPlan {
+        if (pending.isEmpty()) return plan
+        val waits = { id: String -> "$prefix$id" in pending }
+        return AccountLibrarySetPlan(
+            put = plan.put.filterNot { waits(it.optString("id")) },
+            remove = plan.remove.filterNot(waits),
+            upload = plan.upload.filterNot(waits),
+        )
+    }
+
+    /** Returns [current] itself when the plan changes nothing. A record the device holds keeps its sleeve colour. */
+    fun applyLiked(current: List<SavedSongRecord>, plan: AccountLibrarySetPlan): List<SavedSongRecord> {
+        if (plan.put.isEmpty() && plan.remove.isEmpty()) return current
+        val byId = current.associateByTo(LinkedHashMap()) { it.id }
+        plan.remove.forEach { byId.remove(it) }
+        for (json in plan.put) {
+            val incoming = SavedSongRecord.fromLikeAccountJson(json) ?: continue
+            val held = byId[incoming.id]
+            byId[incoming.id] = if (held == null) incoming else incoming.copy(hue = held.hue, seed = held.seed)
+        }
+        return byId.values.sortedByDescending { it.timestampMs }
+    }
+
+    /** Reconcile complete account identities before resolving any ambiguous name-only rows. */
+    fun applyArtists(current: List<FavoriteArtistRecord>, plan: AccountLibrarySetPlan): Pair<List<FavoriteArtistRecord>, List<String>> {
+        if (plan.put.isEmpty() && plan.remove.isEmpty()) return current to emptyList()
+        val byId = current.associateByTo(LinkedHashMap()) { it.accountId }
+        plan.remove.forEach { byId.remove(it) }
+        for (json in plan.put) {
+            val incoming = FavoriteArtistRecord.fromAccountJson(json) ?: continue
+            val held = byId[incoming.accountId]
+            byId[incoming.accountId] = held?.copy(
+                browseId = held.browseId.ifBlank { incoming.browseId },
+                artUrl = incoming.artUrl.ifBlank { held.artUrl },
+                favoritedAtMs = incoming.favoritedAtMs,
+            ) ?: incoming
+        }
+        val retired = mutableListOf<String>()
+        val byName = HashMap<String, String?>()
+        for (artist in byId.values) {
+            if (artist.source != FollowSource.External || !artist.accountId.startsWith("external:")) continue
+            val name = fold(artist.name)
+            // A null entry means multiple browse IDs share this name.
+            byName[name] = if (name in byName) null else artist.accountId
+        }
+        for (weak in byId.values) {
+            if (weak.source != FollowSource.External || !weak.accountId.startsWith("name:")) continue
+            val strongId = if (weak.browseId.isBlank()) byName[fold(weak.name)]
+                else followAccountId(weak.source, weak.name, weak.browseId)
+            val strong = byId[strongId] ?: continue
+            // Only the stronger account record owns the timestamp. A newer alias
+            // timestamp could otherwise suppress a subsequent strong-key tombstone.
+            byId[strong.accountId] = strong.copy(
+                songs = strong.songs.ifEmpty { weak.songs },
+                artUrl = strong.artUrl.ifBlank { weak.artUrl },
+                subscribers = strong.subscribers.ifBlank { weak.subscribers },
+            )
+            retired.add(weak.accountId)
+        }
+        retired.forEach { byId.remove(it) }
+        return byId.values.sortedByDescending { it.favoritedAtMs } to retired
+    }
 }
 
 /** Atomic JSON file store for followed/favorite artists. */

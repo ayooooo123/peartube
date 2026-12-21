@@ -71,6 +71,8 @@ const cfg = settings.get
 const ubitConfigDir = env.UBIT_CONFIG_DIR || join(storage, 'ubit')
 const state = {
   node: null,
+  // A library request and a recovery must never overlap a change of identity.
+  withLibraryChannel: serial,
   tls: readRelayTls(env, storage),
   acquirer: null,
   mirror: null,
@@ -78,7 +80,6 @@ const state = {
   chromecast: null,
   apiToken: env.PEARTUBE_API_TOKEN || null,
   settings,
-  discover: null,
   external: null,
   identify: (link) => identify(link, { cinemetaUrl: cfg('cinemetaUrl'), configDir: ubitConfigDir }),
   posterUrl: (imdb) => posterUrl(cfg('cinemetaUrl'), imdb),

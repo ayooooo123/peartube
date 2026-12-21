@@ -67,6 +67,7 @@ import com.peartube.app.FollowSource
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.ResolvedTrackAlbumMeta
 import com.peartube.app.SavedSongRecord
+import com.peartube.app.canSaveToLibrary
 import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmAlbumPage
 import com.peartube.app.YtmAlbumSummary
@@ -1749,7 +1750,9 @@ fun TrackDetailActionSheet(
                         onDismiss()
                     },
                 )
-                if (target.isExternal && !target.inLibrary && (target.ytmSong != null || target.videoId.isNotBlank())) {
+                if (target.isExternal && !target.inLibrary &&
+                    (target.ytmSong != null || target.videoId.isNotBlank() || target.savedRecord?.canSaveToLibrary() == true)
+                ) {
                     HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     TrackSheetActionRow(
                         icon = AddIcon,

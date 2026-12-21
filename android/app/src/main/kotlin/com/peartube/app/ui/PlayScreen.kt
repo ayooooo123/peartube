@@ -516,8 +516,9 @@ fun VideoSessionHost(
                         }
                         // A loaded player at 0 after it had played: the user went back to the start, so save the start.
                         // Any other 0 is no position: nothing is saved, and the record on close stays as the fallback.
+                        // Loaded means a duration above 0: the player reports an unknown duration as 0.
                         val atStart = finalPos == 0L && lastGoodPositionMs > 0L &&
-                            fresh?.durationMs != null && fresh.error == null
+                            fresh != null && (fresh.durationMs ?: 0L) > 0L && fresh.error == null
                         model.recordWatchProgress(liveEntry, finalPos, st.durationMs, forceSync = true, atStart = atStart)
                         if (finalPos > 0L || atStart) stopRecordedProgress = true
                         // The screen closes its player only at the next recomposition, which waits until the app

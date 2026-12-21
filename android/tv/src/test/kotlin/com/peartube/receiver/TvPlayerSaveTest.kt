@@ -15,7 +15,6 @@ import com.peartube.app.Entry
 import com.peartube.app.MusicMeta
 import com.peartube.app.Settings
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -174,17 +173,20 @@ class TvPlayerSaveTest {
     // The library of the engine. The engine marks a save done only after the item of the save is in its library, so a
     // search that starts after the relay showed job j1 as done finds the item of j1, unless the user removed it since.
     // libraryBefore holds the other items. While a test holds searches, a search waits for its gate. With searchFails,
-    // a search fails. The jobs that a test sets add no item: that test sets libraryBefore.
+    // a search fails. The jobs that a test sets add no item: that test sets libraryBefore. The library counts the
+    // searches that it answered (searches).
     @Volatile private var removed = false
     @Volatile private var searchFails = false
     private var libraryBefore: List<Entry> = emptyList()
     private var searchGate: CompletableDeferred<Unit>? = null
+    private val searches = AtomicInteger()
 
     private suspend fun searchTheLibrary(): List<Entry> {
         val afterDone = doneListed
         searchGate?.await()
         if (searchFails) throw IOException("the engine did not answer")
-        return if (afterDone && !removed) libraryBefore + (if (audioSave) audioCopy else videoItem) else libraryBefore
+        return (if (afterDone && !removed) libraryBefore + (if (audioSave) audioCopy else videoItem) else libraryBefore)
+            .also { searches.incrementAndGet() }
     }
 
     // Library searches that start from now on wait until the test completes the returned gate.
@@ -213,22 +215,24 @@ class TvPlayerSaveTest {
         fail("timed out: $what")
     }
 
-    // The jobs that the saves of the TV follow now.
-    private fun followedJobs(): List<String> =
-        model.saves.value.running.values.mapNotNull { (it as? TvSave.Running)?.jobId }
-
-    // True while the TV reads the job list every 2 s.
-    private fun pollRuns(): Boolean =
-        (model.javaClass.getDeclaredField("externalSavesPoll").apply { isAccessible = true }.get(model) as Job?)
-            ?.isActive == true
-
     // Lets the TV act for about 1.5 s on what it read, or until [changed] holds. A TV that changes its saves after a
-    // reply of the relay has, by then, the answers to the requests that the reply made it send. [changed] reads the
-    // model only: a check of the page renders it, and rendering can move the clock of the TV, so a poll could run.
+    // reply of the relay has, by then, the answers to the requests that the reply made it send. [changed] must not
+    // check the page: a check of the page renders it, and rendering can move the clock of the TV, so a poll could run.
     private fun letTheTvSettle(changed: () -> Boolean) {
         repeat(150) {
             shadowOf(Looper.getMainLooper()).idle()
             if (changed()) return
+            Thread.sleep(10)
+        }
+    }
+
+    // Lets the TV act on a job list that it read. A list that ends a save makes the TV search the library at once, and
+    // the page shows that save as saved until the answer: this returns once the TV has an answer to a search after the
+    // first [searched] searches, or after about 1.5 s when the TV started none. It reads no state of the TV.
+    private fun letTheTvDecide(searched: Int) {
+        letTheTvSettle { searches.get() > searched }
+        repeat(20) {
+            shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(10)
         }
     }
@@ -753,11 +757,10 @@ class TvPlayerSaveTest {
             waitFor("the save request returned j1") { saves.get() == 1 && watch.webpageUrl !in savingUrls() }
             readJobs("j1 running")
 
+            val searched = searches.get()
             jobs = listOf(job("j2", "downloading"))
             readJobs("a job list with j2 running and without j1")
-            waitFor("the save of j1 ended, and a library list decided it") {
-                "j1" !in followedJobs() && !model.saves.value.awaitsLibrary
-            }
+            letTheTvDecide(searched)
             assertTrue("while j2 runs", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while j2 runs", 1, saves.get())
@@ -775,10 +778,10 @@ class TvPlayerSaveTest {
         onThePage {
             assertTrue("while s1 runs", pageShows("Saving…"))
 
+            val searched = searches.get()
             jobs = emptyList()
             readJobs("a job list without s1")
-            letTheTvSettle { "s1" !in followedJobs() }
-            assertEquals("the jobs that saves follow after a job list without s1", listOf("s1"), followedJobs())
+            letTheTvDecide(searched)
             assertTrue("after a job list without s1", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while s1 runs", 0, saves.get())
@@ -787,7 +790,10 @@ class TvPlayerSaveTest {
 
     // A job list showed s1, a Soulseek save of the video, running. Then the user dismissed s1 on another device between
     // two reads of the TV, so the TV never read that s1 ended: the job lists leave s1 out from then on. The save goes
-    // on for a minute, and then it ends, and the page offers Save again.
+    // on for a minute. After a list 59 s after the first list without s1, the page shows Saving… and a tap starts no
+    // save. After a list 61 s after the first one, the save has ended and the page offers Save again. A check of the
+    // page can move the clock of the TV a little, so the test checks nothing on the page from the first list without
+    // s1 to the list at 59 s.
     @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
     @Test fun pageOffersSaveAMinuteAfterTheJobListsLeftOutASoulseekJob() {
         jobs = listOf(job("s1", "transferring", plugin = "soulseek"))
@@ -795,12 +801,64 @@ class TvPlayerSaveTest {
         onThePage {
             jobs = emptyList()
             readJobs("a job list without s1")
-            assertEquals("the jobs that saves follow after a job list without s1", listOf("s1"), followedJobs())
+            shadowOf(Looper.getMainLooper()).idleFor(59, TimeUnit.SECONDS)
+            readJobs("a job list without s1, 59 s later")
+            assertTrue("59 s after the first job list without s1", pageShows("Saving…"))
+            tapSaveOnThePage()
+            assertEquals("saves after a tap 59 s after the first job list without s1", 0, saves.get())
 
-            shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
-            readJobs("a job list without s1, a minute later")
+            shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+            readJobs("a job list without s1, 61 s after the first one")
             waitFor("the page offers Save to PearTube a minute after s1 left the job lists") {
                 pageShows("Save to PearTube")
+            }
+        }
+    }
+
+    // The job lists leave out s1, a Soulseek save of the video, show it running again 50 s later, and leave it out
+    // again 100 s after the first list without it: the minute starts over then. Right after that list the page shows
+    // Saving…, and a minute later it offers Save again.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageStartsTheMinuteOverWhenAJobListShowsTheSoulseekJobRunningAgain() {
+        jobs = listOf(job("s1", "transferring", plugin = "soulseek"))
+        readJobs("s1 running")
+        onThePage {
+            jobs = emptyList()
+            readJobs("a job list without s1")
+            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.SECONDS)
+            jobs = listOf(job("s1", "transferring", plugin = "soulseek"))
+            readJobs("s1 running again, 50 s later")
+            shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.SECONDS)
+            jobs = emptyList()
+            readJobs("a job list without s1, 100 s after the first one")
+            assertTrue("right after s1 left the job lists again", pageShows("Saving…"))
+
+            shadowOf(Looper.getMainLooper()).idleFor(61, TimeUnit.SECONDS)
+            readJobs("a job list without s1, 61 s after s1 left the job lists again")
+            waitFor("the page offers Save to PearTube a minute after s1 left the job lists again") {
+                pageShows("Save to PearTube")
+            }
+        }
+    }
+
+    // A tap saves the video as job j1 of another provider, or of the acquirer: the engine lists such a job from the
+    // save on until the user dismisses it. A job list showed j1 running, and the next list leaves j1 out: the save
+    // ends at once, the library list has no video, and the page offers Save again.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageOffersSaveAtOnceWhenAJobListLeavesOutAJobOfAnotherProvider() {
+        jobs = emptyList()
+        onThePage {
+            for ((round, plugin) in listOf("youtube", "soundcloud", "rumble", "http-acquire").withIndex()) {
+                jobs = listOf(job("j1", "downloading", plugin = plugin))
+                tapSaveOnThePage()
+                assertEquals("saves after the tap that saves with $plugin", round + 1, saves.get())
+                readJobs("j1 of $plugin running")
+
+                jobs = emptyList()
+                readJobs("a job list without the $plugin job")
+                waitFor("the page offers Save to PearTube after a job list without the $plugin job") {
+                    pageShows("Save to PearTube")
+                }
             }
         }
     }
@@ -821,12 +879,15 @@ class TvPlayerSaveTest {
             // The TV reads the job list every 2 s only while it follows a save or a job runs: one more read, and the
             // reads stop.
             shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
-            waitFor("the TV stopped reading the job list") { !pollRuns() }
+            letTheTvSettle { false }
+            val reads = lists.get()
+            shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+            letTheTvSettle { lists.get() > reads }
+            assertEquals("job list reads in the 4 s after the reads stopped", reads, lists.get())
 
             jobs = listOf(job("s1", "transferring", plugin = "soulseek"))
             tapSaveOnThePage()
             assertEquals("saves after the tap", 0, saves.get())
-            assertEquals("the jobs that saves follow after the tap", listOf("s1"), followedJobs())
             assertTrue("after the tap", pageShows("Saving…"))
         }
     }
@@ -853,10 +914,10 @@ class TvPlayerSaveTest {
             for (reply in replies) {
                 listReply = reply
                 val read = lists.get() + 1
+                val searched = searches.get()
                 model.refreshAcquireJobs()
                 waitFor("the relay answered $reply") { lists.get() >= read }
-                letTheTvSettle { "j1" !in followedJobs() }
-                assertEquals("the jobs that saves follow after the reply $reply", listOf("j1"), followedJobs())
+                letTheTvDecide(searched)
                 assertTrue("after the reply $reply", pageShows("Saving…"))
                 tapSaveOnThePage()
                 assertEquals("saves after a tap after the reply $reply", 1, saves.get())
@@ -890,7 +951,7 @@ class TvPlayerSaveTest {
             // stays held: nothing but the list from before the save can have changed the save here.
             beforeTheSave.countDown()
             waitFor("the TV applied the list from before the save") { listApplied(first) }
-            assertEquals("the jobs that saves follow after the list from before the save", listOf("j1"), followedJobs())
+            assertTrue("after the list from before the save", pageShows("Saving…"))
             tapSaveOnThePage()
             assertEquals("saves after a tap while j1 runs", 1, saves.get())
 

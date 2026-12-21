@@ -78,7 +78,7 @@ class TvMiniPlayerTest {
     private val toggle = "tv.mini.toggle"
     private val close = "tv.mini.close"
 
-    private fun showMini() {
+    private fun showMini(withDetails: Boolean = false) {
         // Robolectric starts native graphics in touch mode. A TV remote uses D-pad focus.
         InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true)
@@ -119,6 +119,14 @@ class TvMiniPlayerTest {
                             onClick = { saved = true },
                             modifier = Modifier.align(Alignment.BottomEnd).size(240.dp, 120.dp).testTag("right"),
                         ) { Text(if (saved) "Saved" else "Save") }
+                        if (withDetails) {
+                            var open by remember { mutableStateOf(false) }
+                            Button(
+                                onClick = { open = !open },
+                                modifier = Modifier.align(Alignment.BottomCenter).testTag("details")
+                                    .then(if (open) Modifier.fillMaxSize() else Modifier.size(180.dp, 120.dp)),
+                            ) { Text(if (open) "Collapse details" else "Details") }
+                        }
                     }
                 }
             }
@@ -263,6 +271,31 @@ class TvMiniPlayerTest {
         checkCorner(true, "left")
         press(Key.DirectionRight)
         checkCorner(false, "right")
+    }
+
+    @Test
+    fun crossingTheShelfKeepsTheClearCornerAndFullSizeFocusCoversThePicture() {
+        showMini(withDetails = true)
+        val original = video
+        press(Key.DirectionDown)
+        node("right").assertIsFocused()
+        val moved = video
+        assertTrue(moved.right < original.left)
+        press(Key.DirectionLeft)
+        node("details").assertIsFocused()
+        assertEquals(moved, video)
+        press(Key.DirectionCenter)
+        node("details").assertIsFocused()
+        node("tv.mini").assertDoesNotExist()
+        assertTrue(player.minimized)
+        press(Key.DirectionCenter)
+        node("tv.mini").assertIsDisplayed()
+        assertEquals(moved, video)
+        press(Key.DirectionRight)
+        node("right").assertIsFocused()
+        press(Key.DirectionUp)
+        node(nowPlaying).assertIsFocused()
+        assertEquals(original, video)
     }
 
     @Test

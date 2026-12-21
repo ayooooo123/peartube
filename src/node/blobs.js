@@ -2983,8 +2983,9 @@ export async function createBlobs(ctx) {
       peers: peers.length,
       wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
         .length,
-      // Both read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
+      // All read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
       discoverySettled: ctx.net.isDiscoverySettled(serving),
+      discovering: ctx.net.isLookingUp(serving),
       rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
       lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
       ...readMeter(serving)

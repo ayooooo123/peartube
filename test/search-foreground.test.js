@@ -208,6 +208,26 @@ test(
   }
 )
 
+test(
+  'background searches that fill the cache do not lose the late hits of the search on screen',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay, updates } = setup(t)
+    assert.deepEqual(await gs.searchGlobal({ query: 'harbour light' }), [])
+    // Eight prewarms, e.g. sent by paired phones, push the search on screen out of the 8-run cache.
+    const others = ['aa', 'bb', 'cc', 'dd', 'ee', 'ff', 'gg', 'hh'].map((w) => `${w} episode`)
+    await Promise.all(others.map((query) => gs.searchGlobal({ query, background: true })))
+    const queries = await connectRelay()
+    for (let i = 0; i < 100 && !updates(); i++) await sleep(20)
+    assert.ok(queries.includes('harbour light'))
+    const shown = await gs.searchGlobal({ query: 'harbour light', cached: true })
+    assert.deepEqual(
+      shown.map((r) => r.title),
+      ['Harbour Light']
+    )
+  }
+)
+
 test('after a suspend a new relay is asked only the new search', { timeout: 20_000 }, async (t) => {
   const { gs, connectRelay } = setup(t)
   const old = gs.searchGlobal({ query: 'old harbour' })

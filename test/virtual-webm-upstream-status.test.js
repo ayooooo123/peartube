@@ -175,3 +175,31 @@ test('a range whose upstream connection keeps failing answers 502 instead of a c
   assert.equal(media.status, 502, `expected HTTP 502, got ${media.error || media.status}`)
   assert.equal(media.type, 'application/json')
 })
+
+test('a range whose upstream ignores Range answers 502 instead of a 200', async (t) => {
+  // A server without range support answers 200 with the whole file. 200 is no error status, and
+  // passed on it would tell the player that the range worked.
+  const upBase = await startUpstream(t, (req, res) => {
+    res.writeHead(200, {
+      'content-type': 'video/webm',
+      'content-length': String(video.full.byteLength)
+    })
+    res.end(video.full)
+  })
+  const session = await createVirtualWebmSession({
+    videoUrl: `${upBase}/video.webm`,
+    videoSize: video.full.byteLength,
+    videoIndexEnd: video.indexEnd,
+    audioUrl: `${upBase}/audio.webm`,
+    audioSize: audio.full.byteLength,
+    audioIndexEnd: audio.indexEnd,
+    allowPrivate: true
+  })
+  const url = await startLoopback(t, session)
+
+  const firstVideo = session.layout.segments.find((seg) => seg.kind === 'video')
+  const media = await rangeAnswer(url, `bytes=${firstVideo.virtStart}-`)
+  assert.equal(media.status, 502, `expected HTTP 502, got ${media.error || media.status}`)
+  assert.equal(media.type, 'application/json')
+  assert.match(JSON.parse(media.body).error, /HTTP 200/)
+})

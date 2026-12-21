@@ -52,8 +52,9 @@ class PausedVideoStopStartTest {
     /**
      * The JNI boundary with the engine's transport (`peartube-media` `crates/player/src/engine/mod.rs`): `play` and
      * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
-     * handles; each open gets the next handle. [positionMs] is where the player is; [seeks] keeps the seek targets, and
-     * a seek does not move [positionMs], as when the player has not reached the target yet.
+     * handles; each open gets the next handle. [positionMs] is where the player is, and [elapse] moves it on only while the
+     * transport plays. [seeks] keeps the seek targets; a seek does not move [positionMs], as when the player has not
+     * reached the target yet.
      */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -66,6 +67,11 @@ class PausedVideoStopStartTest {
             val seeks = mutableListOf<Long>()
             val opened = AtomicLong()
             var polled = 0L
+
+            /** The player clock: [ms] of playback pass, so the position moves on if the transport plays. */
+            fun elapse(ms: Long) {
+                if (playing) positionMs += ms
+            }
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @JvmOverloads @Implementation
@@ -253,16 +259,21 @@ class PausedVideoStopStartTest {
     }
 
     @Test
-    fun stopPressedWhileAwayWhilePlayingIsHeardAtOnce() {
+    fun notificationStopWhileAwayHaltsPlaybackAndTheReturnDoesNotRestartIt() {
         show(playing = true)
 
         leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        // The notification Stop button goes through the media service.
         model.dispatchMediaAction(MediaAction.Stop)
-        assertEquals("the player goes quiet before the app returns", listOf("suspend 1"), Player.calls)
+        assertEquals("Stop halts the player before the app returns", listOf("suspend 1"), Player.calls)
         assertFalse(Player.playing)
+        Player.elapse(30_000L)
+        assertEquals("the player clock stays where Stop left it", 65_000L, Player.positionMs)
         returnToApp()
 
-        assertEquals(listOf("suspend 1", "close 1"), Player.calls)
+        assertEquals("returning does not restart it", listOf("suspend 1", "close 1"), Player.calls)
+        assertFalse(Player.playing)
     }
 
     @Test
@@ -270,7 +281,7 @@ class PausedVideoStopStartTest {
         show(playing = true)
 
         leaveApp()
-        Player.positionMs = 65_000L // a minute of audio while away
+        Player.elapse(60_000L) // a minute of audio while away
         model.dispatchMediaAction(MediaAction.SkipForward)
         model.dispatchMediaAction(MediaAction.SkipForward)
 
@@ -282,7 +293,7 @@ class PausedVideoStopStartTest {
         show(playing = true)
 
         leaveApp()
-        Player.positionMs = 65_000L // a minute of audio while away
+        Player.elapse(60_000L) // a minute of audio while away
         model.dispatchMediaAction(MediaAction.Stop)
 
         assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)

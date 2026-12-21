@@ -288,8 +288,11 @@ class TvMiniPlayerTest {
             assertTrue(hole.width > 0 && hole.height > 0)
             assertTrue(hole.left >= 0 && hole.right <= image.width && hole.top >= 0 && hole.bottom <= image.height)
             assertEquals(255, android.graphics.Color.alpha(image.getPixel(image.width / 2, image.height / 2)))
-            val pixel = image.getPixel((hole.left + hole.width * 0.08f).toInt(), hole.center.y.toInt())
-            assertTrue("$name: the browser hides the video", android.graphics.Color.alpha(pixel) < 255)
+            // No browser, dimming scrim or action may cover the central picture, even on focus.
+            for (y in 2..8) for (x in 1..9) {
+                val pixel = image.getPixel((hole.left + hole.width * x / 10).toInt(), (hole.top + hole.height * y / 10).toInt())
+                assertEquals("$name: video obscured at $x,$y", 0, android.graphics.Color.alpha(pixel))
+            }
             if (directory == null) return
             rule.runOnIdle { content.draw(canvas) }
             directory.resolve("$name.png").outputStream().use {

@@ -18,6 +18,7 @@ struct TvPlayerView: View {
     var frameSource: any TvChapterFrameSource = TvFallbackFrameSource()
 
     private enum PlayerFocusTarget: Hashable {
+        case play
         case skipPrimary
         case skipDismiss
         case upNextPlayNow
@@ -96,6 +97,11 @@ struct TvPlayerView: View {
 
             TvAVPlayerLayerView(player: controller.player)
                 .ignoresSafeArea()
+
+            // Focus rests here while the controls are hidden. Below the video it cannot take focus.
+            // On the container, even focusable(false) keeps the remote from the buttons inside it.
+            Color.clear.contentShape(Rectangle())
+                .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
 
             // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
             if quickSeekVisible && !hudVisible {
@@ -190,6 +196,9 @@ struct TvPlayerView: View {
                                 scheduleHudAutoHide()
                             }
                             .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+                            .focused($focusedTarget, equals: .play)
+                            // Without this, focus stays behind on the hidden target.
+                            .onAppear { if activeSkipPrompt == nil { focusedTarget = .play } }
 
                             Button("-10s") {
                                 controller.seekBy(deltaMs: -10_000)
@@ -360,7 +369,6 @@ struct TvPlayerView: View {
                 )
             }
         }
-        .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
         .onMoveCommand { direction in
             guard !hudVisible && !showInfoSheet && !showChapterRail && upNextCountdown == nil else { return }
             switch direction {

@@ -35,8 +35,8 @@ internal class ReceiverAvailability(
         preference.value = enabled
         if (enabled) {
             if (visibleActivities > 0) startService()
-        } else {
-            // Revoke immediately, even if Android hasn't destroyed the service yet.
+        } else if (backgroundAllowed) {
+            // Never stop an unpromoted boot start. Android requires foreground delivery first.
             serviceStopped()
             stopService()
         }

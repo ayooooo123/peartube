@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -100,10 +101,18 @@ fun TvPlayer.MiniPlayer(
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val radius = with(LocalDensity.current) { 9.dp.toPx() }
     var origin by remember { mutableStateOf(Offset.Zero) }
-    var aperture by remember(this, visible, radius) { mutableStateOf<Rect?>(null) }
-    var focus by remember(this) { mutableStateOf(Rect.Zero) }
+    var focus by remember(this, visible) { mutableStateOf(Rect.Zero) }
     var safe by remember { mutableStateOf(Rect.Zero) }
     var card by remember { mutableStateOf(IntSize.Zero) }
+    var previous by remember(this, visible, rtl) { mutableStateOf(Alignment.BottomEnd) }
+    val clearance = with(LocalDensity.current) { 10.dp.toPx() }
+    val corner = when {
+        !visible -> null
+        active -> previous
+        else -> chooseCorner(safe, card, focus.inflate(clearance), rtl, previous)
+    }
+    if (corner != null && corner != previous) SideEffect { previous = corner }
+    var aperture by remember(this, corner != null, radius) { mutableStateOf<Rect?>(null) }
     val browse = remember { FocusRequester() }
     val actions = remember { List(3) { FocusRequester() } }
     var selected by remember { mutableIntStateOf(0) }
@@ -114,7 +123,7 @@ fun TvPlayer.MiniPlayer(
         Modifier.fillMaxSize()
             .onGloballyPositioned { origin = it.positionInWindow() }
             .graphicsLayer {
-                compositingStrategy = if (visible) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                compositingStrategy = if (corner != null) CompositingStrategy.Offscreen else CompositingStrategy.Auto
             }
             .drawWithContent {
                 drawContent()
@@ -167,14 +176,12 @@ fun TvPlayer.MiniPlayer(
             BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
                 val width = (maxWidth * 0.27f).coerceAtLeast(252.dp)
                     .coerceAtMost(maxWidth * 0.44f).coerceAtMost(maxHeight * 0.84f)
-                val clearance = with(LocalDensity.current) { 10.dp.toPx() }
                 val showLabels = with(LocalDensity.current) { width >= 78.dp + 120.sp.toDp() }
-                val corner = chooseCorner(safe, card, focus.inflate(clearance), rtl)
                 Box(
                     Modifier.fillMaxSize().padding(horizontal = maxWidth * 0.05f, vertical = maxHeight * 0.05f)
                         .onGloballyPositioned { safe = it.boundsInWindow() },
                 ) {
-                    Column(
+                    if (corner != null) Column(
                         Modifier.align(corner).width(width).testTag("tv.mini"),
                         verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
@@ -231,18 +238,23 @@ fun TvPlayer.MiniPlayer(
     }
 }
 
-// Compare fixed candidates, not the moving view's current bounds. Prefer either lower corner.
-private fun chooseCorner(safe: Rect, card: IntSize, focus: Rect, rtl: Boolean): Alignment {
-    val end = if (rtl) safe.left else safe.right - card.width
-    val start = if (rtl) safe.right - card.width else safe.left
+// Stay on the same side while moving along a shelf. Reset only after leaving the lower row.
+private fun chooseCorner(safe: Rect, card: IntSize, focus: Rect, rtl: Boolean, previous: Alignment): Alignment? {
     val bottom = safe.bottom - card.height
-    fun free(x: Float, y: Float) = !focus.overlaps(Rect(Offset(x, y), card.toSize()))
+    if (safe.isEmpty || card == IntSize.Zero || focus.bottom <= bottom) return Alignment.BottomEnd
+    fun free(corner: Alignment): Boolean {
+        val trailing = corner == Alignment.BottomEnd || corner == Alignment.TopEnd
+        val x = if (trailing != rtl) safe.right - card.width else safe.left
+        val y = if (corner == Alignment.BottomEnd || corner == Alignment.BottomStart) bottom else safe.top
+        return !focus.overlaps(Rect(Offset(x, y), card.toSize()))
+    }
     return when {
-        free(end, bottom) -> Alignment.BottomEnd
-        free(start, bottom) -> Alignment.BottomStart
-        free(end, safe.top) -> Alignment.TopEnd
-        free(start, safe.top) -> Alignment.TopStart
-        else -> Alignment.BottomEnd
+        free(previous) -> previous
+        free(Alignment.BottomEnd) -> Alignment.BottomEnd
+        free(Alignment.BottomStart) -> Alignment.BottomStart
+        free(Alignment.TopEnd) -> Alignment.TopEnd
+        free(Alignment.TopStart) -> Alignment.TopStart
+        else -> null // A full-screen target gets the whole browser, not a hole through its controls.
     }
 }
 

@@ -18,8 +18,11 @@ class ReceiverService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // A sticky restart has no intent. The saved choice also wins over a queued start.
-        if (!ReceiverPreference.read(this) || !promoteIfNeeded()) {
+        // An accepted boot start owes Android a foreground notification even if the user
+        // opted out before delivery. Never activate the receiver for that cancelled start.
+        val enabled = ReceiverPreference.read(this)
+        val foreground = (enabled || intent?.action == BOOT_START) && promoteIfNeeded()
+        if (!foreground || !enabled) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -60,7 +63,7 @@ class ReceiverService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("PearTube Receiver")
-            .setContentText("Listening for casts and remote commands")
+            .setContentText("Casts and remote commands")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setOnlyAlertOnce(true)
@@ -70,6 +73,7 @@ class ReceiverService : Service() {
     }
 
     companion object {
+        private const val BOOT_START = "com.peartube.receiver.BOOT_START"
         private const val CHANNEL_ID = "receiver"
         private const val NOTIFICATION_ID = 0x9e21
 
@@ -83,7 +87,9 @@ class ReceiverService : Service() {
 
         /** Boot has a foreground-service exemption, not a visible activity. */
         internal fun startAtBoot(context: Context) {
-            request("boot start") { context.startForegroundService(Intent(context, ReceiverService::class.java)) }
+            request("boot start") {
+                context.startForegroundService(Intent(context, ReceiverService::class.java).setAction(BOOT_START))
+            }
         }
 
         fun stop(context: Context) {

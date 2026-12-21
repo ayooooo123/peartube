@@ -7,6 +7,16 @@ import XCTest
 final class TVPlayerStageTests: XCTestCase {
     @MainActor
     func testFullMiniFullKeepsOneVideoLayerBoundToTheSamePlayer() throws {
+        try checkLayerJourney(rtlBuffering: false)
+    }
+
+    @MainActor
+    func testBufferingWithLargeTypeInRightToLeftLayoutKeepsTheSameLayerOnTheLeft() throws {
+        try checkLayerJourney(rtlBuffering: true)
+    }
+
+    @MainActor
+    private func checkLayerJourney(rtlBuffering: Bool) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousKeyWindow = scene.keyWindow
         let window = UIWindow(windowScene: scene)
@@ -18,7 +28,7 @@ final class TVPlayerStageTests: XCTestCase {
             player: player,
             title: "A long title that should fit in the corner without pushing the playback controls off screen",
             playing: false,
-            buffering: false,
+            buffering: rtlBuffering,
             positionMs: 45_000,
             durationMs: 0,
             obscured: false,
@@ -27,7 +37,10 @@ final class TVPlayerStageTests: XCTestCase {
         ) {
             Text("Paused").foregroundStyle(.white)
         }
-        let host = UIHostingController(rootView: stage.background(Color(white: 0.18)).ignoresSafeArea())
+        let host = UIHostingController(rootView: stage
+            .environment(\.layoutDirection, rtlBuffering ? .rightToLeft : .leftToRight)
+            .environment(\.dynamicTypeSize, rtlBuffering ? .accessibility3 : .large)
+            .background(Color(white: 0.18)).ignoresSafeArea())
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
@@ -57,7 +70,8 @@ final class TVPlayerStageTests: XCTestCase {
                 guard let layer = videoLayers().first else { return false }
                 let video = frame(of: layer)
                 if !minimized { return video.integral == window.bounds.integral }
-                return !video.isEmpty && video.midX > window.bounds.midX && video.midY > window.bounds.midY
+                let trailing = rtlBuffering ? video.midX < window.bounds.midX : video.midX > window.bounds.midX
+                return !video.isEmpty && trailing && video.midY > window.bounds.midY
             }, evaluatedWith: window)
             wait(for: [laidOut], timeout: 3)
 
@@ -82,7 +96,7 @@ final class TVPlayerStageTests: XCTestCase {
         let fullFrame = frame(of: original)
         presentation.minimize()
         presentation.showControls()
-        let mini = try snapshot("tv-mini-controls-long-title-unknown-duration", minimized: true)
+        let mini = try snapshot(rtlBuffering ? "tv-mini-rtl-buffering" : "tv-mini-controls-long-title-unknown-duration", minimized: true)
         XCTAssertTrue(mini === original)
         let miniFrame = frame(of: mini)
         XCTAssertTrue(fullFrame.contains(miniFrame))

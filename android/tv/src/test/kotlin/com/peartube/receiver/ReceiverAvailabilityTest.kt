@@ -3,6 +3,7 @@ package com.peartube.receiver
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.peartube.app.BufferingStallTracker
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -128,6 +129,29 @@ class ReceiverAvailabilityTest {
         assertEquals(listOf(true, false, true, false, true, false), transitions)
     }
 
+    @Test
+    fun suspendedTimeCannotTriggerRecoveryOrReuseThePreviousVideoHandle() = runBlocking {
+        val available = MutableStateFlow(true)
+        val session = ReceiverWorkletSession(storeDir = File("."), transport = object : EngineTransport {}, available = available)
+        val tracker = BufferingStallTracker(startupStallMs = 5_000L)
+        fun sample(time: Long) = tracker.onSample(time, buffering = true, positionMs = 0L, paused = false, seeking = false, ended = false)
+        suspend fun canRead() = tracker.canSamplePlayback(available.value) { session.awaitActive() }
+        assertTrue(canRead())
+        assertEquals(null, sample(1_000L))
+        available.value = false
+        val pending = async(Dispatchers.Unconfined) { canRead() }
+        try {
+            assertFalse(pending.isCompleted)
+            available.value = true
+            assertTrue(pending.isCompleted)
+            assertFalse("Recheck the player handle after Home", pending.await())
+            assertTrue(canRead())
+            assertEquals(null, sample(91_000L))
+            assertTrue("A real stall must still trigger recovery", sample(96_000L) != null)
+        } finally {
+            pending.cancelAndJoin()
+        }
+    }
     @Test
     fun homeDuringInitDefersReceiverBindingWithoutRepeatingInit() = runBlocking {
         val available = MutableStateFlow(true)

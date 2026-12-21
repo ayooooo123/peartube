@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,11 +21,15 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -32,11 +37,16 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.test.platform.app.InstrumentationRegistry
 import com.peartube.app.Settings
 import com.peartube.app.player.PlayerState
 import com.peartube.player.tv.MiniPlayer
+import com.peartube.player.tv.TvPlaybackHUD
 import com.peartube.player.tv.TvPlayer
+import com.peartube.player.tv.TvTransport
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -48,6 +58,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.util.Calendar
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w960dp-h540dp-land-tvdpi")
@@ -124,6 +135,204 @@ class TvNowPlayingTest {
         }
     }
 
+    @Test
+    fun onlyAHealthyPlayingOrPausedSessionCanEnterTheCornerOnBack() {
+        fun exit(state: PlayerState, allowed: Boolean, countdown: Boolean = false, recovering: Boolean = false) {
+            val player = TvPlayer()
+            var stops = 0
+            var entries = 0
+            val canMinimize = state.canEnterCorner(countdown, recovering)
+            val action = TvStateLogic.playerBackAction(
+                scrubPending = false, upNextCountdown = countdown, sheetOpen = false,
+                skipPromptWithHudHidden = false, hudVisibleWhilePlaying = false,
+            )
+            if (countdown) assertEquals(TvStateLogic.PlayerBack.CancelUpNext, action)
+            else assertEquals(TvStateLogic.PlayerBack.Stop, action)
+            player.leaveFullscreen(canMinimize, { stops++ }) { entries++ }
+            if (allowed) player.leaveFullscreen(canMinimize, { stops++ }) { entries++ }
+            assertEquals(allowed, player.minimized)
+            assertEquals(if (allowed) 1 else 0, entries)
+            assertEquals(if (allowed) 0 else 1, stops)
+        }
+        val paused = PlayerState(playing = false, buffering = false)
+        exit(paused, true)
+        exit(paused.copy(playing = true), true)
+        exit(paused.copy(ended = true), false)
+        exit(paused.copy(error = "Source unavailable"), false)
+        exit(paused, false, countdown = true)
+        exit(paused, false, recovering = true)
+    }
+
+    @Test
+    fun mediaButtonsActOnceWithoutOpeningTheFullscreenHudOrStealingBrowserArrows() {
+        val player = TvPlayer()
+        val events = mutableListOf<String>()
+        fun send(code: Int, repeat: Int = 0, action: Int = KeyEvent.ACTION_DOWN) = player.handleMediaButton(
+            KeyEvent(0L, 0L, action, code, repeat),
+            onInteraction = { events.add("hud") }, onPlay = { events.add("play") },
+            onPause = { events.add("pause") }, onToggle = { events.add("toggle") }, onStop = { events.add("stop") },
+        )
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_PAUSE))
+        player.minimize()
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, repeat = 1))
+        assertFalse(send(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, action = KeyEvent.ACTION_UP))
+        assertFalse(send(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertFalse(send(KeyEvent.KEYCODE_BACK))
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_PLAY))
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_PAUSE))
+        assertTrue(player.minimized)
+        assertFalse(player.controlsVisible)
+        assertTrue(send(KeyEvent.KEYCODE_MEDIA_STOP))
+        assertEquals(listOf("hud", "pause", "toggle", "play", "pause", "stop"), events)
+    }
+
+    @Test
+    fun fullscreenRemoteReachesEachActionAndKeepsStopAndNextWithoutMinimizeAfterFailure() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            val activity = controller.setup().windowFocusChanged(true).get()
+            val content = activity.findViewById<View>(android.R.id.content)
+            content.setBackgroundColor(android.graphics.Color.BLACK)
+            val player = TvPlayer()
+            var state by mutableStateOf(PlayerState(playing = false, buffering = false, positionMs = 935_000L, durationMs = 3_600_000L))
+            // With 44:25 remaining, skipping back ten seconds moves the finish across 21:00.
+            val now = Calendar.getInstance().apply {
+                clear()
+                set(2026, Calendar.NOVEMBER, 28, 20, 15, 30)
+            }
+            val clock = TvClockState(now.timeInMillis, is24Hour = true)
+            val events = mutableListOf<String>()
+            activity.setContent {
+                val healthy = state.canEnterCorner(countdown = false, recovering = false)
+                TvPlaybackHUD(
+                    title = "A walk along the coast", subtitle = "1920×1080 · Stereo", wallClock = clock.wallClockText,
+                    endsAt = clock.playbackEnd(state), badge = "Library", scrim = TvPlayerScrim,
+                    onChapters = { events.add("chapters") },
+                    timeline = {
+                        TvSeekBar(positionMs = state.positionMs, durationMs = state.durationMs,
+                            onSeek = { error("Action triggered a timeline seek") }, onInteraction = {})
+                    },
+                    transport = {
+                        TvTransport(
+                            playing = state.playing, onToggle = { state = state.copy(playing = !state.playing) },
+                            onSkip = { delta -> state = state.copy(positionMs = state.positionMs + delta) },
+                            onMinimize = { player.minimize() }, onStop = { events.add("stop") },
+                            onNext = { events.add("next") }, canMinimize = healthy,
+                        )
+                    },
+                    options = {
+                        TvHudButton("Audio", onClick = { events.add("audio") })
+                        TvHudButton("Subtitles", onClick = { events.add("subtitles") })
+                        TvHudButton("Info", onClick = { events.add("info") })
+                    },
+                )
+            }
+            fun press(key: Key) = rule.onRoot().performKeyInput { pressKey(key) }
+            fun focus(label: String) {
+                val node = rule.onNodeWithContentDescription(label).assertIsFocused().assertIsDisplayed().fetchSemanticsNode()
+                assertTrue("Clipped $label", node.boundsInWindow.width + 1f >= node.size.width)
+            }
+            rule.onNodeWithContentDescription("Play").performSemanticsAction(SemanticsActions.RequestFocus)
+            focus("Play")
+            rule.onAllNodesWithText("Ends at", substring = true).assertCountEquals(1)
+            rule.onNodeWithText("Ends at 20:59").assertIsDisplayed()
+            captureIfRequested(content, "android-tv-fullscreen")
+            press(Key.DirectionCenter)
+            focus("Pause")
+            press(Key.DirectionRight)
+            focus("Skip back 10 seconds")
+            press(Key.DirectionCenter)
+            rule.runOnIdle { assertEquals(925_000L, state.positionMs) }
+            rule.onNodeWithText("Ends at 21:00").assertIsDisplayed()
+            press(Key.DirectionRight)
+            focus("Skip forward 10 seconds")
+            press(Key.DirectionCenter)
+            rule.runOnIdle { assertEquals(935_000L, state.positionMs) }
+            rule.onNodeWithText("Ends at 20:59").assertIsDisplayed()
+            press(Key.DirectionRight)
+            focus("Minimize player")
+            press(Key.DirectionDown)
+            focus("Minimize player")
+            press(Key.DirectionRight)
+            focus("Stop")
+            press(Key.DirectionRight)
+            focus("Next")
+            press(Key.DirectionCenter)
+            for (label in listOf("Audio", "Subtitles", "Info")) {
+                press(Key.DirectionRight)
+                rule.onNodeWithText(label).assertIsFocused().assertIsDisplayed()
+            }
+            press(Key.DirectionCenter)
+            repeat(5) { press(Key.DirectionLeft) }
+            focus("Minimize player")
+            press(Key.DirectionCenter)
+            rule.runOnIdle {
+                assertTrue(player.minimized)
+                assertEquals(listOf("chapters", "next", "info"), events)
+                player.expand()
+                state = state.copy(error = "Source unavailable")
+            }
+            rule.onNodeWithContentDescription("Next").assertIsDisplayed()
+            for (label in listOf("Play", "Pause", "Skip forward 10 seconds", "Minimize player")) {
+                rule.onNodeWithContentDescription(label).assertDoesNotExist()
+            }
+            rule.onNodeWithContentDescription("Stop").performSemanticsAction(SemanticsActions.RequestFocus)
+            focus("Stop")
+            press(Key.DirectionCenter)
+            rule.runOnIdle { assertEquals(listOf("chapters", "next", "info", "stop"), events) }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    fun largeTypeBufferingInRtlMirrorsTheCornerAndPhysicalArrowOrder() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            val activity = controller.setup().windowFocusChanged(true).get()
+            val content = activity.findViewById<View>(android.R.id.content)
+            content.setBackgroundColor(android.graphics.Color.BLACK)
+            val player = TvPlayer().apply { minimize(); showControls() }
+            var videoRight = 0
+            var videoTop = 0
+            activity.setContent {
+                CompositionLocalProvider(
+                    LocalLayoutDirection provides LayoutDirection.Rtl,
+                    LocalDensity provides Density(LocalDensity.current.density, fontScale = 1.45f),
+                ) {
+                    player.MiniPlayer(
+                        title = "رحلة طويلة على طول الساحل", playing = false, buffering = true,
+                        positionMs = 935_000L, durationMs = 3_600_000L,
+                        onToggle = { error("Arrow toggled playback") }, onClose = { error("Arrow closed playback") },
+                        onBounds = { x, y, w, _, _ -> videoRight = x + w; videoTop = y },
+                    ) { Box(Modifier.fillMaxSize().background(TvBg)) }
+                }
+            }
+            fun focused(tag: String) {
+                val node = rule.onNodeWithTag("tv.mini.$tag").assertIsFocused().assertIsDisplayed().fetchSemanticsNode()
+                assertTrue(node.boundsInWindow.bottom <= videoTop)
+                assertTrue(node.boundsInWindow.width + 1f >= node.size.width)
+            }
+            focused("expand")
+            assertTrue(videoRight in 1 until content.width / 2)
+            rule.onNodeWithText("Buffering").assertIsDisplayed()
+            rule.onNodeWithText("15:35 / 1:00:00").assertIsDisplayed()
+            captureIfRequested(content, "android-tv-rtl-buffering")
+            rule.onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+            focused("toggle")
+            rule.onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+            focused("close")
+            rule.onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+            focused("toggle")
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun browse(guest: Boolean) {
         // Robolectric starts native graphics in touch mode. A TV remote uses D-pad focus.
         InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
@@ -195,7 +404,7 @@ class TvNowPlayingTest {
             press(Key.DirectionCenter)
             expand.assertIsDisplayed().assertIsFocused()
             launcher.assertIsDisplayed()
-            captureIfRequested(content, guest)
+            captureIfRequested(content, if (guest) "android-tv-now-playing-guest" else "android-tv-now-playing-controls")
 
             rule.runOnIdle {
                 activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK))
@@ -223,12 +432,11 @@ class TvNowPlayingTest {
         }
     }
 
-    private fun captureIfRequested(content: View, guest: Boolean) {
+    private fun captureIfRequested(content: View, name: String) {
         val path = System.getenv("PEARTUBE_TV_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: return
         val directory = File(path).apply { mkdirs() }
         val image = Bitmap.createBitmap(content.width, content.height, Bitmap.Config.ARGB_8888)
         rule.runOnIdle { content.draw(Canvas(image)) }
-        val name = if (guest) "android-tv-now-playing-guest" else "android-tv-now-playing-controls"
         directory.resolve("$name.png").outputStream().use {
             assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it))
         }

@@ -68,6 +68,32 @@ final class TVPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testMenuConsumesOnlyTheFrontActionAndNeverMinimizesACancelledCountdown() {
+        let presentation = TVPlayer()
+        presentation.start(sessionID: UUID())
+        var actions: [String] = []
+        func action(_ name: String) -> () -> Void { { actions.append(name) } }
+        presentation.handleExit(chapters: action("chapters"), info: action("info"), hud: action("hud"))
+        presentation.handleExit(info: action("info"), hud: action("hud"))
+        presentation.handleExit(cancelNextAndStop: action("stop"), scrub: action("scrub"), hud: action("hud"))
+        XCTAssertEqual(actions, ["chapters", "info", "stop"])
+        XCTAssertFalse(presentation.minimized)
+
+        presentation.handleExit(scrub: action("scrub"), quickSeek: action("seek"), hud: action("hud"))
+        presentation.handleExit(quickSeek: action("seek"), skip: action("skip"), hud: action("hud"))
+        presentation.handleExit(skip: action("skip"), hud: action("hud"))
+        presentation.handleExit(hud: action("hud"))
+        XCTAssertEqual(actions, ["chapters", "info", "stop", "scrub", "seek", "skip", "hud"])
+        XCTAssertFalse(presentation.minimized)
+        presentation.handleExit()
+        XCTAssertTrue(presentation.minimized)
+        presentation.showControls()
+        presentation.handleExit(hud: { XCTFail("Hidden fullscreen controls consumed Menu") })
+        XCTAssertTrue(presentation.minimized)
+        XCTAssertFalse(presentation.controlsVisible)
+    }
+
+    @MainActor
     func testPauseRetainsTheCurrentItemAndStopReleasesIt() {
         let controller = TvPlayerController()
         let item = AVPlayerItem(asset: AVMutableComposition())

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import com.peartube.app.ActiveVideo
 import com.peartube.app.AppModel
@@ -29,6 +30,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The phone player across ON_STOP and ON_START (screen lock, app switch, return). The real VideoSessionHost, its
@@ -44,10 +46,12 @@ class PausedVideoStopStartTest {
     private val activity = controller.get()
     private val host = PlayerHost(activity)
     private val model = AppModel(activity.application)
+    private val video = ActiveVideo(Entry("test", "video", "Sample film", 0L, "", false, streamUrl = "", sourceKind = "external"))
 
     /**
      * The JNI boundary with the engine's transport (`peartube-media` `crates/player/src/engine/mod.rs`): `play` and
-     * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order.
+     * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
+     * handles; each open gets the next handle.
      */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -56,23 +60,28 @@ class PausedVideoStopStartTest {
             var playing = false
             var buffering = false
             val calls = mutableListOf<String>()
+            val opened = AtomicLong()
+            var polled = 0L
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @JvmOverloads @Implementation
-            fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long = 1L
-            @JvmStatic @Implementation fun close(handle: Long) {}
+            fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long =
+                opened.incrementAndGet()
+            @JvmStatic @Implementation fun close(handle: Long) { calls += "close $handle" }
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) {}
             @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) {}
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) {}
             @JvmStatic @Implementation fun seek(handle: Long, ms: Long) {}
-            @JvmStatic @Implementation fun play(handle: Long) { playing = true; calls += "play" }
-            @JvmStatic @Implementation fun pause(handle: Long) { playing = false; calls += "pause" }
-            @JvmStatic @Implementation fun suspend(handle: Long) { playing = false; calls += "suspend" }
-            @JvmStatic @Implementation fun resume(handle: Long) { playing = true; calls += "resume" }
-            @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused" }
-            @JvmStatic @Implementation fun state(handle: Long) =
-                """{"positionMs":5000,"durationMs":120000,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+            @JvmStatic @Implementation fun play(handle: Long) { playing = true; calls += "play $handle" }
+            @JvmStatic @Implementation fun pause(handle: Long) { playing = false; calls += "pause $handle" }
+            @JvmStatic @Implementation fun suspend(handle: Long) { playing = false; calls += "suspend $handle" }
+            @JvmStatic @Implementation fun resume(handle: Long) { playing = true; calls += "resume $handle" }
+            @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused $handle" }
+            @JvmStatic @Implementation fun state(handle: Long): String {
+                polled = handle
+                return """{"positionMs":5000,"durationMs":120000,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+            }
         }
     }
 
@@ -88,16 +97,23 @@ class PausedVideoStopStartTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    /** Opens a video in the given transport state and waits until the player screen has read it. */
+    /** Opens [video] (handle 1) in the given transport state and waits until the player screen has read it. */
     private fun show(playing: Boolean = false, buffering: Boolean = false) {
         Player.playing = playing
         Player.buffering = buffering
-        val video = ActiveVideo(Entry("test", "video", "Sample film", 0L, "", false, streamUrl = "", sourceKind = "external"))
+        Player.opened.set(0)
+        Player.polled = 0
         model.activeVideo.value = video
         model.videoMode.value = VideoDisplayMode.Fullscreen
         activity.setContent {
             val mode = model.videoMode.collectAsState().value
-            if (mode != VideoDisplayMode.Closed) VideoSessionHost(model, host, video.entry, playbackId = video.playbackId, mode = mode)
+            val active = model.activeVideo.collectAsState().value
+            // As in App: a new playback or entry replaces the whole player screen.
+            if (mode != VideoDisplayMode.Closed && active != null) {
+                key(active.playbackId, active.entry.key) {
+                    VideoSessionHost(model, host, active.entry, playbackId = active.playbackId, mode = mode)
+                }
+            }
         }
         rule.waitUntil(5_000) {
             rule.waitForIdle()
@@ -113,6 +129,7 @@ class PausedVideoStopStartTest {
         controller.pause().stop()
     }
 
+    /** Compose does not recompose while the activity is stopped, so ON_START reaches the observer of the old screen. */
     private fun returnToApp() {
         controller.start().resume()
         rule.waitForIdle()
@@ -125,8 +142,11 @@ class PausedVideoStopStartTest {
         leaveApp()
         returnToApp()
 
-        assertEquals(listOf("suspend", "resumePaused"), Player.calls)
+        assertEquals(listOf("suspend 1", "resumePaused 1"), Player.calls)
         assertFalse("the video must stay paused", Player.playing)
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        assertEquals("the controls stay live", listOf("suspend 1", "resumePaused 1", "play 1"), Player.calls)
+        assertTrue(Player.playing)
     }
 
     @Test
@@ -137,7 +157,7 @@ class PausedVideoStopStartTest {
         model.dispatchVideoMediaAction(MediaAction.Play)
         returnToApp()
 
-        assertEquals(listOf("suspend", "play", "resume"), Player.calls)
+        assertEquals(listOf("suspend 1", "play 1", "resume 1"), Player.calls)
         assertTrue("the latest command was Play", Player.playing)
     }
 
@@ -150,8 +170,41 @@ class PausedVideoStopStartTest {
         model.dispatchVideoMediaAction(MediaAction.Pause)
         returnToApp()
 
-        assertEquals(listOf("suspend", "play", "pause", "resumePaused"), Player.calls)
+        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
         assertFalse("the latest command was Pause", Player.playing)
+    }
+
+    @Test
+    fun videoClosedAfterPlayWhileAwayDoesNotPlayAgain() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        model.dispatchVideoMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
+    }
+
+    @Test
+    fun videoReplacedAfterPlayWhileAwayDoesNotPlayAgainAndTheNewOneIsLeftAlone() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        // What AppModel.openVideo does for Next or any other video: a new ActiveVideo with a new playbackId.
+        model.activeVideo.value = ActiveVideo(
+            Entry("next", "video", "Next film", 0L, "", false, streamUrl = "", sourceKind = "external"),
+            playbackId = 1L,
+        )
+        returnToApp()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            Player.polled == 2L
+        }
+        rule.waitForIdle()
+
+        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
     }
 
     @Test

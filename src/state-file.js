@@ -58,7 +58,7 @@ export function clearStateFileBlock(filePath) {
   explicitlyCleared.add(key)
 }
 
-function syncParentDir(dirPath) {
+export function syncParentDir(dirPath) {
   let fd = -1
   try {
     fd = openSync(dirPath, 'r')

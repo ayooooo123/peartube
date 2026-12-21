@@ -327,10 +327,12 @@ object RecentWatchStoreLogic {
     private const val MIN_RESUME_POSITION_MS = 5_000L
     private const val MAX_RESUME_FRACTION = 0.95
 
+    /** A 0 position for the same episode keeps the old one, unless [atStart]: the user went back to the start. */
     fun upsert(
         existing: List<RecentWatchEntry>,
         entry: RecentWatchEntry,
         maxItems: Int = MAX_ITEMS,
+        atStart: Boolean = false,
     ): List<RecentWatchEntry> {
         val cleanId = entry.id.trim()
         if (cleanId.isEmpty() || entry.title.isBlank()) return existing
@@ -340,7 +342,7 @@ object RecentWatchStoreLogic {
             (prev.season != entry.season || prev.episode != entry.episode)
 
         val nextPositionMs = when {
-            episodeSwitched -> entry.positionMs.coerceAtLeast(0L)
+            episodeSwitched || atStart -> entry.positionMs.coerceAtLeast(0L)
             entry.positionMs > 0L -> entry.positionMs
             else -> prev?.positionMs ?: 0L
         }

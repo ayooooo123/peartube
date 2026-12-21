@@ -28,9 +28,37 @@ import {
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
+import { leavePeer } from './peer-refs.js'
 
 export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let accepting = null
+  let dials = 0 // the last dial's number, which names its LAN topic hold
+  // The live accept's generation. A newer accept, a cancel, the vault lock and the close each end
+  // it (its `endedBy` says which), so a handshake still under way then fails instead of showing its code.
+  // Its `ch` is the pairing channel it opens: the end closes it, also before the TV answered, so
+  // the TV hears nothing more of it and the accept after it can open its own.
+  let generation = { endedBy: '', ch: null }
+  // A second scan of the QR whose accept still connects joins that accept: a new one would end it
+  // and then find the TV's channel already open. An ended accept is never joined.
+  let connecting = null // { uri, promise }
+
+  const endError = ({ endedBy }) =>
+    endedBy === 'vault_locked'
+      ? lockedVaultError()
+      : Object.assign(new Error(endedBy), { code: endedBy })
+
+  function endCurrent(reason) {
+    const { ch } = generation
+    generation.endedBy = reason
+    generation = { endedBy: '', ch: null }
+    connecting = null
+    if (!ch) return
+    try {
+      ch.emit('result', { linked: false, reason, rolledBack: false })
+      // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
+    } catch {}
+    ch.close()
+  }
 
   function cleanup(cur, { notifyPeerReason = '' } = {}) {
     if (!cur) return
@@ -46,7 +74,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       cur.ctrl?.close()
       // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
     } catch {}
-    ctx.net.leaveLanTopic('pair-cand:dial')
+    ctx.net.leaveLanTopic(cur.lanTopicName)
+    leavePeer(ctx.net.swarm, cur.lanTopicName, cur.peerKey)
     if (cur.topicSess && !ctx.life.closing) cur.topicSess.destroy?.().catch(() => {})
     zeroizeBuf(cur.inviteSecret)
     zeroizeKeys(cur.keys)
@@ -55,6 +84,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   }
 
   const unsubLock = ctx.identity.onVaultLock(() => {
+    endCurrent('vault_locked')
     if (!accepting) return
     const cur = accepting
     cleanup(cur, { notifyPeerReason: 'vault_locked' })
@@ -77,9 +107,15 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       PAIR_CANDIDATE_MAX_NAME_BYTES
     )
     if (accepting) cleanup(accepting, { notifyPeerReason: 'replaced' })
+    endCurrent('replaced')
+    const gen = generation
 
     const topicSess = ctx.net.swarm.join(keys.pairTopic, { server: false, client: true })
-    ctx.net.joinLanTopic('pair-cand:dial', keys.pairTopic)
+    // Each dial holds the LAN topic under its own name: two accepts run side by side, and the
+    // first one's end released the other's hold.
+    const dial = ++dials
+    const lanTopicName = `pair-cand:dial:${dial}`
+    ctx.net.joinLanTopic(lanTopicName, keys.pairTopic)
     const skipConns = new WeakSet()
     const deadline = Date.now() + timeoutMs
     const localPub = ctx.net.swarm.keyPair.publicKey
@@ -87,8 +123,11 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     let nonceO = null
     let kept = false
 
-    const onRemoteResult = (res) => {
-      if (!accepting) return
+    // The TV's `result` and the channel's close end only the session of the channel they came
+    // on: a dial still in its handshake, or one another accept replaced, ended the session that
+    // waits for approval.
+    const onRemoteResult = (res, control) => {
+      if (!accepting || accepting.ctrl !== control) return
       const cur = accepting
       cur.abortedReason = capUtf8Bytes(res?.reason || 'cancelled', PAIR_CANDIDATE_MAX_ERROR_BYTES)
       cleanup(cur)
@@ -102,6 +141,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
       notify()
     }
 
+    // An accept that a later accept, a cancel, the vault lock or the close ended sends nothing more
+    // (its end told the TV why and closed its channel), and no code shows.
+    const stopIfEnded = () => {
+      if (gen !== generation) throw endError(gen)
+    }
+
     try {
       let ack = null
       let nonceOCommit = null
@@ -110,7 +155,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           invite,
           pairTopic: keys.pairTopic,
           topicSess,
-          lanTopicName: 'pair-cand:dial',
+          lanTopicName,
           deadline,
           skipConns,
           spec: PAIR_CANDIDATE,
@@ -120,9 +165,14 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           timedOut: 'Timed out opening candidate pairing channel',
           unreachableMessage:
             'Could not reach the TV. Check the QR code and keep both devices online.',
+          // An accept that ended while it waited for the TV opens no channel: the accept after it opens one.
+          ended: () => gen !== generation && endError(gen),
+          opening: (ch) => {
+            gen.ch = ch
+          },
           events: { result: onRemoteResult },
-          onClose(closedConn) {
-            if (accepting && accepting.conn === closedConn) {
+          onClose(_conn, closedCtrl) {
+            if (accepting && accepting.ctrl === closedCtrl) {
               const cur = accepting
               cleanup(cur)
               emitEvent({
@@ -147,6 +197,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           phoneName: cleanPhoneName
         })
         try {
+          stopIfEnded()
           ack = await opened.ch.call(
             'offer',
             {
@@ -164,7 +215,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
           opened = null
           zeroizeBuf(nonceO)
           nonceO = null
-          if (ctx.life.closing || Date.now() >= deadline || !isConnClosedErr(err, failedConn))
+          if (
+            gen !== generation ||
+            ctx.life.closing ||
+            Date.now() >= deadline ||
+            !isConnClosedErr(err, failedConn)
+          )
             throw err
           skipConns.add(failedConn)
           continue
@@ -202,6 +258,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         throw Object.assign(new Error('auth_failed'), { code: 'auth_failed' })
       }
 
+      stopIfEnded()
       const revealAck = await opened.ch.call(
         'reveal',
         { sessionId: invite.sessionId, nonceO },
@@ -232,7 +289,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         cleanName(ack.deviceName, 'PearTube TV'),
         PAIR_CANDIDATE_MAX_NAME_BYTES
       )
+      // The newest accept took any earlier session when it started.
+      stopIfEnded()
       accepting = {
+        lanTopicName,
         requestId,
         sessionId: b4a.from(invite.sessionId),
         sessionIdHex,
@@ -253,6 +313,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         abortedReason: ''
       }
       kept = true
+      gen.ch = null // the session's now: its end tells the TV
 
       emitEvent({
         type: 'sas',
@@ -274,16 +335,30 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         peerKey: accepting.peerKey,
         state: 'sas'
       }
+    } catch (err) {
+      // An accept that ended fails with why it ended, whatever its closed channel failed with.
+      throw gen !== generation ? endError(gen) : err
     } finally {
       if (!kept) {
         opened?.ch?.close()
-        ctx.net.leaveLanTopic('pair-cand:dial')
+        ctx.net.leaveLanTopic(lanTopicName)
+        leavePeer(ctx.net.swarm, lanTopicName, invite.peerKey)
         if (topicSess && !ctx.life.closing) topicSess.destroy?.().catch(() => {})
         zeroizeBuf(nonceO)
         zeroizeBuf(invite.candidateSecret)
         zeroizeKeys(keys)
       }
     }
+  }
+
+  function acceptOnce(opts = {}) {
+    if (connecting && connecting.uri === opts.uri) return connecting.promise
+    const run = { uri: opts.uri }
+    run.promise = accept(opts).finally(() => {
+      if (connecting === run) connecting = null
+    })
+    connecting = run
+    return run.promise
   }
 
   async function approve(requestId = '') {
@@ -421,13 +496,14 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   }
 
   return {
-    accept,
+    accept: acceptOnce,
     approve,
     deny,
     cancel: (reason = 'cancelled') => {
+      const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
+      endCurrent(cleanReason)
       if (!accepting) return
       const cur = accepting
-      const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
       cleanup(cur, { notifyPeerReason: cleanReason })
       emitEvent({
         type: 'failed',
@@ -443,6 +519,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     hasAccepting: () => Boolean(accepting),
     close: () => {
       unsubLock()
+      endCurrent('node_closed')
       if (accepting) cleanup(accepting, { notifyPeerReason: 'node_closed' })
     }
   }

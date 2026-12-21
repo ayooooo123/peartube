@@ -19,6 +19,7 @@ import {
   readSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmdirSync,
   statSync,
   statfsSync,
@@ -238,6 +239,32 @@ function writableDir(dir) {
   } catch {
     return false
   }
+}
+
+// Whether `full` is still the file a ledger `row` recorded: a plain file of its size, mtime and sha256, in a folder
+// that a link does not redirect out of `root`.
+async function isRecordedFile(full, row, root) {
+  // The folder first: a missing file behind a redirected folder must not count as gone.
+  const real = realpathSync(dirname(full))
+  const realRoot = realpathSync(root)
+  if (real !== realRoot && !real.startsWith(realRoot + sep)) return false
+  const st = lstatSync(full)
+  if (!st.isFile() || st.size !== row.size || Math.trunc(st.mtimeMs) !== row.mtimeMs) return false
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(full)) hash.update(chunk)
+  return hash.digest('hex') === row.sha256 && sameFile(lstatSync(full), st)
+}
+
+// Whether the stat `now` of a path is the file of the earlier stat `then`, unchanged.
+function sameFile(now, then) {
+  return (
+    now.isFile() &&
+    now.ino === then.ino &&
+    now.dev === then.dev &&
+    now.size === then.size &&
+    now.mtimeMs === then.mtimeMs &&
+    now.ctimeMs === then.ctimeMs
+  )
 }
 
 export async function createMirrorHost({
@@ -1900,6 +1927,11 @@ export async function createMirrorHost({
           continue
         }
         try {
+          // Another file may have replaced the recorded one at this path; delete only the recorded bytes.
+          if (!(await isRecordedFile(full, row, root))) {
+            if (!out.has(fk)) out.set(fk, 'kept')
+            continue
+          }
           unlinkSync(full)
         } catch (err) {
           if (err?.code !== 'ENOENT') {
@@ -1951,12 +1983,7 @@ export async function createMirrorHost({
         if (!item) continue
         const op = await node.findEntry(item.key)
         if (!op?.blob || op.sha256 !== row.sha256 || op.size !== f.st.size) continue
-        if (drop) {
-          if (!lstatSync(f.full).isFile()) continue
-          const hash = createHash('sha256')
-          for await (const chunk of createReadStream(f.full)) hash.update(chunk)
-          if (hash.digest('hex') !== row.sha256) continue
-        }
+        if (drop && !(await isRecordedFile(f.full, row, stagingDir))) continue
         const { blockOffset, blockLength } = op.blob
         if (
           !Number.isSafeInteger(blockOffset) ||
@@ -1988,16 +2015,7 @@ export async function createMirrorHost({
           (f.dir && !lstatSync(dirname(f.full)).isDirectory())
         )
           continue
-        const current = lstatSync(f.full)
-        if (
-          !current.isFile() ||
-          current.ino !== f.st.ino ||
-          current.dev !== f.st.dev ||
-          current.size !== f.st.size ||
-          current.mtimeMs !== f.st.mtimeMs ||
-          current.ctimeMs !== f.st.ctimeMs
-        )
-          continue
+        if (!sameFile(lstatSync(f.full), f.st)) continue
         unlinkSync(f.full)
         const sidecar = `${f.full}.json`
         if (existsSync(sidecar)) unlinkSync(sidecar)

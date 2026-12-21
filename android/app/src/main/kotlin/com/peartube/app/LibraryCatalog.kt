@@ -186,8 +186,15 @@ data class LibraryCatalog(
             allTracks = emptyList(),
         )
 
-        fun build(entries: List<Entry>): LibraryCatalog {
-            val tiles = buildTiles(entries)
+        /**
+         * Builds the catalog for [entries]. A tile that equals the tile [previous] had under the same key
+         * comes back as that same object. Compose checks remember keys such as [allTracks] with equals on
+         * the main thread, and every [TrackRow] holds its whole album, so two fresh track lists take album
+         * size squared to compare. Reused tiles let those checks stop at the identity test.
+         */
+        fun build(entries: List<Entry>, previous: LibraryCatalog = Empty): LibraryCatalog {
+            val before = previous.tiles.associateBy { it.key }
+            val tiles = buildTiles(entries).map { tile -> before[tile.key]?.takeIf { it == tile } ?: tile }
             val albums = tiles.filter { it.kind == LibraryKind.Album }
             val videos = tiles.filter { it.kind != LibraryKind.Album }
             val movies = videos.filter { it.kind == LibraryKind.Movie }

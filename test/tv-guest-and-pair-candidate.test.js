@@ -1500,6 +1500,7 @@ test(
     const dialerPeerConns = new Set()
     const dialerConnListeners = new Set()
     const dialerTopics = []
+    const dialerLanJoined = []
     const dialerLanLeft = []
     const dialerNet = {
       swarm: {
@@ -1520,7 +1521,7 @@ test(
       lan: null,
       peerConns: dialerPeerConns,
       connListeners: dialerConnListeners,
-      joinLanTopic: () => {},
+      joinLanTopic: (name) => dialerLanJoined.push(name),
       leaveLanTopic: (name) => dialerLanLeft.push(name)
     }
 
@@ -1566,6 +1567,7 @@ test(
       zeroedBufs.length = 0
       hostTopics.length = 0
       dialerTopics.length = 0
+      dialerLanJoined.length = 0
       dialerLanLeft.length = 0
       const started = host.start({ deviceName: 'Zero TV' })
       ;[sa, sb] = await noisePair(hostKeyPair, dialerKeyPair)
@@ -1590,7 +1592,10 @@ test(
         dialerTopics.every((t) => t.destroyed),
         true
       )
-      assert.ok(dialerLanLeft.includes('pair-cand:dial'))
+      // The dial released the very LAN hold it took, and only that one.
+      assert.equal(dialerLanJoined.length, 1, 'the accept takes one LAN hold')
+      assert.match(dialerLanJoined[0], /^pair-cand:dial:\d+$/)
+      assert.deepEqual(dialerLanLeft, dialerLanJoined)
       assert.ok(
         zeroedBufs.length >= 10,
         `expected >=10 zeroized buffers across host+dialer on deny, got ${zeroedBufs.length}`

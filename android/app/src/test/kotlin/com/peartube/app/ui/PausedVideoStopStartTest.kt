@@ -1,0 +1,255 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import com.peartube.app.ActiveVideo
+import com.peartube.app.AppModel
+import com.peartube.app.Entry
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.MediaAction
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.VideoDisplayMode
+import com.peartube.app.player.NativePlayer
+import com.peartube.app.player.PlayerHost
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * The phone player across ON_STOP and ON_START (screen lock, app switch, return). The real VideoSessionHost, its
+ * lifecycle observer and its media-control bridge run; only the JNI boundary and the offline worker are shadowed.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class,
+    shadows = [ShadowNoEngineBridge::class, PausedVideoStopStartTest.Player::class],
+    instrumentedPackages = ["com.peartube.shared", "com.peartube.app.player.NativePlayer"])
+class PausedVideoStopStartTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+    private val activity = controller.get()
+    private val host = PlayerHost(activity)
+    private val model = AppModel(activity.application)
+    private val video = ActiveVideo(Entry("test", "video", "Sample film", 0L, "", false, streamUrl = "", sourceKind = "external"))
+
+    /**
+     * The JNI boundary with the engine's transport (`peartube-media` `crates/player/src/engine/mod.rs`): `play` and
+     * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
+     * handles; each open gets the next handle.
+     */
+    @Implements(value = NativePlayer::class, isInAndroidSdk = false)
+    @Suppress("UNUSED_PARAMETER")
+    class Player {
+        companion object {
+            var playing = false
+            var buffering = false
+            val calls = mutableListOf<String>()
+            val opened = AtomicLong()
+            var polled = 0L
+
+            @JvmStatic @Implementation fun __staticinitialize__() {}
+            @JvmStatic @JvmOverloads @Implementation
+            fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long =
+                opened.incrementAndGet()
+            @JvmStatic @Implementation fun close(handle: Long) { calls += "close $handle" }
+            @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
+            @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) {}
+            @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) {}
+            @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) {}
+            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) {}
+            @JvmStatic @Implementation fun play(handle: Long) { playing = true; calls += "play $handle" }
+            @JvmStatic @Implementation fun pause(handle: Long) { playing = false; calls += "pause $handle" }
+            @JvmStatic @Implementation fun suspend(handle: Long) { playing = false; calls += "suspend $handle" }
+            @JvmStatic @Implementation fun resume(handle: Long) { playing = true; calls += "resume $handle" }
+            @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused $handle" }
+            @JvmStatic @Implementation fun state(handle: Long): String {
+                polled = handle
+                return """{"positionMs":5000,"durationMs":120000,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+            }
+        }
+    }
+
+    @After fun dispose() {
+        controller.pause().stop().destroy()
+        host.destroy()
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        ExternalDiscoveryApi.clearnetRequestHook = null
+    }
+
+    /** Opens [video] (handle 1) in the given transport state and waits until the player screen has read it. */
+    private fun show(playing: Boolean = false, buffering: Boolean = false) {
+        Player.playing = playing
+        Player.buffering = buffering
+        Player.opened.set(0)
+        Player.polled = 0
+        model.activeVideo.value = video
+        model.videoMode.value = VideoDisplayMode.Fullscreen
+        activity.setContent {
+            val mode = model.videoMode.collectAsState().value
+            val active = model.activeVideo.collectAsState().value
+            // As in App: a new playback or entry replaces the whole player screen.
+            if (mode != VideoDisplayMode.Closed && active != null) {
+                key(active.playbackId, active.entry.key) {
+                    VideoSessionHost(model, host, active.entry, playbackId = active.playbackId, mode = mode)
+                }
+            }
+        }
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            model.videoDurationMs.value == 120_000L &&
+                model.isVideoPlaying.value == playing &&
+                model.videoBuffering.value == buffering
+        }
+        rule.waitForIdle()
+        Player.calls.clear()
+    }
+
+    private fun leaveApp() {
+        controller.pause().stop()
+    }
+
+    /** Compose does not recompose while the activity is stopped, so ON_START reaches the observer of the old screen. */
+    private fun returnToApp() {
+        controller.start().resume()
+        rule.waitForIdle()
+    }
+
+    @Test
+    fun pausedVideoStaysPausedWhenTheAppReturns() {
+        show()
+
+        leaveApp()
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "resumePaused 1"), Player.calls)
+        assertFalse("the video must stay paused", Player.playing)
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        assertEquals("the controls stay live", listOf("suspend 1", "resumePaused 1", "play 1"), Player.calls)
+        assertTrue(Player.playing)
+    }
+
+    @Test
+    fun playPressedWhileAwayPlaysWhenTheAppReturns() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "resume 1"), Player.calls)
+        assertTrue("the latest command was Play", Player.playing)
+    }
+
+    @Test
+    fun playThenPausePressedWhileAwayStaysPausedWhenTheAppReturns() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        model.dispatchVideoMediaAction(MediaAction.Pause)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
+        assertFalse("the latest command was Pause", Player.playing)
+    }
+
+    @Test
+    fun notificationPlayPausePressedTwiceWhileAwayStaysPausedWhenTheAppReturns() {
+        show()
+
+        leaveApp()
+        // The notification button sends TogglePlayPause through the media service, not Play or Pause.
+        model.dispatchMediaAction(MediaAction.TogglePlayPause)
+        model.dispatchMediaAction(MediaAction.TogglePlayPause)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
+        assertFalse("the second press paused", Player.playing)
+    }
+
+    @Test
+    fun videoClosedAfterPlayWhileAwayDoesNotPlayAgain() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        model.dispatchVideoMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
+    }
+
+    @Test
+    fun videoReplacedAfterPlayWhileAwayDoesNotPlayAgainAndTheNewOneIsLeftAlone() {
+        show()
+
+        leaveApp()
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        // What AppModel.openVideo does for Next or any other video: a new ActiveVideo with a new playbackId.
+        model.activeVideo.value = ActiveVideo(
+            Entry("next", "video", "Next film", 0L, "", false, streamUrl = "", sourceKind = "external"),
+            playbackId = 1L,
+        )
+        returnToApp()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            Player.polled == 2L
+        }
+        rule.waitForIdle()
+
+        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
+    }
+
+    @Test
+    fun playingVideoIsNotSuspended() {
+        show(playing = true)
+
+        leaveApp()
+        returnToApp()
+
+        assertEquals(emptyList<String>(), Player.calls)
+    }
+
+    @Test
+    fun bufferingVideoIsNotSuspended() {
+        show(buffering = true)
+
+        leaveApp()
+        returnToApp()
+
+        assertEquals(emptyList<String>(), Player.calls)
+    }
+
+    @Test
+    fun pausedVideoInPipIsNotSuspended() {
+        show()
+        model.videoMode.value = VideoDisplayMode.Pip
+        rule.waitForIdle()
+
+        leaveApp()
+        returnToApp()
+
+        assertEquals(emptyList<String>(), Player.calls)
+    }
+}

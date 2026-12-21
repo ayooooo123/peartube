@@ -98,6 +98,10 @@ final class TVNowPlayingTests: XCTestCase {
         }
         wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 5)
         XCTAssertTrue(original.intersects(card.frame))
+        let heading = app.staticTexts["browser.libraryHeading"]
+        XCTAssertTrue(heading.exists)
+        XCTAssertFalse(mini.frame.intersects(heading.frame))
+        XCTAssertFalse(mini.frame.intersects(launcherFrame))
         attachScreen("tv-mini-avoids-focused-library-card")
         XCTAssertTrue(card.hasFocus)
         remote.press(.up)
@@ -148,10 +152,27 @@ final class TVNowPlayingTests: XCTestCase {
         attachScreen("tv-fullscreen-transport")
         XCTAssertFalse(launcher.exists)
         for button in controls { XCTAssertFalse(button.exists) }
-        for button in [app.buttons["tv.transport.backward"], app.buttons["tv.transport.forward"], minimize] {
+        let elapsed = app.staticTexts["tv.elapsed"]
+        XCTAssertTrue(elapsed.exists)
+        let start = elapsed.label
+        let info = app.buttons["tv.transport.info"]
+        let stop = app.buttons["tv.transport.stop"]
+        for button in [app.buttons["tv.transport.backward"], app.buttons["tv.transport.forward"], minimize, info, stop] {
             remote.press(.right)
             expectFocus(button)
+            XCTAssertTrue(screen.contains(button.frame))
+            if button.identifier == "tv.transport.backward" {
+                remote.press(.select)
+                XCTAssertTrue(elapsed.wait(for: \.label, toEqual: "15:25 / 1:00:00", timeout: 3))
+            } else if button.identifier == "tv.transport.forward" {
+                remote.press(.select)
+                XCTAssertTrue(elapsed.wait(for: \.label, toEqual: start, timeout: 3))
+            }
         }
+        remote.press(.left)
+        expectFocus(info)
+        remote.press(.left)
+        expectFocus(minimize)
         remote.press(.select)
         expectBrowsing()
         expectFocus(launcher)

@@ -165,7 +165,7 @@ fun TvPlayer.MiniPlayer(
         BackHandler(enabled = active) { dismissControls() }
         if (visible) {
             BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-                val width = (maxWidth * 0.32f).coerceAtLeast(260.dp)
+                val width = (maxWidth * 0.27f).coerceAtLeast(252.dp)
                     .coerceAtMost(maxWidth * 0.44f).coerceAtMost(maxHeight * 0.84f)
                 val clearance = with(LocalDensity.current) { 10.dp.toPx() }
                 val showLabels = with(LocalDensity.current) { width >= 78.dp + 120.sp.toDp() }
@@ -258,7 +258,7 @@ private fun Caption(title: String, playing: Boolean, buffering: Boolean, positio
         playing -> "Playing"
         else -> "Paused"
     }
-    Column(Modifier.padding(horizontal = 9.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.padding(horizontal = 9.dp, vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         BasicText(
             remember(title) { title.trim().ifEmpty { "Now playing" } },
             style = TextStyle(color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),

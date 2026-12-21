@@ -152,9 +152,9 @@ public struct TVPlayerStage<Overlay: View>: View {
     private var caption: some View {
         let elapsed = durationMs > 0 ? min(max(positionMs, 0), durationMs) : max(positionMs, 0)
         let time = durationMs > 0 ? "\(clock(elapsed)) / \(clock(durationMs))" : clock(elapsed)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: title.isEmpty ? "Now playing" : title)
-                .font(.system(size: 33, weight: .semibold))
+                .font(.system(size: 29, weight: .semibold))
                 .foregroundStyle(.white)
                 .truncationMode(.tail)
             HStack(spacing: 10) {
@@ -170,7 +170,7 @@ public struct TVPlayerStage<Overlay: View>: View {
                     .foregroundStyle(.white.opacity(0.88))
                     .environment(\.layoutDirection, .leftToRight)
             }
-            .font(.system(size: 27, weight: .medium))
+            .font(.system(size: 24, weight: .medium))
             .minimumScaleFactor(0.65)
             if durationMs > 0 {
                 GeometryReader { proxy in
@@ -185,7 +185,7 @@ public struct TVPlayerStage<Overlay: View>: View {
             }
         }
         .lineLimit(1)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 18)
         .frame(height: CornerPlacement.caption)
         .accessibilityElement(children: .combine)
     }
@@ -214,11 +214,11 @@ public struct TVPlayerStage<Overlay: View>: View {
     ) -> some View {
         let selected = selection == action
         return Button(action: perform) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: symbol).accessibilityHidden(true)
-                Text(verbatim: label).lineLimit(1).minimumScaleFactor(0.7)
+                Text(verbatim: label).lineLimit(1).minimumScaleFactor(0.8)
             }
-            .font(.system(size: 27, weight: .bold))
+            .font(.system(size: 24, weight: .bold))
             .foregroundStyle(selected ? panel : .white)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(selected ? Color.white : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
@@ -250,12 +250,13 @@ private func clock(_ milliseconds: Int64) -> String {
 }
 
 private enum Corner: CaseIterable {
-    case bottomTrailing, bottomLeading, topTrailing, topLeading
+    // Lift above a focused shelf before covering another card or its left-aligned heading.
+    case bottomTrailing, topTrailing, bottomLeading, topLeading
 }
 
 private struct CornerPlacement {
     static let rim: CGFloat = 8
-    static let caption: CGFloat = 124
+    static let caption: CGFloat = 96
     static let gap: CGFloat = 14
     static let bar: CGFloat = 94
     private let safe: CGRect
@@ -278,11 +279,11 @@ private struct CornerPlacement {
         self.corner = corner
         self.rtl = rtl
         safe = CGRect(origin: .zero, size: size).inset(by: UIEdgeInsets(
-            top: max(insets.top, size.height * 0.055), left: max(insets.left, size.width * 0.05),
+            top: max(insets.top, size.height * 0.18), left: max(insets.left, size.width * 0.05),
             bottom: max(insets.bottom, size.height * 0.055), right: max(insets.right, size.width * 0.05)
         ))
         let room = max(0, safe.height - Self.rim - Self.caption - Self.gap - Self.bar)
-        let width = max(2 * Self.rim, min(size.width * 0.32, safe.width * 0.46, room * 16 / 9 + 2 * Self.rim))
+        let width = max(2 * Self.rim, min(size.width * 0.27, safe.width * 0.46, room * 16 / 9 + 2 * Self.rim))
         let height = Self.rim + (width - 2 * Self.rim) * 9 / 16 + Self.caption
         cardSize = CGSize(width: width, height: height)
     }

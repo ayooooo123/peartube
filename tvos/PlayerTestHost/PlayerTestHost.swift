@@ -31,6 +31,8 @@ private struct PlayerTestSurface: View {
     private let library = ["Island Trails", "Winter Harbor", "Northern Lights"]
     @State private var featured = 0
     @State private var closed = false
+    @State private var showInfo = false
+    private let title = "Along the Northern Coast: A Winter Journey Through the Islands and Fishing Villages of the North Atlantic"
     @State private var playing = false
     @State private var positionMs: Int64 = 935_000
     @State private var focusPoint = ""
@@ -75,13 +77,14 @@ private struct PlayerTestSurface: View {
                     .accessibilityValue(focusPoint)
                 Spacer()
                 Text("In your library").font(.headline)
+                    .accessibilityIdentifier("browser.libraryHeading")
                 HStack(spacing: 32) {
                     ForEach(library.indices, id: \.self) { index in
                         Button { featured = index } label: {
                             Text(library[index])
                                 .font(.headline)
                                 .frame(maxWidth: .infinity, minHeight: 200)
-                                .background(Color.indigo.gradient)
+                                .background(Color.indigo.gradient, in: RoundedRectangle(cornerRadius: 18))
                         }
                         .buttonStyle(.card)
                         .accessibilityIdentifier("library.\(index)")
@@ -96,27 +99,49 @@ private struct PlayerTestSurface: View {
     private var stage: some View {
         TVPlayerUI.TVPlayerStage(
             presentation: presentation, player: player,
-            title: "Along the Northern Coast: A Winter Journey Through the Islands and Fishing Villages of the North Atlantic",
+            title: title,
             playing: playing, buffering: false, positionMs: positionMs, durationMs: durationMs,
-            obscured: false, onToggle: { toggle() },
-            onClose: {
-                closed = true
-                presentation.expand()
-            }
+            obscured: false, onToggle: toggle, onClose: close
         ) {
             if !presentation.minimized { transportBar }
         }
     }
 
     private var transportBar: some View {
-        TVPlayerUI.TVTransport(
-            playing: playing, onToggle: { toggle() },
-            onSkip: { (deltaMs: Int64) in
-                positionMs = Swift.min(durationMs, Swift.max(0, positionMs + deltaMs))
-            },
-            onMinimize: { presentation.minimize() }
-        )
+        TvPlaybackHUD(
+            title: title, codec: "", provider: "Library", clock: clock, remainingMs: durationMs - positionMs,
+            transport: TVPlayerUI.TVTransport(
+                playing: playing, onToggle: toggle,
+                onSkip: { deltaMs in
+                    positionMs = Swift.min(durationMs, Swift.max(0, positionMs + deltaMs))
+                },
+                onMinimize: { presentation.minimize() },
+                onInfo: { showInfo = true }, onStop: close
+            )
+        ) {
+            EmptyView()
+        } timeline: {
+            VStack(spacing: 12) {
+                TvSegmentedSeekBar(fraction: Double(positionMs) / Double(durationMs), pendingFraction: nil, segments: [])
+                    .frame(height: 8)
+                Text("\(TvClockLogic.formatClock(positionMs)) / \(TvClockLogic.formatClock(durationMs))")
+                    .font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("tv.elapsed")
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+        }
+        .alert(title, isPresented: $showInfo) {
+            Button("Done", role: .cancel) { showInfo = false }
+        } message: {
+            Text(TvClockLogic.formatClock(durationMs))
+        }
         .onExitCommand { presentation.minimize() }
+    }
+
+    private func close() {
+        closed = true
+        presentation.expand()
     }
 
     private func toggle() {

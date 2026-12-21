@@ -3139,13 +3139,23 @@ class TvModel(
     }
 
     // Hits a relay sent after the search on screen returned: read from the rows the engine holds, asking no relay or
-    // provider again, and shown only while that same search or sources picker is still on screen.
+    // provider again, and shown only while that same search or sources picker is still on screen. An update that comes
+    // while either is still busy is read when it completes.
     private suspend fun showLateGlobalHits() {
+        showLateSearchHits()
+        showLatePickerHits()
+    }
+
+    // The search box may already hold other words, its search not started yet (debounce).
+    private suspend fun showLateSearchHits() {
         val gs = _globalSearch.value
-        if (gs.query.isNotBlank() && !gs.busy) {
-            val hits = runCatching { worker.searchGlobal(gs.query, cached = true) }.getOrNull().orEmpty()
-            if (hits.size > gs.rows.size && _globalSearch.value == gs) _globalSearch.value = gs.copy(rows = hits)
-        }
+        val onScreen = { _globalSearch.value == gs && _searchQuery.value.trim() == gs.query }
+        if (gs.query.isBlank() || gs.busy || !onScreen()) return
+        val hits = runCatching { worker.searchGlobal(gs.query, cached = true) }.getOrNull().orEmpty()
+        if (hits.size > gs.rows.size && onScreen()) _globalSearch.value = gs.copy(rows = hits)
+    }
+
+    private suspend fun showLatePickerHits() {
         val ps = _externalSearchState.value
         val res = ps.result ?: return
         if (ps.target == null || ps.busy) return
@@ -4391,6 +4401,7 @@ class TvModel(
                     val globalRes = globalDef.await()
                     globalRes.onSuccess { hits ->
                         _globalSearch.value = GlobalSearch(query = q, rows = hits, busy = false, askedAt = System.currentTimeMillis())
+                        showLateSearchHits()
                     }.onFailure { err ->
                         _globalSearch.value = GlobalSearch(query = q, busy = false, error = err.message)
                     }
@@ -4612,6 +4623,7 @@ class TvModel(
             if (_externalSearchState.value.target != target) return@launch
             res.onSuccess { sr ->
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
+                showLatePickerHits()
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(
                     busy = false,

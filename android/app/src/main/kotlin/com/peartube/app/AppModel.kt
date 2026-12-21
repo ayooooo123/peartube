@@ -10823,8 +10823,10 @@ class AppModel(private val app: Application) {
             if (!url.startsWith("https://", ignoreCase = true) || !ExternalImageCache.isAllowedUrl(url)) continue
             val syncKey = ExternalDiscoveryApi.albumArtSyncKey(artist, album) ?: "art:${rawKey.trim()}"
             syncedAlbumArtUrls[syncKey] = url
-            if (album.isNotEmpty()) {
-                ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)
+            if (album.isEmpty()) continue
+            // An art file that did not reach the disk leaves its record unmerged, so the next sync writes it again.
+            if (!ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)) {
+                mergedRemoteAlbumArt.remove(rawKey, record)
             }
         }
     }

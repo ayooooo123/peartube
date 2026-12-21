@@ -248,6 +248,8 @@ fun VideoSessionHost(
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
+    // Stop records the position that the player stopped at; closing the screen must not write its older copy over it.
+    var stopRecordedProgress by remember { mutableStateOf(false) }
     // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
@@ -343,12 +345,14 @@ fun VideoSessionHost(
                 durationMs = 0L,
                 buffering = false,
             )
-            val finalPos = if (resumeController.shouldPreserveResumeProgress) {
-                maxOf(resumePosition, lastGoodPositionMs)
-            } else {
-                maxOf(latestState.positionMs, lastGoodPositionMs)
+            if (!stopRecordedProgress) {
+                val finalPos = if (resumeController.shouldPreserveResumeProgress) {
+                    maxOf(resumePosition, lastGoodPositionMs)
+                } else {
+                    maxOf(latestState.positionMs, lastGoodPositionMs)
+                }
+                model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             }
-            model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             onMiniCutoutProviderChanged(null)
             val opened = handle
             handle = 0L
@@ -388,9 +392,10 @@ fun VideoSessionHost(
     // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P/proxy servers alive).
     // Only suspend the native player on ON_STOP when the user had already paused playback.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // The handle that ON_STOP suspended, until ON_START, Play or Stop takes it back; 0 when none.
+    var lifecycleSuspendedHandle by remember { mutableLongStateOf(0L) }
     DisposableEffect(lifecycle, handle) {
         val h = handle
-        var suspendedByLifecycle = false
         val observer = LifecycleEventObserver { _, event ->
             if (h == 0L) return@LifecycleEventObserver
             when (event) {
@@ -398,14 +403,14 @@ fun VideoSessionHost(
                     val inPip = activity.isInPictureInPictureMode || model.videoMode.value == VideoDisplayMode.Pip
                     if (!inPip && !latestState.playing && !latestState.buffering) {
                         NativePlayer.suspend(h)
-                        suspendedByLifecycle = true
+                        lifecycleSuspendedHandle = h
                     }
                 }
                 Lifecycle.Event.ON_START -> {
-                    if (suspendedByLifecycle) {
-                        suspendedByLifecycle = false
-                        // The lockscreen, headset, notification and PiP controls stay live while stopped: follow their
-                        // latest Play or Pause. resume plays; resumePaused brings the source back with the video paused.
+                    if (lifecycleSuspendedHandle == h) {
+                        lifecycleSuspendedHandle = 0L
+                        // Still suspended: a Play while the app was away resumes at once and takes the handle back.
+                        // resume plays; resumePaused brings the source back with the video paused.
                         // Compose does not recompose while stopped, so this observer still runs for a video that was
                         // closed or replaced meanwhile. That video never plays; resumePaused keeps it usable if it lives.
                         val live = model.activeVideo.value?.playbackId == playbackId
@@ -429,7 +434,18 @@ fun VideoSessionHost(
                 object : VideoControlBridge {
                     override fun play() {
                         if (handle != h) return
-                        runCatching { NativePlayer.play(h) }
+                        // Compose does not recompose while the app is stopped, so these controls stay registered for a
+                        // video that was replaced meanwhile. Play is not for that video.
+                        if (model.activeVideo.value?.playbackId != playbackId) return
+                        if (lifecycleSuspendedHandle == h) {
+                            // ON_STOP suspended the paused player: resume brings back its source and audio output and
+                            // plays, so Play is heard while the app is away. ON_START then has nothing to do.
+                            lifecycleSuspendedHandle = 0L
+                            runCatching { NativePlayer.resume(h) }
+                                .onFailure { Log.w("PearTubePlayer", "resume failed", it) }
+                        } else {
+                            runCatching { NativePlayer.play(h) }.onFailure { Log.w("PearTubePlayer", "play failed", it) }
+                        }
                         val st = runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
                         if (st != null) {
                             state = st
@@ -465,16 +481,25 @@ fun VideoSessionHost(
                         if (state.playing) pause() else play()
                     }
 
+                    // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
+                    // its old value: read the player. null when this player is not open or does not answer.
+                    private fun live(): PlayerState? =
+                        if (handle != h) null else runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+
+                    private fun current(): PlayerState = live() ?: state
+
                     override fun seekBy(deltaMs: Long) {
-                        val curDur = latestState.durationMs ?: return
+                        val st = current()
+                        val curDur = st.durationMs ?: return
                         if (curDur <= 0L) return
-                        seekTo((latestState.positionMs + deltaMs).coerceIn(0L, curDur))
+                        // From a seek the player has not reached yet, so repeated presses add up.
+                        seekTo(((target ?: st.positionMs) + deltaMs).coerceIn(0L, curDur))
                     }
 
                     override fun seekTo(positionMs: Long) {
                         if (handle != h) return
                         resumeController.notifyUserSeek()
-                        val curDur = latestState.durationMs ?: 0L
+                        val curDur = current().durationMs ?: 0L
                         val clamped = if (curDur > 0L) positionMs.coerceIn(0L, curDur) else positionMs.coerceAtLeast(0L)
                         target = clamped
                         seekedAt = SystemClock.uptimeMillis()
@@ -482,12 +507,28 @@ fun VideoSessionHost(
                     }
 
                     override fun stop() {
+                        val fresh = live()
+                        val st = fresh ?: state
                         val finalPos = if (resumeController.shouldPreserveResumeProgress) {
                             maxOf(resumePosition, lastGoodPositionMs)
                         } else {
-                            latestState.positionMs
+                            st.positionMs
                         }
-                        model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
+                        // A loaded player at 0 after it had played: the user went back to the start, so save the start.
+                        // Any other 0 is no position: nothing is saved, and the record on close stays as the fallback.
+                        // Loaded means a duration above 0: the player reports an unknown duration as 0.
+                        val atStart = finalPos == 0L && lastGoodPositionMs > 0L &&
+                            fresh != null && (fresh.durationMs ?: 0L) > 0L && fresh.error == null
+                        model.recordWatchProgress(liveEntry, finalPos, st.durationMs, forceSync = true, atStart = atStart)
+                        if (finalPos > 0L || atStart) stopRecordedProgress = true
+                        // The screen closes its player only at the next recomposition, which waits until the app
+                        // returns: suspend the player now so the video stops at once. ON_START then has nothing to do.
+                        if (lifecycleSuspendedHandle == h) {
+                            lifecycleSuspendedHandle = 0L
+                        } else if (handle == h) {
+                            runCatching { NativePlayer.suspend(h) }
+                                .onFailure { Log.w("PearTubePlayer", "suspend on stop failed", it) }
+                        }
                         activity.setImmersive(false, view)
                         model.closeVideo()
                     }

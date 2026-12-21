@@ -15,9 +15,12 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
+import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.RecentWatchStoreLogic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,8 +36,9 @@ import org.robolectric.annotation.Implements
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * The phone player across ON_STOP and ON_START (screen lock, app switch, return). The real VideoSessionHost, its
- * lifecycle observer and its media-control bridge run; only the JNI boundary and the offline worker are shadowed.
+ * The phone player across ON_STOP and ON_START (screen lock, app switch, return), and the lockscreen, headset and
+ * notification controls while the app is away. The real VideoSessionHost, its lifecycle observer and its media-control
+ * bridge run; only the JNI boundary and the offline worker are shadowed.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class,
@@ -51,7 +55,10 @@ class PausedVideoStopStartTest {
     /**
      * The JNI boundary with the engine's transport (`peartube-media` `crates/player/src/engine/mod.rs`): `play` and
      * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
-     * handles; each open gets the next handle.
+     * handles; each open gets the next handle. [positionMs] is where the player is, and [elapse] moves it on only while the
+     * transport plays. [seeks] keeps the seek targets; a seek does not move [positionMs], as when the player has not
+     * reached the target yet. [durationMs] is 0 when the player does not know the duration, as native reports it, and
+     * null when the state has none; [error] is the player's error.
      */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -59,9 +66,18 @@ class PausedVideoStopStartTest {
         companion object {
             var playing = false
             var buffering = false
+            var positionMs = 5_000L
+            var durationMs: Long? = 120_000L
+            var error: String? = null
             val calls = mutableListOf<String>()
+            val seeks = mutableListOf<Long>()
             val opened = AtomicLong()
             var polled = 0L
+
+            /** The player clock: [ms] of playback pass, so the position moves on if the transport plays. */
+            fun elapse(ms: Long) {
+                if (playing) positionMs += ms
+            }
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @JvmOverloads @Implementation
@@ -72,7 +88,7 @@ class PausedVideoStopStartTest {
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) {}
             @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) {}
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) {}
-            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) {}
+            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { seeks += ms }
             @JvmStatic @Implementation fun play(handle: Long) { playing = true; calls += "play $handle" }
             @JvmStatic @Implementation fun pause(handle: Long) { playing = false; calls += "pause $handle" }
             @JvmStatic @Implementation fun suspend(handle: Long) { playing = false; calls += "suspend $handle" }
@@ -80,7 +96,8 @@ class PausedVideoStopStartTest {
             @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused $handle" }
             @JvmStatic @Implementation fun state(handle: Long): String {
                 polled = handle
-                return """{"positionMs":5000,"durationMs":120000,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+                return """{"positionMs":$positionMs,"durationMs":$durationMs,"playing":$playing,"buffering":$buffering,"ended":false,""" +
+                    """"error":${error?.let { "\"$it\"" }},"tracks":[]}"""
             }
         }
     }
@@ -98,9 +115,12 @@ class PausedVideoStopStartTest {
     }
 
     /** Opens [video] (handle 1) in the given transport state and waits until the player screen has read it. */
-    private fun show(playing: Boolean = false, buffering: Boolean = false) {
+    private fun show(playing: Boolean = false, buffering: Boolean = false, positionMs: Long = 5_000L) {
         Player.playing = playing
         Player.buffering = buffering
+        Player.positionMs = positionMs
+        Player.durationMs = 120_000L
+        Player.error = null
         Player.opened.set(0)
         Player.polled = 0
         model.activeVideo.value = video
@@ -123,6 +143,7 @@ class PausedVideoStopStartTest {
         }
         rule.waitForIdle()
         Player.calls.clear()
+        Player.seeks.clear()
     }
 
     private fun leaveApp() {
@@ -155,9 +176,10 @@ class PausedVideoStopStartTest {
 
         leaveApp()
         model.dispatchVideoMediaAction(MediaAction.Play)
+        assertEquals("Play is heard at once", listOf("suspend 1", "resume 1"), Player.calls)
         returnToApp()
 
-        assertEquals(listOf("suspend 1", "play 1", "resume 1"), Player.calls)
+        assertEquals(listOf("suspend 1", "resume 1"), Player.calls)
         assertTrue("the latest command was Play", Player.playing)
     }
 
@@ -170,7 +192,7 @@ class PausedVideoStopStartTest {
         model.dispatchVideoMediaAction(MediaAction.Pause)
         returnToApp()
 
-        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
+        assertEquals(listOf("suspend 1", "resume 1", "pause 1"), Player.calls)
         assertFalse("the latest command was Pause", Player.playing)
     }
 
@@ -184,7 +206,7 @@ class PausedVideoStopStartTest {
         model.dispatchMediaAction(MediaAction.TogglePlayPause)
         returnToApp()
 
-        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
+        assertEquals(listOf("suspend 1", "resume 1", "pause 1"), Player.calls)
         assertFalse("the second press paused", Player.playing)
     }
 
@@ -195,9 +217,10 @@ class PausedVideoStopStartTest {
         leaveApp()
         model.dispatchVideoMediaAction(MediaAction.Play)
         model.dispatchVideoMediaAction(MediaAction.Stop)
+        assertEquals("Stop is heard at once", listOf("suspend 1", "resume 1", "suspend 1"), Player.calls)
         returnToApp()
 
-        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
+        assertEquals(listOf("suspend 1", "resume 1", "suspend 1", "close 1"), Player.calls)
     }
 
     @Test
@@ -218,7 +241,170 @@ class PausedVideoStopStartTest {
         }
         rule.waitForIdle()
 
-        assertEquals(listOf("suspend 1", "play 1", "resumePaused 1", "close 1"), Player.calls)
+        // Play came while the video was live, so it played at once; nothing reaches it after the replacement. It
+        // plays on until the app returns, because a new video can start only then (a separate issue).
+        assertEquals(listOf("suspend 1", "resume 1", "close 1"), Player.calls)
+    }
+
+    @Test
+    fun playPressedWhileAwayAfterTheVideoWasReplacedDoesNotPlayTheOldOne() {
+        show()
+
+        leaveApp()
+        model.activeVideo.value = ActiveVideo(
+            Entry("next", "video", "Next film", 0L, "", false, streamUrl = "", sourceKind = "external"),
+            playbackId = 1L,
+        )
+        // The old screen's controls stay registered until the app returns and the new screen replaces them.
+        model.dispatchVideoMediaAction(MediaAction.Play)
+        returnToApp()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            Player.polled == 2L
+        }
+        rule.waitForIdle()
+
+        assertEquals(listOf("suspend 1", "resumePaused 1", "close 1"), Player.calls)
+    }
+
+    @Test
+    fun notificationStopWhileAwayHaltsPlaybackAndTheReturnDoesNotRestartIt() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        // The notification Stop button goes through the media service.
+        model.dispatchMediaAction(MediaAction.Stop)
+        assertEquals("Stop halts the player before the app returns", listOf("suspend 1"), Player.calls)
+        assertFalse(Player.playing)
+        Player.elapse(30_000L)
+        assertEquals("the player clock stays where Stop left it", 65_000L, Player.positionMs)
+        returnToApp()
+
+        assertEquals("returning does not restart it", listOf("suspend 1", "close 1"), Player.calls)
+        assertFalse(Player.playing)
+    }
+
+    @Test
+    fun skipForwardPressedTwiceWhileAwayStartsAtThePlayingPositionAndAddsUp() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        model.dispatchMediaAction(MediaAction.SkipForward)
+        model.dispatchMediaAction(MediaAction.SkipForward)
+
+        assertEquals(listOf(75_000L, 85_000L), Player.seeks)
+    }
+
+    @Test
+    fun stopPressedWhileAwayRecordsThePlayingPosition() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        model.dispatchMediaAction(MediaAction.Stop)
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        returnToApp()
+
+        assertEquals("after the return", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayAfterSeekingBackKeepsThatPositionWhenTheAppReturns() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        model.dispatchMediaAction(MediaAction.SeekTo, seekPositionMs = 2_000L)
+        Player.positionMs = 2_000L // the player reached the seek target
+        model.dispatchMediaAction(MediaAction.Stop)
+        assertEquals(2_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        returnToApp()
+
+        // The screen last drew 5 000 before the app went away; closing it must not put that position back.
+        assertEquals("after the return", 2_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayAtTheStartSavesTheStart() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        // Recent Watch holds that minute, so opening the video from there would resume at 65 s.
+        @Suppress("UNCHECKED_CAST")
+        (AppModel::class.java.getDeclaredField("_recentWatches").apply { isAccessible = true }.get(model) as MutableStateFlow<List<RecentWatchEntry>>)
+            .value = listOf(
+                RecentWatchEntry(
+                    id = "lib:${video.entry.key}", kind = "library", title = "Sample film", entryKey = video.entry.key,
+                    positionMs = 65_000L, durationMs = 120_000L,
+                ),
+            )
+        model.dispatchMediaAction(MediaAction.SeekTo, seekPositionMs = 0L)
+        Player.positionMs = 0L // the player reached the start
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        // The user went back to the start, so the next open starts there; no older position may come back.
+        assertEquals(0L, model.watchHistory.value[video.entry.key]?.positionMs)
+        // Opening the video from Recent Watch starts at this resume position (AppModel.openRecentWatch).
+        val recent = model.recentWatches.value.single { it.entryKey == video.entry.key }
+        assertEquals("reopen from Recent Watch", 0L, RecentWatchStoreLogic.resumePositionMs(recent))
+    }
+
+    @Test
+    fun stopPressedWhileAwayWithoutAPositionOrDurationKeepsTheSavedPosition() {
+        show(positionMs = 65_000L) // paused at 65 000; the screen saves it when it opens
+        assertEquals("saved before Stop", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+
+        leaveApp()
+        // The player reports 0 for its position and its duration, as for a stream it has not loaded, and no error.
+        // Nobody went back to the start.
+        Player.positionMs = 0L
+        Player.durationMs = 0L
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayWithoutADurationKeepsTheSavedPosition() {
+        show(positionMs = 65_000L)
+
+        leaveApp()
+        Player.positionMs = 0L
+        Player.durationMs = null // the player's state has no duration
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayOnAPlayerErrorKeepsTheSavedPosition() {
+        show(positionMs = 65_000L)
+
+        leaveApp()
+        Player.positionMs = 0L
+        Player.error = "source failed"
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayBeforeTheVideoPlayedSavesNothing() {
+        show(positionMs = 0L) // opened, not played yet
+
+        leaveApp()
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        // The player was at 0 because it never played, not because the user went back to the start.
+        assertEquals(null, model.watchHistory.value[video.entry.key])
     }
 
     @Test

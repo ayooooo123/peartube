@@ -2690,8 +2690,15 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
-        if (positionMs <= 0) return
+    /** [atStart]: the user went back to the start, so a [positionMs] of 0 is the resume point, not a missing one. */
+    fun recordWatchProgress(
+        entry: Entry,
+        positionMs: Long,
+        durationMs: Long?,
+        forceSync: Boolean = false,
+        atStart: Boolean = false,
+    ) {
+        if (positionMs <= 0 && !atStart) return
         val now = System.currentTimeMillis()
         val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         val locked = vaultStatus.value.locked
@@ -2703,7 +2710,7 @@ class AppModel(private val app: Application) {
                 furthestStore.raise(entry.key, progress.furthestMs)
                 if (forceSync) scope.launch { flushVaultFurthest() } else furthestWrites.trySend(Unit)
             }
-            updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync)
+            updateRecentWatchProgress(entry, positionMs, durationMs ?: 0L, forcePersist = forceSync, atStart = atStart)
         }
         markOnboardingCompleted()
         val lastSynced = lastWatchSyncAt[entry.key] ?: 0L
@@ -12236,6 +12243,7 @@ class AppModel(private val app: Application) {
         positionMs: Long,
         durationMs: Long,
         forcePersist: Boolean,
+        atStart: Boolean,
     ) {
         val current = _recentWatches.value
         if (current.isEmpty()) return
@@ -12266,6 +12274,7 @@ class AppModel(private val app: Application) {
                 durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
                 watchedAtMs = now,
             ),
+            atStart = atStart,
         )
         _recentWatches.value = updated
         if (forcePersist || now - lastRecentWatchPersistAt >= 8_000L) {

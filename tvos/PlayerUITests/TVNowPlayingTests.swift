@@ -179,6 +179,20 @@ final class TVNowPlayingTests: XCTestCase {
         remote.press(.select)
         expectFocus(expand)
 
+        // Menu hides the transport first; a second press minimizes the same paused session.
+        remote.press(.select)
+        expectFocus(transport)
+        remote.press(.menu)
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(launcher.exists)
+        for button in controls { XCTAssertFalse(button.exists) }
+        XCTAssertEqual(app.state, .runningForeground)
+        remote.press(.menu)
+        expectBrowsing()
+        expectFocus(launcher)
+        remote.press(.select)
+        expectFocus(expand)
+
         remote.press(.right)
         expectFocus(toggle)
         XCTAssertEqual(toggle.label, "Play")

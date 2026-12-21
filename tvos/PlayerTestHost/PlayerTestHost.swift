@@ -32,6 +32,7 @@ private struct PlayerTestSurface: View {
     @State private var featured = 0
     @State private var closed = false
     @State private var showInfo = false
+    @State private var hudVisible = true
     private let title = "Along the Northern Coast: A Winter Journey Through the Islands and Fishing Villages of the North Atlantic"
     @State private var playing = false
     @State private var positionMs: Int64 = 935_000
@@ -103,7 +104,18 @@ private struct PlayerTestSurface: View {
             playing: playing, buffering: false, positionMs: positionMs, durationMs: durationMs,
             obscured: false, onToggle: toggle, onClose: close
         ) {
-            if !presentation.minimized { transportBar }
+            if !presentation.minimized {
+                ZStack {
+                    if hudVisible { transportBar } else { Color.clear.focusable() }
+                }
+                .onExitCommand {
+                    presentation.handleExit(
+                        info: showInfo ? { showInfo = false } : nil,
+                        hud: hudVisible ? { hudVisible = false } : nil
+                    )
+                }
+                .onAppear { hudVisible = true }
+            }
         }
     }
 
@@ -136,7 +148,6 @@ private struct PlayerTestSurface: View {
         } message: {
             Text(TvClockLogic.formatClock(durationMs))
         }
-        .onExitCommand { presentation.minimize() }
     }
 
     private func close() {

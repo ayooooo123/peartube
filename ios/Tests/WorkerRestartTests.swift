@@ -66,6 +66,21 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    func testSourceAddedAfterTheWorkerClosedReachesTheNewWorker() async throws {
+        let model = try await runningModel()
+        let storage = try XCTUnwrap(model.storage)
+        let saved = storage.load("settings.json", fallback: Settings())
+        defer { try? storage.save(saved, name: "settings.json") }
+        await closeTransport(of: model)
+
+        await model.addSource(SourceSpec(key: String(repeating: "b", count: 64)))
+        await model.refresh()
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertEqual(model.status["sourcesAdded"] as? Int, 1, "The new worker must get the call")
+        XCTAssertNil(model.error)
+    }
+
     func testReturnToActiveRestartsAWorkerThatClosedInTheBackground() async throws {
         let model = try await runningModel()
         model.onboardingCompleted = true
@@ -318,11 +333,13 @@ private enum FakeWorker {
     }
     let suspends = 0
     let resumes = 0
+    let sourcesAdded = 0
     Bare.on('suspend', () => suspends++)
     Bare.on('resume', () => resumes++)
     const results = {
       search: () => [],
-      status: () => ({ suspends, resumes })
+      addSource: () => { sourcesAdded++; return {} },
+      status: () => ({ suspends, resumes, sourcesAdded })
     }
     const onrequest = framer((frame) => {
       let at = 0

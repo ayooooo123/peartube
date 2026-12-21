@@ -348,9 +348,9 @@ class VideoPageTest {
         assertEquals("The portrait picture must start below the camera hole, got $picture", top.toFloat(), picture.top, 1f)
         assertTrue(abs(picture.height - picture.width * 9 / 16) <= 1f)
         // The controls take the picture's top, not a second hole's worth of room below it.
-        val down = icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot
-        assertTrue(down.top - picture.top < top)
+        assertTrue(icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot.top - picture.top < top)
         // Each row of controls keeps its own band: the top icons, the play row and the time row never overlap.
+        val down = icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot
         val play = icon("Play").fetchSemanticsNode().boundsInRoot
         val full = icon("Full screen").fetchSemanticsNode().boundsInRoot
         assertTrue("The controls must not crowd each other, got $down, $play, $full", down.bottom <= play.top && play.bottom <= full.top)

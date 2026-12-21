@@ -348,6 +348,8 @@ interface VideoControlBridge {
     fun seekBy(deltaMs: Long)
     fun seekTo(positionMs: Long)
     fun stop()
+    /** Next or auto-advance leaves this video. Its screen can stay until the app returns: save where it is now. */
+    fun saveProgressBeforeNext() {}
     fun enterBackgroundAudio() {}
     fun exitBackgroundAudio() {}
 }
@@ -3315,6 +3317,7 @@ class AppModel(private val app: Application) {
 
     fun playNextInVideoQueue(preserveMode: Boolean = false): Boolean {
         val nextState = VideoQueueLogic.advance(_videoQueue.value) ?: return false
+        videoControlBridge?.saveProgressBeforeNext()
         _videoQueue.value = nextState
         val startPos = if (nextState.shuffleMode) 0L else null
         playVideoQueueItemAt(nextState.currentIndex, startPositionMs = startPos, preserveMode = preserveMode)

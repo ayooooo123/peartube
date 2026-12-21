@@ -248,8 +248,8 @@ fun VideoSessionHost(
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
-    // Stop records the position that the player stopped at; closing the screen must not write its older copy over it.
-    var stopRecordedProgress by remember { mutableStateOf(false) }
+    // Stop and Next while away save where the player is; closing the screen must not write its older copy over it.
+    var liveProgressSaved by remember { mutableStateOf(false) }
     // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
@@ -345,7 +345,7 @@ fun VideoSessionHost(
                 durationMs = 0L,
                 buffering = false,
             )
-            if (!stopRecordedProgress) {
+            if (!liveProgressSaved) {
                 val finalPos = if (resumeController.shouldPreserveResumeProgress) {
                     maxOf(resumePosition, lastGoodPositionMs)
                 } else {
@@ -506,7 +506,8 @@ fun VideoSessionHost(
                         runCatching { NativePlayer.seek(h, clamped) }
                     }
 
-                    override fun stop() {
+                    // Saves where the player is now.
+                    private fun saveLiveProgress() {
                         val fresh = live()
                         val st = fresh ?: state
                         val finalPos = if (resumeController.shouldPreserveResumeProgress) {
@@ -520,7 +521,18 @@ fun VideoSessionHost(
                         val atStart = finalPos == 0L && lastGoodPositionMs > 0L &&
                             fresh != null && (fresh.durationMs ?: 0L) > 0L && fresh.error == null
                         model.recordWatchProgress(liveEntry, finalPos, st.durationMs, forceSync = true, atStart = atStart)
-                        if (finalPos > 0L || atStart) stopRecordedProgress = true
+                        if (finalPos > 0L || atStart) liveProgressSaved = true
+                    }
+
+                    override fun saveProgressBeforeNext() {
+                        // In the foreground the next recomposition closes this screen, which saves its position then.
+                        // While the app is away, this screen and its old state stay until the app returns.
+                        if (handle != h || lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+                        saveLiveProgress()
+                    }
+
+                    override fun stop() {
+                        saveLiveProgress()
                         // The screen closes its player only at the next recomposition, which waits until the app
                         // returns: suspend the player now so the video stops at once. ON_START then has nothing to do.
                         if (lifecycleSuspendedHandle == h) {

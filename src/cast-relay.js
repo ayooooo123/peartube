@@ -79,8 +79,8 @@ function proxyRequest(req, res, target) {
 }
 
 export function createCastStreamRelay() {
-  // The one listener, as a promise: exposes and a close that come while it opens share it.
-  let listening = null
+  let server = null
+  let port = 0
   let active = null
 
   function handleRequest(req, res) {
@@ -96,7 +96,8 @@ export function createCastStreamRelay() {
     proxyRequest(req, res, active.target)
   }
 
-  async function listen() {
+  async function ensureListening() {
+    if (server && port > 0) return port
     const srv = createServer(handleRequest)
     await new Promise((resolve, reject) => {
       srv.once('error', reject)
@@ -105,17 +106,9 @@ export function createCastStreamRelay() {
         resolve()
       })
     })
-    return srv
-  }
-
-  function ensureListening() {
-    if (listening) return listening
-    const opening = listen()
-    listening = opening
-    opening.catch(() => {
-      if (listening === opening) listening = null
-    })
-    return opening
+    server = srv
+    port = srv.address()?.port || 0
+    return port
   }
 
   return {
@@ -127,11 +120,11 @@ export function createCastStreamRelay() {
       if (!host || isLoopbackHost(host)) {
         throw new Error('Connect to the same Wi-Fi/LAN as your TV to cast external streams.')
       }
-      const { port } = (await ensureListening()).address()
+      const listeningPort = await ensureListening()
       checkIntent?.()
       const token = b4a.toString(hypercoreCrypto.randomBytes(16), 'hex')
       active = { token, target: new URL(targetUrl) }
-      return `http://${host}:${port}/cast-relay/${token}`
+      return `http://${host}:${listeningPort}/cast-relay/${token}`
     },
     // Stop can outlive this stream. Its cleanup must not revoke a replacement.
     captureRelease() {
@@ -149,9 +142,9 @@ export function createCastStreamRelay() {
     },
     async close() {
       active = null
-      const opening = listening
-      listening = null
-      const srv = await opening?.catch(() => null)
+      const srv = server
+      server = null
+      port = 0
       if (!srv) return
       await new Promise((resolve) => {
         try {

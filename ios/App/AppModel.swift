@@ -4481,8 +4481,9 @@ final class AppModel: ObservableObject {
     }
     func addSource(_ spec: SourceSpec) async {
         do {
-            guard let worker else { return }
             if !running { await start() }
+            // A failed start has already shown its error.
+            guard running, let worker else { return }
             _ = try await worker.request("addSource", spec.json)
             settings.add(spec); settings.configured = true
             markOnboardingCompleted()

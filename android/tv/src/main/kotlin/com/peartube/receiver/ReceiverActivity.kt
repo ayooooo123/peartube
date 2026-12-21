@@ -18,7 +18,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,7 +35,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -102,6 +100,7 @@ import com.peartube.app.player.PlayerState
 import com.peartube.app.player.Track
 import com.peartube.app.plural
 import com.peartube.player.tv.MiniPlayer
+import com.peartube.player.tv.TvPlaybackHUD
 import com.peartube.player.tv.TvPlayer
 import com.peartube.player.tv.TvTransport
 import com.peartube.shared.clock
@@ -358,7 +357,7 @@ private fun playerStateJson(
 }
 
 @Composable
-private fun TvHudButton(
+internal fun TvHudButton(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -406,7 +405,7 @@ private fun TvHudButton(
 }
 
 @Composable
-private fun TvSeekBar(
+internal fun TvSeekBar(
     positionMs: Long,
     durationMs: Long?,
     chapters: List<Chapter> = emptyList(),
@@ -422,13 +421,11 @@ private fun TvSeekBar(
 ) {
     var focused by remember { mutableStateOf(false) }
     var barWidthPx by remember { mutableIntStateOf(1) }
-    val clockState = LocalTvClock.current
     val dur = (durationMs ?: 0L).coerceAtLeast(0L)
     val snaps = chapters.size >= 2 && dur > 0L
     val frac = if (dur > 0L) (positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
     val pendingFrac = pendingMs?.let { if (dur > 0L) (it.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else null }
     val remainingMs = if (dur > 0L) (dur - positionMs).coerceAtLeast(0L) else 0L
-    val endsAt = clockState.endsAtText(remainingMs.takeIf { it > 0L })
     val activeChapter = remember(chapters, positionMs) {
         chapters.lastOrNull { it.startMs <= positionMs }?.title?.takeIf { it.isNotBlank() }
     }
@@ -589,9 +586,6 @@ private fun TvSeekBar(
                 if (remainingMs > 0L) {
                     append("  ·  -${clock(remainingMs)}")
                 }
-                if (endsAt != null) {
-                    append("  ·  $endsAt")
-                }
                 if (activeChapter != null) {
                     append("  ·  $activeChapter")
                 }
@@ -667,6 +661,20 @@ internal fun TvPlayer.Browse(
     }
 }
 
+internal fun TvClockState.playbackEnd(state: PlayerState): String? =
+    endsAtText(state.durationMs?.minus(state.positionMs))
+
+internal fun PlayerState.canEnterCorner(countdown: Boolean, recovering: Boolean): Boolean =
+    error == null && !ended && !countdown && !recovering
+
+// Home is not a buffering stall. After waiting, let the loop check its player handle again.
+internal inline fun BufferingStallTracker.canSamplePlayback(active: Boolean, awaitActive: () -> Unit): Boolean {
+    if (active) return true
+    reset()
+    awaitActive()
+    return false
+}
+
 @Composable
 private fun TvAppRoot(
     activity: Activity,
@@ -715,7 +723,7 @@ private fun TvAppRoot(
     val skipPillFocus = remember { FocusRequester() }
 
     val presentation = TvPlayer.start(loadedPlayback?.sessionId ?: 0L)
-    val canMinimize = state.error == null && !state.ended && upNextCountdown == null && !playbackRecovery.active
+    val canMinimize = state.canEnterCorner(countdown = upNextCountdown != null, recovering = playbackRecovery.active)
     val minimized = presentation.minimized && canMinimize
     val latestHolder = remember { object { var snap: PlayerState? = null; var reportedTracksSig: String = "" } }
     val activeControllerHolder = remember { object { var controller: TvRemoteVideoController? = null } }
@@ -1292,12 +1300,7 @@ private fun TvAppRoot(
             curPlay.external?.isDiscoverVideo != true &&
             curPlay.external?.hasSearchTarget == true
         while (handle == h) {
-            if (!worker.isActive) {
-                // Home is not a buffering stall. Recheck the handle before touching the player again.
-                stallTracker.reset()
-                worker.awaitActive()
-                continue
-            }
+            if (!stallTracker.canSamplePlayback(worker.isActive) { worker.awaitActive() }) continue
             // Read presentation inside the session loop: moving the surface must not restart its timers.
             val inCorner = presentation.minimized
             val uiOpen = !inCorner && (hudVisible || overlaySheet != null)
@@ -1509,6 +1512,15 @@ private fun TvAppRoot(
 
     fun handleMediaKey(event: KeyEvent): Boolean {
         if (handle == 0L || currentPlay?.sessionId != model.activePlayback.value?.sessionId) return false
+        val handled = presentation.handleMediaButton(
+            event = event,
+            onInteraction = ::touchHud,
+            onPlay = ::playActiveStream,
+            onPause = ::pauseActiveStream,
+            onToggle = ::toggleActiveStreamPlayPause,
+            onStop = ::stopPlayback,
+        )
+        if (handled) return true
         when (event.keyCode) {
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
                 if (currentPlay?.kind == TvPlaybackKind.Cast || !model.videoQueue.value.hasNext) return false
@@ -1516,16 +1528,6 @@ private fun TvAppRoot(
                     if (!minimized) touchHud()
                     upNextCountdown = null
                     model.playNextInVideoQueue()
-                }
-            }
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                if (event.repeatCount == 0) {
-                    if (!minimized) touchHud()
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_MEDIA_PLAY -> playActiveStream()
-                        KeyEvent.KEYCODE_MEDIA_PAUSE -> pauseActiveStream()
-                        else -> toggleActiveStreamPlayPause()
-                    }
                 }
             }
             KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
@@ -1542,7 +1544,6 @@ private fun TvAppRoot(
                     }
                 }
             }
-            KeyEvent.KEYCODE_MEDIA_STOP -> stopPlayback()
             KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK -> {
                 if (minimized && (browserObscured || model.navState.value.overlay != TvOverlay.None)) return false
                 if (event.repeatCount == 0) {
@@ -1612,15 +1613,16 @@ private fun TvAppRoot(
         return
     }
 
-    fun minimizePlayback() {
-        if (!canMinimize || handle == 0L) return
-        clearQuickSeekUi()
-        scrubPendingMs = null
-        skipPillPrimaryFocused = false
-        skipPillDismissFocused = false
-        // Restore the transport on expansion without touching playback or committing a seek.
-        hudVisible = true
-        presentation.minimize()
+    fun leaveFullscreen() {
+        if (handle == 0L) return
+        presentation.leaveFullscreen(canMinimize, ::stopPlayback) {
+            clearQuickSeekUi()
+            scrubPendingMs = null
+            skipPillPrimaryFocused = false
+            skipPillDismissFocused = false
+            // Restore the transport on expansion without touching playback or committing a seek.
+            hudVisible = true
+        }
     }
 
     fun triggerSkipPrompt(prompt: SkipPrompt) {
@@ -1728,7 +1730,7 @@ private fun TvAppRoot(
                 hudVisible = false
                 runCatching { stageFocus.requestFocus() }
             }
-            TvStateLogic.PlayerBack.Stop -> if (canMinimize) minimizePlayback() else stopPlayback()
+            TvStateLogic.PlayerBack.Stop -> leaveFullscreen()
         }
     }
     BackHandler(onBack = ::handlePlayerBack)
@@ -1997,79 +1999,29 @@ private fun TvAppRoot(
             }
         }
         if (showHud) {
-            Column(
-                Modifier.fillMaxSize().background(TvPlayerScrim).padding(horizontal = 32.dp, vertical = 24.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            currentPlay?.title ?: "PearTube",
-                            color = TvWhite,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val resSpec = if (state.videoWidth != null && state.videoHeight != null) {
-                            "${state.videoWidth}×${state.videoHeight}"
-                        } else null
-                        val subLine = listOfNotNull(
-                            resSpec,
-                            state.videoDynamicRange?.takeIf { it != "SDR" },
-                            state.audioOutput,
-                            state.videoDecoder?.let(::prettyCodec),
-                            info?.p2pPeers?.takeIf { it > 0 }?.let { "$it peers" },
-                        ).joinToString(" · ")
-                        if (subLine.isNotEmpty()) {
-                            Text(subLine, color = TvDim, fontSize = 13.sp, maxLines = 1)
-                        }
-                    }
-                    val hudClock = LocalTvClock.current
-                    val hudRemainingMs = state.durationMs?.takeIf { it > 0L }?.let { (it - state.positionMs).coerceAtLeast(0L) }
-                    val hudEndsAt = hudClock.endsAtText(hudRemainingMs?.takeIf { it > 0L })
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(start = 12.dp),
-                    ) {
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                text = hudClock.wallClockText,
-                                color = TvWhite,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (hudEndsAt != null) {
-                                Text(
-                                    text = hudEndsAt,
-                                    color = TvDim,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-                        }
-                        Text(
-                            badgeTxt,
-                            color = TvWhite.copy(alpha = 0.88f),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(99.dp))
-                                .background(TvSurface.copy(alpha = 0.72f))
-                                .padding(horizontal = 12.dp, vertical = 5.dp),
-                        )
-                    }
-                }
-
-                Column(
-                    Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+            val clock = LocalTvClock.current
+            val subtitle = remember(state.videoWidth, state.videoHeight, state.videoDynamicRange,
+                state.audioOutput, state.videoDecoder, info?.p2pPeers) {
+                listOfNotNull(
+                    if (state.videoWidth != null && state.videoHeight != null) "${state.videoWidth}×${state.videoHeight}" else null,
+                    state.videoDynamicRange?.takeIf { it != "SDR" },
+                    state.audioOutput,
+                    state.videoDecoder?.let(::prettyCodec),
+                    info?.p2pPeers?.takeIf { it > 0 }?.let { "$it peers" },
+                ).joinToString(" · ")
+            }
+            TvPlaybackHUD(
+                title = currentPlay?.title ?: "PearTube",
+                subtitle = subtitle,
+                wallClock = clock.wallClockText,
+                endsAt = clock.playbackEnd(state),
+                badge = badgeTxt,
+                scrim = TvPlayerScrim,
+                onChapters = if (normalizedChapters.size >= 2) ({
+                    touchHud()
+                    overlaySheet = TvOverlaySheet.Chapters
+                }) else null,
+                timeline = {
                     TvSeekBar(
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
@@ -2083,182 +2035,139 @@ private fun TvAppRoot(
                         },
                         onInteraction = ::touchHud,
                     )
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .onPreviewKeyEvent { ev ->
-                                // Down from the bottom row opens the chapter rail; nothing else sits below it.
-                                if (normalizedChapters.size >= 2 && ev.type == KeyEventType.KeyDown &&
-                                    ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN
-                                ) {
-                                    touchHud()
-                                    overlaySheet = TvOverlaySheet.Chapters
-                                    true
-                                } else {
-                                    false
-                                }
+                },
+                transport = {
+                    TvTransport(
+                        playing = state.playing,
+                        onToggle = ::toggleActiveStreamPlayPause,
+                        onSkip = { delta -> issueUserSeek(state.positionMs + delta) },
+                        onMinimize = ::leaveFullscreen,
+                        onStop = ::stopPlayback,
+                        onNext = if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) ({
+                            upNextCountdown = null
+                            model.playNextInVideoQueue()
+                        }) else null,
+                        canMinimize = canMinimize,
+                        playModifier = Modifier.focusRequester(playBtnFocus),
+                        onInteraction = ::touchHud,
+                    )
+                },
+                options = {
+                    if (currentPlay?.kind != TvPlaybackKind.Cast && (videoQueue.items.size > 1 || videoQueue.hasNext)) {
+                        val upNextLabel = buildString {
+                            if (videoQueue.shuffleMode) append("Shuffle · ")
+                            append("Up Next (${videoQueue.remainingCount})")
+                        }
+                        TvHudButton(
+                            label = upNextLabel,
+                            onInteraction = ::touchHud,
+                            onClick = {
+                                overlaySheet = if (overlaySheet == TvOverlaySheet.UpNext) null else TvOverlaySheet.UpNext
                             },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        // Left hero transport controls (Apple TV+ / Infuse layout)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            if (canMinimize) {
-                                TvTransport(
-                                    playing = state.playing,
-                                    onToggle = ::toggleActiveStreamPlayPause,
-                                    onSkip = { delta -> issueUserSeek(state.positionMs + delta) },
-                                    onMinimize = ::minimizePlayback,
-                                    playModifier = Modifier.focusRequester(playBtnFocus),
-                                    onInteraction = ::touchHud,
-                                )
-                            }
-                            TvHudButton(
-                                label = "Stop",
-                                accent = TvDanger,
-                                modifier = if (canMinimize) Modifier else Modifier.focusRequester(playBtnFocus),
-                                onInteraction = ::touchHud,
-                                onClick = ::stopPlayback,
-                            )
-                            if (currentPlay?.kind != TvPlaybackKind.Cast && videoQueue.hasNext) {
-                                TvHudButton(
-                                    label = "Next",
-                                    accent = TvAccent,
-                                    onInteraction = ::touchHud,
-                                    onClick = {
-                                        upNextCountdown = null
-                                        model.playNextInVideoQueue()
-                                    },
-                                )
-                            }
-                        }
-
-                        // Right secondary utility controls
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                        if (currentPlay?.kind != TvPlaybackKind.Cast && (videoQueue.items.size > 1 || videoQueue.hasNext)) {
-                            val upNextLabel = buildString {
-                                if (videoQueue.shuffleMode) append("Shuffle · ")
-                                append("Up Next (${videoQueue.remainingCount})")
-                            }
-                            TvHudButton(
-                                label = upNextLabel,
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = if (overlaySheet == TvOverlaySheet.UpNext) null else TvOverlaySheet.UpNext
-                                },
-                            )
-                        }
-                        val ext = currentExternal
-                        val isGuestMode = model.firstRunState.collectAsState().value.accountMode.isGuestLike
-                        if (!isGuestMode && ext != null && ext.canSaveToPearTube) {
-                            val isLocalTorrent = ext.provider.equals("bittorrent", ignoreCase = true)
-                            if (ext.homeRelayConfigured && !isLocalTorrent) {
-                                TvHudButton(
-                                    label = when {
-                                        externalSaveBusy -> "Saving…"
-                                        ext.saved && ext.savedTarget == "relay" -> "Saved to Relay"
-                                        else -> "Save to Home Relay"
-                                    },
-                                    accent = TvAccent,
-                                    busy = externalSaveBusy,
-                                    onInteraction = ::touchHud,
-                                    onClick = { model.saveActiveExternalStream(target = "relay") },
-                                )
-                            }
+                        )
+                    }
+                    val ext = currentExternal
+                    val isGuestMode = model.firstRunState.collectAsState().value.accountMode.isGuestLike
+                    if (!isGuestMode && ext != null && ext.canSaveToPearTube) {
+                        val isLocalTorrent = ext.provider.equals("bittorrent", ignoreCase = true)
+                        if (ext.homeRelayConfigured && !isLocalTorrent) {
                             TvHudButton(
                                 label = when {
                                     externalSaveBusy -> "Saving…"
-                                    ext.saved && ext.savedTarget != "relay" -> "Saved to PearTube"
-                                    else -> "Save to PearTube"
+                                    ext.saved && ext.savedTarget == "relay" -> "Saved to Relay"
+                                    else -> "Save to Home Relay"
                                 },
                                 accent = TvAccent,
                                 busy = externalSaveBusy,
                                 onInteraction = ::touchHud,
-                                onClick = { model.saveActiveExternalStream(target = "local") },
-                            )
-                        }
-                        if (currentPlay?.kind != TvPlaybackKind.Cast) {
-                            val curQueueItem = videoQueue.currentItem
-                            val targetId = currentExternal?.id?.takeIf { it.isNotBlank() }
-                                ?: curQueueItem?.externalId?.takeIf { it.isNotBlank() }
-                                ?: currentPlay?.entry?.id.orEmpty()
-                            val targetImdb = currentExternal?.imdbId?.takeIf { it.isNotBlank() }
-                                ?: curQueueItem?.imdbId?.takeIf { it.isNotBlank() }
-                                ?: TvRecentWatchLogic.normalizeImdbId(targetId)
-                                    .takeIf { it.length >= 7 && it.startsWith("tt") && it.drop(2).all(Char::isDigit) }
-                                    .orEmpty()
-                            val targetSeason = currentExternal?.season ?: currentPlay?.entry?.season ?: curQueueItem?.season
-                            val targetEpisode = currentExternal?.episode ?: currentPlay?.entry?.episode ?: curQueueItem?.episode
-                            val targetType = if (isEpisodePlayback || (targetSeason != null && targetEpisode != null)) {
-                                "series"
-                            } else {
-                                currentExternal?.mediaType?.ifBlank { curQueueItem?.mediaType.orEmpty() }?.ifBlank { "movie" } ?: "movie"
-                            }
-                            TvHudButton(
-                                label = "Sources / Versions",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    model.openSourcesPicker(
-                                        id = targetId,
-                                        imdbId = targetImdb,
-                                        type = targetType,
-                                        title = currentPlay?.entry?.baseTitle?.ifBlank { curQueueItem?.showTitle.orEmpty() }
-                                            ?.ifBlank { currentPlay.title }
-                                            ?: currentPlay?.title.orEmpty(),
-                                        year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull() ?: curQueueItem?.year,
-                                        season = targetSeason,
-                                        episode = targetEpisode,
-                                        replacePlaybackSessionId = currentPlay?.sessionId,
-                                        replaceQueueItem = curQueueItem,
-                                    )
-                                },
-                            )
-                        }
-                        if (normalizedChapters.isNotEmpty()) {
-                            TvHudButton(
-                                label = "Chapters (${normalizedChapters.size})",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = if (overlaySheet == TvOverlaySheet.Chapters) null else TvOverlaySheet.Chapters
-                                },
-                            )
-                        }
-                        if (audioTracks.isNotEmpty()) {
-                            TvHudButton(
-                                label = "Audio · ${shortTrackBadge(activeAudio)}",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = if (overlaySheet == TvOverlaySheet.Audio) null else TvOverlaySheet.Audio
-                                },
-                            )
-                        }
-                        if (subTracks.isNotEmpty()) {
-                            TvHudButton(
-                                label = "Subtitles · ${activeSub?.let(::shortTrackBadge) ?: "Off"}",
-                                onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = if (overlaySheet == TvOverlaySheet.Subtitles) null else TvOverlaySheet.Subtitles
-                                },
+                                onClick = { model.saveActiveExternalStream(target = "relay") },
                             )
                         }
                         TvHudButton(
-                            label = "Info",
+                            label = when {
+                                externalSaveBusy -> "Saving…"
+                                ext.saved && ext.savedTarget != "relay" -> "Saved to PearTube"
+                                else -> "Save to PearTube"
+                            },
+                            accent = TvAccent,
+                            busy = externalSaveBusy,
+                            onInteraction = ::touchHud,
+                            onClick = { model.saveActiveExternalStream(target = "local") },
+                        )
+                    }
+                    if (currentPlay?.kind != TvPlaybackKind.Cast) {
+                        val curQueueItem = videoQueue.currentItem
+                        val targetId = currentExternal?.id?.takeIf { it.isNotBlank() }
+                            ?: curQueueItem?.externalId?.takeIf { it.isNotBlank() }
+                            ?: currentPlay?.entry?.id.orEmpty()
+                        val targetImdb = currentExternal?.imdbId?.takeIf { it.isNotBlank() }
+                            ?: curQueueItem?.imdbId?.takeIf { it.isNotBlank() }
+                            ?: TvRecentWatchLogic.normalizeImdbId(targetId)
+                                .takeIf { it.length >= 7 && it.startsWith("tt") && it.drop(2).all(Char::isDigit) }
+                                .orEmpty()
+                        val targetSeason = currentExternal?.season ?: currentPlay?.entry?.season ?: curQueueItem?.season
+                        val targetEpisode = currentExternal?.episode ?: currentPlay?.entry?.episode ?: curQueueItem?.episode
+                        val targetType = if (isEpisodePlayback || (targetSeason != null && targetEpisode != null)) {
+                            "series"
+                        } else {
+                            currentExternal?.mediaType?.ifBlank { curQueueItem?.mediaType.orEmpty() }?.ifBlank { "movie" } ?: "movie"
+                        }
+                        TvHudButton(
+                            label = "Sources / Versions",
                             onInteraction = ::touchHud,
                             onClick = {
-                                overlaySheet = if (overlaySheet == TvOverlaySheet.Info) null else TvOverlaySheet.Info
+                                model.openSourcesPicker(
+                                    id = targetId,
+                                    imdbId = targetImdb,
+                                    type = targetType,
+                                    title = currentPlay?.entry?.baseTitle?.ifBlank { curQueueItem?.showTitle.orEmpty() }
+                                        ?.ifBlank { currentPlay.title }
+                                        ?: currentPlay?.title.orEmpty(),
+                                    year = currentExternal?.year ?: currentPlay?.entry?.year?.toIntOrNull() ?: curQueueItem?.year,
+                                    season = targetSeason,
+                                    episode = targetEpisode,
+                                    replacePlaybackSessionId = currentPlay?.sessionId,
+                                    replaceQueueItem = curQueueItem,
+                                )
                             },
                         )
-                        }
                     }
-                }
-            }
+                    if (normalizedChapters.isNotEmpty()) {
+                        TvHudButton(
+                            label = "Chapters (${normalizedChapters.size})",
+                            onInteraction = ::touchHud,
+                            onClick = {
+                                overlaySheet = if (overlaySheet == TvOverlaySheet.Chapters) null else TvOverlaySheet.Chapters
+                            },
+                        )
+                    }
+                    if (audioTracks.isNotEmpty()) {
+                        TvHudButton(
+                            label = "Audio · ${shortTrackBadge(activeAudio)}",
+                            onInteraction = ::touchHud,
+                            onClick = {
+                                overlaySheet = if (overlaySheet == TvOverlaySheet.Audio) null else TvOverlaySheet.Audio
+                            },
+                        )
+                    }
+                    if (subTracks.isNotEmpty()) {
+                        TvHudButton(
+                            label = "Subtitles · ${activeSub?.let(::shortTrackBadge) ?: "Off"}",
+                            onInteraction = ::touchHud,
+                            onClick = {
+                                overlaySheet = if (overlaySheet == TvOverlaySheet.Subtitles) null else TvOverlaySheet.Subtitles
+                            },
+                        )
+                    }
+                    TvHudButton(
+                        label = "Info",
+                        onInteraction = ::touchHud,
+                        onClick = {
+                            overlaySheet = if (overlaySheet == TvOverlaySheet.Info) null else TvOverlaySheet.Info
+                        },
+                    )
+                },
+            )
         }
 
         activeSkipPrompt?.let { prompt ->

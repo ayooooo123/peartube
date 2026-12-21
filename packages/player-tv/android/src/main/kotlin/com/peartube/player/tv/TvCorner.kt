@@ -174,7 +174,7 @@ fun TvPlayer.MiniPlayer(
         BackHandler(enabled = active) { dismissControls() }
         if (visible) {
             BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-                val width = (maxWidth * 0.27f).coerceAtLeast(252.dp)
+                val width = (maxWidth * 0.26f).coerceAtLeast(252.dp)
                     .coerceAtMost(maxWidth * 0.44f).coerceAtMost(maxHeight * 0.84f)
                 val showLabels = with(LocalDensity.current) { width >= 78.dp + 120.sp.toDp() }
                 Box(

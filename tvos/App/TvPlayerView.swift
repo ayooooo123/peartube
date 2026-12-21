@@ -468,26 +468,18 @@ struct TvPlayerView: View {
     }
 
     private func handleExit() {
-        if showChapterRail {
-            showChapterRail = false
-            scheduleHudAutoHide()
-        } else if showInfoSheet {
-            showInfoSheet = false
-            scheduleHudAutoHide()
-        } else if upNextCountdown != nil {
-            cancelUpNextCountdown()
-            onClose(.stop)
-        } else if scrubPendingMs != nil {
-            cancelScrub()
-        } else if quickSeekVisible {
-            cancelQuickSeek()
-        } else if let prompt = activeSkipPrompt {
-            dismissedSkipKeys.insert(prompt.key)
-        } else if hudVisible {
-            hudVisible = false
-        } else {
-            presentation.minimize()
-        }
+        presentation.handleExit(
+            chapters: showChapterRail ? { showChapterRail = false; scheduleHudAutoHide() } : nil,
+            info: showInfoSheet ? { showInfoSheet = false; scheduleHudAutoHide() } : nil,
+            cancelNextAndStop: upNextCountdown == nil ? nil : {
+                cancelUpNextCountdown()
+                onClose(.stop)
+            },
+            scrub: scrubPendingMs == nil ? nil : cancelScrub,
+            quickSeek: quickSeekVisible ? cancelQuickSeek : nil,
+            skip: activeSkipPrompt.map { prompt in { _ = dismissedSkipKeys.insert(prompt.key) } },
+            hud: hudVisible ? { hudVisible = false } : nil
+        )
     }
 
     private func triggerSkipPrompt(_ prompt: TvSkipPrompt) {

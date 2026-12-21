@@ -221,7 +221,7 @@ public struct TVPlayerStage<Overlay: View>: View {
             .font(.system(size: 24, weight: .bold))
             .foregroundStyle(selected ? panel : .white)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(selected ? Color.white : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 18))
+            .background(selected ? Color.white : Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 18))
         }
         .buttonStyle(MiniActionStyle())
         .focused($selection, equals: action)
@@ -283,7 +283,7 @@ private struct CornerPlacement {
             bottom: max(insets.bottom, size.height * 0.055), right: max(insets.right, size.width * 0.05)
         ))
         let room = max(0, safe.height - Self.rim - Self.caption - Self.gap - Self.bar)
-        let width = max(2 * Self.rim, min(size.width * 0.27, safe.width * 0.46, room * 16 / 9 + 2 * Self.rim))
+        let width = max(2 * Self.rim, min(size.width * 0.26, safe.width * 0.46, room * 16 / 9 + 2 * Self.rim))
         let height = Self.rim + (width - 2 * Self.rim) * 9 / 16 + Self.caption
         cardSize = CGSize(width: width, height: height)
     }

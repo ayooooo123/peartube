@@ -3,6 +3,11 @@ package com.peartube.receiver
 import android.app.Application
 import android.content.Context
 import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.CompletableDeferred
@@ -10,38 +15,66 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
-// An engine that answers every call; `searchGlobal` returns `late` only to a cached read, as a relay that answered
-// after the search returned would.
-private class LateHitEngine : EngineTransport {
+// An engine that answers every call; `searchGlobal` returns `late` only to a cached read for `lateFor`, as a relay
+// that answered after that search returned would. `hold` keeps a search's answer back until it completes.
+private class LateHitEngine(var apiUrl: String? = null) : EngineTransport {
     val searches = mutableListOf<JSONObject>()
     var late = JSONArray()
+    var lateFor = "harbour light"
+    var hold: CompletableDeferred<Unit>? = null
     var onCachedRead: () -> Unit = {}
     private val incoming = Channel<String>(Channel.UNLIMITED)
+    private val later = CoroutineScope(Dispatchers.Default)
 
     override suspend fun send(line: ByteArray) {
         val req = JSONObject(String(line, Charsets.UTF_8))
+        val id = req.getInt("id")
         val params = req.optJSONObject("params") ?: JSONObject()
         val result: Any = when (req.getString("method")) {
             "searchGlobal" -> {
                 searches += params
-                if (params.optBoolean("cached")) late.also { onCachedRead() } else JSONArray()
+                val gate = hold
+                when {
+                    params.optBoolean("cached") ->
+                        (if (params.optString("query") == lateFor) late else JSONArray()).also { onCachedRead() }
+                    gate != null -> {
+                        later.launch { gate.await(); reply(id, JSONArray()) }
+                        return
+                    }
+                    else -> JSONArray()
+                }
             }
             "search" -> JSONArray()
+            "status" -> JSONObject().apply { apiUrl?.let { put("apiUrl", it) } }
             else -> JSONObject()
         }
-        incoming.trySend(JSONObject().put("id", req.getInt("id")).put("result", result).toString())
+        reply(id, result)
+    }
+
+    private fun reply(id: Int, result: Any) {
+        incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
     }
 
     override suspend fun read(onLine: (String) -> Unit) {
@@ -57,15 +90,66 @@ private class LateHitEngine : EngineTransport {
     override fun resume() {}
 }
 
-private val HARBOUR = JSONArray().put(
-    JSONObject()
-        .put("key", "search/aa:0:10:0:5000")
-        .put("id", "clip:aaaaaaaaaaaa")
-        .put("title", "Harbour Light")
-        .put("size", 5000)
-        .put("relays", 1)
-        .put("magnetUrl", "peartube://watch/aa"),
-)
+// The engine's HTTP API, answering the sources picker's search with no PearTube hits; `gate` holds that answer back.
+private class PickerApi : AutoCloseable {
+    @Volatile var gate = CountDownLatch(0)
+    @Volatile var searches = 0
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    private val pool = Executors.newCachedThreadPool()
+    val url = "http://127.0.0.1:${server.localPort}"
+
+    init {
+        pool.execute {
+            while (!server.isClosed) {
+                val socket = runCatching { server.accept() }.getOrNull() ?: break
+                pool.execute { answer(socket) }
+            }
+        }
+    }
+
+    private fun answer(socket: Socket) = socket.use {
+        val input = it.getInputStream().bufferedReader(Charsets.UTF_8)
+        val path = input.readLine()?.split(' ')?.getOrNull(1).orEmpty()
+        var length = 0
+        while (true) {
+            val header = input.readLine() ?: break
+            if (header.isEmpty()) break
+            if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toInt()
+        }
+        repeat(length) { input.read() }
+        val search = path == "/v1/external/search"
+        if (search) {
+            searches++
+            gate.await(20, TimeUnit.SECONDS)
+        }
+        val body = if (!search) JSONObject() else JSONObject()
+            .put("query", "harbour light")
+            .put("peartube", JSONObject().put("library", JSONArray()).put("global", JSONArray()))
+            .put("candidates", JSONArray())
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
+        val head = "HTTP/1.1 ${if (search) "200 OK" else "404 Not Found"}\r\nContent-Type: application/json\r\n" +
+            "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        it.getOutputStream().apply { write(head.toByteArray(Charsets.US_ASCII)); write(bytes); flush() }
+    }
+
+    override fun close() {
+        server.close()
+        pool.shutdownNow()
+    }
+}
+
+private fun hit(key: String) = JSONObject()
+    .put("key", key)
+    .put("id", "clip:aaaaaaaaaaaa")
+    .put("title", "Harbour Light")
+    .put("size", 5000)
+    .put("relays", 1)
+    .put("magnetUrl", "peartube://watch/aa")
+
+private val HARBOUR = JSONArray().put(hit("search/aa:0:10:0:5000"))
+
+// One blob holding the same video twice, in two byte ranges.
+private val TWIN = JSONArray().put(hit("search/aa:0:10:0:5000")).put(hit("search/aa:10:10:5000:5000"))
 
 // A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
 private fun workerOn(ctx: Context, engine: EngineTransport): ReceiverWorker {
@@ -84,8 +168,13 @@ private fun workerOn(ctx: Context, engine: EngineTransport): ReceiverWorker {
 }
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], application = Application::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w1280dp-h720dp-land-tvdpi")
 class TvLateGlobalHitsTest {
+
+    @get:Rule
+    val rule = createEmptyComposeRule()
+
+    private val ctx get() = ApplicationProvider.getApplicationContext<Context>()
 
     private fun pump(until: () -> Boolean) {
         repeat(400) {
@@ -95,14 +184,34 @@ class TvLateGlobalHitsTest {
         }
     }
 
+    private fun settle() = repeat(20) {
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+        Thread.sleep(10)
+    }
+
     private fun searchOnScreen(engine: LateHitEngine): TvModel {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
         val model = TvModel(ctx, workerOn(ctx, engine))
         model.updateSearchQuery("harbour light")
         pump { model.globalSearch.value.let { it.query == "harbour light" && !it.busy && engine.searches.isNotEmpty() } }
         assertEquals(emptyList<String>(), model.globalSearch.value.rows.map { it.title })
         return model
     }
+
+    private fun pickerOnScreen(engine: LateHitEngine, api: PickerApi): TvModel {
+        engine.apiUrl = api.url
+        val model = TvModel(ctx, workerOn(ctx, engine))
+        // An update makes the TV read the engine's status, which names the API.
+        engine.emitUpdate()
+        pump { model.apiUrl.value != null }
+        assertEquals(api.url, model.apiUrl.value)
+        model.openSourcesPicker(query = "harbour light")
+        pump { api.searches > 0 }
+        assertEquals(1, api.searches)
+        return model
+    }
+
+    private fun pickerTitles(model: TvModel) =
+        model.externalSearchState.value.result?.peartube?.global.orEmpty().map { it.title }
 
     @Test
     fun aRelayHitThatArrivesAfterTheSearchReturnedIsShown() {
@@ -115,6 +224,26 @@ class TvLateGlobalHitsTest {
 
         assertEquals(listOf("Harbour Light"), model.globalSearch.value.rows.map { it.title })
         // The update read the engine's rows in hand: the relays were asked once, by the search itself.
+        assertEquals(1, engine.searches.count { !it.optBoolean("cached") })
+    }
+
+    @Test
+    fun aRelayHitThatArrivesWhileTheSearchIsBusyIsShownWhenItCompletes() {
+        val engine = LateHitEngine()
+        val answer = CompletableDeferred<Unit>()
+        engine.hold = answer
+        val model = TvModel(ctx, workerOn(ctx, engine))
+        model.updateSearchQuery("harbour light")
+        pump { model.globalSearch.value.busy && engine.searches.isNotEmpty() }
+
+        // One update, while the search is still waiting for its answer.
+        engine.late = HARBOUR
+        engine.emitUpdate()
+        settle()
+        answer.complete(Unit)
+        pump { model.globalSearch.value.rows.isNotEmpty() }
+
+        assertEquals(listOf("Harbour Light"), model.globalSearch.value.rows.map { it.title })
         assertEquals(1, engine.searches.count { !it.optBoolean("cached") })
     }
 
@@ -132,12 +261,83 @@ class TvLateGlobalHitsTest {
         }
         engine.emitUpdate()
         pump { reads > 0 }
-        repeat(20) {
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
-            Thread.sleep(10)
-        }
+        settle()
 
         assertEquals("", model.globalSearch.value.query)
         assertEquals(emptyList<String>(), model.globalSearch.value.rows.map { it.title })
+    }
+
+    @Test
+    fun aLateHitForTheOldWordsIsNotShownUnderNewOnes() {
+        val engine = LateHitEngine()
+        val model = searchOnScreen(engine)
+        val shown = mutableListOf<String>()
+        val watch = CoroutineScope(Dispatchers.Default)
+        watch.launch {
+            model.globalSearch.collect { gs -> synchronized(shown) { gs.rows.forEach { shown += it.title } } }
+        }
+
+        engine.late = HARBOUR
+        var reads = 0
+        // The user types more words while the engine reads the late hit; the new search waits out its debounce.
+        engine.onCachedRead = {
+            engine.onCachedRead = {}
+            reads++
+            model.updateSearchQuery("harbour lights")
+        }
+        engine.emitUpdate()
+        pump { reads > 0 }
+        pump { model.globalSearch.value.let { it.query == "harbour lights" && !it.busy } }
+        settle()
+        watch.cancel()
+
+        assertEquals("harbour lights", model.searchQuery.value)
+        assertEquals(emptyList<String>(), synchronized(shown) { shown.toList() })
+    }
+
+    @Test
+    fun aRelayHitThatArrivesWhileThePickerIsBusyIsShownWhenItCompletes() {
+        PickerApi().use { api ->
+            api.gate = CountDownLatch(1)
+            val engine = LateHitEngine()
+            val model = pickerOnScreen(engine, api)
+
+            // One update, while the providers are still searching.
+            engine.late = HARBOUR
+            engine.emitUpdate()
+            settle()
+            api.gate.countDown()
+            pump { pickerTitles(model).isNotEmpty() }
+
+            assertNull(model.externalSearchState.value.error)
+            assertEquals(listOf("Harbour Light"), pickerTitles(model))
+        }
+    }
+
+    @Test
+    fun twoCopiesOfOneVideoInABlobBothShowInThePicker() {
+        PickerApi().use { api ->
+            val engine = LateHitEngine()
+            val model = pickerOnScreen(engine, api)
+            pump { !model.externalSearchState.value.busy }
+            assertNull(model.externalSearchState.value.error)
+
+            engine.late = TWIN
+            engine.emitUpdate()
+            pump { pickerTitles(model).size == 2 }
+            assertEquals(listOf("Harbour Light", "Harbour Light"), pickerTitles(model))
+
+            val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+            try {
+                val crash = runCatching {
+                    controller.setup().get().setContent { TvSourcesPickerOverlay(model = model) }
+                    rule.waitForIdle()
+                }.exceptionOrNull()
+                assertNull("the picker list failed to show both rows: $crash", crash)
+                rule.onAllNodesWithText("Harbour Light").assertCountEquals(2)
+            } finally {
+                controller.destroy()
+            }
+        }
     }
 }

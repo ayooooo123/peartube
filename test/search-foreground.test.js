@@ -187,6 +187,27 @@ test(
   }
 )
 
+test(
+  'the search on screen stays readable past 10 s while it takes late answers; an older one does not',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, connectRelay, updates } = setup(t)
+    assert.deepEqual(await gs.searchGlobal({ query: 'older query' }), [])
+    assert.deepEqual(await gs.searchGlobal({ query: 'harbour light' }), [])
+    // 10.5 s later, still inside the search's 60 s of taking answers, a relay connects and answers.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 10_500 })
+    const queries = await connectRelay()
+    for (let i = 0; i < 100 && !updates(); i++) await sleep(20)
+    assert.deepEqual(queries, ['harbour light'])
+    const shown = await gs.searchGlobal({ query: 'harbour light', cached: true })
+    assert.deepEqual(
+      shown.map((r) => r.title),
+      ['Harbour Light']
+    )
+    assert.deepEqual(await gs.searchGlobal({ query: 'older query', cached: true }), [])
+  }
+)
+
 test('after a suspend a new relay is asked only the new search', { timeout: 20_000 }, async (t) => {
   const { gs, connectRelay } = setup(t)
   const old = gs.searchGlobal({ query: 'old harbour' })

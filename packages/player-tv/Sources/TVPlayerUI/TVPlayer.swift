@@ -40,7 +40,7 @@ public final class TVPlayer: ObservableObject {
             dismissControls()
         } else if let dismiss = chapters ?? info ?? cancelNextAndStop {
             dismiss()
-        } else if let dismiss = scrub ?? quickSeek ?? skip ?? hud {
+        } else if let dismiss = scrub ?? quickSeek ?? hud ?? skip {
             dismiss()
         } else {
             minimize()

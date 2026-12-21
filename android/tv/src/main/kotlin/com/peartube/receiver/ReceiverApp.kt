@@ -153,7 +153,7 @@ class ReceiverApp : Application() {
     private fun activate() {
         val defaultName = model.defaultTvName()
         worker.resume()
-        remoteServer.start(worker.info.value?.name?.takeIf { it.isNotBlank() } ?: defaultName)
+        remoteServer.start { worker.info.value?.name?.takeIf { it.isNotBlank() } ?: defaultName }
         refreshStorage()
         bootChecks = appScope.launch {
             // External drives may mount a few seconds after Android TV boot.

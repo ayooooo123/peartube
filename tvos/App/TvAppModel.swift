@@ -255,7 +255,10 @@ final class TvAppModel: ObservableObject {
         self.recentlyWatched = loadRecentlyWatched()
         self.furthestPositions = loadFurthestPositions()
         self.searchHistory = loadSearchHistory()
+    }
 
+    /// The app calls this once. Building a model never opens a port or browses the network.
+    func start() {
         relayDiscovery.start()
         configureCastReceiver()
         Task {
@@ -1311,7 +1314,8 @@ final class TvAppModel: ObservableObject {
         let nextIndex = idx + 1
         videoQueueIndex = nextIndex
         let next = videoQueue[nextIndex]
-        finishVideo()
+        // Keep this picture, full screen or in the corner, until the next stream is ready.
+        activeVideoController?.pause()
         if let local = next.libraryEntry {
             playLibraryEntry(local, explicitStartPositionMs: 0, preserveQueue: true)
             return
@@ -1447,6 +1451,8 @@ final class TvAppModel: ObservableObject {
                     )
                 )
             } else {
+                // Only the queue preserves itself. Its last video is over, so return to the browser.
+                if preserveQueue { finishVideo() }
                 showToast("Connect a PearTube Relay in Account or Providers to stream this title.", isError: true)
             }
         }

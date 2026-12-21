@@ -217,7 +217,10 @@ struct TvPlayerView: View {
 
     private var fullscreenOverlay: some View {
         ZStack {
+            // Focus rests here while the controls are hidden. On the container, even
+            // focusable(false) stops the remote from moving between the buttons inside it.
             Color.clear.contentShape(Rectangle())
+                .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
 
             // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
             if quickSeekVisible && !hudVisible {
@@ -398,7 +401,6 @@ struct TvPlayerView: View {
                 )
             }
         }
-        .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
         .onMoveCommand { direction in
             guard !hudVisible && !showInfoSheet && !showChapterRail && upNextCountdown == nil else { return }
             switch direction {
@@ -455,6 +457,10 @@ struct TvPlayerView: View {
         .onChange(of: focusedTarget) { _, target in
             // Leaving the seek bar cancels a pending scrub.
             if target != .scrubBar, scrubPendingMs != nil { cancelScrub() }
+        }
+        // A phone can pause while the controls are hidden. Never leave a still picture unexplained.
+        .onChange(of: controller.isPlaying) { _, playing in
+            if !playing, upNextCountdown == nil { hudVisible = true }
         }
         .onChange(of: hudVisible) { _, visible in
             if !visible, activeSkipPrompt != nil {

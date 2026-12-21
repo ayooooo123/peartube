@@ -1477,6 +1477,11 @@ private fun TvAppRoot(
         }
     }
 
+    // A phone can pause while the controls are hidden. Never leave a still picture unexplained.
+    LaunchedEffect(minimized, handle, state.playing) {
+        if (!minimized && handle != 0L && !state.playing) hudVisible = true
+    }
+
     LaunchedEffect(minimized, hudVisible, hudTouches, state.playing, state.error, overlaySheet, handle, navState.overlay, upNextCountdown != null, scrubPendingMs != null) {
         if (!minimized && handle != 0L && hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None &&
             upNextCountdown == null && scrubPendingMs == null && state.playing && state.error == null

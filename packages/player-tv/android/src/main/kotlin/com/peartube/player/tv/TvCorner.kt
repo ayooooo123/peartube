@@ -175,7 +175,7 @@ fun TvPlayer.MiniPlayer(
         BackHandler(enabled = active) { dismissControls() }
         if (visible) {
             BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
-                val width = (maxWidth * 0.25f).coerceAtLeast(240.dp)
+                val width = (maxWidth * 0.26f).coerceAtLeast(252.dp)
                     .coerceAtMost(maxWidth * 0.44f).coerceAtMost(maxHeight * 0.84f)
                 val showLabels = with(LocalDensity.current) { width >= 78.dp + 120.sp.toDp() }
                 Box(
@@ -271,15 +271,17 @@ private fun Caption(title: String, playing: Boolean, buffering: Boolean, positio
         playing -> "Playing"
         else -> "Paused"
     }
-    Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(Modifier.padding(horizontal = 9.dp, vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         BasicText(
             remember(title) { title.trim().ifEmpty { "Now playing" } },
-            style = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+            style = TextStyle(color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (buffering) {
-                CircularProgressIndicator(Modifier.size(13.dp), color = lavender, strokeWidth = 2.dp)
+                CircularProgressIndicator(
+                    Modifier.size(17.dp), color = lavender, strokeWidth = 2.5.dp, trackColor = Color(0xFF414758),
+                )
             }
             BasicText(
                 status, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,

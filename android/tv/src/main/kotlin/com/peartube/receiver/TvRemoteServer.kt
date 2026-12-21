@@ -333,6 +333,8 @@ class TvRemoteServer(
 ) {
     private val lock = Any()
     private val pool: ExecutorService = Executors.newCachedThreadPool()
+    // Binding must not block the main thread. One thread keeps call order, so the last start or stop wins.
+    private val control: ExecutorService = Executors.newSingleThreadExecutor()
     private var serverSocket: ServerSocket? = null
     private val clients = mutableSetOf<Socket>()
     private var acceptThread: Thread? = null
@@ -346,7 +348,11 @@ class TvRemoteServer(
     @Volatile var listeningPort: Int = 0
         private set
 
-    fun start(name: String, preferredDeviceId: String? = null) {
+    fun start(name: String, preferredDeviceId: String? = null) = control.execute { listen(name, preferredDeviceId) }
+
+    fun stop() = control.execute(::close)
+
+    private fun listen(name: String, preferredDeviceId: String?) {
         synchronized(lock) {
             updateIdentityLocked(name, preferredDeviceId.orEmpty())
 
@@ -397,7 +403,7 @@ class TvRemoteServer(
         }
     }
 
-    fun stop() {
+    private fun close() {
         synchronized(lock) {
             unregisterNsdLocked()
             runCatching { serverSocket?.close() }

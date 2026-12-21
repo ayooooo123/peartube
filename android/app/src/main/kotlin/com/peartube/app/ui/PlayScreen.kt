@@ -460,7 +460,9 @@ fun VideoSessionHost(
                     }
 
                     override fun togglePlayPause() {
-                        if (latestState.playing) pause() else play()
+                        // state, not latestState: these controls also run while the app is stopped, when nothing
+                        // recomposes and latestState keeps its old value. play and pause update state at once.
+                        if (state.playing) pause() else play()
                     }
 
                     override fun seekBy(deltaMs: Long) {

@@ -24,15 +24,20 @@ const BACKOFF_IDLE_MS = 5000
 export function createLazyBackoff({ maxDelay = 100, idleMs = BACKOFF_IDLE_MS } = {}) {
   let inner = null
   let lastUse = 0
+  let waiters = 0
   let idleTimer = null
   let destroyed = false
 
   function release() {
     idleTimer = null
     if (!inner) return
+    if (waiters > 0) {
+      arm(idleMs)
+      return
+    }
     const idle = Date.now() - lastUse
-    if (idle < idleMs || inner.waiting.length > 0) {
-      arm(Math.max(1, idleMs - idle))
+    if (idle < idleMs) {
+      arm(idleMs - idle)
       return
     }
     inner.destroy()
@@ -59,8 +64,13 @@ export function createLazyBackoff({ maxDelay = 100, idleMs = BACKOFF_IDLE_MS } =
     },
     async wait() {
       if (destroyed) return
-      await use().wait()
-      lastUse = Date.now()
+      waiters++
+      try {
+        await use().wait()
+      } finally {
+        waiters--
+        lastUse = Date.now()
+      }
     },
     destroy() {
       if (destroyed) return

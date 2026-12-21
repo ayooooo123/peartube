@@ -31,10 +31,10 @@ const REMOTE_ERROR = getEncoding('@peartube/remote-error')
 // A protocol's ops with their encodings, once per protocol. `maxItems` and `flags` describe the array of the value
 // that holds one (a response or an event), see `countFits`.
 const compiled = new WeakMap()
-function compile (spec) {
+function compile(spec) {
   let ops = compiled.get(spec)
   if (!ops) {
-    ops = spec.ops.map(op => ({
+    ops = spec.ops.map((op) => ({
       name: op.name,
       maxItems: op.maxItems ?? null,
       flags: op.flags === true,
@@ -50,7 +50,7 @@ function compile (spec) {
 // The count of a value's array, read before the generated decoder runs: it allocates for the declared count (up to
 // 2^20) before it reads one item, so a few bytes could make it allocate megabytes. The array is the struct's first
 // field, after its flags word if it has one. The same check runs on what this side encodes.
-function countFits (op, buf) {
+function countFits(op, buf) {
   if (op.maxItems === null) return true
   try {
     const state = { start: 0, end: buf.byteLength, buffer: buf }
@@ -62,36 +62,45 @@ function countFits (op, buf) {
 }
 
 // An error a peer answered with, or one raised here for a call: `code` is the envelope's, `message` the handler's.
-function callError (code, message) {
+function callError(code, message) {
   return Object.assign(new Error(message), { code })
 }
 
 // Every number on the wire is finite: a value holding NaN or an infinity is neither sent nor taken.
-function finite (value) {
+function finite(value) {
   if (typeof value === 'number') return Number.isFinite(value)
   if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return true
   for (const v of Object.values(value)) if (!finite(v)) return false
   return true
 }
 
-function encode (encoding, value) {
-  try { return finite(value) ? c.encode(encoding, value) : null } catch { return null }
+function encode(encoding, value) {
+  try {
+    return finite(value) ? c.encode(encoding, value) : null
+  } catch {
+    return null
+  }
 }
 
-function decode (encoding, buf) {
+function decode(encoding, buf) {
   const value = c.decode(encoding, buf)
   if (!finite(value)) throw new Error('a number that is not finite')
   return value
 }
 
-function cut (message) {
-  return Array.from(String(message ?? '').toWellFormed()).slice(0, MAX_MESSAGE).join('')
+function cut(message) {
+  return Array.from(String(message ?? '').toWellFormed())
+    .slice(0, MAX_MESSAGE)
+    .join('')
 }
 
 // One half of the channel on `conn`, not yet opened; null when this connection already has one. `label` names the
 // other side in errors ("Receiver connection closed"). `handlers` answers requests by op name, `events` takes events
 // by op name; an op without one is not served here.
-function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen = null, onClose = null }) {
+function createChannel(
+  conn,
+  { spec, label, handlers = {}, events = {}, onOpen = null, onClose = null }
+) {
   const mux = Protomux.from(conn)
   if (mux.opened({ protocol: spec.protocol })) return null
   const ops = compile(spec)
@@ -102,18 +111,23 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
   const control = {
     conn,
     channel: null,
-    get closed () { return control.channel.closed },
+    get closed() {
+      return control.channel.closed
+    },
     // Calls `name` on the other side with `value`; resolves with its answer, or rejects with an error that carries
     // the envelope's `code`.
-    call (name, value, timeoutMs = 10_000) {
+    call(name, value, timeoutMs = 10_000) {
       if (control.closed) return Promise.reject(new Error(`${label} connection closed`))
-      const op = ops.findIndex(o => o.name === name && o.request)
+      const op = ops.findIndex((o) => o.name === name && o.request)
       const buf = op === -1 ? null : encode(ops[op].request, value)
-      if (!buf) return Promise.reject(callError('ENCODE_ERROR', `${label} ${name} could not be encoded`))
-      if (seq > MAX_ID) return Promise.reject(callError('ENCODE_ERROR', `${label} channel ran out of request ids`))
+      if (!buf)
+        return Promise.reject(callError('ENCODE_ERROR', `${label} ${name} could not be encoded`))
+      if (seq > MAX_ID)
+        return Promise.reject(callError('ENCODE_ERROR', `${label} channel ran out of request ids`))
       const id = seq++
       const frame = { kind: REQUEST, op, id, value: buf }
-      if (!fits(frame)) return Promise.reject(callError('ENCODE_ERROR', `${label} ${name} is too large`))
+      if (!fits(frame))
+        return Promise.reject(callError('ENCODE_ERROR', `${label} ${name} is too large`))
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id)
@@ -127,9 +141,9 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
     // Sends event `name`. Null when nothing was sent (a closed channel, no such event, or a value that cannot be
     // encoded, holds too many items or makes the frame too large); otherwise the stream's answer, false meaning
     // "wait for 'drain' before the next send".
-    emit (name, value) {
+    emit(name, value) {
       if (control.closed) return null
-      const op = ops.findIndex(o => o.name === name && o.event)
+      const op = ops.findIndex((o) => o.name === name && o.event)
       const buf = op === -1 ? null : encode(ops[op].event, value)
       const frame = { kind: EVENT, op, id: 0, value: buf }
       if (!buf || !countFits(ops[op], buf) || !fits(frame)) return null
@@ -142,7 +156,7 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
     protocol: spec.protocol,
     id: null,
     onopen: () => onOpen?.(control),
-    onclose () {
+    onclose() {
       for (const p of pending.values()) {
         clearTimeout(p.timer)
         p.reject(new Error(`${label} connection closed`))
@@ -155,7 +169,7 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
 
   const message = control.channel.addMessage({
     encoding: RECEIVED,
-    onmessage (frame) {
+    onmessage(frame) {
       if (!frame || frame.kind > EVENT) return junk()
       if (frame.kind === REQUEST) return request(frame)
       if (frame.kind === EVENT) return event(frame)
@@ -164,49 +178,62 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
   })
 
   // An undecodable frame or value. Eight in ten seconds close this channel; the connection stays.
-  function junk () {
+  function junk() {
     const now = Date.now()
     while (bad.length && now - bad[0] > BAD_WINDOW_MS) bad.shift()
     bad.push(now)
     if (bad.length >= BAD_LIMIT) control.close()
   }
 
-  function fits (frame) {
+  function fits(frame) {
     const state = { start: 0, end: 0, buffer: null }
     FRAME.preencode(state, frame)
     return state.end <= MAX_FRAME
   }
 
-  function fail (op, id, code, text = '') {
-    message.send({ kind: ERROR, op, id, value: c.encode(REMOTE_ERROR, { code, message: cut(text) }) })
+  function fail(op, id, code, text = '') {
+    message.send({
+      kind: ERROR,
+      op,
+      id,
+      value: c.encode(REMOTE_ERROR, { code, message: cut(text) })
+    })
   }
 
-  function request ({ op, id, value }) {
+  function request({ op, id, value }) {
     if (id === 0) return junk()
     const entry = ops[op]
     const handler = entry?.request && handlers[entry.name]
     if (!handler) return fail(op, id, 'UNKNOWN_OP')
     let input
-    try { input = decode(entry.request, value) } catch {
+    try {
+      input = decode(entry.request, value)
+    } catch {
       fail(op, id, 'DECODE_ERROR') // answered before the count can close the channel
       return junk()
     }
     // Started here, in wire order: the handler runs up to its first await before the next frame is read, so an event
     // that follows a request never overtakes it. A throw and a rejection are both HANDLER_ERROR.
     let result
-    try { result = handler(input, control) } catch (err) { result = Promise.reject(err) }
-    Promise.resolve(result).then(
-      result => {
-        const out = encode(entry.response, result)
-        const frame = { kind: RESPONSE, op, id, value: out }
-        if (out && countFits(entry, out) && fits(frame)) message.send(frame)
-        else fail(op, id, 'ENCODE_ERROR')
-      },
-      err => fail(op, id, 'HANDLER_ERROR', typeof err === 'string' ? err : err?.message)
-    ).catch(() => {})
+    try {
+      result = handler(input, control)
+    } catch (err) {
+      result = Promise.reject(err)
+    }
+    Promise.resolve(result)
+      .then(
+        (result) => {
+          const out = encode(entry.response, result)
+          const frame = { kind: RESPONSE, op, id, value: out }
+          if (out && countFits(entry, out) && fits(frame)) message.send(frame)
+          else fail(op, id, 'ENCODE_ERROR')
+        },
+        (err) => fail(op, id, 'HANDLER_ERROR', typeof err === 'string' ? err : err?.message)
+      )
+      .catch(() => {})
   }
 
-  function answer ({ kind, op, id, value }) {
+  function answer({ kind, op, id, value }) {
     const p = pending.get(id)
     if (!p || p.op !== op) return
     pending.delete(id)
@@ -221,10 +248,16 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
     }
     if (kind === RESPONSE) p.resolve(decoded)
     // A peer's error carries one of the envelope's codes; any other is its handler's, so it cannot pass for a local one.
-    else p.reject(callError(CODES.has(decoded.code) ? decoded.code : 'HANDLER_ERROR', decoded.message || `${label} error`))
+    else
+      p.reject(
+        callError(
+          CODES.has(decoded.code) ? decoded.code : 'HANDLER_ERROR',
+          decoded.message || `${label} error`
+        )
+      )
   }
 
-  function event ({ op, id, value }) {
+  function event({ op, id, value }) {
     const entry = ops[op]
     const handler = entry?.event && events[entry.name]
     if (id !== 0 || !handler) return
@@ -236,7 +269,11 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
       return junk()
     }
     // Run inline, in wire order; a promise it returns may reject without a listener anywhere else.
-    try { Promise.resolve(handler(input, control)).catch(() => {}) } catch { return }
+    try {
+      Promise.resolve(handler(input, control)).catch(() => {})
+    } catch {
+      return
+    }
   }
 
   return control
@@ -244,9 +281,16 @@ function createChannel (conn, { spec, label, handlers = {}, events = {}, onOpen 
 
 // The answering half: answers every peer that opens `spec.protocol` on `conn`. Returns a function that stops
 // answering on this connection.
-export function serveChannel (conn, { spec, label, handlers, events, onOpen = null, onClose = null }) {
+export function serveChannel(
+  conn,
+  { spec, label, handlers, events, onOpen = null, onClose = null }
+) {
   let mux
-  try { mux = Protomux.from(conn) } catch { return () => {} }
+  try {
+    mux = Protomux.from(conn)
+  } catch {
+    return () => {}
+  }
   mux.pair({ protocol: spec.protocol }, () => {
     createChannel(conn, { spec, label, handlers, events, onOpen, onClose })?.channel.open()
   })
@@ -257,10 +301,14 @@ export function serveChannel (conn, { spec, label, handlers, events, onOpen = nu
 // serve the protocol (another version included) refuses the channel, which rejects with `refused`; a connection that
 // closes first rejects with "<label> connection closed", and no answer in time with `timedOut`. With `handlers`, this
 // side also answers the other side's requests on the same channel, so two peers that both serve can ask each other.
-export function openChannel (conn, { spec, label, handlers, events, onClose = null, refused, duplicate, timedOut }, timeoutMs = 10_000) {
+export function openChannel(
+  conn,
+  { spec, label, handlers, events, onClose = null, refused, duplicate, timedOut },
+  timeoutMs = 10_000
+) {
   return new Promise((resolve, reject) => {
     let opened = false
-    const refuse = message => {
+    const refuse = (message) => {
       clearTimeout(timer)
       reject(new Error(message))
     }
@@ -269,12 +317,12 @@ export function openChannel (conn, { spec, label, handlers, events, onClose = nu
       label,
       handlers,
       events,
-      onOpen () {
+      onOpen() {
         opened = true
         clearTimeout(timer)
         resolve(control)
       },
-      onClose () {
+      onClose() {
         if (opened) onClose?.(control)
         // The connection went before the channel opened: that is no refusal of the protocol, and says so as a call on
         // a closed channel does.

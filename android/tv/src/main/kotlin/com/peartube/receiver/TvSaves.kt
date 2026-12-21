@@ -25,8 +25,18 @@ sealed interface TvSave {
     /** The save request runs and has no job yet. */
     data object Requested : TvSave
 
-    /** The job [jobId] runs. Only a job list whose request started at number [after] or later can show the job. */
-    data class Running(val jobId: String, val after: Long) : TvSave
+    /**
+     * The job [jobId] runs. Only a job list whose request started at number [after] or later can show the job. A job
+     * list can leave out a job that [listsCanLeaveOut] while it runs, for [TvSaves.LEFT_OUT_LIMIT_MS] at most:
+     * [leftOutAt] is the time of the first job list that left the job out, and a list that shows the job running
+     * clears it.
+     */
+    data class Running(
+        val jobId: String,
+        val after: Long,
+        val listsCanLeaveOut: Boolean,
+        val leftOutAt: Long? = null,
+    ) : TvSave
 }
 
 /**
@@ -45,19 +55,25 @@ sealed interface TvSave {
  * item is there. That list decides the done save ([listed]), and from then on the library list alone decides, so the
  * Save button comes back when the item leaves the library.
  *
- * A job list that does not show a job that a save follows ends nothing alone: the TV asks the engine for the job
- * ([unlisted]) and applies the answer on its own ([answered]). The engine holds a job from before it answers the save
- * request until the user dismisses the job, so a job that it does not hold is done or dismissed, and its item waits
- * for a library list like a done save.
+ * The engine lists each job that it holds, from before it answers the save request until the user dismisses the job.
+ * So a job list from after the save request that leaves out the job of a save shows that the job is done or
+ * dismissed: the save ends, and its item waits for a library list like a done save. A Soulseek job is the exception:
+ * the job lists leave it out while the providers start, so its save ends only when the lists left it out for
+ * [LEFT_OUT_LIMIT_MS] ([TvSave.Running.leftOutAt]). The job can still run then, so a tap on Save of its item reads a
+ * job list first ([mayStillRun]).
  *
  * Use it from one thread only.
  */
 data class TvSaves(
     val running: Map<TvSaveItem, TvSave> = emptyMap(),
     val done: Map<TvSaveItem, Long> = emptyMap(),
-    // The done jobs of the newest job list and of the answers since: a done job holds its item once, at the first job
-    // list or answer that shows it done, and not again after a library list decided the item.
+    // The done jobs of the newest job list: a done job holds its item once, at the first job list that shows it done,
+    // and not again after a library list decided the item.
     val doneJobs: Set<String> = emptySet(),
+    // The items whose Soulseek save ended because the job lists left out its job for LEFT_OUT_LIMIT_MS. The job can
+    // still run, as when the providers take longer to start: a tap on Save of such an item reads a job list before it
+    // sends a save request, and the save follows a job of the item that the list shows running.
+    val mayStillRun: Set<TvSaveItem> = emptySet(),
 ) {
     /** True while the TV follows a save: a save runs, or a done save waits for a library list. */
     val follows: Boolean get() = running.isNotEmpty() || done.isNotEmpty()
@@ -87,39 +103,33 @@ data class TvSaves(
         val rest = if (current != null && current.jobId != job.jobId) running else running - item
         return when {
             job.isActive && current?.jobId == job.jobId -> this
-            job.isActive -> copy(running = running + (item to TvSave.Running(job.jobId, nextList)))
+            job.isActive -> copy(
+                running = running + (item to TvSave.Running(job.jobId, nextList, job.listsCanLeaveOut)),
+                mayStillRun = mayStillRun - item,
+            )
             job.isDone -> copy(running = rest, done = done + (item to mark), doneJobs = doneJobs + job.jobId)
             else -> copy(running = rest)
         }
     }
 
     /**
-     * The jobs that saves follow and that [list], the job list of request number [snapshot], does not show. The caller
-     * asks the engine for them, at the pace that [JobLookups] sets, and gives each answer to [answered] unless a newer
-     * job list made it stale.
-     */
-    fun unlisted(list: List<AcquireJob>, snapshot: Long): List<String> {
-        if (running.isEmpty()) return emptyList()
-        val listed = list.mapTo(HashSet()) { it.jobId }
-        return running.values.filterIsInstance<TvSave.Running>()
-            .filter { snapshot >= it.after && it.jobId !in listed }
-            .map { it.jobId }
-    }
-
-    /**
      * Applies [list], the job list of request number [snapshot]. The caller drops a list older than one that it
-     * applied. [mark] is the library mark() now. The order of the jobs in [list] changes nothing.
+     * applied, and gives only a reply that is a job list. [mark] is the library mark() now, and [now] is the time now
+     * in ms (SystemClock.elapsedRealtime()). The order of the jobs in [list] changes nothing.
      *
      * A save that runs follows its job. A job list that started before the save request returned can miss the job,
-     * and changes nothing. A job that the list does not show changes nothing: only the answer of the engine for it can
-     * end the save ([answered]). A failed or cancelled job ends the save. A done job ends the save, and its item waits
-     * for a library list. Other jobs count for the item that their acquire id and music tags name: a running job as
-     * the save of the item when no save of it runs or only its save request runs, and a done job as a done save,
-     * once: at the first job list that shows it done.
+     * and changes nothing. A failed or cancelled job ends the save. A done job ends the save, and its item waits for a
+     * library list. A job that a later list leaves out is done or dismissed: the save ends as for a done job, unless a
+     * list can leave the job out while it runs. Such a save ends only at a list from [LEFT_OUT_LIMIT_MS] or more after
+     * the first list that left the job out, and a list that shows the job running starts that wait over. Other jobs
+     * count for the item that their acquire id and music tags name: a running job as the save of the item when no
+     * save of it runs or only its save request runs, also in the list that ends its save, and a done job as a done
+     * save, once: at the first job list that shows it done.
      */
-    fun jobs(list: List<AcquireJob>, snapshot: Long, mark: Long): TvSaves {
+    fun jobs(list: List<AcquireJob>, snapshot: Long, mark: Long, now: Long): TvSaves {
         val nextRunning = LinkedHashMap(running)
         val nextDone = LinkedHashMap(done)
+        val nextMayStillRun = HashSet(mayStillRun)
         val byJob = list.associateBy { it.jobId }
         val followed = HashSet<String>()
         val doneNow = HashSet<String>()
@@ -127,13 +137,22 @@ data class TvSaves(
             if (save !is TvSave.Running) continue
             followed += save.jobId
             if (snapshot < save.after) continue
-            val job = byJob[save.jobId] ?: continue
+            val job = byJob[save.jobId]
             when {
-                job.isDone -> {
+                job == null && save.listsCanLeaveOut -> when {
+                    save.leftOutAt == null -> nextRunning[item] = save.copy(leftOutAt = now)
+                    now - save.leftOutAt >= LEFT_OUT_LIMIT_MS -> {
+                        nextRunning.remove(item)
+                        nextDone[item] = mark
+                        nextMayStillRun += item
+                    }
+                }
+                job == null || job.isDone -> {
                     nextRunning.remove(item)
                     nextDone[item] = mark
                 }
                 !job.isActive -> nextRunning.remove(item)
+                save.leftOutAt != null -> nextRunning[item] = save.copy(leftOutAt = null)
             }
         }
         for (job in list) {
@@ -146,34 +165,14 @@ data class TvSaves(
                 // A job list can show the job of a save request that still runs: the save follows that job, so it
                 // goes on when the request fails.
                 job.isActive -> if (nextRunning[item].let { it == null || it == TvSave.Requested }) {
-                    nextRunning[item] = TvSave.Running(job.jobId, snapshot)
+                    nextRunning[item] = TvSave.Running(job.jobId, snapshot, job.listsCanLeaveOut)
+                    nextMayStillRun -= item
                 }
                 job.isDone && job.jobId !in doneJobs -> nextDone[item] = mark
             }
         }
-        val result = TvSaves(nextRunning, nextDone, doneNow)
+        val result = TvSaves(nextRunning, nextDone, doneNow, nextMayStillRun)
         return if (result == this) this else result
-    }
-
-    /**
-     * Applies the answer of the engine for job [jobId] of [unlisted]: [job], or null when the engine holds no such
-     * job. [mark] is the library mark() now. The caller drops an answer that a newer job list made stale. When no save
-     * follows [jobId] any more, the answer changes nothing. A running job changes nothing. A failed or cancelled job
-     * ends the save. A done job, or a job that the engine does not hold, ends the save, and its item waits for a
-     * library list.
-     */
-    fun answered(jobId: String, job: AcquireJob?, mark: Long): TvSaves {
-        val item = running.entries.firstOrNull { (it.value as? TvSave.Running)?.jobId == jobId }?.key ?: return this
-        return when {
-            // A later job list can show the done job: it holds the item only once.
-            job == null || job.isDone -> copy(
-                running = running - item,
-                done = done + (item to mark),
-                doneJobs = if (job == null) doneJobs else doneJobs + jobId,
-            )
-            job.isActive -> this
-            else -> copy(running = running - item)
-        }
     }
 
     /**
@@ -196,4 +195,20 @@ data class TvSaves(
         names.any { it in running } -> ExternalSaveState.Saving
         else -> ExternalSaveState.Unsaved
     }
+
+    companion object {
+        /**
+         * How long the job lists can leave out a running Soulseek job before its save ends. The job lists do not show
+         * whether the providers run, and Soulseek drops a job that ended when the user dismisses it, also between two
+         * reads of the TV: a job that the lists leave out this long counts as done or dismissed.
+         */
+        const val LEFT_OUT_LIMIT_MS = 60_000L
+    }
 }
+
+/**
+ * True for a Soulseek job: Soulseek keeps its jobs on disk, and the engine lists them only while the Soulseek provider
+ * runs, so a job list from while the providers start leaves out a Soulseek job that still runs. The other providers
+ * (YouTube, SoundCloud, Rumble) keep their jobs in memory only: a restart of the providers ends those jobs.
+ */
+private val AcquireJob.listsCanLeaveOut: Boolean get() = plugin.equals("soulseek", ignoreCase = true)

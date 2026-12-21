@@ -2551,7 +2551,6 @@ class TvModel(
     val saves: StateFlow<TvSaves> = _saves.asStateFlow()
     private var externalSavesPoll: Job? = null
     private val jobLists = JobListOrder()
-    private val jobLookups = JobLookups { SystemClock.elapsedRealtime() }
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -3178,33 +3177,19 @@ class TvModel(
         scope.launch { loadAcquireJobs() }
     }
 
-    private suspend fun loadAcquireJobs() {
-        val snapshot = jobLists.start()
-        loopbackApi.listJobs().onSuccess { jobs ->
-            if (!jobLists.accept(snapshot)) return@onSuccess
-            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark()))
-            _acquireJobs.value = jobs
-            // A list that does not show a job that a save follows ends nothing alone: only an answer of the engine
-            // for the job can (askForJobs). No job list waits for those answers.
-            askForJobs(_saves.value.unlisted(jobs, snapshot))
-            if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
-        }
-    }
-
     /**
-     * Asks the engine for each job of [jobIds] that [jobLookups] lets the TV ask for now, and applies each answer as
-     * it arrives: the job, or null when the engine holds no such job. Each lookup runs within the timeout of its
-     * request. [jobLookups] drops an answer when a job list showed the job, or no save followed it, while the lookup
-     * ran. A lookup that fails gives no answer, so a later read of the job list asks again when [jobLookups] lets it.
+     * Reads the job list and applies it. True when the engine answered with a job list: the saves then hold that list
+     * or a newer one.
      */
-    private fun askForJobs(jobIds: List<String>) {
-        for (jobId in jobLookups.start(jobIds)) {
-            scope.launch {
-                val answer = loopbackApi.getJob(jobId)
-                if (!jobLookups.ended(jobId)) return@launch
-                answer.onSuccess { updateSaves(_saves.value.answered(jobId, it, library.mark())) }
-            }
-        }
+    private suspend fun loadAcquireJobs(): Boolean {
+        val snapshot = jobLists.start()
+        // Strict: a list ends the saves whose job it leaves out, so a reply that is no job list must change nothing.
+        return loopbackApi.listJobs(strict = true).onSuccess { jobs ->
+            if (!jobLists.accept(snapshot)) return@onSuccess
+            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark(), SystemClock.elapsedRealtime()))
+            _acquireJobs.value = jobs
+            if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
+        }.isSuccess
     }
 
     /**
@@ -3973,10 +3958,21 @@ class TvModel(
             null
         }
         val item = TvSaveItem.of(acquireId, audioOnly)
+        // The Soulseek job of a save that ended because the job lists left the job out can still run: a job list that
+        // starts after the tap shows it, and the save then follows it with no second save.
+        val readJobsFirst = item in _saves.value.mayStillRun
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
         _saves.value = _saves.value.requested(item)
         scope.launch {
             try {
+                if (readJobsFirst) {
+                    if (!loadAcquireJobs()) {
+                        _notice.value = "Could not save \"$cleanTitle\"."
+                        return@launch
+                    }
+                    val saves = _saves.value
+                    if (saves.running[item] != TvSave.Requested || item in saves.done) return@launch
+                }
                 loopbackApi.acquire(
                     id = acquireId,
                     title = cleanTitle,

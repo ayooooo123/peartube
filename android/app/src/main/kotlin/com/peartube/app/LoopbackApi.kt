@@ -3,13 +3,13 @@ package com.peartube.app
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.formatBytes
-import com.peartube.shared.hrpcFailureStatus
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -300,20 +300,33 @@ data class AcquireJob(
             )
         }
 
-        fun listFrom(json: JSONObject): List<AcquireJob> {
+        /**
+         * The jobs of a job list reply: `jobs`, then `providerJobs`. [strict] rejects a reply that is no job list:
+         * `jobs` is missing or no array, `providerJobs` is there and no array, or an entry is no object. A caller that
+         * ends a save when the list leaves out its job needs that, so a reply that is no job list ends nothing.
+         */
+        fun listFrom(json: JSONObject, strict: Boolean = false): List<AcquireJob> {
             val out = ArrayList<AcquireJob>()
             val seen = HashSet<String>()
-            fun collect(arr: JSONArray?) {
-                if (arr == null) return
+            fun collect(name: String, required: Boolean) {
+                val arr = json.opt(name) as? JSONArray
+                if (arr == null) {
+                    if (strict && (required || !json.isNull(name))) throw JSONException("$name is no array")
+                    return
+                }
                 for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
+                    val obj = arr.optJSONObject(i)
+                    if (obj == null) {
+                        if (strict) throw JSONException("$name[$i] is no object")
+                        continue
+                    }
                     val job = from(obj)
                     val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
                     if (seen.add(key)) out.add(job)
                 }
             }
-            collect(json.optJSONArray("jobs"))
-            collect(json.optJSONArray("providerJobs"))
+            collect("jobs", required = true)
+            collect("providerJobs", required = false)
             return out
         }
     }
@@ -1856,10 +1869,10 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
-        private val HRPC_BOUNDED_METHODS = setOf("meta.search", "meta.list", "meta.segments", "jobs.get")
+        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list", "meta.segments")
 
         internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
-            hrpcMethod in HRPC_BOUNDED_METHODS
+            hrpcMethod in HRPC_BOUNDED_META_METHODS
 
         internal fun buildAcquirePayload(
             id: String,
@@ -1905,26 +1918,12 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }
     }
 
-    suspend fun listJobs(): Result<List<AcquireJob>> = requestJson(
+    /** The job list of the engine. [strict]: see [AcquireJob.listFrom]. */
+    suspend fun listJobs(strict: Boolean = false): Result<List<AcquireJob>> = requestJson(
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json -> AcquireJob.listFrom(json) }
-
-    /**
-     * The job [jobId] as the engine holds it, or null when the engine holds no such job: 404 over HTTP, and the error
-     * "Job not found" over IPC. The engine holds a job from before it answers the save request until the user dismisses
-     * the job. Any other failure, such as no answer within 10 s, does not show whether the engine holds the job.
-     */
-    suspend fun getJob(jobId: String): Result<AcquireJob?> {
-        val encoded = URLEncoder.encode(jobId, "UTF-8")
-        return requestJson(
-            method = "GET",
-            path = "/v1/jobs/$encoded",
-            readTimeoutMs = 10_000,
-        ).mapCatching { AcquireJob.from(it) }
-            .recoverCatching { error -> if ((error as? LoopbackApiException)?.statusCode == 404) null else throw error }
-    }
+    ).mapCatching { json -> AcquireJob.listFrom(json, strict) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -2681,7 +2680,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     throw e
                 } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-                    Result.failure(LoopbackApiException(msg, hrpcFailureStatus(mapped.first, e)))
+                    Result.failure(LoopbackApiException(msg))
                 }
             }
         }

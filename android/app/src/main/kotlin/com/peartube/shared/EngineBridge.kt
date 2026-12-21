@@ -14,11 +14,7 @@ import org.json.JSONTokener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * A failed engine call. When the engine sent an error ([BareRpcRemoteException]), that error is in the cause chain:
- * coroutines can copy this exception on its way up and keep the original as the cause of the copy.
- */
-class WorkerException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class WorkerException(message: String) : Exception(message)
 
 /** The engine is gone: the transport has nothing to send to. */
 class EngineClosedException(cause: Throwable? = null) : Exception(cause)
@@ -160,7 +156,7 @@ class EngineBridge(
             )
             ControlRes.decode(replyBytes).resultJson
         } catch (e: BareRpcRemoteException) {
-            throw WorkerException(e.message, e)
+            throw WorkerException(e.message)
         }
     }
 

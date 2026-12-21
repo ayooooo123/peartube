@@ -1,0 +1,166 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+public final class TVPlayer: ObservableObject {
+    @Published public private(set) var minimized = false
+    @Published public private(set) var controlsVisible = false
+    private var sessionID: UUID?
+
+    public init() {}
+
+    public func start(sessionID: UUID) {
+        guard self.sessionID != sessionID else { return }
+        self.sessionID = sessionID
+        expand()
+    }
+
+    public func minimize() {
+        guard !minimized else { return }
+        minimized = true
+    }
+
+    public func expand() {
+        guard minimized else { return }
+        dismissControls()
+        minimized = false
+    }
+
+    public func showControls() {
+        guard minimized, !controlsVisible else { return }
+        controlsVisible = true
+    }
+
+    public func dismissControls() {
+        guard controlsVisible else { return }
+        controlsVisible = false
+    }
+}
+
+private struct TVLauncherFocus: EnvironmentKey {
+    static let defaultValue: FocusState<Bool>.Binding? = nil
+}
+
+private extension EnvironmentValues {
+    var tvLauncherFocus: FocusState<Bool>.Binding? {
+        get { self[TVLauncherFocus.self] }
+        set { self[TVLauncherFocus.self] = newValue }
+    }
+}
+
+// Resolve the default among all browser destinations, not just the launcher itself.
+public struct TVPlayerBrowser: ViewModifier {
+    @ObservedObject private var presentation: TVPlayer
+    @FocusState private var launcherFocused: Bool
+    private let blocked: Bool
+
+    public init(_ presentation: TVPlayer, blocked: Bool) {
+        self.presentation = presentation
+        self.blocked = blocked
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .environmentObject(presentation)
+            .environment(\.tvLauncherFocus, $launcherFocused)
+            .disabled(blocked)
+            .allowsHitTesting(!blocked)
+            .onChange(of: presentation.minimized) { _, minimized in
+                guard minimized, !blocked else { return }
+                // Full screen has no launcher. Finish installing its button before requesting focus.
+                DispatchQueue.main.async {
+                    if presentation.minimized && !presentation.controlsVisible { launcherFocused = true }
+                }
+            }
+            .onChange(of: presentation.controlsVisible) { _, visible in
+                if !visible && !blocked && presentation.minimized { launcherFocused = true }
+            }
+    }
+}
+
+/// The current tab or a detail screen's Back button takes focus when Close removes the launcher.
+public struct TVPlayerReturnTarget: ViewModifier {
+    @EnvironmentObject private var presentation: TVPlayer
+    @Environment(\.isEnabled) private var enabled
+    @FocusState private var focused: Bool
+    private let selected: Bool
+
+    public init(selected: Bool = true) {
+        self.selected = selected
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .onChange(of: presentation.minimized) { _, minimized in
+                // On Expand the browser stays disabled; the transport owns focus instead.
+                guard !minimized, enabled, selected else { return }
+                DispatchQueue.main.async {
+                    if !presentation.minimized { focused = true }
+                }
+            }
+    }
+}
+
+public struct TVNowPlayingButton: View {
+    @EnvironmentObject private var presentation: TVPlayer
+    @Environment(\.tvLauncherFocus) private var launcherFocus
+
+    public init() {}
+
+    public var body: some View {
+        if presentation.minimized, let launcherFocus {
+            Button("Now playing") { presentation.showControls() }
+                .focused(launcherFocus)
+                .fixedSize()
+                .accessibilityIdentifier("tv.nowPlaying")
+        }
+    }
+}
+
+public struct TVTransport: View {
+    @FocusState private var playFocused: Bool
+    private let playing: Bool
+    private let onToggle: () -> Void
+    private let onSkip: (Int64) -> Void
+    private let onMinimize: () -> Void
+
+    public init(
+        playing: Bool,
+        onToggle: @escaping () -> Void,
+        onSkip: @escaping (Int64) -> Void,
+        onMinimize: @escaping () -> Void
+    ) {
+        self.playing = playing
+        self.onToggle = onToggle
+        self.onSkip = onSkip
+        self.onMinimize = onMinimize
+    }
+
+    public var body: some View {
+        HStack(spacing: 16) {
+            Button(action: onToggle) {
+                Label(playing ? "Pause" : "Play", systemImage: playing ? "pause.fill" : "play.fill")
+            }
+            .focused($playFocused)
+            .accessibilityIdentifier("tv.transport.toggle")
+
+            Button { onSkip(-10_000) } label: {
+                Label("Back 10 seconds", systemImage: "gobackward.10")
+            }
+            .accessibilityIdentifier("tv.transport.backward")
+
+            Button { onSkip(10_000) } label: {
+                Label("Forward 10 seconds", systemImage: "goforward.10")
+            }
+            .accessibilityIdentifier("tv.transport.forward")
+
+            Button(action: onMinimize) {
+                Label("Minimize", systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+            .accessibilityIdentifier("tv.transport.minimize")
+        }
+        .labelStyle(.iconOnly)
+        .onAppear { playFocused = true }
+    }
+}

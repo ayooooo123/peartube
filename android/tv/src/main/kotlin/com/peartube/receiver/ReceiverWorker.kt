@@ -29,6 +29,7 @@ import com.peartube.shared.NativeTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -40,6 +41,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -163,6 +166,7 @@ class ReceiverWorkletSession(
     private val listExternalPeerDirs: () -> List<File> = { listOf(pickPeerDir()) },
     private val onCommandWake: ((TvCommand) -> Unit)? = null,
     private val autoRead: Boolean = false,
+    private val available: StateFlow<Boolean> = MutableStateFlow(true),
 ) {
     private val castDir = File(storeDir, "cast").path
 
@@ -179,7 +183,7 @@ class ReceiverWorkletSession(
     val events: SharedFlow<ReceiverEvent> = _events.asSharedFlow()
 
     private val _commands = Channel<TvCommand>(Channel.UNLIMITED)
-    val commands: Flow<TvCommand> = _commands.receiveAsFlow()
+    val commands: Flow<TvCommand> = _commands.receiveAsFlow().filter { available.value }
 
     @Volatile var isStreaming: Boolean = false
     @Volatile var activityResumed: Boolean = false
@@ -213,6 +217,21 @@ class ReceiverWorkletSession(
 
     internal suspend fun readLoop() {
         bridge.read()
+    }
+
+    internal suspend fun awaitActive() {
+        if (!available.value) available.first { it }
+    }
+
+    /** A newly initialized transport starts awake, even if Home was pressed while it was opening. */
+    internal suspend fun followAvailability() {
+        var awake = true
+        available.collect { requested ->
+            if (requested != awake) {
+                if (requested) this.resume() else this.suspend()
+                awake = requested
+            }
+        }
     }
 
     internal fun failEngine(message: String) {
@@ -255,7 +274,7 @@ class ReceiverWorkletSession(
                 params.put("peerStorage", candidatePeer)
                 params.put("legacyExternalStorageDirs", JSONArray().put(candidatePeer))
             }
-            bridge.call("init", params)
+            callRaw("init", params)
             initSent = true
         }
     }
@@ -268,7 +287,7 @@ class ReceiverWorkletSession(
             .put("legacyExternalStorageDirs", JSONArray().put(candidate))
         try {
             initLock.withLock {
-                bridge.call("init", params)
+                callRaw("init", params)
                 initSent = true
             }
         } catch (err: CancellationException) {
@@ -296,6 +315,7 @@ class ReceiverWorkletSession(
         storageDirOverride: String? = null,
         skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = startLock.withLock {
+        awaitActive()
         val explicitStore = if (guest) null else storageDirOverride?.trim()?.takeIf { it.isNotEmpty() }
         val legacyIdentityDir = if (!guest && explicitStore == null) findLegacyReceiverIdentityDir() else null
         val chosenPeer = explicitStore ?: legacyIdentityDir?.path ?: pickPeerDir().path
@@ -662,11 +682,13 @@ class ReceiverWorkletSession(
 
     private suspend fun call(method: String, params: JSONObject = JSONObject()): Any? {
         ensureInit()
-        return bridge.call(method, params)
+        return callRaw(method, params)
     }
 
-    private suspend fun callRaw(method: String, params: JSONObject = JSONObject()): Any? =
-        bridge.call(method, params)
+    private suspend fun callRaw(method: String, params: JSONObject): Any? {
+        awaitActive()
+        return bridge.call(method, params)
+    }
 
     internal fun dispatchEvent(event: String, msg: JSONObject) {
         when (event) {
@@ -696,6 +718,7 @@ class ReceiverWorkletSession(
                 _events.tryEmit(ReceiverEvent.Cast(CastStatus.from(castObj), recInfo))
             }
             "receiverCommand" -> {
+                if (!available.value) return
                 msg.optJSONObject("command")?.let { raw ->
                     val cmd = TvCommand.from(raw)
                     if (cmd.action == "load" && !activityResumed) {
@@ -714,7 +737,12 @@ class ReceiverWorkletSession(
     }
 }
 
-class ReceiverWorker(private val appContext: Context) {
+class ReceiverWorker(
+    private val appContext: Context,
+    private val canWakeForCast: () -> Boolean = { false },
+) {
+    private val active = MutableStateFlow(false)
+    private var castWakeLock: PowerManager.WakeLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "peartube-tv-worklet") }.asCoroutineDispatcher()
     private val ready = CompletableDeferred<StowIpc?>()
@@ -728,6 +756,7 @@ class ReceiverWorker(private val appContext: Context) {
         listExternalPeerDirs = ::listExternalPeerStorageDirs,
         onCommandWake = ::wakeActivityForCast,
         autoRead = false,
+        available = active,
     )
 
     val info: StateFlow<TvReceiverInfo?> get() = session.info
@@ -758,43 +787,48 @@ class ReceiverWorker(private val appContext: Context) {
 
     fun hasExistingIdentityOnDisk(): Boolean = session.hasExistingIdentityOnDisk()
 
-    init {
-        if (native) {
-            scope.launch(lifecycle) { session.readLoop() }
-        } else {
-            scope.launch(lifecycle) {
-                try {
-                    val bundle = appContext.assets.open("worker.bundle").use { it.readBytes() }
-                    val w = Worklet(appContext)
-                    val pipe = Ipc(w)
-                    // The worker opens every node as one the host never suspends (worklet/worker.js).
-                    w.start("/worker.bundle", bundle, listOf("--receiver"))
-                    val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
-                    scope.launch { stowPipe.exited(w.wait()) }
-                    stowPipe.ready()
-                    worklet = w
-                    ready.complete(stowPipe)
-                    session.readLoop()
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    ready.complete(null)
-                    session.failEngine("Receiver engine failed to start: ${e.message ?: e}")
-                }
+    private val engine = scope.launch(lifecycle, start = CoroutineStart.LAZY) {
+        active.first { it }
+        if (!native) {
+            try {
+                val bundle = appContext.assets.open("worker.bundle").use { it.readBytes() }
+                val w = Worklet(appContext)
+                val pipe = Ipc(w)
+                // The receiver setting can change at runtime. Storage must always be suspend-safe.
+                w.start("/worker.bundle", bundle)
+                val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
+                scope.launch { stowPipe.exited(w.wait()) }
+                stowPipe.ready()
+                worklet = w
+                ready.complete(stowPipe)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                ready.complete(null)
+                session.failEngine("Receiver engine failed to start: ${e.message ?: e}")
+                return@launch
             }
         }
+        // NativeTransport creates its handle at the start of read, before its first suspension.
+        launch(start = CoroutineStart.UNDISPATCHED) { session.readLoop() }
+        session.followAvailability()
     }
 
     private fun wakeActivityForCast(cmd: TvCommand) {
         if (cmd.action != "load") return
-        runCatching {
-            @Suppress("DEPRECATION")
-            appContext.getSystemService(PowerManager::class.java)
-                ?.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "peartube:cast-wake")
-                ?.acquire(3000L)
-            appContext.startActivity(
-                Intent(appContext, ReceiverActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            )
+        scope.launch(Dispatchers.Main.immediate) {
+            if (activityResumed || !canWakeForCast()) return@launch
+            runCatching {
+                @Suppress("DEPRECATION")
+                val lock = castWakeLock ?: appContext.getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "peartube:cast-wake")
+                    ?.apply { setReferenceCounted(false) }
+                castWakeLock = lock
+                lock?.acquire(3_000L)
+                appContext.startActivity(
+                    Intent(appContext, ReceiverActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                )
+            }
         }
     }
 
@@ -992,12 +1026,18 @@ class ReceiverWorker(private val appContext: Context) {
 
     suspend fun reportState(state: JSONObject) = session.reportState(state)
 
+    internal val isActive: Boolean get() = active.value
+    internal suspend fun awaitActive() = session.awaitActive()
+
     fun suspend() {
-        scope.launch(lifecycle) { session.suspend() }
+        active.value = false
+        castWakeLock?.takeIf { it.isHeld }?.release()
+        castWakeLock = null
     }
 
     fun resume() {
-        scope.launch(lifecycle) { session.resume() }
+        active.value = true
+        engine.start()
     }
 
     internal fun asLinkingEngine(): TvLinkingEngine = session.asLinkingEngine()

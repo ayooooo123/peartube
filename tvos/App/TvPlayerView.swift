@@ -1,16 +1,21 @@
 import AVFoundation
 import SwiftUI
-import UIKit
+import TVPlayerUI
 
 /// Hardware-accelerated full-screen tvOS AVPlayer surface with YouTube TV / Apple TV+ Quick-Seek Overlay,
 /// progressive Siri Remote step acceleration, live `Ends at` HUD, and Stream & Decoder Info sheet.
 struct TvPlayerView: View {
     let session: TvPlaybackSession
     @ObservedObject var clock: TvClockTicker
-    let nextQueuedItem: TvVideoQueueItem?
+    enum Exit { case stop, end, failure }
+
+    @ObservedObject var presentation: TVPlayer
+    let obscured: Bool
+    // The queue can finish hydrating after the AVPlayer end observer is installed.
+    let nextQueuedItem: () -> TvVideoQueueItem?
     let onPlayNext: () -> Void
     let onProgress: (Int64, Int64) -> Void
-    let onClose: (Int64, Int64) -> Void
+    let onClose: (Exit) -> Void
     var onControllerAttach: (TvPlayerController?) -> Void = { _ in }
     /// Furthest position ever reached in this title; chapter watched marks read it.
     var furthestMs: Int64 = 0
@@ -76,14 +81,15 @@ struct TvPlayerView: View {
         ), !dismissedSkipKeys.contains(intro.key) {
             return intro
         }
+        let next = nextQueuedItem()
         if let credits = TvPlaybackContinuity.detectSkipCreditsOrNextPrompt(
             positionMs: posMs,
             durationMs: durMs,
             chapters: chapters,
             isEpisode: isEpisode,
             isExternalVideo: isExternalVideo,
-            hasNext: nextQueuedItem != nil,
-            nextTitle: nextQueuedItem?.displayTitle
+            hasNext: next != nil,
+            nextTitle: next?.displayTitle
         ), !dismissedSkipKeys.contains(credits.key) {
             return credits
         }
@@ -91,11 +97,53 @@ struct TvPlayerView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        TVPlayerStage(
+            presentation: presentation,
+            player: controller.player,
+            title: session.title,
+            playing: controller.isPlaying,
+            buffering: controller.isBuffering,
+            positionMs: controller.positionMs,
+            durationMs: controller.durationMs,
+            obscured: obscured,
+            onToggle: { controller.togglePlayPause() },
+            onClose: { onClose(.stop) }
+        ) {
+            if !presentation.minimized { fullscreenOverlay }
+        }
+        .onChange(of: presentation.minimized) { _, minimized in
+            if minimized {
+                focusedTarget = nil
+                hudAutoHideTask?.cancel()
+            } else if upNextCountdown == nil {
+                hudVisible = true
+                scheduleHudAutoHide()
+            }
+        }
+        .onAppear {
+            onControllerAttach(controller)
+            controller.onBack = handleExit
+            controller.open(
+                urlString: session.streamUrl,
+                startPositionMs: session.startPositionMs,
+                onPeriodicProgress: onProgress,
+                onEnded: handlePlaybackEnded,
+                onFailure: { onClose(.failure) }
+            )
+            scheduleHudAutoHide()
+        }
+        .onDisappear {
+            onControllerAttach(nil)
+            quickSeekCommitTask?.cancel()
+            hudAutoHideTask?.cancel()
+            cancelUpNextCountdown()
+            controller.stop()
+        }
+    }
 
-            TvAVPlayerLayerView(player: controller.player)
-                .ignoresSafeArea()
+    private var fullscreenOverlay: some View {
+        ZStack {
+            Color.clear.contentShape(Rectangle())
 
             // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
             if quickSeekVisible && !hudVisible {
@@ -185,25 +233,20 @@ struct TvPlayerView: View {
                         // The seek bar sits under the buttons: Down from a button lands on it, and Down on it
                         // (nothing below) opens the chapter rail; Up goes back to the buttons.
                         HStack(spacing: 16) {
-                            Button(controller.isPlaying ? "Pause" : "Play") {
-                                controller.togglePlayPause()
-                                scheduleHudAutoHide()
-                            }
-                            .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+                            TVTransport(
+                                playing: controller.isPlaying,
+                                onToggle: {
+                                    controller.togglePlayPause()
+                                    scheduleHudAutoHide()
+                                },
+                                onSkip: { deltaMs in
+                                    controller.seekBy(deltaMs: deltaMs)
+                                    scheduleHudAutoHide()
+                                },
+                                onMinimize: { presentation.minimize() }
+                            )
 
-                            Button("-10s") {
-                                controller.seekBy(deltaMs: -10_000)
-                                scheduleHudAutoHide()
-                            }
-                            .buttonStyle(TvActionPillButtonStyle(compact: true))
-
-                            Button("+10s") {
-                                controller.seekBy(deltaMs: 10_000)
-                                scheduleHudAutoHide()
-                            }
-                            .buttonStyle(TvActionPillButtonStyle(compact: true))
-
-                            if nextQueuedItem != nil {
+                            if nextQueuedItem() != nil {
                                 Button("Next") {
                                     playNextEpisodeNow()
                                 }
@@ -226,7 +269,7 @@ struct TvPlayerView: View {
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
 
                             Button("Stop") {
-                                closePlayer()
+                                onClose(.stop)
                             }
                             .buttonStyle(TvActionPillButtonStyle(compact: true))
                         }
@@ -236,6 +279,7 @@ struct TvPlayerView: View {
                     .padding(.horizontal, 80)
                     .padding(.bottom, 48)
                 }
+                .disabled(showChapterRail || showInfoSheet || upNextCountdown != nil)
                 .background(
                     LinearGradient(
                         stops: [
@@ -291,7 +335,7 @@ struct TvPlayerView: View {
             }
 
             // 5-second Up Next countdown overlay when an episode finishes
-            if let countdown = upNextCountdown, let nextItem = nextQueuedItem {
+            if let countdown = upNextCountdown, let nextItem = nextQueuedItem() {
                 VStack {
                     Spacer()
                     HStack {
@@ -314,7 +358,7 @@ struct TvPlayerView: View {
 
                                 Button("Cancel") {
                                     cancelUpNextCountdown()
-                                    closePlayer()
+                                    onClose(.stop)
                                 }
                                 .buttonStyle(TvActionPillButtonStyle(compact: true))
                                 .focused($focusedTarget, equals: .upNextCancel)
@@ -393,33 +437,11 @@ struct TvPlayerView: View {
                 scheduleHudAutoHide()
             }
         }
-        .onExitCommand {
-            if scrubPendingMs != nil {
-                cancelScrub()
-            } else if showChapterRail {
-                showChapterRail = false
-            } else if showInfoSheet {
-                showInfoSheet = false
-            } else if upNextCountdown != nil {
-                cancelUpNextCountdown()
-                closePlayer()
-            } else if quickSeekVisible {
-                quickSeekCommitTask?.cancel()
-                quickSeekVisible = false
-                quickSeekDeltaMs = 0
-                quickSeekTapCount = 0
-            } else if hudVisible {
-                hudVisible = false
-            } else if let prompt = activeSkipPrompt {
-                dismissedSkipKeys.insert(prompt.key)
-            } else {
-                closePlayer()
-            }
-        }
-        .onChange(of: activeSkipPrompt?.key) { _, newKey in
+        .onExitCommand(perform: handleExit)
+        .onChange(of: activeSkipPrompt?.key, initial: true) { _, newKey in
             if newKey != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    if activeSkipPrompt?.key == newKey {
+                    if !presentation.minimized, activeSkipPrompt?.key == newKey {
                         focusedTarget = .skipPrimary
                     }
                 }
@@ -427,7 +449,7 @@ struct TvPlayerView: View {
                 focusedTarget = nil
             }
         }
-        .onChange(of: upNextCountdown != nil) { _, active in
+        .onChange(of: upNextCountdown != nil, initial: true) { _, active in
             if active {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     if upNextCountdown != nil {
@@ -443,34 +465,34 @@ struct TvPlayerView: View {
         .onChange(of: hudVisible) { _, visible in
             if !visible, activeSkipPrompt != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    if !hudVisible, activeSkipPrompt != nil {
+                    if !presentation.minimized, !hudVisible, activeSkipPrompt != nil {
                         focusedTarget = .skipPrimary
                     }
                 }
             }
         }
-        .onAppear {
-            dismissedSkipKeys = []
-            cancelUpNextCountdown()
-            onControllerAttach(controller)
-            controller.open(
-                urlString: session.streamUrl,
-                startPositionMs: session.startPositionMs,
-                onPeriodicProgress: { pos, dur in
-                    onProgress(pos, dur)
-                },
-                onEnded: {
-                    handlePlaybackEnded()
-                }
-            )
+    }
+
+    private func handleExit() {
+        if showChapterRail {
+            showChapterRail = false
             scheduleHudAutoHide()
-        }
-        .onDisappear {
-            onControllerAttach(nil)
-            quickSeekCommitTask?.cancel()
-            hudAutoHideTask?.cancel()
+        } else if showInfoSheet {
+            showInfoSheet = false
+            scheduleHudAutoHide()
+        } else if upNextCountdown != nil {
             cancelUpNextCountdown()
-            controller.stop()
+            onClose(.stop)
+        } else if scrubPendingMs != nil {
+            cancelScrub()
+        } else if quickSeekVisible {
+            cancelQuickSeek()
+        } else if let prompt = activeSkipPrompt {
+            dismissedSkipKeys.insert(prompt.key)
+        } else if hudVisible {
+            hudVisible = false
+        } else {
+            presentation.minimize()
         }
     }
 
@@ -484,15 +506,17 @@ struct TvPlayerView: View {
     }
 
     private func handlePlaybackEnded() {
-        let dur = max(controller.durationMs, controller.positionMs)
-        if dur > 0 {
-            onProgress(dur, dur)
-        }
-        guard nextQueuedItem != nil else {
-            closePlayer()
+        guard nextQueuedItem() != nil else {
+            onClose(.end)
             return
         }
+        cancelQuickSeek()
+        scrubPendingMs = nil
+        showInfoSheet = false
+        showChapterRail = false
+        hudAutoHideTask?.cancel()
         startUpNextCountdown()
+        presentation.expand()
     }
 
     private func startUpNextCountdown() {
@@ -521,12 +545,6 @@ struct TvPlayerView: View {
         cancelUpNextCountdown()
         quickSeekCommitTask?.cancel()
         hudAutoHideTask?.cancel()
-        let pos = controller.positionMs
-        let dur = controller.durationMs
-        if pos > 0 {
-            onProgress(pos, dur)
-        }
-        controller.stop()
         onPlayNext()
     }
 
@@ -550,14 +568,17 @@ struct TvPlayerView: View {
         }
     }
 
-    private func commitQuickSeekNow() {
+    private func cancelQuickSeek() {
         quickSeekCommitTask?.cancel()
-        guard quickSeekVisible else { return }
-        let target = quickSeekTargetMs
         quickSeekVisible = false
         quickSeekDeltaMs = 0
         quickSeekTapCount = 0
-        controller.seekTo(positionMs: target)
+    }
+
+    private func commitQuickSeekNow() {
+        guard quickSeekVisible else { return }
+        cancelQuickSeek()
+        controller.seekTo(positionMs: quickSeekTargetMs)
     }
 
     private func scheduleHudAutoHide() {
@@ -719,13 +740,6 @@ struct TvPlayerView: View {
         scrubHeldPresses = 0
         scheduleHudAutoHide()
     }
-
-    private func closePlayer() {
-        let pos = controller.positionMs
-        let dur = controller.durationMs
-        controller.stop()
-        onClose(pos, dur)
-    }
 }
 
 private struct TvPlayerInfoOverlay: View {
@@ -772,20 +786,25 @@ private struct TvPlayerInfoOverlay: View {
     }
 }
 
-// MARK: - AVPlayer Controller & Layer Bridge
+// MARK: - AVPlayer Controller
 
 @MainActor
 final class TvPlayerController: ObservableObject {
     let player = AVPlayer()
     @Published var isPlaying = false
+    @Published private(set) var isBuffering = false
     @Published var positionMs: Int64 = 0
     @Published var durationMs: Int64 = 0
     @Published var resolutionText: String = ""
     @Published var codecSummary: String = ""
     @Published var chapters: [TvPlayerChapter] = []
 
+    var onBack: (() -> Void)?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var failureObserver: NSObjectProtocol?
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var playbackStatusObserver: NSKeyValueObservation?
     private var chapterTask: Task<Void, Never>?
     private var tickCount = 0
 
@@ -793,11 +812,38 @@ final class TvPlayerController: ObservableObject {
         urlString: String,
         startPositionMs: Int64,
         onPeriodicProgress: @escaping (Int64, Int64) -> Void,
-        onEnded: @escaping () -> Void = {}
+        onEnded: @escaping () -> Void,
+        onFailure: @escaping () -> Void
     ) {
-        stop()
-        guard let url = URL(string: urlString) else { return }
+        guard let url = URL(string: urlString), url.scheme != nil else {
+            onFailure()
+            return
+        }
         let item = AVPlayerItem(url: url)
+        itemStatusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard self?.player.currentItem === item, item.status == .failed else { return }
+                onFailure()
+            }
+        }
+        failureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard self?.player.currentItem === item else { return }
+                onFailure()
+            }
+        }
+        playbackStatusObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === item else { return }
+                let status = self.player.timeControlStatus
+                self.isBuffering = status == .waitingToPlayAtSpecifiedRate
+                self.isPlaying = status != .paused
+            }
+        }
         player.replaceCurrentItem(with: item)
         if startPositionMs > 0 {
             let target = CMTime(value: startPositionMs, timescale: 1000)
@@ -812,8 +858,11 @@ final class TvPlayerController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === item else { return }
                 self.isPlaying = false
+                self.isBuffering = false
+                self.positionMs = max(self.durationMs, self.positionMs)
+                self.durationMs = self.positionMs
                 onEnded()
             }
         }
@@ -856,7 +905,7 @@ final class TvPlayerController: ObservableObject {
         let interval = CMTime(value: 500, timescale: 1000)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.player.currentItem === item else { return }
                 let posSec = time.seconds.isFinite ? max(0, time.seconds) : 0
                 self.positionMs = Int64(posSec * 1000.0)
                 if let dur = self.player.currentItem?.duration, dur.seconds.isFinite && dur.seconds > 0 {
@@ -869,7 +918,6 @@ final class TvPlayerController: ObservableObject {
                         self.codecSummary = "\(text) · AVPlayer Hardware"
                     }
                 }
-                self.isPlaying = self.player.rate > 0.01
                 self.tickCount += 1
                 if self.tickCount % 16 == 0 && self.positionMs > 0 {
                     onPeriodicProgress(self.positionMs, self.durationMs)
@@ -889,13 +937,7 @@ final class TvPlayerController: ObservableObject {
     }
 
     func togglePlayPause() {
-        if player.rate > 0.01 {
-            player.pause()
-            isPlaying = false
-        } else {
-            player.play()
-            isPlaying = true
-        }
+        if isPlaying { pause() } else { play() }
     }
 
     func seekTo(positionMs target: Int64) {
@@ -910,6 +952,13 @@ final class TvPlayerController: ObservableObject {
     }
 
     func stop() {
+        onBack = nil
+        itemStatusObserver = nil
+        playbackStatusObserver = nil
+        if let obs = failureObserver {
+            NotificationCenter.default.removeObserver(obs)
+            failureObserver = nil
+        }
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -925,29 +974,7 @@ final class TvPlayerController: ObservableObject {
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
-    }
-}
-
-private struct TvAVPlayerLayerView: UIViewRepresentable {
-    let player: AVPlayer
-
-    func makeUIView(context: Context) -> PlayerContainerView {
-        let view = PlayerContainerView()
-        view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspect
-        return view
-    }
-
-    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.playerLayer.player = player
-    }
-
-    final class PlayerContainerView: UIView {
-        override static var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer {
-            // swiftlint:disable:next force_cast
-            (layer as? AVPlayerLayer) ?? AVPlayerLayer()
-        }
+        isBuffering = false
     }
 }
 

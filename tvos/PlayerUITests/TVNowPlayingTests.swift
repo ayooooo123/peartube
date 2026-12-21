@@ -1,0 +1,195 @@
+import UIKit
+import XCTest
+
+final class TVNowPlayingTests: XCTestCase {
+    @MainActor
+    func testNowPlayingRemoteJourney() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let remote = XCUIRemote.shared
+        app.launch()
+
+        var home: XCUIElement { app.buttons["nav.home"] }
+        var launcher: XCUIElement { app.buttons["tv.nowPlaying"] }
+        var expand: XCUIElement { app.buttons["tv.mini.expand"] }
+        let toggle = app.buttons["tv.mini.toggle"]
+        let close = app.buttons["tv.mini.close"]
+        let controls = [expand, toggle, close]
+        let transport = app.buttons["tv.transport.toggle"]
+        let minimize = app.buttons["tv.transport.minimize"]
+
+        func expectFocus(_ button: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(button.waitForExistence(timeout: 5), file: file, line: line)
+            XCTAssertTrue(button.wait(for: \.hasFocus, toEqual: true, timeout: 3),
+                          "Expected focus on \(button.identifier)", file: file, line: line)
+        }
+
+        // After the last UIKit surface is removed, XCUI stops reporting hasFocus on SwiftUI tabs.
+        // Match the system focus item's center against the tab's independent accessibility frame.
+        func expectTabFocus(_ tab: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+            let status = app.staticTexts["browser.featured"]
+            let focused = NSPredicate { _, _ in
+                guard let value = status.value as? String, !value.isEmpty else { return false }
+                return tab.frame.contains(NSCoder.cgPoint(for: value))
+            }
+            let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: focused, object: nil)], timeout: 5)
+            XCTAssertEqual(result, .completed, "\(tab.identifier): expected focus in \(tab.frame), got \(String(describing: status.value))", file: file, line: line)
+        }
+
+        // A focus animation can outlive a simulated remote press. Await each hop, never repeat an input.
+        func moveAlongTopBar(to button: XCUIElement) {
+            let tabs = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'nav.'"))
+            let row = tabs.allElementsBoundByIndex + [launcher]
+            guard let start = row.firstIndex(where: \.hasFocus),
+                  let end = row.firstIndex(where: { $0.identifier == button.identifier }) else {
+                XCTFail("Expected the top bar to own focus")
+                return
+            }
+            let step = start < end ? 1 : -1
+            for index in stride(from: start, to: end, by: step) {
+                remote.press(step > 0 ? .right : .left)
+                expectFocus(row[index + step])
+            }
+            XCTAssertTrue(button.hasFocus)
+        }
+
+        func expectBrowsing() {
+            XCTAssertTrue(launcher.waitForExistence(timeout: 5))
+            for button in controls { XCTAssertFalse(button.exists) }
+            XCTAssertFalse(transport.exists)
+            XCTAssertFalse(minimize.exists)
+        }
+
+        expectBrowsing()
+        XCTAssertEqual(launcher.label, "Now playing")
+        // Even if tvOS restores focus on the launcher, prove the route from Home.
+        moveAlongTopBar(to: home)
+        expectTabFocus(home)
+        moveAlongTopBar(to: launcher)
+        expectTabFocus(launcher)
+        let screen = app.frame
+        let launcherFrame = launcher.frame
+        XCTAssertFalse(launcherFrame.isEmpty)
+        XCTAssertTrue(screen.contains(launcherFrame))
+        XCTAssertLessThan(launcherFrame.maxY, screen.midY)
+
+        func attachScreen(_ name: String) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        let mini = app.descendants(matching: .any)["tv.mini"]
+        let card = app.buttons["library.2"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 5))
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        let original = mini.frame
+        XCTAssertTrue(screen.contains(original))
+        XCTAssertGreaterThan(original.midX, screen.midX)
+        XCTAssertGreaterThan(original.midY, screen.midY)
+        XCTAssertTrue(original.intersects(card.frame))
+        remote.press(.down)
+        expectFocus(card)
+        let moved = NSPredicate { _, _ in
+            let frame = mini.frame
+            return !frame.isEmpty && screen.contains(frame) && !frame.intersects(original)
+                && card.hasFocus && !frame.intersects(card.frame)
+        }
+        wait(for: [XCTNSPredicateExpectation(predicate: moved, object: nil)], timeout: 5)
+        XCTAssertTrue(original.intersects(card.frame))
+        attachScreen("tv-mini-avoids-focused-library-card")
+        XCTAssertTrue(card.hasFocus)
+        remote.press(.up)
+        expectFocus(launcher)
+        XCTAssertTrue(mini.frame.intersects(original), "Mini did not return after leaving the row")
+
+        // Use screen-relative AX frames, including the current focus enlargement.
+        func checkControls() {
+            let frames = controls.map(\.frame)
+            for (index, frame) in frames.enumerated() {
+                XCTAssertFalse(frame.isEmpty)
+                XCTAssertTrue(screen.contains(frame), "Clipped \(controls[index].identifier): \(frame)")
+                XCTAssertFalse(frame.intersects(launcherFrame))
+                for other in frames.prefix(index) { XCTAssertFalse(frame.intersects(other)) }
+            }
+        }
+
+        remote.press(.select)
+        expectFocus(expand)
+        attachScreen("tv-top-bar-now-playing-long-title-expand-focused")
+        checkControls()
+        XCTAssertEqual(toggle.label, "Play")
+        remote.press(.up)
+        expectFocus(expand)
+        remote.press(.down)
+        expectFocus(expand)
+
+        remote.press(.menu)
+        XCTAssertEqual(app.state, .runningForeground)
+        expectBrowsing()
+        expectFocus(launcher)
+        attachScreen("tv-after-menu-now-playing")
+        // A physical playback key must work without entering the corner or losing browse focus.
+        remote.press(.playPause)
+        expectFocus(launcher)
+        expectBrowsing()
+        remote.press(.select)
+        expectFocus(expand)
+        XCTAssertEqual(toggle.label, "Pause")
+        remote.press(.right)
+        expectFocus(toggle)
+        remote.press(.select)
+        XCTAssertTrue(toggle.wait(for: \.label, toEqual: "Play", timeout: 3))
+        remote.press(.left)
+        expectFocus(expand)
+        remote.press(.select)
+        expectFocus(transport)
+        attachScreen("tv-fullscreen-transport")
+        XCTAssertFalse(launcher.exists)
+        for button in controls { XCTAssertFalse(button.exists) }
+        for button in [app.buttons["tv.transport.backward"], app.buttons["tv.transport.forward"], minimize] {
+            remote.press(.right)
+            expectFocus(button)
+        }
+        remote.press(.select)
+        expectBrowsing()
+        expectFocus(launcher)
+        remote.press(.select)
+        expectFocus(expand)
+
+        remote.press(.right)
+        expectFocus(toggle)
+        XCTAssertEqual(toggle.label, "Play")
+        checkControls()
+        remote.press(.select)
+        XCTAssertTrue(toggle.wait(for: \.label, toEqual: "Pause", timeout: 3))
+        expectFocus(toggle)
+        checkControls()
+        remote.press(.right)
+        expectFocus(close)
+        checkControls()
+        attachScreen("tv-ready-to-close")
+        remote.press(.select)
+        XCTAssertTrue(launcher.waitForNonExistence(timeout: 5))
+        for button in controls { XCTAssertFalse(button.exists) }
+        XCTAssertFalse(transport.exists)
+        XCTAssertFalse(minimize.exists)
+        expectTabFocus(home)
+        attachScreen("tv-browser-after-close")
+        let library = app.buttons["nav.library"]
+        XCTAssertTrue(home.isSelected)
+        XCTAssertFalse(library.isSelected)
+        remote.press(.right)
+        expectTabFocus(library)
+        remote.press(.select)
+        XCTAssertTrue(library.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertFalse(home.isSelected)
+        attachScreen("tv-library-after-close")
+        remote.press(.left)
+        expectTabFocus(home)
+        remote.press(.select)
+        XCTAssertTrue(home.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        XCTAssertFalse(library.isSelected)
+    }
+}

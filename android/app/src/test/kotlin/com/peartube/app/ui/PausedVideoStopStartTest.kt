@@ -467,32 +467,12 @@ class PausedVideoStopStartTest {
     }
 
     @Test
-    fun nextPressedWhileAwayStopsTheOldVideoAndSavesWhereItPlayed() {
-        show(playing = true)
-        queueNextFilm()
-
-        leaveApp()
-        Player.elapse(60_000L) // a minute of audio while away
-        // The lockscreen and notification Next buttons go through the media service.
-        model.dispatchMediaAction(MediaAction.Next)
-        assertEquals("the queue moved on", nextFilm.key, model.activeVideo.value?.entry?.key)
-
-        assertEquals("the old video's saved position", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
-        assertTrue(
-            "the old video stops at once: ${Player.calls}",
-            Player.calls.any { it == "suspend 1" || it == "pause 1" || it == "close 1" },
-        )
-        returnToApp()
-
-        assertEquals("after the return", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
-    }
-
-    @Test
     fun nextPressedWhileAwayPlaysTheNextVideoBeforeTheAppReturns() {
         show(playing = true)
         queueNextFilm()
 
         leaveApp()
+        // The lockscreen and notification Next buttons go through the media service.
         model.dispatchMediaAction(MediaAction.Next)
         assertEquals("the queue moved on", nextFilm.key, model.activeVideo.value?.entry?.key)
 

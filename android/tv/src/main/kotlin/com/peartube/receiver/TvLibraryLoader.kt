@@ -48,11 +48,16 @@ fun TvLibraryLoad.view(hasTiles: Boolean): TvLibraryView = when {
  * Loads the library list with `search` and gives each list to `publish`, with its catalog. Only the newest search
  * may publish or change the state: a search that a newer one replaced, or whose coroutine was cancelled, ends with
  * no effect, even when its answer or its error comes later.
+ *
+ * After `publish`, `shown` gets the number of the list: a list with a number above mark() comes from a search that
+ * started after that mark() call. `shown` gets each list, also a list equal to the one on screen. The empty list of
+ * an account change is not a search result and does not go to `shown`.
  */
 class TvLibraryLoader(
     private val search: suspend () -> List<Entry>,
     private val publish: (List<Entry>, LibraryCatalog) -> Unit,
     private val buildDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val shown: (Long) -> Unit = {},
 ) {
     private val _state = MutableStateFlow(TvLibraryLoad())
     val state: StateFlow<TvLibraryLoad> = _state.asStateFlow()
@@ -150,7 +155,10 @@ class TvLibraryLoader(
         return st
     }
 
-    /** The number to give apply() for a list whose fetch starts now. */
+    /**
+     * The search start number: each search that starts from now on takes a number above it, so its list goes to
+     * `shown` with a number above it. Also the number to give apply() for a list whose fetch starts now.
+     */
     fun mark(): Long = generation
 
     /**
@@ -180,6 +188,7 @@ class TvLibraryLoader(
     private fun show(number: Long, list: List<Entry>, built: LibraryCatalog, refreshing: Boolean) {
         published = number
         publish(list, built)
+        shown(number)
         _state.value = TvLibraryLoad(loaded = true, refreshing = refreshing)
     }
 }

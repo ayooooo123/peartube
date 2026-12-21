@@ -49,7 +49,6 @@ import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
 import com.peartube.app.ExternalSaveState
 import com.peartube.app.VideoChapter
-import com.peartube.app.externalSaveStatus
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.shared.clock
 import kotlinx.coroutines.delay
@@ -367,9 +366,8 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val selectedQuality by model.externalVideoQuality.collectAsState()
     val creators by model.discoverCreators.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
-    val externalSaves by model.externalSaves.collectAsState()
+    val saves by model.saves.collectAsState()
     val entries by model.entries.collectAsState()
-    val acquireJobs by model.acquireJobs.collectAsState()
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(route.url, route.source) {
@@ -381,13 +379,6 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
         if (!matchesRoute && !loading) {
             model.loadExternalVideo(url = route.url, source = route.source)
         }
-    }
-
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
     }
 
     var descriptionExpanded by remember(route.url) { mutableStateOf(false) }
@@ -502,15 +493,15 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                 val activeQualityOption = data.qualities.firstOrNull {
                     it.id.equals(activeQualityId, ignoreCase = true)
                 } ?: data.qualities.firstOrNull()
-                val saveStatus = externalSaveStatus(
-                    watch = data,
-                    pageId = targetUrl.trim(),
-                    saves = externalSaves,
-                    libraryIds = libraryIds,
-                    activeAcquireIds = activeAcquireIds,
-                )
-                val videoSaving = saveStatus.video == ExternalSaveState.Saving
-                val audioSaving = saveStatus.audio == ExternalSaveState.Saving
+                // The player and a tap on Save follow the same state (TvModel.discoverSaveState).
+                val videoState = remember(data, targetUrl, cleanTitle, saves, entries) {
+                    model.discoverSaveState(data, targetUrl, cleanTitle, audioOnly = false, saves, entries)
+                }
+                val audioState = remember(data, targetUrl, cleanTitle, saves, entries) {
+                    model.discoverSaveState(data, targetUrl, cleanTitle, audioOnly = true, saves, entries)
+                }
+                val videoSaving = videoState == ExternalSaveState.Saving
+                val audioSaving = audioState == ExternalSaveState.Saving
                 val creatorSource = data.creator.source.ifBlank { data.source }
                 val isCreatorFollowed = data.creator.followed || TvStateLogic.isCreatorFollowed(
                     creators = creators,
@@ -757,7 +748,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                         },
                                     )
                                     if (!isGuest) {
-                                        if (saveStatus.video == ExternalSaveState.Saved) {
+                                        if (videoState == ExternalSaveState.Saved) {
                                             TvBadge(
                                                 text = "In PearTube Library",
                                                 color = TvAccent,
@@ -772,11 +763,12 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                                         url = targetUrl,
                                                         title = cleanTitle,
                                                         audioOnly = false,
+                                                        watch = data,
                                                     )
                                                 },
                                             )
                                         }
-                                        if (saveStatus.audio == ExternalSaveState.Saved) {
+                                        if (audioState == ExternalSaveState.Saved) {
                                             TvBadge(
                                                 text = "Audio saved",
                                                 color = TvAccent,
@@ -791,6 +783,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                                         url = targetUrl,
                                                         title = cleanTitle,
                                                         audioOnly = true,
+                                                        watch = data,
                                                     )
                                                 },
                                             )

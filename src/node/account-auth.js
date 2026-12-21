@@ -11,9 +11,10 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
   const pendingNonces = new WeakMap()
   const servedConns = new WeakSet()
 
-  function attachReplicatedConn(conn) {
+  // Attaches `conn` to the account of `session`, the store its auth began with; a later session never takes it.
+  function attachReplicatedConn(conn, session) {
     const { accountStore, accountWakeup, accountBee } = getSession()
-    if (!accountStore || !accountWakeup || conn.destroyed) return
+    if (!session || accountStore !== session || !accountWakeup || conn.destroyed) return false
     if (!authPeers.has(conn)) {
       authPeers.add(conn)
       conn.once('close', () => {
@@ -33,14 +34,28 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       accountBee.update().catch(() => {})
     }
     notifyChange()
+    return true
+  }
+
+  // A handshake begun under `session` that a vault restart outran attaches nothing, and the restart's own auth found its
+  // channel still open: once that channel closed, auth starts again under the current session.
+  function reauthIfStale(conn, session) {
+    const { accountStore } = getSession()
+    if (session && accountStore && accountStore !== session && !authPeers.has(conn))
+      initiateAuthOnConn(conn, true).catch(() => {})
   }
 
   function serveAuthOnConn(conn) {
     if (servedConns.has(conn) || conn.destroyed) return
     servedConns.add(conn)
+    let session = null // the store the served handshake began with
     serveChannel(conn, {
       spec: ACCOUNT_AUTH,
       label: 'AccountAuth',
+      onClose() {
+        reauthIfStale(conn, session)
+        session = null
+      },
       handlers: {
         hello({ nonce: nonceA }) {
           const authKey = authKeyForSession()
@@ -48,7 +63,8 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
           if (!authKey || !accountStore || !conn.remotePublicKey)
             throw new Error('Account sync unavailable')
           const nonceB = randomBytes(32)
-          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB })
+          session = accountStore
+          pendingNonces.set(conn, { nonceA: b4a.from(nonceA), nonceB, accountStore })
           const mac = computeAccountAuthMac(authKey, {
             role: 'resp',
             initiatorPub: conn.remotePublicKey,
@@ -74,8 +90,7 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
             nonceB
           })
           if (!bufEqual(expected, mac)) return { ok: false }
-          attachReplicatedConn(conn)
-          return { ok: true }
+          return { ok: attachReplicatedConn(conn, saved.accountStore) }
         }
       }
     })
@@ -133,12 +148,13 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
         nonceB: res.nonce
       })
       const ack = await ctrl.call('confirm', { nonceA, nonceB: res.nonce, mac: macA }, 5_000)
-      if (ack?.ok) attachReplicatedConn(conn)
+      if (ack?.ok) attachReplicatedConn(conn, accountStore)
       // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
     } catch {
     } finally {
       b4a.fill(authKey, 0)
       ctrl?.close()
+      reauthIfStale(conn, accountStore)
     }
   }
 

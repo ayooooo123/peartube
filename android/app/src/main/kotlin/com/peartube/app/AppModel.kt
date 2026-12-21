@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -1188,8 +1189,9 @@ class AppModel(private val app: Application) {
         .map { it.lastOrNull() ?: Screen.Main }
         .stateIn(scope, SharingStarted.Eagerly, Screen.Main)
 
+    // Each rebuild keeps the previous catalog's unchanged tiles, so screens compare catalog lists by identity.
     val catalog: StateFlow<LibraryCatalog> = entries
-        .map { LibraryCatalog.build(it) }
+        .runningFold(LibraryCatalog.Empty) { previous, list -> LibraryCatalog.build(list, previous) }
         .stateIn(scope, SharingStarted.Eagerly, LibraryCatalog.Empty)
 
     val cast = MutableStateFlow(CastStatus())
@@ -1329,6 +1331,10 @@ class AppModel(private val app: Application) {
     private val visitedShelvesFile = AtomicFile(File(dataDir, "visited-shelves.json"))
     val visitedShelves = MutableStateFlow(loadVisitedShelves())
     private val syncedAlbumArtUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Account album-art records already written to the art cache, by record key, as artist, album and URL. */
+    private val mergedRemoteAlbumArt = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Account syncs can overlap, so their album-art merges run one at a time: each record then matches its file. */
+    private val albumArtIo = Dispatchers.IO.limitedParallelism(1)
     val shelfState = MutableStateFlow(ShelfBrowserState())
     val soulseekSettings = MutableStateFlow(SoulseekPeerSettings())
     val soulseekBusy = MutableStateFlow(false)
@@ -6953,6 +6959,8 @@ class AppModel(private val app: Application) {
                                 }
                                 extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
                                 extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
+                                // The purge deletes the art files that account records wrote: the next sync writes them again.
+                                mergedRemoteAlbumArt.clear()
                                 extra += SafeDirScanner.purgeDirFiles(File(app.cacheDir, "tmp"))
                                 extra
                             }
@@ -10626,11 +10634,13 @@ class AppModel(private val app: Application) {
                 visitedShelves.value = plan.visitedShelves.list
                 persistVisitedShelves(plan.visitedShelves.list)
             }
-            mergeRemoteAlbumArt(plan.albumArt)
             plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
         } finally {
             applyingRemoteSync = false
         }
+        // Album art parses URLs and writes a file per record, which held the main thread for seconds. It pushes
+        // nothing back to the account, so it also needs no place in the window that holds back pushes.
+        withContext(albumArtIo) { mergeRemoteAlbumArt(plan.albumArt) }
     }
 
     private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {
@@ -10805,13 +10815,18 @@ class AppModel(private val app: Application) {
         if (remoteArt.isEmpty()) return
         for ((rawKey, obj) in remoteArt) {
             val url = obj.optString("url").trim()
-            if (!url.startsWith("https://", ignoreCase = true) || !ExternalImageCache.isAllowedUrl(url)) continue
             val artist = obj.optString("artist").trim()
             val album = obj.optString("album").trim()
+            // Every merge plan lists every record: write only the ones that are new or changed since the last merge.
+            val record = "$artist\n$album\n$url"
+            if (mergedRemoteAlbumArt.put(rawKey, record) == record) continue
+            if (!url.startsWith("https://", ignoreCase = true) || !ExternalImageCache.isAllowedUrl(url)) continue
             val syncKey = ExternalDiscoveryApi.albumArtSyncKey(artist, album) ?: "art:${rawKey.trim()}"
             syncedAlbumArtUrls[syncKey] = url
-            if (album.isNotEmpty()) {
-                ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)
+            if (album.isEmpty()) continue
+            // An art file that did not reach the disk leaves its record unmerged, so the next sync writes it again.
+            if (!ExternalDiscoveryApi.rememberAlbumArtUrl(artist, album, url, notifySync = false)) {
+                mergedRemoteAlbumArt.remove(rawKey, record)
             }
         }
     }

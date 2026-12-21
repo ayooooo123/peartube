@@ -4,6 +4,10 @@ import android.app.Application
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Insets
+import android.graphics.Rect
+import android.view.DisplayCutout
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
@@ -44,6 +48,8 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowSystemClock
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.io.File
 import java.time.Duration
 import kotlin.math.abs
@@ -311,5 +317,42 @@ class VideoPageTest {
         rule.onNode(hasContentDescription("Make small. Keeps playing")).performClick()
         rule.onNode(hasContentDescription("Close video")).performClick()
         assertEquals(VideoDisplayMode.Closed, model.videoMode.value)
+    }
+
+    @Test fun portraitActionsShowWholeOnANarrowPhone() {
+        val current = film.copy(magnetUrl = "magnet:?dn=sample")
+        show(ActiveVideo(current), listOf(current))
+        val width = activity.window.decorView.width
+        for (label in listOf("My list", "Download", "Cast", "Share")) {
+            val button = action(label).fetchSemanticsNode()
+            val left = button.positionInRoot.x
+            assertTrue("$label must show whole, got x=$left width=${button.size.width} of $width", left >= 0f && left + button.size.width <= width)
+        }
+    }
+
+    @Test fun portraitPictureStartsBelowTheCameraHole() {
+        show()
+        // The page hides the status bar; the window still reports the camera hole at the top, as on a phone.
+        val top = 96
+        rule.runOnIdle {
+            val window = activity.window.decorView.parent
+            val hole = DisplayCutout(Insets.of(0, top, 0, 0), null, Rect(350, 20, 430, 80), null, null)
+            val attachInfo = ReflectionHelpers.getField<Any>(window, "mAttachInfo")
+            for (cutout in listOf(ReflectionHelpers.getField<Any>(window, "mPendingDisplayCutout"), ReflectionHelpers.getField<Any>(attachInfo, "mDisplayCutout"))) {
+                ReflectionHelpers.callInstanceMethod<Any>(cutout, "set", ClassParameter.from(DisplayCutout::class.java, hole))
+            }
+            ReflectionHelpers.callInstanceMethod<Any>(window, "dispatchApplyInsets", ClassParameter.from(View::class.java, activity.window.decorView))
+        }
+        rule.waitForIdle()
+        val picture = rule.onNode(hasContentDescription("Video, ", substring = true)).fetchSemanticsNode().boundsInRoot
+        assertEquals("The portrait picture must start below the camera hole, got $picture", top.toFloat(), picture.top, 1f)
+        assertTrue(abs(picture.height - picture.width * 9 / 16) <= 1f)
+        // The controls take the picture's top, not a second hole's worth of room below it.
+        assertTrue(icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot.top - picture.top < top)
+        // Each row of controls keeps its own band: the top icons, the play row and the time row never overlap.
+        val down = icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot
+        val play = icon("Play").fetchSemanticsNode().boundsInRoot
+        val full = icon("Full screen").fetchSemanticsNode().boundsInRoot
+        assertTrue("The controls must not crowd each other, got $down, $play, $full", down.bottom <= play.top && play.bottom <= full.top)
     }
 }

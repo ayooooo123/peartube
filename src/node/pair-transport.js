@@ -10,6 +10,7 @@ import {
   derivePairSessionKey
 } from '../pairing.js'
 import { HEX64, cleanName } from '../protocol.js'
+import { joinPeer } from './peer-refs.js'
 
 export function zeroizeBuf(buf) {
   if (buf && buf.byteLength > 0) sodium.sodium_memzero(buf)
@@ -67,10 +68,8 @@ export async function findPairConn(
       if (invite.lanHost && invite.lanPort > 0) {
         ctx.net.lan?.dialDirect?.(invite.peerKey, invite.lanHost, invite.lanPort)
       }
-      try {
-        ctx.net.swarm.joinPeer(targetKey)
-        // ast-grep-ignore: js-no-empty-catch -- peer join may be skipped if already joined
-      } catch {}
+      // The dial joins its peer under its own name; its end leaves that join (`leavePeer`).
+      joinPeer(ctx.net.swarm, lanTopicName, invite.peerKey)
     }
     ctx.net.joinLanTopic(lanTopicName, pairTopic)
   })
@@ -91,7 +90,11 @@ export async function openPairProtoChannel(ctx, opts) {
     timedOut,
     unreachableMessage,
     events = {},
-    onClose = null
+    onClose = null,
+    // Returns the error to end with once the caller no longer wants a channel.
+    ended = () => null,
+    // Takes each channel as it starts to open, so that the caller can close it before it opens.
+    opening = null
   } = opts
   const hasTarget = Boolean(invite.peerKey)
   while (true) {
@@ -106,6 +109,8 @@ export async function openPairProtoChannel(ctx, opts) {
       skipConns,
       unreachableMessage
     })
+    const end = ended()
+    if (end) throw end
     if (conn.destroyed || conn.destroying) {
       skipConns.add(conn)
       continue
@@ -121,12 +126,15 @@ export async function openPairProtoChannel(ctx, opts) {
           duplicate,
           timedOut,
           events,
+          onCreate: opening,
           onClose: onClose ? (ctrl) => onClose(conn, ctrl) : null
         },
         openMs
       )
       return { conn, ch }
     } catch (err) {
+      const end = ended()
+      if (end) throw end
       const retryable =
         isConnClosedErr(err, conn) ||
         (!hasTarget &&

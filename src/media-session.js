@@ -386,17 +386,22 @@ export function createMediaSessionManager(opts = {}) {
           highWaterMark: 2 * 1024 * 1024
         })
         advanceWindow()
-        for await (const rawChunk of rs) {
-          if (stopped || signal?.aborted) break
-          chunksRead++
-          served += rawChunk.byteLength
-          if (trackPlayhead) progress.set(hex, start + served)
-          advanceWindow()
-          // A player that holds the read back is no network stall (src/media-stall.js).
-          stallWatch?.pause()
-          await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
-          stallWatch?.resume()
+        const pump = async () => {
+          for await (const rawChunk of rs) {
+            if (stopped || signal?.aborted) break
+            chunksRead++
+            served += rawChunk.byteLength
+            if (trackPlayhead) progress.set(hex, start + served)
+            advanceWindow()
+            // A player that holds the read back is no network stall (src/media-stall.js).
+            stallWatch?.pause()
+            await emitChunked(rawChunk, chunkBytes, emit, () => stopped || Boolean(signal?.aborted))
+            stallWatch?.resume()
+          }
         }
+        // A held-back write waits for a drain that a suspended player never gives, so the read ends with its stop
+        // instead; the write that finishes later sees `stopped` and the loop goes no further.
+        await Promise.race([pump(), whenStopped])
       }
     } catch (err) {
       if (!stopped && !signal?.aborted) throw err

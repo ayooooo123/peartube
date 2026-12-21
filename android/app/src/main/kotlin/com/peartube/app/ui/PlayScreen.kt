@@ -40,6 +40,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -2973,6 +2975,7 @@ private fun SeekBar(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VideoPageDetails(
     model: AppModel,
@@ -3021,10 +3024,11 @@ private fun VideoPageDetails(
             fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp,
         )
         if (metadata.isNotBlank()) Text(metadata, modifier = Modifier.padding(horizontal = 16.dp), color = Dim, fontSize = 13.sp)
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+        // Wrap, so no action hides past the screen edge.
+        FlowRow(
+            Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (entry.sourceKind != "external") {
                 QuietActionButton("My list", onList, icon = CheckIcon)

@@ -319,6 +319,17 @@ class VideoPageTest {
         assertEquals(VideoDisplayMode.Closed, model.videoMode.value)
     }
 
+    @Test fun portraitActionsShowWholeOnANarrowPhone() {
+        val current = film.copy(magnetUrl = "magnet:?dn=sample")
+        show(ActiveVideo(current), listOf(current))
+        val width = activity.window.decorView.width
+        for (label in listOf("My list", "Download", "Cast", "Share")) {
+            val button = action(label).fetchSemanticsNode()
+            val left = button.positionInRoot.x
+            assertTrue("$label must show whole, got x=$left width=${button.size.width} of $width", left >= 0f && left + button.size.width <= width)
+        }
+    }
+
     @Test fun portraitPictureStartsBelowTheCameraHole() {
         show()
         // The page hides the status bar; the window still reports the camera hole at the top, as on a phone.
@@ -337,6 +348,11 @@ class VideoPageTest {
         assertEquals("The portrait picture must start below the camera hole, got $picture", top.toFloat(), picture.top, 1f)
         assertTrue(abs(picture.height - picture.width * 9 / 16) <= 1f)
         // The controls take the picture's top, not a second hole's worth of room below it.
-        assertTrue(icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot.top - picture.top < top)
+        val down = icon("Make small. Keeps playing").fetchSemanticsNode().boundsInRoot
+        assertTrue(down.top - picture.top < top)
+        // Each row of controls keeps its own band: the top icons, the play row and the time row never overlap.
+        val play = icon("Play").fetchSemanticsNode().boundsInRoot
+        val full = icon("Full screen").fetchSemanticsNode().boundsInRoot
+        assertTrue("The controls must not crowd each other, got $down, $play, $full", down.bottom <= play.top && play.bottom <= full.top)
     }
 }

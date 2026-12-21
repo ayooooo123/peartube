@@ -12,7 +12,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -30,6 +33,8 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
 import androidx.test.platform.app.InstrumentationRegistry
+import com.peartube.app.Settings
+import com.peartube.app.player.PlayerState
 import com.peartube.player.tv.MiniPlayer
 import com.peartube.player.tv.TvPlayer
 import org.junit.Assert.assertFalse
@@ -56,6 +61,68 @@ class TvNowPlayingTest {
 
     @Test
     fun aGuestCanReachCastBesideTheQueueAndVideoLauncher() = browse(guest = true)
+
+    @Test
+    fun closeReturnsToTheCurrentLibraryTabAndTheNextArrowStillWorks() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            val activity = controller.setup().windowFocusChanged(true).get()
+            val context = activity.applicationContext
+            Settings(tracker = "a".repeat(64)).save(File(context.noBackupFilesDir, "cast"))
+            val model = TvModel(context, ReceiverWorker(context))
+            model.selectTab(TvTab.Library)
+            var open by mutableStateOf(true)
+            var covered by mutableStateOf(false)
+            var placed = false
+            activity.setContent {
+                val player = TvPlayer.start(if (open) 1L else 0L)
+                if (open && !player.minimized) {
+                    SideEffect { player.minimize() }
+                } else {
+                    player.Browse(
+                        model = model, title = "A walk along the coast", state = PlayerState(),
+                        obscured = covered, onVideoObscured = { covered = it },
+                        onExitApp = { error("Close exited the app") },
+                        onToggle = { error("Close changed playback") },
+                        onClose = {
+                            check(open)
+                            open = false
+                        },
+                        onBounds = { _, _, width, height, _ -> placed = width > 0 && height > 0 },
+                    )
+                }
+            }
+            fun press(key: Key) = rule.onRoot().performKeyInput { pressKey(key) }
+            val library = rule.onNodeWithText(TvTab.Library.label)
+            val launcher = rule.onNodeWithTag("tv.nowPlaying")
+            rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+            library.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+            press(Key.DirectionUp)
+            launcher.assertIsFocused()
+            press(Key.DirectionCenter)
+            rule.onNodeWithTag("tv.mini.expand").assertIsFocused()
+            press(Key.DirectionRight)
+            press(Key.DirectionRight)
+            rule.onNodeWithTag("tv.mini.close").assertIsFocused()
+            press(Key.DirectionCenter)
+            launcher.assertDoesNotExist()
+            rule.onNodeWithTag("tv.mini").assertDoesNotExist()
+            rule.runOnIdle {
+                assertTrue(placed)
+                assertFalse(open)
+            }
+            rule.mainClock.advanceTimeBy(500)
+            library.assertIsFocused()
+            rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+            press(Key.DirectionRight)
+            rule.onNodeWithText(TvTab.Discover.label).assertIsFocused()
+            press(Key.DirectionLeft)
+            library.assertIsFocused()
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
 
     private fun browse(guest: Boolean) {
         // Robolectric starts native graphics in touch mode. A TV remote uses D-pad focus.

@@ -16,6 +16,69 @@ export function createReadyGate() {
   return gate
 }
 
+const BACKOFF_IDLE_MS = 5000
+
+// TaskBackoff samples event-loop delay on a 10 ms timer for as long as it lives, which keeps an
+// otherwise idle node waking ~110 times a second. Only scan loops consult it, so build the sampler
+// on first use and drop it once nothing has asked for BACKOFF_IDLE_MS.
+export function createLazyBackoff({ maxDelay = 100, idleMs = BACKOFF_IDLE_MS } = {}) {
+  let inner = null
+  let lastUse = 0
+  let idleTimer = null
+  let destroyed = false
+
+  function release() {
+    idleTimer = null
+    if (!inner) return
+    const idle = Date.now() - lastUse
+    if (idle < idleMs || inner.waiting.length > 0) {
+      arm(Math.max(1, idleMs - idle))
+      return
+    }
+    inner.destroy()
+    inner = null
+  }
+
+  function arm(ms) {
+    idleTimer = setTimeout(release, ms)
+    idleTimer.unref?.()
+  }
+
+  function use() {
+    lastUse = Date.now()
+    if (!inner) {
+      inner = new TaskBackoff({ maxDelay, ref: false })
+      arm(idleMs)
+    }
+    return inner
+  }
+
+  return {
+    backoff() {
+      return !destroyed && use().backoff()
+    },
+    async wait() {
+      if (destroyed) return
+      await use().wait()
+      lastUse = Date.now()
+    },
+    destroy() {
+      if (destroyed) return
+      destroyed = true
+      clearTimeout(idleTimer)
+      idleTimer = null
+      inner?.destroy()
+      inner = null
+    },
+    get active() {
+      return inner !== null
+    },
+    get destroyed() {
+      return destroyed
+    }
+  }
+}
+
 export async function yieldIfBusy(backoff) {
   if (!backoff || backoff.destroyed) return
   await backoff.wait()
@@ -41,7 +104,7 @@ export function createSyncLimiter(concurrency = 4) {
 }
 
 export function createRuntimeGuards({ maxDelay = 100, syncConcurrency = 4 } = {}) {
-  const backoff = new TaskBackoff({ maxDelay, ref: false })
+  const backoff = createLazyBackoff({ maxDelay })
   const offlineBoot = createReadyGate()
   const onlineBoot = createReadyGate()
   const syncLimiter = createSyncLimiter(syncConcurrency)

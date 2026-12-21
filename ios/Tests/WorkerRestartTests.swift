@@ -81,6 +81,19 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    /// The worker dies while the sync follows a creator. The sync then loads the creators, which starts the node
+    /// again, and goes on to the access pass.
+    func testAccountSyncThatRestartsTheWorkerGoesOnWithTheNewOne() async throws {
+        try hooks.use(script: FakeWorker.dyingInAccountSync)
+        let model = try await runningModel()
+
+        await model.pullAccountSync()
+        await model.refresh()
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertEqual(model.status["passesOpened"] as? Int, 1, "The new worker must get the call")
+    }
+
     func testReturnToActiveRestartsAWorkerThatClosedInTheBackground() async throws {
         let model = try await runningModel()
         model.onboardingCompleted = true
@@ -312,6 +325,10 @@ private final class RuntimeHooks {
 private enum FakeWorker {
     static let dying = "Bare.exit(7)"
 
+    /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
+    /// and that work ends the worker.
+    static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
     static let healthy = #"""
     const { IPC } = Bare
     const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
@@ -334,12 +351,22 @@ private enum FakeWorker {
     let suspends = 0
     let resumes = 0
     let sourcesAdded = 0
+    let passesOpened = 0
+    let plansAsked = 0
+    const busyPlan = 0
+    const plan = {
+      discoverCreators: { follow: [{ source: 'youtube', id: 'c', url: 'https://example.com/c', name: 'C' }] },
+      accessKeys: { add: [{ channel: 'ab', epoch: 1, key: 'cd', passUri: 'peartube://pass' }] }
+    }
     Bare.on('suspend', () => suspends++)
     Bare.on('resume', () => resumes++)
     const results = {
       search: () => [],
       addSource: () => { sourcesAdded++; return {} },
-      status: () => ({ suspends, resumes, sourcesAdded })
+      openUri: () => { passesOpened++; return {} },
+      accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),
+      'discover.creators.add': () => { Bare.exit(3); return {} },
+      status: () => ({ suspends, resumes, sourcesAdded, passesOpened })
     }
     const onrequest = framer((frame) => {
       let at = 0

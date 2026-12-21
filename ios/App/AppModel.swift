@@ -377,7 +377,7 @@ final class AppModel: ObservableObject {
     let music = MusicController()
     private(set) var storage: AppStorage?
     private var worker: Worker?
-    /// The worklet's one-time `init`; `runStart` awaits it so it reaches the worklet first.
+    /// The worklet's one-time `init`; `liveWorker` awaits it so it reaches the worklet first.
     private var workerInit: Task<Void, Never>?
     /// How many more closed workers may be replaced, so a worker that dies on every start does not loop.
     private var workerRestartsLeft = AppModel.workerRestartLimit

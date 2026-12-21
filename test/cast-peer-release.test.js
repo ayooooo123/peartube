@@ -175,7 +175,8 @@ for (const point of ['subscribe', 'load']) {
     ])
     await waiting.promise
     const stop = Promise.allSettled([methods.castControl({ action: 'stop' })])
-    await stopping.promise
+    // A Stop that fails before it reaches the TV settles without `stopping`.
+    await Promise.race([stopping.promise, stop])
     answer.resolve()
     // The replaced Play may only end, and close the channel, once the TV has answered Stop.
     await Promise.race([next, sleep(200)])

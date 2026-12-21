@@ -59,8 +59,8 @@ sealed interface TvSave {
  * So a job list from after the save request that leaves out the job of a save shows that the job is done or
  * dismissed: the save ends, and its item waits for a library list like a done save. A Soulseek job is the exception:
  * the job lists leave it out while the providers start, so its save ends only when the lists left it out for
- * [LEFT_OUT_LIMIT_MS] ([TvSave.Running.leftOutAt]). The job can still run then, so a tap on Save of its item reads a
- * job list first ([mayStillRun]).
+ * [LEFT_OUT_LIMIT_MS] ([TvSave.Running.leftOutAt]). The job can still run then, and a tap on Save of a video reads a
+ * job list first ([TvModel.saveExternalVideo]).
  *
  * Use it from one thread only.
  */
@@ -70,10 +70,6 @@ data class TvSaves(
     // The done jobs of the newest job list: a done job holds its item once, at the first job list that shows it done,
     // and not again after a library list decided the item.
     val doneJobs: Set<String> = emptySet(),
-    // The items whose Soulseek save ended because the job lists left out its job for LEFT_OUT_LIMIT_MS. The job can
-    // still run, as when the providers take longer to start: a tap on Save of such an item reads a job list before it
-    // sends a save request, and the save follows a job of the item that the list shows running.
-    val mayStillRun: Set<TvSaveItem> = emptySet(),
 ) {
     /** True while the TV follows a save: a save runs, or a done save waits for a library list. */
     val follows: Boolean get() = running.isNotEmpty() || done.isNotEmpty()
@@ -105,7 +101,6 @@ data class TvSaves(
             job.isActive && current?.jobId == job.jobId -> this
             job.isActive -> copy(
                 running = running + (item to TvSave.Running(job.jobId, nextList, job.listsCanLeaveOut)),
-                mayStillRun = mayStillRun - item,
             )
             job.isDone -> copy(running = rest, done = done + (item to mark), doneJobs = doneJobs + job.jobId)
             else -> copy(running = rest)
@@ -129,7 +124,6 @@ data class TvSaves(
     fun jobs(list: List<AcquireJob>, snapshot: Long, mark: Long, now: Long): TvSaves {
         val nextRunning = LinkedHashMap(running)
         val nextDone = LinkedHashMap(done)
-        val nextMayStillRun = HashSet(mayStillRun)
         val byJob = list.associateBy { it.jobId }
         val followed = HashSet<String>()
         val doneNow = HashSet<String>()
@@ -144,7 +138,6 @@ data class TvSaves(
                     now - save.leftOutAt >= LEFT_OUT_LIMIT_MS -> {
                         nextRunning.remove(item)
                         nextDone[item] = mark
-                        nextMayStillRun += item
                     }
                 }
                 job == null || job.isDone -> {
@@ -166,12 +159,11 @@ data class TvSaves(
                 // goes on when the request fails.
                 job.isActive -> if (nextRunning[item].let { it == null || it == TvSave.Requested }) {
                     nextRunning[item] = TvSave.Running(job.jobId, snapshot, job.listsCanLeaveOut)
-                    nextMayStillRun -= item
                 }
                 job.isDone && job.jobId !in doneJobs -> nextDone[item] = mark
             }
         }
-        val result = TvSaves(nextRunning, nextDone, doneNow, nextMayStillRun)
+        val result = TvSaves(nextRunning, nextDone, doneNow)
         return if (result == this) this else result
     }
 

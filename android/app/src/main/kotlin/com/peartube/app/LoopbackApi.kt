@@ -302,8 +302,9 @@ data class AcquireJob(
 
         /**
          * The jobs of a job list reply: `jobs`, then `providerJobs`. [strict] rejects a reply that is no job list:
-         * `jobs` is missing or no array, `providerJobs` is there and no array, or an entry is no object. A caller that
-         * ends a save when the list leaves out its job needs that, so a reply that is no job list ends nothing.
+         * `jobs` is missing or no array, `providerJobs` is there and no array (null too), an entry is no object, or an
+         * entry has no `jobId` and no `id`. A caller that ends a save when the list leaves out its job needs that, so a
+         * reply that is no job list ends nothing.
          */
         fun listFrom(json: JSONObject, strict: Boolean = false): List<AcquireJob> {
             val out = ArrayList<AcquireJob>()
@@ -311,7 +312,7 @@ data class AcquireJob(
             fun collect(name: String, required: Boolean) {
                 val arr = json.opt(name) as? JSONArray
                 if (arr == null) {
-                    if (strict && (required || !json.isNull(name))) throw JSONException("$name is no array")
+                    if (strict && (required || json.has(name))) throw JSONException("$name is no array")
                     return
                 }
                 for (i in 0 until arr.length()) {
@@ -321,6 +322,7 @@ data class AcquireJob(
                         continue
                     }
                     val job = from(obj)
+                    if (strict && job.jobId.isBlank()) throw JSONException("$name[$i] has no job id")
                     val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
                     if (seen.add(key)) out.add(job)
                 }

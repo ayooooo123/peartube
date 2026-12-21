@@ -3958,9 +3958,12 @@ class TvModel(
             null
         }
         val item = TvSaveItem.of(acquireId, audioOnly)
-        // The Soulseek job of a save that ended because the job lists left the job out can still run: a job list that
-        // starts after the tap shows it, and the save then follows it with no second save.
-        val readJobsFirst = item in _saves.value.mayStillRun
+        // The job lists of the engine leave out a Soulseek job until the mirror host of the engine runs, so the TV can
+        // miss a Soulseek save of the video that runs: one that the engine restored after the first job list of the TV,
+        // or one whose save ended when the lists left its job out for a minute. A Soulseek job has no music tags, so it
+        // can name the video but never its audio. A tap on Save of the video reads a job list that starts after the
+        // tap: the save follows a job of the video that the list shows running, with no second save.
+        val readJobsFirst = !audioOnly
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
         _saves.value = _saves.value.requested(item)
         scope.launch {

@@ -57,7 +57,8 @@ class PausedVideoStopStartTest {
      * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
      * handles; each open gets the next handle. [positionMs] is where the player is, and [elapse] moves it on only while the
      * transport plays. [seeks] keeps the seek targets; a seek does not move [positionMs], as when the player has not
-     * reached the target yet. [durationMs] is 0 when the player does not know the duration, as native reports it.
+     * reached the target yet. [durationMs] is 0 when the player does not know the duration, as native reports it, and
+     * null when the state has none; [error] is the player's error.
      */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -66,7 +67,8 @@ class PausedVideoStopStartTest {
             var playing = false
             var buffering = false
             var positionMs = 5_000L
-            var durationMs = 120_000L
+            var durationMs: Long? = 120_000L
+            var error: String? = null
             val calls = mutableListOf<String>()
             val seeks = mutableListOf<Long>()
             val opened = AtomicLong()
@@ -94,7 +96,8 @@ class PausedVideoStopStartTest {
             @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused $handle" }
             @JvmStatic @Implementation fun state(handle: Long): String {
                 polled = handle
-                return """{"positionMs":$positionMs,"durationMs":$durationMs,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+                return """{"positionMs":$positionMs,"durationMs":$durationMs,"playing":$playing,"buffering":$buffering,"ended":false,""" +
+                    """"error":${error?.let { "\"$it\"" }},"tracks":[]}"""
             }
         }
     }
@@ -117,6 +120,7 @@ class PausedVideoStopStartTest {
         Player.buffering = buffering
         Player.positionMs = positionMs
         Player.durationMs = 120_000L
+        Player.error = null
         Player.opened.set(0)
         Player.polled = 0
         model.activeVideo.value = video
@@ -363,6 +367,44 @@ class PausedVideoStopStartTest {
         returnToApp()
 
         assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayWithoutADurationKeepsTheSavedPosition() {
+        show(positionMs = 65_000L)
+
+        leaveApp()
+        Player.positionMs = 0L
+        Player.durationMs = null // the player's state has no duration
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayOnAPlayerErrorKeepsTheSavedPosition() {
+        show(positionMs = 65_000L)
+
+        leaveApp()
+        Player.positionMs = 0L
+        Player.error = "source failed"
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayBeforeTheVideoPlayedSavesNothing() {
+        show(positionMs = 0L) // opened, not played yet
+
+        leaveApp()
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        // The player was at 0 because it never played, not because the user went back to the start.
+        assertEquals(null, model.watchHistory.value[video.entry.key])
     }
 
     @Test

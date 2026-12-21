@@ -175,6 +175,20 @@ class PausedVideoStopStartTest {
     }
 
     @Test
+    fun notificationPlayPausePressedTwiceWhileAwayStaysPausedWhenTheAppReturns() {
+        show()
+
+        leaveApp()
+        // The notification button sends TogglePlayPause through the media service, not Play or Pause.
+        model.dispatchMediaAction(MediaAction.TogglePlayPause)
+        model.dispatchMediaAction(MediaAction.TogglePlayPause)
+        returnToApp()
+
+        assertEquals(listOf("suspend 1", "play 1", "pause 1", "resumePaused 1"), Player.calls)
+        assertFalse("the second press paused", Player.playing)
+    }
+
+    @Test
     fun videoClosedAfterPlayWhileAwayDoesNotPlayAgain() {
         show()
 

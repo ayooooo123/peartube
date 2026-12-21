@@ -404,7 +404,10 @@ fun VideoSessionHost(
                 Lifecycle.Event.ON_START -> {
                     if (suspendedByLifecycle) {
                         suspendedByLifecycle = false
-                        NativePlayer.resume(h)
+                        // The lockscreen, headset, notification and PiP controls stay live while stopped: follow their
+                        // latest Play or Pause. resume plays; resumePaused brings the source back with the video paused.
+                        val playing = runCatching { PlayerState.parse(NativePlayer.state(h)).playing }.getOrDefault(false)
+                        if (playing) NativePlayer.resume(h) else NativePlayer.resumePaused(h)
                     }
                 }
                 else -> {}

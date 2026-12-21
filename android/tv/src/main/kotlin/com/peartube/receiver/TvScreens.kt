@@ -161,11 +161,10 @@ fun TvRootScreen(
     val activeFirstRunStep = firstRunState.effectiveStep
     val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
     val videoObscured = activeFirstRunStep != null || hasAnyModal
-    val videoFocus = if (onOpenVideoPlayer != null) {
-        remember(navState.activeTab, navState.currentRoute) { VideoNavigationFocus() }
-    } else null
+    val navigation = remember(navState.activeTab, navState.currentRoute) { VideoNavigationFocus() }
+    val videoFocus = if (onOpenVideoPlayer != null) navigation else null
     LaunchedEffect(videoObscured) {
-        if (videoObscured) videoFocus?.returningFromControls = false
+        if (videoObscured) navigation.returningFromControls = false
         onVideoObscured(videoObscured)
     }
 
@@ -211,6 +210,16 @@ fun TvRootScreen(
         lastOverlay = navState.overlay
         lastQuickMenuOpen = quickMenu != null
         if (!videoObscured) {
+            // Close removes the launcher. Menu keeps it and restores the previous card instead.
+            if (videoFocus == null && navigation.returningFromControls) {
+                navigation.returningFromControls = false
+                view.requestFocus()
+                if (navState.currentRoute == TvRoute.Main &&
+                    tabFocusRequesters.getValue(navState.activeTab).requestFocus()
+                ) return@LaunchedEffect
+                contentFocusRequester.requestFocus()
+                return@LaunchedEffect
+            }
             if (videoFocus == null) delay(80)
             view.requestFocus()
             if (quickJustClosed) {

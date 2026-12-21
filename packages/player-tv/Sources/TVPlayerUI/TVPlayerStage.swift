@@ -17,9 +17,20 @@ public struct TVPlayerStage<Overlay: View>: View {
     private let onClose: () -> Void
     private let overlay: Overlay
 
-    @Environment(\.layoutDirection) private var direction
-    @State private var corner = Corner.bottomTrailing
     @State private var browser = BrowserFocus()
+    @State private var corner = Corner.bottomTrailing
+    @Environment(\.layoutDirection) private var direction
+    @FocusState private var selection: Action?
+    @Namespace private var controls
+
+    private enum Action { case expand, toggle, close }
+    private enum Mode { case full, passive, active, hidden }
+
+    private var mode: Mode {
+        guard presentation.minimized else { return .full }
+        if obscured { return .hidden }
+        return presentation.controlsVisible ? .active : .passive
+    }
 
     public init(
         presentation: TVPlayer,
@@ -36,7 +47,7 @@ public struct TVPlayerStage<Overlay: View>: View {
     ) {
         self.presentation = presentation
         self.player = player
-        self.title = title
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.playing = playing
         self.buffering = buffering
         self.positionMs = positionMs
@@ -48,132 +59,251 @@ public struct TVPlayerStage<Overlay: View>: View {
     }
 
     public var body: some View {
-        let mini = presentation.minimized
-        let visible = mini && !obscured
         ZStack {
             GeometryReader { proxy in
-                let layout = CornerLayout(proxy, direction: direction)
-                let size = mini ? layout.picture : proxy.size
-                ZStack {
-                    // Keep this exact view and backing layer alive across every presentation change.
-                    VideoSurface(player: player, browser: browser)
-                        .accessibilityHidden(true)
+                let placement = CornerPlacement(
+                    size: proxy.size,
+                    insets: browser.window?.safeAreaInsets ?? .zero,
+                    rtl: direction == .rightToLeft,
+                    corner: corner
+                )
+                let video = mode == .full ? CGRect(origin: .zero, size: proxy.size) : placement.video
+                ZStack(alignment: .topLeading) {
+                    if mode != .full {
+                        RoundedRectangle(cornerRadius: 26, style: .continuous)
+                            .fill(panel)
+                            .frame(width: placement.card.width, height: placement.card.height)
+                            .shadow(color: .black.opacity(0.55), radius: 26, y: 10)
+                            .position(x: placement.card.midX, y: placement.card.midY)
+                    }
+
+                    // One structural identity. Only its frame and mask change between modes.
+                    PlayerSurface(player: player, browser: browser)
+                        .frame(width: video.width, height: video.height)
+                        .background(Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: mode == .full ? 0 : 18, style: .continuous))
+                        .position(x: video.midX, y: video.midY)
                         .allowsHitTesting(false)
-                    if visible {
-                        miniChrome(width: size.width)
+                        .accessibilityHidden(true)
+
+                    if mode != .full {
+                        VStack(spacing: CornerPlacement.gap) {
+                            if mode == .active && !placement.upper { actionBar }
+                            VStack(spacing: 0) {
+                                Color.clear.frame(height: video.height + CornerPlacement.rim)
+                                caption
+                            }
+                            .frame(height: placement.card.height)
+                            if mode == .active && placement.upper { actionBar }
+                        }
+                        .environment(\.layoutDirection, direction)
+                        .frame(width: placement.card.width)
+                        .position(x: placement.card.midX, y: placement.centerY(active: mode == .active))
+                        .accessibilityElement(children: mode == .active ? .contain : .combine)
+                        .accessibilityAddTraits(mode == .active ? .isModal : [])
+                        .accessibilityIdentifier("tv.mini")
                     }
                 }
-                .frame(width: size.width, height: size.height)
-                .clipShape(RoundedRectangle(cornerRadius: mini ? size.width * 0.04 : 0, style: .continuous))
-                .shadow(color: .black.opacity(mini ? 0.45 : 0), radius: 22, y: 8)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner.alignment)
-                .padding(mini ? layout.insets : EdgeInsets())
-                .opacity(mini && obscured ? 0 : 1)
-                .allowsHitTesting(visible && presentation.controlsVisible)
+                // Focus items report physical window coordinates, including on RTL systems.
+                .environment(\.layoutDirection, .leftToRight)
+                .opacity(mode == .hidden ? 0 : 1)
+                .accessibilityHidden(mode == .hidden)
+                .transaction { $0.animation = nil }
                 .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in
-                    if visible { avoidFocus(in: layout) }
+                    avoidFocus(in: placement, origin: proxy.frame(in: .global).origin)
                 }
                 // On Menu, wait for the browser focus notification rather than sampling the departing controls.
-                .task(id: visible) {
-                    if visible { avoidFocus(in: layout) }
+                .task(id: presentation.minimized && !obscured) {
+                    avoidFocus(in: placement, origin: proxy.frame(in: .global).origin)
                 }
             }
             .ignoresSafeArea()
-            if !mini { overlay }
+            if mode == .full { overlay }
         }
-        .onChange(of: obscured && presentation.controlsVisible, initial: true) { _, blocked in
-            if blocked { presentation.dismissControls() }
-        }
-        .onChange(of: mini) { _, minimized in
+        .allowsHitTesting(mode == .full || mode == .active)
+        .onChange(of: presentation.minimized) { _, minimized in
             if !minimized { corner = .bottomTrailing }
         }
-    }
-
-    private func avoidFocus(in layout: CornerLayout) {
-        guard presentation.minimized, !presentation.controlsVisible else { return }
-        if let card = browser.focusedFrame() {
-            let next = layout.avoiding(card, from: corner)
-            if next != corner { corner = next }
+        .task(id: mode) { @MainActor in
+            guard mode == .active else { return }
+            await Task.yield()
+            if !Task.isCancelled { selection = .expand }
+        }
+        .onChange(of: obscured && presentation.minimized && presentation.controlsVisible, initial: true) {
+            if obscured && presentation.minimized && presentation.controlsVisible {
+                presentation.dismissControls()
+            }
         }
     }
 
-    private func miniChrome(width: CGFloat) -> some View {
-        let name = title.allSatisfy(\.isWhitespace) ? "Now playing" : title
-        let status = buffering ? "Loading" : (playing ? "Playing" : "Paused")
-        return ZStack(alignment: .bottom) {
-            // The accessible picture remains present even with no HUD or known duration.
-            Color.clear
-            if presentation.controlsVisible {
-                MiniControls(
-                    width: width, title: name, playing: playing, buffering: buffering,
-                    onExpand: { presentation.expand() }, onToggle: onToggle, onClose: onClose
-                )
-                .onExitCommand {
-                    presentation.dismissControls()
+    private func avoidFocus(in placement: CornerPlacement, origin: CGPoint) {
+        guard mode == .passive, selection == nil, let frame = browser.focusedFrame() else { return }
+        let target = frame.offsetBy(dx: -origin.x, dy: -origin.y).insetBy(dx: -20, dy: -20)
+        if target.maxY < placement.slot(.bottomTrailing).minY {
+            if corner != .bottomTrailing { corner = .bottomTrailing }
+            return
+        }
+        guard placement.card.intersects(target) else { return }
+        if let next = Corner.allCases.first(where: { !placement.slot($0).intersects(target) }) {
+            corner = next
+        }
+    }
+
+    private var caption: some View {
+        let elapsed = durationMs > 0 ? min(max(positionMs, 0), durationMs) : max(positionMs, 0)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 12) {
+                if buffering {
+                    ProgressView().tint(mint).scaleEffect(0.55)
+                        .frame(width: 26, height: 26).accessibilityLabel("Buffering")
+                } else {
+                    Image(systemName: playing ? "play.fill" : "pause.fill")
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(mint)
+                        .accessibilityLabel(playing ? "Playing" : "Paused")
                 }
-            } else if buffering || !playing {
-                HStack(spacing: 10) {
-                    if buffering { LoadingMark() }
-                    Text(status).font(.system(size: width * 0.044, weight: .semibold))
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 20).padding(.vertical, 10)
-                .background(.black.opacity(0.84), in: Capsule())
-                .padding(width * 0.034)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                Text(verbatim: title.isEmpty ? "Now playing" : title)
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                Text(verbatim: clock(elapsed))
+                    .font(.system(size: 24, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.9))
+                    .environment(\.layoutDirection, .leftToRight)
+                    .layoutPriority(1)
             }
             if durationMs > 0 {
-                let fraction = min(1, max(0, CGFloat(positionMs) / CGFloat(durationMs)))
-                Capsule().fill(.black.opacity(0.68))
-                    .frame(height: max(3, width * 0.01))
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(Color(red: 0.27, green: 0.82, blue: 0.54))
-                            .frame(width: width * 0.92 * fraction)
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22))
+                        Capsule().fill(mint)
+                            .frame(width: proxy.size.width * CGFloat(elapsed) / CGFloat(durationMs))
                     }
-                    .padding(.horizontal, width * 0.04).padding(.bottom, width * 0.024)
-                    .accessibilityHidden(true)
+                }
+                .frame(height: 6)
+                .accessibilityHidden(true)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .accessibilityElement(children: presentation.controlsVisible ? .contain : .ignore)
-        .accessibilityAddTraits(presentation.controlsVisible ? .isModal : [])
-        .accessibilityIdentifier("tv.mini")
-        .accessibilityLabel(Text(name))
-        .accessibilityValue(Text(status))
+        .lineLimit(1)
+        .padding(.horizontal, 18)
+        .frame(height: CornerPlacement.caption)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var actionBar: some View {
+        HStack(spacing: 8) {
+            action(.expand, "Expand", "arrow.up.left.and.arrow.down.right", "tv.mini.expand") {
+                presentation.expand()
+            }
+            action(.toggle, playing ? "Pause" : "Play", playing ? "pause.fill" : "play.fill", "tv.mini.toggle", onToggle)
+            action(.close, "Close", "xmark", "tv.mini.close", onClose)
+        }
+        .padding(8)
+        .frame(height: CornerPlacement.bar)
+        .background(panel, in: Capsule())
+        .shadow(color: .black.opacity(0.5), radius: 16, y: 6)
+        .focusScope(controls)
+        .focusSection()
+        .onExitCommand {
+            presentation.dismissControls()
+        }
+    }
+
+    private func action(
+        _ action: Action, _ label: String, _ symbol: String, _ identifier: String, _ perform: @escaping () -> Void
+    ) -> some View {
+        let selected = selection == action
+        return Button(action: perform) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol).accessibilityHidden(true)
+                Text(verbatim: label).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .font(.system(size: 23, weight: .bold))
+            .foregroundStyle(selected ? panel : .white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(selected ? Color.white : Color.white.opacity(0.14), in: Capsule())
+        }
+        .buttonStyle(MiniActionStyle())
+        .focused($selection, equals: action)
+        .prefersDefaultFocus(action == .expand, in: controls)
+        .accessibilityLabel(Text(verbatim: label))
+        .accessibilityIdentifier(identifier)
     }
 }
 
-private struct VideoSurface: UIViewRepresentable {
-    let player: AVPlayer
-    let browser: BrowserFocus
+private struct MiniActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(configuration.isPressed ? 0.96 : 1)
+    }
+}
 
-    final class Picture: UIView {
-        override class var layerClass: AnyClass { AVPlayerLayer.self }
+private let panel = Color(red: 0.067, green: 0.078, blue: 0.11)
+private let mint = Color(red: 0.36, green: 0.88, blue: 0.65)
+
+private func clock(_ milliseconds: Int64) -> String {
+    let seconds = milliseconds / 1_000
+    let minutes = seconds / 60
+    if minutes >= 60 {
+        return String(format: "%lld:%02lld:%02lld", minutes / 60, minutes % 60, seconds % 60)
+    }
+    return String(format: "%lld:%02lld", minutes, seconds % 60)
+}
+
+private enum Corner: CaseIterable {
+    // Lift above a focused shelf before covering another card or its left-aligned heading.
+    case bottomTrailing, topTrailing, bottomLeading, topLeading
+}
+
+private struct CornerPlacement {
+    static let rim: CGFloat = 8
+    static let caption: CGFloat = 68
+    static let gap: CGFloat = 12
+    static let bar: CGFloat = 82
+    private let safe: CGRect
+    private let cardSize: CGSize
+    private let rtl: Bool
+    private let corner: Corner
+    var card: CGRect { slot(corner) }
+    var upper: Bool { corner == .topTrailing || corner == .topLeading }
+
+    var video: CGRect {
+        let width = card.width - 2 * Self.rim
+        return CGRect(x: card.minX + Self.rim, y: card.minY + Self.rim, width: width, height: width * 9 / 16)
     }
 
-    func makeUIView(context: Context) -> Picture {
-        let picture = Picture()
-        picture.isUserInteractionEnabled = false
-        picture.backgroundColor = .black
-        browser.surface = picture
-        return picture
+    func centerY(active: Bool) -> CGFloat {
+        card.midY + (active ? (upper ? 1 : -1) * (Self.bar + Self.gap) / 2 : 0)
     }
 
-    func updateUIView(_ picture: Picture, context: Context) {
-        if let layer = picture.layer as? AVPlayerLayer, layer.player !== player {
-            layer.videoGravity = .resizeAspect
-            layer.player = player
-        }
+    init(size: CGSize, insets: UIEdgeInsets, rtl: Bool, corner: Corner) {
+        self.corner = corner
+        self.rtl = rtl
+        safe = CGRect(origin: .zero, size: size).inset(by: UIEdgeInsets(
+            top: max(insets.top, size.height * 0.18), left: max(insets.left, size.width * 0.05),
+            bottom: max(insets.bottom, size.height * 0.055), right: max(insets.right, size.width * 0.05)
+        ))
+        let room = max(0, safe.height - Self.rim - Self.caption - Self.gap - Self.bar)
+        let width = max(2 * Self.rim, min(size.width * 0.25, safe.width * 0.46, room * 16 / 9 + 2 * Self.rim))
+        let height = Self.rim + (width - 2 * Self.rim) * 9 / 16 + Self.caption
+        cardSize = CGSize(width: width, height: height)
+    }
+
+    func slot(_ corner: Corner) -> CGRect {
+        let trailing = corner == .bottomTrailing || corner == .topTrailing
+        let bottom = corner == .bottomTrailing || corner == .bottomLeading
+        let x = trailing != rtl ? safe.maxX - cardSize.width : safe.minX
+        let y = bottom ? safe.maxY - cardSize.height : safe.minY
+        return CGRect(origin: CGPoint(x: x, y: y), size: cardSize)
     }
 }
 
 @MainActor
 private final class BrowserFocus {
-    weak var surface: UIView?
+    weak var window: UIWindow?
 
     func focusedFrame() -> CGRect? {
-        guard let window = surface?.window,
-              let item = UIFocusSystem.focusSystem(for: window)?.focusedItem,
+        guard let window, let item = UIFocusSystem.focusSystem(for: window)?.focusedItem,
               item.canBecomeFocused else { return nil }
         if let view = item as? UIView {
             guard view.window === window else { return nil }
@@ -183,134 +313,34 @@ private final class BrowserFocus {
     }
 }
 
-private enum Corner: CaseIterable {
-    case bottomTrailing, bottomLeading, topTrailing, topLeading
+private struct PlayerSurface: UIViewRepresentable {
+    let player: AVPlayer
+    let browser: BrowserFocus
 
-    var alignment: Alignment {
-        switch self {
-        case .bottomTrailing: .bottomTrailing
-        case .bottomLeading: .bottomLeading
-        case .topTrailing: .topTrailing
-        case .topLeading: .topLeading
+    final class Surface: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        weak var browser: BrowserFocus?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            browser?.window = window
         }
-    }
-}
 
-private struct CornerLayout {
-    let picture: CGSize
-    let insets: EdgeInsets
-    private let safe: CGRect
-    private let rtl: Bool
-
-    init(_ proxy: GeometryProxy, direction: LayoutDirection) {
-        let bounds = proxy.frame(in: .global)
-        let x = bounds.width * 0.05
-        let y = bounds.height * 0.056
-        let edges = proxy.safeAreaInsets
-        let leading = max(x, edges.leading)
-        let trailing = max(x, edges.trailing)
-        let top = max(y, edges.top)
-        let bottom = max(y, edges.bottom)
-        rtl = direction == .rightToLeft
-        insets = EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: trailing)
-        safe = CGRect(
-            x: bounds.minX + (rtl ? trailing : leading), y: bounds.minY + top,
-            width: max(0, bounds.width - leading - trailing), height: max(0, bounds.height - top - bottom)
-        )
-        let width = min(bounds.width * 0.31, bounds.height * 0.64, safe.width, safe.height * 16 / 9)
-        picture = CGSize(width: width, height: width * 9 / 16)
-    }
-
-    private func rect(_ corner: Corner) -> CGRect {
-        let trailing = corner == .bottomTrailing || corner == .topTrailing
-        let bottom = corner == .bottomTrailing || corner == .bottomLeading
-        let x = trailing != rtl ? safe.maxX - picture.width : safe.minX
-        let y = bottom ? safe.maxY - picture.height : safe.minY
-        return CGRect(origin: CGPoint(x: x, y: y), size: picture)
-    }
-
-    func avoiding(_ card: CGRect, from current: Corner) -> Corner {
-        let clearance = picture.width * 0.035
-        let avoid = card.insetBy(dx: -clearance, dy: -clearance)
-        if avoid.maxY < rect(.bottomTrailing).minY { return .bottomTrailing }
-        guard rect(current).intersects(avoid) else { return current }
-        return Corner.allCases.first { !rect($0).intersects(avoid) } ?? current
-    }
-}
-
-private struct LoadingMark: View {
-    var body: some View {
-        ProgressView().progressViewStyle(.circular).tint(.white)
-            .scaleEffect(0.65).frame(width: 32, height: 32)
-    }
-}
-
-private struct MiniButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.8 : 1)
-    }
-}
-
-private struct MiniControls: View {
-    let width: CGFloat
-    let title: String
-    let playing: Bool
-    let buffering: Bool
-    let onExpand: () -> Void
-    let onToggle: () -> Void
-    let onClose: () -> Void
-
-    private enum Action { case expand, toggle, close }
-    @FocusState private var focused: Action?
-    @Namespace private var controls
-
-    private var label: String {
-        switch focused ?? .expand {
-        case .expand: "Expand"
-        case .toggle: playing ? "Pause" : "Play"
-        case .close: "Close"
+        func display(_ player: AVPlayer) {
+            guard let video = layer as? AVPlayerLayer, video.player !== player else { return }
+            video.videoGravity = .resizeAspect
+            video.player = player
         }
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                if buffering { LoadingMark() }
-                Text(title).font(.system(size: width * 0.052, weight: .semibold))
-                    .lineLimit(1).truncationMode(.tail)
-            }
-            .frame(maxHeight: .infinity)
-            HStack(spacing: width * 0.068) {
-                button(.expand, "Expand", "arrow.up.left.and.arrow.down.right", "tv.mini.expand", onExpand)
-                button(.toggle, playing ? "Pause" : "Play", playing ? "pause.fill" : "play.fill", "tv.mini.toggle", onToggle)
-                button(.close, "Close", "xmark", "tv.mini.close", onClose)
-            }
-            .focusSection()
-            Text(label).font(.system(size: width * 0.046, weight: .bold))
-                .frame(maxHeight: .infinity).accessibilityHidden(true)
-        }
-        .padding(width * 0.04)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(.white)
-        .background(.black.opacity(0.75))
-        .focusScope(controls)
-        .onAppear { focused = .expand }
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        view.browser = browser
+        view.display(player)
+        return view
     }
 
-    private func button(_ action: Action, _ name: String, _ icon: String, _ id: String, _ perform: @escaping () -> Void) -> some View {
-        let selected = focused == action
-        return Button(action: perform) {
-            Image(systemName: icon)
-                .font(.system(size: width * 0.075, weight: .semibold))
-                .foregroundStyle(selected ? Color.black : Color.white)
-                .frame(width: width * 0.18, height: width * 0.18)
-                .background(selected ? Color.white : Color.black.opacity(0.75), in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(MiniButtonStyle())
-        .focused($focused, equals: action)
-        .prefersDefaultFocus(action == .expand, in: controls)
-        .accessibilityLabel(Text(name))
-        .accessibilityIdentifier(id)
+    func updateUIView(_ view: Surface, context: Context) {
+        view.display(player)
     }
 }

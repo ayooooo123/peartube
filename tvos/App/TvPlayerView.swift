@@ -2,6 +2,80 @@ import AVFoundation
 import SwiftUI
 import TVPlayerUI
 
+/// The app supplies the clock, title and chapter-aware scrubber. The library owns all transport controls.
+struct TvPlaybackHUD<Preview: View, Timeline: View>: View {
+    let title: String
+    let codec: String
+    let provider: String
+    @ObservedObject var clock: TvClockTicker
+    let remainingMs: Int64
+    let transport: TVTransport
+    @ViewBuilder var preview: () -> Preview
+    @ViewBuilder var timeline: () -> Timeline
+
+    var body: some View {
+        VStack {
+            HStack(alignment: .top, spacing: 24) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 36, weight: .heavy))
+                        .foregroundStyle(.white)
+                    if !codec.isEmpty {
+                        Text(codec)
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(TvColor.dim)
+                    }
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(clock.wallClockText)
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(.white)
+                    if let ends = clock.endsAtText(remainingMs: remainingMs) {
+                        Text(ends)
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(TvColor.ink.opacity(0.86))
+                    }
+                }
+                .fixedSize()
+                Text("STREAM · \(provider.uppercased())")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(TvColor.ink)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(TvColor.surface.opacity(0.76), in: Capsule())
+                    .frame(maxWidth: 350, alignment: .trailing)
+                    .layoutPriority(1)
+            }
+            .lineLimit(1)
+            .padding(.top, 46)
+
+            Spacer()
+
+            VStack(spacing: 18) {
+                preview()
+                transport.buttonStyle(TvActionPillButtonStyle(compact: true, fill: TvColor.raised.opacity(0.92)))
+                timeline()
+            }
+            .padding(.bottom, 48)
+        }
+        .padding(.horizontal, 80)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.72), location: 0.0),
+                    .init(color: .clear, location: 0.28),
+                    .init(color: .clear, location: 0.65),
+                    .init(color: Color.black.opacity(0.84), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+        )
+    }
+}
+
 /// Hardware-accelerated full-screen tvOS AVPlayer surface with YouTube TV / Apple TV+ Quick-Seek Overlay,
 /// progressive Siri Remote step acceleration, live `Ends at` HUD, and Stream & Decoder Info sheet.
 struct TvPlayerView: View {
@@ -183,116 +257,36 @@ struct TvPlayerView: View {
                 .transition(.opacity)
             }
 
-            // Full Translucent Apple TV+ Player HUD
             if hudVisible {
-                VStack {
-                    // Top header bar
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(session.title)
-                                .font(.system(size: 36, weight: .heavy))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            if !controller.codecSummary.isEmpty {
-                                Text(controller.codecSummary)
-                                    .font(.system(size: 20, weight: .medium))
-                                    .foregroundStyle(TvColor.dim)
-                            }
-                        }
-                        Spacer()
-                        HStack(spacing: 18) {
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Text(clock.wallClockText)
-                                    .font(.system(size: 26, weight: .bold))
-                                    .foregroundStyle(.white)
-                                if let ends = clock.endsAtText(remainingMs: max(0, controller.durationMs - controller.positionMs)) {
-                                    Text(ends)
-                                        .font(.system(size: 20, weight: .semibold))
-                                        .foregroundStyle(TvColor.ink.opacity(0.86))
-                                }
-                            }
-                            Text("STREAM · \(session.provider.uppercased())")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(TvColor.ink)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 8)
-                                .background(TvColor.surface.opacity(0.76), in: Capsule())
-                        }
-                    }
-                    .padding(.horizontal, 80)
-                    .padding(.top, 46)
-
-                    Spacer()
-
-                    // Bottom timeline + transport & secondary controls
-                    VStack(spacing: 18) {
-                        if let pending = scrubPendingMs {
-                            scrubPreview(targetMs: pending)
-                        }
-
-                        // The seek bar sits under the buttons: Down from a button lands on it, and Down on it
-                        // (nothing below) opens the chapter rail; Up goes back to the buttons.
-                        HStack(spacing: 16) {
-                            TVTransport(
-                                playing: controller.isPlaying,
-                                onToggle: {
-                                    controller.togglePlayPause()
-                                    scheduleHudAutoHide()
-                                },
-                                onSkip: { deltaMs in
-                                    controller.seekBy(deltaMs: deltaMs)
-                                    scheduleHudAutoHide()
-                                },
-                                onMinimize: { presentation.minimize() }
-                            )
-
-                            if nextQueuedItem() != nil {
-                                Button("Next") {
-                                    playNextEpisodeNow()
-                                }
-                                .buttonStyle(TvActionPillButtonStyle(compact: true))
-                            }
-
-                            Spacer()
-
-                            if !chapters.isEmpty {
-                                Button("Chapters") {
-                                    hudAutoHideTask?.cancel()
-                                    showChapterRail = true
-                                }
-                                .buttonStyle(TvActionPillButtonStyle(compact: true))
-                            }
-
-                            Button("Info") {
-                                showInfoSheet = true
-                            }
-                            .buttonStyle(TvActionPillButtonStyle(compact: true))
-
-                            Button("Stop") {
-                                onClose(.stop)
-                            }
-                            .buttonStyle(TvActionPillButtonStyle(compact: true))
-                        }
-
-                        scrubBar
-                    }
-                    .padding(.horizontal, 80)
-                    .padding(.bottom, 48)
+                TvPlaybackHUD(
+                    title: session.title, codec: controller.codecSummary, provider: session.provider,
+                    clock: clock, remainingMs: max(0, controller.durationMs - controller.positionMs),
+                    transport: TVTransport(
+                        playing: controller.isPlaying,
+                        onToggle: {
+                            controller.togglePlayPause()
+                            scheduleHudAutoHide()
+                        },
+                        onSkip: { deltaMs in
+                            controller.seekBy(deltaMs: deltaMs)
+                            scheduleHudAutoHide()
+                        },
+                        onMinimize: { presentation.minimize() },
+                        onNext: nextQueuedItem() == nil ? nil : playNextEpisodeNow,
+                        onChapters: chapters.isEmpty ? nil : {
+                            hudAutoHideTask?.cancel()
+                            showChapterRail = true
+                        },
+                        onInfo: { showInfoSheet = true },
+                        onStop: { onClose(.stop) }
+                    )
+                ) {
+                    if let pending = scrubPendingMs { scrubPreview(targetMs: pending) }
+                } timeline: {
+                    // Down from a button reaches the seek bar, then the chapter rail.
+                    scrubBar
                 }
                 .disabled(showChapterRail || showInfoSheet || upNextCountdown != nil)
-                .background(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.black.opacity(0.72), location: 0.0),
-                            .init(color: .clear, location: 0.28),
-                            .init(color: .clear, location: 0.65),
-                            .init(color: Color.black.opacity(0.84), location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .ignoresSafeArea()
-                )
             }
 
             // Focusable Skip Intro / Skip Credits floating pill (visible even when HUD is hidden)
@@ -980,7 +974,7 @@ final class TvPlayerController: ObservableObject {
 
 /// Seek track cut into chapter segments, with an optional pending fine-seek target and a lit chapter segment
 /// (the chapter focused in the rail).
-private struct TvSegmentedSeekBar: View {
+struct TvSegmentedSeekBar: View {
     let fraction: Double
     let pendingFraction: Double?
     let segments: [(from: Double, to: Double, chapter: Int)]

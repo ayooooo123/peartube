@@ -124,17 +124,29 @@ public struct TVTransport: View {
     private let onToggle: () -> Void
     private let onSkip: (Int64) -> Void
     private let onMinimize: () -> Void
+    private let onNext: (() -> Void)?
+    private let onChapters: (() -> Void)?
+    private let onInfo: (() -> Void)?
+    private let onStop: (() -> Void)?
 
     public init(
         playing: Bool,
         onToggle: @escaping () -> Void,
         onSkip: @escaping (Int64) -> Void,
-        onMinimize: @escaping () -> Void
+        onMinimize: @escaping () -> Void,
+        onNext: (() -> Void)? = nil,
+        onChapters: (() -> Void)? = nil,
+        onInfo: (() -> Void)? = nil,
+        onStop: (() -> Void)? = nil
     ) {
         self.playing = playing
         self.onToggle = onToggle
         self.onSkip = onSkip
         self.onMinimize = onMinimize
+        self.onNext = onNext
+        self.onChapters = onChapters
+        self.onInfo = onInfo
+        self.onStop = onStop
     }
 
     public var body: some View {
@@ -148,19 +160,41 @@ public struct TVTransport: View {
             Button { onSkip(-10_000) } label: {
                 Label("Back 10 seconds", systemImage: "gobackward.10")
             }
+            .labelStyle(.iconOnly)
             .accessibilityIdentifier("tv.transport.backward")
 
             Button { onSkip(10_000) } label: {
                 Label("Forward 10 seconds", systemImage: "goforward.10")
             }
+            .labelStyle(.iconOnly)
             .accessibilityIdentifier("tv.transport.forward")
 
             Button(action: onMinimize) {
                 Label("Minimize", systemImage: "arrow.down.right.and.arrow.up.left")
             }
             .accessibilityIdentifier("tv.transport.minimize")
+
+            if let onNext {
+                Button("Next", systemImage: "forward.end.fill", action: onNext)
+                    .accessibilityIdentifier("tv.transport.next")
+            }
+            if onChapters != nil || onInfo != nil || onStop != nil { Spacer(minLength: 16) }
+            if let onChapters {
+                Button("Chapters", systemImage: "list.bullet", action: onChapters)
+                    .accessibilityIdentifier("tv.transport.chapters")
+            }
+            if let onInfo {
+                Button("Info", systemImage: "info.circle", action: onInfo)
+                    .accessibilityIdentifier("tv.transport.info")
+            }
+            if let onStop {
+                Button("Stop", systemImage: "stop.fill", action: onStop)
+                    .accessibilityIdentifier("tv.transport.stop")
+            }
         }
-        .labelStyle(.iconOnly)
+        .labelStyle(.titleAndIcon)
+        .lineLimit(1)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear { playFocused = true }
     }
 }

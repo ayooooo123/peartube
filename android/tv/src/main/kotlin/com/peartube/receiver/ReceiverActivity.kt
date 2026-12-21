@@ -631,6 +631,42 @@ private data class TvUpNextCountdown(
     val totalSeconds: Int = 6,
 )
 
+// Keep the same browser, scroll state and focus tree when Close retires the presentation.
+@Composable
+internal fun TvPlayer.Browse(
+    model: TvModel,
+    title: String,
+    state: PlayerState,
+    obscured: Boolean,
+    onVideoObscured: (Boolean) -> Unit,
+    onExitApp: () -> Unit,
+    onToggle: () -> Unit,
+    onClose: () -> Unit,
+    onBounds: (Int, Int, Int, Int, Float) -> Unit,
+) {
+    MiniPlayer(
+        title = title,
+        playing = state.playing,
+        buffering = state.buffering,
+        positionMs = state.positionMs,
+        durationMs = state.durationMs ?: 0L,
+        onToggle = onToggle,
+        onClose = onClose,
+        onBounds = onBounds,
+        obscured = obscured,
+    ) {
+        TvRootScreen(
+            model = model,
+            onExitApp = onExitApp,
+            onOpenVideoPlayer = if (minimized) ({ if (!obscured) showControls() }) else null,
+            onVideoObscured = { covered ->
+                onVideoObscured(covered)
+                if (covered) dismissControls()
+            },
+        )
+    }
+}
+
 @Composable
 private fun TvAppRoot(
     activity: Activity,
@@ -1467,44 +1503,9 @@ private fun TvAppRoot(
         }
     }
 
-    if (handle == 0L || loadedPlayback == null) {
-        Box(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize()) {
-                openError?.let { err ->
-                    TvBanner(text = err, isError = true, onDismiss = { openError = null })
-                }
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    TvRootScreen(
-                        model = model,
-                        onExitApp = { activity.finish() },
-                    )
-                }
-            }
-            if (playbackRecovery.active) {
-                Row(
-                    Modifier
-                        .align(Alignment.Center)
-                        .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
-                        .padding(horizontal = 24.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
-                    Text(
-                        playbackRecovery.statusText.ifBlank { "Switching to another source…" },
-                        color = TvInk,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
-        return
-    }
-
     val showHud = (hudVisible || overlaySheet != null || state.ended || state.error != null) &&
         navState.overlay == TvOverlay.None && upNextCountdown == null
-    var browserObscured by remember(presentation) { mutableStateOf(false) }
+    var browserObscured by remember { mutableStateOf(false) }
 
     fun handleMediaKey(event: KeyEvent): Boolean {
         if (handle == 0L || currentPlay?.sessionId != model.activePlayback.value?.sessionId) return false
@@ -1556,37 +1557,57 @@ private fun TvAppRoot(
         return true
     }
 
-    if (minimized && currentPlay != null) {
-        DisposableEffect(host, presentation) {
-            setMiniMediaKeys(::handleMediaKey)
-            onDispose {
-                setMiniMediaKeys(null)
-                host.setMiniMode(false)
+    if (minimized || handle == 0L || loadedPlayback == null) {
+        if (minimized) {
+            val mediaKeys by rememberUpdatedState<VideoMediaKeys>(::handleMediaKey)
+            DisposableEffect(host, presentation) {
+                setMiniMediaKeys { event -> mediaKeys(event) }
+                onDispose {
+                    setMiniMediaKeys(null)
+                    host.setMiniMode(false)
+                }
             }
         }
-        presentation.MiniPlayer(
-            title = currentPlay.title.ifBlank { "PearTube" },
-            playing = state.playing,
-            buffering = state.buffering,
-            positionMs = state.positionMs,
-            durationMs = state.durationMs ?: 0L,
-            onToggle = ::toggleActiveStreamPlayPause,
-            onClose = ::stopPlayback,
-            onBounds = { left, top, width, height, radiusPx ->
-                host.setMiniMode(true, radiusPx)
-                host.place(left, top, width, height)
-            },
-            obscured = browserObscured || navState.overlay != TvOverlay.None,
-        ) {
-            TvRootScreen(
-                model = model,
-                onExitApp = { activity.finish() },
-                onOpenVideoPlayer = { if (!browserObscured && navState.overlay == TvOverlay.None) presentation.showControls() },
-                onVideoObscured = { obscured ->
-                    browserObscured = obscured
-                    if (obscured) presentation.dismissControls()
-                },
-            )
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                openError?.let { err ->
+                    TvBanner(text = err, isError = true, onDismiss = { openError = null })
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    presentation.Browse(
+                        model = model,
+                        title = currentPlay?.title.orEmpty().ifBlank { "PearTube" },
+                        state = state,
+                        obscured = browserObscured || navState.overlay != TvOverlay.None,
+                        onVideoObscured = { browserObscured = it },
+                        onExitApp = { activity.finish() },
+                        onToggle = ::toggleActiveStreamPlayPause,
+                        onClose = ::stopPlayback,
+                        onBounds = { left, top, width, height, radiusPx ->
+                            host.setMiniMode(true, radiusPx)
+                            host.place(left, top, width, height)
+                        },
+                    )
+                }
+            }
+            if (playbackRecovery.active) {
+                Row(
+                    Modifier
+                        .align(Alignment.Center)
+                        .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Text(
+                        playbackRecovery.statusText.ifBlank { "Switching to another source…" },
+                        color = TvInk,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
         }
         return
     }

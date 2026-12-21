@@ -295,8 +295,26 @@ class PausedVideoStopStartTest {
         leaveApp()
         Player.elapse(60_000L) // a minute of audio while away
         model.dispatchMediaAction(MediaAction.Stop)
-
         assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        returnToApp()
+
+        assertEquals("after the return", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+    }
+
+    @Test
+    fun stopPressedWhileAwayAfterSeekingBackKeepsThatPositionWhenTheAppReturns() {
+        show(playing = true)
+
+        leaveApp()
+        Player.elapse(60_000L) // a minute of audio while away
+        model.dispatchMediaAction(MediaAction.SeekTo, seekPositionMs = 2_000L)
+        Player.positionMs = 2_000L // the player reached the seek target
+        model.dispatchMediaAction(MediaAction.Stop)
+        assertEquals(2_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+        returnToApp()
+
+        // The screen last drew 5 000 before the app went away; closing it must not put that position back.
+        assertEquals("after the return", 2_000L, model.watchHistory.value[video.entry.key]?.positionMs)
     }
 
     @Test

@@ -57,7 +57,7 @@ class PausedVideoStopStartTest {
      * `pause` set it, `suspend` pauses, `resume` plays, and `resumePaused` stays paused. [calls] keeps their order and
      * handles; each open gets the next handle. [positionMs] is where the player is, and [elapse] moves it on only while the
      * transport plays. [seeks] keeps the seek targets; a seek does not move [positionMs], as when the player has not
-     * reached the target yet.
+     * reached the target yet. [durationMs] is 0 when the player does not know the duration, as native reports it.
      */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -66,6 +66,7 @@ class PausedVideoStopStartTest {
             var playing = false
             var buffering = false
             var positionMs = 5_000L
+            var durationMs = 120_000L
             val calls = mutableListOf<String>()
             val seeks = mutableListOf<Long>()
             val opened = AtomicLong()
@@ -93,7 +94,7 @@ class PausedVideoStopStartTest {
             @JvmStatic @Implementation fun resumePaused(handle: Long) { playing = false; calls += "resumePaused $handle" }
             @JvmStatic @Implementation fun state(handle: Long): String {
                 polled = handle
-                return """{"positionMs":$positionMs,"durationMs":120000,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
+                return """{"positionMs":$positionMs,"durationMs":$durationMs,"playing":$playing,"buffering":$buffering,"ended":false,"tracks":[]}"""
             }
         }
     }
@@ -111,10 +112,11 @@ class PausedVideoStopStartTest {
     }
 
     /** Opens [video] (handle 1) in the given transport state and waits until the player screen has read it. */
-    private fun show(playing: Boolean = false, buffering: Boolean = false) {
+    private fun show(playing: Boolean = false, buffering: Boolean = false, positionMs: Long = 5_000L) {
         Player.playing = playing
         Player.buffering = buffering
-        Player.positionMs = 5_000L
+        Player.positionMs = positionMs
+        Player.durationMs = 120_000L
         Player.opened.set(0)
         Player.polled = 0
         model.activeVideo.value = video
@@ -345,6 +347,22 @@ class PausedVideoStopStartTest {
         // Opening the video from Recent Watch starts at this resume position (AppModel.openRecentWatch).
         val recent = model.recentWatches.value.single { it.entryKey == video.entry.key }
         assertEquals("reopen from Recent Watch", 0L, RecentWatchStoreLogic.resumePositionMs(recent))
+    }
+
+    @Test
+    fun stopPressedWhileAwayWithoutAPositionOrDurationKeepsTheSavedPosition() {
+        show(positionMs = 65_000L) // paused at 65 000; the screen saves it when it opens
+        assertEquals("saved before Stop", 65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
+
+        leaveApp()
+        // The player reports 0 for its position and its duration, as for a stream it has not loaded, and no error.
+        // Nobody went back to the start.
+        Player.positionMs = 0L
+        Player.durationMs = 0L
+        model.dispatchMediaAction(MediaAction.Stop)
+        returnToApp()
+
+        assertEquals(65_000L, model.watchHistory.value[video.entry.key]?.positionMs)
     }
 
     @Test

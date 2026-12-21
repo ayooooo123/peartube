@@ -12,7 +12,7 @@ import { SEARCH } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { describeEntry, formatWatchUri } from './protocol.js'
 import { diversityBucketForAddress } from './private-overlay.js'
-import { MAX_URI, checkHit, fold, holdersIn, validId, words } from './search-query.js'
+import { MAX_URI, checkHit, fold, holdersIn, newRun, validId, words } from './search-query.js'
 
 export const SEARCH_TOPIC = hypercoreCrypto.hash(b4a.from('peartube/search/v2/0'))
 const MAX_HITS = 20
@@ -227,8 +227,9 @@ export function createGlobalSearch({
 
   // ---- asking (any node) ----
 
+  // A renewed run shows the old one's rows until a relay answers it.
   function rows(run, limit) {
-    const out = [...run.rows.values()].sort(
+    const out = [...(!run.answered && run.before ? run.before : run).rows.values()].sort(
       (a, b) =>
         b.exact - a.exact ||
         b.relays.size - a.relays.size ||
@@ -339,8 +340,7 @@ export function createGlobalSearch({
       )
       run.answered++
       applySearchHits(run, conn, hex, res)
-    } catch (err) {
-      void err
+    } catch {
       rollbackAsk(run, fromTopic, bucket)
       if (!closed) markRefused(conn)
     } finally {
@@ -381,9 +381,7 @@ export function createGlobalSearch({
     if (!session || closed) return
     const limit = Math.max(ASK_TOPIC, topicConns.size + ASK_TOPIC)
     const p = typeof session.refresh === 'function' ? session.refresh({ limit }) : null
-    p?.catch?.((err) => {
-      void err
-    })
+    p?.catch?.(() => {})
   }
 
   function askCurrentPeers(run, topics) {
@@ -403,11 +401,10 @@ export function createGlobalSearch({
     clearTimeout(idleTimer)
     idleTimer = null
     const prev = current
+    for (const r of [current, prewarm]) if (r) r.before = null // the 60 s window is over
     current = prewarm = null
     lastRefresh = 0
-    session?.destroy().catch((err) => {
-      void err
-    })
+    session?.destroy().catch(() => {})
     session = null
     leaveLanTopic?.('search:ask')
     for (const [conn, peerInfo] of topicConns) {
@@ -470,65 +467,62 @@ export function createGlobalSearch({
     const q = ws.join(' ')
     const runKey = `${q}\n${mid || ''}`
     const max = Math.min(MAX_HITS * ASK_TOPIC, Math.max(1, Number(limit) || MAX_HITS))
-    // The user's search, even pushed out of `runs`, stays readable while it takes late answers; others while fresh.
-    let run = current?.q === q && current.mid === mid ? current : runs.get(runKey)
+    // One live run per words and id, shared by the user's search and a prewarm, even if pushed out of `runs`. The
+    // user's stays readable while it takes late answers; others while fresh.
+    const same = (r) => r?.q === q && r.mid === mid
+    let run = [current, prewarm].find(same) ?? runs.get(runKey)
     if (cached) return run === current || run?.at >= Date.now() - FRESH_MS ? rows(run, max) : []
     runs.delete(runKey)
-    // An empty search is asked anew once it returned or the lookup ended; one still collecting is shared.
-    const spent = !run?.rows.size && !run?.pending && (run?.delivered || !session)
-    if (!run || Date.now() - run.at > FRESH_MS || spent) {
-      run = {
-        q,
-        mid,
-        at: Date.now(),
-        rows: new Map(),
-        asked: new Set(),
-        buckets: new Map(),
-        topicAsked: 0,
-        topicBudget: ASK_TOPIC,
-        nonTopicAsked: 0,
-        pending: 0,
-        answered: 0,
-        delivered: false,
-        waiters: []
-      }
-    }
+    // Asked again once no call waits on it, after FRESH_MS or an empty answer: a new run, which asks every peer
+    // again and shows the old rows (and keeps their holders) until a relay answers it.
+    if (!run || (!run.busy && (Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending))))
+      run = newRun(run, { q, mid, topicBudget: ASK_TOPIC })
     runs.set(runKey, run)
     while (runs.size > KEEP_RUNS) runs.delete(runs.keys().next().value)
-    background ? (prewarm = run) : (current = run)
-    const now = Date.now()
-    const topics = eligibleTopicConns(now)
-    const join = !session
-    const refresh =
-      !join && topics.length < ASK_TOPIC && (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
-    if (join || refresh) lastRefresh = now
-    if (!session) {
-      session = swarm.join(SEARCH_TOPIC, { server: false, client: true, limit: ASK_TOPIC })
-      joinLanTopic?.('search:ask', SEARCH_TOPIC)
-    } else if (refresh) {
-      refreshSession()
+    if (!background || same(current)) current = run
+    if (background || same(prewarm)) prewarm = run
+    run.busy++
+    try {
+      const now = Date.now()
+      const topics = eligibleTopicConns(now)
+      const join = !session
+      const refresh =
+        !join &&
+        topics.length < ASK_TOPIC &&
+        (!lastRefresh || now - lastRefresh >= refreshCooldownMs)
+      if (join || refresh) lastRefresh = now
+      if (!session) {
+        session = swarm.join(SEARCH_TOPIC, { server: false, client: true, limit: ASK_TOPIC })
+        joinLanTopic?.('search:ask', SEARCH_TOPIC)
+      } else if (refresh) {
+        refreshSession()
+      }
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(endSearch, idleMs)
+      idleTimer.unref?.()
+      askCurrentPeers(run, topics)
+      const waitForHits = join || refresh
+      if (run.answered === 0 || (waitForHits && run.rows.size === 0))
+        await waitForAsks(run, waitForHits)
+      if (closed) throw new Error('Node is closing')
+      if (!session) return []
+      if (!waitForHits && run.rows.size === 0 && !(await fallbackRefresh(run))) return []
+      if (prewarm === run) prewarm = null
+      run.delivered = true
+      return rows(run, max)
+    } finally {
+      run.busy--
     }
-    clearTimeout(idleTimer)
-    idleTimer = setTimeout(endSearch, idleMs)
-    idleTimer.unref?.()
-    askCurrentPeers(run, topics)
-    const waitForHits = join || refresh
-    if (run.answered === 0 || (waitForHits && run.rows.size === 0))
-      await waitForAsks(run, waitForHits)
-    if (closed) throw new Error('Node is closing')
-    if (!session) return []
-    if (!waitForHits && run.rows.size === 0 && !(await fallbackRefresh(run))) return []
-    if (prewarm === run) prewarm = null
-    run.delivered = true
-    return rows(run, max)
   }
 
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,
-  // then the newest: a cast link names them, so the TV can ask them for it.
-  // The search on screen counts even if prewarms pushed it out of `runs`.
+  // then the newest: a cast link names them, so the TV can ask them for it. Searches still live count even if pushed
+  // out of `runs`, and a renewed run keeps the old one's relays.
   const holdersOf = (file) => {
     const live = new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf))
-    return holdersIn(new Set([...runs.values(), current].filter(Boolean)), file, live)
+    const runsKept = [...runs.values(), current, prewarm].filter(Boolean)
+    const kept = runsKept.flatMap((r) => [!r.answered && r.before, r]).filter(Boolean)
+    return holdersIn(new Set(kept), file, live)
   }
 
   // Asks the peer on `conn` for one file by its id and title. A relay lets the asker read the core of each file it

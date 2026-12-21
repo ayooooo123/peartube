@@ -4,9 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -147,42 +145,6 @@ class LibraryCatalogTest {
         assertTrue(album.items[2].alts.any { it.key == "yt-9" })
         // All 5 original announce keys retained on the merged album tile
         assertEquals(5, album.keys.size)
-    }
-
-    @Test
-    fun rebuildHandsBackEveryTileThatDidNotChange() {
-        fun album(release: String, artist: String, name: String) = (1..3).map { n ->
-            entry(
-                key = "$release-$n",
-                id = "mb:$release:s01e0$n",
-                title = "$artist · $name",
-                season = 1,
-                episode = n,
-                seriesKey = "mb:$release",
-                music = MusicMeta("Song $n", artist),
-            )
-        }
-        val library = album("rel1", "Miles Davis", "Kind of Blue") +
-            album("rel2", "John Coltrane", "Blue Train") +
-            entry("m1", "imdb:tt0133093", "The Matrix", year = "1999")
-        val first = LibraryCatalog.build(library)
-        // A refresh parses every entry into a new object; only one Blue Train song cached more bytes.
-        val refreshed = library.map { if (it.key == "rel2-2") it.copy(cachedBytes = 1_000L) else it.copy() }
-
-        val next = LibraryCatalog.build(refreshed, previous = first)
-
-        assertEquals("reuse never changes the catalog", LibraryCatalog.build(refreshed), next)
-        assertSame("the film did not change", first.movies.single(), next.movies.single())
-        assertSame(
-            "Kind of Blue did not change",
-            first.albums.single { it.artist == "Miles Davis" },
-            next.albums.single { it.artist == "Miles Davis" },
-        )
-        assertNotSame(
-            "Blue Train changed",
-            first.albums.single { it.artist == "John Coltrane" },
-            next.albums.single { it.artist == "John Coltrane" },
-        )
     }
 
     @Test

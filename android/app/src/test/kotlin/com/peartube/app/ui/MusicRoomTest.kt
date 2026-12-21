@@ -346,20 +346,25 @@ class MusicRoomTest {
             FavoriteArtistFileStore(file).load().map { it.browseId })
     }
 
-    // Screens compare catalog lists on the main thread; an unchanged album must stay the same object to keep that cheap.
-    @Test fun aRefreshKeepsUnchangedAlbumsAsTheSameObjects() {
+    // Screens compare catalog lists on the main thread; an unchanged tile must stay the same object to keep that cheap.
+    @Test fun aRefreshKeepsUnchangedTilesAsTheSameObjects() {
         val a = song("a-1", "Song 1")
         val b = song("b-1", "Song 2", artist = "Artist B", album = "Album B")
-        val model = start { it.entries.value = listOf(a, b) }
+        val clip = Entry(
+            key = "clip-1", id = "clip-1", title = "Clip 1", size = 1_000_000L, sha256 = "sha-clip", local = true,
+            streamUrl = "", sourceKind = "channel", source = "",
+        )
+        val model = start { it.entries.value = listOf(a, b, clip) }
         val before = model.catalog.value
         // A refresh parses every entry into a new object; only the Album B song found a seeder.
-        model.entries.value = listOf(a.copy(), b.copy(seeders = 1))
+        model.entries.value = listOf(a.copy(), b.copy(seeders = 1), clip.copy())
         rule.waitForIdle()
         val after = model.catalog.value
         assertEquals("the catalog shows the new seeder", 1,
             after.albums.single { it.artist == "Artist B" }.items.single().entry.seeders)
         assertSame("Album A did not change", before.albums.single { it.artist == "Artist A" },
             after.albums.single { it.artist == "Artist A" })
+        assertSame("the clip did not change", before.clips.single(), after.clips.single())
     }
 
     @Test fun independentlyLikedCopiesMergeIntoOnePlayingRowAndQueueEntry() {

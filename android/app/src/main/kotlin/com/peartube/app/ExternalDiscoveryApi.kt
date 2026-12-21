@@ -1550,7 +1550,7 @@ object ExternalImageCache {
         return File(dir, "${sha256Hex(diskCacheKey(url))}.img")
     }
 
-    /** Writes [bytes] to [target] through a unique temp file beside it. Returns true when [target] holds them. */
+    /** Writes [bytes] to [target] through a unique temp file beside it. Returns true when the rename succeeds. */
     internal fun writeDiskAtomic(target: File?, bytes: ByteArray): Boolean {
         val file = target ?: return false
         val dir = file.parentFile ?: return false
@@ -5502,7 +5502,10 @@ object ExternalDiscoveryApi {
         return "art:$a::$b"
     }
 
-    /** Remembers [artUrl] as the art of [album]. Returns true when the art cache folder holds the URL too. */
+    /**
+     * Remembers [artUrl] as the art of [album]. Returns false when the URL is empty or not allowed, when there is no
+     * art cache folder, or when a write to that folder fails.
+     */
     fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true): Boolean {
         val cleanUrl = artUrl.trim()
         if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return false

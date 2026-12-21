@@ -342,19 +342,28 @@ androidComponents {
 // ~/.m2/repository. CI does not cache ~/.m2, so each fresh runner downloads it again, and an HTTP error from Maven
 // Central fails a test class. Gradle resolves the same jar instead: CI caches it with ~/.gradle/caches, and Gradle
 // retries transient errors. Robolectric then reads it offline from its directory.
-// The version is Robolectric 4.15.1's jar for @Config(sdk = [29]); change it with the Robolectric version.
-val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+// The versions are Robolectric 4.15.1's jars for @Config(sdk = [29, 34]); change them with the Robolectric version.
+// Each needs its own configuration: Gradle would resolve two versions of one module to the newer one.
+val robolectricSdk29: Configuration by configurations.creating { isTransitive = false }
+val robolectricSdk34: Configuration by configurations.creating { isTransitive = false }
+
+// Robolectric reads one directory and looks for the artifact-version file names that Gradle keeps.
+val robolectricSdks by tasks.registering(Sync::class) {
+    from(robolectricSdk29, robolectricSdk34)
+    into(layout.buildDirectory.dir("robolectric-sdks"))
+}
 
 tasks.withType<Test>().configureEach {
-    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
-    // Gradle keeps the jar under its artifact-version file name, which is the name Robolectric looks for.
+    val sdks = files(robolectricSdks)
+    inputs.files(sdks).withPropertyName("robolectricSdks").withPathSensitivity(PathSensitivity.RELATIVE)
     jvmArgumentProviders += CommandLineArgumentProvider {
-        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+        listOf("-Drobolectric.dependency.dir=${sdks.singleFile}")
     }
 }
 
 dependencies {
-    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    robolectricSdk29("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    robolectricSdk34("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
     implementation(project(":player-tv"))
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
@@ -369,6 +378,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
-    testImplementation("org.robolectric:robolectric:4.15.1") // keep robolectricSdk in step
+    testImplementation("org.robolectric:robolectric:4.15.1") // keep both robolectricSdk versions in step
     testImplementation("androidx.compose.ui:ui-test-junit4")
 }

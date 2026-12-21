@@ -1,4 +1,5 @@
 import AVFoundation
+import Network
 import SwiftUI
 import TVPlayerUI
 import UIKit
@@ -11,8 +12,83 @@ struct PlayerTestHost: App {
 
     var body: some Scene {
         WindowGroup {
-            PlayerTestSurface(player: player)
+            if ProcessInfo.processInfo.arguments.contains("production-root") {
+                ProductionRoot()
+            } else {
+                PlayerTestSurface(player: player)
+            }
         }
+    }
+}
+
+/// The center of the item that tvOS itself has focused. This never requests focus.
+@MainActor
+private func focusedPoint() -> String {
+    guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
+          let item = UIFocusSystem.focusSystem(for: window)?.focusedItem,
+          let space = item.parentFocusEnvironment?.focusItemContainer?.coordinateSpace else { return "" }
+    let rect = space.convert(item.frame, to: window)
+    return NSCoder.string(for: CGPoint(x: rect.midX, y: rect.midY))
+}
+
+/// The app's real root and model. The model never starts, so nothing listens or browses the network.
+@MainActor
+private struct ProductionRoot: View {
+    @StateObject private var silence = SilentServer()
+    @State private var focusPoint = ""
+    @StateObject private var model = TvAppModel()
+    @StateObject private var clock = TvClockTicker()
+
+    var body: some View {
+        TvRootView(model: model, clock: clock)
+            .preferredColorScheme(.dark)
+            .overlay(alignment: .bottomLeading) {
+                Text(verbatim: "Test").font(.system(size: 8)).opacity(0.02)
+                    .accessibilityIdentifier("test.focusPoint").accessibilityValue(focusPoint)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in
+                focusPoint = focusedPoint()
+            }
+            .onReceive(silence.$url) { url in
+                guard let url else { return }
+                // The relay and the stream both wait on this Mac, so Home loads nothing and no media plays.
+                model.relayUrl = url
+                model.startPlaybackSession(TvPlaybackSession(
+                    recentWatchId: "test:root", kind: "catalog", title: "Along the Northern Coast", subtitle: "",
+                    imdbId: "", mediaType: "movie", year: nil, season: nil, episode: nil, provider: "Test",
+                    streamUrl: url + "/stream.mp4", backdropUrl: "", startPositionMs: 0
+                ))
+            }
+            .task {
+                guard ProcessInfo.processInfo.arguments.contains("phone-pause") else { return }
+                // Well after the controls hide themselves.
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                model.activeVideoController?.pause()
+            }
+    }
+}
+
+/// Accepts loopback connections and never answers them.
+@MainActor
+private final class SilentServer: ObservableObject {
+    @Published private(set) var url: String?
+    private var listener: NWListener?
+    private var connections: [NWConnection] = []
+
+    init() {
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        guard let listener = try? NWListener(using: parameters) else { return }
+        self.listener = listener
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: .main)
+            Task { @MainActor in self?.connections.append(connection) }
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard state == .ready, let port = listener.port else { return }
+            Task { @MainActor in self?.url = "http://localhost:\(port.rawValue)" }
+        }
+        listener.start(queue: .main)
     }
 }
 
@@ -49,16 +125,8 @@ private struct PlayerTestSurface: View {
         .onPlayPauseCommand {
             if !closed { toggle() }
         }
-        // Read the OS focus item, not SwiftUI selection. No focus request or extra focusable view.
         .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in
-            guard let window = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first,
-                  let item = UIFocusSystem.focusSystem(for: window)?.focusedItem,
-                  let space = item.parentFocusEnvironment?.focusItemContainer?.coordinateSpace else {
-                focusPoint = ""
-                return
-            }
-            let rect = space.convert(item.frame, to: window)
-            focusPoint = NSCoder.string(for: CGPoint(x: rect.midX, y: rect.midY))
+            focusPoint = focusedPoint()
         }
     }
 

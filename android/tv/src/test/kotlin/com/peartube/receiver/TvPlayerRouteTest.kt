@@ -1,0 +1,258 @@
+package com.peartube.receiver
+
+import android.view.KeyEvent
+import android.view.Surface
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import com.peartube.app.Settings
+import com.peartube.app.player.NativePlayer
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.util.ReflectionHelpers
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** Sends remote keys to the real ReceiverActivity. Only the JNI player and the receiver's network are faked. */
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [29, 34],
+    application = ReceiverApp::class,
+    qualifiers = "w960dp-h540dp-land-tvdpi",
+    instrumentedPackages = ["com.peartube.app.player"],
+    shadows = [TvPlayerRouteTest.ShadowPlayer::class],
+)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class TvPlayerRouteTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val app = ApplicationProvider.getApplicationContext<ReceiverApp>()
+    private lateinit var controller: ActivityController<ReceiverActivity>
+    private val mini get() = rule.onNodeWithTag("tv.mini")
+    private val launcher get() = rule.onNodeWithTag("tv.nowPlaying")
+    private val expand get() = rule.onNodeWithTag("tv.mini.expand")
+    private fun action(label: String) = rule.onNodeWithContentDescription(label)
+
+    @Before
+    fun open() {
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        // From Android 11 the player asks its activity for a display. Robolectric attaches one only on request.
+        System.setProperty(ACTIVITY_CONTEXTS, "true")
+        ShadowPlayer.reset()
+        val quiet: (Boolean) -> Unit = {}
+        ReflectionHelpers.setField(ReflectionHelpers.getField<Any>(app, "availability"), "onActiveChanged", quiet)
+        Settings(tracker = "a".repeat(64)).save(File(app.noBackupFilesDir, "cast"))
+        // Let the playback sampler run without starting the engine.
+        ReflectionHelpers.getField<MutableStateFlow<Boolean>>(app.worker, "active").value = true
+        app.model.selectTab(TvTab.Library)
+        controller = Robolectric.buildActivity(ReceiverActivity::class.java).setup().windowFocusChanged(true)
+    }
+
+    @After
+    fun close() {
+        try {
+            controller.pause().stop().destroy()
+        } finally {
+            System.clearProperty(ACTIVITY_CONTEXTS)
+        }
+    }
+
+    private fun play(episode: Int? = null) {
+        val sessions = ReflectionHelpers.getField<MutableStateFlow<TvActivePlayback?>>(app.model, "_activePlayback")
+        sessions.value = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = "A walk along the coast",
+            streamUrl = "http://127.0.0.1:9/never-opened",
+            external = ActiveExternalPlayback(
+                title = "A walk along the coast",
+                mediaType = if (episode == null) "movie" else "series",
+                season = episode?.let { 1 },
+                episode = episode,
+            ),
+        )
+        rule.waitUntil(5_000) { rule.onAllNodesWithContentDescription("Pause").fetchSemanticsNodes().isNotEmpty() }
+        // The sampler reads the first position, frame and chapters a few ticks later.
+        settle(1_500)
+    }
+
+    private fun settle(ms: Long = 500) {
+        rule.mainClock.advanceTimeBy(ms)
+        rule.waitForIdle()
+    }
+
+    private fun press(code: Int) {
+        rule.runOnUiThread { controller.get().injectRemoteKey(code) }
+        settle()
+    }
+
+    /** Up leaves the page for its tab, then the tab for Now playing. */
+    private fun goToLauncher() {
+        repeat(2) { press(KeyEvent.KEYCODE_DPAD_UP) }
+        launcher.assertIsFocused()
+    }
+
+    @Test
+    fun backMovesOneSessionToTheCornerAndOnlyStopEndsIt() {
+        play()
+        action("Pause").assertIsDisplayed()
+        press(KeyEvent.KEYCODE_BACK)
+        action("Pause").assertDoesNotExist()
+        mini.assertDoesNotExist()
+        press(KeyEvent.KEYCODE_BACK)
+        mini.assertIsDisplayed()
+        launcher.assertIsDisplayed()
+
+        goToLauncher()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        expand.assertIsFocused()
+        press(KeyEvent.KEYCODE_BACK)
+        expand.assertDoesNotExist()
+        mini.assertIsDisplayed()
+
+        ShadowPlayer.commands.clear()
+        press(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        assertEquals(listOf("pause"), ShadowPlayer.commands)
+        expand.assertDoesNotExist()
+        goToLauncher()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        mini.assertDoesNotExist()
+        action("Play").assertIsDisplayed()
+        assertEquals("The corner reopened the video", listOf("pause"), ShadowPlayer.commands)
+
+        press(KeyEvent.KEYCODE_MEDIA_STOP)
+        assertEquals(listOf("pause", "close"), ShadowPlayer.commands)
+        launcher.assertDoesNotExist()
+        rule.onNodeWithText("Movies (0)").assertIsDisplayed()
+    }
+
+    @Test
+    fun aPhonePauseShowsTheHiddenControlsUntilBack() {
+        play()
+        press(KeyEvent.KEYCODE_BACK)
+        action("Pause").assertDoesNotExist()
+        rule.runOnUiThread { requireNotNull(app.model.remoteVideoController).pause() }
+        settle()
+        action("Play").assertIsDisplayed()
+        settle(6_000)
+        action("Play").assertIsDisplayed()
+
+        press(KeyEvent.KEYCODE_BACK)
+        settle(6_000)
+        action("Play").assertDoesNotExist()
+        mini.assertDoesNotExist()
+        press(KeyEvent.KEYCODE_BACK)
+        mini.assertIsDisplayed()
+    }
+
+    @Test
+    fun hidingTheControlsLeavesTheSkipButtonReadyForOneOk() {
+        ShadowPlayer.positionMs = 30_000L
+        ShadowPlayer.chapters = JSONArray().put(
+            JSONObject().put("title", "Intro").put("startMs", 10_000L).put("endMs", 90_000L),
+        )
+        play(episode = 2)
+        press(KeyEvent.KEYCODE_BACK)
+        action("Pause").assertDoesNotExist()
+        ShadowPlayer.commands.clear()
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals(listOf("seek 90000"), ShadowPlayer.commands)
+    }
+
+    private companion object {
+        const val ACTIVITY_CONTEXTS = "robolectric.createActivityContexts"
+    }
+
+    /** JNI boundary only: the JVM has no libpeartube. */
+    @Implements(value = NativePlayer::class, isInAndroidSdk = false)
+    class ShadowPlayer {
+        companion object {
+            val commands = CopyOnWriteArrayList<String>()
+            @Volatile var positionMs = 0L
+            @Volatile var chapters = JSONArray()
+            @Volatile private var playing = true
+            private var nextId = 0L
+
+            fun reset() {
+                commands.clear()
+                positionMs = 935_000L
+                chapters = JSONArray()
+                playing = true
+            }
+
+            @JvmStatic @Implementation
+            fun __staticinitialize__() {}
+
+            @JvmStatic @Implementation
+            fun openWithOptions(
+                url: String, soundfont: String?, audioMode: String?, frameRateMode: String?,
+                preferFel12Bit: Boolean, isBitTorrent: Boolean,
+            ): Long {
+                commands.add("open")
+                return ++nextId
+            }
+
+            @JvmStatic @Implementation
+            fun close(handle: Long) {
+                commands.add("close")
+            }
+
+            @JvmStatic @Implementation
+            fun play(handle: Long) {
+                commands.add("play")
+                playing = true
+            }
+
+            @JvmStatic @Implementation
+            fun pause(handle: Long) {
+                commands.add("pause")
+                playing = false
+            }
+
+            @JvmStatic @Implementation
+            fun seek(handle: Long, ms: Long) {
+                commands.add("seek $ms")
+                positionMs = ms
+            }
+
+            @JvmStatic @Implementation
+            fun state(handle: Long): String = JSONObject()
+                .put("positionMs", positionMs).put("durationMs", 3_600_000L)
+                .put("playing", playing).put("buffering", false).put("ended", false)
+                .put("tracks", JSONArray()).put("chapters", chapters)
+                .put("presentedFrames", 100L).put("lastPresentedPtsMs", positionMs)
+                .toString()
+
+            @JvmStatic @Implementation
+            fun registerSurface(surface: Surface, role: Int): Long = ++nextId
+
+            @JvmStatic @Implementation
+            fun surfaceRegistrationError(id: Long): String? = null
+
+            @JvmStatic @Implementation
+            fun retireSurface(id: Long, keepReceipt: Boolean): Int = 1
+
+            @JvmStatic @Implementation
+            fun surfaceRetirementStatus(id: Long): Int = 1
+        }
+    }
+}

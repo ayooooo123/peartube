@@ -44,7 +44,7 @@ import org.robolectric.util.ReflectionHelpers
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], application = ReceiverApp::class, qualifiers = "w960dp-h540dp-land-tvdpi")
+@Config(sdk = [29, 34], application = ReceiverApp::class, qualifiers = "w960dp-h540dp-land-tvdpi")
 @OptIn(ExperimentalTestApi::class)
 class ReceiverSettingsTest {
     @get:Rule val rule = createEmptyComposeRule()

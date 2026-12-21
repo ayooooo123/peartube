@@ -2,6 +2,122 @@ import UIKit
 import XCTest
 
 final class TVNowPlayingTests: XCTestCase {
+    // XCUI can stop reporting hasFocus on SwiftUI tabs. Match the center of the item that tvOS has
+    // focused against the tab's independent accessibility frame.
+    @MainActor
+    private func holdsFocus(_ tab: XCUIElement, status: XCUIElement, within seconds: TimeInterval) -> Bool {
+        let focused = NSPredicate { _, _ in
+            guard let value = status.value as? String, !value.isEmpty else { return false }
+            return tab.frame.contains(NSCoder.cgPoint(for: value))
+        }
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: focused, object: nil)], timeout: seconds) == .completed
+    }
+
+    /// The real root view, model and Menu routing. The stream never answers, so no media plays.
+    @MainActor
+    func testProductionRootKeepsOneSessionThroughMenuAndTabs() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let remote = XCUIRemote.shared
+        app.launchArguments = ["production-root"]
+        app.launch()
+
+        let home = app.buttons["nav.home"]
+        let account = app.buttons["nav.account"]
+        let launcher = app.buttons["tv.nowPlaying"]
+        let expand = app.buttons["tv.mini.expand"]
+        let transport = app.buttons["tv.transport.toggle"]
+        let mini = app.descendants(matching: .any)["tv.mini"]
+        let status = app.staticTexts["test.focusPoint"]
+
+        func expectFocus(_ button: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(button.waitForExistence(timeout: 5), file: file, line: line)
+            XCTAssertTrue(button.wait(for: \.hasFocus, toEqual: true, timeout: 3),
+                          "Expected focus on \(button.identifier)", file: file, line: line)
+        }
+        func attachScreen(_ name: String) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        // Pause first: the controls hide by themselves only while the video plays.
+        XCTAssertTrue(transport.waitForExistence(timeout: 10))
+        remote.press(.playPause)
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Play", timeout: 3))
+        remote.press(.menu)
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(launcher.exists)
+        // Up brings the hidden controls back, and the remote can still move between them.
+        remote.press(.up)
+        expectFocus(transport)
+        remote.press(.right)
+        expectFocus(app.buttons["tv.transport.backward"])
+        remote.press(.menu)
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        remote.press(.menu)
+        expectFocus(launcher)
+        XCTAssertTrue(mini.exists)
+        XCTAssertTrue(home.isSelected)
+        attachScreen("tv-production-corner")
+
+        remote.press(.select)
+        expectFocus(expand)
+        remote.press(.menu)
+        XCTAssertTrue(expand.waitForNonExistence(timeout: 5))
+        expectFocus(launcher)
+
+        // Menu on another tab goes Home. It does not touch the video or leave the app.
+        remote.press(.left)
+        XCTAssertTrue(holdsFocus(account, status: status, within: 5), "Got \(String(describing: status.value))")
+        remote.press(.select)
+        XCTAssertTrue(account.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        attachScreen("tv-production-account")
+        remote.press(.menu)
+        XCTAssertTrue(home.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(mini.exists)
+
+        // Await each hop, because a focus animation can outlive a simulated press.
+        for _ in 0..<7 {
+            if holdsFocus(launcher, status: status, within: 1) { break }
+            remote.press(.right)
+        }
+        XCTAssertTrue(holdsFocus(launcher, status: status, within: 2), "Got \(String(describing: status.value))")
+        remote.press(.select)
+        expectFocus(expand)
+        remote.press(.select)
+        expectFocus(transport)
+        // A replacement session would start playing.
+        XCTAssertEqual(transport.label, "Play")
+        for identifier in ["backward", "forward", "minimize", "info", "stop"] {
+            remote.press(.right)
+            expectFocus(app.buttons["tv.transport.\(identifier)"])
+        }
+        remote.press(.select)
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(launcher.exists)
+        XCTAssertFalse(mini.exists)
+        XCTAssertTrue(home.isSelected)
+        attachScreen("tv-production-after-stop")
+    }
+    /// The controls hide by themselves, then the host pauses the way a phone command does.
+    @MainActor
+    func testAPhonePauseShowsTheHiddenControls() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["production-root", "phone-pause"]
+        app.launch()
+        let transport = app.buttons["tv.transport.toggle"]
+        XCTAssertTrue(transport.waitForExistence(timeout: 10))
+        XCTAssertEqual(transport.label, "Pause")
+        XCTAssertTrue(transport.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(transport.waitForExistence(timeout: 15))
+        XCTAssertEqual(transport.label, "Play")
+    }
+
+
     @MainActor
     func testNowPlayingRemoteJourney() {
         continueAfterFailure = false
@@ -24,16 +140,10 @@ final class TVNowPlayingTests: XCTestCase {
                           "Expected focus on \(button.identifier)", file: file, line: line)
         }
 
-        // After the last UIKit surface is removed, XCUI stops reporting hasFocus on SwiftUI tabs.
-        // Match the system focus item's center against the tab's independent accessibility frame.
         func expectTabFocus(_ tab: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
             let status = app.staticTexts["browser.featured"]
-            let focused = NSPredicate { _, _ in
-                guard let value = status.value as? String, !value.isEmpty else { return false }
-                return tab.frame.contains(NSCoder.cgPoint(for: value))
-            }
-            let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: focused, object: nil)], timeout: 5)
-            XCTAssertEqual(result, .completed, "\(tab.identifier): expected focus in \(tab.frame), got \(String(describing: status.value))", file: file, line: line)
+            XCTAssertTrue(holdsFocus(tab, status: status, within: 5),
+                          "\(tab.identifier): expected focus in \(tab.frame), got \(String(describing: status.value))", file: file, line: line)
         }
 
         // A focus animation can outlive a simulated remote press. Await each hop, never repeat an input.

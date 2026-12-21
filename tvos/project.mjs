@@ -105,6 +105,9 @@ const config = {
       sources: [{ path: 'App', excludes: ['PearTubeTVApp.swift'] }, 'PlayerTestHost'],
       plist: 'build/PlayerTestHost-Info.plist',
       displayName: 'TV Player Test Host',
+      properties: {
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true }
+      },
       settings: {
         PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.tv.dev.playerhost',
         SKIP_INSTALL: 'YES'

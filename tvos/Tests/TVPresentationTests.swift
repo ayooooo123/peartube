@@ -94,6 +94,36 @@ final class TVPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testQueueAdvanceKeepsTheCornerUntilTheNextStreamResolvesOrFails() async {
+        let model = TvAppModel()
+        // Nothing listens on the discard port, so the next episode fails without leaving this machine.
+        model.relayUrl = "http://127.0.0.1:9"
+        let session = TvPlaybackSession(
+            recentWatchId: "test:queue", kind: "catalog", title: "Episode 1", subtitle: "", imdbId: "",
+            mediaType: "series", year: nil, season: 1, episode: 1, provider: "", streamUrl: "",
+            backdropUrl: "", startPositionMs: 0
+        )
+        model.startPlaybackSession(session)
+        model.videoPresentation.minimize()
+        model.videoQueue = (1...2).map {
+            TvVideoQueueItem(id: "\($0)", imdbId: "", mediaType: "series", title: "Test", episodeTitle: "",
+                             season: 1, episode: $0, backdropUrl: "")
+        }
+        model.videoQueueIndex = 0
+
+        model.playNextInQueue()
+        XCTAssertEqual(model.activePlayback?.id, session.id)
+        XCTAssertTrue(model.videoPresentation.minimized)
+        XCTAssertTrue(model.playBusy)
+
+        for _ in 0..<200 where model.playBusy { try? await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(model.playBusy)
+        XCTAssertNil(model.activePlayback)
+        XCTAssertFalse(model.videoPresentation.minimized)
+        XCTAssertTrue(model.noticeIsError)
+    }
+
+    @MainActor
     func testPauseRetainsTheCurrentItemAndStopReleasesIt() {
         let controller = TvPlayerController()
         let item = AVPlayerItem(asset: AVMutableComposition())

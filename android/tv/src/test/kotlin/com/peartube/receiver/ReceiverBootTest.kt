@@ -18,7 +18,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [29], application = Application::class)
+@Config(sdk = [29, 34], application = Application::class)
 class ReceiverBootTest {
     private val app = ApplicationProvider.getApplicationContext<Application>()
     private val actions = listOf(

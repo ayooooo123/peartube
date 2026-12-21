@@ -2,6 +2,7 @@ package com.peartube.receiver
 
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.BufferingStallTracker
 import com.peartube.shared.EngineTransport
@@ -15,12 +16,16 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.net.ConnectException
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
 
 class ReceiverAvailabilityTest {
     private val transitions = mutableListOf<Boolean>()
@@ -252,6 +257,42 @@ class ReceiverAvailabilityTest {
 @Config(sdk = [29], application = Application::class)
 class ReceiverAvailabilityAndroidTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun listeningNeverBlocksTheMainThreadAndTheLastRequestWins() {
+        val advertisers = CopyOnWriteArrayList<Thread>()
+        val traced = object : ContextWrapper(context) {
+            override fun getSystemService(name: String): Any? {
+                if (name == Context.NSD_SERVICE) advertisers.add(Thread.currentThread())
+                return super.getSystemService(name)
+            }
+        }
+        val server = TvRemoteServer(traced, { JSONObject() }, {}, {})
+        fun await(what: String, done: () -> Boolean) {
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (!done()) {
+                assertTrue(what, System.nanoTime() < deadline)
+                Thread.sleep(5)
+            }
+        }
+        try {
+            repeat(3) {
+                server.start("Living room")
+                server.stop()
+            }
+            server.start("Living room")
+            await("The last start must listen") { advertisers.size == 4 && server.listeningPort != 0 }
+            assertFalse("Bound on the main thread", Thread.currentThread() in advertisers)
+            val port = server.listeningPort
+            Socket("127.0.0.1", port).close()
+            server.start("Living room")
+            server.stop()
+            await("The last stop must close the port") { server.listeningPort == 0 }
+            assertThrows(ConnectException::class.java) { Socket("127.0.0.1", port).close() }
+        } finally {
+            server.stop()
+        }
+    }
 
     @Test
     fun identityUpdatesWhileStoppedNeverBindOrAdvertise() {

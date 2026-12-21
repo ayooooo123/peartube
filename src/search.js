@@ -474,7 +474,9 @@ export function createGlobalSearch({
     let run = current?.q === q && current.mid === mid ? current : runs.get(runKey)
     if (cached) return run === current || run?.at >= Date.now() - FRESH_MS ? rows(run, max) : []
     runs.delete(runKey)
-    if (!run || Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending)) {
+    // An empty search is asked anew once it returned or the lookup ended; one still collecting is shared.
+    const spent = !run?.rows.size && !run?.pending && (run?.delivered || !session)
+    if (!run || Date.now() - run.at > FRESH_MS || spent) {
       run = {
         q,
         mid,
@@ -492,10 +494,7 @@ export function createGlobalSearch({
       }
     }
     runs.set(runKey, run)
-    for (const k of runs.keys()) {
-      if (runs.size <= KEEP_RUNS) break
-      runs.delete(k)
-    }
+    while (runs.size > KEEP_RUNS) runs.delete(runs.keys().next().value)
     background ? (prewarm = run) : (current = run)
     const now = Date.now()
     const topics = eligibleTopicConns(now)
@@ -526,8 +525,11 @@ export function createGlobalSearch({
 
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,
   // then the newest: a cast link names them, so the TV can ask them for it.
-  const holdersOf = (file) =>
-    holdersIn(runs, file, new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf)))
+  // The search on screen counts even if prewarms pushed it out of `runs`.
+  const holdersOf = (file) => {
+    const live = new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf))
+    return holdersIn(new Set([...runs.values(), current].filter(Boolean)), file, live)
+  }
 
   // Asks the peer on `conn` for one file by its id and title. A relay lets the asker read the core of each file it
   // answers with on that connection, even on one it keeps to search; the answer itself is not used.

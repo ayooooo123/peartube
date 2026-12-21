@@ -51,9 +51,9 @@ export function checkHit(hit) {
   return entry
 }
 
-// The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, newest last, each
-// row's relays newest last): those in `live` first, then the newest, at most 4. Every result a search shows is a row
-// of its run, so each keeps its relays as long as the search is kept.
+// The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, a Map or Set,
+// newest last, each row's relays newest last): those in `live` first, then the newest, at most 4. Every result a
+// search shows is a row of its run, so each keeps its relays as long as the search is kept.
 export function holdersIn(runs, file, live) {
   const newest = new Set()
   for (const run of [...runs.values()].reverse()) {

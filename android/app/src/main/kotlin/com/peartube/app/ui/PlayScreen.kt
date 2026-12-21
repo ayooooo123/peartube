@@ -248,6 +248,8 @@ fun VideoSessionHost(
     var openError by remember { mutableStateOf<String?>(null) }
     var state by remember { mutableStateOf(PlayerState()) }
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
+    // Stop records the position that the player stopped at; closing the screen must not write its older copy over it.
+    var stopRecordedProgress by remember { mutableStateOf(false) }
     // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
@@ -343,12 +345,14 @@ fun VideoSessionHost(
                 durationMs = 0L,
                 buffering = false,
             )
-            val finalPos = if (resumeController.shouldPreserveResumeProgress) {
-                maxOf(resumePosition, lastGoodPositionMs)
-            } else {
-                maxOf(latestState.positionMs, lastGoodPositionMs)
+            if (!stopRecordedProgress) {
+                val finalPos = if (resumeController.shouldPreserveResumeProgress) {
+                    maxOf(resumePosition, lastGoodPositionMs)
+                } else {
+                    maxOf(latestState.positionMs, lastGoodPositionMs)
+                }
+                model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             }
-            model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             onMiniCutoutProviderChanged(null)
             val opened = handle
             handle = 0L
@@ -478,9 +482,11 @@ fun VideoSessionHost(
                     }
 
                     // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
-                    // its old value: read the player.
-                    private fun current(): PlayerState =
-                        if (handle != h) state else runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull() ?: state
+                    // its old value: read the player. null when this player is not open or does not answer.
+                    private fun live(): PlayerState? =
+                        if (handle != h) null else runCatching { PlayerState.parse(NativePlayer.state(h)) }.getOrNull()
+
+                    private fun current(): PlayerState = live() ?: state
 
                     override fun seekBy(deltaMs: Long) {
                         val st = current()
@@ -501,13 +507,19 @@ fun VideoSessionHost(
                     }
 
                     override fun stop() {
-                        val st = current()
+                        val fresh = live()
+                        val st = fresh ?: state
                         val finalPos = if (resumeController.shouldPreserveResumeProgress) {
                             maxOf(resumePosition, lastGoodPositionMs)
                         } else {
                             st.positionMs
                         }
-                        model.recordWatchProgress(liveEntry, finalPos, st.durationMs, forceSync = true)
+                        // A loaded player at 0 after it had played: the user went back to the start, so save the start.
+                        // Any other 0 is no position: nothing is saved, and the record on close stays as the fallback.
+                        val atStart = finalPos == 0L && lastGoodPositionMs > 0L &&
+                            fresh?.durationMs != null && fresh.error == null
+                        model.recordWatchProgress(liveEntry, finalPos, st.durationMs, forceSync = true, atStart = atStart)
+                        if (finalPos > 0L || atStart) stopRecordedProgress = true
                         // The screen closes its player only at the next recomposition, which waits until the app
                         // returns: suspend the player now so the video stops at once. ON_START then has nothing to do.
                         if (lifecycleSuspendedHandle == h) {

@@ -2690,8 +2690,15 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long?, forceSync: Boolean = false) {
-        if (positionMs <= 0) return
+    /** [atStart]: the user went back to the start, so a [positionMs] of 0 is the resume point, not a missing one. */
+    fun recordWatchProgress(
+        entry: Entry,
+        positionMs: Long,
+        durationMs: Long?,
+        forceSync: Boolean = false,
+        atStart: Boolean = false,
+    ) {
+        if (positionMs <= 0 && !atStart) return
         val now = System.currentTimeMillis()
         val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
         val locked = vaultStatus.value.locked

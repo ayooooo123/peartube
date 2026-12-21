@@ -15,9 +15,12 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.VideoDisplayMode
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
+import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.RecentWatchStoreLogic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -323,6 +326,15 @@ class PausedVideoStopStartTest {
 
         leaveApp()
         Player.elapse(60_000L) // a minute of audio while away
+        // Recent Watch holds that minute, so opening the video from there would resume at 65 s.
+        @Suppress("UNCHECKED_CAST")
+        (AppModel::class.java.getDeclaredField("_recentWatches").apply { isAccessible = true }.get(model) as MutableStateFlow<List<RecentWatchEntry>>)
+            .value = listOf(
+                RecentWatchEntry(
+                    id = "lib:${video.entry.key}", kind = "library", title = "Sample film", entryKey = video.entry.key,
+                    positionMs = 65_000L, durationMs = 120_000L,
+                ),
+            )
         model.dispatchMediaAction(MediaAction.SeekTo, seekPositionMs = 0L)
         Player.positionMs = 0L // the player reached the start
         model.dispatchMediaAction(MediaAction.Stop)
@@ -330,6 +342,9 @@ class PausedVideoStopStartTest {
 
         // The user went back to the start, so the next open starts there; no older position may come back.
         assertEquals(0L, model.watchHistory.value[video.entry.key]?.positionMs)
+        // Opening the video from Recent Watch starts at this resume position (AppModel.openRecentWatch).
+        val recent = model.recentWatches.value.single { it.entryKey == video.entry.key }
+        assertEquals("reopen from Recent Watch", 0L, RecentWatchStoreLogic.resumePositionMs(recent))
     }
 
     @Test

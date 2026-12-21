@@ -51,13 +51,10 @@ export function checkHit(hit) {
   return entry
 }
 
-// A new search run, replacing `old` (if any) for the same words and id. A renewed one keeps the last rows it had
-// (`before`) to show, with their relays, until a relay answers it; the TV that showed `old` still gets updates.
+// An empty search run replacing `old`; `before` lets a cast of an old row still shown find its relays.
 export function newRun(old, fields) {
-  const before = old?.rows.size ? old : old?.before
-  if (before) before.before = null
   return {
-    before,
+    before: old?.gen === fields.gen && old.rows.size ? old : null,
     busy: 0,
     at: Date.now(),
     rows: new Map(),
@@ -73,9 +70,9 @@ export function newRun(old, fields) {
   }
 }
 
-// The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, a Map or Set,
-// newest last, each row's relays newest last): those in `live` first, then the newest, at most 4. Every result a
-// search shows is a row of its run, so each keeps its relays as long as the search is kept.
+// The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, newest last, each
+// row's relays newest last): those in `live` first, then the newest, at most 4. Every result a search shows is a row
+// of its run, so each keeps its relays as long as the search is kept.
 export function holdersIn(runs, file, live) {
   const newest = new Set()
   for (const run of [...runs.values()].reverse()) {

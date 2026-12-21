@@ -66,8 +66,10 @@ export function createGlobalSearch({
   let idleTimer = null
   let current = null // the user's newest search, asked of connections that open while it lasts
   let prewarm = null // a background search still collecting, asked of them after `current`
+  let gen = 0 // counts lookups (`session`s); a run's `before` holds only within the lookup that renewed it
   let lastRefresh = 0
   const runs = new Map() // query key -> run, newest last
+  const inFlight = new Map() // query key -> run a call still waits on, even if pushed out of `runs`
   const controls = new Map() // conn -> Promise<control>
   const topicConns = new Map() // conn -> peerInfo, for connections the search lookup dialed
   const refusedConns = new Map() // conn -> timestamp until refused peer is skipped
@@ -227,9 +229,8 @@ export function createGlobalSearch({
 
   // ---- asking (any node) ----
 
-  // A renewed run shows the old one's rows until a relay answers it.
   function rows(run, limit) {
-    const out = [...(!run.answered && run.before ? run.before : run).rows.values()].sort(
+    const out = [...run.rows.values()].sort(
       (a, b) =>
         b.exact - a.exact ||
         b.relays.size - a.relays.size ||
@@ -401,7 +402,7 @@ export function createGlobalSearch({
     clearTimeout(idleTimer)
     idleTimer = null
     const prev = current
-    for (const r of [current, prewarm]) if (r) r.before = null // the 60 s window is over
+    gen++
     current = prewarm = null
     lastRefresh = 0
     session?.destroy().catch(() => {})
@@ -470,18 +471,18 @@ export function createGlobalSearch({
     // One live run per words and id, shared by the user's search and a prewarm, even if pushed out of `runs`. The
     // user's stays readable while it takes late answers; others while fresh.
     const same = (r) => r?.q === q && r.mid === mid
-    let run = [current, prewarm].find(same) ?? runs.get(runKey)
+    let run = inFlight.get(runKey) ?? [current, prewarm].find(same) ?? runs.get(runKey)
     if (cached) return run === current || run?.at >= Date.now() - FRESH_MS ? rows(run, max) : []
     runs.delete(runKey)
-    // Asked again once no call waits on it, after FRESH_MS or an empty answer: a new run, which asks every peer
-    // again and shows the old rows (and keeps their holders) until a relay answers it.
+    // Asked again once no call waits on it, after FRESH_MS or an empty answer: a new run, which asks every peer again.
     if (!run || (!run.busy && (Date.now() - run.at > FRESH_MS || (!run.rows.size && !run.pending))))
-      run = newRun(run, { q, mid, topicBudget: ASK_TOPIC })
+      run = newRun(run, { q, mid, gen, topicBudget: ASK_TOPIC })
     runs.set(runKey, run)
     while (runs.size > KEEP_RUNS) runs.delete(runs.keys().next().value)
     if (!background || same(current)) current = run
     if (background || same(prewarm)) prewarm = run
     run.busy++
+    inFlight.set(runKey, run)
     try {
       const now = Date.now()
       const topics = eligibleTopicConns(now)
@@ -511,18 +512,19 @@ export function createGlobalSearch({
       run.delivered = true
       return rows(run, max)
     } finally {
-      run.busy--
+      run.before = null
+      if (!--run.busy) inFlight.delete(runKey)
     }
   }
 
   // The relays that answered a hit for the file at `<blobs>:<blockOffset>`, the ones this node is connected to first,
   // then the newest: a cast link names them, so the TV can ask them for it. Searches still live count even if pushed
-  // out of `runs`, and a renewed run keeps the old one's relays.
+  // out of `runs`, and a renewed run keeps the old one's relays (a screen may still show its rows) until it returns.
   const holdersOf = (file) => {
     const live = new Set([...peerConnections()].filter((c) => !c.destroyed).map(hexOf))
-    const runsKept = [...runs.values(), current, prewarm].filter(Boolean)
-    const kept = runsKept.flatMap((r) => [!r.answered && r.before, r]).filter(Boolean)
-    return holdersIn(new Set(kept), file, live)
+    const kept = [...runs.values(), ...inFlight.values(), current, prewarm].filter(Boolean)
+    const all = kept.flatMap((r) => [r.gen === gen && r.before, r]).filter(Boolean)
+    return holdersIn(new Set(all), file, live)
   }
 
   // Asks the peer on `conn` for one file by its id and title. A relay lets the asker read the core of each file it

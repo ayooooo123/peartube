@@ -13,9 +13,16 @@ struct WorkerError: LocalizedError {
 final class Worker {
     var onEvent: (([String: Any]) -> Void)?
     private var transport: WorkerRPCTransport?
+    private let worklet: Worklet
     private let bonjour = BonjourHost()
     private var suspended = false
     private var closed = false
+    private var closeMessage: String?
+    private var exited = false
+
+    /// Why the worker closed, or `nil` while it is open. A closed worker never opens again; `AppModel` replaces it.
+    var closeReason: String? { closeMessage ?? transport?.closeReason }
+    var isClosed: Bool { closeReason != nil }
 
     init() throws {
         guard let bundle = Bundle.main.url(forResource: "worker", withExtension: "bundle") else {
@@ -32,10 +39,12 @@ final class Worker {
         } catch {
             throw WorkerError(message: "Cannot start the embedded P2P runtime: \(error)")
         }
+        self.worklet = worklet
         let stow = BareStowHost.IPC(rawIpc, kill: { worklet.terminate() }, timeout: 30)
-        Task.detached {
+        Task.detached { [weak self] in
             let code = await worklet.wait()
             stow.exited(code: code)
+            await self?.markExited()
         }
 
         self.transport = WorkerRPCTransport(
@@ -212,10 +221,24 @@ final class Worker {
         }
     }
 
+    private func markExited() { exited = true }
+
+    /// Waits until the worklet of a closed worker is gone, because it can hold the storage lock until then.
+    func waitForExit() async throws {
+        for tick in 0..<120 {
+            if closed && exited { return }
+            // `BareStowHost` stops a worklet after 5 s, but not one that only closed its end of the transport.
+            if tick == 60 { worklet.terminate() }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw WorkerError(message: "The previous P2P worker did not stop.")
+    }
+
     private func handleTransportDisconnect(_ message: String) {
         guard !closed else { return }
         bonjour.close()
         closed = true
+        closeMessage = message
         let active = transport
         transport = nil
         active?.close()
@@ -239,13 +262,5 @@ final class Worker {
         bonjour.refreshBrowsers()
     }
 
-    func close() {
-        guard !closed else { return }
-        bonjour.close()
-        closed = true
-        let active = transport
-        transport = nil
-        active?.close()
-        onEvent?(["event": "fatal", "error": "The P2P worker was closed."])
-    }
+    func close() { handleTransportDisconnect("The P2P worker was closed.") }
 }

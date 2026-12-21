@@ -5514,10 +5514,12 @@ object ExternalDiscoveryApi {
             if (diskDir != null) {
                 runCatching {
                     diskDir.mkdirs()
-                    val metaFile = File(diskDir, "alb_${ExternalImageCache.sha256Hex(key)}.url")
-                    val tmp = File(diskDir, "${metaFile.name}.tmp")
-                    tmp.writeText(cleanUrl, Charsets.UTF_8)
-                    if (!tmp.renameTo(metaFile)) tmp.delete()
+                    // Each write gets its own temp file: the account merge writes here from an IO thread
+                    // while players write from the main thread.
+                    ExternalImageCache.writeDiskAtomic(
+                        File(diskDir, "alb_${ExternalImageCache.sha256Hex(key)}.url"),
+                        cleanUrl.toByteArray(Charsets.UTF_8),
+                    )
                 }
             }
         }

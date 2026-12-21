@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import NoiseSecretStream from '@hyperswarm/secret-stream'
 import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
+import Protomux from 'protomux'
 import { Duplex } from 'streamx'
 import { PAIR, PAIR_CANDIDATE } from '../spec/protocols.js'
 import { openChannel, serveChannel } from '../src/control-channel.js'
@@ -371,6 +372,7 @@ function fakeDevice({ grants = null, inWriterOrder = undefined } = {}) {
 async function noiseLink(aKeyPair, bKeyPair) {
   let toA = null
   let toB = null
+  let heldFromB = null // what `b` sends while a test holds it
   const rawA = new Duplex({
     write(data, cb) {
       toB.push(data)
@@ -379,7 +381,8 @@ async function noiseLink(aKeyPair, bKeyPair) {
   })
   const rawB = new Duplex({
     write(data, cb) {
-      toA.push(data)
+      if (heldFromB) heldFromB.push(data)
+      else toA.push(data)
       cb(null)
     }
   })
@@ -393,6 +396,14 @@ async function noiseLink(aKeyPair, bKeyPair) {
   return {
     a,
     b,
+    holdB() {
+      heldFromB = heldFromB || []
+    },
+    releaseB() {
+      const held = heldFromB || []
+      heldFromB = null
+      for (const data of held) toA.push(data)
+    },
     close() {
       a.destroy()
       b.destroy()
@@ -1011,6 +1022,102 @@ test('a scan after a Cancel starts its own accept and shows the TV code', async 
   linked.close()
   phone.pairing.close()
   tv.pairing.close()
+})
+
+// A phone scanning a TV QR whose answers the test holds: `opening()` resolves once the phone's
+// pairing channel waits for the TV.
+async function heldTvLink() {
+  const phone = fakeDevice()
+  const tv = fakeDevice()
+  const tvEvents = []
+  tv.pairing.onEvent((ev) => tvEvents.push(ev.type))
+  const qr = tv.pairing.start({ mode: 'candidate', deviceName: 'TV' }).qrPayload
+  const conn = await noiseLink(phone.keyPair, tv.keyPair)
+  const scan = () => {
+    const accept = phone.pairing.accept({ uri: qr, phoneName: 'Phone', timeoutMs: 5_000 })
+    accept.catch(() => {})
+    return accept
+  }
+  return {
+    phone,
+    tv,
+    tvEvents,
+    conn,
+    scan,
+    attach() {
+      phone.attach(conn.a)
+      tv.attach(conn.b)
+    },
+    opening: () =>
+      eventually(() => Protomux.from(conn.a).opened({ protocol: PAIR_CANDIDATE.protocol })),
+    close() {
+      phone.pairing.cancel('cancelled')
+      conn.close()
+      phone.pairing.close()
+      tv.pairing.close()
+    }
+  }
+}
+
+test('a scan after a Cancel while the TV channel opens shows the TV code', async () => {
+  const run = await heldTvLink()
+  run.conn.holdB()
+  const first = run.scan()
+  run.attach()
+  assert.ok(await run.opening(), 'the phone opens the pairing channel')
+  run.phone.pairing.cancel('cancelled')
+  const second = run.scan()
+  run.conn.releaseB()
+  const [a, b] = [await settled(first), await settled(second)]
+  assert.equal(a.error, 'cancelled', 'the cancelled scan ends with the cancel')
+  assert.equal(b.error, undefined, `the new scan failed: ${b.error}`)
+  assert.ok(showsCodeOf(run.phone, run.tv), 'the phone shows the TV code')
+  assert.deepEqual(
+    run.tvEvents.filter((type) => type === 'phoneConnected'),
+    ['phoneConnected'],
+    'the TV takes only the new offer'
+  )
+  run.close()
+})
+
+for (const end of ['cancel', 'lock', 'close']) {
+  test(`a ${end} while the TV channel opens sends the TV no offer`, async () => {
+    const run = await heldTvLink()
+    run.conn.holdB()
+    const first = run.scan()
+    run.attach()
+    assert.ok(await run.opening(), 'the phone opens the pairing channel')
+    if (end === 'cancel') run.phone.pairing.cancel('cancelled')
+    else if (end === 'lock') run.phone.lockVault()
+    else run.phone.pairing.close()
+    run.conn.releaseB()
+    const a = await settled(first)
+    assert.ok(a.error && a.error !== 'still running', `the ended scan did not fail: ${a.error}`)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.deepEqual(run.tvEvents, [], 'the TV hears no offer of the ended scan')
+    run.close()
+  })
+}
+
+test('a Cancel after the offer sends the TV no reveal', async () => {
+  const run = await heldTvLink()
+  // The TV's answer to the offer waits until the phone cancelled.
+  run.tv.pairing.onEvent((ev) => {
+    if (ev.type === 'phoneConnected') run.conn.holdB()
+  })
+  const first = run.scan()
+  run.attach()
+  assert.ok(
+    await eventually(() => run.tvEvents.includes('phoneConnected')),
+    'the TV takes the offer'
+  )
+  run.phone.pairing.cancel('cancelled')
+  run.conn.releaseB()
+  const a = await settled(first)
+  assert.equal(a.error, 'cancelled', 'the cancelled scan ends with the cancel')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.ok(!run.tvEvents.includes('sas'), `the TV reached its code: ${run.tvEvents}`)
+  run.close()
 })
 
 test('a single-use invite takes no second request while its approve grants the first', async () => {

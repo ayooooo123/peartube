@@ -1,6 +1,7 @@
 package com.peartube.receiver
 
 import android.app.Service
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -28,6 +29,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -71,11 +73,34 @@ class ReceiverSettingsTest {
             assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE, service.foregroundServiceType)
             assertEquals(listOf(true), active)
             app.setKeepReceiverAvailable(false)
+            assertEquals(ReceiverService::class.java.name, shadowOf(app).nextStoppedService?.component?.className)
             assertEquals(listOf(true, false), active)
         } finally {
             controller.destroy()
         }
         assertEquals(listOf(true, false), active)
+    }
+
+    @Test
+    fun optingOutDuringBootCompletesForegroundDeliveryWithoutStartingTheReceiver() {
+        app.setKeepReceiverAvailable(true)
+        BootReceiver().onReceive(app, Intent(Intent.ACTION_BOOT_COMPLETED))
+        val queued = requireNotNull(shadowOf(app).nextStartedService)
+        app.setKeepReceiverAvailable(false)
+        assertNull(shadowOf(app).nextStoppedService)
+        val controller = Robolectric.buildService(ReceiverService::class.java).create()
+        val service = controller.get()
+        try {
+            assertEquals(Service.START_NOT_STICKY, service.onStartCommand(queued, 0, 1))
+            assertNotNull(shadowOf(service).lastForegroundNotification)
+            assertTrue(shadowOf(service).isStoppedBySelf)
+            assertTrue(active.isEmpty())
+        } finally {
+            controller.destroy()
+        }
+        assertTrue(shadowOf(service).isForegroundStopped)
+        assertFalse(ReceiverPreference.read(app))
+        assertTrue(active.isEmpty())
     }
 
     @Test

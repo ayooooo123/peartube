@@ -80,7 +80,7 @@ import androidx.compose.ui.unit.toSize
 import kotlin.math.roundToInt
 
 private val panel = Color(0xFF11141C)
-private val mint = Color(0xFF5CE0A6)
+private val lavender = Color(0xFFC2ADFF)
 private val shell = RoundedCornerShape(13.dp)
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
@@ -263,30 +263,31 @@ private fun chooseCorner(safe: Rect, card: IntSize, focus: Rect, rtl: Boolean, p
 @Composable
 private fun Caption(title: String, playing: Boolean, buffering: Boolean, positionMs: Long, durationMs: Long) {
     val elapsed = positionMs.coerceAtLeast(0).let { if (durationMs > 0) it.coerceAtMost(durationMs) else it }
-    val time = remember(elapsed / 1000) { clock(elapsed) }
+    val time = remember(elapsed / 1000, durationMs / 1000, durationMs > 0) {
+        if (durationMs > 0) "${clock(elapsed)} / ${clock(durationMs)}" else clock(elapsed)
+    }
     val status = when {
         buffering -> "Buffering"
         playing -> "Playing"
         else -> "Paused"
     }
-    Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        BasicText(
+            remember(title) { title.trim().ifEmpty { "Now playing" } },
+            style = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (buffering) {
-                CircularProgressIndicator(Modifier.size(13.dp).semantics { contentDescription = status }, color = mint, strokeWidth = 2.dp)
-            } else {
-                BasicText(
-                    status, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = TextStyle(color = mint, fontWeight = FontWeight.SemiBold),
-                    autoSize = TextAutoSize.StepBased(10.sp, 14.sp),
-                )
+                CircularProgressIndicator(Modifier.size(13.dp), color = lavender, strokeWidth = 2.dp)
             }
             BasicText(
-                remember(title) { title.trim().ifEmpty { "Now playing" } },
-                Modifier.weight(2.45f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+                status, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = TextStyle(color = lavender, fontWeight = FontWeight.SemiBold),
+                autoSize = TextAutoSize.StepBased(10.sp, 14.sp),
             )
             BasicText(
-                time, Modifier.weight(1.1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                time, Modifier.weight(1.7f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = TextStyle(
                     color = Color(0xFFE1E4EE), fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr,
                     textAlign = if (LocalLayoutDirection.current == LayoutDirection.Rtl) TextAlign.Left else TextAlign.Right,
@@ -297,7 +298,7 @@ private fun Caption(title: String, playing: Boolean, buffering: Boolean, positio
         Box(Modifier.fillMaxWidth().height(3.dp)) {
             if (durationMs > 0) {
                 Box(Modifier.fillMaxSize().clip(shell).background(Color(0xFF414758))) {
-                    Spacer(Modifier.fillMaxWidth(elapsed.toFloat() / durationMs).height(3.dp).background(mint))
+                    Spacer(Modifier.fillMaxWidth(elapsed.toFloat() / durationMs).height(3.dp).background(lavender))
                 }
             }
         }

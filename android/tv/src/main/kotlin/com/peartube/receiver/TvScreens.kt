@@ -33,7 +33,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -43,7 +42,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +75,9 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.tileFactsLine
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
+import com.peartube.player.tv.LocalVideoNavigationFocus
+import com.peartube.player.tv.VideoNavigationFocus
+import com.peartube.player.tv.videoReturnCard
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
@@ -104,26 +105,6 @@ private val DISCOVER_GENRES = listOf(
     "Animation" to "Animation",
     "Documentary" to "Documentary",
 )
-
-private class VideoNavigationFocus {
-    val launcher = FocusRequester()
-    var lastCard: FocusRequester? = null
-    var visitedNavigation = false
-    var returningFromControls = false
-}
-
-private val LocalVideoNavigationFocus = staticCompositionLocalOf<VideoNavigationFocus?> { null }
-
-// A shelf and its lazy rows are separate focus groups. Remember the leaf, not just the row.
-@Composable
-internal fun Modifier.videoReturnCard(): Modifier {
-    val navigation = LocalVideoNavigationFocus.current ?: return this
-    val card = remember { FocusRequester() }
-    DisposableEffect(navigation, card) {
-        onDispose { if (navigation.lastCard === card) navigation.lastCard = null }
-    }
-    return focusRequester(card).onFocusChanged { if (it.isFocused) navigation.lastCard = card }
-}
 
 @Composable
 private fun InitialContentFocus(delayMs: Long, key: Any? = Unit, secondKey: Any? = Unit, focus: suspend () -> Unit) {
@@ -164,7 +145,7 @@ fun TvRootScreen(
     val navigation = remember(navState.activeTab, navState.currentRoute) { VideoNavigationFocus() }
     val videoFocus = if (onOpenVideoPlayer != null) navigation else null
     LaunchedEffect(videoObscured) {
-        if (videoObscured) navigation.returningFromControls = false
+        if (videoObscured) navigation.cancelReturn()
         onVideoObscured(videoObscured)
     }
 
@@ -212,12 +193,9 @@ fun TvRootScreen(
         if (!videoObscured) {
             // Close removes the launcher. Menu keeps it and restores the previous card instead.
             if (videoFocus == null && navigation.returningFromControls) {
-                navigation.returningFromControls = false
                 view.requestFocus()
-                if (navState.currentRoute == TvRoute.Main &&
-                    tabFocusRequesters.getValue(navState.activeTab).requestFocus()
-                ) return@LaunchedEffect
-                contentFocusRequester.requestFocus()
+                val tab = if (navState.currentRoute == TvRoute.Main) tabFocusRequesters[navState.activeTab] else null
+                navigation.returnAfterClose(tab, contentFocusRequester)
                 return@LaunchedEffect
             }
             if (videoFocus == null) delay(80)
@@ -303,7 +281,7 @@ fun TvRootScreen(
                 .focusProperties {
                     onEnter = {
                         if (hasAnyModal) cancelFocusChange()
-                        else videoFocus?.returningFromControls = false
+                        else videoFocus?.cancelReturn()
                     }
                     if (videoFocus != null) onExit = { contentFocusRequester.saveFocusedChild() }
                 }
@@ -401,7 +379,7 @@ fun TvRootScreen(
                 videoLauncher = videoFocus?.launcher,
                 onOpenVideoPlayer = if (showVideoAction && onOpenVideoPlayer != null) {
                     {
-                        videoFocus.returningFromControls = true
+                        videoFocus.openControls()
                         onOpenVideoPlayer()
                     }
                 } else null,
@@ -409,18 +387,14 @@ fun TvRootScreen(
                     .align(Alignment.TopCenter)
                     .onFocusChanged {
                         topNavFocused = it.hasFocus
-                        if (it.hasFocus) videoFocus?.visitedNavigation = true
+                        if (it.hasFocus) videoFocus?.navigationFocused()
                     }
                     .focusProperties {
                         onEnter = {
                             if (hasAnyModal) {
                                 cancelFocusChange()
                             } else if (videoFocus?.returningFromControls == true) {
-                                // The stage restores its browser child (this group) on dismiss.
-                                videoFocus.returningFromControls = false
-                                if (videoFocus.lastCard?.requestFocus() == true ||
-                                    contentFocusRequester.restoreFocusedChild() || contentFocusRequester.requestFocus()
-                                ) cancelFocusChange()
+                                if (videoFocus.returnAfterDismiss(contentFocusRequester)) cancelFocusChange()
                             }
                         }
                     }

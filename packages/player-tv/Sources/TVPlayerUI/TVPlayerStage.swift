@@ -151,33 +151,31 @@ public struct TVPlayerStage<Overlay: View>: View {
 
     private var caption: some View {
         let elapsed = durationMs > 0 ? min(max(positionMs, 0), durationMs) : max(positionMs, 0)
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 12) {
+        let time = durationMs > 0 ? "\(clock(elapsed)) / \(clock(durationMs))" : clock(elapsed)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: title.isEmpty ? "Now playing" : title)
+                .font(.system(size: 27, weight: .semibold))
+                .foregroundStyle(.white)
+                .truncationMode(.tail)
+            HStack(spacing: 8) {
                 if buffering {
-                    ProgressView().tint(mint).scaleEffect(0.55)
-                        .frame(width: 26, height: 26).accessibilityLabel("Buffering")
-                } else {
-                    Image(systemName: playing ? "play.fill" : "pause.fill")
-                        .font(.system(size: 21, weight: .bold))
-                        .foregroundStyle(mint)
-                        .accessibilityLabel(playing ? "Playing" : "Paused")
+                    ProgressView().tint(lavender).scaleEffect(0.5)
+                        .frame(width: 22, height: 22).accessibilityHidden(true)
                 }
-                Text(verbatim: title.isEmpty ? "Now playing" : title)
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
-                Text(verbatim: clock(elapsed))
-                    .font(.system(size: 24, weight: .medium)).monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.9))
+                Text(buffering ? "Buffering" : playing ? "Playing" : "Paused")
+                    .foregroundStyle(lavender)
+                Spacer(minLength: 8)
+                Text(verbatim: time)
+                    .monospacedDigit().foregroundStyle(.white.opacity(0.9))
                     .environment(\.layoutDirection, .leftToRight)
-                    .layoutPriority(1)
             }
+            .font(.system(size: 22, weight: .medium))
+            .minimumScaleFactor(0.7)
             if durationMs > 0 {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.white.opacity(0.22))
-                        Capsule().fill(mint)
+                        Capsule().fill(lavender)
                             .frame(width: proxy.size.width * CGFloat(elapsed) / CGFloat(durationMs))
                     }
                 }
@@ -239,7 +237,7 @@ private struct MiniActionStyle: ButtonStyle {
 }
 
 private let panel = Color(red: 0.067, green: 0.078, blue: 0.11)
-private let mint = Color(red: 0.36, green: 0.88, blue: 0.65)
+private let lavender = Color(red: 0.76, green: 0.68, blue: 1)
 
 private func clock(_ milliseconds: Int64) -> String {
     let seconds = milliseconds / 1_000
@@ -257,7 +255,7 @@ private enum Corner: CaseIterable {
 
 private struct CornerPlacement {
     static let rim: CGFloat = 8
-    static let caption: CGFloat = 68
+    static let caption: CGFloat = 88
     static let gap: CGFloat = 12
     static let bar: CGFloat = 82
     private let safe: CGRect

@@ -26,6 +26,27 @@ public final class TVPlayer: ObservableObject {
         minimized = false
     }
 
+    /// The host supplies only currently active actions. One Menu press consumes one level.
+    public func handleExit(
+        chapters: (() -> Void)? = nil,
+        info: (() -> Void)? = nil,
+        cancelNextAndStop: (() -> Void)? = nil,
+        scrub: (() -> Void)? = nil,
+        quickSeek: (() -> Void)? = nil,
+        skip: (() -> Void)? = nil,
+        hud: (() -> Void)? = nil
+    ) {
+        if minimized {
+            dismissControls()
+        } else if let dismiss = chapters ?? info ?? cancelNextAndStop {
+            dismiss()
+        } else if let dismiss = scrub ?? quickSeek ?? skip ?? hud {
+            dismiss()
+        } else {
+            minimize()
+        }
+    }
+
     public func showControls() {
         guard minimized, !controlsVisible else { return }
         controlsVisible = true

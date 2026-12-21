@@ -63,7 +63,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +72,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.CatalogBrowseItem
+import com.peartube.player.tv.TvNowPlayingButton
+import com.peartube.player.tv.videoReturnCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
@@ -1307,16 +1308,7 @@ fun TvTopNavBar(
             }
             Spacer(Modifier.width(12.dp))
         }
-        TvFilterChip(
-            label = "Now playing",
-            selected = false,
-            restColor = TvBrandSoft.copy(alpha = 0.94f),
-            onClick = onOpenVideoPlayer,
-            modifier = Modifier
-                .testTag("tv.nowPlaying")
-                .then(if (videoLauncher != null) Modifier.focusRequester(videoLauncher) else Modifier)
-                .focusProperties { if (downTarget != null) down = downTarget },
-        )
+        TvNowPlayingButton(onOpenVideoPlayer, videoLauncher, downTarget)
     }
 }
 

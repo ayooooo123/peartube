@@ -31,6 +31,7 @@ test('the sampler starts on first use and stops after the idle window', async ()
 })
 
 test('a wait pending past the idle window does not spin the idle timer', async (t) => {
+  assert.equal(typeof runtimeGuards.createLazyBackoff, 'function')
   const backoff = runtimeGuards.createLazyBackoff({ maxDelay: 50, idleMs: 10 })
   // The sampler and idle timers are unref'd; hold the loop open while the wait is pending.
   const keepAlive = setInterval(() => {}, 1000)

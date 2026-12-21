@@ -51,10 +51,13 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1336,7 +1339,9 @@ fun VideoSessionHost(
     }
     Box(Modifier.fillMaxSize()) {
         Column(if (activePanel != null) Modifier.clearAndSetSemantics {} else Modifier) {
-            val slot = if (cinema) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+            // The page hides the status bar, but the camera hole stays: keep the picture below whichever is there.
+            val slot = if (cinema) Modifier.fillMaxSize()
+            else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).fillMaxWidth().aspectRatio(16f / 9f)
             Box(slot) {
                 Slot(host, Modifier.fillMaxSize()) { bounds ->
                     if (shouldReportPipSourceRect(latestMode, activity.isInPictureInPictureMode)) {

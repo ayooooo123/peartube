@@ -1693,7 +1693,7 @@ fn app_dir_name() -> &'static str {
 
 /// The same folders for the whole run, whatever the engine writes into them.
 static FOLDERS: LazyLock<engine_folders::Folders> =
-    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR));
+    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR, &Settings::load().tracker));
 
 /// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it could not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
@@ -1702,24 +1702,25 @@ pub fn node_storage_dir() -> PathBuf {
 
 /// Whether the engine finds an account in its folder, or one from before #769 beside it.
 pub fn engine_account() -> AccountStorage {
-    engine_folders::account(&FOLDERS.node)
+    engine_folders::account(&FOLDERS.node, &Settings::load().tracker)
 }
 
 /// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
 /// returns `false`, the engine must not start: the user has been told why, and this app must end.
 pub fn prepare_engine_folders() -> bool {
-    let (title, message) = match engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new)) {
+    let tracker = Settings::load().tracker;
+    let start = engine_folders::prepare(&STORE_DIR, &DATA_DIR, &tracker, |old, new| std::fs::rename(old, new));
+    let (title, message) = match start {
         engine_folders::Start::Ready => return true,
         engine_folders::Start::OtherAppOpen => (
             "Another PearTube is open",
             "An older PearTube is using your library. Quit it, then open this one again.".to_string(),
         ),
-        engine_folders::Start::Stuck(root) => (
+        engine_folders::Start::Stuck(folders) => (
             "PearTube can't open your account",
-            format!(
-                "It is in the trackers folder, in a place where this version does not take it over. PearTube changed \
-                 nothing.\n\nThe folder: {}",
-                root.display()
+            folders.iter().fold(
+                "Your account data is there, but this version would not find it. PearTube changed nothing.\n".to_string(),
+                |message, dir| format!("{message}\n{}", dir.display()),
             ),
         ),
     };

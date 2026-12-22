@@ -45,44 +45,74 @@ fn is_unused(dir: &Path) -> bool {
     }
 }
 
-/// `isNodeStore`: a real folder with a real `corestore/`.
+/// `isNodeStore`: a real folder with a real `corestore/`, and not one of the names that belong to the root.
 fn is_node_store(dir: &Path) -> bool {
-    [dir.to_path_buf(), dir.join("corestore")].iter().all(|it| it.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+    !dir.ends_with("node")
+        && !dir.ends_with("cast")
+        && [dir.to_path_buf(), dir.join("corestore")].iter().all(|it| it.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+}
+
+/// `findLegacyStore`: whether the engine takes an account over from these stores. `tracker` is the saved channel.
+fn takes_one(stores: &[PathBuf], tracker: &str) -> bool {
+    let mut accounts = stores.iter().filter(|dir| is_node_store(dir) && holds(dir, ACCOUNT_FILES) == Holds::Account);
+    if tracker.is_empty() {
+        return accounts.next().is_some() && accounts.next().is_none();
+    }
+    // The folder with the channel's name, or else the one account that owns the channel. The engine reads the owner
+    // from the identity; here nobody can tell, so any account may be the one.
+    let named = stores.iter().find(|dir| is_node_store(dir) && dir.ends_with(tracker.trim().to_lowercase()));
+    named.map_or_else(|| accounts.next().is_some(), |dir| holds(dir, ACCOUNT_FILES) == Holds::Account)
 }
 
 fn in_node(root: &Path) -> Holds {
     holds(&root.join("node"), ACCOUNT_FILES)
 }
 
-fn in_trackers(root: &Path) -> Holds {
+/// The folders in `trackers/`, or `None` if it cannot be read.
+fn trackers(root: &Path) -> Option<Vec<PathBuf>> {
     let dir = root.join("trackers");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => return Holds::Nothing,
-        Err(_) => return Holds::Unreadable,
-    };
-    let found: Vec<Holds> = entries
-        .map(|entry| match entry {
-            Ok(entry) if entry.path().is_file() => Holds::Nothing,
-            Ok(entry) => match holds(&entry.path(), ACCOUNT_FILES) {
-                Holds::Account | Holds::Data if !is_node_store(&entry.path()) => Holds::Stuck,
-                found => found,
-            },
-            Err(_) => Holds::Unreadable,
-        })
-        .collect();
-    [Holds::Unreadable, Holds::Account, Holds::Stuck, Holds::Data]
-        .into_iter()
-        .find(|it| found.contains(it))
-        .unwrap_or(Holds::Nothing)
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| !path.as_ref().is_some_and(|path| path.is_file()))
+            .collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+/// What the engine would take over from `trackers/`, if `node/` lets it.
+fn in_trackers(root: &Path, tracker: &str) -> Holds {
+    let Some(stores) = trackers(root) else { return Holds::Unreadable };
+    let found: Vec<Holds> = stores.iter().map(|dir| holds(dir, ACCOUNT_FILES)).collect();
+    if found.contains(&Holds::Unreadable) {
+        Holds::Unreadable
+    } else if found.contains(&Holds::Account) {
+        if takes_one(&stores, tracker) { Holds::Account } else { Holds::Stuck }
+    } else if found.contains(&Holds::Data) {
+        Holds::Data
+    } else {
+        Holds::Nothing
+    }
 }
 
 /// What the engine would open in this root.
-fn in_root(root: &Path) -> Holds {
-    match (in_node(root), in_trackers(root)) {
-        (Holds::Nothing, Holds::Account | Holds::Data) if !is_unused(&root.join("node")) => Holds::Stuck,
+fn in_root(root: &Path, tracker: &str) -> Holds {
+    match (in_node(root), in_trackers(root, tracker)) {
+        (found @ (Holds::Account | Holds::Unreadable), _) => found,
+        // Whatever is in node/, the engine opens that, and passes the account over.
+        (_, Holds::Account) if !is_unused(&root.join("node")) => Holds::Stuck,
+        (_, found @ (Holds::Account | Holds::Stuck | Holds::Unreadable)) => found,
         (Holds::Nothing, found) | (found, _) => found,
     }
+}
+
+/// Every folder with an account.
+fn accounts(root: &Path) -> Vec<PathBuf> {
+    let mut found = trackers(root).unwrap_or_default();
+    found.push(root.join("node"));
+    found.retain(|dir| holds(dir, ACCOUNT_FILES) == Holds::Account);
+    found
 }
 
 fn in_cast(root: &Path) -> Holds {
@@ -109,17 +139,17 @@ pub struct Folders {
     pub cast: PathBuf,
 }
 
-pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
+pub fn choose(old_root: &Path, new_root: &Path, tracker: &str) -> Folders {
     let root = |old| if old { old_root } else { new_root };
     Folders {
-        node: root(keep_old(in_root(old_root), in_root(new_root))).join("node"),
+        node: root(keep_old(in_root(old_root, tracker), in_root(new_root, tracker))).join("node"),
         cast: root(keep_old(in_cast(old_root), in_cast(new_root))).join("cast"),
     }
 }
 
 /// Whether the engine finds an account when it opens `node`.
-pub fn account(node: &Path) -> AccountStorage {
-    match node.parent().map_or(Holds::Nothing, in_root) {
+pub fn account(node: &Path, tracker: &str) -> AccountStorage {
+    match node.parent().map_or(Holds::Nothing, |root| in_root(root, tracker)) {
         Holds::Account => AccountStorage::Present,
         Holds::Unreadable | Holds::Stuck => AccountStorage::Unreadable,
         Holds::Data | Holds::Nothing => AccountStorage::Absent,
@@ -148,23 +178,41 @@ fn locked_by_another(file: &Path) -> bool {
 /// Moves the account and the receiver's folder, each with one rename. What does not move is used where it is
 /// (`choose`), and the next launch tries again. Call it once, after the single-instance lock.
 ///
-/// Only after `Ready` may this launch start the engine.
-pub fn prepare(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> Start {
-    if old_root != new_root {
-        if ["node", "trackers", "cast"].iter().any(|name| in_use(&old_root.join(name))) {
-            eprintln!("PearTube: another PearTube has the library in Caches open");
-            return Start::OtherAppOpen;
-        }
-        move_out(old_root, new_root, rename);
+/// Only after `Ready` may this launch start the engine. That holds for any choice made here: if an account exists in
+/// either place, `Ready` means that the engine opens one. It never writes a new identity beside a forgotten one.
+pub fn prepare(
+    old_root: &Path,
+    new_root: &Path,
+    tracker: &str,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Start {
+    let two_places = old_root != new_root;
+    if two_places && ["node", "trackers", "cast"].iter().any(|name| in_use(&old_root.join(name))) {
+        eprintln!("PearTube: another PearTube has the library in Caches open");
+        return Start::OtherAppOpen;
     }
-    let node = choose(old_root, new_root).node;
-    match node.parent() {
-        Some(root) if in_root(root) == Holds::Stuck => {
-            eprintln!("PearTube: the engine cannot open the account in {}", root.join("trackers").display());
-            Start::Stuck(root.to_path_buf())
-        }
-        _ => Start::Ready,
+    let readable = ![old_root, new_root].iter().any(|root| in_root(root, tracker) == Holds::Unreadable);
+    if !readable {
+        eprintln!("PearTube: nothing moves out of Caches: a folder cannot be read");
+    } else if two_places {
+        move_account(old_root, new_root, tracker, &rename);
     }
+    let node = choose(old_root, new_root, tracker).node;
+    let mut found = accounts(new_root);
+    if two_places {
+        found.extend(accounts(old_root));
+    }
+    if account(&node, tracker) != AccountStorage::Present && !found.is_empty() {
+        eprintln!("PearTube: the engine would open none of these accounts: {found:?}");
+        return Start::Stuck(found);
+    }
+    if found.len() > 1 {
+        eprintln!("PearTube: using the account of {}; accounts exist in {found:?}", node.display());
+    }
+    if two_places && readable {
+        move_cast(old_root, new_root, &rename);
+    }
+    Start::Ready
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,40 +220,46 @@ pub enum Start {
     Ready,
     /// An app from before the single-instance lock has a store open. The engine would open it, or take it over.
     OtherAppOpen,
-    /// This root has an account that the engine would pass over, and it would write a new one.
-    Stuck(PathBuf),
+    /// These folders have an account, and the engine would pass all of them over and write a new one.
+    Stuck(Vec<PathBuf>),
 }
 
-fn move_out(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) {
-    let (account, cast) = ((in_root(old_root), in_root(new_root)), (in_cast(old_root), in_cast(new_root)));
-    if [account.0, account.1, cast.0, cast.1].contains(&Holds::Unreadable) {
-        eprintln!("PearTube: nothing moves out of Caches: a folder cannot be read");
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+fn move_account(old_root: &Path, new_root: &Path, tracker: &str, rename: Rename) {
+    if !keep_old(in_root(old_root, tracker), in_root(new_root, tracker)) {
         return;
     }
-    let move_one = |name: &str, must_be_free: &[&str]| {
-        let old = old_root.join(name);
-        let moved = if must_be_free.iter().any(|name| !is_unused(&new_root.join(name))) {
-            Err(io::Error::other("Application Support has such a folder too"))
-        } else if old.is_symlink() {
-            // Someone put the folder elsewhere on purpose, and a relative link would break.
-            Err(io::Error::other("it is a link"))
-        } else {
-            std::fs::create_dir_all(new_root).and_then(|()| rename(&old, &new_root.join(name)))
-        };
-        match moved {
-            Ok(()) => eprintln!("PearTube: moved {name}/ out of Caches"),
-            Err(err) => eprintln!("PearTube: {name}/ stays in Caches and is used there: {err}"),
-        }
-    };
-    if keep_old(account.0, account.1) {
-        // Only the folder that the engine would open: a leftover trackers/ beside an account stays.
-        let name = if in_node(old_root) == Holds::Nothing { "trackers" } else { "node" };
-        if name == "node" || in_trackers(old_root) != Holds::Stuck {
-            move_one(name, &["node", name]);
-        }
+    // Only the folder that the engine would open in the new place.
+    let node = in_node(old_root);
+    match in_trackers(old_root, tracker) {
+        Holds::Account if node != Holds::Account => move_one(old_root, new_root, "trackers", &["node", "trackers"], rename),
+        Holds::Data if node == Holds::Nothing => move_one(old_root, new_root, "trackers", &["node", "trackers"], rename),
+        Holds::Stuck if node != Holds::Account => {}
+        _ => move_one(old_root, new_root, "node", &["node"], rename),
     }
-    if keep_old(cast.0, cast.1) {
-        move_one("cast", &["cast"]);
+}
+
+fn move_cast(old_root: &Path, new_root: &Path, rename: Rename) {
+    let (old, new) = (in_cast(old_root), in_cast(new_root));
+    if ![old, new].contains(&Holds::Unreadable) && keep_old(old, new) {
+        move_one(old_root, new_root, "cast", &["cast"], rename);
+    }
+}
+
+fn move_one(old_root: &Path, new_root: &Path, name: &str, must_be_free: &[&str], rename: Rename) {
+    let old = old_root.join(name);
+    let moved = if must_be_free.iter().any(|name| !is_unused(&new_root.join(name))) {
+        Err(io::Error::other("Application Support has such a folder too"))
+    } else if old.is_symlink() {
+        // Someone put the folder elsewhere on purpose, and a relative link would break.
+        Err(io::Error::other("it is a link"))
+    } else {
+        std::fs::create_dir_all(new_root).and_then(|()| rename(&old, &new_root.join(name)))
+    };
+    match moved {
+        Ok(()) => eprintln!("PearTube: moved {name}/ out of Caches"),
+        Err(err) => eprintln!("PearTube: {name}/ stays in Caches: {err}"),
     }
 }
 
@@ -265,10 +319,21 @@ mod tests {
             roots
         }
         fn prepare(&self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> Start {
-            prepare(&self.0.join("Caches"), &self.0.join("Support"), rename)
+            prepare(&self.0.join("Caches"), &self.0.join("Support"), "", rename)
         }
         fn choose(&self) -> Folders {
-            choose(&self.0.join("Caches"), &self.0.join("Support"))
+            choose(&self.0.join("Caches"), &self.0.join("Support"), "")
+        }
+        /// Runs the launch, and names what stopped it.
+        fn launch(&self) -> &'static str {
+            match self.prepare(rename) {
+                Start::Ready => "ready",
+                Start::OtherAppOpen => "other app",
+                Start::Stuck(folders) => {
+                    assert!(!folders.is_empty() && folders.iter().all(|dir| dir.starts_with(&self.0)), "{folders:?}");
+                    "stuck"
+                }
+            }
         }
         fn opened(&self) -> String {
             opened_by_the_engine(&[self]).remove(0)
@@ -336,8 +401,7 @@ mod tests {
             let roots = Roots::new(old, new);
             // The second launch must change nothing.
             for launch in ["first", "second"] {
-                let start = if *opened == STUCK { Start::Stuck(roots.0.join("Caches")) } else { Start::Ready };
-                assert_eq!(roots.prepare(rename), start, "{name}, {launch} launch");
+                assert_eq!(roots.launch(), if *opened == STUCK { STUCK } else { "ready" }, "{name}, {launch} launch");
                 assert_eq!(roots.files("Caches"), *old_left, "{name}: Caches, {launch} launch");
                 assert_eq!(roots.files("Support"), *new_left, "{name}: Application Support, {launch} launch");
             }
@@ -355,8 +419,7 @@ mod tests {
             let roots = Roots::new(&[TRACKERS_STORE, TRACKERS], new);
             std::fs::create_dir(roots.0.join("empty")).unwrap();
             std::os::unix::fs::symlink("../empty", roots.0.join("Caches/node")).unwrap();
-            let start = if stuck { Start::Stuck(roots.0.join("Caches")) } else { Start::Ready };
-            assert_eq!(roots.prepare(rename), start);
+            assert_eq!(roots.launch(), if stuck { "stuck" } else { "ready" });
             assert_eq!(roots.opened(), if stuck { "" } else { "Caches trackers/default/identity.json" });
         }
     }
@@ -387,8 +450,85 @@ mod tests {
     fn one_place_for_both_moves_nothing() {
         let roots = Roots::new(&[NODE], &[]);
         let only = roots.0.join("Caches");
-        assert_eq!(prepare(&only, &only, |_, _| panic!("nothing to move")), Start::Ready);
-        assert_eq!(choose(&only, &only).node, only.join("node"));
+        assert_eq!(prepare(&only, &only, "", |_, _| panic!("nothing to move")), Start::Ready);
+        assert_eq!(choose(&only, &only, "").node, only.join("node"));
+    }
+
+    #[test]
+    fn an_existing_account_opens_or_nothing_starts() {
+        const NODES: [&str; 6] = ["missing", "empty", "log", "store", "account", "link"];
+        const TRACKERS: [&str; 6] = ["missing", "default", "node", "cast", "without corestore", "two accounts"];
+        let write = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, path.file_stem().unwrap().as_encoded_bytes()).unwrap();
+        };
+        let fill = |root: &Path, node: &str, trackers: &str| {
+            std::fs::create_dir_all(root).unwrap();
+            match node {
+                "empty" => std::fs::create_dir(root.join("node")).unwrap(),
+                "log" => write(root.join(LOG)),
+                "store" => write(root.join(STORE)),
+                "account" => {
+                    write(root.join(STORE));
+                    write(root.join(NODE));
+                }
+                "link" => std::os::unix::fs::symlink("../empty", root.join("node")).unwrap(),
+                _ => {}
+            }
+            let names: &[&str] = match trackers {
+                "missing" => &[],
+                "without corestore" => &["default"],
+                "two accounts" => &["default", "linked"],
+                name => &[name],
+            };
+            for name in names {
+                write(root.join("trackers").join(name).join("identity.json"));
+                if trackers != "without corestore" {
+                    write(root.join("trackers").join(name).join("corestore/db/CURRENT"));
+                }
+            }
+        };
+        let mut launched = Vec::new();
+        for (old_node, old_trackers, new_node, new_trackers) in NODES.iter().flat_map(|a| {
+            TRACKERS.iter().flat_map(move |b| NODES.iter().flat_map(move |c| TRACKERS.iter().map(move |d| (a, b, c, d))))
+        }) {
+            let name = format!("Caches: node {old_node}, trackers {old_trackers}; Support: node {new_node}, trackers {new_trackers}");
+            let roots = Roots::new(&[CAST], &[]);
+            std::fs::create_dir(roots.0.join("empty")).unwrap();
+            fill(&roots.0.join("Caches"), old_node, old_trackers);
+            fill(&roots.0.join("Support"), new_node, new_trackers);
+            let exists = [old_node, new_node].contains(&&"account") || [old_trackers, new_trackers].iter().any(|it| **it != "missing");
+            // No launch stops without need: the engine can open an account in place, or after the one possible move.
+            let free = |node: &str| ["missing", "empty"].contains(&node);
+            let opens = |node: &str, trackers: &str| node == "account" || (free(node) && trackers == "default");
+            let moves = *old_trackers == "default" && free(new_node) && *new_trackers == "missing";
+            let can_open = opens(old_node, old_trackers) || opens(new_node, new_trackers) || moves;
+            let before = (roots.files("Caches"), roots.files("Support"));
+            let start = roots.launch();
+            assert_eq!(start, if can_open || !exists { "ready" } else { "stuck" }, "{name}");
+            let after = (roots.files("Caches"), roots.files("Support"));
+            assert_eq!(before.0.len() + before.1.len(), after.0.len() + after.1.len(), "{name}: a file is lost");
+            assert!(start == "ready" || (exists && before == after), "{name}: stopped, but not untouched");
+            assert_eq!(roots.launch(), start, "{name}: the second launch");
+            launched.push((name, exists, start, roots));
+        }
+        // The engine's own code, last, because it moves the store that it takes over.
+        let opens = opened_by_the_engine(&launched.iter().map(|(.., roots)| roots).collect::<Vec<_>>());
+        for ((name, exists, start, _), opened) in launched.iter().zip(&opens) {
+            // Without an account the engine may find a store, which has no identity.
+            assert_eq!(opened == "identity", *exists && *start == "ready", "{name}: {start}, the engine opened {opened:?}");
+        }
+    }
+
+    #[test]
+    fn the_saved_channel_names_the_account() {
+        let both = [TRACKERS_STORE, TRACKERS, "trackers/cafe/corestore/db/CURRENT", "trackers/cafe/identity.json"];
+        // The saved channel, and whether the engine takes an account over.
+        for (tracker, ready) in [("", false), ("cafe", true), ("CAFE", true)] {
+            let roots = Roots::new(&both, &[]);
+            let start = prepare(&roots.0.join("Caches"), &roots.0.join("Support"), tracker, rename);
+            assert_eq!(start == Start::Ready, ready, "{tracker:?}");
+        }
     }
 
     #[test]
@@ -411,9 +551,11 @@ mod tests {
             mode(0o000);
             let ready = roots.prepare(rename);
             let used = roots.choose().node;
-            let found = account(&used);
+            let found = account(&used, "");
             mode(0o700);
-            assert_eq!(ready, Start::Ready, "{name}");
+            // An account that this launch would not open stops it. Else the app shows that it cannot read the folder.
+            let other = known == AccountStorage::Unreadable && old.contains(&NODE) && new.contains(&NODE);
+            assert_eq!(ready == Start::Ready, !other, "{name}");
             assert_eq!(used, roots.0.join(node), "{name}");
             assert_eq!(found, known, "{name}");
             assert_eq!(roots.files("Caches"), old, "{name}: Caches");

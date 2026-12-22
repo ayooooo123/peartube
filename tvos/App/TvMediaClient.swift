@@ -287,24 +287,15 @@ actor TvMediaClient {
         )
     }
 
-    func fetchLibraryEntries(relayUrl: String?) async -> [TvLibraryEntry] {
+    /// The relay's library, or nil when the relay does not answer with one.
+    func fetchLibraryEntries(relayUrl: String?) async -> [TvLibraryEntry]? {
         guard let relay = cleanBase(relayUrl),
-              let url = URL(string: "\(relay)/v1/entries") else {
-            return []
+              let url = URL(string: "\(relay)/v1/entries"),
+              let reply = await getJSONDict(url: url, timeout: 10),
+              let rows = reply["results"] as? [[String: Any]] else {
+            return nil
         }
-        guard let data = await getData(url: url, timeout: 10),
-              let raw = try? JSONSerialization.jsonObject(with: data) else {
-            return []
-        }
-        let array: [[String: Any]]
-        if let list = raw as? [[String: Any]] {
-            array = list
-        } else if let dict = raw as? [String: Any], let list = dict["entries"] as? [[String: Any]] {
-            array = list
-        } else {
-            return []
-        }
-        return array.compactMap { row in
+        return rows.compactMap { row in
             let key = (row["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let title = (row["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !key.isEmpty, !title.isEmpty else { return nil }

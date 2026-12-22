@@ -386,10 +386,14 @@ final class TvAppModel: ObservableObject {
         showToast("Opening \(req.title)…")
         lanLoadTask = Task { [weak self] in
             guard let self else { return }
-            let entries = await self.relayEntries(for: req)
+            guard let relay = self.effectiveRelayUrl, !relay.isEmpty else {
+                self.failLanLoad("This Apple TV is not connected to a PearTube relay")
+                return
+            }
+            let entries = await self.relayEntries(for: req, relay: relay)
             guard !Task.isCancelled, self.lanLoad?.id == load.id else { return }
             guard let entries else {
-                self.failLanLoad("This Apple TV is not connected to a PearTube relay")
+                self.failLanLoad("This Apple TV can’t reach its PearTube relay")
                 return
             }
             guard let found = TvCastTitle.match(req, in: entries) else {
@@ -400,10 +404,10 @@ final class TvAppModel: ObservableObject {
         }
     }
 
-    /// The library of the relay, or nil without one. A title that the last list lacks may be new: that asks again.
-    private func relayEntries(for req: TvCastLoadRequest) async -> [TvLibraryEntry]? {
+    /// The library of the relay, or nil when it does not answer. A title that the last list lacks may be new: that
+    /// asks again.
+    private func relayEntries(for req: TvCastLoadRequest, relay: String) async -> [TvLibraryEntry]? {
         if TvCastTitle.match(req, in: libraryEntries) != nil { return libraryEntries }
-        guard let relay = effectiveRelayUrl, !relay.isEmpty else { return nil }
         return await client.fetchLibraryEntries(relayUrl: relay)
     }
 
@@ -731,7 +735,7 @@ final class TvAppModel: ObservableObject {
         detectedLocalRelayUrl = activeUrl
         relayStatus = connectedStatus
         if connectedStatus.connected, let activeUrl {
-            libraryEntries = await client.fetchLibraryEntries(relayUrl: activeUrl)
+            libraryEntries = await client.fetchLibraryEntries(relayUrl: activeUrl) ?? []
         } else {
             libraryEntries = []
         }

@@ -2297,7 +2297,14 @@ impl PearTube {
     }
 
     pub(crate) fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        // It names two folders, so it stays until the user closes it.
+        let stays = peartube::worker::other_account_note() == Some(error.as_str());
         self.error = Some(error.into());
+        if stays {
+            self.error_dismiss_task = None;
+            cx.notify();
+            return;
+        }
         self.error_dismiss_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(ERROR_AUTO_DISMISS_MS))

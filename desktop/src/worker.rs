@@ -1170,7 +1170,18 @@ impl Worker {
             "settings": settings_json,
             "useReceiverKey": false,
         });
-        self.call_as("start", params).await
+        self.start_engine(params).await
+    }
+
+    /// A start in the account folder. If the engine cannot read that (its error then names the folder) and there is
+    /// another account, the error says where both are.
+    async fn start_engine(&self, params: Value) -> Result<Status, String> {
+        self.call_as("start", params).await.map_err(|err| {
+            let unreadable = err.contains(&*node_storage_dir().to_string_lossy());
+            let Some(note) = other_account_note().filter(|_| unreadable) else { return err };
+            eprintln!("PearTube: the engine did not start: {err}");
+            note.to_string()
+        })
     }
 
     pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
@@ -1179,15 +1190,12 @@ impl Worker {
 
     /// Starts the engine in the account folder without an account, for a pairing: it writes no identity before that.
     pub async fn start_guest(&self, settings: &Settings) -> Result<Status, String> {
-        self.call_as(
-            "start",
-            json!({
-                "storageDir": node_storage_dir().to_string_lossy(),
-                "settings": settings,
-                "useReceiverKey": true,
-                "guest": true,
-            }),
-        )
+        self.start_engine(json!({
+            "storageDir": node_storage_dir().to_string_lossy(),
+            "settings": settings,
+            "useReceiverKey": true,
+            "guest": true,
+        }))
         .await
     }
 
@@ -1209,7 +1217,7 @@ impl Worker {
         if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
             params["vaultKey"] = Value::String(vk.to_string());
         }
-        let status: Status = self.call_as("start", params).await?;
+        let status = self.start_engine(params).await?;
         eprintln!("PearTube: node started, channel {} tracker {}", status.channel, status.tracker);
         Ok(status)
     }
@@ -1708,6 +1716,12 @@ pub fn node_storage_dir() -> PathBuf {
 /// Whether the engine has an account to start with (engine_folders.rs).
 pub fn engine_account() -> AccountStorage {
     engine_folders::account(&FOLDERS.node)
+}
+
+/// What the user reads when the account cannot be read, if there is another one in Caches. Nothing chooses it.
+pub fn other_account_note() -> Option<&'static str> {
+    static NOTE: LazyLock<Option<String>> = LazyLock::new(|| FOLDERS.unreadable_note());
+    NOTE.as_deref()
 }
 
 /// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it

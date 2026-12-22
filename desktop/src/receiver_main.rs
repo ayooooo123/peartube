@@ -52,7 +52,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    engine_account, set_app_dir_name, worker,
+    engine_account, other_account_note, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -480,6 +480,11 @@ impl TvReceiverApp {
         tv_link(&self.settings, engine_account())
     }
 
+    /// The headline and the explanation, if the account of this TV is not usable.
+    pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
+        self.link.notice_with(other_account_note())
+    }
+
     /// The account is on the disk, but the engine cannot open it.
     fn account_start_failed(&mut self) {
         if self.link == TvLink::Linked {
@@ -492,7 +497,7 @@ impl TvReceiverApp {
         if !self.link_on_disk().can_link() {
             self.link = TvLink::Unreadable;
         }
-        self.link.notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+        self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
     }
 
     /// Whether a pairing may start. If not, it says why.
@@ -2037,7 +2042,7 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.set_error(detail, cx);
             return;
         }
@@ -2290,7 +2295,7 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.vault_error = Some(detail.into());
             cx.notify();
             return;

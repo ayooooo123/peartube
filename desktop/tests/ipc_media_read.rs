@@ -1,6 +1,6 @@
 //! Reads library files over the worklet's real IPC, without a window or a network: through the app's own byte
 //! source, and through the receiver's music player. The player reads in steps and ends each read early, once it
-//! has its bytes.
+//! has its bytes. Also what a failed start says when another account is on this Mac.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,9 +43,9 @@ fn song() -> Vec<u8> {
     wav
 }
 
-/// The entries of a library that holds one film and one song, read from an engine that runs in this process.
-static LIBRARY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ipc-media-read");
+/// Makes an account in `<dir>/node`, with a library of one film and one song.
+fn seed(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create a temp dir");
     std::fs::write(dir.join("film"), film()).expect("write the film");
@@ -57,15 +57,105 @@ static LIBRARY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
         .status()
         .expect("run node test/seed-library.mjs");
     assert!(seeded.success());
+    dir
+}
+
+fn offline() -> Settings {
+    Settings { bootstrap: vec!["127.0.0.1:9".into()], lan_discovery: false, ..Settings::default() }
+}
+
+/// The entries of the library, read from an engine that runs in this process.
+static LIBRARY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let dir = seed("ipc-media-read");
     // SAFETY: the engine does not run yet, and the other test waits for this lock.
     unsafe { std::env::set_var("PEARTUBE_STORAGE", &dir) };
     within("starting the engine", || {
-        let settings = Settings { bootstrap: vec!["127.0.0.1:9".into()], lan_discovery: false, ..Settings::default() };
         let worker = worker().expect("the worklet");
-        block_on(worker.start(&settings)).expect("start the node");
+        block_on(worker.start(&offline())).expect("start the node");
         block_on(worker.search(None)).expect("list the library")
     })
 });
+
+/// Every file below `dir` with its bytes.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().expect("a file type").is_dir() {
+            found.extend(files(&entry.path()));
+        } else {
+            found.push((entry.path(), std::fs::read(entry.path()).unwrap_or_default()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Set in the process of one launch.
+const ONE_LAUNCH: &str = "PEARTUBE_TEST_ONE_LAUNCH";
+
+/// One launch in a process of its own: the folders and the engine are chosen once for a whole run.
+fn launch(home: &Path, storage: Option<&Path>) -> String {
+    let mut app = Command::new(std::env::current_exe().expect("this test"));
+    app.args(["--exact", "--nocapture", "a_failed_start_names_the_other_account"]);
+    app.env(ONE_LAUNCH, "1").env("HOME", home).env_remove("PEARTUBE_STORAGE");
+    if let Some(storage) = storage {
+        app.env("PEARTUBE_STORAGE", storage);
+    }
+    let out = String::from_utf8(app.output().expect("run this test").stdout).expect("text");
+    let said = out.lines().find_map(|line| line.split_once("LAUNCH: ")).map(|(_, said)| said.to_string());
+    said.unwrap_or_else(|| panic!("no result: {out}"))
+}
+
+fn one_launch() {
+    assert!(peartube::worker::prepare_engine_folders());
+    let said = within("the start", || match block_on(worker().expect("the worklet").start(&offline())) {
+        Ok(status) => format!("opened {}", status.channel),
+        Err(err) => err,
+    });
+    println!("\nLAUNCH: {said}");
+}
+
+#[test]
+fn a_failed_start_names_the_other_account() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os(ONE_LAUNCH).is_some() {
+        return one_launch();
+    }
+    let home = seed("unreadable-account");
+    let caches = home.join("Library/Caches/PearTube");
+    let node = home.join("Library/Application Support/PearTube/node");
+    std::fs::create_dir_all(&caches).expect("create Caches");
+    std::fs::create_dir_all(node.parent().unwrap()).expect("create Application Support");
+    std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
+    let before = files(&caches.join("node"));
+
+    for state in ["no access", "a link to a missing disk", "a damaged identity"] {
+        if state == "a link to a missing disk" {
+            std::os::unix::fs::symlink("../no disk/node", &node).expect("link");
+        } else {
+            std::fs::create_dir(&node).expect("create node/");
+            std::fs::write(node.join("identity.json"), "{ \"masterSeed\": ").expect("write");
+        }
+        let mode = |mode| std::fs::set_permissions(&node, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let new_before = files(&node);
+        if state == "no access" {
+            mode(0);
+        }
+        let said = launch(&home, None);
+        if state == "no access" {
+            mode(0o700);
+        }
+        for folder in [&node, &caches.join("node")] {
+            assert!(said.contains(&format!("in {}", folder.display())), "{state}: {said}");
+        }
+        assert!(files(&caches.join("node")) == before, "{state}: the account in Caches changed");
+        assert!(files(&node) == new_before, "{state}: the new folder changed");
+        if node.is_symlink() { std::fs::remove_file(&node) } else { std::fs::remove_dir_all(&node) }.expect("remove");
+    }
+    // What main opens in each of these states.
+    let said = launch(&home, Some(&caches));
+    assert!(said.starts_with("opened ") && said.len() > 60, "{said}");
+}
 
 fn entry(id: &str) -> Entry {
     LIBRARY.iter().find(|entry| entry.id == id).expect("a seeded entry").clone()

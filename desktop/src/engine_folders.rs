@@ -42,7 +42,7 @@ impl Kind {
     }
 
     /// The new place wins with an account, and also if nobody can tell whether it has one: then the engine fails to
-    /// open it, which is better than an older account without a word.
+    /// open it, which is better than an older account without a word. The user reads `Folders::unreadable_note`.
     fn choose(&self, old_root: &Path, new_root: &Path) -> PathBuf {
         let new = new_root.join(self.name);
         let stays = storage_with(&new, self.files) == AccountStorage::Absent && !self.left_in(old_root).is_empty();
@@ -74,10 +74,26 @@ impl Kind {
 pub struct Folders {
     pub node: PathBuf,
     pub cast: PathBuf,
+    /// The folder in the old place with an account that this launch passes over.
+    other_account: Option<PathBuf>,
+}
+
+impl Folders {
+    /// What the user reads when the account in `node` cannot be read, if there is another one.
+    pub fn unreadable_note(&self) -> Option<String> {
+        let (node, other) = (self.node.display(), self.other_account.as_ref()?.display());
+        Some(format!(
+            "The account in {node} can't be read, so PearTube did not open it. Another account is in {other}. \
+             PearTube changed nothing in either folder."
+        ))
+    }
 }
 
 pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
-    Folders { node: NODE.choose(old_root, new_root), cast: CAST.choose(old_root, new_root) }
+    let (node, old) = (NODE.choose(old_root, new_root), old_root.join("node"));
+    let passed_over = node != old && account(&old) == AccountStorage::Present;
+    let other_account = passed_over.then(|| if is_free(&old) { old_root.join("trackers") } else { old });
+    Folders { node, cast: CAST.choose(old_root, new_root), other_account }
 }
 
 /// Whether a start with the account is right for `node`. One in the `trackers/` beside a free `node/` counts too: the
@@ -365,8 +381,11 @@ mod tests {
             moved: Roots,
             accounts: Vec<String>,
             node: PathBuf,
-            /// The new place has an account, or may have one; or the old place has nothing.
+            /// The new place has an account, or the old place has nothing.
             new_place: bool,
+            /// The new node/ cannot be read, so nothing opens. If `main` opens an account in Caches, that is the one
+            /// intended difference from it: an older app could have written that account after the move.
+            refused: bool,
         }
         let none = |it: &str| ["missing", "empty"].contains(&it);
         let mut states = Vec::new();
@@ -387,15 +406,15 @@ mod tests {
                 roots
             });
             let name = format!("Caches: {old_node}, {old_trackers}; Support: {new_node}, {new_trackers}; {names}");
-            let new_wins = ["vault", "account", "unreadable", "link to a missing disk"].contains(&new_node);
-            let new_place = new_wins || (none(old_node) && none(old_trackers));
+            let refused = ["unreadable", "link to a missing disk"].contains(&new_node);
+            let new_place = ["vault", "account"].contains(&new_node) || (none(old_node) && none(old_trackers));
             let moves = ["vault", "account"].contains(&old_node) && none(new_node);
             let accounts = moved.accounts();
             moved.launch();
             let node = moved.choose().node;
-            let expected = if new_place || moves { moved.support() } else { moved.old() };
+            let expected = if refused || new_place || moves { moved.support() } else { moved.old() };
             assert_eq!(node, expected.join("node"), "{name}");
-            cases.push(Case { name, names, main, moved, accounts, node, new_place });
+            cases.push(Case { name, names, main, moved, accounts, node, new_place, refused });
         }
 
         let mut engines = Vec::new();
@@ -405,10 +424,20 @@ mod tests {
         }
         take_over(&engines);
         let mut taken = std::collections::BTreeSet::new();
+        let mut intended_differences = 0;
         for case in &mut cases {
             let opened = found_in(&case.node);
-            let place = if case.new_place { case.main.support() } else { case.main.old() };
-            assert_eq!(opened, found_in(&place.join("node")), "{}", case.name);
+            if case.refused {
+                assert_eq!(opened, "", "{}: opened, but the new node/ cannot be read", case.name);
+                if storage_with(&case.main.old().join("node"), ACCOUNT_FILES) == AccountStorage::Present {
+                    intended_differences += 1;
+                    let note = case.moved.choose().unreadable_note();
+                    assert!(note.is_some(), "{}: main opens an account, and the user is not told", case.name);
+                }
+            } else {
+                let place = if case.new_place { case.main.support() } else { case.main.old() };
+                assert_eq!(opened, found_in(&place.join("node")), "{}: not the account that main opens", case.name);
+            }
             assert_eq!(case.moved.accounts(), case.accounts, "{}: an account is lost", case.name);
             if opened.contains("trackers/linked") {
                 taken.insert(case.names.to_string());
@@ -421,6 +450,7 @@ mod tests {
             }
         }
         assert_eq!(taken.len(), starts.len(), "every kind of start took an account over: {taken:?}");
+        assert!(intended_differences > 0);
 
         let first: Vec<String> = cases.iter().map(|case| found_in(&case.node)).collect();
         for case in &mut cases {
@@ -454,10 +484,35 @@ mod tests {
     }
 
     #[test]
+    fn the_note_names_both_folders_only_if_an_account_is_passed_over() {
+        // Files in Caches, and the folder that the note names.
+        let rows: [(&[&str], Option<&str>); 5] = [
+            (&[NODE], Some("Caches/node")),
+            (&["trackers/channel/identity.json"], Some("Caches/trackers")),
+            (&[NODE, "trackers/channel/identity.json"], Some("Caches/node")),
+            (&[LOG], None),
+            (&[], None),
+        ];
+        for (old, named) in rows {
+            let roots = Roots::new(old, &[NODE]);
+            let note = roots.choose().unreadable_note();
+            assert_eq!(note.is_some(), named.is_some(), "{old:?}: {note:?}");
+            if let (Some(note), Some(named)) = (note, named) {
+                for folder in [roots.support().join("node"), roots.root.join(named)] {
+                    assert!(note.contains(&format!("in {}", folder.display())), "{old:?}: {note}");
+                }
+            }
+        }
+        let roots = Roots::new(&[NODE], &[]);
+        assert_eq!(choose(&roots.old(), &roots.old()).unreadable_note(), None, "one place for both");
+        assert_eq!(roots.choose().unreadable_note(), None, "the account in Caches is the one in use");
+    }
+
+    #[test]
     fn a_receiver_starts_with_the_account_that_the_engine_can_take_over() {
-        const TRACKERS: &str = "trackers/default/identity.json";
+        const TRACKERS: &str = "trackers/channel/identity.json";
         let rows: [(&[&str], AccountStorage); 6] = [
-            (&[TRACKERS], AccountStorage::Present),
+            (&[TRACKERS, "trackers/channel/corestore/db/CURRENT"], AccountStorage::Present),
             (&[NODE], AccountStorage::Present),
             (&[TRACKERS, LOG], AccountStorage::Absent),
             (&["trackers/default/corestore/db/CURRENT"], AccountStorage::Absent),
@@ -468,6 +523,9 @@ mod tests {
             let roots = Roots::new(files, &[]);
             assert_eq!(account(&roots.old().join("node")), expected, "{files:?}");
         }
+        let roots = Roots::new(&[TRACKERS], &[]);
+        std::fs::create_dir(roots.old().join("node")).unwrap();
+        assert_eq!(account(&roots.old().join("node")), AccountStorage::Present, "an empty node/");
         let mut roots = Roots::new(&[TRACKERS, NODE], &[]);
         roots.block("Caches/node".into(), 0);
         assert_eq!(account(&roots.old().join("node")), AccountStorage::Unreadable);

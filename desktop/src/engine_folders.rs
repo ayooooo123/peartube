@@ -42,7 +42,7 @@ impl Kind {
     }
 
     /// The new place wins with an account, and also if nobody can tell whether it has one: then the engine fails to
-    /// open it, which is better than an older account without a word. The user reads `Folders::unreadable_note`.
+    /// open it, which is better than an older account without a word. The user reads `Folders::other_account_note`.
     fn choose(&self, old_root: &Path, new_root: &Path) -> PathBuf {
         let new = new_root.join(self.name);
         let stays = storage_with(&new, self.files) == AccountStorage::Absent && !self.left_in(old_root).is_empty();
@@ -79,12 +79,13 @@ pub struct Folders {
 }
 
 impl Folders {
-    /// What the user reads when the account in `node` cannot be read, if there is another one.
-    pub fn unreadable_note(&self) -> Option<String> {
+    /// What the user reads when the engine cannot open `node`, if there is another account. It says nothing about the
+    /// state of `node`: before some failures the engine has written there. The other account is never touched.
+    pub fn other_account_note(&self) -> Option<String> {
         let (node, other) = (self.node.display(), self.other_account.as_ref()?.display());
         Some(format!(
-            "The account in {node} can't be read, so PearTube did not open it. Another account is in {other}. \
-             PearTube changed nothing in either folder."
+            "PearTube can't open the account in {node}. Another account is in {other}. \
+             PearTube did not open or change that one."
         ))
     }
 }
@@ -192,10 +193,19 @@ mod tests {
         engine(code, json!(starts));
     }
 
-    /// What the engine finds in `node/`: the account, or else a store without one.
-    fn found_in(node: &Path) -> String {
+    /// An identity.json that the engine refuses to open (`a_failed_start_names_the_other_account` runs that).
+    const DAMAGED: &str = "{ \"masterSeed\": ";
+
+    /// The account that the engine opens in `node/`.
+    fn account_in(node: &Path) -> Option<String> {
         let read = |file: &&str| std::fs::read_to_string(node.join(file)).ok();
-        ["identity.json", "vault.enc", "corestore/db/CURRENT"].iter().find_map(read).unwrap_or_default()
+        ["identity.json", "vault.enc"].iter().find_map(read).filter(|account| account != DAMAGED)
+    }
+
+    /// The same, or else a store without an account.
+    fn found_in(node: &Path) -> String {
+        let store = || std::fs::read_to_string(node.join("corestore/db/CURRENT")).ok();
+        account_in(node).or_else(store).unwrap_or_default()
     }
 
     fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -303,6 +313,7 @@ mod tests {
             "store" => roots.write(&format!("{at}/{STORE}"), at),
             "vault" => roots.write(&format!("{at}/node/vault.enc"), at),
             "account" => roots.account(&format!("{at}/node"), OTHER),
+            "damaged" => roots.write(&format!("{at}/{NODE}"), DAMAGED),
             "unreadable" | "cannot be listed" => {
                 roots.account(&format!("{at}/node"), OTHER);
                 // Without the right to list a folder, its files still open by name.
@@ -360,9 +371,9 @@ mod tests {
             "one", "two", "channel store", "one, one unreadable", "link",
         ];
         // Application Support: node/ and trackers/. No app writes that trackers/.
-        const NEW: [(&str, &str); 10] = [
+        const NEW: [(&str, &str); 11] = [
             ("missing", "missing"), ("empty", "missing"), ("missing", "one"), ("log", "missing"), ("store", "missing"),
-            ("vault", "missing"), ("account", "missing"), ("unreadable", "missing"),
+            ("vault", "missing"), ("account", "missing"), ("unreadable", "missing"), ("damaged", "missing"),
             ("link to an empty folder", "missing"), ("link to a missing disk", "missing"),
         ];
         let derive = "import { deriveIdentityFromSeed, mnemonicToMasterSeed } from './src/mnemonic.js'
@@ -383,7 +394,7 @@ mod tests {
             node: PathBuf,
             /// The new place has an account, or the old place has nothing.
             new_place: bool,
-            /// The new node/ cannot be read, so nothing opens. If `main` opens an account in Caches, that is the one
+            /// The engine cannot open the new node/, so nothing opens. If `main` opens an account in Caches, that is the one
             /// intended difference from it: an older app could have written that account after the move.
             refused: bool,
         }
@@ -406,7 +417,7 @@ mod tests {
                 roots
             });
             let name = format!("Caches: {old_node}, {old_trackers}; Support: {new_node}, {new_trackers}; {names}");
-            let refused = ["unreadable", "link to a missing disk"].contains(&new_node);
+            let refused = ["unreadable", "damaged", "link to a missing disk"].contains(&new_node);
             let new_place = ["vault", "account"].contains(&new_node) || (none(old_node) && none(old_trackers));
             let moves = ["vault", "account"].contains(&old_node) && none(new_node);
             let accounts = moved.accounts();
@@ -428,11 +439,12 @@ mod tests {
         for case in &mut cases {
             let opened = found_in(&case.node);
             if case.refused {
-                assert_eq!(opened, "", "{}: opened, but the new node/ cannot be read", case.name);
-                if storage_with(&case.main.old().join("node"), ACCOUNT_FILES) == AccountStorage::Present {
+                assert_eq!(opened, "", "{}: opened, but the engine cannot open the new node/", case.name);
+                if let Some(on_main) = account_in(&case.main.old().join("node")) {
                     intended_differences += 1;
-                    let note = case.moved.choose().unreadable_note();
-                    assert!(note.is_some(), "{}: main opens an account, and the user is not told", case.name);
+                    let note = case.moved.choose().other_account_note();
+                    assert!(note.is_some(), "{}: main opens {on_main}, and the user is not told", case.name);
+                    assert!(case.moved.accounts().contains(&on_main), "{}: {on_main} is lost", case.name);
                 }
             } else {
                 let place = if case.new_place { case.main.support() } else { case.main.old() };
@@ -495,7 +507,7 @@ mod tests {
         ];
         for (old, named) in rows {
             let roots = Roots::new(old, &[NODE]);
-            let note = roots.choose().unreadable_note();
+            let note = roots.choose().other_account_note();
             assert_eq!(note.is_some(), named.is_some(), "{old:?}: {note:?}");
             if let (Some(note), Some(named)) = (note, named) {
                 for folder in [roots.support().join("node"), roots.root.join(named)] {
@@ -504,8 +516,8 @@ mod tests {
             }
         }
         let roots = Roots::new(&[NODE], &[]);
-        assert_eq!(choose(&roots.old(), &roots.old()).unreadable_note(), None, "one place for both");
-        assert_eq!(roots.choose().unreadable_note(), None, "the account in Caches is the one in use");
+        assert_eq!(choose(&roots.old(), &roots.old()).other_account_note(), None, "one place for both");
+        assert_eq!(roots.choose().other_account_note(), None, "the account in Caches is the one in use");
     }
 
     #[test]

@@ -1173,12 +1173,12 @@ impl Worker {
         self.start_engine(params).await
     }
 
-    /// A start in the account folder. If the engine cannot read that (its error then names the folder) and there is
+    /// A start in the account folder. If the engine cannot open that (its error then names the folder) and there is
     /// another account, the error says where both are.
     async fn start_engine(&self, params: Value) -> Result<Status, String> {
         self.call_as("start", params).await.map_err(|err| {
-            let unreadable = err.contains(&*node_storage_dir().to_string_lossy());
-            let Some(note) = other_account_note().filter(|_| unreadable) else { return err };
+            let about_folder = err.contains(&*node_storage_dir().to_string_lossy());
+            let Some(note) = other_account_note().filter(|_| about_folder) else { return err };
             eprintln!("PearTube: the engine did not start: {err}");
             note.to_string()
         })
@@ -1718,9 +1718,9 @@ pub fn engine_account() -> AccountStorage {
     engine_folders::account(&FOLDERS.node)
 }
 
-/// What the user reads when the account cannot be read, if there is another one in Caches. Nothing chooses it.
+/// What the user reads when the engine cannot open the account, if there is another one in Caches. Nothing chooses it.
 pub fn other_account_note() -> Option<&'static str> {
-    static NOTE: LazyLock<Option<String>> = LazyLock::new(|| FOLDERS.unreadable_note());
+    static NOTE: LazyLock<Option<String>> = LazyLock::new(|| FOLDERS.other_account_note());
     NOTE.as_deref()
 }
 

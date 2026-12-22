@@ -43,21 +43,24 @@ fn song() -> Vec<u8> {
     wav
 }
 
-/// Makes an account in `<dir>/node`, with a library of one film and one song.
-fn seed(name: &str) -> PathBuf {
+/// Makes an account in `<dir>/node`, with a library of one film and one song. Returns `dir` and the channel.
+fn seed(name: &str) -> (PathBuf, String) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create a temp dir");
     std::fs::write(dir.join("film"), film()).expect("write the film");
     std::fs::write(dir.join("song"), song()).expect("write the song");
-    let seeded = Command::new("node")
+    let out = Command::new("node")
         .arg("test/seed-library.mjs")
         .args([dir.join("node"), dir.join("film"), dir.join("song")])
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the repo root"))
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .expect("run node test/seed-library.mjs");
+    let seeded = out.status;
     assert!(seeded.success());
-    dir
+    let channel = String::from_utf8(out.stdout).expect("text").lines().last().expect("a channel").to_string();
+    (dir, channel)
 }
 
 fn offline() -> Settings {
@@ -66,7 +69,7 @@ fn offline() -> Settings {
 
 /// The entries of the library, read from an engine that runs in this process.
 static LIBRARY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
-    let dir = seed("ipc-media-read");
+    let (dir, _) = seed("ipc-media-read");
     // SAFETY: the engine does not run yet, and the other test waits for this lock.
     unsafe { std::env::set_var("PEARTUBE_STORAGE", &dir) };
     within("starting the engine", || {
@@ -121,7 +124,7 @@ fn a_failed_start_names_the_other_account() {
     if std::env::var_os(ONE_LAUNCH).is_some() {
         return one_launch();
     }
-    let home = seed("unreadable-account");
+    let (home, channel) = seed("unreadable-account");
     let caches = home.join("Library/Caches/PearTube");
     let node = home.join("Library/Application Support/PearTube/node");
     std::fs::create_dir_all(&caches).expect("create Caches");
@@ -129,9 +132,13 @@ fn a_failed_start_names_the_other_account() {
     std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
     let before = files(&caches.join("node"));
 
-    for state in ["no access", "a link to a missing disk", "a damaged identity"] {
+    for state in ["no access", "a link to a missing disk", "a damaged identity", "a damaged store"] {
         if state == "a link to a missing disk" {
             std::os::unix::fs::symlink("../no disk/node", &node).expect("link");
+        } else if state == "a damaged store" {
+            std::fs::create_dir(&node).expect("create node/");
+            std::fs::copy(caches.join("node/identity.json"), node.join("identity.json")).expect("copy");
+            std::fs::write(node.join("corestore"), "").expect("write");
         } else {
             std::fs::create_dir(&node).expect("create node/");
             std::fs::write(node.join("identity.json"), "{ \"masterSeed\": ").expect("write");
@@ -149,12 +156,12 @@ fn a_failed_start_names_the_other_account() {
             assert!(said.contains(&format!("in {}", folder.display())), "{state}: {said}");
         }
         assert!(files(&caches.join("node")) == before, "{state}: the account in Caches changed");
-        assert!(files(&node) == new_before, "{state}: the new folder changed");
+        // The engine opens the identity before the store, and may write between the two.
+        assert!(state == "a damaged store" || files(&node) == new_before, "{state}: the new folder changed");
         if node.is_symlink() { std::fs::remove_file(&node) } else { std::fs::remove_dir_all(&node) }.expect("remove");
     }
     // What main opens in each of these states.
-    let said = launch(&home, Some(&caches));
-    assert!(said.starts_with("opened ") && said.len() > 60, "{said}");
+    assert_eq!(launch(&home, Some(&caches)), format!("opened {channel}"));
 }
 
 fn entry(id: &str) -> Entry {

@@ -183,7 +183,11 @@ class YouTubeReresolveTest {
         assertEquals(206, get(proxy, "bytes=0-1023").first)
 
         assertEquals(403, get(proxy, "bytes=40000-").first)
-        assertEquals("exactly one re-resolve for the refusal", 2, playerClients.size)
+        assertEquals(
+            "one re-resolve, then three fresh visitors because the re-mint's probe is refused too; a second re-resolve would add more",
+            5,
+            playerClients.size,
+        )
     }
 
     @Test

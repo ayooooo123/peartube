@@ -14014,6 +14014,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     audioStream: -1,
     subStream: -1,
     videoCrop: null,
+    nextVideoCrop: null,
     lastReadBlock: -1,
     workerPrefetch: false,
     prefetchInFlight: new Map(),
@@ -14966,6 +14967,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.freeBasePerf = performance.now()
     while (p.swFrames.length > 0) releaseFrame(p.swFrames.shift())
     p.videoCrop = null
+    p.nextVideoCrop = null
     p.workerGlPrimed = false
     p.lastSwPts = null
     p.lastDrawWall = 0
@@ -15896,6 +15898,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         p.usingWebCodecs = true
         updateBadge()
       }
+      m.crop = p.nextVideoCrop
       // Worker MAX_WC_ACTIVE paces future frames; here only trim already-past-due frames when hidden, and keep PTS sorted across B-frames.
       if (effectiveHidden() && p.swFrames.length >= (m.hwFrame ? 6 : 72)) {
         const now = currentMediaTime()
@@ -15973,7 +15976,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     } else if (m.type === 'cacheEvict') {
       p.prefetchDone.delete(m.block)
     } else if (m.type === 'videoCrop') {
-      p.videoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
+      p.nextVideoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed') {
       if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) {
         p.mseStartAt = m.time
@@ -16046,7 +16049,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
       const fh = f.h || f.hwFrame.displayHeight || f.hwFrame.codedHeight || 0
       if (fw <= 0 || fh <= 0) return
-      const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === fw && p.videoCrop.ch === fh ? p.videoCrop : null
+      const fc = f.crop !== undefined ? f.crop : p.videoCrop
+      const crop = fc && fc.w > 0 && fc.cw === fw && fc.ch === fh ? fc : null
+      p.videoCrop = crop
       const ow = crop ? crop.w : fw, oh = crop ? crop.h : fh
       if (r) {
         if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
@@ -16080,7 +16085,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       p.drawnFrames++
       return
     }
-    const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === f.w && p.videoCrop.ch === f.h ? p.videoCrop : null
+    const fc = f.crop !== undefined ? f.crop : p.videoCrop
+    const crop = fc && fc.w > 0 && fc.cw === f.w && fc.ch === f.h ? fc : null
+    p.videoCrop = crop
     const ow = crop ? crop.w : f.w, oh = crop ? crop.h : f.h
     if (r) {
       if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
@@ -16476,6 +16483,7 @@ function seekTo (targetSecs, opts = {}) {
   showStatus('Seeking…')
   player.drawnFrames = 0
   player.videoCrop = null
+  player.nextVideoCrop = null
   for (const ctl of player.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
   player.prefetchInFlight.clear()
   player.prefetchDone.clear()

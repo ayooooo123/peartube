@@ -161,6 +161,13 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
   }
 }
 
+// What /v1/status says of this relay on its LAN: the endpoint and the peer key that answers there, so that a device
+// with this relay as its Home relay can dial it (src/external/home-relay.js).
+export function lanStatus(node) {
+  const lan = node?.lanEndpoint()
+  return { lan: lan ? { host: lan.host, port: lan.port } : null, peerKey: lan?.publicKey ?? null }
+}
+
 export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   let guard = null
   let guardConfig = ''

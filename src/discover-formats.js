@@ -184,11 +184,13 @@ async function fetchRangeBytes(
       }
       throw err
     }
-    if (refreshSt.has(up.status) && refresh && !refreshed) {
+    // refresh(position) returns null when the caller already refreshed for that position.
+    const pending = refreshSt.has(up.status) && !refreshed && refresh?.(cursor)
+    if (pending) {
       up.res?.resume?.()
       up.req?.destroy?.()
       refreshed = true
-      await refresh()
+      await pending
       continue
     }
     if (retrySt.has(up.status) && attempt < RETRY_DELAYS_MS.length) {

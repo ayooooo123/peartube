@@ -1040,6 +1040,7 @@ fun TvProvidersScreen(model: TvModel) {
                 TvSectionHeader("Home Relay Handoff", "Hand off external saves directly to your always-on PearTube relay.")
                 TvSwitchRow("Enable Home Relay Handoff", checked = relayEnabled, onToggle = { relayEnabled = it })
                 TvTextField(relayUrl, { relayUrl = it }, "Relay URL (e.g. https://relay.example.com:8443)")
+                Text("With a URL set, this device also connects directly to that relay when both are at home.", color = TvDim, fontSize = 13.sp)
                 TvTextField(relayToken, { relayToken = it }, "Relay Owner Token (leave blank to keep existing)", secret = true)
                 val patchObj = ExternalHomeRelayConfig(
                     enabled = relayEnabled,

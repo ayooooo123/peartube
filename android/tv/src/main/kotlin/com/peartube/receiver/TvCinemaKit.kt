@@ -1268,7 +1268,8 @@ fun TvTopNavBar(
                     modifier = downMod,
                 )
             }
-            if (!compact) {
+            // On a 960dp TV the clock fits beside the video button until another action needs the room.
+            if (!compact || !(showLinkTv || showMusicPill)) {
                 Text(
                     text = clock.wallClockText,
                     color = TvWhite.copy(alpha = 0.92f),

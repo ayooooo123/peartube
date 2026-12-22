@@ -257,9 +257,9 @@ fun TvTransport(
             TransportButton("+10s", onInteraction, description = "Skip forward 10 seconds") { onSkip(10_000L) }
             TransportButton("Minimize", onInteraction, description = "Minimize player", onClick = onMinimize)
         }
+        if (onNext != null) TransportButton("Next", onInteraction, tint = Color(0xFF45D08A), onClick = onNext)
         TransportButton("Stop", onInteraction, modifier = if (canMinimize) Modifier else playModifier,
             tint = Color(0xFFFF7D7D), onClick = onStop)
-        if (onNext != null) TransportButton("Next", onInteraction, tint = Color(0xFF45D08A), onClick = onNext)
     }
 }
 

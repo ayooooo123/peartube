@@ -141,6 +141,7 @@ public struct TVNowPlayingButton: View {
 
 public struct TVTransport: View {
     @FocusState private var playFocused: Bool
+    @Environment(\.isEnabled) private var enabled
     private let playing: Bool
     private let onToggle: () -> Void
     private let onSkip: (Int64) -> Void
@@ -217,5 +218,9 @@ public struct TVTransport: View {
         .lineLimit(1)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear { playFocused = true }
+        // The host disables the controls behind a sheet. Take focus back when it closes.
+        .onChange(of: enabled) { _, enabled in
+            if enabled { DispatchQueue.main.async { playFocused = true } }
+        }
     }
 }

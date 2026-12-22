@@ -738,6 +738,7 @@ private struct TvPlayerInfoOverlay: View {
     let session: TvPlaybackSession
     @ObservedObject var controller: TvPlayerController
     let onDismiss: () -> Void
+    @FocusState private var closeFocused: Bool
 
     var body: some View {
         ZStack {
@@ -750,6 +751,9 @@ private struct TvPlayerInfoOverlay: View {
                     Spacer()
                     Button("Close", action: onDismiss)
                         .buttonStyle(TvActionPillButtonStyle(compact: true))
+                        .focused($closeFocused)
+                        // The controls behind the sheet give up focus in this same update.
+                        .onAppear { DispatchQueue.main.async { closeFocused = true } }
                 }
                 infoRow("Title", session.title)
                 infoRow("Picture", controller.resolutionText.isEmpty ? "Hardware VideoToolbox" : controller.resolutionText)

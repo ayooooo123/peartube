@@ -19,6 +19,8 @@ public struct TVPlayerStage<Overlay: View>: View {
 
     @State private var browser = BrowserFocus()
     @State private var corner = Corner.bottomTrailing
+    /// The focused item leaves no corner free. The picture waits until focus moves on.
+    @State private var covered = false
     @Environment(\.layoutDirection) private var direction
     @FocusState private var selection: Action?
     @Namespace private var controls
@@ -68,6 +70,7 @@ public struct TVPlayerStage<Overlay: View>: View {
                     corner: corner
                 )
                 let video = mode == .full ? CGRect(origin: .zero, size: proxy.size) : placement.video
+                let concealed = mode == .hidden || (mode == .passive && covered)
                 ZStack(alignment: .topLeading) {
                     if mode != .full {
                         RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -86,7 +89,8 @@ public struct TVPlayerStage<Overlay: View>: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
 
-                    if mode != .full {
+                    // Hiding must also remove the caption from the accessibility tree.
+                    if mode != .full && !concealed {
                         VStack(spacing: CornerPlacement.gap) {
                             if mode == .active && !placement.upper { actionBar }
                             VStack(spacing: 0) {
@@ -106,8 +110,7 @@ public struct TVPlayerStage<Overlay: View>: View {
                 }
                 // Focus items report physical window coordinates, including on RTL systems.
                 .environment(\.layoutDirection, .leftToRight)
-                .opacity(mode == .hidden ? 0 : 1)
-                .accessibilityHidden(mode == .hidden)
+                .opacity(concealed ? 0 : 1)
                 .transaction { $0.animation = nil }
                 .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in
                     avoidFocus(in: placement, origin: proxy.frame(in: .global).origin)
@@ -122,7 +125,10 @@ public struct TVPlayerStage<Overlay: View>: View {
         }
         .allowsHitTesting(mode == .full || mode == .active)
         .onChange(of: presentation.minimized) { _, minimized in
-            if !minimized { corner = .bottomTrailing }
+            if !minimized {
+                corner = .bottomTrailing
+                covered = false
+            }
         }
         .task(id: mode) { @MainActor in
             guard mode == .active else { return }
@@ -139,14 +145,14 @@ public struct TVPlayerStage<Overlay: View>: View {
     private func avoidFocus(in placement: CornerPlacement, origin: CGPoint) {
         guard mode == .passive, selection == nil, let frame = browser.focusedFrame() else { return }
         let target = frame.offsetBy(dx: -origin.x, dy: -origin.y).insetBy(dx: -20, dy: -20)
+        var next: Corner? = corner
         if target.maxY < placement.slot(.bottomTrailing).minY {
-            if corner != .bottomTrailing { corner = .bottomTrailing }
-            return
+            next = .bottomTrailing
+        } else if placement.card.intersects(target) {
+            next = Corner.allCases.first { !placement.slot($0).intersects(target) }
         }
-        guard placement.card.intersects(target) else { return }
-        if let next = Corner.allCases.first(where: { !placement.slot($0).intersects(target) }) {
-            corner = next
-        }
+        if covered != (next == nil) { covered = next == nil }
+        if let next, next != corner { corner = next }
     }
 
     private var caption: some View {

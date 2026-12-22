@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 #[cfg(not(feature = "engine-rust"))]
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -1171,7 +1171,7 @@ impl Worker {
         self.start_with_options(settings, master_seed, None, false).await
     }
 
-    /// Starts a receiver's engine without an account: it writes no identity until the user links the TV.
+    /// Starts the engine in the account folder without an account, for a pairing: it writes no identity before that.
     pub async fn start_guest(&self, settings: &Settings) -> Result<Status, String> {
         self.call_as(
             "start",
@@ -1415,7 +1415,28 @@ impl Worker {
     }
 
     pub async fn receiver_start(&self, name: &str, open_auth: bool) -> Result<ReceiverInfo, String> {
-        self.receiver_start_with_options(name, open_auth, None, None, None, false).await
+        self.receiver_start_with_options(name, open_auth, None, None, None).await
+    }
+
+    /// Starts a receiver without an account. It runs from a folder of its own: `cast/` can hold an identity from the
+    /// time before the TV was linked, and the engine would take that one. The receiver's key stays in `cast/`.
+    pub async fn receiver_start_guest(
+        &self,
+        name: &str,
+        open_auth: bool,
+        settings: &Settings,
+    ) -> Result<ReceiverInfo, String> {
+        self.call_as(
+            "receiverStart",
+            json!({
+                "name": name,
+                "openAuth": open_auth,
+                "settings": settings,
+                "guest": true,
+                "peerStorage": STORE_DIR.join("guest").to_string_lossy(),
+            }),
+        )
+        .await
     }
 
     pub async fn receiver_start_with_options(
@@ -1425,12 +1446,10 @@ impl Worker {
         settings: Option<&Settings>,
         vault_key: Option<&str>,
         master_seed: Option<&str>,
-        guest: bool,
     ) -> Result<ReceiverInfo, String> {
         let mut params = json!({
             "name": name,
             "openAuth": open_auth,
-            "guest": guest,
         });
         if let Some(s) = settings {
             params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;
@@ -1685,10 +1704,23 @@ pub fn node_storage_dir() -> PathBuf {
     STORE_DIR.join("node")
 }
 
-/// Returns `true` when persisted account storage (`node/identity.json` or `node/vault.enc`) exists.
-pub fn has_linked_account_storage() -> bool {
-    let dir = node_storage_dir();
-    dir.join("identity.json").is_file() || dir.join("vault.enc").is_file()
+/// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountStorage {
+    Present,
+    Absent,
+    /// Nobody can tell: a folder without read access, or a link to a disk that is not there. It may hold an account,
+    /// so nothing may be written in its place.
+    Unreadable,
+}
+
+pub fn account_storage(dir: &Path) -> AccountStorage {
+    let files = ["identity.json", "vault.enc"].map(|file| dir.join(file));
+    if files.iter().any(|file| file.is_file()) {
+        AccountStorage::Present
+    } else {
+        AccountStorage::Absent
+    }
 }
 
 /// Where the app keeps its settings and the engine's unpacked assets: the same
@@ -1716,6 +1748,46 @@ fn app_dir(in_home: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_folder_that_cannot_be_read_is_not_an_empty_one() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("peartube-account-storage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = |name: &str, file: Option<&str>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).expect("create a folder");
+            if let Some(file) = file {
+                std::fs::write(dir.join(file), b"{}").expect("write a file");
+            }
+            dir
+        };
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+        };
+        let no_access = folder("no access", Some("identity.json"));
+        mode(&no_access, 0o000);
+        std::fs::write(root.join("a file"), b"").expect("write a file");
+        symlink(root.join("no such disk/node"), root.join("a link to a missing disk")).expect("link");
+        symlink(folder("moved", Some("vault.enc")), root.join("a link to a folder")).expect("link");
+        let rows = [
+            (folder("identity", Some("identity.json")), AccountStorage::Present),
+            (folder("vault", Some("vault.enc")), AccountStorage::Present),
+            (root.join("a link to a folder"), AccountStorage::Present),
+            (folder("empty", None), AccountStorage::Absent),
+            (folder("only a log", Some("diagnostics.log")), AccountStorage::Absent),
+            (root.join("gone"), AccountStorage::Absent),
+            (no_access.clone(), AccountStorage::Unreadable),
+            (root.join("a file"), AccountStorage::Unreadable),
+            (root.join("a link to a missing disk"), AccountStorage::Unreadable),
+        ];
+        let found = rows.each_ref().map(|(dir, _)| account_storage(dir));
+        mode(&no_access, 0o700);
+        std::fs::remove_dir_all(&root).expect("remove the temp dir");
+        for ((dir, expected), found) in rows.iter().zip(found) {
+            assert_eq!(found, *expected, "{}", dir.display());
+        }
+    }
 
     #[test]
     fn decode_reply_matches_value_decode_and_keeps_error_kinds() {

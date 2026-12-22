@@ -59,6 +59,7 @@
     "searchField": "search.field",
     "librarySettings": "library.settings",
     "libraryHood": "library.hood",
+    "libraryShuffleAll": "library.shuffleAll",
     "filtersAll": "filters.all",
     "filtersMovies": "filters.movies",
     "filtersSeries": "filters.series",

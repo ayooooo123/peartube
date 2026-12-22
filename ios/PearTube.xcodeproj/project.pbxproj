@@ -55,17 +55,16 @@
 		C178DD89012E6D7D88C503BD /* BareRPC in Frameworks */ = {isa = PBXBuildFile; productRef = DA2E199ACA697AFF055B95B9 /* BareRPC */; };
 		C5ED418364CD8EC70A2A40DF /* LibraryCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC1B8B5614C68379B8548F6C /* LibraryCatalog.swift */; };
 		C80823F68FEFB3999D1E105C /* HardwarePrimitives.swift in Sources */ = {isa = PBXBuildFile; fileRef = 653EFE46C4A72034816BE162 /* HardwarePrimitives.swift */; };
-		D4B027149CA0A075337BEFFF /* HRPC in Frameworks */ = {isa = PBXBuildFile; productRef = 024F6D992292AD75E0E42753 /* HRPC */; };
 		D8CA39D8B5E1828E75D3D4E8 /* NetworkScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28B60B9D8C6D26F6D6E18D7F /* NetworkScreen.swift */; };
 		D9B1E459BFCB12D00F3DAF5D /* IpcMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDA7EF216724DDAA9C55C4B2 /* IpcMigrationTests.swift */; };
 		DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */; };
-		E313BFAED66962052ADE43BB /* Schema in Frameworks */ = {isa = PBXBuildFile; productRef = C2291D42509F43A6CA07AD93 /* Schema */; };
 		EBBE18BE64095B9B51DBA905 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20564F2F04FAA4534275F6F /* ShareViewController.swift */; };
 		EFDF1D47197F2397E7C8012A /* HRPC in Frameworks */ = {isa = PBXBuildFile; productRef = 25E9D09C959716A42E18334A /* HRPC */; };
 		F0A7E2AD92A991E21D5FC85B /* LoopbackApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0906D5F89734AF206B8A836 /* LoopbackApi.swift */; };
 		F310B67A309312AF626D7E76 /* Bonjour.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CADB987189272EBD0B66D6B /* Bonjour.swift */; };
 		F6D7CCE90AFC3F7C1D2D0321 /* LanTvCastClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37622470725ED9364D3632D5 /* LanTvCastClient.swift */; };
 		FDE6B6F5FFA7D6A0196C948F /* AmbientPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632961E2B3EB7FC44228EB54 /* AmbientPalette.swift */; };
+		FF59FA31011F1B6473644DF3 /* AcquireJobRetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB4D83C3F6F0BE4F117C9939 /* AcquireJobRetryTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -161,6 +160,7 @@
 		D4A17A54BEF06AD8A74C2193 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		E26E1DA8736B2BD3F8347A5A /* BareStowHost */ = {isa = PBXFileReference; lastKnownFileType = folder; name = BareStowHost; path = Packages/BareStowHost; sourceTree = SOURCE_ROOT; };
 		E5E9DBC8B996AF34658DA828 /* LikedSongsStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsStoreTests.swift; sourceTree = "<group>"; };
+		EB4D83C3F6F0BE4F117C9939 /* AcquireJobRetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AcquireJobRetryTests.swift; sourceTree = "<group>"; };
 		EE3F2D785975DAB347F6D6B6 /* ListenScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListenScreens.swift; sourceTree = "<group>"; };
 		EE630C60C7D0BE89C70C3CA9 /* NativePlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePlayer.swift; sourceTree = "<group>"; };
 		EFB7C0BBFA57A92FAA9036D1 /* AccountPairingScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountPairingScreens.swift; sourceTree = "<group>"; };
@@ -178,15 +178,6 @@
 				C178DD89012E6D7D88C503BD /* BareRPC in Frameworks */,
 				7530CF85BCF22C5F21C084B1 /* Schema in Frameworks */,
 				EFDF1D47197F2397E7C8012A /* HRPC in Frameworks */,
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		E5A4AF3AD2C4F220176DE41B /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-				E313BFAED66962052ADE43BB /* Schema in Frameworks */,
-				D4B027149CA0A075337BEFFF /* HRPC in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -300,6 +291,7 @@
 			isa = PBXGroup;
 			children = (
 				FD4F5FDE97E83DED99CB0236 /* AccountMergePlanTests.swift */,
+				EB4D83C3F6F0BE4F117C9939 /* AcquireJobRetryTests.swift */,
 				37825C78A272410FA627CFC9 /* CatalogShelfLogicTests.swift */,
 				4600B7C0BD1D3D009E051925 /* DiscoverModelsTests.swift */,
 				2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */,
@@ -349,7 +341,6 @@
 			buildConfigurationList = 42911A84324A4771A3BD3E95 /* Build configuration list for PBXNativeTarget "PearTubeTests" */;
 			buildPhases = (
 				896DF9011CD79432B70AC1BF /* Sources */,
-				E5A4AF3AD2C4F220176DE41B /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -358,8 +349,6 @@
 			);
 			name = PearTubeTests;
 			packageProductDependencies = (
-				C2291D42509F43A6CA07AD93 /* Schema */,
-				024F6D992292AD75E0E42753 /* HRPC */,
 			);
 			productName = PearTubeTests;
 			productReference = F2B69C976F4DBCD7A66103F6 /* PearTubeTests.xctest */;
@@ -516,6 +505,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				082500538F16A4CAC19A2B70 /* AccountMergePlanTests.swift in Sources */,
+				FF59FA31011F1B6473644DF3 /* AcquireJobRetryTests.swift in Sources */,
 				59A17850037285863DAB117E /* CatalogShelfLogicTests.swift in Sources */,
 				0B738AFD1D8209FDA66DE2AB /* DiscoverModelsTests.swift in Sources */,
 				DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */,
@@ -1015,10 +1005,6 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		024F6D992292AD75E0E42753 /* HRPC */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = HRPC;
-		};
 		11DB36CC25797BA10F442572 /* Schema */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = Schema;
@@ -1030,10 +1016,6 @@
 		457A30EE4A3E00F7F0C1D019 /* BareStowHost */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = BareStowHost;
-		};
-		C2291D42509F43A6CA07AD93 /* Schema */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = Schema;
 		};
 		DA2E199ACA697AFF055B95B9 /* BareRPC */ = {
 			isa = XCSwiftPackageProductDependency;

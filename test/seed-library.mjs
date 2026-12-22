@@ -9,7 +9,11 @@ const testnet = await createTestnet(1)
 const node = await createNode({ storage, bootstrap: testnet.bootstrap })
 await node.publish({ id: 'imdb:tt0000001', title: 'Demo Film.mp4' }, createReadStream(film))
 await node.publish(
-  { id: 'album:demo:s01e01', title: 'Demo Album', music: { title: 'Demo Track', artist: 'Demo Artist' } },
+  {
+    id: 'album:demo:s01e01',
+    title: 'Demo Album',
+    music: { title: 'Demo Track', artist: 'Demo Artist' }
+  },
   createReadStream(song)
 )
 await node.close()

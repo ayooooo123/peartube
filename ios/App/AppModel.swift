@@ -297,7 +297,8 @@ final class AppModel: ObservableObject {
     @Published var externalSourcesResult: ExternalSearchResult?
     @Published var externalSourcesBusy = false
     @Published var externalSourcesError: String?
-    @Published var externalPlayBusy = false
+    /// True while the current play request waits for its answer.
+    @Published private(set) var externalPlayBusy = false
     @Published var activeExternalPlayback: ActiveExternalPlayback?
     @Published var activeExternalSaveBusy = false
     @Published var activeExternalSaved = false
@@ -424,7 +425,9 @@ final class AppModel: ObservableObject {
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
     private var vaultMigrationCompleted = false
-    private var videoQueuePlayToken = UUID()
+    /// Changes with each Play of the user or the queue, and when playback closes. The answer of a request counts only
+    /// while this is still the identity that `beginPlayRequest` gave it.
+    private var playRequest = UUID()
     private var videoQueueLoadTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
     private var lastEndedEntryKey: String?
@@ -1026,6 +1029,23 @@ final class AppModel: ObservableObject {
         playEntryInternal(entry, at: position, localOnly: localOnly, preserveQueue: false)
     }
 
+    private func beginPlayRequest() -> UUID {
+        supersedePlayRequest()
+        externalPlayBusy = true
+        return playRequest
+    }
+
+    private func endPlayRequest(_ request: UUID) {
+        if playRequest == request { externalPlayBusy = false }
+    }
+
+    private func supersedePlayRequest() {
+        videoQueueLoadTask?.cancel()
+        videoQueueLoadTask = nil
+        playRequest = UUID()
+        externalPlayBusy = false
+    }
+
     /// `resolved`: the worker already chose this entry for a play request, so do not ask it again.
     private func playEntryInternal(
         _ entry: MediaEntry,
@@ -1034,6 +1054,7 @@ final class AppModel: ObservableObject {
         resolved: Bool = false,
         preserveQueue: Bool
     ) {
+        if !resolved { supersedePlayRequest() }
         if entry.locked {
             error = "Subscriber pass needed: paste this channel's peartube://access/… pass to unlock."
             return
@@ -1059,8 +1080,6 @@ final class AppModel: ObservableObject {
         if !preserveQueue {
             if isEpisode, let s = entrySeason, let e = entryEpisode {
                 let initial = buildLocalSeriesQueue(for: entry, season: s, episode: e)
-                videoQueueLoadTask?.cancel()
-                videoQueueLoadTask = nil
                 seriesQueueHydrationTask?.cancel()
                 seriesQueueHydrationTask = nil
                 lastPrewarmedSignature = nil
@@ -1091,6 +1110,7 @@ final class AppModel: ObservableObject {
                 let title = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
                 let yearInt = entry.year.flatMap { Int($0.prefix(4)) }
                 let type = isSeries ? "series" : "movie"
+                let request = beginPlayRequest()
                 Task {
                     await self.playAnyTitle(
                         id: entry.mediaID,
@@ -1101,7 +1121,8 @@ final class AppModel: ObservableObject {
                         season: entry.seasonNumber,
                         episode: entry.episodeNumber,
                         preserveQueue: preserveQueue,
-                        startPosition: position
+                        startPosition: position,
+                        request: request
                     )
                 }
                 return
@@ -1144,6 +1165,7 @@ final class AppModel: ObservableObject {
     }
 
     func closePlayback() {
+        supersedePlayRequest()
         cancelVideoAutoAdvance(resetEndedKey: true)
         if videoQueueIndex != nil {
             clearVideoQueueState()
@@ -1207,11 +1229,9 @@ final class AppModel: ObservableObject {
 
     func clearVideoQueueState() {
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
+        supersedePlayRequest()
         seriesQueueHydrationTask?.cancel()
         seriesQueueHydrationTask = nil
-        videoQueuePlayToken = UUID()
         lastPrewarmedSignature = nil
         videoQueue = []
         videoQueueIndex = nil
@@ -1437,11 +1457,11 @@ final class AppModel: ObservableObject {
     }
 
     func startCatalogSeriesQueue(imdbId: String, title: String, year: Int? = nil, shuffle: Bool = false) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let detail = try await loadCatalogTitleDetail(imdbId: imdbId, type: "series")
-            externalPlayBusy = false
+            guard playRequest == request else { return }
             let ordered = PlaybackContinuity.orderedSeriesEpisodes(
                 detail.episodes,
                 startingSeason: nil,
@@ -1463,8 +1483,7 @@ final class AppModel: ObservableObject {
             let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
             startVideoQueue(items, startIndex: 0, shuffle: shuffle, label: detail.title)
         } catch {
-            externalPlayBusy = false
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -1476,8 +1495,6 @@ final class AppModel: ObservableObject {
     ) {
         guard !items.isEmpty else { return }
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
         lastPrewarmedSignature = nil
         if shuffle {
             let shuffledItems = items.shuffled()
@@ -1707,15 +1724,10 @@ final class AppModel: ObservableObject {
     private func playVideoQueueAt(index: Int, startPosition: Double?) {
         guard videoQueue.indices.contains(index) else { return }
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
-        let token = UUID()
-        videoQueuePlayToken = token
         videoQueueIndex = index
         let item = videoQueue[index]
 
         if let entry = item.entry {
-            externalPlayBusy = false
             playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: true)
             return
         }
@@ -1724,15 +1736,10 @@ final class AppModel: ObservableObject {
             if player.entry != nil && player.state.playing {
                 player.pause()
             }
-            externalPlayBusy = true
+            let request = beginPlayRequest()
             videoQueueLoadTask = Task { [weak self] in
                 guard let self else { return }
-                defer {
-                    if self.videoQueuePlayToken == token {
-                        self.externalPlayBusy = false
-                        self.videoQueueLoadTask = nil
-                    }
-                }
+                defer { self.endPlayRequest(request) }
                 let srcKind: MediaSourceKind = {
                     switch (item.discoverSource ?? "").lowercased() {
                     case "rumble": return .rumble
@@ -1749,7 +1756,7 @@ final class AppModel: ObservableObject {
                     fallbackThumbnail: item.discoverThumbnail ?? item.posterUrl ?? "",
                     preserveDiscoverQueue: true,
                     startPosition: startPosition,
-                    expectedToken: token
+                    request: request
                 )
             }
             return
@@ -1758,18 +1765,13 @@ final class AppModel: ObservableObject {
         if player.entry != nil && player.state.playing {
             player.pause()
         }
-        externalPlayBusy = true
+        let request = beginPlayRequest()
         videoQueueLoadTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.videoQueuePlayToken == token {
-                    self.externalPlayBusy = false
-                    self.videoQueueLoadTask = nil
-                }
-            }
+            defer { self.endPlayRequest(request) }
             do {
                 let api = try await self.ensureLoopback()
-                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                guard self.playRequest == request else { return }
                 let res = try await api.playExternal(
                     id: item.id.isEmpty ? nil : item.id,
                     imdbId: item.imdbId,
@@ -1779,7 +1781,7 @@ final class AppModel: ObservableObject {
                     season: item.season,
                     episode: item.episode
                 )
-                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                guard self.playRequest == request else { return }
                 self.openExternalPlayResult(
                     res,
                     canonicalId: self.canonicalMediaId(
@@ -1796,9 +1798,7 @@ final class AppModel: ObservableObject {
                     startPosition: startPosition
                 )
             } catch {
-                if !Task.isCancelled && self.videoQueuePlayToken == token {
-                    self.error = error.localizedDescription
-                }
+                if self.playRequest == request { self.error = error.localizedDescription }
             }
         }
     }
@@ -2448,12 +2448,13 @@ final class AppModel: ObservableObject {
             self.error = "No playable URL available for \(candidate.title)."
             return
         }
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         if audioOnly || source == .soundcloud {
-            externalPlayBusy = true
-            defer { externalPlayBusy = false }
             do {
                 let api = try await ensureLoopback()
                 let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: audioOnly)
+                guard playRequest == request else { return }
                 let displayTitle = resolved.title.isEmpty ? candidate.title : resolved.title
                 let entry = MediaEntry(
                     key: "disc:\(source.rawValue):\(candidate.id)",
@@ -2487,13 +2488,11 @@ final class AppModel: ObservableObject {
                 music.playTrackList([row], startIndex: 0, sourceLabel: source.label, shuffleOn: false)
                 showMusicPlayer = true
             } catch {
-                self.error = error.localizedDescription
+                if playRequest == request { self.error = error.localizedDescription }
             }
             return
         }
 
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
         await playDiscoverVideoInternal(
             targetURL: targetURL,
             source: source,
@@ -2503,7 +2502,7 @@ final class AppModel: ObservableObject {
             fallbackThumbnail: candidate.thumbnail ?? "",
             preserveDiscoverQueue: false,
             startPosition: nil,
-            expectedToken: nil
+            request: request
         )
     }
 
@@ -2516,13 +2515,13 @@ final class AppModel: ObservableObject {
         fallbackThumbnail: String,
         preserveDiscoverQueue: Bool,
         startPosition: Double?,
-        expectedToken: UUID?
+        request: UUID
     ) async {
         do {
             let api = try await ensureLoopback()
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+            guard playRequest == request else { return }
             let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: false)
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+            guard playRequest == request else { return }
 
             let displayTitle = resolved.title.isEmpty ? fallbackTitle : resolved.title
             let creatorName = resolved.creatorName.isEmpty ? fallbackCreator : resolved.creatorName
@@ -2638,8 +2637,7 @@ final class AppModel: ObservableObject {
             }
             showSettings = false
         } catch {
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -4096,16 +4094,14 @@ final class AppModel: ObservableObject {
         query: String? = nil,
         preferExternal: Bool = false,
         preserveQueue: Bool = false,
-        startPosition: Double? = nil
+        startPosition: Double? = nil,
+        request: UUID? = nil
     ) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
-        let token = videoQueuePlayToken
-        // The user can skip to another queue item during the request. Then this answer is no longer wanted.
-        var skipped: Bool { preserveQueue && videoQueuePlayToken != token }
-        defer { if !skipped { externalPlayBusy = false } }
+        let request = request ?? beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let api = try await ensureLoopback()
+            guard playRequest == request else { return }
             let res = try await api.playExternal(
                 id: id,
                 imdbId: imdbId,
@@ -4117,7 +4113,7 @@ final class AppModel: ObservableObject {
                 query: query,
                 preferExternal: preferExternal
             )
-            guard !skipped else { return }
+            guard playRequest == request else { return }
             openExternalPlayResult(
                 res,
                 canonicalId: canonicalMediaId(id: id, imdbId: imdbId, season: season, episode: episode),
@@ -4129,7 +4125,7 @@ final class AppModel: ObservableObject {
                 startPosition: startPosition
             )
         } catch {
-            if !skipped { self.error = error.localizedDescription }
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -4221,12 +4217,12 @@ final class AppModel: ObservableObject {
     }
 
     func playExternalCandidate(_ candidate: ExternalStreamCandidate, meta: ExternalSourcesRequest) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let api = try await ensureLoopback()
             let res = try await api.resolveExternalCandidate(candidateId: candidate.id)
+            guard playRequest == request else { return }
             openExternalPlayResult(
                 res,
                 canonicalId: canonicalMediaId(id: meta.mediaId, imdbId: meta.imdbId, season: meta.season, episode: meta.episode),
@@ -4236,7 +4232,7 @@ final class AppModel: ObservableObject {
                 episode: meta.episode
             )
         } catch {
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -4361,8 +4357,6 @@ final class AppModel: ObservableObject {
         var shouldHydrateSeriesQueue = false
         if !preserveQueue {
             if isSeriesEpisode, let s = season, let e = episode {
-                videoQueueLoadTask?.cancel()
-                videoQueueLoadTask = nil
                 seriesQueueHydrationTask?.cancel()
                 seriesQueueHydrationTask = nil
                 lastPrewarmedSignature = nil

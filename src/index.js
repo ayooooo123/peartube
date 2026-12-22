@@ -383,6 +383,7 @@ async function openNode(
     joinPeer,
     leavePeer,
     connectPeer,
+    connectHomeRelay: ctx.net.connectHomeRelay,
     isLanConnection: (conn) => ctx.net.lanPeers.has(conn),
     joinLanTopic: ctx.net.joinLanTopic,
     evictBehind: ctx.blobs.evictBehind,

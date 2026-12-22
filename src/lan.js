@@ -352,6 +352,7 @@ class LanDiscovery extends EventEmitter {
     this._peers = new Map()
     this._active = new Map()
     this._directPeers = new Set()
+    this._homeTokens = new Map() // connection from `dialOnce` -> tokens of the topics that its peer is on
     this._pending = new Map()
     this._timers = new Map()
     this._retryAttempts = new Map()
@@ -405,6 +406,9 @@ class LanDiscovery extends EventEmitter {
           this.emit('peer-topic', open, buf)
         }
         this._consider(peer)
+      }
+      for (const [conn, tokens] of this._homeTokens) {
+        if (tokens.includes(tok)) this.emit('peer-topic', conn, buf)
       }
     }
     return { topic: buf, destroy: () => this.leave(buf) }
@@ -595,6 +599,30 @@ class LanDiscovery extends EventEmitter {
     this._dial({ id, publicKey: pubBuf, host, port: Number(port), tokens: [] })
   }
 
+  // One dial of `publicKey` at exactly `host:port`, never repeated here. Resolves to the open connection, which
+  // 'connection' reports with `home: true`, or to null. The handshake proves the key, so another peer there refuses.
+  // A LAN node also answers for peers that it knows; one that opens at another address is closed, not reported.
+  // `topics` are those that the peer is on: it has no mDNS record that says so.
+  dialOnce(publicKey, host, port, topics = [], timeoutMs = 5000) {
+    const id = b4a.toString(publicKey, 'hex')
+    if (this.destroyed || this.suspended || id === this.peerKeyHex) return Promise.resolve(null)
+    if (!isIPv4(String(host || '')) || !(port > 0)) return Promise.resolve(null)
+    const open = this._active.get(id)
+    if (open && !open.destroyed) return Promise.resolve(open)
+    if (this._pending.has(id)) return Promise.resolve(null)
+    const tokens = topics.map(topicToken)
+    const socket = this._dial({ id, publicKey, host, port: Number(port), tokens, once: true })
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => socket.destroy(), timeoutMs)
+      const settle = () => {
+        clearTimeout(timer)
+        resolve(this._active.get(id) === socket && !socket.destroyed ? socket : null)
+      }
+      socket.once('open', settle)
+      socket.once('close', settle)
+    })
+  }
+
   _dial(peer) {
     // `connect` takes close DHT `nodes` to reach the peer (announce's `relayAddresses` is a different
     // thing, for nodes that forward to us). Passing both keeps older behaviour and adds the documented path.
@@ -609,16 +637,19 @@ class LanDiscovery extends EventEmitter {
     socket.on('error', () => {})
     socket.once('open', () => {
       if (this._pending.get(peer.id) === entry) this._pending.delete(peer.id)
-      if (this.destroyed) {
+      const { remoteHost, remotePort } = socket.rawStream || {}
+      const elsewhere = remoteHost !== peer.host || remotePort !== peer.port
+      if (this.destroyed || (peer.once && elsewhere)) {
         socket.destroy()
         return
       }
-      this._acceptSocket(peer.id, socket)
+      this._acceptSocket(peer.id, socket, peer.once ? peer.tokens : null)
     })
     socket.once('close', () => {
       if (this._pending.get(peer.id) === entry) this._pending.delete(peer.id)
       this._onSocketClosed(peer.id, socket)
     })
+    return socket
   }
 
   _onIncoming(socket) {
@@ -643,7 +674,7 @@ class LanDiscovery extends EventEmitter {
     this._acceptSocket(id, socket)
   }
 
-  _acceptSocket(id, socket) {
+  _acceptSocket(id, socket, homeTokens = null) {
     const timer = this._timers.get(id)
     if (timer) {
       clearTimeout(timer)
@@ -664,11 +695,16 @@ class LanDiscovery extends EventEmitter {
     this._active.set(id, socket)
     this.connections.add(socket)
     socket.once('close', () => this._onSocketClosed(id, socket))
-    const peer = this._peers.get(id)
+    if (homeTokens) {
+      this._homeTokens.set(socket, homeTokens)
+      socket.once('close', () => this._homeTokens.delete(socket))
+    }
+    const tokens = homeTokens ?? this._peers.get(id)?.tokens
     this.emit('connection', socket, {
       publicKey: socket.remotePublicKey,
       lan: true,
-      topics: this._sharedTopics(peer?.tokens)
+      home: Boolean(homeTokens),
+      topics: this._sharedTopics(tokens)
     })
   }
 

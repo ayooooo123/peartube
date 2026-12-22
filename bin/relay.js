@@ -30,6 +30,7 @@ import {
   createAutoMirrorController,
   createGuardController,
   createRelayPersistence,
+  lanStatus,
   readRelayTls,
   reasonOf
 } from '../src/relay-helpers.js'
@@ -477,9 +478,8 @@ async function reopen() {
 }
 
 state.extraStatus = () => {
-  const lan = state.node?.lanEndpoint()
   return {
-    lan: lan ? { host: lan.host, port: lan.port } : null,
+    ...lanStatus(state.node),
     privateRouting: Boolean(state.node?.privateRouting),
     privateGuard: guardCtrl.status()
   }

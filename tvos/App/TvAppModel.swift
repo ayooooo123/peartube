@@ -237,6 +237,8 @@ final class TvAppModel: ObservableObject {
     private var similarCache: [String: [TvCatalogItem]] = [:]
     private var similarCacheOrder: [String] = []
     private static let titleCacheLimit = 32
+    private var lanLoad: TvLanLoad?
+    private var lanLoadTask: Task<Void, Never>?
     private var loadingHomeShelfIds = Set<String>()
     private var loadingDiscoverShelfIds = Set<String>()
 
@@ -290,16 +292,19 @@ final class TvAppModel: ObservableObject {
         let tabs = TvTab.allCases.map { $0.rawValue.lowercased() }
         let currentTabName = activeTab.rawValue.lowercased()
         let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet || quickMenu != nil
-        let caps = ["dpad", "tabs", "search", "media"]
+        let caps = ["dpad", "tabs", "search", "media", "entryKey"]
+        let lan = lanLoadState()
 
         if let video = activePlayback {
             let ctrl = activeVideoController
             let isPlaying = ctrl?.isPlaying ?? true
             let posMs = ctrl?.positionMs ?? video.startPositionMs
             let durMs = ctrl?.durationMs ?? 0
-            return [
-                "status": isPlaying ? "playing" : "paused",
-                "playing": isPlaying,
+            let failed = ctrl?.failed == true
+            return lan.merging([
+                "status": failed ? "error" : isPlaying ? "playing" : "paused",
+                "error": failed ? "The Apple TV can’t play this file" : "",
+                "playing": isPlaying && !failed,
                 "buffering": false,
                 "positionMs": max(0, posMs),
                 "durationMs": max(0, durMs),
@@ -317,7 +322,7 @@ final class TvAppModel: ObservableObject {
                 "hasActiveVideo": true,
                 "hasActiveMusic": musicPlayer.state.isActive,
                 "capabilities": caps
-            ]
+            ]) { $1 }
         }
 
         if musicPlayer.state.isActive {
@@ -331,10 +336,10 @@ final class TvAppModel: ObservableObject {
             dict["hasActiveVideo"] = false
             dict["hasActiveMusic"] = true
             dict["capabilities"] = caps
-            return dict
+            return dict.merging(lan) { $1 }
         }
 
-        return [
+        return lan.merging([
             "status": "idle",
             "playing": false,
             "buffering": false,
@@ -348,10 +353,93 @@ final class TvAppModel: ObservableObject {
             "hasActiveVideo": false,
             "hasActiveMusic": false,
             "capabilities": caps
-        ]
+        ]) { $1 }
     }
 
+    /// How far the phone's last load is, for that phone: see TvRemoteHttpCodec.putLanLoad on Android TV.
+    private func lanLoadState() -> [String: Any] {
+        guard let load = lanLoad else { return [:] }
+        var error = ""
+        let state: String
+        switch load.phase {
+        case .opening: state = "opening"
+        case .video(let session): state = activePlayback?.id == session ? "loaded" : "ended"
+        case .music: state = musicPlayer.state.isCastActive ? "loaded" : "ended"
+        case .ended: state = "ended"
+        case .failed(let reason):
+            state = "failed"
+            error = reason
+        }
+        return ["loadId": load.request.loadId, "loadState": state, "loadError": error]
+    }
+
+    /// A load from a phone on this network: an address that this TV opens itself, or the key of a library title,
+    /// which it plays from the relay that it is connected to.
     func receiveCastLoad(_ req: TvCastLoadRequest) {
+        lanLoadTask?.cancel()
+        let load = TvLanLoad(request: req)
+        lanLoad = load
+        guard req.streamUrl.isEmpty else {
+            playCastLoad(req)
+            return
+        }
+        showToast("Opening \(req.title)…")
+        lanLoadTask = Task { [weak self] in
+            guard let self else { return }
+            let entries = await self.relayEntries(for: req)
+            guard !Task.isCancelled, self.lanLoad?.id == load.id else { return }
+            guard let entries else {
+                self.failLanLoad("This Apple TV is not connected to a PearTube relay")
+                return
+            }
+            guard let found = TvCastTitle.match(req, in: entries) else {
+                self.failLanLoad("The relay of this Apple TV doesn’t have this title")
+                return
+            }
+            self.playRelayTitle(req, found, in: entries)
+        }
+    }
+
+    /// The library of the relay, or nil without one. A title that the last list lacks may be new: that asks again.
+    private func relayEntries(for req: TvCastLoadRequest) async -> [TvLibraryEntry]? {
+        if TvCastTitle.match(req, in: libraryEntries) != nil { return libraryEntries }
+        guard let relay = effectiveRelayUrl, !relay.isEmpty else { return nil }
+        return await client.fetchLibraryEntries(relayUrl: relay)
+    }
+
+    private func failLanLoad(_ reason: String) {
+        guard let title = lanLoad?.request.title else { return }
+        lanLoad?.phase = .failed(reason)
+        showToast("Can’t play \(title). \(reason).", isError: true)
+    }
+
+    private func playRelayTitle(_ req: TvCastLoadRequest, _ entry: TvLibraryEntry, in entries: [TvLibraryEntry]) {
+        guard TvMusicCastLogic.isMusicCast(
+            mediaKind: req.mediaKind, entryId: req.entryId, entryKey: req.entryKey, title: req.title, streamUrl: entry.streamUrl
+        ) else {
+            playCastVideo(req, streamUrl: entry.streamUrl)
+            return
+        }
+        var tracks: [TvMusicTrack] = []
+        var start = 0
+        for (i, item) in (req.queue.isEmpty ? [req] : req.queue).enumerated() {
+            let isStart = req.queue.isEmpty || i == req.queueIndex
+            // A track that the relay lacks leaves the queue; the one that the phone chose is there.
+            guard let copy = isStart ? entry : TvCastTitle.match(item, in: entries) else { continue }
+            if isStart { start = tracks.count }
+            tracks.append(TvMusicPlayerController.castTrack(
+                streamUrl: copy.streamUrl, title: item.title, artist: item.artist, album: item.album,
+                artUrl: item.artUrl, entryKey: item.entryKey
+            ))
+        }
+        stopPlayback()
+        quickMenu = nil
+        musicPlayer.loadCastQueue(tracks, startIndex: start, startPositionMs: req.startPositionMs)
+        lanLoad?.phase = .music
+        showToast("Playing on TV · \(musicPlayer.state.currentTrack?.title ?? req.title)")
+    }
+
+    private func playCastLoad(_ req: TvCastLoadRequest) {
         if TvMusicCastLogic.isMusicCast(
             mediaKind: req.mediaKind,
             entryId: req.entryId,
@@ -371,30 +459,35 @@ final class TvAppModel: ObservableObject {
                 startPositionMs: req.startPositionMs,
                 mode: "lan"
             )
+            lanLoad?.phase = .music
             let displayTitle = musicPlayer.state.currentTrack?.title ?? req.title
             showToast("Playing on TV · \(displayTitle)")
             return
         }
+        playCastVideo(req, streamUrl: req.streamUrl)
+    }
+
+    private func playCastVideo(_ req: TvCastLoadRequest, streamUrl: String) {
         musicPlayer.stop()
         clearVideoQueue()
-        startPlaybackSession(
-            TvPlaybackSession(
-                recentWatchId: "cast:\(req.entryKey.isEmpty ? req.streamUrl : req.entryKey)",
-                kind: "cast",
-                title: req.title,
-                subtitle: "Cast from Phone",
-                imdbId: "",
-                mediaType: "movie",
-                entryKey: req.entryKey,
-                year: nil,
-                season: nil,
-                episode: nil,
-                provider: "Cast",
-                streamUrl: req.streamUrl,
-                backdropUrl: req.artUrl,
-                startPositionMs: req.startPositionMs
-            )
+        let session = TvPlaybackSession(
+            recentWatchId: "cast:\(req.entryKey.isEmpty ? streamUrl : req.entryKey)",
+            kind: "cast",
+            title: req.title,
+            subtitle: "Cast from Phone",
+            imdbId: "",
+            mediaType: "movie",
+            entryKey: req.entryKey,
+            year: nil,
+            season: nil,
+            episode: nil,
+            provider: "Cast",
+            streamUrl: streamUrl,
+            backdropUrl: req.artUrl,
+            startPositionMs: req.startPositionMs
         )
+        startPlaybackSession(session)
+        lanLoad?.phase = .video(session.id)
     }
 
     func receiveCastCommand(_ cmd: TvCastControlRequest) {
@@ -438,6 +531,8 @@ final class TvAppModel: ObservableObject {
                 musicPlayer.skip(byMs: delta)
             }
         case "stop":
+            if case .opening? = lanLoad?.phase { lanLoad?.phase = .ended }
+            lanLoadTask?.cancel()
             if hasVideo {
                 stopPlayback()
             } else if hasMusic {

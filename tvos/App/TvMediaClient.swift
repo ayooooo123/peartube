@@ -18,6 +18,10 @@ struct TvLibraryEntry: Identifiable, Hashable {
     let artist: String
     let album: String
     let artUrl: String
+    /// Private or locked on the relay: only this TV's own screen may start it, not a phone on the network.
+    let isPrivate: Bool
+    /// The entry's `peartube://watch/` link, which names its file.
+    let watchLink: String
 
     init(
         key: String,
@@ -32,8 +36,12 @@ struct TvLibraryEntry: Identifiable, Hashable {
         trackTitle: String = "",
         artist: String = "",
         album: String = "",
-        artUrl: String = ""
+        artUrl: String = "",
+        isPrivate: Bool = false,
+        watchLink: String = ""
     ) {
+        self.isPrivate = isPrivate
+        self.watchLink = watchLink
         self.key = key
         self.mediaId = mediaId
         self.title = title
@@ -325,7 +333,9 @@ actor TvMediaClient {
                 trackTitle: trackTitle,
                 artist: artist,
                 album: music ? title : "",
-                artUrl: artUrl
+                artUrl: artUrl,
+                isPrivate: (row["private"] as? Bool) == true || (row["locked"] as? Bool) == true,
+                watchLink: (row["magnetUrl"] as? String) ?? ""
             )
         }
     }

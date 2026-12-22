@@ -13,6 +13,46 @@ struct TvCastLoadRequest: Equatable {
     let entryId: String
     let mediaKind: String
     let startPositionMs: Int64
+    /// The phone's link to the file, which matches the same file under another key on the relay.
+    var watchLink: String = ""
+    /// The phone's name for this load. /cast/state repeats it, so the phone knows which load the state is about.
+    var loadId: String = ""
+    /// The tracks around this one, with this one at `queueIndex`. Empty for a single title.
+    var queue: [TvCastLoadRequest] = []
+    var queueIndex: Int = 0
+}
+
+/// The last load that a phone on this network sent. `player` is the video session that plays it.
+struct TvLanLoad {
+    enum Phase { case opening, video(UUID), music, failed(String), ended }
+
+    let id = UUID()
+    let request: TvCastLoadRequest
+    var phase: Phase = .opening
+}
+
+/// Finds a phone's library title among the entries of the relay that this Apple TV is connected to.
+enum TvCastTitle {
+    /// The relay's copy of the title in `req`. The same file can have another key there, so its link counts too.
+    /// A private or locked entry is never found: any device on this network can send a load.
+    static func match(_ req: TvCastLoadRequest, in entries: [TvLibraryEntry]) -> TvLibraryEntry? {
+        let open = entries.filter { !$0.isPrivate && !$0.streamUrl.isEmpty }
+        if !req.entryKey.isEmpty, let same = open.first(where: { $0.key == req.entryKey }) { return same }
+        let wanted = file(req.watchLink)
+        guard !wanted.isEmpty else { return nil }
+        return open.first { !file($0.watchLink).isDisjoint(with: wanted) }
+    }
+
+    /// What names the file of a watch link: its place in its blob core, and its SHA-256 when the link carries one.
+    static func file(_ link: String) -> Set<String> {
+        guard link.hasPrefix("peartube://watch/"), let parts = URLComponents(string: link) else { return [] }
+        var names: Set<String> = [String(parts.path.dropFirst())]
+        if let sha = parts.queryItems?.first(where: { $0.name == "sha256" })?.value, sha.count == 64,
+           sha.contains(where: { $0 != "0" }) {
+            names.insert("sha256:\(sha.lowercased())")
+        }
+        return names
+    }
 }
 
 /// Incoming remote playback or navigation command delivered over LAN HTTP to the Apple TV app.
@@ -48,11 +88,29 @@ enum TvCastHttpCodec {
         return ParsedRequest(method: method, path: path, body: body)
     }
 
+    private static let maxQueue = 100
+
+    /// Nil when `body` names nothing that this TV can look for: no usable stream URL and no entry key.
     static func decodeLoad(_ body: Data) -> TvCastLoadRequest? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
-        let streamUrl = (obj["streamUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !streamUrl.isEmpty else { return nil }
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              var load = decodeTitle(obj) else { return nil }
+        guard let items = obj["queue"] as? [[String: Any]] else { return load }
+        let queue = items.compactMap(decodeTitle)
+        guard queue.count == items.count, queue.count <= maxQueue else { return nil }
+        let index = (obj["queueIndex"] as? NSNumber)?.intValue ?? 0
+        if queue.indices.contains(index) {
+            load.queue = queue
+            load.queueIndex = index
+        }
+        return load
+    }
+
+    private static func decodeTitle(_ obj: [String: Any]) -> TvCastLoadRequest? {
         let entry = obj["entry"] as? [String: Any]
+        var streamUrl = (obj["streamUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // An address inside the phone's own app, which older phone apps send for a library title.
+        if URL(string: streamUrl)?.host?.lowercased() == "peartube.ipc" { streamUrl = "" }
+        guard !streamUrl.isEmpty || !((obj["entryKey"] as? String) ?? "").isEmpty else { return nil }
         let title = (obj["title"] as? String) ?? (entry?["title"] as? String) ?? "PearTube Cast"
         let artist = (obj["artist"] as? String) ?? (entry?["artist"] as? String) ?? ""
         let album = (obj["album"] as? String) ?? (entry?["album"] as? String) ?? ""
@@ -70,7 +128,9 @@ enum TvCastHttpCodec {
             entryKey: entryKey,
             entryId: entryId,
             mediaKind: mediaKind,
-            startPositionMs: max(0, startPositionMs)
+            startPositionMs: max(0, startPositionMs),
+            watchLink: (obj["watchLink"] as? String) ?? "",
+            loadId: String(((obj["loadId"] as? String) ?? "").prefix(64))
         )
     }
 
@@ -287,7 +347,7 @@ final class TvCastReceiverServer: ObservableObject {
                         "state": stateDict
                     ])
                 } else {
-                    responseData = TvCastHttpCodec.jsonResponse(status: 400, payload: ["error": "streamUrl is required"])
+                    responseData = TvCastHttpCodec.jsonResponse(status: 400, payload: ["error": "This TV can't open that address"])
                 }
             case ("POST", "/cast/command"):
                 if let cmd = TvCastHttpCodec.decodeCommand(req.body) {

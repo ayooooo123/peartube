@@ -314,7 +314,7 @@ pub fn prepare_post_pair_settings(current: &Settings, joined_channel: &str) -> S
 }
 
 pub fn has_tv_account(settings: &Settings, has_linked_storage: bool) -> bool {
-    settings.has_sources() || settings.is_onboarded() || has_linked_storage
+    settings.has_sources() || has_linked_storage
 }
 
 pub fn standalone_restart_required_for_settings(
@@ -896,6 +896,8 @@ mod tests {
         let phrase_settings = prepare_post_pair_settings(&Settings::default(), "");
         assert!(has_tv_account(&phrase_settings, true));
         assert!(!has_tv_account(&phrase_settings, false));
+        let invite_settings = prepare_post_pair_settings(&Settings::default(), "deadbeef");
+        assert!(has_tv_account(&invite_settings, false));
         assert!(peartube::worker::node_storage_dir().ends_with("node"));
     }
 

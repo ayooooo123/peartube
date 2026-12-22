@@ -18,6 +18,7 @@ struct TvPlayerView: View {
     var frameSource: any TvChapterFrameSource = TvFallbackFrameSource()
 
     private enum PlayerFocusTarget: Hashable {
+        case play
         case skipPrimary
         case skipDismiss
         case upNextPlayNow
@@ -96,6 +97,11 @@ struct TvPlayerView: View {
 
             TvAVPlayerLayerView(player: controller.player)
                 .ignoresSafeArea()
+
+            // Focus rests here while the controls are hidden. Below the video it cannot take focus.
+            // On the container, even focusable(false) keeps the remote from the buttons inside it.
+            Color.clear.contentShape(Rectangle())
+                .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
 
             // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
             if quickSeekVisible && !hudVisible {
@@ -190,6 +196,9 @@ struct TvPlayerView: View {
                                 scheduleHudAutoHide()
                             }
                             .buttonStyle(TvActionPillButtonStyle(primary: true, compact: true))
+                            .focused($focusedTarget, equals: .play)
+                            // Without this, focus stays behind on the hidden target.
+                            .onAppear { if activeSkipPrompt == nil { focusedTarget = .play } }
 
                             Button("-10s") {
                                 controller.seekBy(deltaMs: -10_000)
@@ -249,6 +258,8 @@ struct TvPlayerView: View {
                     )
                     .ignoresSafeArea()
                 )
+                // The remote must not reach a control behind the Info sheet, the rail or the countdown.
+                .disabled(showChapterRail || showInfoSheet || upNextCountdown != nil)
             }
 
             // Focusable Skip Intro / Skip Credits floating pill (visible even when HUD is hidden)
@@ -360,7 +371,6 @@ struct TvPlayerView: View {
                 )
             }
         }
-        .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
         .onMoveCommand { direction in
             guard !hudVisible && !showInfoSheet && !showChapterRail && upNextCountdown == nil else { return }
             switch direction {
@@ -439,6 +449,10 @@ struct TvPlayerView: View {
         .onChange(of: focusedTarget) { _, target in
             // Leaving the seek bar cancels a pending scrub.
             if target != .scrubBar, scrubPendingMs != nil { cancelScrub() }
+        }
+        .onChange(of: showInfoSheet) { _, open in
+            // Wait until the controls are enabled again. Otherwise the next press is lost.
+            if !open { DispatchQueue.main.async { if hudVisible { focusedTarget = .play } } }
         }
         .onChange(of: hudVisible) { _, visible in
             if !visible, activeSkipPrompt != nil {
@@ -732,6 +746,7 @@ private struct TvPlayerInfoOverlay: View {
     let session: TvPlaybackSession
     @ObservedObject var controller: TvPlayerController
     let onDismiss: () -> Void
+    @FocusState private var closeFocused: Bool
 
     var body: some View {
         ZStack {
@@ -744,6 +759,9 @@ private struct TvPlayerInfoOverlay: View {
                     Spacer()
                     Button("Close", action: onDismiss)
                         .buttonStyle(TvActionPillButtonStyle(compact: true))
+                        .focused($closeFocused)
+                        // The controls behind the sheet give up focus in this same update.
+                        .onAppear { DispatchQueue.main.async { closeFocused = true } }
                 }
                 infoRow("Title", session.title)
                 infoRow("Picture", controller.resolutionText.isEmpty ? "Hardware VideoToolbox" : controller.resolutionText)

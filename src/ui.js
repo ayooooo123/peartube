@@ -4106,7 +4106,7 @@ function renderHomeHero (albums, videos) {
     h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
     h('div', { class: 'hero-acts' },
       h('button', { class: 'btn primary', disabled: !allTracks.length, onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all'),
-      h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startQueue(shuffled(allTracks), undefined, 'Library', 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))))
+      h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startShuffled(allTracks, 'Library') }, heroIcon('shuffle'), 'Shuffle'))))
 }
 async function openCatalogTitleSheet (item, opener) {
   const dlg = $('catTitleDlg')
@@ -4881,7 +4881,7 @@ function renderTracksTable (rows, label) {
 // What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
 let shufflePool = []
 $('shuffleAll').prepend(heroIcon('shuffle'))
-$('shuffleAll').onclick = () => startQueue(shuffled(shufflePool), undefined, 'Library', 'Shuffling')
+$('shuffleAll').onclick = () => startShuffled(shufflePool, 'Library')
 function renderLikedActs (list) {
   const label = 'Liked Songs'
   const playableList = list.filter(canQueue)
@@ -4892,7 +4892,7 @@ function renderLikedActs (list) {
     : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play')
   $('listenActs').replaceChildren(
     firstBtn,
-    h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
+    h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startShuffled(playableList, label) }, heroIcon('shuffle'), 'Shuffle'))
 }
 function savedMusicView () {
   return tab === 'listen' ? listenSaved : savedListenDetail
@@ -7840,15 +7840,18 @@ function queuedSongs (list) {
   }
   return songs
 }
-function startQueue (list, start, title, verb = 'Playing') {
+// Every Shuffle that starts a queue goes through here, so each shuffled queue skips a track that does not play.
+const startShuffled = (list, title) => startQueue(shuffled(list), null, title, true)
+function startQueue (list, start, title, isShuffled = false) {
   const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  queueShuffled = verb === 'Shuffling'
+  queueShuffled = isShuffled
   failedInRow = 0
+  const verb = isShuffled ? 'Shuffling' : 'Playing'
   const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
@@ -7983,6 +7986,7 @@ function shuffleUpcoming () {
   }
   if (!changed) [queue[first], queue[first + 1]] = [queue[first + 1], queue[first]]
   // The order is now the listener's shuffle, not the order of the album and its later additions.
+  queueShuffled = true
   queueBoundary = first
   queueRevision++
   saveMusic(true)
@@ -8859,7 +8863,7 @@ function renderAlbumPage (box, t) {
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
       list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
-      list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
+      list.length > 1 ? h('button', { class: 'btn', onclick: () => startShuffled(list, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
@@ -8891,7 +8895,7 @@ function renderArtistPage (box, name) {
       h('div', { class: 'facts' }, [plural(albums.length, 'album', 'albums'), plural(pairs.length, 'track', 'tracks')].join(' · '))),
     h('div', { class: 'page-acts' },
       list.length ? h('button', { class: 'btn primary', onclick: () => startQueue(list, list[0], label) }, playIcon(), h('span', null, 'Play')) : null,
-      list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, label) }, 'Shuffle') : null,
+      list.length > 1 ? h('button', { class: 'btn', onclick: () => startShuffled(list, label) }, 'Shuffle') : null,
       moreMenu('More', queueOptions(list, label))),
     h('div', { class: 'page-body' },
       h('h3', { class: 'sec-head' }, 'Albums'),

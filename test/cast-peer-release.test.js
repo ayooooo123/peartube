@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import http, { createServer } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -223,6 +224,35 @@ test('closing the relay leaves no LAN port open after two Plays start it togethe
   const urls = await Promise.all([1, 2].map(() => relay.expose(film, '192.168.1.25')))
   await relay.close()
   assert.deepEqual(await Promise.all(urls.map(refused)), ['ECONNREFUSED', 'ECONNREFUSED'])
+})
+
+test('a relay whose LAN port failed to open opens one for the next Play', async (t) => {
+  const film = await serveFilm(t, 'film')
+  const original = http.createServer
+  t.after(() => {
+    http.createServer = original
+    syncBuiltinESMExports()
+  })
+  // The first listener fails to bind, as when the network has no free port for a moment.
+  http.createServer = (...args) => {
+    http.createServer = original
+    syncBuiltinESMExports()
+    const server = original(...args)
+    server.listen = () => {
+      process.nextTick(() => server.emit('error', new Error('listen EADDRINUSE')))
+      return server
+    }
+    return server
+  }
+  syncBuiltinESMExports()
+  const relay = createCastStreamRelay()
+  t.after(() => relay.close())
+  await assert.rejects(relay.expose(film, '192.168.1.25'), /EADDRINUSE/)
+  const [next] = await Promise.allSettled([relay.expose(film, '192.168.1.25')])
+  assert.equal(next.status, 'fulfilled', next.reason?.message)
+  const response = await fetch(next.value.replace('192.168.1.25', '127.0.0.1'))
+  assert.equal(response.status, 200)
+  assert.equal(await response.text(), 'film')
 })
 
 test('closing the relay while its LAN port opens closes that port', async (t) => {

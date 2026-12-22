@@ -1,0 +1,409 @@
+import UIKit
+import XCTest
+#if canImport(PearTube)
+@testable import PearTube
+#endif
+
+/// Drives the real `AppModel`, `Worker` and Bare runtime. Only the script inside the worklet is replaced,
+/// so each test decides how the worker answers, hangs or dies.
+@MainActor
+final class WorkerRestartTests: XCTestCase {
+    private var hooks: RuntimeHooks!
+    private var model: AppModel?
+    private var savedOnboarding: Any?
+    private let onboardingKey = "peartube.onboarding.completed"
+
+    override func setUp() async throws {
+        savedOnboarding = UserDefaults.standard.object(forKey: onboardingKey)
+        UserDefaults.standard.removeObject(forKey: onboardingKey)
+        hooks = try RuntimeHooks(script: FakeWorker.healthy)
+    }
+
+    override func tearDown() async throws {
+        model?.onboardingCompleted = false
+        WorkerRPCTransport.current?.close()
+        model = nil
+        hooks.remove()
+        UserDefaults.standard.set(savedOnboarding, forKey: onboardingKey)
+    }
+
+    // MARK: Restart
+
+    func testStartAfterTransportCloseCreatesOneNewWorker() async throws {
+        let model = try await runningModel()
+        await closeTransport(of: model)
+
+        await model.start()
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertEqual(hooks.oldWorkletExitedAtCreation, [true], "The old worklet can still hold the storage lock")
+        XCTAssertTrue(isRunning(model))
+        XCTAssertNil(model.error)
+    }
+
+    func testConcurrentStartsAfterTransportCloseCreateOneWorker() async throws {
+        let model = try await runningModel()
+        await closeTransport(of: model)
+
+        async let first: Void = model.start()
+        async let second: Void = model.start(masterSeed: String(repeating: "a", count: 64))
+        async let third: Void = model.start(masterSeed: String(repeating: "a", count: 64))
+        _ = await (first, second, third)
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertTrue(isRunning(model))
+    }
+
+    func testRunningNodeRecoversByItselfWhenTheTransportCloses() async throws {
+        let model = try await runningModel()
+        model.onboardingCompleted = true
+        WorkerRPCTransport.current?.close()
+
+        await waitUntil { self.hooks.created == 2 && self.isRunning(model) }
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertTrue(isRunning(model))
+        XCTAssertNil(model.error)
+    }
+
+    func testSourceAddedAfterTheWorkerClosedReachesTheNewWorker() async throws {
+        let model = try await runningModel()
+        let storage = try XCTUnwrap(model.storage)
+        let saved = storage.load("settings.json", fallback: Settings())
+        defer { try? storage.save(saved, name: "settings.json") }
+        await closeTransport(of: model)
+
+        await model.addSource(SourceSpec(key: String(repeating: "b", count: 64)))
+        await model.refresh()
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertEqual(model.status["sourcesAdded"] as? Int, 1, "The new worker must get the call")
+        XCTAssertNil(model.error)
+    }
+
+    /// The worker dies while the sync follows a creator. The sync then loads the creators, which starts the node
+    /// again, and goes on to the access pass.
+    func testAccountSyncThatRestartsTheWorkerGoesOnWithTheNewOne() async throws {
+        try hooks.use(script: FakeWorker.dyingInAccountSync)
+        let model = try await runningModel()
+
+        await model.pullAccountSync()
+        await model.refresh()
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertEqual(model.status["passesOpened"] as? Int, 1, "The new worker must get the call")
+    }
+
+    func testReturnToActiveRestartsAWorkerThatClosedInTheBackground() async throws {
+        let model = try await runningModel()
+        model.onboardingCompleted = true
+        model.sceneChanged(.background)
+        await closeTransport(of: model)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(hooks.created, 1, "Nothing restarts while the app is in the background")
+
+        model.sceneChanged(.active)
+        await waitUntil { self.isRunning(model) }
+
+        XCTAssertEqual(hooks.created, 2)
+        XCTAssertTrue(isRunning(model))
+    }
+
+    func testWorkerThatDiesOnEveryStartStopsAndShowsTheRealError() async throws {
+        let model = try await runningModel()
+        model.onboardingCompleted = true
+        try hooks.use(script: FakeWorker.dying)
+        WorkerRPCTransport.current?.close()
+
+        var settled = 0
+        for _ in 0..<10 {
+            let before = hooks.created
+            try await Task.sleep(for: .seconds(2))
+            if before > 1 && before == hooks.created && !model.busy { settled = before; break }
+        }
+        XCTAssertTrue((2...4).contains(settled), "Expected a few tries and then a stop, got \(hooks.created) workers")
+        XCTAssertEqual(model.error, "Worker exited with code 7")
+
+        // Screens keep asking for the node; that must not start the tries again.
+        model.error = nil
+        await model.start()
+        XCTAssertEqual(hooks.created, settled)
+        XCTAssertEqual(model.error, "Worker exited with code 7")
+
+        // The user coming back to the app is a new chance.
+        try hooks.use(script: FakeWorker.healthy)
+        model.sceneChanged(.active)
+        await waitUntil { self.isRunning(model) }
+        XCTAssertTrue(isRunning(model))
+    }
+
+    // MARK: Background
+
+    func testExpiredDownloadTimeSuspendsOnceAndActiveResumesOnce() async throws {
+        try await checkExpiry { $0.downloads["movie"] = 0 }
+    }
+
+    func testExpiredCastTimeSuspendsOnceAndActiveResumesOnce() async throws {
+        try await checkExpiry { $0.cast = ["session": ["id": "tv"]] }
+    }
+
+    func testWorkerIsSuspendedWhenNoBackgroundTimeIsGranted() async throws {
+        let model = try await runningModel()
+        hooks.grantsBackgroundTime = false
+        model.downloads["movie"] = 0
+        model.sceneChanged(.background)
+        XCTAssertEqual(isWorkerSuspended(model), true)
+    }
+
+    private func checkExpiry(keepAwake: (AppModel) -> Void) async throws {
+        let model = try await runningModel()
+        keepAwake(model)
+        model.sceneChanged(.background)
+        XCTAssertEqual(isWorkerSuspended(model), false, "Work that still has background time keeps its worker")
+        guard let expire = hooks.expirationHandler else { return XCTFail("The app asked for no background time") }
+
+        expire()
+        await waitUntil { !self.hooks.endedWhileSuspended(model).isEmpty }
+        XCTAssertEqual(hooks.endedWhileSuspended(model), [true], "The worker must be suspended before the task ends")
+        // Work that is still listed must not wake the worker again in the background.
+        model.cancelDownload("something else")
+
+        model.sceneChanged(.active)
+        await waitUntil { model.status["resumes"] as? Int == 1 }
+        XCTAssertEqual(model.status["suspends"] as? Int, 1)
+        XCTAssertEqual(model.status["resumes"] as? Int, 1)
+    }
+
+    // MARK: Pending calls
+
+    func testPendingCallFailsWhenTheTransportClosesInsideAFrame() async throws {
+        let worker = try Worker()
+        _ = try await worker.request("init")
+        let failed = expectation(description: "the pending call fails")
+        Task {
+            do { _ = try await worker.request("hang") } catch { failed.fulfill() }
+        }
+        // The worker answers "hang" with the first bytes of a frame and never sends the rest.
+        try await Task.sleep(for: .seconds(1))
+
+        WorkerRPCTransport.current?.close()
+
+        await fulfillment(of: [failed], timeout: 5)
+    }
+
+    // MARK: Helpers
+
+    private func runningModel() async throws -> AppModel {
+        let model = AppModel()
+        self.model = model
+        hooks.model = model
+        await waitUntil { !model.busy }
+        model.onboardingCompleted = false
+        await model.start()
+        XCTAssertTrue(isRunning(model))
+        XCTAssertEqual(hooks.created, 1)
+        return model
+    }
+
+    private func closeTransport(of model: AppModel) async {
+        guard let transport = WorkerRPCTransport.current else { return XCTFail("No transport") }
+        if let worklet = Mirror(reflecting: transport).descendant("worklet") as? Worklet {
+            hooks.watchExit(of: worklet)
+        } else {
+            XCTFail("No worklet")
+        }
+        transport.close()
+        await waitUntil { model.error != nil }
+    }
+
+    private func isRunning(_ model: AppModel) -> Bool { !model.busy && model.loopback != nil }
+
+    private func waitUntil(_ timeout: TimeInterval = 15, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+}
+
+@MainActor
+private func isWorkerSuspended(_ model: AppModel) -> Bool? {
+    guard let worker = Mirror(reflecting: model).descendant("worker") as? Worker else { return nil }
+    return Mirror(reflecting: worker).descendant("suspended") as? Bool
+}
+
+/// Replaces three system calls: the lookup of `worker.bundle`, which each `Worker` makes once, and the
+/// start and end of the app's background time. Every other caller gets the original: Bare Kit takes
+/// background time of its own, on its own threads.
+@MainActor
+private final class RuntimeHooks {
+    private(set) var created = 0
+    private(set) var oldWorkletExitedAtCreation: [Bool] = []
+    private(set) var expirationHandler: (() -> Void)?
+    var grantsBackgroundTime = true
+    weak var model: AppModel?
+    private var ended: [Bool] = []
+    private var oldWorkletExited: Bool?
+    private var restore: [() -> Void] = []
+    private let bundle: URL
+    private nonisolated static let taskID: UInt = 987_654
+
+    init(script: String) throws {
+        bundle = FileManager.default.temporaryDirectory.appendingPathComponent("fake-worker-\(UUID().uuidString)")
+        try use(script: script)
+
+        typealias Lookup = @convention(c) (Bundle, Selector, NSString?, NSString?) -> NSURL?
+        try replace(Bundle.self, "URLForResource:withExtension:") { original, selector in
+            let block: @convention(block) (Bundle, NSString?, NSString?) -> NSURL? = { [unowned self] target, name, ext in
+                guard name == "worker" else {
+                    return unsafeBitCast(original, to: Lookup.self)(target, selector, name, ext)
+                }
+                return MainActor.assumeIsolated {
+                    self.created += 1
+                    if let exited = self.oldWorkletExited { self.oldWorkletExitedAtCreation.append(exited) }
+                    return self.bundle as NSURL
+                }
+            }
+            return block
+        }
+
+        typealias Handler = @convention(block) () -> Void
+        typealias Begin = @convention(c) (UIApplication, Selector, NSString?, Handler?) -> UInt
+        try replace(UIApplication.self, "beginBackgroundTaskWithName:expirationHandler:") { original, selector in
+            let block: @convention(block) (UIApplication, NSString?, Handler?) -> UInt = { [unowned self] app, name, handler in
+                guard name == "PearTubeTransfer" else {
+                    return unsafeBitCast(original, to: Begin.self)(app, selector, name, handler)
+                }
+                return MainActor.assumeIsolated {
+                    guard self.grantsBackgroundTime else { return UInt(UIBackgroundTaskIdentifier.invalid.rawValue) }
+                    self.expirationHandler = handler
+                    return Self.taskID
+                }
+            }
+            return block
+        }
+
+        typealias End = @convention(c) (UIApplication, Selector, UInt) -> Void
+        try replace(UIApplication.self, "endBackgroundTask:") { original, selector in
+            let block: @convention(block) (UIApplication, UInt) -> Void = { [unowned self] app, id in
+                guard id == Self.taskID else { return unsafeBitCast(original, to: End.self)(app, selector, id) }
+                MainActor.assumeIsolated {
+                    self.ended.append(self.model.flatMap(isWorkerSuspended) ?? false)
+                }
+            }
+            return block
+        }
+    }
+
+    func use(script: String) throws { try FakeWorker.bundle(script).write(to: bundle) }
+
+    /// For each background task the app ended, whether the worker was suspended by then.
+    func endedWhileSuspended(_: AppModel) -> [Bool] { ended }
+
+    func watchExit(of worklet: Worklet) {
+        oldWorkletExited = false
+        Task {
+            await worklet.wait()
+            self.oldWorkletExited = true
+        }
+    }
+
+    func remove() {
+        restore.forEach { $0() }
+        restore = []
+        try? FileManager.default.removeItem(at: bundle)
+    }
+
+    private func replace(_ type: AnyClass, _ name: String, _ block: (IMP, Selector) -> Any) throws {
+        let selector = NSSelectorFromString(name)
+        let method = try XCTUnwrap(class_getInstanceMethod(type, selector), "No method \(name)")
+        let original = method_getImplementation(method)
+        method_setImplementation(method, imp_implementationWithBlock(block(original, selector)))
+        restore.append { method_setImplementation(method, original) }
+    }
+}
+
+/// Scripts that speak just enough of the worker protocol: bare-stow frames around bare-rpc frames.
+private enum FakeWorker {
+    static let dying = "Bare.exit(7)"
+
+    /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
+    /// and that work ends the worker.
+    static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
+    static let healthy = #"""
+    const { IPC } = Bare
+    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b }
+    const uint = (n) => Buffer.from(n <= 0xfc ? [n] : [0xfd, n & 0xff, n >> 8])
+    const sized = (b) => Buffer.concat([uint(b.byteLength), b])
+    const send = (tag, b) => IPC.write(Buffer.concat([u32(b.byteLength + 1), Buffer.from([tag]), b]))
+    const framer = (onframe) => {
+      let pending = Buffer.alloc(0)
+      return (data) => {
+        pending = Buffer.concat([pending, data])
+        while (pending.byteLength >= 4) {
+          const end = 4 + pending.readUInt32LE(0)
+          if (pending.byteLength < end) return
+          const frame = pending.subarray(4, end)
+          pending = pending.subarray(end)
+          onframe(frame)
+        }
+      }
+    }
+    let suspends = 0
+    let resumes = 0
+    let sourcesAdded = 0
+    let passesOpened = 0
+    let plansAsked = 0
+    const busyPlan = 0
+    const plan = {
+      discoverCreators: { follow: [{ source: 'youtube', id: 'c', url: 'https://example.com/c', name: 'C' }] },
+      accessKeys: { add: [{ channel: 'ab', epoch: 1, key: 'cd', passUri: 'peartube://pass' }] }
+    }
+    Bare.on('suspend', () => suspends++)
+    Bare.on('resume', () => resumes++)
+    const results = {
+      search: () => [],
+      addSource: () => { sourcesAdded++; return {} },
+      openUri: () => { passesOpened++; return {} },
+      accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),
+      'discover.creators.add': () => { Bare.exit(3); return {} },
+      status: () => ({ suspends, resumes, sourcesAdded, passesOpened })
+    }
+    const onrequest = framer((frame) => {
+      let at = 0
+      const next = () => {
+        const n = frame[at++]
+        if (n === 0xfd) { at += 2; return frame.readUInt16LE(at - 2) }
+        if (n === 0xfe) { at += 4; return frame.readUInt32LE(at - 4) }
+        return n
+      }
+      const [type, id, command] = [next(), next(), next()]
+      if (type !== 1 || id === 0 || command !== 4) return
+      next() // stream flags
+      next() // payload size
+      const size = next()
+      const method = frame.subarray(at, at + size).toString()
+      if (method === 'hang') return send(1, Buffer.concat([u32(100), Buffer.from([2])]))
+      const json = Buffer.from(JSON.stringify(results[method] ? results[method]() : {}))
+      const body = Buffer.concat([uint(2), uint(id), Buffer.from([0, 0]), sized(sized(json))])
+      send(1, Buffer.concat([u32(body.byteLength), body]))
+    })
+    IPC.on('data', framer((frame) => {
+      if (frame[0] === 1) return onrequest(frame.subarray(1))
+      // A real worker needs a moment to close its storage, so the exit comes late here too.
+      if (JSON.parse(frame.subarray(1).toString()).type === 'terminate') setTimeout(() => Bare.exit(0), 400)
+    }))
+    send(0, Buffer.from(JSON.stringify({ type: 'ready' })))
+    """#
+
+    /// The bare-bundle format: the header size, the JSON header, then the files.
+    static func bundle(_ script: String) -> Data {
+        let source = Data(script.utf8)
+        let header = """
+
+        {"version":0,"id":null,"main":"/worker.js","imports":{},"resolutions":{},"addons":[],"assets":[],\
+        "files":{"/worker.js":{"offset":0,"length":\(source.count),"mode":420}}}
+
+        """
+        return Data("\(header.utf8.count)\(header)".utf8) + source
+    }
+}

@@ -85,10 +85,10 @@ const config = {
     },
     PearTubeTests: {
       type: 'bundle.unit-test', platform: 'iOS', sources: ['Tests'],
+      // The tests run inside the app and use its copy of the Swift packages. A package listed here too is built
+      // as a dynamic framework, and HRPC then does not link.
       dependencies: [
-        { target: 'PearTube' },
-        { package: 'PearTubeIPCSchema', product: 'Schema' },
-        { package: 'PearTubeIPCHRPC', product: 'HRPC' }
+        { target: 'PearTube' }
       ],
       settings: { base: {
         PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.app.dev.tests',

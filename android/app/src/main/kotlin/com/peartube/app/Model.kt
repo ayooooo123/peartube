@@ -480,10 +480,11 @@ data class Entry(
     val year: String? = null,
     val music: MusicMeta? = null,
     // Live swarm availability from /v1/entries. `playable` is null on older engines that never emit it;
-    // `swarmState` defaults to 'discovering' so an absent field keeps the structural playability rules.
+    // `swarmState` is 'settled', 'discovering' (a lookup runs, see `lookupRuns`) or 'idle' (none runs). An absent
+    // field or an unknown value reads like 'idle': it claims nothing and keeps the structural playability rules.
     val playable: Boolean? = null,
     val seeders: Int = 0,
-    val swarmState: String = "discovering",
+    val swarmState: String = "idle",
     val healthOpen: Boolean = false,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
@@ -516,7 +517,7 @@ data class Entry(
             music = MusicMeta.from(json.optJSONObject("music")),
             playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
             seeders = json.optInt("seeders", 0),
-            swarmState = json.optString("swarmState", "discovering"),
+            swarmState = json.optString("swarmState", "idle"),
             healthOpen = json.optBoolean("open", false),
         )
     }

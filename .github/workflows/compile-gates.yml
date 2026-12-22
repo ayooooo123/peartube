@@ -98,6 +98,12 @@ jobs:
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      # The step above does not build the test targets. This one adds only them; it does not run the tests.
+      - name: Build the iOS test targets
+        run: >-
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build-for-testing
 
   ios:
     needs: [changes, ios-build]

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -88,6 +91,7 @@ import com.peartube.app.ListenGridCell
 import com.peartube.app.listenGridCells
 import com.peartube.app.listenShowsNoMusicPage
 import com.peartube.app.listenTrackRows
+import com.peartube.app.shuffleAllPool
 import com.peartube.app.suggestedAlbumsNotOwned
 import com.peartube.app.PeekTarget
 import com.peartube.app.Screen
@@ -245,6 +249,37 @@ private fun ListenScopeStrip(
     }
 }
 
+/**
+ * The Library's one play action, first under the chips: full width on a phone, its own width from 600 dp.
+ * [count] is set only while the filter words narrow the list.
+ */
+@Composable
+private fun ShuffleAllRow(enabled: Boolean, count: Int?, onShuffle: () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val wide = maxWidth >= 600.dp
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            HeroPrimaryButton(
+                text = "Shuffle all",
+                icon = ShuffleIcon,
+                shape = PillShape,
+                enabled = enabled,
+                onClick = onShuffle,
+                modifier = (if (wide) Modifier else Modifier.weight(1f))
+                    .heightIn(min = 48.dp)
+                    .testTag(ContractIds.libraryShuffleAll),
+            )
+            if (count != null) {
+                // One width for every count, so that the button keeps its size while the user types.
+                Text(plural(count, "song", "songs"), color = Dim, fontSize = 13.sp, maxLines = 1, modifier = Modifier.widthIn(min = 72.dp))
+            }
+        }
+    }
+}
+
 /** A round icon button on the album page (Shuffle, Download, Like), named for TalkBack by [label]. */
 @Composable
 private fun RoundAlbumAction(
@@ -336,7 +371,8 @@ fun ListenScreen(
     onOpenForYou: () -> Unit = {},
 ) {
     val chosenTab by model.listenTab.collectAsState()
-    val tab = if (chosenTab in tabs) chosenTab else tabs.first()
+    // The view used last; Albums until the user picks one, because Shuffle all is there.
+    val tab = if (chosenTab in tabs) chosenTab else ListenTab.Albums
     val savedOnly by model.listenSavedOnly.collectAsState()
     val trackFilter by model.listenTrackFilter.collectAsState()
     val trackSort by model.listenTrackSort.collectAsState()
@@ -440,7 +476,19 @@ fun ListenScreen(
         )
 
         // On this phone shows the song list, kept to the songs saved here.
-        when (if (savedOnly) ListenTab.Tracks else tab) {
+        val view = if (savedOnly) ListenTab.Tracks else tab
+        if (catalog.allTracks.isNotEmpty() && view != ListenTab.ForYou && view != ListenTab.Liked) {
+            val listed = if (view == ListenTab.Tracks) tracks else catalog.allTracks
+            val pool = remember(listed) { shuffleAllPool(listed) }
+            ShuffleAllRow(
+                enabled = pool.isNotEmpty(),
+                count = pool.size.takeIf { view == ListenTab.Tracks && trackFilter.isNotBlank() },
+                onShuffle = {
+                    model.music.playTrackList(pool.map { it.toTrackItem() }, startIndex = -1, sourceLabel = "Library", shuffleOn = true)
+                },
+            )
+        }
+        when (view) {
             ListenTab.ForYou -> {
                 val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
                 LazyColumn(
@@ -969,10 +1017,10 @@ fun ListenScreen(
                     }
 
                     if (savedOnly && tracks.isNotEmpty()) {
-                        val count = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone"
-                            else "${tracks.size} matching"
+                        // While the filter words narrow the list, the count is beside Shuffle all.
+                        val size = formatBytes(tracks.sumOf { it.size })
                         Text(
-                            text = "$count · ${formatBytes(tracks.sumOf { it.size })}",
+                            text = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone · $size" else size,
                             color = Dim,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),

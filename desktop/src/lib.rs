@@ -19,6 +19,8 @@ pub mod media_source;
 pub mod mini_drag;
 pub mod playback;
 pub mod playback_continuity;
+#[forbid(unsafe_code)]
+pub mod refresh_pace;
 pub mod search_rank;
 pub mod settings;
 #[forbid(unsafe_code)]

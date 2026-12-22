@@ -25,7 +25,11 @@ Decentralized CDN and media provider on the Holepunch stack.
 
 ## Docs & Ops
 
-- `README.md` — relay Docker/`systemd`/`launchd` ops, settings and env vars, HTTP API, known limitations, IntroDB ODbL attribution
+- `README.md` — overview, limits
+- `docs/relay-install.md` — relay ops
+- `docs/settings.md` — env vars
+- `docs/http-api.md` — routes, access
+- `docs/development.md` — builds, releases
 - `ios/README.md` — Xcode build, free Apple ID / AltStore sideloading, physical-device verification
 - `tvos/README.md` — tvOS project generation and simulator E2E commands
 - `web/demo/DEPLOY.md` — manual Cloudflare Pages deploy (`web/demo/cf-pages-assets-function.js`)

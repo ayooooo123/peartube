@@ -5,6 +5,7 @@ import com.peartube.app.ui.buildMusicArtists
 import com.peartube.app.ui.listenArtistFallbackCells
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -87,6 +88,34 @@ class ListenLibraryTest {
 
         assertEquals(listOf("So What"), names(savedOnly = true))
         assertEquals(listOf("So What", "Freddie Freeloader"), names(savedOnly = false))
+    }
+
+    /** Calls the helper by name, so that this file also compiles, and fails, on code that has no Shuffle all. */
+    @Suppress("UNCHECKED_CAST")
+    private fun shufflePool(listed: List<TrackRow>): List<TrackRow> {
+        val helper = Class.forName("com.peartube.app.ListenLibraryKt").methods.firstOrNull { it.name == "shuffleAllPool" }
+        assertNotNull("there is no pool for Shuffle all", helper)
+        return helper!!.invoke(null, listed) as List<TrackRow>
+    }
+
+    @Test
+    fun shuffleAllDropsLockedAndUnavailableTracksAndKeepsTheListsNarrowing() {
+        fun song(n: Int, local: Boolean = true) = albumTrack("album-a", n, "Artist A", "Album A", "Song $n", local)
+        val catalog = LibraryCatalog.build(listOf(song(1), song(2, local = false), song(3)))
+        fun pool(savedOnly: Boolean, filter: String) =
+            shufflePool(listenTrackRows(catalog.albums, savedOnly, filter, TrackSort.LibraryOrder, ascending = true)).map { it.name }
+
+        assertEquals("a track on another peer is in", listOf("Song 1", "Song 2", "Song 3"), pool(savedOnly = false, filter = ""))
+        assertEquals(listOf("Song 1", "Song 3"), pool(savedOnly = true, filter = ""))
+        assertEquals(listOf("Song 2"), pool(savedOnly = false, filter = "Song 2"))
+        assertEquals(listOf("Song 3"), pool(savedOnly = true, filter = "Song 3"))
+        assertEquals(emptyList<String>(), pool(savedOnly = false, filter = "no such words"))
+        assertEquals(emptyList<TrackRow>(), shufflePool(emptyList()))
+
+        val row = catalog.allTracks.first()
+        val locked = row.copy(item = row.item.copy(entry = song(4).copy(locked = true)))
+        val unavailable = row.copy(item = row.item.copy(entry = song(5).copy(swarmState = "settled", playable = false)))
+        assertEquals(listOf(row), shufflePool(listOf(locked, row, unavailable)))
     }
 
     private fun albumTrack(rel: String, ep: Int, artist: String, album: String, title: String, local: Boolean) = Entry(

@@ -311,12 +311,6 @@ struct TrackRow: Identifiable, Hashable {
     var id: String { entry.key }
     var displayArtist: String { artist.isEmpty ? "Unknown artist" : artist }
 
-    /// Quality string when known without probing remote files (Rule 12: unknown stays unknown).
-    var qualityLabel: String? {
-        if entry.isYouTube { return "YouTube · AAC 128" }
-        return nil
-    }
-
     /// Numeric quality rank for sorting when known; nil sorts last in both directions.
     var qualityRank: Int? {
         if entry.isYouTube { return 128 }

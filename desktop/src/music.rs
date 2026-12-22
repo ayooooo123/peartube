@@ -118,11 +118,12 @@ impl TrackItem {
         }
     }
 
-    /// Why this track cannot open, or `None` when it can.
+    /// Why this track cannot open, or `None` when it can. The engine sends no stream URL for library
+    /// tracks: they play over IPC, by their key.
     pub fn open_error(&self) -> Option<&'static str> {
         if self.entry.locked {
             Some("Subscriber pass needed: paste this channel's peartube://access/… pass in Add to library.")
-        } else if self.entry.stream_url.is_empty() {
+        } else if self.entry.stream_url.is_empty() && !peartube::media_source::is_p2p_entry(&self.entry) {
             Some("This track has no local stream URL yet.")
         } else {
             None
@@ -779,12 +780,11 @@ impl MusicQueue {
         let mut changed = false;
         for track in &mut self.queue {
             if let Some(live) = by_key.get(track.entry.key.as_str()) {
-                if !live.stream_url.is_empty()
-                    && (track.entry.stream_url != live.stream_url
-                        || track.entry.download_url != live.download_url
-                        || track.entry.locked != live.locked
-                        || track.entry.local != live.local
-                        || track.entry.cached_bytes != live.cached_bytes)
+                if track.entry.stream_url != live.stream_url
+                    || track.entry.download_url != live.download_url
+                    || track.entry.locked != live.locked
+                    || track.entry.local != live.local
+                    || track.entry.cached_bytes != live.cached_bytes
                 {
                     track.entry.stream_url = live.stream_url.clone();
                     track.entry.download_url = live.download_url.clone();

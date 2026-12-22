@@ -54,6 +54,7 @@ enum PTContractID {
     static let searchField = "search.field"
     static let librarySettings = "library.settings"
     static let libraryHood = "library.hood"
+    static let libraryShuffleAll = "library.shuffleAll"
     static let filtersAll = "filters.all"
     static let filtersMovies = "filters.movies"
     static let filtersSeries = "filters.series"

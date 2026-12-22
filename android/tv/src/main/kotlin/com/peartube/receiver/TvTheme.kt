@@ -125,6 +125,7 @@ object TvContractIds {
     const val searchField = "search.field"
     const val librarySettings = "library.settings"
     const val libraryHood = "library.hood"
+    const val libraryShuffleAll = "library.shuffleAll"
     const val filtersAll = "filters.all"
     const val filtersMovies = "filters.movies"
     const val filtersSeries = "filters.series"

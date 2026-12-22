@@ -601,7 +601,7 @@ impl PearTube {
         });
 
         cx.spawn(async move |this, cx| {
-            let normalized = match worker() {
+            let normalized = match worker().await {
                 Ok(w) => w.normalize_settings(raw, require_channel).await,
                 Err(err) => Err(err),
             };
@@ -666,12 +666,16 @@ impl PearTube {
         let Some(client) = self.api_client() else {
             return;
         };
+        let epoch = self.library_epoch;
         cx.spawn_in(window, async move |this, cx| {
             let res = run_blocking(move || client.get_soulseek_settings()).await;
             let Ok(Ok(slsk)) = res else {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.library_epoch != epoch || this.settings.link_pending {
+                    return;
+                }
                 if let Screen::Settings(form) = &mut this.screen {
                     if !slsk.user.is_empty() {
                         form.slsk_user
@@ -718,7 +722,13 @@ impl PearTube {
         let sent_password = password.as_ref().is_some_and(|p| !p.is_empty());
         let sync_user = user.clone();
         let sync_pass = password.clone();
+        let gate = self.library_gate.clone();
+        let epoch = self.library_epoch;
         cx.spawn_in(window, async move |this, cx| {
+            let _guard = gate.lock().await;
+            if !this.read_with(cx, |this, _| this.library_epoch == epoch && !this.settings.link_pending).unwrap_or(false) {
+                return;
+            }
             let res = run_blocking(move || {
                 client.save_soulseek_settings(&user, password.as_deref(), share, uses_legacy)
             })
@@ -728,6 +738,9 @@ impl PearTube {
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.library_epoch != epoch || this.settings.link_pending {
+                    return;
+                }
                 let mut saved_ok = false;
                 if let Screen::Settings(form) = &mut this.screen {
                     form.slsk_busy = false;

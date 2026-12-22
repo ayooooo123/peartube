@@ -80,6 +80,9 @@ impl FloatingPipPlayer {
         let parent_for_events = parent.clone();
         let main_for_events = main_window;
         let play_events = cx.subscribe_in(&play, window, move |this, _, event: &PlayEvent, window, cx| {
+            if !this.is_current(cx) {
+                return;
+            }
             match event {
                 PlayEvent::Progress(id, key, pos, dur) => {
                     let id = id.clone();
@@ -153,6 +156,9 @@ impl FloatingPipPlayer {
     }
 
     fn expand_to_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_current(cx) {
+            return;
+        }
         // Reparent the live AVSampleBufferDisplayLayer NSView back into the main PearTube window
         // BEFORE closing the PiP window so playback continues seamlessly with zero reload.
         peartube::keychain::reparent_video_view(false);
@@ -171,6 +177,9 @@ impl FloatingPipPlayer {
     }
 
     fn toggle_bind_to_app(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_current(cx) {
+            return;
+        }
         // Live toggle between in-app child PiP (clamped inside main window at NSNormalWindowLevel)
         // and free-floating system PiP (NSFloatingWindowLevel across Spaces) with zero reload or flicker.
         let next = !self.bound_to_app;
@@ -183,6 +192,9 @@ impl FloatingPipPlayer {
     }
 
     fn play_next_in_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_current(cx) {
+            return;
+        }
         let parent_next = self.parent.clone();
         let main_for_next = self.main_window;
         self.close_from_pip(false, window, cx);
@@ -195,7 +207,19 @@ impl FloatingPipPlayer {
         });
     }
 
+    // A removed window can still deliver its last queued events. Only the
+    // registered view may record progress, advance the queue or clear it.
+    fn is_current(&self, cx: &Context<Self>) -> bool {
+        let id = cx.entity().entity_id();
+        self.parent.read_with(cx, |app, _| {
+            app.floating_pip.as_ref().is_some_and(|pip| pip.view.entity_id() == id)
+        }).unwrap_or(false)
+    }
+
     fn close_from_pip(&mut self, clear_queue: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_current(cx) {
+            return;
+        }
         let (id, key, pos, dur) = self.play.read(cx).progress_snapshot();
         let parent = self.parent.clone();
         peartube::keychain::unbind_pip_windows();

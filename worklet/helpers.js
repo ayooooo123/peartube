@@ -6,6 +6,7 @@ import { seedHexFromMnemonic } from '../src/node/identity.js'
 import { assertStorageFormat, openStorageFolder } from '../src/node/storage-format.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'
+import { readJsonState, writeJsonState } from '../src/state-file.js'
 
 export function noteFor({ node, lanWanted, suspended, lanHost, lanError, seen }) {
   if (!node || !lanWanted) return null
@@ -40,6 +41,19 @@ export function externalLegacyDirs(
   extra = []
 ) {
   return [...new Set(extra.filter((d) => d && d !== externalStorage))]
+}
+
+// Notify once more when the last transfer ends so the UI can clear the rate.
+export function transferUpdates(getActiveNode, update) {
+  let wasTransferring = false
+  return () => {
+    const node = getActiveNode()
+    if (!node) return
+    const st = node.status()
+    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
+    if (active || wasTransferring) update()
+    wasTransferring = active
+  }
 }
 
 export function createDebouncedUpdate({ hasNode, notifyApi, emit }) {
@@ -98,7 +112,7 @@ export async function recoverExternalLegacyDirs({
   lastDefaultFolder,
   extraLegacyDirs = []
 }) {
-  if (!peerApi) return false
+  if (!peerApi || peerApi.allowLegacyRecovery === false) return false
   const externalStorage = castStorage || castPeerStorage
   if (!externalStorage) return false
   const dirs = externalLegacyDirs(externalStorage, lastTrackersDir, lastDefaultFolder, [
@@ -113,11 +127,31 @@ export async function recoverExternalLegacyDirs({
   }
 }
 
+// Reserve the entire legacy peer tree before createNode can replace identity.json.
+// An empty owner keeps orphaned files inaccessible, including future providers.
+export function preserveDiscoverOwner(storage) {
+  const file = join(storage, 'discover-owner.json')
+  if (existsSync(file)) return
+  const { channelKey, seed, founded, errors } = readLegacyIdentity(storage)
+  if (errors.length) throw new Error('Cannot identify the previous peer account')
+  const owner = channelKey || (seed ? channelKeyOf(seed) : founded)
+  writeJsonState(file, { owner }, { mode: 0o600 })
+}
+
+function accountStorageFor(storage, node) {
+  const channel = node.status().channel.toLowerCase()
+  if (!HEX64.test(channel)) throw new Error('Missing peer account identity')
+  const legacy = readJsonState(join(storage, 'discover-owner.json'), { quarantine: false })
+  if (legacy?.owner === channel) return storage
+  return join(storage, 'discover', channel)
+}
+
 export async function openOrRecoverPeerApi({
   peerApi,
   openPeerApi,
   node,
   storage,
+  accountScopedDiscover = false,
   castStorage,
   castPeerStorage,
   lastTrackersDir,
@@ -137,6 +171,7 @@ export async function openOrRecoverPeerApi({
     [storage, castPeerStorage, ...extraLegacyDirs]
   )
   if (peerApi) {
+    if (peerApi.allowLegacyRecovery === false) return peerApi
     try {
       await peerApi.state?.external?.recoverFromLegacyStorage?.(legacyExternalStorageDirs)
     } catch (err) {
@@ -147,6 +182,7 @@ export async function openOrRecoverPeerApi({
   return openPeerApi({
     node,
     storage,
+    accountStorage: accountScopedDiscover ? accountStorageFor(storage, node) : storage,
     externalStorage,
     legacyExternalStorageDirs,
     preferredPort: API_PORT,

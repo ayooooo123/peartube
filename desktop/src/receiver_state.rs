@@ -516,7 +516,6 @@ pub const ACCOUNT_CONTENT_LEN: usize = 10;
 pub struct TvSourcesPickerState {
     pub meta: PlayTargetMeta,
     pub loading: bool,
-    pub resolving_id: Option<String>,
     pub saving_id: Option<String>,
     pub result: Option<ExternalSearchResult>,
     pub error: Option<SharedString>,

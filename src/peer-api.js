@@ -60,7 +60,8 @@ function listenHost(srv, preferredPort, host = '127.0.0.1') {
 
 export async function openPeerApi({
   node,
-  storage,
+  storage: nodeStorage,
+  accountStorage: storage = nodeStorage,
   externalStorage = storage,
   legacyExternalStorageDirs = [],
   preferredPort = API_PORT,
@@ -73,7 +74,9 @@ export async function openPeerApi({
 }) {
   const ubitConfigDir = join(storage, 'ubit')
   const jobsFile = join(storage, 'jobs.json')
-  const settings = createSettings(storage, {})
+  // Scope the whole peer tree before any provider can load, resume or sweep work.
+  const allowLegacyRecovery = storage === nodeStorage
+  const settings = createSettings(storage)
   const cfg = (key) => settings.get(key)
   let server = null
   let serverBoundAll = false
@@ -234,8 +237,8 @@ export async function openPeerApi({
 
   state.external = createExternalStreaming({
     storage,
-    configStorage: externalStorage || storage,
-    legacyConfigStorageDirs: legacyExternalStorageDirs,
+    configStorage: allowLegacyRecovery && externalStorage ? externalStorage : storage,
+    legacyConfigStorageDirs: allowLegacyRecovery ? legacyExternalStorageDirs : [],
     getNode: () => state.node,
     getAcquirer: () => state.acquirer,
     getCinemetaUrl: () => cfg('cinemetaUrl') || CINEMETA_URL,
@@ -427,6 +430,7 @@ export async function openPeerApi({
     },
     state,
     storage,
+    allowLegacyRecovery,
     settings,
     acquirer,
     discover: state.discover,

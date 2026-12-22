@@ -17,6 +17,7 @@ pub mod keychain;
 pub mod liked_songs;
 pub mod media_source;
 pub mod mini_drag;
+pub mod pairing;
 pub mod playback;
 pub mod playback_continuity;
 pub mod search_rank;

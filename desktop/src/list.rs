@@ -1221,7 +1221,7 @@ impl PearTube {
                                                 if self.pair_status.active { Some("QR Live") } else { None },
                                                 Box::new(|this, window, cx| {
                                                     this.open_settings(window, cx);
-                                                    if !this.pair_status.active && !this.pair_busy {
+                                                    if !this.pair_status.active && !this.pairing.busy() {
                                                         this.start_device_pairing(cx);
                                                     }
                                                 }),
@@ -1504,7 +1504,7 @@ impl PearTube {
                                                     .label("Devices & Pairing")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.open_settings(window, cx);
-                                                        if !this.pair_status.active && !this.pair_busy {
+                                                        if !this.pair_status.active && !this.pairing.busy() {
                                                             this.start_device_pairing(cx);
                                                         }
                                                     })),

@@ -5,14 +5,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
-use crate::worker::DATA_DIR;
+use crate::worker::VaultStatus;
 
 const MAX_RECENT_SONGS: usize = 36;
 
@@ -276,10 +276,8 @@ fn default_version() -> u32 {
     1
 }
 
-fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
-    let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
-        return Vec::new();
-    };
+fn decode_collection(bytes: &[u8]) -> std::io::Result<Vec<SavedSongRecord>> {
+    let env = serde_json::from_slice::<SongCollectionEnvelope>(bytes)?;
     let mut seen = HashSet::with_capacity(env.items.len());
     let mut out = Vec::with_capacity(env.items.len());
     for mut item in env.items {
@@ -309,14 +307,80 @@ fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
             out.push(item);
         }
     }
-    out
+    Ok(out)
 }
 
-fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
-    std::fs::read(path)
-        .ok()
-        .map(|b| decode_collection(&b))
-        .unwrap_or_default()
+/// A closed list is empty for display, but has no file it can overwrite.
+#[derive(Default)]
+pub struct SongList {
+    path: Option<PathBuf>,
+    items: Vec<SavedSongRecord>,
+}
+
+impl std::ops::Deref for SongList {
+    type Target = [SavedSongRecord];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl SongList {
+    fn open(path: PathBuf) -> Self {
+        let items = match std::fs::read(&path) {
+            Ok(bytes) => decode_collection(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err),
+        };
+        match items {
+            Ok(items) => Self { path: Some(path), items },
+            Err(err) => {
+                eprintln!("PearTube: cannot load {}: {err}; leaving it untouched", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    pub fn edit<T>(&mut self, change: impl FnOnce(&mut Vec<SavedSongRecord>) -> T) -> Option<T> {
+        let path = self.path.as_deref()?;
+        let result = change(&mut self.items);
+        save_collection_at(path, &self.items);
+        Some(result)
+    }
+}
+
+/// The first known channel owns the original files. Other channels never open
+/// that owner's likes, recent plays or queue. An empty marker reserves files
+/// whose owner could not be established before a switch.
+pub fn library_folder(root: &Path, channel: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
+    if !channel.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(std::io::Error::other("invalid library channel"));
+    }
+    let channel = channel.to_ascii_lowercase();
+    let owner = root.join("library-owner");
+    match std::fs::File::create_new(&owner) {
+        Ok(mut file) => {
+            file.write_all(channel.as_bytes())?;
+            file.sync_all()?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    if channel.is_empty() || std::fs::read_to_string(owner)? == channel {
+        Ok(root.to_path_buf())
+    } else {
+        Ok(root.join("libraries").join(channel))
+    }
+}
+
+/// Only the worker knows which node it opened after migration and legacy adoption.
+pub fn open_song_lists(root: &Path, vault: &VaultStatus) -> (SongList, SongList) {
+    if vault.configured && vault.locked {
+        return Default::default();
+    }
+    (SongList::open(root.join("liked-songs.json")), SongList::open(root.join("recent-songs.json")))
 }
 
 fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
@@ -333,22 +397,6 @@ fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
     {
         let _ = std::fs::rename(&tmp, path);
     }
-}
-
-pub fn load_liked_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("liked-songs.json"))
-}
-
-pub fn save_liked_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("liked-songs.json"), items);
-}
-
-pub fn load_recent_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("recent-songs.json"))
-}
-
-pub fn save_recent_songs(items: &[SavedSongRecord]) {
-    save_collection_at(&DATA_DIR.join("recent-songs.json"), items);
 }
 
 /// Toggles `record` in `items`. Returns `(added, removed_record)` so the UI can
@@ -434,6 +482,63 @@ mod tests {
             is_yt: id.starts_with("yt:"),
             saved: local,
         }
+    }
+
+    #[test]
+    fn active_vault_controls_song_edits_across_unlock_and_restart() {
+        let root = std::env::temp_dir().join(format!("peartube-song-lock-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let tracker = root.join("trackers/linked");
+        std::fs::create_dir_all(&tracker).unwrap();
+        std::fs::write(tracker.join("vault.enc"), b"legacy").unwrap();
+        let record = |id: &str| SavedSongRecord { id: id.into(), title: id.into(), ..Default::default() };
+        let plain = VaultStatus::default();
+        let (mut liked, mut recent) = open_song_lists(&root, &plain);
+        liked.edit(|items| toggle_liked(items, record("liked"))).unwrap();
+        recent.edit(|items| record_recent(items, record("played"))).unwrap();
+
+        let mut vault = VaultStatus { configured: true, locked: true, ..Default::default() };
+        let (mut liked, mut recent) = open_song_lists(&root, &vault);
+        assert!(liked.is_empty() && recent.is_empty());
+        assert!(liked.edit(|items| toggle_liked(items, record("blocked"))).is_none());
+        assert!(recent.edit(|items| record_recent(items, record("blocked"))).is_none());
+
+        vault.locked = false;
+        let (mut liked, mut recent) = open_song_lists(&root, &vault);
+        liked.edit(|items| toggle_liked(items, record("new-like"))).unwrap();
+        recent.edit(|items| record_recent(items, record("new-play"))).unwrap();
+        let (liked, recent) = open_song_lists(&root, &vault);
+        assert_eq!(liked.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["new-like", "liked"]);
+        assert_eq!(recent.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["new-play", "played"]);
+
+        let broken = root.join("liked-songs.json");
+        std::fs::write(&broken, b"{").unwrap();
+        let (mut liked, _) = open_song_lists(&root, &plain);
+        assert!(liked.edit(|items| restore_liked(items, record("undo"))).is_none());
+        assert_eq!(std::fs::read(&broken).unwrap(), b"{");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_library_keeps_each_channels_likes_and_recent_plays_on_restart() {
+        let root = std::env::temp_dir().join(format!("peartube-song-owner-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let vault = VaultStatus::default();
+        for channel in ["AA", "BB"] {
+            let dir = library_folder(&root, channel).unwrap();
+            let (mut liked, mut recent) = open_song_lists(&dir, &vault);
+            assert!(liked.is_empty() && recent.is_empty());
+            let item = SavedSongRecord { id: channel.into(), title: channel.into(), ..Default::default() };
+            liked.edit(|items| toggle_liked(items, item.clone())).unwrap();
+            recent.edit(|items| record_recent(items, item)).unwrap();
+        }
+        for channel in ["aa", "bb"] {
+            let dir = library_folder(&root, channel).unwrap();
+            let (liked, recent) = open_song_lists(&dir, &vault);
+            assert_eq!(liked[0].id, channel.to_uppercase());
+            assert_eq!(recent[0].id, channel.to_uppercase());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

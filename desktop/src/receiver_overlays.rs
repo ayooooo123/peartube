@@ -842,7 +842,7 @@ impl TvReceiverApp {
                         let cid_s = cand.id.clone();
                         let meta_p = picker.meta.clone();
                         let meta_s = picker.meta.clone();
-                        let resolving = picker.resolving_id.as_deref() == Some(cand.id.as_str());
+                        let resolving = self.video_play.resolving_source() == Some(cand.id.as_str());
                         let saving = picker.saving_id.as_deref() == Some(cand.id.as_str());
                         let play_focused = focused_action == Some(SourcesOverlayAction::CandPlay(i));
                         let save_focused = focused_action == Some(SourcesOverlayAction::CandSave(i));
@@ -877,7 +877,7 @@ impl TvReceiverApp {
                                     .gap_2()
                                     .child(dpad_wrap(
                                         play_focused,
-                                        Button::new(SharedString::from(format!("ov-ext-p-{i}"))).primary().small().disabled(picker.resolving_id.is_some()).label(if resolving { "Opening…" } else { "Play" }).on_click(cx.listener(move |this, _, window, cx| {
+                                        Button::new(SharedString::from(format!("ov-ext-p-{i}"))).primary().small().disabled(self.video_play.resolving_source().is_some()).label(if resolving { "Opening…" } else { "Play" }).on_click(cx.listener(move |this, _, window, cx| {
                                             this.resolve_and_play_candidate(cid_p.clone(), meta_p.clone(), window, cx);
                                         })),
                                     ))

@@ -37,10 +37,12 @@ import {
   noteFor,
   openOrRecoverPeerApi,
   openStartStorage,
+  preserveDiscoverOwner,
   receiverNodeExtra,
   recoverExternalLegacyDirs,
   rememberLegacyDirs,
   resolveStartStorageDir,
+  transferUpdates,
   withDownload as formatDownload,
   withTimeout
 } from './helpers.js'
@@ -213,12 +215,13 @@ const externalCtx = () => ({
   extraLegacyDirs
 })
 
-async function openNodePeerApi(storage) {
+async function openNodePeerApi(storage, accountScopedDiscover = false) {
   peerApi = await openOrRecoverPeerApi({
     ...externalCtx(),
     openPeerApi,
     node,
     storage,
+    accountScopedDiscover,
     listen: !isHrpcClient(),
     getCast: () => cast,
     extraStatus: (url) => ({ lan: lanNote, apiUrl: url, lanStats: node?.lanStats?.() ?? null }),
@@ -353,6 +356,7 @@ const methods = {
     vaultKey = null,
     masterSeed = null,
     useReceiverKey = false,
+    accountScopedDiscover = false,
     guest = false,
     peerStorage = null,
     legacyExternalStorageDirs = [],
@@ -381,6 +385,7 @@ const methods = {
       // A guest start stays a guest: the host chose it because node/ held no account.
       const adopt = !keepCurrentStorage && !guest
       openStartStorage(storageDir, adopt && { ...opts, masterSeed: masterSeed || opts.masterSeed })
+      if (accountScopedDiscover) preserveDiscoverOwner(storageDir)
       lastSettings = nextSettings
       const opened = await createNode({
         storage: storageDir,
@@ -412,7 +417,7 @@ const methods = {
         opened.setCacheMaxBytes(opts.cacheMaxGb * 1e9)
         lanWanted = opts.lan
         await moveLan()
-        await openNodePeerApi(storageDir)
+        await openNodePeerApi(storageDir, accountScopedDiscover)
         if (node !== opened) return { ...report(), discoveredSources: [] }
         const discovered = await opened.discoveredSources()
         return { ...report(), discoveredSources: discovered }
@@ -545,16 +550,10 @@ function start({ ipc: channel }, ready) {
     onHostEvent: (msg) => Bare.emit('appEvent', msg)
   })
   const lanTimer = setInterval(() => serialLan(moveLan).catch(fatal), 10_000)
-  let wasTransferring = false
-  const transferTimer = setInterval(() => {
-    if (!node || suspended) return
-    const st = node.status()
-    const active = st.downBps > 0 || st.upBps > 0 || st.inflightBlocks > 0
-    if (active || wasTransferring) {
-      wasTransferring = active
-      update()
-    }
-  }, 2000)
+  const transferTimer = setInterval(
+    transferUpdates(() => (suspended ? null : node), update),
+    2000
+  )
   ready()
   return async function stop() {
     clearInterval(lanTimer)

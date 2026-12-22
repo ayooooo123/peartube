@@ -28,7 +28,7 @@ const MIGRATION_MARKER_VERSION = 2
 // discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
 const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
-async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
+async function discoverCandidateChannels(store, foundedKeys, primaryKey, sourceChannel = '') {
   const found = []
   const seen = new Set()
   const add = (nsName, keyHex) => {
@@ -52,6 +52,9 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
       if (seen.has(foundedHex)) break
     }
   }
+
+  // An explicit import is consent for one channel, not the guest or old tracker.
+  if (sourceChannel) return found
 
   const legacyNs = store.namespace('tracker')
   const probe = legacyNs.get({ name: 'local', active: false })
@@ -80,7 +83,7 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   return found
 }
 
-async function readChannelAnnounces(store, nsName, keyHex) {
+async function readChannelAnnounces(store, nsName, keyHex, localOnly = false) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
     apply: makeApply(() => keyHex),
@@ -91,9 +94,12 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   try {
     await bee.ready()
     await bee.update()
+    // The view key, not the payload or cached bytes, identifies the original writer.
+    const writer = localOnly && b4a.toString(bee.local.key, 'hex')
     for await (const node of bee.view.createReadStream()) {
       const k = b4a.toString(node.key)
       if (isSystemViewKey(k) || k.startsWith('source/')) continue
+      if (writer && k.split('/', 2)[1] !== writer) continue
       const op = decodeOp(node.value)
       if (op?.type === 'announce') ops.push(op)
     }
@@ -104,26 +110,27 @@ async function readChannelAnnounces(store, nsName, keyHex) {
   return ops
 }
 
-async function migrateSameStore(ctx, existing, migratedChannels) {
+async function migrateSameStore(ctx, existing, migratedChannels, sourceChannel) {
   let zeroCopy = 0
   let skipped = 0
-  let hadFailure = false
   const errors = []
-  const founded = [ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
+  const { store } = ctx.storage
+  const { primaryKey } = ctx.channel
+  const keys = sourceChannel
+    ? [sourceChannel]
+    : [ctx.identity.foundedKey(), ...ctx.identity.formerFoundedKeys()]
   let candidates = []
   try {
-    candidates = await discoverCandidateChannels(ctx.storage.store, founded, ctx.channel.primaryKey)
+    candidates = await discoverCandidateChannels(store, keys, primaryKey, sourceChannel)
   } catch (err) {
-    hadFailure = true
     errors.push(`same-store discovery failed: ${err?.message || err}`)
   }
   for (const { nsName, keyHex } of candidates) {
     if (ctx.life.closing) break
     let ops
     try {
-      ops = await readChannelAnnounces(ctx.storage.store, nsName, keyHex)
+      ops = await readChannelAnnounces(store, nsName, keyHex, true)
     } catch (err) {
-      hadFailure = true
       errors.push(`channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`)
       continue
     }
@@ -138,18 +145,9 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
         skipped++
         continue
       }
-      if (op.wrappedKey) {
-        channelComplete = false
-        skipped++
-        continue
-      }
       try {
-        const adopted = await ctx.blobs.adoptOwned(op)
-        if (!adopted) {
-          channelComplete = false
-          skipped++
-          continue
-        }
+        if (op.wrappedKey) throw new Error('Private upload belongs to the original account')
+        if (!(await ctx.blobs.adoptOwned(op))) throw new Error('Upload data unavailable')
         ctx.net.announceContent(op.blobs)
         const nextOp = {
           type: 'announce',
@@ -165,17 +163,13 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
         existing.add(fp)
         zeroCopy++
       } catch (err) {
-        hadFailure = true
         channelComplete = false
-        skipped++
         errors.push(`channel ${keyHex.slice(0, 12)} adopt failed: ${err?.message || err}`)
       }
     }
-    if (channelComplete && !ctx.life.closing) {
-      migratedChannels.add(keyHex)
-    }
+    if (channelComplete && !ctx.life.closing) migratedChannels.add(keyHex)
   }
-  return { zeroCopy, skipped, hadFailure, errors }
+  return { zeroCopy, skipped, errors }
 }
 
 async function copyEntryFromLegacyStore(ctx, oldStore, op) {
@@ -431,6 +425,7 @@ export function createMigrator(ctx) {
   let inflight = null
 
   async function migrateLocalLibrary({
+    sourceChannel = '',
     legacyDirs = [],
     cleanupGhosts = true,
     force = false
@@ -445,16 +440,20 @@ export function createMigrator(ctx) {
       )
       const migratedChannels = new Set()
 
-      const same = await migrateSameStore(ctx, existing, migratedChannels)
+      const same = await migrateSameStore(ctx, existing, migratedChannels, sourceChannel)
+      // Only a completed same-store read proves the linked writer was scanned.
+      const imported = sourceChannel && migratedChannels.has(sourceChannel)
+      const { errors } = same
+      if (sourceChannel && !imported && !errors.length)
+        errors.push('Original upload channel unavailable')
       let copied = 0
       let skipped = same.skipped
-      let hadFailure = same.hadFailure
-      const errors = [...same.errors]
+      let hadFailure = errors.length > 0
       const dirs = []
 
       const selfDir = resolve(ctx.opts.storage)
       const seenDirs = new Set([selfDir])
-      for (const rawDir of legacyDirs) {
+      for (const rawDir of sourceChannel ? [] : legacyDirs) {
         if (!rawDir || ctx.life.closing) continue
         const absDir = resolve(String(rawDir))
         if (seenDirs.has(absDir)) continue
@@ -474,6 +473,7 @@ export function createMigrator(ctx) {
         dirs.push({ dir: absDir, complete: res.complete, locked: res.locked })
       }
 
+      if (ctx.life.closing) errors.push('Library closed before migration finished')
       const cleanedSources =
         cleanupGhosts && !hadFailure && !ctx.life.closing
           ? await cleanupGhostSources(ctx, migratedChannels)
@@ -487,6 +487,7 @@ export function createMigrator(ctx) {
         skipped,
         failed: errors.length,
         errors,
+        ...(imported ? { importedChannel: sourceChannel } : {}),
         cleanedSources,
         dirs
       }

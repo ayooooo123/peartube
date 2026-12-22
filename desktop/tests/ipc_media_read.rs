@@ -132,9 +132,20 @@ fn a_failed_start_names_the_other_account() {
     std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
     let before = files(&caches.join("node"));
 
-    for state in ["no access", "a link to a missing disk", "a damaged identity", "a damaged store"] {
+    let states = [
+        "no access",
+        "a link to a missing disk",
+        "a damaged identity",
+        "a damaged store",
+        "a link to a missing identity.json",
+        "a link to a missing vault.enc",
+    ];
+    for state in states {
         if state == "a link to a missing disk" {
             std::os::unix::fs::symlink("../no disk/node", &node).expect("link");
+        } else if let Some(file) = state.strip_prefix("a link to a missing ") {
+            std::fs::create_dir(&node).expect("create node/");
+            std::os::unix::fs::symlink(format!("no disk/{file}"), node.join(file)).expect("link");
         } else if state == "a damaged store" {
             std::fs::create_dir(&node).expect("create node/");
             std::fs::copy(caches.join("node/identity.json"), node.join("identity.json")).expect("copy");

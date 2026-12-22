@@ -1176,6 +1176,10 @@ impl Worker {
     /// A start in the account folder. If the engine cannot open that (its error then names the folder) and there is
     /// another account, the error says where both are.
     async fn start_engine(&self, params: Value) -> Result<Status, String> {
+        // The engine takes a link to a missing identity.json or vault.enc for no account, and would write a new one.
+        if engine_account() == AccountStorage::Unreadable && let Some(note) = other_account_note() {
+            return Err(note.to_string());
+        }
         self.call_as("start", params).await.map_err(|err| {
             let about_folder = err.contains(&*node_storage_dir().to_string_lossy());
             let Some(note) = other_account_note().filter(|_| about_folder) else { return err };

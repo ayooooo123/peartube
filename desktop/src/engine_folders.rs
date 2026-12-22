@@ -41,8 +41,8 @@ impl Kind {
         self.old.iter().map(|name| old_root.join(name)).filter(|dir| !is_free(dir)).collect()
     }
 
-    /// The new place wins with an account, and also if nobody can tell whether it has one: then the engine fails to
-    /// open it, which is better than an older account without a word. The user reads `Folders::other_account_note`.
+    /// The new place wins with an account, and also if nobody can tell whether it has one: then nothing opens, which is
+    /// better than an older account without a word. The user reads `Folders::other_account_note`.
     fn choose(&self, old_root: &Path, new_root: &Path) -> PathBuf {
         let new = new_root.join(self.name);
         let stays = storage_with(&new, self.files) == AccountStorage::Absent && !self.left_in(old_root).is_empty();
@@ -90,9 +90,14 @@ impl Folders {
     }
 }
 
+/// Whether both paths lead to one folder: someone may have linked the new place to the old one.
+fn is_same(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+}
+
 pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
     let (node, old) = (NODE.choose(old_root, new_root), old_root.join("node"));
-    let passed_over = node != old && account(&old) == AccountStorage::Present;
+    let passed_over = !is_same(&node, &old) && account(&old) == AccountStorage::Present;
     let other_account = passed_over.then(|| if is_free(&old) { old_root.join("trackers") } else { old });
     Folders { node, cast: CAST.choose(old_root, new_root), other_account }
 }
@@ -126,7 +131,8 @@ pub fn prepare(
     let line = |kind: &Kind| {
         let moved = kind.move_plain(old_root, new_root, &rename);
         let used = kind.choose(old_root, new_root);
-        let left = kind.left_in(old_root);
+        let mut left = kind.left_in(old_root);
+        left.retain(|dir| !is_same(dir, &used));
         let note = match moved {
             Err(why) if used.starts_with(old_root) => format!(", which did not move to Application Support: {why}"),
             _ if !left.is_empty() => format!(", left as it is: {left:?}"),
@@ -518,6 +524,18 @@ mod tests {
         let roots = Roots::new(&[NODE], &[]);
         assert_eq!(choose(&roots.old(), &roots.old()).other_account_note(), None, "one place for both");
         assert_eq!(roots.choose().other_account_note(), None, "the account in Caches is the one in use");
+    }
+
+    #[test]
+    fn a_link_to_the_old_folder_is_not_another_account() {
+        let roots = Roots::new(&[NODE], &[]);
+        std::fs::create_dir(roots.support()).unwrap();
+        symlink("../Caches/node", roots.support().join("node")).unwrap();
+        let log = roots.launch();
+        assert_eq!(log[0], format!("PearTube: using {}", roots.support().join("node").display()));
+        assert_eq!(roots.choose().node, roots.support().join("node"));
+        assert_eq!(roots.choose().other_account_note(), None);
+        assert_eq!(roots.files("Caches"), [NODE]);
     }
 
     #[test]

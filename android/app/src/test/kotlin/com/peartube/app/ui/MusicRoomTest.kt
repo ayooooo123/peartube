@@ -714,7 +714,8 @@ class MusicRoomTest {
             it.listenSavedOnly.value = true
             it.listenTrackFilter.value = "First"
         }
-        assertTrue("one matching saved song", exists(hasText("1 matching", substring = true)))
+        assertTrue("one matching saved song", exists(hasText("1 song")))
+        assertFalse("not the whole phone", exists(hasText("2 songs", substring = true)))
     }
 
     @Test fun onThisPhoneListsOnlyTheSongsOnThePhone() {

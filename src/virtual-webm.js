@@ -93,7 +93,7 @@ function waitDrain(res) {
   })
 }
 
-function pipeAttemptToClient(up, res, needBytes) {
+function pipeAttemptToClient(up, res, needBytes, beforeWrite) {
   return new Promise((resolve) => {
     let written = 0,
       err = null,
@@ -116,6 +116,7 @@ function pipeAttemptToClient(up, res, needBytes) {
       }
       const take = Math.min(chunk.byteLength, needBytes - written)
       written += take
+      beforeWrite()
       if (!res.write(take === chunk.byteLength ? chunk : chunk.subarray(0, take))) {
         up.res.pause()
         waitDrain(res).then(
@@ -261,7 +262,7 @@ export async function createVirtualWebmSession({
     up.req?.destroy?.()
   }
 
-  async function pipeVideoSlice(sliceStart, sliceEnd, res) {
+  async function pipeVideoSlice(sliceStart, sliceEnd, res, beforeWrite) {
     let cursor = sliceStart,
       attempt = 0,
       refreshed = false
@@ -314,7 +315,12 @@ export async function createVirtualWebmSession({
           status: up.status
         })
       }
-      const { written, err } = await pipeAttemptToClient(up, res, sliceEnd - cursor + 1)
+      const { written, err } = await pipeAttemptToClient(
+        up,
+        res,
+        sliceEnd - cursor + 1,
+        beforeWrite
+      )
       cursor += written
       if (cursor > sliceEnd || res.destroyed) return
       if (attempt < RETRY_DELAYS_MS.length) {
@@ -344,17 +350,25 @@ export async function createVirtualWebmSession({
       return
     }
     const status = range.partial ? 206 : 200
-    res.writeHead(status, {
-      ...cors,
-      'content-type': layout.contentType,
-      'accept-ranges': 'bytes',
-      'content-length': String(range.end - range.start + 1),
-      ...(status === 206 ? { 'content-range': `bytes ${range.start}-${range.end}/${total}` } : {})
-    })
+    // The head waits for the first byte, so a range whose upstream fails before then can still
+    // answer with a status. A connection closed without one reads as a dead peer to the player.
+    let headSent = false
+    const sendHead = () => {
+      if (headSent) return
+      headSent = true
+      res.writeHead(status, {
+        ...cors,
+        'content-type': layout.contentType,
+        'accept-ranges': 'bytes',
+        'content-length': String(range.end - range.start + 1),
+        ...(status === 206 ? { 'content-range': `bytes ${range.start}-${range.end}/${total}` } : {})
+      })
+    }
     let cursor = range.start
     try {
       if (cursor < layout.headerBuf.byteLength) {
         const hdrEnd = Math.min(range.end + 1, layout.headerBuf.byteLength)
+        sendHead()
         if (!res.write(layout.headerBuf.subarray(cursor, hdrEnd))) await waitDrain(res)
         cursor = hdrEnd
       }
@@ -380,6 +394,7 @@ export async function createVirtualWebmSession({
         const localEnd = segEnd - seg.virtStart
         if (seg.kind === 'audio') {
           const cluster = await readPatchedAudioCluster(seg)
+          sendHead()
           if (!res.write(cluster.subarray(localStart, localEnd + 1))) await waitDrain(res)
         } else {
           const upStart = seg.upstreamStart + localStart
@@ -391,14 +406,27 @@ export async function createVirtualWebmSession({
             segEnd
           )
           segEnd = run.segEnd
-          await pipeVideoSlice(upStart, run.upEnd, res)
+          await pipeVideoSlice(upStart, run.upEnd, res, sendHead)
         }
         cursor = segEnd + 1
       }
-      if (!res.destroyed && !res.writableEnded) res.end()
+      if (!res.destroyed && !res.writableEnded) {
+        sendHead()
+        res.end()
+      }
     } catch (err) {
-      void err
-      if (!res.destroyed) res.destroy()
+      if (res.destroyed) return
+      // Bytes already went out under the 206 head, so only a short body can signal the failure.
+      if (headSent) {
+        res.destroy()
+        return
+      }
+      const upstreamStatus = Number(err?.status)
+      res.writeHead(upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus : 502, {
+        ...cors,
+        'content-type': 'application/json'
+      })
+      res.end(JSON.stringify({ error: String(err?.message || err) }))
     }
   }
 

@@ -3626,6 +3626,7 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    peartube::worker::move_engine_folders();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

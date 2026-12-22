@@ -110,6 +110,7 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    peartube::worker::move_engine_folders();
     let (url_tx, url_rx) = futures_channel::mpsc::unbounded::<String>();
     for arg in std::env::args().skip(1) {
         if arg.starts_with("peartube:") {

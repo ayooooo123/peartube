@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::engine_folders;
 use crate::ipc_hrpc::{HrpcClient, HrpcHandler, into_router};
 use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
@@ -1135,7 +1136,7 @@ impl Worker {
         // and registers where casting keeps its identity.
         worker.control_call_blocking(
             "init",
-            json!({ "castStorage": STORE_DIR.join("cast").to_string_lossy() }),
+            json!({ "castStorage": engine_folders::folder(&STORE_DIR, &DATA_DIR, "cast").to_string_lossy() }),
         )?;
         Ok(worker)
     }
@@ -1680,9 +1681,14 @@ fn app_dir_name() -> &'static str {
     APP_DIR_NAME.get().copied().unwrap_or("PearTube")
 }
 
-/// Returns the single canonical node storage directory (`<STORE_DIR>/node`).
+/// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it could not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
-    STORE_DIR.join("node")
+    engine_folders::folder(&STORE_DIR, &DATA_DIR, "node")
+}
+
+/// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock.
+pub fn move_engine_folders() {
+    engine_folders::move_all(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new));
 }
 
 /// Returns `true` when persisted account storage (`node/identity.json` or `node/vault.enc`) exists.
@@ -1691,17 +1697,16 @@ pub fn has_linked_account_storage() -> bool {
     dir.join("identity.json").is_file() || dir.join("vault.enc").is_file()
 }
 
-/// Where the app keeps its settings and the engine's unpacked assets: the same
-/// place the Dioxus app used, so an upgrade keeps them. PEARTUBE_STORAGE
-/// overrides this and STORE_DIR.
+/// Where the app keeps its settings, the engine's unpacked assets and the
+/// engine's folders: the same place the Dioxus app used, so an upgrade keeps
+/// them. PEARTUBE_STORAGE overrides this and STORE_DIR.
 pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Application Support/{}", app_dir_name()))
 });
 
-/// Where each tracker's Corestore lives. The app only reads, so its stores hold
-/// nothing peers cannot serve again, and they can be large: keep them out of
-/// backups (Time Machine skips Library/Caches). The OTA updater keeps its store
-/// here too (update.rs).
+/// Only for what can be made again, such as the OTA updater's store (update.rs):
+/// macOS may empty Library/Caches. The engine's folders lived here before they
+/// moved to DATA_DIR.
 pub static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Caches/{}", app_dir_name()))
 });

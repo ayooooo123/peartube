@@ -1,12 +1,12 @@
 # Settings and environment variables
 
-Settings live in `settings.json` (`0600`) in `PEARTUBE_STORAGE`, never in the Corestore. Precedence: `settings.json` > env var > default. On the Settings tab most cards change nothing until **Save changes**; the metadata switches save at once. Most settings apply in place (**Applies on save**), and those that shape the node (peer port, channel, bootstrap, blind relays, private routing, HiveRelays, channel publishing, Soulseek port and sharing) reopen the node, jobs, plugins and cast stack in the same process, dropping peers for a few seconds (**Applies on save, reconnects peers**). `PUT /v1/settings` with `null` puts a value back to its env var or default. **Restart relay** under Access reopens everything the same way. The peer port and the guard port can't share a fixed port.
+Settings live in `settings.json` (`0600`) in `PEARTUBE_STORAGE`, never in the Corestore. Precedence: `settings.json` > env var > default. On the Settings tab, a card with a **Save changes** button changes nothing until you press it. The metadata switches, adding or removing a metadata source, and the **Remove** buttons of the external providers apply at once. Most settings apply in place (**Applies on save**), and those that shape the node (peer port, channel, bootstrap, blind relays, private routing, HiveRelays, channel publishing, Soulseek port and sharing) reopen the node, jobs, plugins and cast stack in the same process, dropping peers for a few seconds (**Applies on save, reconnects peers**). `PUT /v1/settings` with `null` puts a value back to its env var or default. **Restart relay** under Access reopens everything the same way. The peer port and the guard port can't share a fixed port.
 
 Every variable except `PEARTUBE_STORAGE`, `PEARTUBE_API_HOST`, `PEARTUBE_API_PORT`,
 `PEARTUBE_API_TOKEN`, `PEARTUBE_SOURCES`, `PEARTUBE_PLUGINS_DIR`, `PEARTUBE_WATCH_DIR`,
 `PEARTUBE_ALLOW_PRIVATE_URLS`, `PEARTUBE_SLSK_SHARE_DIR`, `UBIT_CONFIG_DIR`, `UBIT_BIN`, the
 `PEARTUBE_PRIVATE_RELAY*` guard mode and those marked "Env only" is also a setting in `/v1/settings`. All of
-those settings except `PEARTUBE_CACHE_MAX_GB` have a control in the web UI. An env var is that setting's starting value; a change
+those settings except `PEARTUBE_CACHE_MAX_GB` have a control in the web UI (for `PEARTUBE_CHANNEL` it is only **Restore channel**, which sets the channel from the 12-word recovery phrase). An env var is that setting's starting value; a change
 saved in the UI or through the API overrides it until you put the env value back.
 
 | Variable | Default | Meaning |

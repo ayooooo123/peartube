@@ -178,7 +178,8 @@ class YouTubeReresolveTest {
     @Test
     fun secondRefusalAfterTheReresolveReachesThePlayerWithItsStatus() {
         // Only the opening request is served; the re-resolved URL is refused too.
-        serves = { url, hit -> url.endsWith("n=0") && hit == 1 }
+        // The resolver's late-range probes are served.
+        serves = { url, hit -> "&range=" in url || (url.endsWith("n=0") && hit == 1) }
         val proxy = play("reresolveTwice1")
         assertEquals(206, get(proxy, "bytes=0-1023").first)
 

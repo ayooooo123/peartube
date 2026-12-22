@@ -1693,39 +1693,29 @@ fn app_dir_name() -> &'static str {
 
 /// The same folders for the whole run, whatever the engine writes into them.
 static FOLDERS: LazyLock<engine_folders::Folders> =
-    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR, &Settings::load().tracker));
+    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR));
 
-/// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it could not move (engine_folders.rs).
+/// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it did not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
     FOLDERS.node.clone()
 }
 
-/// Whether the engine finds an account in its folder, or one from before #769 beside it.
+/// Whether the engine has an account to start with (engine_folders.rs).
 pub fn engine_account() -> AccountStorage {
-    engine_folders::account(&FOLDERS.node, &Settings::load().tracker)
+    engine_folders::account(&FOLDERS.node)
 }
 
 /// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
 /// returns `false`, the engine must not start: the user has been told why, and this app must end.
 pub fn prepare_engine_folders() -> bool {
-    let tracker = Settings::load().tracker;
-    let start = engine_folders::prepare(&STORE_DIR, &DATA_DIR, &tracker, |old, new| std::fs::rename(old, new));
-    let (title, message) = match start {
-        engine_folders::Start::Ready => return true,
-        engine_folders::Start::OtherAppOpen => (
-            "Another PearTube is open",
-            "An older PearTube is using your library. Quit it, then open this one again.".to_string(),
-        ),
-        engine_folders::Start::Stuck(folders) => (
-            "PearTube can't open your account",
-            folders.iter().fold(
-                "Your account data is there, but this version would not find it. PearTube changed nothing.\n".to_string(),
-                |message, dir| format!("{message}\n{}", dir.display()),
-            ),
-        ),
-    };
-    let alert = "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv)\nend run";
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert, title, &message]).status();
+    if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new)) {
+        log.iter().for_each(|line| eprintln!("{line}"));
+        return true;
+    }
+    eprintln!("PearTube: another PearTube has the library in Caches open");
+    let alert = "display alert \"Another PearTube is open\" message \
+                 \"An older PearTube is using your library. Quit it, then open this one again.\"";
+    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert]).status();
     false
 }
 
@@ -1746,6 +1736,10 @@ pub enum AccountStorage {
 }
 
 pub(crate) const ACCOUNT_FILES: &[&str] = &["identity.json", "vault.enc"];
+
+pub fn account_storage(dir: &Path) -> AccountStorage {
+    storage_with(dir, ACCOUNT_FILES)
+}
 
 /// Whether `dir` holds one of `files`.
 pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
@@ -1828,7 +1822,7 @@ mod tests {
             (root.join("a file"), AccountStorage::Unreadable),
             (root.join("a link to a missing disk"), AccountStorage::Unreadable),
         ];
-        let found = rows.each_ref().map(|(dir, _)| storage_with(dir, ACCOUNT_FILES));
+        let found = rows.each_ref().map(|(dir, _)| account_storage(dir));
         mode(&no_access, 0o700);
         std::fs::remove_dir_all(&root).expect("remove the temp dir");
         for ((dir, expected), found) in rows.iter().zip(found) {

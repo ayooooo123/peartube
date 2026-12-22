@@ -1156,8 +1156,16 @@ export const page = `<!doctype html>
   .home-collage .sleeve, .home-collage img { width: 84px; height: 84px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 22px rgb(0 0 0 / .42); }
   .top-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
+  .listen-row { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+  .listen-row .count { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #shuffleAll { min-height: 42px; padding: 0 22px; border-radius: var(--r-pill); }
+  @media (max-width: 599.98px) {
+    #shuffleAll { flex: 1; min-height: 48px; }
+    /* Room for a five-digit count, so the pill keeps its width while the filter changes the number. */
+    .listen-row .count { min-width: 90px; text-align: right; }
+  }
   .tracks-tbl { border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); overflow: hidden; }
-  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 84px 66px 36px 40px; align-items: center; gap: 8px; padding: 0 12px; }
+  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 66px 36px 40px; align-items: center; gap: 8px; padding: 0 12px; }
   .tracks-thead { min-height: 40px; border-bottom: 1px solid var(--divider); color: var(--dim); font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
   .tracks-trow { position: relative; min-height: 48px; border-bottom: 1px solid var(--divider); }
   .tracks-trow > :not(.row-hit) { position: relative; z-index: 1; pointer-events: none; }
@@ -1516,13 +1524,16 @@ export const page = `<!doctype html>
   <section id="tab-listen" data-panel="listen" hidden>
     <div class="view-head" id="listenCtl" hidden>
       <h2 class="view-title">Listen</h2>
-      <div class="top-acts" id="listenActs"></div>
       <div class="view-end">
-        <span class="count" id="musicCount"></span>
         <button class="chip" type="button" id="listenLiked" aria-pressed="false">Liked</button>
         <button class="chip" type="button" id="listenSaved" aria-pressed="false">Saved here</button>
         <div class="seg" id="listenSeg" role="group" aria-label="Show"></div>
       </div>
+    </div>
+    <div class="listen-row" id="listenRow" hidden>
+      <button class="btn primary" type="button" id="shuffleAll" data-testid="library.shuffleAll">Shuffle all</button>
+      <div class="top-acts" id="listenActs" hidden></div>
+      <span class="count" id="musicCount" hidden></span>
     </div>
     <div class="field filter" id="trackFilterWrap" hidden>
       <label for="trackFilter">Filter tracks</label>
@@ -4734,7 +4745,7 @@ $('watchSaved').onclick = () => {
   renderLibrary(true)
 }
 
-// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
+// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Shuffle all and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
 const listenView = () => placeArg === 'liked' ? 'liked' : (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
 const TRACKS_PAGE = 200
@@ -4847,7 +4858,6 @@ function renderTracksTable (rows, label) {
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, by ? h('a', { href: '#artist/' + encodeURIComponent(by) }, by) : ''),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, h('a', { href: '#album/' + encodeURIComponent(p.t.key) }, p.t.album)),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, q.label),
-      h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, e.size ? size(e.size) : ''),
       h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, secs ? clock(secs) : ''),
       h('div', { role: 'cell' }, heartBtn(e, p.t)),
       h('div', { role: 'cell' }, moreMenu('More', queueOptions([e], p.t.title))))
@@ -4859,7 +4869,6 @@ function renderTracksTable (rows, label) {
     headBtn('artist', 'Artist', false),
     headBtn('album', 'Album', false),
     headBtn('quality', 'Quality', false),
-    headBtn('size', 'Size', true),
     headBtn('time', 'Time', true),
     h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')),
     h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
@@ -4869,13 +4878,18 @@ function renderTracksTable (rows, label) {
   }
   return parts
 }
-function renderListenActs (list, label) {
+// What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
+let shufflePool = []
+$('shuffleAll').prepend(heroIcon('shuffle'))
+$('shuffleAll').onclick = () => startQueue(shuffled(shufflePool), undefined, 'Library', 'Shuffling')
+function renderLikedActs (list) {
+  const label = 'Liked Songs'
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
   const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
     ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle('selection') }, heroIcon('play'), 'Resume')
-    : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
+    : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play')
   $('listenActs').replaceChildren(
     firstBtn,
     h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
@@ -4980,23 +4994,21 @@ function renderMusic (force) {
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
+  shufflePool = filteredTracks.map(p => p.i.e).filter(canQueue)
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
-  const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+  const signature = [view, listenSaved, trackWords, tracksShown, shufflePool.length, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
     ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
-  $('listenCtl').hidden = !every.length && view !== 'liked'
-  let actList = tracks
-  let actLabel = 'Library'
-  if (view === 'tracks') {
-    actList = sortedTrackPairs(filteredTracks)
-    actLabel = 'Tracks'
-  } else if (view === 'liked') {
-    actList = sortedTrackPairs(filteredLiked)
-    actLabel = 'Liked Songs'
-  }
-  renderListenActs(actList.map(p => p.i.e), actLabel)
+  const liked = view === 'liked'
+  $('listenCtl').hidden = $('listenRow').hidden = !every.length && !liked
+  $('shuffleAll').hidden = liked
+  $('shuffleAll').disabled = !shufflePool.length
+  $('listenActs').hidden = !liked
+  if (liked) renderLikedActs(sortedTrackPairs(filteredLiked).map(p => p.i.e))
+  $('musicCount').hidden = !every.length || !(listenSaved || (trackWords && (liked || view === 'tracks')))
+  $('musicCount').textContent = plural(liked ? filteredLiked.length : shufflePool.length, 'track', 'tracks')
   $('listenSeg').replaceChildren(...LISTEN_VIEWS.map(([name, label, arg]) => h('button', {
     class: 'seg-btn',
     'aria-pressed': String(view === name),
@@ -5005,10 +5017,6 @@ function renderMusic (force) {
   $('listenLiked').setAttribute('aria-pressed', String(view === 'liked'))
   $('listenSaved').setAttribute('aria-pressed', String(listenSaved))
   $('trackFilterWrap').hidden = (view !== 'tracks' && view !== 'liked') || !every.length
-  if (view === 'artists') $('musicCount').textContent = plural(artists.length, 'artist', 'artists')
-  else if (view === 'tracks') $('musicCount').textContent = plural(tracks.length, 'track', 'tracks')
-  else if (view === 'liked') $('musicCount').textContent = plural(likedPairs.length, 'liked song', 'liked songs')
-  else $('musicCount').textContent = plural(all.length, 'album', 'albums')
   if (!every.length) { $('albums').replaceChildren(emptyNote('No albums yet. Use Search to save one, or add a folder.')); return }
   if (!all.length) { $('albums').replaceChildren(h('div', { class: 'empty' }, 'No album here is saved on this relay.')); return }
   if (view === 'artists') $('albums').replaceChildren(h('div', { class: 'album-grid' }, artists.map(artistCard)))
@@ -7755,6 +7763,7 @@ function musicAudio () {
   a.addEventListener('playing', () => {
     if (a.paused || heldForVideo) return
     npState = 'playing'
+    failedInRow = 0
     playedSince = true
     if (npAnnounce) { toast(npAnnounce); npAnnounce = '' }
     paintBar()
@@ -7775,6 +7784,7 @@ function musicAudio () {
     const src = a.getAttribute('src')
     if (!src || !queue.length) return
     const e = queue[queueIndex]
+    const wanted = npState !== 'paused' // the browser itself pauses a track that fails
     npState = 'error'
     npAnnounce = ''
     npError = 'Could not play this track'
@@ -7783,6 +7793,7 @@ function musicAudio () {
     if (a.getAttribute('src') !== src) return
     npError = why
     toast('Could not play “' + trackName(e) + '”. ' + why + '.')
+    if (queueShuffled && wanted && npState === 'error' && !heldForVideo && why !== NO_RELAY && ++failedInRow < queue.length && musicNext()) return
     paintBar()
   })
   // Media keys and the system's now-playing panel drive the same queue as the bar.
@@ -7793,10 +7804,11 @@ function musicAudio () {
 }
 // A media error alone cannot tell a missing file from a broken one: code 4 covers both a 404 and a format this
 // browser lacks. One byte asked of the same URL tells them apart.
+const NO_RELAY = 'Could not reach the relay'
 async function whyUnplayable (err, src) {
   if (err && err.code === 3) return 'The file is damaged and could not be decoded'
   let res
-  try { res = await fetch(src, { headers: { range: 'bytes=0-0' } }) } catch { return 'Could not reach the relay' }
+  try { res = await fetch(src, { headers: { range: 'bytes=0-0' } }) } catch { return NO_RELAY }
   if (res.body) res.body.cancel().catch(() => {})
   if (res.status === 404) return 'The relay does not have this file'
   if (!res.ok) return 'The relay could not send this file (' + res.status + ')'
@@ -7810,6 +7822,8 @@ function setMediaSession (e) {
 // where songs added after the original list begin. An entry key can occur more than once.
 let queueBoundary = 0
 let queueRevision = 0
+let queueShuffled = false // a shuffled list goes on past a track that will not play
+let failedInRow = 0 // tracks that failed since the last sound, so a list where all fail comes to an end
 let repeatList = musicStore.repeat === true
 let heldForVideo = false
 let parkedAt = 0
@@ -7833,6 +7847,8 @@ function startQueue (list, start, title, verb = 'Playing') {
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
+  queueShuffled = verb === 'Shuffling'
+  failedInRow = 0
   const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
@@ -7991,6 +8007,7 @@ function trackEnded () {
 function musicStop () {
   hideSeekUndo()
   queue = []
+  queueShuffled = false
   queueTitle = ''
   queueIndex = queueBoundary = parkedAt = musicActivity = 0
   queueRevision++
@@ -8007,7 +8024,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, shuffled: queueShuffled, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -8040,6 +8057,7 @@ function restoreMusic () {
   queueTitle = m.title || cur.title
   parkedAt = Number.isFinite(m.at) ? Math.max(0, m.at) : 0
   heldForVideo = m.video === true
+  queueShuffled = m.shuffled === true
   npState = m.finished ? 'done' : 'paused'
   musicAudio()
   setMediaSession(cur)

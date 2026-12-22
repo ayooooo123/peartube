@@ -1790,8 +1790,9 @@ mod tests {
 
     #[test]
     fn each_receiver_start_names_its_own_folder() {
-        for folder in ["/a/cast", "/b/guest"] {
-            assert_eq!(receiver_start_params("TV", true, Path::new(folder))["peerStorage"], folder);
+        for folder in ["cast", "guest"] {
+            let params = receiver_start_params("TV", true, &STORE_DIR.join(folder));
+            assert_eq!(params["peerStorage"], json!(STORE_DIR.join(folder)), "{folder}");
         }
     }
 

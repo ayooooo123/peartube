@@ -211,6 +211,28 @@ test('a replaced Play neither exposes its stream nor revokes the one on the TV',
   assert.equal(old.status, 'rejected')
 })
 
+const refused = (url) =>
+  fetch(url.replace('192.168.1.25', '127.0.0.1')).then(
+    (res) => `answered ${res.status}`,
+    (err) => err.cause?.code
+  )
+
+test('closing the relay leaves no LAN port open after two Plays start it together', async (t) => {
+  const film = await serveFilm(t, 'film')
+  const relay = createCastStreamRelay()
+  const urls = await Promise.all([1, 2].map(() => relay.expose(film, '192.168.1.25')))
+  await relay.close()
+  assert.deepEqual(await Promise.all(urls.map(refused)), ['ECONNREFUSED', 'ECONNREFUSED'])
+})
+
+test('closing the relay while its LAN port opens closes that port', async (t) => {
+  const film = await serveFilm(t, 'film')
+  const relay = createCastStreamRelay()
+  const exposing = relay.expose(film, '192.168.1.25')
+  await relay.close()
+  assert.equal(await refused(await exposing), 'ECONNREFUSED')
+})
+
 test('a stopped warm cannot revoke the next stream on the TV', async (t) => {
   const warming = Promise.withResolvers()
   const resume = Promise.withResolvers()

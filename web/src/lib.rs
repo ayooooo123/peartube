@@ -1263,6 +1263,39 @@ impl ResolvedVideoColor {
     }
 }
 
+/// MPEG-4 `vol_control_parameters.low_delay`: `Some(true)` means the VOL declares no B-VOPs.
+fn mpeg4_vol_low_delay(data: &[u8]) -> Option<bool> {
+    let start = data.windows(4).position(|w| {
+        w[0] == 0 && w[1] == 0 && w[2] == 1 && (0x20..=0x2f).contains(&w[3])
+    })?;
+    let payload = &data[start + 4..];
+    let mut bit = 0usize;
+    let mut read = |count: usize| -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = *payload.get(bit / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - (bit % 8))) & 1);
+            bit += 1;
+        }
+        Some(value)
+    };
+    read(1)?; // random_accessible_vol
+    read(8)?; // video_object_type_indication
+    if read(1)? == 1 {
+        read(4)?; // video_object_layer_verid
+        read(3)?; // video_object_layer_priority
+    }
+    if read(4)? == 15 {
+        read(8)?; // par_width
+        read(8)?; // par_height
+    }
+    if read(1)? == 0 {
+        return Some(false);
+    }
+    read(2)?; // chroma_format
+    Some(read(1)? == 1) // low_delay
+}
+
 #[derive(Clone, Copy)]
 struct ActiveVideoMeta {
     time_base: TimeBase,
@@ -1271,6 +1304,7 @@ struct ActiveVideoMeta {
     pixel_format: PixelFormat,
     frame_dur: f64,
     codec_kind: VideoCodecKind,
+    is_mpeg4: bool,
     h264_framing: NalFraming,
     color: ResolvedVideoColor,
 }
@@ -3853,6 +3887,7 @@ struct WebSession {
     audio_mse_next_sample: Option<u64>,
     video_next_pts: f64,
     video_seeded: bool,
+    mpeg4_low_delay: Option<bool>,
     drop_until_keyframe: bool,
     client_clock: f64,
     video_hidden: bool,
@@ -4165,6 +4200,7 @@ impl WebSession {
                 pixel_format: s.params.pixel_format.unwrap_or(PixelFormat::Yuv420P),
                 frame_dur,
                 codec_kind,
+                is_mpeg4: matches!(s.params.codec_id.as_str(), "mpeg4" | "mpeg4video"),
                 h264_framing,
                 color,
             });
@@ -5153,6 +5189,9 @@ impl WebSession {
     fn handle_video_packet(&mut self, pkt: Packet) {
         let Some(vm) = self.video_meta else { return };
         let tb = vm.time_base;
+        if self.container == "avi" && vm.is_mpeg4 && self.mpeg4_low_delay.is_none() {
+            self.mpeg4_low_delay = mpeg4_vol_low_delay(&pkt.data);
+        }
 
         if self.video_mode == VideoOutputMode::Mse {
             let Some((framing, kind)) = self.mse_cfg.as_ref().map(|c| (c.framing, c.kind))
@@ -5328,9 +5367,21 @@ impl WebSession {
                     self.video_seeded = true;
                 }
                 let pts_secs = if is_avi {
-                    match seed_pkt {
-                        Some(p) if p + 0.005 >= self.video_next_pts && p <= self.video_next_pts + 0.25 => p,
-                        _ => self.video_next_pts,
+                    if self.mpeg4_low_delay == Some(true) {
+                        // A low-delay stream has no reordering: a picture released on a later packet
+                        // carries the container stamp of the packet that produced it, so prefer that
+                        // stamp and fall back to the triggering packet only when it is unusable.
+                        vf_pts
+                            .filter(|&s| s + 0.005 >= self.video_next_pts && s <= self.video_next_pts + 0.25)
+                            .or_else(|| {
+                                seed_pkt.filter(|&p| p + 0.005 >= self.video_next_pts && p <= self.video_next_pts + 0.25)
+                            })
+                            .unwrap_or(self.video_next_pts)
+                    } else {
+                        match seed_pkt {
+                            Some(p) if p + 0.005 >= self.video_next_pts && p <= self.video_next_pts + 0.25 => p,
+                            _ => self.video_next_pts,
+                        }
                     }
                 } else {
                     vf_pts

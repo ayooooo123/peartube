@@ -2185,11 +2185,13 @@ export async function createBlobs(ctx) {
       epoch: explicitEpoch = null,
       store: storeName = null,
       music = null,
-      synthetic = false
+      synthetic = ctx.opts.fixture === true
     } = meta
     if (!str(id, ID)) throw new Error(`Invalid id ${id}`)
     // Checked here, not in decodeOp: replicated apply must index the same ops as older nodes do.
     if (typeof synthetic !== 'boolean') throw new Error('synthetic must be true or false')
+    if (ctx.opts.fixture === true && !synthetic)
+      throw new Error('A fixture node publishes only synthetic media')
     const wantPrivate = Boolean(isPrivate || explicitEpoch)
     let videoKey = null
     let ep = 0

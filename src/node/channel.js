@@ -1,7 +1,7 @@
 import Autobee from 'autobee'
 import b4a from 'b4a'
 import { makeApply, makeIsTrusted } from '../apply.js'
-import { HEX64, cleanText, decodeOp } from '../protocol.js'
+import { HEX64, announceWriteError, cleanText, decodeOp } from '../protocol.js'
 import { createLandingTracker } from './channel-landings.js'
 import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
@@ -411,9 +411,8 @@ export async function createChannel(ctx) {
   // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
   // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
   function append(op, { unadmittedWaitMs = Infinity } = {}) {
-    // Checked when this node writes, not in decodeOp: replicated apply must index the same ops as older nodes do.
-    if (op?.type === 'announce' && op.synthetic !== undefined && typeof op.synthetic !== 'boolean')
-      return Promise.reject(new Error('synthetic must be true or false'))
+    const refused = announceWriteError(op, ctx.opts?.fixture === true)
+    if (refused) return Promise.reject(new Error(refused))
     const bounded = Number.isFinite(unadmittedWaitMs)
     // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
     const started =

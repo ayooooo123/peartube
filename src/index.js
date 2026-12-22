@@ -128,10 +128,14 @@ async function openNode(
     magnetIndexIdleMs = undefined,
     // Test harnesses only: list announces that a fixture writer marked `synthetic`.
     includeSynthetic = false,
+    // Fixture publishers only: every announce this node writes carries `synthetic: true`, so a normal peer never
+    // lists it. A fixture node also needs a test swarm (`bootstrap`), never the public DHT.
+    fixture = false,
     onchange = null
   },
   undo
 ) {
+  if (fixture === true && !bootstrap) throw new Error('A fixture node needs a test swarm')
   const life = { closing: false, suspended: false }
   const parsedOpts = {
     storage,
@@ -169,7 +173,8 @@ async function openNode(
     detailCacheMax,
     detailCacheMaxBytes,
     tombstoneMax,
-    includeSynthetic: includeSynthetic === true,
+    includeSynthetic: includeSynthetic === true || fixture === true,
+    fixture: fixture === true,
     onchange
   }
 

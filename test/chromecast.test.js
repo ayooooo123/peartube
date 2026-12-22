@@ -311,7 +311,7 @@ test('source-resolver fails closed on WebM-only, HLS-only, and over-maxHeight la
   const hevcProbe = {
     url: 'http://192.168.1.5:8174/v1/blob?id=1',
     media: {
-      format: 'mp4',
+      container: 'mp4',
       video: [{ codec: 'hevc', width: 1920, height: 1080 }],
       audio: [{ codec: 'aac' }]
     }

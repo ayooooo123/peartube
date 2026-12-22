@@ -71,7 +71,7 @@ export function normalizeAudioCodec(raw) {
   if (/mp4a|aac/.test(s)) return 'aac'
   if (/opus/.test(s)) return 'opus'
   if (/vorbis/.test(s)) return 'vorbis'
-  if (/ec-?3|eac3|ddp/.test(s)) return 'eac3'
+  if (/e-?ac-?3|ec-?3|ddp/.test(s)) return 'eac3'
   if (/ac-?3|ac3/.test(s)) return 'ac3'
   if (/flac/.test(s)) return 'flac'
   if (/dts|truehd/.test(s)) return 'dts'
@@ -270,6 +270,7 @@ function normalizeSingleFormat(f, preferRelayUrl = false) {
   }
 }
 
+// `source.media` is what mediaInfo (src/resolution.js) read from the file itself.
 function normalizeFromMediaProbe(source, preferRelayUrl) {
   const url = preferRelayUrl
     ? String(source.streamUrl || source.url || source.directUrl || '').trim()
@@ -277,7 +278,7 @@ function normalizeFromMediaProbe(source, preferRelayUrl) {
   if (!url) return []
   const m = source.media
   const container = normalizeContainer(
-    m.format || source.container || source.contentType,
+    m.container || source.container || source.contentType,
     url,
     false
   )

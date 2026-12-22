@@ -93,6 +93,9 @@ final class WorkerRPCTransport: @unchecked Sendable {
 
     private let lock = NSLock()
     private var closed = false
+    private var failure: String?
+    /// Fails each call that waits for the worker. Whoever removes an entry finishes that call.
+    private var pendingCalls: [UUID: (Error) -> Void] = [:]
     private var eventCallback: (@Sendable (String, String) -> Void)?
     private var fatalCallback: (@Sendable (String) -> Void)?
 
@@ -134,7 +137,7 @@ final class WorkerRPCTransport: @unchecked Sendable {
                     try await stow.write(frame)
                 }
             } catch {
-                self?.handleFailure(error.localizedDescription)
+                self?.handleFailure(Self.reason(error))
             }
         }
 
@@ -150,15 +153,27 @@ final class WorkerRPCTransport: @unchecked Sendable {
                 self.handleFailure("The embedded P2P worker closed its connection.")
             } catch {
                 guard let self, !self.isClosed else { return }
-                self.handleFailure(error.localizedDescription)
+                self.handleFailure(Self.reason(error))
             }
         }
+    }
+
+    /// `BareStowHost.WorkerError` has no localized text, so its message would be lost.
+    private static func reason(_ error: Error) -> String {
+        (error as? BareStowHost.WorkerError)?.message ?? error.localizedDescription
     }
 
     var isClosed: Bool {
         lock.lock()
         defer { lock.unlock() }
         return closed
+    }
+
+    /// Why the transport closed, or `nil` while it is open.
+    var closeReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
     }
 
     fileprivate func enqueueWrite(_ data: Data) {
@@ -177,10 +192,15 @@ final class WorkerRPCTransport: @unchecked Sendable {
         lock.lock()
         let alreadyClosed = closed
         closed = true
+        if !alreadyClosed { failure = message }
         let cb = fatalCallback
         fatalCallback = nil
         eventCallback = nil
+        let calls = pendingCalls.values
+        pendingCalls = [:]
         lock.unlock()
+
+        for fail in calls { fail(WorkerError(message: message)) }
 
         if !alreadyClosed {
             Self.currentLock.lock()
@@ -189,7 +209,8 @@ final class WorkerRPCTransport: @unchecked Sendable {
 
             writeContinuation.finish()
             let rpc = self.hrpc
-            // Reject any pending `BareRPC.RPC` continuations so callers never hang.
+            // `BareRPC.RPC` has no public way to close. An oversized frame length makes it drop its own state,
+            // unless part of a frame is buffered, so callers never depend on this.
             Task.detached {
                 await rpc.receive(Data([0xFF, 0xFF, 0xFF, 0xFF]))
             }
@@ -197,18 +218,44 @@ final class WorkerRPCTransport: @unchecked Sendable {
         }
     }
 
-    func controlCallRaw(_ method: String, params: [String: Any] = [:]) async throws -> Data {
-        guard !isClosed else { throw WorkerError(message: "The P2P worker is closed.") }
-        let paramsData = try JSONSerialization.data(withJSONObject: params)
-        let paramsJson = String(decoding: paramsData, as: UTF8.self)
+    /// Runs one RPC call and fails it as soon as the transport closes.
+    private func call<T>(_ body: @escaping (HRPC) async throws -> T) async throws -> T {
+        let rpc = self.hrpc
+        let id = UUID()
         do {
-            let res = try await hrpc.controlCall(ControlReq(method: method, paramsJson: paramsJson))
-            return Data(res.resultJson.utf8)
+            return try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                let open = !closed
+                if open { pendingCalls[id] = { continuation.resume(throwing: $0) } }
+                lock.unlock()
+                guard open else {
+                    return continuation.resume(throwing: WorkerError(message: "The P2P worker is closed."))
+                }
+                // Weak: `BareRPC.RPC` can keep this task waiting after the transport closed.
+                Task { [weak self] in
+                    let result: Result<T, Error>
+                    do { result = .success(try await body(rpc)) } catch { result = .failure(error) }
+                    if self?.takePendingCall(id) == true { continuation.resume(with: result) }
+                }
+            }
         } catch let err as RPCRemoteError {
             throw WorkerError(message: err.message)
         } catch {
             throw WorkerError(message: error.localizedDescription)
         }
+    }
+
+    private func takePendingCall(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingCalls.removeValue(forKey: id) != nil
+    }
+
+    func controlCallRaw(_ method: String, params: [String: Any] = [:]) async throws -> Data {
+        let paramsData = try JSONSerialization.data(withJSONObject: params)
+        let paramsJson = String(decoding: paramsData, as: UTF8.self)
+        let res = try await call { try await $0.controlCall(ControlReq(method: method, paramsJson: paramsJson)) }
+        return Data(res.resultJson.utf8)
     }
 
     func controlCall(_ method: String, params: [String: Any] = [:]) async throws -> Any {
@@ -218,16 +265,9 @@ final class WorkerRPCTransport: @unchecked Sendable {
     }
 
     func controlStream(_ method: String, params: [String: Any] = [:]) async throws -> IncomingStream {
-        guard !isClosed else { throw WorkerError(message: "The P2P worker is closed.") }
         let paramsData = try JSONSerialization.data(withJSONObject: params)
         let paramsJson = String(decoding: paramsData, as: UTF8.self)
-        do {
-            return try await hrpc.controlStream(ControlReq(method: method, paramsJson: paramsJson))
-        } catch let err as RPCRemoteError {
-            throw WorkerError(message: err.message)
-        } catch {
-            throw WorkerError(message: error.localizedDescription)
-        }
+        return try await call { try await $0.controlStream(ControlReq(method: method, paramsJson: paramsJson)) }
     }
 
     func mediaOpen(
@@ -237,43 +277,24 @@ final class WorkerRPCTransport: @unchecked Sendable {
         blobSpec: Data = Data(),
         purpose: String = "play"
     ) async throws -> MediaOpenRes {
-        guard !isClosed else { throw WorkerError(message: "The P2P worker is closed.") }
-        do {
-            return try await hrpc.mediaOpen(
+        try await call {
+            try await $0.mediaOpen(
                 MediaOpenReq(kind: kind, key: key, blobs: blobs, blobSpec: blobSpec, purpose: purpose)
             )
-        } catch let err as RPCRemoteError {
-            throw WorkerError(message: err.message)
-        } catch {
-            throw WorkerError(message: error.localizedDescription)
         }
     }
 
     func mediaRead(handle: UInt, offset: UInt, length: UInt) async throws -> IncomingStream {
-        guard !isClosed else { throw WorkerError(message: "The P2P worker is closed.") }
-        do {
-            return try await hrpc.mediaRead(MediaReadReq(handle: handle, offset: offset, length: length))
-        } catch let err as RPCRemoteError {
-            throw WorkerError(message: err.message)
-        } catch {
-            throw WorkerError(message: error.localizedDescription)
-        }
+        try await call { try await $0.mediaRead(MediaReadReq(handle: handle, offset: offset, length: length)) }
     }
 
     func mediaClose(handle: UInt) async throws {
         guard !isClosed else { return }
-        _ = try await hrpc.mediaClose(MediaCloseReq(handle: handle))
+        _ = try await call { try await $0.mediaClose(MediaCloseReq(handle: handle)) }
     }
 
     func artGet(kind: String, id: String, provider: String = "") async throws -> ArtGetRes {
-        guard !isClosed else { throw WorkerError(message: "The P2P worker is closed.") }
-        do {
-            return try await hrpc.artGet(ArtGetReq(kind: kind, id: id, provider: provider))
-        } catch let err as RPCRemoteError {
-            throw WorkerError(message: err.message)
-        } catch {
-            throw WorkerError(message: error.localizedDescription)
-        }
+        try await call { try await $0.artGet(ArtGetReq(kind: kind, id: id, provider: provider)) }
     }
 
     func sendHostEvent(_ name: String, payload: [String: Any]) {

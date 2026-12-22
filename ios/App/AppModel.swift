@@ -377,8 +377,12 @@ final class AppModel: ObservableObject {
     let music = MusicController()
     private(set) var storage: AppStorage?
     private var worker: Worker?
-    /// The worklet's one-time `init`; `runStart` awaits it so it reaches the worklet first.
+    /// The worklet's one-time `init`; `openWorkerIfClosed` awaits it so it reaches the worklet first.
     private var workerInit: Task<Void, Never>?
+    /// How many more times a closed worker may reopen, so a worker that dies on every start does not loop.
+    private var workerRestartsLeft = AppModel.workerRestartLimit
+    private static let workerRestartLimit = 3
+    private var workerOpenedAt = Date.distantPast
     /// The node's lifecycle. A second start while one runs waits for it instead of reopening the node.
     private enum NodePhase { case idle, starting(Task<Void, Never>), running }
     private var node = NodePhase.idle {
@@ -387,6 +391,7 @@ final class AppModel: ObservableObject {
     private var running: Bool { if case .running = node { return true } else { return false } }
     private var background = false
     private var workerSuspendedInModel = false
+    private var backgroundTimeExpired = false
     private static let vaultAutoLockGraceSeconds: TimeInterval = 600
     private var backgroundedAt: Date?
     private var pendingVaultLock = false
@@ -603,10 +608,7 @@ final class AppModel: ObservableObject {
 
             let worker = try Worker(); self.worker = worker
             worker.onEvent = { [weak self] event in self?.receive(event) }
-            // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
-            // phone send it the moment their worker exists). `runStart` waits for this before `start`.
-            let castStorage = self.castStorage
-            workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
+            workerOpened(worker)
             if onboardingCompleted {
                 Task { await start() }
             }
@@ -629,6 +631,28 @@ final class AppModel: ObservableObject {
                 }
             }
         } catch { self.error = error.localizedDescription; showSettings = true }
+    }
+
+    private func workerOpened(_ worker: Worker) {
+        workerOpenedAt = Date()
+        // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
+        // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
+        let castStorage = self.castStorage
+        workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
+        if workerSuspendedInModel { worker.suspend() }
+    }
+
+    /// Returns once the worker is open and initialized. Reopens it as often as `workerRestartsLeft` allows.
+    private func openWorkerIfClosed(_ worker: Worker) async throws {
+        if let reason = worker.closeReason {
+            guard workerRestartsLeft > 0 else { throw WorkerError(message: reason) }
+            workerRestartsLeft -= 1
+            try await worker.reopen {
+                workerOpened(worker)
+                if error == reason { error = nil }
+            }
+        }
+        _ = await workerInit?.value
     }
 
     func normalizeSettings(_ raw: [String: Any], requireChannel: Bool = false) async throws -> Settings {
@@ -660,7 +684,7 @@ final class AppModel: ObservableObject {
         launchArgumentsApplied = true
     }
     func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
-        if case .starting(let current) = node {
+        while case .starting(let current) = node {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
@@ -671,35 +695,44 @@ final class AppModel: ObservableObject {
     private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
-        do {
-            _ = await workerInit?.value
-            try await applyLaunchArguments()
-            var startSettings = settings.json
-            if let transientMnemonic, !transientMnemonic.isEmpty {
-                startSettings["mnemonic"] = transientMnemonic
-            }
-            status = try await worker.start(
-                storageDir: storage.node.path,
-                settings: startSettings,
-                masterSeed: masterSeed
-            )
-            recordNetworkSample()
-            node = .running
-            await refreshCast()
-            await refresh()
-            await refreshJobs(silent: true)
-            await loadSoulseekSettings()
-            await loadExternalConfig()
-            await refreshPairStatus()
-            if vault.configured && vault.locked {
-                clearInMemoryPersonalState()
-            } else {
-                if vault.configured {
-                    await migrateLocalStateToAccountStoreIfNeeded()
+        while true {
+            do {
+                try await openWorkerIfClosed(worker)
+                try await applyLaunchArguments()
+                var startSettings = settings.json
+                if let transientMnemonic, !transientMnemonic.isEmpty {
+                    startSettings["mnemonic"] = transientMnemonic
                 }
-                await pullAccountSync()
+                status = try await worker.start(
+                    storageDir: storage.node.path,
+                    settings: startSettings,
+                    masterSeed: masterSeed
+                )
+                if let reason = worker.closeReason { throw WorkerError(message: reason) }
+                break
+            } catch {
+                if worker.isClosed && workerRestartsLeft > 0 { continue }
+                node = .idle
+                self.error = worker.closeReason ?? error.localizedDescription
+                return
             }
-        } catch { node = .idle; self.error = error.localizedDescription }
+        }
+        recordNetworkSample()
+        node = .running
+        await refreshCast()
+        await refresh()
+        await refreshJobs(silent: true)
+        await loadSoulseekSettings()
+        await loadExternalConfig()
+        await refreshPairStatus()
+        if vault.configured && vault.locked {
+            clearInMemoryPersonalState()
+        } else {
+            if vault.configured {
+                await migrateLocalStateToAccountStoreIfNeeded()
+            }
+            await pullAccountSync()
+        }
     }
     func save(_ next: Settings) async {
         guard !busy else { return }
@@ -711,6 +744,7 @@ final class AppModel: ObservableObject {
             recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
+            workerRestartsLeft = Self.workerRestartLimit
             await start()
             if !applyingRemoteAccountSync,
                sanitized.privateRouting != previous.privateRouting ||
@@ -759,9 +793,15 @@ final class AppModel: ObservableObject {
             Task { await refresh() }
         case "fatal":
             error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
-            if WorkerRPCTransport.current == nil {
-                node = .idle
+            if worker?.isClosed == true {
                 status = [:]
+                // Only a worker that dies soon after it opened uses up the tries.
+                if Date().timeIntervalSince(workerOpenedAt) > 60 { workerRestartsLeft = Self.workerRestartLimit }
+                // While the node is starting, `runStart` handles the closed worker.
+                if running {
+                    node = .idle
+                    if onboardingCompleted && !background { Task { await start() } }
+                }
             }
         default: break
         }
@@ -4704,7 +4744,7 @@ final class AppModel: ObservableObject {
         defer { onboardingBusy = false }
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            _ = await workerInit?.value
+            try await openWorkerIfClosed(worker)
             onboardingPhrase = try await worker.generateRecoveryPhrase(wordCount: 12)
         } catch {
             self.error = error.localizedDescription
@@ -5285,7 +5325,7 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
-            _ = await workerInit?.value
+            if let worker { try await openWorkerIfClosed(worker) }
             var raw = settings.json
             raw["mnemonic"] = phrase
             let normalized = try await normalizeSettings(raw, requireChannel: false)
@@ -5832,6 +5872,7 @@ final class AppModel: ObservableObject {
             vaultGraceTask = nil
             backgroundedAt = nil
             background = false
+            backgroundTimeExpired = false
             endTransferBackgroundTask()
             if shouldLockVault && running && vault.configured {
                 vault.locked = true
@@ -5844,6 +5885,10 @@ final class AppModel: ObservableObject {
             worker?.refreshDiscovery()
             player.resume()
             Task {
+                if worker?.isClosed == true {
+                    workerRestartsLeft = Self.workerRestartLimit
+                    if onboardingCompleted { await start() }
+                }
                 if shouldLockVault && running && vault.configured, let activeWorker = worker {
                     if let st = try? await activeWorker.vaultLock() {
                         vault = VaultStatus(st)
@@ -5863,23 +5908,34 @@ final class AppModel: ObservableObject {
     }
     private func reconcileBackground() {
         let keepAwake = !session.isEmpty || !downloads.isEmpty || hasActiveJobs || music.isPlaying
-        if background && !keepAwake {
-            endTransferBackgroundTask()
-            workerSuspendedInModel = true
-            worker?.suspend()
+        if background && !(keepAwake && !backgroundTimeExpired && holdBackgroundTime()) {
+            suspendWorkerInBackground()
         } else {
             workerSuspendedInModel = false
             worker?.resume()
-            if background && (hasActiveJobs || !downloads.isEmpty) && transferBgTask == .invalid {
-                transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.endTransferBackgroundTask()
-                    }
+            if !background { endTransferBackgroundTask() }
+        }
+    }
+    /// iOS freezes the app once it holds no background task, and a worker frozen without `suspend` comes back
+    /// without peers. So in the background the worker is either covered by this task or suspended.
+    private func suspendWorkerInBackground() {
+        workerSuspendedInModel = true
+        worker?.suspend()
+        endTransferBackgroundTask()
+    }
+    /// Music and cast need this too: the app has no background mode that would keep them running. If one ever
+    /// does, iOS does not expire the task, so work that is really still running is not suspended.
+    private func holdBackgroundTime() -> Bool {
+        if transferBgTask == .invalid {
+            transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in
+                // UIKit calls this on the main thread, shortly before it freezes the app.
+                MainActor.assumeIsolated {
+                    self?.backgroundTimeExpired = true
+                    self?.suspendWorkerInBackground()
                 }
-            } else if !background || (!hasActiveJobs && downloads.isEmpty) {
-                endTransferBackgroundTask()
             }
         }
+        return transferBgTask != .invalid
     }
     func download(_ entry: MediaEntry) {
         let useIpc = isP2PEntry(entry) && WorkerRPCTransport.current != nil

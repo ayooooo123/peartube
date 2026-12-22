@@ -14,7 +14,7 @@ use peartube::external_api::{
 };
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{DATA_DIR, Entry};
+use peartube::worker::{AccountStorage, DATA_DIR, Entry, IdentityInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -313,8 +313,84 @@ pub fn prepare_post_pair_settings(current: &Settings, joined_channel: &str) -> S
     next
 }
 
-pub fn has_tv_account(settings: &Settings, has_linked_storage: bool) -> bool {
-    settings.has_sources() || settings.is_onboarded() || has_linked_storage
+/// Whether the account of this TV is really here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvLink {
+    /// Never linked.
+    Unlinked,
+    Linked,
+    /// Linked once, but the engine folder with the account is gone.
+    Lost,
+    /// The account may still be there, but it cannot be read.
+    Unreadable,
+}
+
+impl TvLink {
+    /// The headline and the explanation for a TV whose account is not usable.
+    pub fn notice(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            TvLink::Unlinked | TvLink::Linked => None,
+            TvLink::Lost => Some((
+                "This TV must be linked again",
+                "This TV must be linked again. Its account data is no longer on this Mac.",
+            )),
+            TvLink::Unreadable => Some((
+                "The account data on this Mac can't be read",
+                "The account data on this Mac can't be read. PearTube changes nothing until it can be read again.",
+            )),
+        }
+    }
+
+    /// Linking writes an account, so it is off while an unreadable one may be there.
+    pub fn can_link(self) -> bool {
+        self != TvLink::Unreadable
+    }
+}
+
+/// The identity to show. Without a usable account, whatever the engine reports is not this TV's account.
+pub fn shown_identity(link: TvLink, identity: Option<&IdentityInfo>) -> Option<&IdentityInfo> {
+    identity.filter(|_| link.notice().is_none())
+}
+
+pub fn tv_link(settings: &Settings, storage: AccountStorage) -> TvLink {
+    match storage {
+        AccountStorage::Present => TvLink::Linked,
+        AccountStorage::Unreadable => TvLink::Unreadable,
+        AccountStorage::Absent if settings.onboarding_completed => TvLink::Lost,
+        AccountStorage::Absent => TvLink::Unlinked,
+    }
+}
+
+/// How the receiver starts its engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartMode {
+    /// In the account folder.
+    Account,
+    /// In the receiver's own folder: a TV that was never linked and follows nothing.
+    Standalone,
+    /// Without an account and without writing one.
+    Guest,
+    /// Not at all.
+    Blocked,
+}
+
+pub fn start_mode(settings: &Settings, link: TvLink) -> StartMode {
+    match link {
+        TvLink::Linked => StartMode::Account,
+        TvLink::Unlinked if settings.has_sources() => StartMode::Account,
+        TvLink::Unlinked => StartMode::Standalone,
+        TvLink::Lost => StartMode::Guest,
+        TvLink::Unreadable => StartMode::Blocked,
+    }
+}
+
+/// The settings of a guest start, without the old channel: the engine writes a new identity as soon as it opens a
+/// channel, and the TV would look linked again.
+pub fn guest_settings(settings: &Settings) -> Settings {
+    let mut guest = settings.clone();
+    guest.tracker.clear();
+    guest.mnemonic.clear();
+    guest
 }
 
 pub fn standalone_restart_required_for_settings(
@@ -894,9 +970,57 @@ mod tests {
     #[test]
     fn phrase_link_restart_keeps_canonical_account_state() {
         let phrase_settings = prepare_post_pair_settings(&Settings::default(), "");
-        assert!(has_tv_account(&phrase_settings, true));
-        assert!(!has_tv_account(&phrase_settings, false));
+        let mode = |storage| start_mode(&phrase_settings, tv_link(&phrase_settings, storage));
+        assert!(mode(AccountStorage::Present) == StartMode::Account);
+        assert!(mode(AccountStorage::Absent) != StartMode::Account);
         assert!(peartube::worker::node_storage_dir().ends_with("node"));
+    }
+
+    #[test]
+    fn a_tv_is_linked_only_while_its_account_storage_exists() {
+        use AccountStorage::{Absent, Present, Unreadable};
+        let fresh = Settings::default();
+        let follows = Settings { tracker: "cafe".into(), ..Settings::default() };
+        let by_phrase = prepare_post_pair_settings(&Settings::default(), "");
+        let by_invite = prepare_post_pair_settings(&Settings::default(), "deadbeef");
+        // settings, storage, link, start, shows a notice, may link
+        let rows = [
+            ("fresh TV", &fresh, Absent, TvLink::Unlinked, StartMode::Standalone, false, true),
+            ("follows a channel, never linked", &follows, Absent, TvLink::Unlinked, StartMode::Account, false, true),
+            ("linked by phrase", &by_phrase, Present, TvLink::Linked, StartMode::Account, false, true),
+            ("linked by invite", &by_invite, Present, TvLink::Linked, StartMode::Account, false, true),
+            ("phrase, storage gone", &by_phrase, Absent, TvLink::Lost, StartMode::Guest, true, true),
+            ("invite, storage gone", &by_invite, Absent, TvLink::Lost, StartMode::Guest, true, true),
+            ("storage unreadable", &by_invite, Unreadable, TvLink::Unreadable, StartMode::Blocked, true, false),
+            ("never linked, storage unreadable", &fresh, Unreadable, TvLink::Unreadable, StartMode::Blocked, true, false),
+        ];
+        for (name, settings, storage, link, start, notice, may_link) in rows {
+            assert_eq!(tv_link(settings, storage), link, "{name}");
+            assert_eq!(start_mode(settings, link), start, "{name}");
+            assert_eq!(link.notice().is_some(), notice, "{name}");
+            assert_eq!(link.can_link(), may_link, "{name}");
+        }
+        for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
+            let (headline, detail) = link.notice().expect("a notice");
+            assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+        }
+    }
+
+    #[test]
+    fn a_guest_opens_neither_the_old_channel_nor_the_old_phrase() {
+        let settings = Settings { tracker: "deadbeef".into(), mnemonic: "one two".into(), ..Settings::default() };
+        let guest = guest_settings(&settings);
+        assert_eq!((guest.tracker.as_str(), guest.mnemonic.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn only_a_usable_account_is_shown() {
+        let identity = IdentityInfo::default();
+        for (link, shown) in
+            [(TvLink::Linked, true), (TvLink::Unlinked, true), (TvLink::Lost, false), (TvLink::Unreadable, false)]
+        {
+            assert_eq!(shown_identity(link, Some(&identity)).is_some(), shown, "{link:?}");
+        }
     }
 
     #[test]

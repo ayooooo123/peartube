@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 final class PearTubeTVUITests: XCTestCase {
@@ -113,6 +114,47 @@ final class PearTubeTVUITests: XCTestCase {
         }
         press(.select, count: 1, pause: 0.8)
         capture("09-tvos-library")
+    }
+
+    /// AVPlayer has no Matroska support, so such a film fails to open.
+    func testAFilmThatCannotPlaySaysSoAndGoesBack() throws {
+        let film = Data([0x1A, 0x45, 0xDF, 0xA3, 0x8B, 0x42, 0x82, 0x88]) + Data("matroska".utf8)
+        let server = try NWListener(using: .tcp, on: 18178)
+        server.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: \(film.count)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(head.utf8) + film, completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        server.start(queue: .global())
+        defer { server.cancel() }
+
+        app.terminate()
+        app.launchEnvironment["PEARTUBE_CAST_PORT"] = "18176"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 20), "Expected Home screen to load")
+
+        var load = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:18176/cast/load")))
+        load.httpMethod = "POST"
+        load.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        load.httpBody = try JSONSerialization.data(withJSONObject: [
+            "streamUrl": "http://127.0.0.1:18178/film.mkv",
+            "title": "Test Film",
+            "mediaKind": "movie"
+        ])
+        let loaded = expectation(description: "POST /cast/load")
+        URLSession.shared.dataTask(with: load) { _, _, _ in loaded.fulfill() }.resume()
+        wait(for: [loaded], timeout: 8)
+
+        let message = app.staticTexts["Can’t play this file"]
+        let appeared = message.waitForExistence(timeout: 15)
+        capture("13-tvos-film-cannot-play")
+        XCTAssertTrue(appeared, "Expected a message in place of a black picture")
+        XCTAssertTrue(app.buttons["Back"].hasFocus, "Expected the remote to rest on Back")
+        press(.select, count: 1, pause: 1.0)
+        XCTAssertFalse(message.exists, "Expected Back to leave the player")
+        XCTAssertTrue(app.staticTexts["peartube"].waitForExistence(timeout: 8), "Expected return to Home")
     }
 
     func testCastMusicStartsMinimizedAndExpandsToFullPlayer() throws {

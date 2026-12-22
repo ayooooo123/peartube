@@ -235,7 +235,8 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                         })
                     }
                 }
-                items(result.peartube.global, key = { "glob_${it.id}_${it.title}" }) { hit ->
+                // Two copies of one video in a blob share id and title; the engine's key names the byte range.
+                items(result.peartube.global, key = { "glob_${it.key}" }) { hit ->
                     Row(
                         Modifier
                             .fillMaxWidth()

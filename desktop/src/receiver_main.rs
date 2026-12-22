@@ -52,7 +52,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    has_linked_account_storage, set_app_dir_name, worker,
+    account_storage, node_storage_dir, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -61,14 +61,14 @@ use crate::receiver_overlays::{serialize_debrid, serialize_indexer, serialize_us
 use crate::receiver_screens::{DISCOVER_LISTS, HomeCardItem};
 use crate::receiver_state::{
     ACCOUNT_CONTENT_LEN, DpadDir, DpadNavState, EscapeAction, KEEP_SECRET, LibraryFilter,
-    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, TvFocusZone,
+    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone,
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
-    TvWatchProgress, boot_settings, build_home_relay_test_config, build_save_request,
+    TvWatchProgress, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
-    first_episode_for_season, has_tv_account, imdb_from_entry, load_watch_history,
+    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history,
     network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings,
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
-    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, step_overlay_index,
+    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, start_mode, step_overlay_index,
     tv_link,
 };
 use crate::theme::{ACCENT, BG, DANGER, INK};
@@ -300,7 +300,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
-            link: tv_link(&settings, has_linked_account_storage()),
+            link: tv_link(&settings, account_storage(&node_storage_dir())),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -435,38 +435,35 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let link = tv_link(&settings, has_linked_account_storage());
-        if has_tv_account(&settings, link) {
-            if let Ok(st) = w.start_with_options(&settings, None, None, true).await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.api_url.is_none() {
-                        this.api_url = st.api_url.clone();
-                    }
-                    this.status = Some(st);
-                    cx.notify();
-                });
-            }
-            match w.receiver_start(&name, open_auth).await {
-                Ok(info) => {
-                    let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
-                }
-                Err(err) => {
+        let link = tv_link(&settings, account_storage(&node_storage_dir()));
+        let started = match start_mode(&settings, link) {
+            StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
+                Ok(st) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_error(err, cx);
+                        if this.api_url.is_none() {
+                            this.api_url = st.api_url.clone();
+                        }
+                        this.status = Some(st);
+                        cx.notify();
                     });
+                    w.receiver_start(&name, open_auth).await
                 }
-            }
-        } else {
-            let boot = boot_settings(&settings, link);
-            match w.receiver_start_with_options(&name, open_auth, Some(&boot), None, None, link == TvLink::Lost).await {
-                Ok(info) => {
-                    let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
-                }
+                // No other node may start in place of the account.
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_error(err, cx);
-                    });
+                    let _ = this.update(cx, |this, _| this.account_start_failed());
+                    Err(err)
                 }
+            },
+            StartMode::Standalone => w.receiver_start_with_options(&name, open_auth, Some(&settings), None, None).await,
+            StartMode::Guest => w.receiver_start_guest(&name, open_auth, &guest_settings(&settings)).await,
+            StartMode::Blocked => Err(TvLink::Unreadable.notice().map_or("", |(headline, _)| headline).into()),
+        };
+        match started {
+            Ok(info) => {
+                let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
+            }
+            Err(err) => {
+                let _ = this.update(cx, |this, cx| this.set_error(err, cx));
             }
         }
 
@@ -479,12 +476,35 @@ impl TvReceiverApp {
         }
     }
 
+    fn link_on_disk(&self) -> TvLink {
+        tv_link(&self.settings, account_storage(&node_storage_dir()))
+    }
+
+    /// The account is on the disk, but the engine cannot open it.
+    fn account_start_failed(&mut self) {
+        if self.link == TvLink::Linked {
+            self.link = TvLink::Unreadable;
+        }
+    }
+
+    /// Whether a pairing may start. If not, it says why.
+    fn may_link(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.link.can_link() && !self.link_on_disk().can_link() {
+            self.link = TvLink::Unreadable;
+        }
+        if !self.link.can_link() {
+            self.pair_error = self.link.notice().map(|(_, detail)| detail.into());
+            cx.notify();
+        }
+        self.link.can_link()
+    }
+
     fn on_receiver_started(&mut self, info: ReceiverInfo, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(url) = info.api_url.clone().filter(|u| !u.is_empty()) {
             self.api_url = Some(url);
         }
         self.info = Some(info);
-        self.link = tv_link(&self.settings, has_linked_account_storage());
+        self.link = self.link_on_disk();
         self.refresh_library(cx);
         self.refresh_account_meta(cx);
         self.load_external_config(window, cx);
@@ -1727,7 +1747,7 @@ impl TvReceiverApp {
             },
         );
         save_watch_history(&self.watch_history);
-        if self.settings.is_onboarded() && (!self.vault.configured || !self.vault.locked) {
+        if self.link == TvLink::Linked && (!self.vault.configured || !self.vault.locked) {
             let key = entry.key.clone();
             cx.background_executor()
                 .spawn(async move {
@@ -2013,6 +2033,10 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, detail)) = self.link.notice() {
+            self.set_error(detail, cx);
+            return;
+        }
         self.pair_busy = true;
         self.pair_error = None;
         self.open_overlay(TvOverlay::PairApprove, cx);
@@ -2093,11 +2117,14 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
+        if !self.may_link(cx) {
+            return;
+        }
         self.pair_busy = true;
         self.pair_error = None;
         let need_node = self.status.is_none();
-        let link = tv_link(&self.settings, has_linked_account_storage());
-        let boot = boot_settings(&self.settings, link);
+        let linked = self.link_on_disk() == TvLink::Linked;
+        let boot = if linked { self.settings.clone() } else { guest_settings(&self.settings) };
         let dev_name = self.receiver_name.clone();
         cx.notify();
 
@@ -2105,7 +2132,7 @@ impl TvReceiverApp {
             let Ok(w) = worker() else { return };
             let started = if !need_node {
                 Ok(())
-            } else if link == TvLink::Linked {
+            } else if linked {
                 w.start_with_options(&boot, None, None, true).await.map(drop)
             } else {
                 w.start_guest(&boot).await.map(drop)
@@ -2156,6 +2183,9 @@ impl TvReceiverApp {
         if raw.is_empty() {
             self.pair_error = Some("Enter your 12- or 24-word recovery phrase.".into());
             cx.notify();
+            return;
+        }
+        if !self.may_link(cx) {
             return;
         }
         self.pair_busy = true;
@@ -2238,7 +2268,7 @@ impl TvReceiverApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pair_busy = false;
                 this.overlay = None;
-                this.link = tv_link(&this.settings, has_linked_account_storage());
+                this.link = this.link_on_disk();
                 this.set_notice("TV linked — Account Sync active.", cx);
                 this.refresh_library(cx);
                 this.refresh_account_meta(cx);
@@ -2253,6 +2283,11 @@ impl TvReceiverApp {
         let pass = self.vault_pass_input.read(cx).value().to_string();
         if pass.trim().is_empty() {
             self.vault_error = Some("Enter a passphrase.".into());
+            cx.notify();
+            return;
+        }
+        if let Some((_, detail)) = self.link.notice() {
+            self.vault_error = Some(detail.into());
             cx.notify();
             return;
         }
@@ -2406,9 +2441,14 @@ impl TvReceiverApp {
         self.settings = next.clone();
         let name = self.receiver_name.clone();
         let open_auth = self.open_auth;
-        let link = tv_link(&next, has_linked_account_storage());
-        let has_account = has_tv_account(&next, link);
-        let boot = boot_settings(&next, link);
+        self.link = self.link_on_disk();
+        let mode = start_mode(&next, self.link);
+        if mode == StartMode::Blocked {
+            if let Some((_, detail)) = self.link.notice() {
+                self.set_error(detail, cx);
+            }
+            return;
+        }
         let vault_key = self.cached_vault_key.clone();
         let vault_pass = self.cached_vault_passphrase.clone();
         let existing_api_url = self
@@ -2420,7 +2460,7 @@ impl TvReceiverApp {
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
-            if has_account {
+            if mode == StartMode::Account {
                 match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
                     Ok(st) => {
                         if vault_key.is_none()
@@ -2466,10 +2506,12 @@ impl TvReceiverApp {
                     }
                 }
             } else {
-                match w
-                    .receiver_start_with_options(&name, open_auth, Some(&boot), vault_key.as_deref(), None, link == TvLink::Lost)
-                    .await
-                {
+                let started = if mode == StartMode::Guest {
+                    w.receiver_start_guest(&name, open_auth, &guest_settings(&next)).await
+                } else {
+                    w.receiver_start_with_options(&name, open_auth, Some(&next), vault_key.as_deref(), None).await
+                };
+                match started {
                     Ok(rec) => {
                         let cache_res = w.set_cache_max(u64::from(next.cache_max_gb) * 1_000_000_000).await;
                         let mut p2p_meta_applied_live = false;
@@ -3005,6 +3047,9 @@ impl TvReceiverApp {
             TvTab::Account => match self.nav.content_idx {
                 0 => {
                     self.pair_error = None;
+                    if !self.link.can_link() {
+                        return;
+                    }
                     self.open_overlay(TvOverlay::PairJoin, cx);
                     window.focus(&self.pair_join_input.read(cx).focus_handle(cx), cx);
                 }

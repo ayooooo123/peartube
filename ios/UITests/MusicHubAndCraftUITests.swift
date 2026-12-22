@@ -148,7 +148,9 @@ final class MusicHubAndCraftUITests: XCTestCase {
         tapElement("music.cast", timeout: 12)
 
         // 3. Verify the running Apple TV Simulator is discovered via Bonjour (_peartube-tvcast._tcp)
-        let appleTvRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'cast.appletv.'")).firstMatch
+        // `ios/e2e.mjs --apple-tv` names its simulator, so that the test never casts to a real TV on this network.
+        let tvId = ProcessInfo.processInfo.environment["PEARTUBE_E2E_APPLE_TV_ID"] ?? ""
+        let appleTvRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "cast.appletv.\(tvId)")).firstMatch
         XCTAssertTrue(appleTvRow.waitForExistence(timeout: 15), "Expected iOS Cast sheet to discover running Apple TV Simulator via Bonjour")
 
         let shot1 = XCUIScreen.main.screenshot()

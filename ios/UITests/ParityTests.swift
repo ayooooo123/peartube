@@ -3,6 +3,8 @@ import XCTest
 final class ParityTests: XCTestCase {
     var app: XCUIApplication!
     var fixture: [String: Any] = [:]
+    /// Each test has its own storage: what an earlier test watched adds shelves above the library.
+    var storage = ""
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -10,8 +12,9 @@ final class ParityTests: XCTestCase {
             throw XCTSkip("Run node ios/e2e.mjs to provide a live relay fixture.")
         }
         fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        storage = "\(try XCTUnwrap(fixture["storage"] as? String))-\(UUID().uuidString)"
         app = XCUIApplication()
-        app.launchArguments = ["-peartube-e2e", "-peartube-storage", try XCTUnwrap(fixture["storage"] as? String), "-peartube-tracker", try XCTUnwrap(fixture["tracker"] as? String), "-peartube-bootstrap", try XCTUnwrap(fixture["bootstrap"] as? String), "-peartube-lan", fixture["lan"] as? Bool == true ? "true" : "false"]
+        app.launchArguments = ["-peartube-e2e", "-peartube-storage", storage, "-peartube-tracker", try XCTUnwrap(fixture["tracker"] as? String), "-peartube-bootstrap", try XCTUnwrap(fixture["bootstrap"] as? String), "-peartube-lan", fixture["lan"] as? Bool == true ? "true" : "false"]
         XCUIDevice.shared.orientation = .portrait
         app.launch()
         try checkSystemPrompt()
@@ -45,6 +48,17 @@ final class ParityTests: XCTestCase {
         }
         XCTAssertTrue(target.isHittable, "Unreachable control \(id): \(app.debugDescription)")
         target.tap()
+    }
+
+    /// Waits for a row of the library, and scrolls to it if shelves of watched titles are above it.
+    func findRow(_ id: String) -> Bool {
+        let row = element(id)
+        if row.waitForExistence(timeout: 15) { return true }
+        for _ in 0..<5 {
+            app.swipeUp()
+            if row.waitForExistence(timeout: 2) { return true }
+        }
+        return false
     }
 
     func checkSystemPrompt() throws {
@@ -97,6 +111,8 @@ final class ParityTests: XCTestCase {
     }
 
     func testLibraryPlaybackAndLifecycle() throws {
+        // XCTest waits up to a minute for each tap while a track menu is open, because the app does not go idle then.
+        executionTimeAllowance = 600
         defer { XCUIDevice.shared.orientation = .portrait }
         let movie = try XCTUnwrap(fixture["movieKey"] as? String)
         let row = element("library.entry.\(movie)")
@@ -179,13 +195,13 @@ final class ParityTests: XCTestCase {
         lifecycleProof.name = "peartube-proof-background-resume"; lifecycleProof.lifetime = .keepAlways; add(lifecycleProof)
         if !element("player.back").isHittable { try tap("player.surface") }
         try tap("player.back")
-        XCTAssertTrue(row.waitForExistence(timeout: 15), "Back must return directly to the library")
+        XCTAssertTrue(findRow("library.entry.\(movie)"), "Back must return directly to the library")
         XCTAssertFalse(element("player.surface").exists, "Back must close playback, not reveal an inline player")
         app.terminate()
-        app.launchArguments = ["-peartube-e2e", "-peartube-storage", try XCTUnwrap(fixture["storage"] as? String)]
+        app.launchArguments = ["-peartube-e2e", "-peartube-storage", storage]
         app.launch()
         try checkSystemPrompt()
-        XCTAssertTrue(row.waitForExistence(timeout: 150), "Subscriptions must survive app restart")
+        XCTAssertTrue(findRow("library.entry.\(movie)"), "Subscriptions must survive app restart")
         screenshot("library-after-restart")
     }
 
@@ -204,7 +220,7 @@ final class ParityTests: XCTestCase {
         for _ in 0..<10 where !rawState.exists { app.swipeUp() }
         XCTAssertTrue(rawState.waitForExistence(timeout: 10))
         let state = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rawState.label.utf8)) as? [String: Any])
-        let apiURL = try XCTUnwrap(URL(string: try XCTUnwrap(state["apiUrl"] as? String)))
+        XCTAssertEqual(state["apiUrl"] as? String, "http://peartube.ipc", "The app must not open an HTTP server on the phone")
         app.navigationBars.buttons["Done"].firstMatch.tap()
         try tap("library.entry.\(movie)")
         XCTAssertTrue(element("player.surface").waitForExistence(timeout: 45))
@@ -249,45 +265,27 @@ final class ParityTests: XCTestCase {
         try tap("cast.receiver.\(receiver)")
         try tap("cast.remote", timeout: 30)
         try tap("remote.close")
-        let streamOpened = expectation(description: "The real loopback API SSE stream sends data")
-        let streamClosed = expectation(description: "Settings restart closes the real API SSE stream")
-        let eventTask = Task {
-            do {
-                let (bytes, response) = try await URLSession.shared.bytes(from: apiURL.appendingPathComponent("v1/events"))
-                if (response as? HTTPURLResponse)?.statusCode == 200 {
-                    var opened = false
-                    for try await line in bytes.lines {
-                        if !opened && (line.hasPrefix(":") || line.hasPrefix("data:")) { opened = true; streamOpened.fulfill() }
-                    }
-                }
-            } catch { /* Closing the old server can end the stream with a connection error. */ }
-            streamClosed.fulfill()
-        }
-        defer { eventTask.cancel() }
-        wait(for: [streamOpened], timeout: 15)
         if !element("library.settings").exists { try tap("nav.menu") }
         try tap("library.settings")
         try tap("settings.save")
-        XCTAssertTrue(element("library.entry.\(movie)").waitForExistence(timeout: 150), "Saving settings with an attached cast and API event subscriber must restart the node")
+        XCTAssertTrue(findRow("library.entry.\(movie)"), "Saving settings with an attached cast must restart the node")
         XCTAssertFalse(element("cast.remote").exists, "The old cast controller must not survive node replacement")
-        wait(for: [streamClosed], timeout: 20)
-        let restartProof = XCTAttachment(string: "{\"opened\":true,\"closed\":true}")
-        restartProof.name = "peartube-proof-api-sse-restart"; restartProof.lifetime = .keepAlways; add(restartProof)
         screenshot("settings-restart-after-cast")
     }
 }
 
 final class FirstRunTests: XCTestCase {
     private let app = XCUIApplication()
-    private var addSource: XCUIElement { app.buttons["library.addSource"] }
+    private var menu: XCUIElement { app.buttons["nav.menu"] }
     private var closeSettings: XCUIElement { app.buttons["settings.close"] }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
 
-    private func launch(bootstrap: String? = nil) {
-        app.launchArguments = ["-peartube-storage", "first-run-\(UUID().uuidString)"]
+    /// The app keeps outside the storage folder that the welcome screen is done, so each launch sets it.
+    private func launch(bootstrap: String? = nil, welcomeDone: Bool = true) {
+        app.launchArguments = ["-peartube-storage", "first-run-\(UUID().uuidString)", "-peartube.onboarding.completed", welcomeDone ? "YES" : "NO"]
         if let bootstrap { app.launchArguments += ["-peartube-bootstrap", bootstrap] }
         app.launch()
         requireApp()
@@ -298,10 +296,20 @@ final class FirstRunTests: XCTestCase {
                        "A system prompt is in front. No input was sent.")
     }
 
-    private func assertEmptyLibrary() {
+    /// Home shows trending titles or the empty library, depending on the network. Both have the menu.
+    private func assertHomeWithoutSheet() {
         XCTAssertFalse(closeSettings.waitForExistence(timeout: 2), "Settings opened without a tap")
-        XCTAssertTrue(addSource.waitForExistence(timeout: 10))
-        XCTAssertTrue(addSource.isHittable, "The empty library must not be behind a sheet")
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        XCTAssertTrue(menu.isHittable, "Home must not be behind a sheet")
+    }
+
+    private func openNetworkSettings() {
+        menu.tap()
+        let settings = app.buttons["library.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        XCTAssertTrue(closeSettings.waitForExistence(timeout: 10))
+        app.buttons["Network"].firstMatch.tap()
     }
 
     private func scrollTo(_ control: XCUIElement) {
@@ -338,23 +346,33 @@ final class FirstRunTests: XCTestCase {
         return peers
     }
 
-    func testFirstLaunchShowsEmptyLibraryNotSettings() throws {
+    func testFirstLaunchShowsWelcomeNotSettings() throws {
         // Bootstrap was enough to suppress the first-run sheet on older versions.
         // Check this launch, including the worker's status, without any network argument.
+        launch(welcomeDone: false)
+        XCTAssertTrue(app.buttons["welcome.startNew"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["welcome.startNew"].isHittable, "The welcome screen must not be behind a sheet")
+        XCTAssertTrue(app.buttons["welcome.linkExisting"].isHittable)
+        XCTAssertFalse(closeSettings.exists, "Settings opened without a tap")
+
         launch()
-        assertEmptyLibrary()
+        assertHomeWithoutSheet()
         _ = try checkNode(minimumPeers: 0)
     }
 
     func testBlankSaveKeepsNetworkSettingAfterRelaunch() throws {
         launch()
-        // Test Save independently of which screen opened first.
-        if !closeSettings.exists { addSource.tap() }
-        let lan = app.switches["settings.lan"]
+        assertHomeWithoutSheet()
+        openNetworkSettings()
+        // A tile, not a switch. Its label has the state: "LAN mDNS, ON, 0 local peers".
+        let lan = app.buttons["settings.lan"]
+        func lanState() throws -> String {
+            try XCTUnwrap(lan.label.components(separatedBy: ", ").first { $0 == "ON" || $0 == "OFF" }, lan.label)
+        }
         scrollTo(lan)
-        let before = try XCTUnwrap(lan.value as? String)
-        lan.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        let changed = try XCTUnwrap(lan.value as? String)
+        let before = try lanState()
+        lan.tap()
+        let changed = try lanState()
         XCTAssertNotEqual(before, changed)
 
         let save = app.buttons["settings.save"]
@@ -362,15 +380,15 @@ final class FirstRunTests: XCTestCase {
         XCTAssertTrue(save.isEnabled)
         save.tap()
         XCTAssertTrue(closeSettings.waitForNonExistence(timeout: 10), "Save rejected empty channel fields")
-        assertEmptyLibrary()
+        assertHomeWithoutSheet()
 
         app.terminate()
         app.launch()
         requireApp()
-        assertEmptyLibrary()
-        addSource.tap()
+        assertHomeWithoutSheet()
+        openNetworkSettings()
         scrollTo(lan)
-        XCTAssertEqual(lan.value as? String, changed)
+        XCTAssertEqual(try lanState(), changed)
     }
 
     @MainActor private func waitForFixture(title: String, bootstrap: String) async throws {
@@ -423,7 +441,7 @@ final class FirstRunTests: XCTestCase {
         XCTAssertFalse(bootstrap.isEmpty)
         try await waitForFixture(title: title, bootstrap: bootstrap)
         launch(bootstrap: bootstrap)
-        assertEmptyLibrary()
+        assertHomeWithoutSheet()
         requireApp(); app.buttons["nav.search"].tap()
         let search = app.textFields["search.field"]
         requireApp(); search.tap(); search.typeText(title + "\n")

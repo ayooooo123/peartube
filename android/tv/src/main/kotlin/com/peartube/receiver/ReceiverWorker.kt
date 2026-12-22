@@ -515,8 +515,10 @@ class ReceiverWorkletSession(
         return List(list.length()) { Entry.from(list.getJSONObject(it)) }
     }
 
-    suspend fun searchGlobal(query: String): List<GlobalHit> {
-        val list = call("searchGlobal", JSONObject().put("query", query)) as? JSONArray ?: return emptyList()
+    // `cached`: only the rows the engine already holds for this search; no relay is asked.
+    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> {
+        val params = JSONObject().put("query", query).put("id", id.ifBlank { JSONObject.NULL }).put("cached", cached)
+        val list = call("searchGlobal", params) as? JSONArray ?: return emptyList()
         return List(list.length()) { GlobalHit.from(list.getJSONObject(it)) }
     }
 
@@ -910,7 +912,8 @@ class ReceiverWorker(private val appContext: Context) {
 
     suspend fun search(id: String? = null): List<Entry> = session.search(id)
 
-    suspend fun searchGlobal(query: String): List<GlobalHit> = session.searchGlobal(query)
+    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> =
+        session.searchGlobal(query, id, cached)
 
     suspend fun openUri(uri: String): OpenUriResult = session.openUri(uri)
 

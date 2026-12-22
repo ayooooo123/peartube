@@ -35,8 +35,11 @@ No paid Apple Developer membership, JIT entitlement, raw multicast entitlement, 
 - **E2E commands:**
   ```sh
   node ios/e2e.mjs --simulator <simulator-UDID> [--lan]
+  node ios/e2e.mjs --simulator <simulator-UDID> --apple-tv <Apple-TV-simulator-UDID>
   node ios/e2e.mjs --device <iPhone-UDID> --team <Personal-Team-ID> --lan
   ```
+  `--apple-tv` runs only the test that casts music to the tvOS app: it builds and starts that app, checks that the TV plays, and shuts both simulators down. The other runs leave this test out and say so.
+
   For account-free first-run tests against a remote fixture host: on that host, supply a small film that runs for at least 15 seconds (playback must progress for at least two seconds) and run `node ios/first-run-network.mjs film.mp4 --serve <host-IPv4>`. Keep its input open (end of input stops the fixture relay). Copy its one line of JSON to `ios/build/private-e2e/fixture.json`, run `node ios/project.mjs` again after copying the fixture (the project includes it only if it exists at generation time), then run under `/usr/bin/lockf /tmp/mac-heavy.lock`:
   ```sh
   /usr/bin/lockf /tmp/mac-heavy.lock xcodebuild -project ios/PearTube.xcodeproj \

@@ -12,6 +12,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createLan, lanAddress } from '../src/lan.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { APPLE_TV_TEST, castToAppleTv } from './apple-tv-cast.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 process.chdir(root)
@@ -19,13 +20,18 @@ const args = process.argv.slice(2)
 const simulator = args.includes('--simulator') ? args[args.indexOf('--simulator') + 1] : null
 const device = args.includes('--device') ? args[args.indexOf('--device') + 1] : null
 const team = args.includes('--team') ? args[args.indexOf('--team') + 1] : null
-if (Boolean(simulator) === Boolean(device) || (device && !team)) throw new Error('Usage: node ios/e2e.mjs (--simulator <UDID> | --device <UDID> --team <Personal-Team-ID>) [--lan]')
+const appleTv = args.includes('--apple-tv') ? args[args.indexOf('--apple-tv') + 1] : null
+if (Boolean(simulator) === Boolean(device) || (device && !team) || (args.includes('--apple-tv') && !(simulator && appleTv))) throw new Error('Usage: node ios/e2e.mjs (--simulator <UDID> [--apple-tv <Apple-TV-UDID>] | --device <UDID> --team <Personal-Team-ID>) [--lan]')
 const lan = args.includes('--lan')
 const host = lanAddress(networkInterfaces())
 if (!host) throw new Error('iOS E2E needs a Wi-Fi or Ethernet IPv4 reachable from the simulator or iPhone')
 const output = join(root, 'ios/build/e2e')
 mkdirSync(output, { recursive: true })
 const runDir = mkdtempSync(join(output, 'run-'))
+if (appleTv) {
+  await castToAppleTv({ root, iphone: simulator, tv: appleTv, runDir })
+  process.exit()
+}
 const privateDir = mkdtempSync(join(tmpdir(), 'peartube-ios-e2e-'))
 const run = (program, argv, options = {}) => execFileSync(program, argv, { cwd: root, stdio: 'inherit', ...options })
 let testnet
@@ -89,8 +95,8 @@ try {
   run('node', ['ios/project.mjs'], { env: { ...process.env, PEARTUBE_E2E_FIXTURE: fixturePath } })
   const xcresult = join(privateDir, 'Parity.xcresult')
   const command = ['-project', 'ios/PearTube.xcodeproj', '-scheme', 'PearTube', '-destination', device ? `platform=iOS,id=${device}` : `platform=iOS Simulator,id=${simulator}`, '-derivedDataPath', device ? 'ios/build/physical-e2e' : 'ios/build/simulator', '-resultBundlePath', xcresult, '-parallel-testing-enabled', 'NO', '-test-timeouts-enabled', 'YES', '-default-test-execution-time-allowance', '300', '-maximum-test-execution-time-allowance', '600']
-  // It needs the tvOS app in an Apple TV simulator, which this script does not start.
-  command.push('-skip-testing:PearTubeUITests/MusicHubAndCraftUITests/testCastMusicFromIosToAppleTvSimulator')
+  // It needs the tvOS app in an Apple TV simulator, which only `--apple-tv` starts.
+  command.push(`-skip-testing:${APPLE_TV_TEST}`)
   if (device) command.push('-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration', `DEVELOPMENT_TEAM=${team}`)
   command.push('test')
   result.command = ['xcodebuild', ...command]
@@ -202,3 +208,4 @@ try {
   }
 }
 console.log(JSON.stringify(result, null, 2))
+console.log(`NOT RUN: ${APPLE_TV_TEST}. Run it with: node ios/e2e.mjs --simulator <UDID> --apple-tv <Apple-TV-UDID>`)

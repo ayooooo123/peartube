@@ -1424,6 +1424,12 @@ impl PearTube {
                             })),
                     ),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("With a URL set, this device also connects directly to that relay when both are at home."),
+            )
     }
 
     fn render_ranking_section(&self, ext: &ExternalSettingsState, cx: &mut Context<Self>) -> Div {

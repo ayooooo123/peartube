@@ -179,7 +179,9 @@ fun TvPlayer.MiniPlayer(
                     .coerceAtMost(maxWidth * 0.44f).coerceAtMost(maxHeight * 0.84f)
                 val showLabels = with(LocalDensity.current) { width >= 78.dp + 120.sp.toDp() }
                 Box(
-                    Modifier.fillMaxSize().padding(horizontal = maxWidth * 0.05f, vertical = maxHeight * 0.05f)
+                    // An upper corner starts below the top bar, so it never covers the way back to the video.
+                    Modifier.fillMaxSize().padding(horizontal = maxWidth * 0.05f)
+                        .padding(top = (maxHeight * 0.16f).coerceAtLeast(72.dp), bottom = maxHeight * 0.05f)
                         .onGloballyPositioned { safe = it.boundsInWindow() },
                 ) {
                     if (corner != null) Column(

@@ -96,10 +96,13 @@ final class LanTvCastTests: XCTestCase {
     }
 
     func testARefusalOfTheTvIsShown() async throws {
-        tv.reports(["loadState": "failed", "loadError": "Only a paired phone can play this title"])
+        tv.reports(["loadState": "failed", "loadError": "The TV couldn’t open this title"])
         model.chooseCast(try entry(film))
         await model.castToLanTv(tv.device)
-        XCTAssertEqual(model.error, "Living Room can’t play this. Only a paired phone can play this title.")
+        XCTAssertEqual(
+            model.error,
+            "Living Room can’t play this. The TV couldn’t open this title. Pair the TV to play titles that this list can’t."
+        )
         XCTAssertNil(model.notice)
         XCTAssertNotNil(model.pendingCast)
     }
@@ -152,7 +155,7 @@ final class LanTvCastTests: XCTestCase {
         model.lanTvStartTimeout = 2
         model.chooseCast(try entry(film))
         await model.castToLanTv(tv.device)
-        XCTAssertEqual(model.error, "Living Room did not start playing in time.")
+        XCTAssertEqual(model.error, "Living Room did not start playing in time. Pair the TV to play titles that this list can’t.")
         XCTAssertEqual(tv.commands.map { $0["action"] as? String }, ["stop"])
         XCTAssertNotNil(model.pendingCast)
     }
@@ -185,6 +188,20 @@ final class LanTvCastTests: XCTestCase {
         XCTAssertGreaterThan(items.count - index, 50, "The next tracks come first")
     }
 
+    func testAQueueWithNamesOfManyBytesFitsInOneRequest() async throws {
+        func title(_ i: Int) -> LanTvTitle {
+            let name = "🎹🌙第\(i)番" + String(repeating: "夜想曲の調べ", count: 20)
+            return LanTvTitle(title: name, watchLink: link(song), album: name, entryKey: "\(i)", mediaKind: "music")
+        }
+        let tracks = (0..<400).map(title)
+        try await model.lanTvCast.load(device: tv.device, title: tracks[200], loadId: "one", queue: tracks, queueIndex: 200)
+        let queue = try XCTUnwrap(tv.loads.first?["queue"] as? [[String: Any]])
+        XCTAssertGreaterThan(queue.count, 10)
+        XCTAssertEqual(queue[try XCTUnwrap(tv.loads.first?["queueIndex"] as? Int)]["entryKey"] as? String, "200")
+        // What the TV reads of one request, headers included (TvRemoteServer on Android TV, TvCastReceiver on Apple TV).
+        XCTAssertLessThanOrEqual(tv.requestBytes, 65_536)
+    }
+
     // MARK: Helpers
 
     private func link(_ id: String) -> String {
@@ -211,6 +228,9 @@ final class LanTv: @unchecked Sendable {
     private var player: [String: Any] = [:]
     private var moving = false
     private var position = 60_000
+    private var largestRequest = 0
+    /// The size of the largest request, headers included.
+    var requestBytes: Int { queue.sync { largestRequest } }
     var capabilities = ["watchLink"]
     var platform = "androidtv"
     var namesLoads = true
@@ -244,6 +264,7 @@ final class LanTv: @unchecked Sendable {
             let all = before + (data ?? Data())
             guard let self, error == nil, let head = all.range(of: Data("\r\n\r\n".utf8)) else { return }
             let request = String(decoding: all[..<head.lowerBound], as: UTF8.self)
+            self.largestRequest = max(self.largestRequest, all.count)
             if request.hasPrefix("POST") {
                 guard let body = try? JSONSerialization.jsonObject(with: Data(all[head.upperBound...])) as? [String: Any] else {
                     return self.receive(connection, all)

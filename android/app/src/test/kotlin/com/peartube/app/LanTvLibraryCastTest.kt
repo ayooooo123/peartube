@@ -31,12 +31,16 @@ import kotlin.concurrent.thread
 
 private const val BLOBS = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 private const val LINK = "peartube://watch/$BLOBS:0:16:0:1000000?id=clip%3Aone&title=Harbour%20Light"
+/** What the TV reads of one request, headers included (TvRemoteServer; its own test holds it to this number). */
+private const val TV_REQUEST_BYTES = 65_536
 
 /** A TV on this network: records each load and command, and reports the player state that the test sets. */
 private class FakeTv(private val capabilities: List<String>, private val namesLoads: Boolean = true) : AutoCloseable {
     val loads = CopyOnWriteArrayList<JSONObject>()
     val commands = CopyOnWriteArrayList<JSONObject>()
     @Volatile var player: (JSONObject) -> Unit = { it.put("loadState", "opening") }
+    /** The size of the largest request, headers included. */
+    @Volatile var requestBytes = 0
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
 
     init {
@@ -59,15 +63,14 @@ private class FakeTv(private val capabilities: List<String>, private val namesLo
     }
 
     private fun answer(socket: Socket) {
-        val input = socket.getInputStream().bufferedReader()
-        val path = input.readLine().split(' ')[1]
-        var length = 0
-        while (true) {
-            val line = input.readLine()
-            if (line.isEmpty()) break
-            if (line.startsWith("Content-Length:", ignoreCase = true)) length = line.substringAfter(':').trim().toInt()
-        }
-        val body = CharArray(length).also { var n = 0; while (n < length) n += input.read(it, n, length - n) }.concatToString()
+        val input = socket.getInputStream().buffered()
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+        val lines = head.lines()
+        val path = lines.first().split(' ')[1]
+        val length = lines.firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }?.substringAfter(':')?.trim()?.toInt() ?: 0
+        val body = input.readNBytes(length).decodeToString()
+        requestBytes = maxOf(requestBytes, head.length + length)
         if (path == "/cast/load") loads += JSONObject(body)
         if (path == "/cast/command") commands += JSONObject(body)
         val state = JSONObject().put("status", "idle").put("capabilities", JSONArray(capabilities))
@@ -173,12 +176,15 @@ class LanTvLibraryCastTest {
 
     @Test
     fun aRefusalOfTheTvIsShownAndThePhoneKeepsItsPlayer() = FakeTv(listOf("watchLink")).use { tv ->
-        tv.player = { it.put("loadState", "failed").put("loadError", "Only a paired phone can play this title") }
+        tv.player = { it.put("loadState", "failed").put("loadError", "The TV couldn’t open this title") }
         choose(film)
         model.castToLanTv(tv.device("androidtv"))
         pump { model.chromecastError.value != null || model.notice.value != null }
 
-        assertEquals("Living Room can’t play this. Only a paired phone can play this title.", model.chromecastError.value)
+        assertEquals(
+            "Living Room can’t play this. The TV couldn’t open this title. Pair the TV to play titles that this list can’t.",
+            model.chromecastError.value,
+        )
         assertNotNull(model.activeVideo.value)
         assertNotNull("the choice of another TV stays open", model.pendingCast.value)
     }
@@ -190,7 +196,10 @@ class LanTvLibraryCastTest {
         pump(rounds = 1_200) { model.chromecastError.value != null || model.notice.value != null }
         pump { tv.commands.isNotEmpty() }
 
-        assertEquals("Living Room did not start playing in time.", model.chromecastError.value)
+        assertEquals(
+            "Living Room did not start playing in time. Pair the TV to play titles that this list can’t.",
+            model.chromecastError.value,
+        )
         assertEquals(listOf("stop"), tv.commands.map { it.optString("action") })
         assertNotNull(model.activeVideo.value)
     }
@@ -236,17 +245,7 @@ class LanTvLibraryCastTest {
 
     @Test
     fun aLongQueueGoesWithItsTrackInOneRequest() = FakeTv(listOf("watchLink")).use { tv ->
-        val tracks = (0 until 400).map { i ->
-            val entry = film.copy(key = "song-$i", id = "track:$i", title = "Song $i")
-            TrackItem(entry = entry, title = "Song $i", artist = "Band", album = "Album", albumKey = "album", hue = 0, seed = 1L, trackNo = "$i")
-        }
-        @Suppress("UNCHECKED_CAST")
-        val music = privateField(model.music, "_state") as MutableStateFlow<MusicState>
-        music.value = MusicState(queue = tracks, order = tracks.indices.toList(), index = 200)
-        model.openCastSheetForMusic()
-        model.castToLanTv(tv.device("androidtv"))
-        pump { tv.loads.isNotEmpty() || model.chromecastError.value != null }
-
+        castQueue(tv, 400) { "Song $it" }
         assertEquals(model.chromecastError.value, 1, tv.loads.size)
         val load = tv.loads.single()
         assertEquals("song-200", load.optString("entryKey"))
@@ -255,7 +254,32 @@ class LanTvLibraryCastTest {
         assertEquals("song-200", queue.optJSONObject(index)?.optString("entryKey"))
         assertTrue("${queue.length()} tracks", queue.length() <= 100)
         assertTrue("the next tracks come first", queue.length() - index > 50)
-        assertTrue("the TV reads up to 64 KiB", load.toString().length < 60_000)
+        assertTrue("the TV reads up to 64 KiB", tv.requestBytes <= TV_REQUEST_BYTES)
+    }
+
+    @Test
+    fun aQueueWithNamesOfManyBytesFitsInOneRequest() = FakeTv(listOf("watchLink")).use { tv ->
+        castQueue(tv, 400) { "🎹🌙第${it}番" + "夜想曲の調べ".repeat(20) }
+        assertEquals(model.chromecastError.value, 1, tv.loads.size)
+        val load = tv.loads.single()
+        val queue = load.optJSONArray("queue") ?: JSONArray()
+        assertTrue("${queue.length()} tracks", queue.length() > 10)
+        assertEquals("song-200", queue.optJSONObject(load.optInt("queueIndex", -1))?.optString("entryKey"))
+        assertTrue("${tv.requestBytes} bytes", tv.requestBytes <= TV_REQUEST_BYTES)
+    }
+
+    /** Casts the track at 200 of a queue of [count] tracks, named by [name]. */
+    private fun castQueue(tv: FakeTv, count: Int, name: (Int) -> String) {
+        val tracks = (0 until count).map { i ->
+            val entry = film.copy(key = "song-$i", id = "track:$i", title = name(i))
+            TrackItem(entry = entry, title = name(i), artist = "Band", album = name(i), albumKey = "album", hue = 0, seed = 1L, trackNo = "$i")
+        }
+        @Suppress("UNCHECKED_CAST")
+        val music = privateField(model.music, "_state") as MutableStateFlow<MusicState>
+        music.value = MusicState(queue = tracks, order = tracks.indices.toList(), index = 200)
+        model.openCastSheetForMusic()
+        model.castToLanTv(tv.device("androidtv"))
+        pump { tv.loads.isNotEmpty() || model.chromecastError.value != null }
     }
 
     private fun pump(rounds: Int = 300, until: () -> Boolean) {

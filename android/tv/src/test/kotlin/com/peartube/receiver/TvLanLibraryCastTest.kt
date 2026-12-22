@@ -38,6 +38,7 @@ private fun link(blobs: String) = "peartube://watch/$blobs:0:16:0:1000000?id=cli
 /** A TV node: `openUri` answers with the opened file, `search` with this TV's own library. */
 private class NodeEngine : EngineTransport {
     val opened = CopyOnWriteArrayList<String>()
+    val calls = CopyOnWriteArrayList<String>()
     @Volatile var library = JSONArray()
     @Volatile var openError: String? = null
     @Volatile var holdOpen = false
@@ -46,6 +47,7 @@ private class NodeEngine : EngineTransport {
     override suspend fun send(line: ByteArray) {
         val req = JSONObject(String(line, Charsets.UTF_8))
         val reply = JSONObject().put("id", req.getInt("id"))
+        calls += req.getString("method")
         when (req.getString("method")) {
             "openUri" -> {
                 val uri = req.getJSONObject("params").getString("uri")
@@ -164,17 +166,49 @@ class TvLanLibraryCastTest {
         assertNull(model.activePlayback.value)
     }
 
+    /** All that the phone can tell of one load of FILM: each state it reads, and the lookups that take the TV's time. */
+    private fun traces(flag: String?, openError: String?): Pair<List<String>, List<String>> {
+        engine.library = JSONArray().put(entry("channel:$SONG/clip:one", if (flag == null) SONG else FILM).put(flag ?: "private", true))
+        engine.openError = openError
+        engine.opened.clear()
+        engine.calls.clear()
+        model.clearActivePlayback()
+        val (status, reply) = load(film())
+        assertEquals(200, status)
+        val states = mutableListOf(reply.getJSONObject("state").toString())
+        pump { engine.opened.isNotEmpty() || state().optString("loadState") == "failed" }
+        settle()
+        states += state().toString()
+        return states to engine.calls.filter { it == "search" || it == "openUri" }
+    }
+
     @Test
-    fun aPrivateTitleOfThisTvStaysClosed() {
-        for (flag in listOf("private", "locked")) {
-            engine.library = JSONArray().put(entry("channel:$SONG/clip:one", FILM).put(flag, true))
-            load(film())
-            pump { state().optString("loadState") == "failed" }
-            assertEquals(flag, "failed", state().optString("loadState"))
-            assertTrue(state().optString("loadError").contains("paired"))
-            assertEquals(emptyList<String>(), engine.opened.toList())
-            assertNull(model.activePlayback.value)
+    fun aPrivateTitleOfThisTvReadsLikeOneThatTheTvDoesNotKnow() {
+        for (openError in listOf(null, "no peers")) {
+            val unknown = traces(flag = null, openError)
+            assertEquals(listOf(link(FILM)), engine.opened.toList())
+            assertTrue("an unknown title gets an answer", unknown.first.last().contains("\"loadId\":\"load-1\""))
+            for (flag in listOf("private", "locked")) {
+                val hidden = traces(flag, openError)
+                assertEquals("$flag, error $openError", unknown, hidden)
+                assertTrue("the $flag file stays closed", engine.opened.none { FILM in it })
+                assertTrue("the player has another file", FILM !in model.activePlayback.value?.castSource?.key.orEmpty())
+            }
         }
+    }
+
+    @Test
+    fun aRequestOf64KiBWithNamesOfManyBytesIsReadWhole() {
+        val songs = JSONArray()
+        while (requestBytes(track(FILM).put("queue", songs)) < 64_000) songs.put(track(SONG).put("title", "夜想曲 🎹 ".repeat(50)))
+        val body = track(FILM).put("loadId", "load-1").put("queue", songs).put("queueIndex", 0)
+        // The rest of the limit goes to the album name, one byte for each letter.
+        body.put("album", "")
+        body.put("album", "a".repeat(65_536 - requestBytes(body)))
+        assertEquals(65_536, requestBytes(body))
+        assertEquals(200, load(body).first)
+        body.put("album", body.getString("album") + "a")
+        assertEquals(400, load(body).first)
     }
 
     @Test
@@ -248,12 +282,18 @@ class TvLanLibraryCastTest {
         assertTrue("the TV answers $action", done.isDone)
     }
 
+    private fun request(method: String, path: String, body: JSONObject?): ByteArray {
+        val bytes = body?.toString()?.toByteArray() ?: ByteArray(0)
+        return "$method $path HTTP/1.1\r\nHost: tv\r\nContent-Length: ${bytes.size}\r\n\r\n".toByteArray() + bytes
+    }
+
+    private fun requestBytes(body: JSONObject) = request("POST", "/cast/load", body).size
+
     private fun http(method: String, path: String, body: JSONObject?): Pair<Int, JSONObject> =
         Socket(InetAddress.getByName("127.0.0.1"), server.listeningPort).use { socket ->
             socket.soTimeout = 10_000
-            val bytes = body?.toString()?.toByteArray() ?: ByteArray(0)
             socket.getOutputStream().apply {
-                write("$method $path HTTP/1.1\r\nHost: tv\r\nContent-Length: ${bytes.size}\r\n\r\n".toByteArray() + bytes)
+                write(request(method, path, body))
                 flush()
             }
             val reply = socket.getInputStream().readBytes().decodeToString()

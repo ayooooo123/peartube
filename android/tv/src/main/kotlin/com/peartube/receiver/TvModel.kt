@@ -2,10 +2,12 @@ package com.peartube.receiver
 
 import android.content.Context
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
 import com.peartube.app.AccountState
@@ -95,6 +97,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -106,6 +109,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -2195,6 +2199,7 @@ class TvModel(
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
         private const val CHAPTER_FURTHEST_MAX = 500
+        private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2709,6 +2714,8 @@ class TvModel(
     @Volatile var remoteVideoController: TvRemoteVideoController? = null
     @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
     @Volatile private var remoteServer: TvRemoteServer? = null
+    @Volatile private var lanLoad: TvLanLoad? = null
+    private var lanOpenJob: Job? = null
 
     init {
         TvImageCache.init(appContext)
@@ -5485,13 +5492,14 @@ class TvModel(
         }
     }
 
-    fun launchCastPlayback(cmd: TvCommand) {
+    /** [fromLan]: a phone that is not paired sent it, so nothing of this TV's own library may fill in its details. */
+    fun launchCastPlayback(cmd: TvCommand, fromLan: Boolean = false) {
         val url = cmd.streamUrl ?: cmd.httpStreamUrl
         if (url.isNullOrBlank()) {
             _errorBanner.value = "Cast load arrived without a playable stream URL"
             return
         }
-        val matchedEntry = _entries.value.firstOrNull {
+        val matchedEntry = if (fromLan) null else _entries.value.firstOrNull {
             (cmd.entryKey.isNotBlank() && it.key == cmd.entryKey) ||
                 (cmd.entryId.isNotBlank() && it.id == cmd.entryId)
         }
@@ -6458,6 +6466,7 @@ class TvModel(
                 val errMsg = "Could not play ${meta.title}"
                 _errorBanner.value = errMsg
                 _musicState.value = TvMusicPlayerState(error = errMsg)
+                lanLoadFailed(cmd.seq, errMsg)
                 // The cast ends here: tell the receiver, so it stops reading for this load. A newer load may have
                 // taken the music player while this one opened; this reports and frees only its own load.
                 if (castLoads.musicSeq == cmd.seq) {
@@ -6530,8 +6539,10 @@ class TvModel(
                             }
                             // A newer track may have taken the music player during the report; leave it playing.
                             if (musicHandle != opened || castLoads.musicSeq != cmd.seq) break
+                            val next = lanLoad?.takeIf { it.seq == cmd.seq }?.request?.neighbour(1)
                             castLoads.finish(cmd.seq)
                             stopMusic(reportCastIdle = false)
+                            if (next != null) openLanLoad(newLanLoad(next))
                             break
                         }
                         val prev = _musicState.value
@@ -6689,6 +6700,7 @@ class TvModel(
             audioTrack = snap.audio,
             subtitleTrack = snap.subtitle,
             error = snap.error,
+            castSeq = playback.castCommandSeq,
         )
     }
 
@@ -6702,25 +6714,121 @@ class TvModel(
         val curVol = audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, maxVol) ?: maxVol
         val muted = audioMgr?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curVol == 0
         val nav = _navState.value
-        return TvRemoteHttpCodec.buildStateJson(
-            video = remoteVideoSnapshot,
-            music = _musicState.value,
+        // The load is read before the players: one that ends in between reads "ended" at the next poll, never too early.
+        val load = lanLoad
+        val video = remoteVideoSnapshot
+        val music = _musicState.value
+        val state = TvRemoteHttpCodec.buildStateJson(
+            video = video,
+            music = music,
             currentTab = nav.activeTab,
             canGoBack = nav.backStack.size > 1 || nav.overlay != TvOverlay.None,
             volume = curVol.toFloat() / maxVol.toFloat(),
             muted = muted,
         )
+        if (load == null) return state
+        return TvRemoteHttpCodec.putLanLoad(
+            state,
+            load,
+            playing = if (video != null) video.castSeq else music.castCommandSeq.takeIf { music.isCastActive },
+            held = _activePlayback.value?.castCommandSeq == load.seq || castLoads.musicSeq == load.seq,
+        )
     }
 
+    /** A load from a phone on this network. The state read that answers it already names it. */
     fun handleRemoteLoad(req: TvRemoteLoadRequest) {
+        val load = newLanLoad(req)
         mainHandler.post {
-            val synthetic = TvCommand(
-                seq = System.currentTimeMillis(),
+            if (lanLoad?.seq != load.seq) return@post
+            worker.wakeForCast()
+            openLanLoad(load)
+        }
+    }
+
+    @Synchronized
+    private fun newLanLoad(req: TvRemoteLoadRequest): TvLanLoad {
+        val seq = maxOf(System.currentTimeMillis(), (lanLoad?.seq ?: 0L) + 1)
+        return TvLanLoad(req, seq).also { lanLoad = it }
+    }
+
+    @Synchronized
+    private fun setLanPhase(seq: Long, phase: TvLanPhase, error: String = "") {
+        lanLoad = lanLoad?.takeIf { it.seq == seq }?.copy(phase = phase, error = error) ?: return
+    }
+
+    /**
+     * The cast load [seq] did not start. The phone that sent it reads one and the same text for every reason; the
+     * reason itself stays in the log of this TV.
+     */
+    fun lanLoadFailed(seq: Long?, reason: String) {
+        if (seq == null || lanLoad?.seq != seq) return
+        Log.w("PearTubeTV", "LAN load failed: $reason")
+        setLanPhase(seq, TvLanPhase.Failed, LAN_LOAD_FAILED)
+    }
+
+    private fun openLanLoad(load: TvLanLoad) {
+        lanOpenJob?.cancel()
+        lanOpenJob = null
+        val req = load.request
+        if (req.watchLink.isEmpty()) {
+            playLanLoad(load, req.streamUrl, "lan", source = null)
+            return
+        }
+        _notice.value = "Opening ${req.title}…"
+        lanOpenJob = scope.launch {
+            val opened = try {
+                Result.success(openLanTitle(req.watchLink))
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            lanOpenJob = null
+            opened.fold(
+                onSuccess = { entry ->
+                    playLanLoad(
+                        load,
+                        entry.streamUrl.ifBlank { "http://peartube.ipc/v1/blob?key=${Uri.encode(entry.key)}" },
+                        if (_settings.value.privateRouting) "private-p2p" else "p2p",
+                        TvDirectSource(entry.key, entry.size),
+                    )
+                },
+                onFailure = { err ->
+                    _errorBanner.value = "Can’t play ${req.title}. $LAN_LOAD_FAILED."
+                    lanLoadFailed(load.seq, err.message.orEmpty())
+                },
+            )
+        }
+    }
+
+    /**
+     * Opens a watch link from a phone that is not paired. The node reads the file by its link alone: it follows no
+     * channel and keeps no key.
+     *
+     * A private title of this TV's library stays closed, even though this node could decrypt it: only the people of
+     * that account may start it. The sender must not learn that the TV holds it, so the TV opens a file that nobody
+     * has in its place. From there on the load is that of an unknown title, with its steps, its time and its answer.
+     */
+    private suspend fun openLanTitle(link: String): Entry = withTimeout(20_000L) {
+        val blobs = TvRemoteHttpCodec.watchLinkBlobs(link)
+        val library = if (library.state.value.loaded) _entries.value else worker.search()
+        val hidden = library.any { (it.isPrivate || it.locked) && TvRemoteHttpCodec.watchLinkBlobs(it.magnetUrl) == blobs }
+        worker.openUri(if (hidden) TvRemoteHttpCodec.unknownWatchLink(link) else link).entry
+            ?: throw IllegalStateException("The link names no title")
+    }
+
+    private fun playLanLoad(load: TvLanLoad, url: String, mode: String, source: TvDirectSource?) {
+        val req = load.request
+        launchCastPlayback(
+            TvCommand(
+                seq = load.seq,
                 action = "load",
                 title = req.title,
-                mode = "lan",
-                streamUrl = req.streamUrl,
-                httpStreamUrl = req.streamUrl,
+                mode = mode,
+                streamUrl = url,
+                httpStreamUrl = url,
                 startPositionMs = req.startPositionMs,
                 entryKey = req.entryKey,
                 entryId = req.entryId,
@@ -6728,9 +6836,25 @@ class TvModel(
                 album = req.album,
                 artUrl = req.artUrl,
                 mediaKind = req.mediaKind,
-            )
-            launchCastPlayback(synthetic)
-        }
+                castSource = source,
+            ),
+            fromLan = true,
+        )
+        // After a player holds the load, so no state read sees it handed over and held by none, which means ended.
+        setLanPhase(load.seq, TvLanPhase.Handed)
+    }
+
+    /** Whether the queue that a phone on this network sent decides the next track. */
+    private fun lanQueueLeads(load: TvLanLoad): Boolean = load.request.queue.isNotEmpty() && when (load.phase) {
+        TvLanPhase.Handed -> castLoads.musicSeq == load.seq
+        TvLanPhase.Opening, TvLanPhase.Failed -> true
+        TvLanPhase.Ended -> false
+    }
+
+    /** Plays the track [delta] places from the LAN load's track in its queue. */
+    private fun stepLanQueue(delta: Int) {
+        val load = lanLoad?.takeIf(::lanQueueLeads) ?: return
+        openLanLoad(newLanLoad(load.request.neighbour(delta) ?: return))
     }
 
     fun handleRemoteCommand(cmd: TvRemoteCommand) {
@@ -6856,6 +6980,7 @@ class TvModel(
                 }
             }
             "stop" -> {
+                stopOpeningLanLoad()
                 if (hasVideo) {
                     videoCtrl?.stop()
                 } else if (activeVideoSessionId != null) {
@@ -6864,12 +6989,8 @@ class TvModel(
                     stopMusic(reportCastIdle = true)
                 }
             }
-            "nextTrack" -> {
-                if (hasMusic) nextMusicTrack()
-            }
-            "prevTrack" -> {
-                if (hasMusic) prevMusicTrack()
-            }
+            "nextTrack" -> nextMusicTrack()
+            "prevTrack" -> prevMusicTrack()
             "expandMusic" -> {
                 if (hasMusic) expandMusicPlayer()
             }
@@ -7027,7 +7148,7 @@ class TvModel(
 
     fun nextMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(1)
         val next = (st.index + 1).coerceAtMost(st.queue.lastIndex)
         if (next != st.index) {
             openMusicTrackAt(
@@ -7044,7 +7165,7 @@ class TvModel(
 
     fun prevMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(-1)
         val prev = (st.index - 1).coerceAtLeast(0)
         if (prev != st.index) {
             openMusicTrackAt(
@@ -7083,8 +7204,17 @@ class TvModel(
         }
     }
 
+    private fun stopOpeningLanLoad() {
+        val job = lanOpenJob ?: return
+        job.cancel()
+        lanOpenJob = null
+        lanLoad?.takeIf { it.phase == TvLanPhase.Opening }?.let { setLanPhase(it.seq, TvLanPhase.Ended) }
+    }
+
     // [castSeq]: the cast load that the music player opens next, which takes the stopped one's place in one step.
     private fun stopMusicInternal(reportCastIdle: Boolean = false, castSeq: Long? = null) {
+        // Every playback starts here, so a newer one also ends a LAN load that still opens.
+        stopOpeningLanLoad()
         musicOpenJob?.cancel()
         musicOpenJob = null
         musicPollJob?.cancel()

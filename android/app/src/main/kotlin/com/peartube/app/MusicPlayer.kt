@@ -1186,6 +1186,16 @@ class MusicPlayerController(
         }
     }
 
+    /** Moves to the track at [orderIndex] and [ms] in it without playing: the next play starts there. */
+    fun placeAt(orderIndex: Int, ms: Long) {
+        val step = MusicQueue.jumpTo(_state.value, orderIndex)
+        if (step.openTrack == null) return
+        closeHandle()
+        val placed = step.state.copy(positionMs = ms.coerceAtLeast(0L), playing = false, buffering = false)
+        _state.value = placed
+        persist(placed)
+    }
+
     fun seekTo(ms: Long) {
         val cur = _state.value
         val dur = cur.durationMs

@@ -371,7 +371,8 @@ fun ListenScreen(
     onOpenForYou: () -> Unit = {},
 ) {
     val chosenTab by model.listenTab.collectAsState()
-    val tab = if (chosenTab in tabs) chosenTab else tabs.first()
+    // The view used last; Albums until the user picks one, because Shuffle all is there.
+    val tab = if (chosenTab in tabs) chosenTab else ListenTab.Albums
     val savedOnly by model.listenSavedOnly.collectAsState()
     val trackFilter by model.listenTrackFilter.collectAsState()
     val trackSort by model.listenTrackSort.collectAsState()

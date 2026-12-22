@@ -2,9 +2,9 @@
 
 One port serves the UI at `/`, the `/v1` API, video at `/v1/blob`, the Stremio addon and the M3U playlist; the node's blob server stays on loopback behind `/v1/blob`.
 
-- **With `PEARTUBE_API_TOKEN`:** `POST`/`PUT`/`DELETE` on `/v1/*` require `Authorization: Bearer <token>`. So does every method on the owner routes: `/v1/settings`, `/v1/restart`, `/v1/diagnostics`, `/v1/identity`, `/v1/vault`, `/v1/account`, `/v1/pair`, `/v1/discover` and `/v1/external`, except the media links under `/v1/discover/stream/`, `/v1/discover/sub/` and `/v1/external/stream/`. `GET` playback, Stremio and M3U routes stay open.
+- **With `PEARTUBE_API_TOKEN`:** `POST`/`PUT`/`DELETE` on `/v1/*` require `Authorization: Bearer <token>`. So does every method on the owner routes: `/v1/settings`, `/v1/restart`, `/v1/diagnostics`, `/v1/identity`, `/v1/vault`, `/v1/account`, `/v1/pair`, `/v1/discover`, `/v1/external` and `/v1/providers/:name/thumb/:id`, except the media links under `/v1/discover/stream/`, `/v1/discover/sub/` and `/v1/external/stream/`. `GET` playback, Stremio and M3U routes stay open.
 - **Without a token:** clients on private addresses reached by IP literal, `localhost` or `.local` may use every write and owner route; public clients and DNS-rebound `Host` headers get `403`. Anyone on that network can queue a download of any public URL.
-- **Either way:** a write whose `Origin` is not the relay's own page gets `403`, and only `GET`/`HEAD` replies outside the owner routes carry `Access-Control-Allow-Origin: *`.
+- **Either way:** a write whose `Origin` is not the relay's own page gets `403`. Replies to writes and from the owner routes carry no `Access-Control-Allow-Origin`, so another site's page cannot read them. Other `GET`/`HEAD` replies carry `*`. Every `OPTIONS` reply carries `*` too, on any path, but allows only `GET`, `HEAD` and `OPTIONS`.
 
 These are the main routes; `src/http.js` has all of them.
 

@@ -4,8 +4,8 @@ Settings live in `settings.json` (`0600`) in `PEARTUBE_STORAGE`, never in the Co
 
 Every variable except `PEARTUBE_STORAGE`, `PEARTUBE_API_HOST`, `PEARTUBE_API_PORT`,
 `PEARTUBE_API_TOKEN`, `PEARTUBE_SOURCES`, `PEARTUBE_PLUGINS_DIR`, `PEARTUBE_WATCH_DIR`,
-`PEARTUBE_ALLOW_PRIVATE_URLS`, `PEARTUBE_SLSK_SHARE_DIR`, `UBIT_CONFIG_DIR`, `UBIT_BIN` and the
-`PEARTUBE_PRIVATE_RELAY*` guard mode is also a setting in the web UI. An env var is that setting's starting value; a change
+`PEARTUBE_ALLOW_PRIVATE_URLS`, `PEARTUBE_SLSK_SHARE_DIR`, `UBIT_CONFIG_DIR`, `UBIT_BIN`, the
+`PEARTUBE_PRIVATE_RELAY*` guard mode and those marked "Env only" is also a setting in the web UI. An env var is that setting's starting value; a change
 saved in the UI overrides it until you put the env value back.
 
 | Variable | Default | Meaning |
@@ -32,7 +32,7 @@ saved in the UI overrides it until you put the env value back.
 | `PEARTUBE_REPLICATE` | off | `1` (or keys) to P2P-replicate remote blobs without duplicating catalog entries |
 | `PEARTUBE_REPLICATE_FREE_GB` | `20` | Free disk GiB kept in reserve while replicating |
 | `PEARTUBE_REPLICATE_MBPS` | `80` | Shared backfill download cap; backfill also pauses while a relay reports viewers (`peartube/bulk-busy`) and resumes after. `0` removes the cap |
-| `PEARTUBE_HIVERELAYS` | none | Comma-separated HiveRelay URLs (`http://host:9100=TOKEN` or bare) recruited as supplemental seeders |
+| `PEARTUBE_HIVERELAYS` | none | Comma-separated [HiveRelay](https://www.npmjs.com/package/p2p-hiverelay) URLs (`http://host:9100=TOKEN` or bare) recruited as supplemental seeders |
 | `PEARTUBE_HIVERELAY_API_KEY` | none | Shared Bearer key for HiveRelay entries without an inline `=TOKEN` |
 | `PEARTUBE_HIVERELAY_DISCOVER` | off | `1`: discover HiveRelays on the `hiverelay-discovery-v1` DHT topic and send signed seed requests |
 | `PEARTUBE_HIVERELAY_REPLICAS` | `3` | Target P2P HiveRelay replica count when discovering or using unauthenticated relays |
@@ -50,7 +50,22 @@ saved in the UI overrides it until you put the env value back.
 | `UBIT_CONFIG_DIR` | `<PEARTUBE_STORAGE>/ubit` | Config and scratch folder passed to `bare-ubit` / `ubit` |
 | `UBIT_BIN` | bundled `bare-ubit` | Override path or binary name for page link metadata and downloads |
 | `PEARTUBE_ALLOWED_PEERS` | none | Comma-separated 64-hex Noise public keys allowed through the swarm firewall |
-| `PEARTUBE_API_TOKEN` | none | Bearer token required on mutating `/v1/*` routes and `/v1/settings` |
+| `PEARTUBE_API_TOKEN` | none | Bearer token required for writes on `/v1/*` and for every request to the owner routes, such as `/v1/settings` and `/v1/identity`; see [HTTP API](http-api.md) |
 | `PEARTUBE_ALLOW_PRIVATE_URLS` | off | `1`: let direct downloads, feeds and link identification fetch from loopback and private (LAN, CGNAT, ULA) addresses. Off, those are refused at every redirect and after DNS resolution. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, cloud metadata) are refused either way |
-
-`PEARTUBE_HTTPS_PORT`, `PEARTUBE_TLS_CERT` and `PEARTUBE_TLS_KEY` are env only too. See [HTTPS on the LAN](relay-install.md#https-on-the-lan).
+| `PEARTUBE_CACHE_MAX_GB` | `0` | Limit of the playback cache in GB; `0` means no limit |
+| `PEARTUBE_META_SOURCES` | none | Comma-separated keys of the metadata channels to follow |
+| `PEARTUBE_P2P_ONLY_METADATA` | off | `1`: get metadata only from peers; blocks clearnet metadata and IntroDB lookups |
+| `PEARTUBE_SEED_FULL_METADATA` | off | `1`: seed the full catalog of every followed metadata channel |
+| `PEARTUBE_AUTO_MIRROR_METADATA` | off | `1`: mirror the metadata of this relay's library into its own metadata channel. Has no effect with private routing or P2P-only metadata |
+| `PEARTUBE_RECHUNK` | off | `1`: at every start, move videos from the old shared storage into their own files |
+| `PEARTUBE_HIVERELAY` | off | Env only. `1`: same as `PEARTUBE_HIVERELAY_DISCOVER=1`, but the web UI cannot turn it off |
+| `PEARTUBE_HTTPS_PORT` | `8443` | Env only. HTTPS port, used when a certificate and key exist; `0` turns HTTPS off. See [HTTPS on the LAN](relay-install.md#https-on-the-lan) |
+| `PEARTUBE_TLS_CERT` | `<PEARTUBE_STORAGE>/tls.crt` | Env only. Certificate file for HTTPS |
+| `PEARTUBE_TLS_KEY` | `<PEARTUBE_STORAGE>/tls.key` | Env only. Private key file for HTTPS |
+| `PEARTUBE_TLS_CA` | `<PEARTUBE_STORAGE>/ca.crt` | Env only. CA certificate that the relay serves at `/ca.crt` |
+| `PEARTUBE_VAULT_KEY` | none | Env only. Vault key, 64 hex characters; unlocks a configured identity vault at start |
+| `PEARTUBE_VAULT_KEY_FILE` | none | Env only. File that holds the vault key; read when `PEARTUBE_VAULT_KEY` is not a valid key |
+| `PEARTUBE_PRIVATE_HOST` | none | Env only. Local address that the guard forwarder binds to |
+| `PEARTUBE_GUARD_SEED` | random | Env only. 64 hex characters that fix the key of the standalone guard forwarder |
+| `PEARTUBE_INTRODB_URL` | `https://api.introdb.app` | Env only. IntroDB-compatible service for skip-segment timestamps |
+| `PEARTUBE_FFMPEG_BIN` | `ffmpeg` | Env only. `ffmpeg` program that converts mirrored artwork to WebP; without it the original image is kept |

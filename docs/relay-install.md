@@ -1,6 +1,6 @@
 # Install a relay
 
-This guide sets up a relay that keeps running: with Docker or Podman, with `systemd`, or with `launchd`. Replace each `<...>` value before you run a command. [Settings](settings.md) lists every variable.
+This guide sets up a relay that keeps running: with Docker or Podman, with `systemd`, or with `launchd`. Replace each `<...>` value before you run a command. [Settings](settings.md) lists the relay's variables.
 
 ## Docker or Podman
 

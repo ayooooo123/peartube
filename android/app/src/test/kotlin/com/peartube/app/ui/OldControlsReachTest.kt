@@ -383,9 +383,11 @@ class OldControlsReachTest {
             )
             add(
                 Reach(
-                    "Listen.Shuffle all", musicLibrary, Goal.Shows("Albums"),
-                    then = Step.Press("Albums") to Goal.Shows("Shuffle all"),
-                    why3 = "the Library opens on Liked, which keeps its own Play and Shuffle",
+                    "Listen.Shuffle all", musicLibrary, Goal.Shows("Shuffle all"),
+                    then = Step.Press("Shuffle all") to Goal.State("shuffle the library") {
+                        it.musicState.value.run { shuffle && sourceLabel == "Library" && queue.isNotEmpty() }
+                    },
+                    why3 = "two taps reach the Library; the third starts shuffled playback",
                 ),
             )
             // The album and artist pages keep main's Play, Shuffle and More options.
@@ -579,7 +581,10 @@ class OldControlsReachTest {
         shelf("home-shelf-", toWatchHome, "Top Movies", "Shelf Movie 1"),
         shelf("home-discover-movies", toWatchHome, "Trending Movies", "Trending Movie 1") { fillShelves(it, catalogShelves = false) },
         shelf("home-discover-series", toWatchHome, "Popular TV Shows", "Popular Show 1") { fillShelves(it, catalogShelves = false) },
-        shelf("home-liked-scope", musicLibrary, "Liked Song 1"),
+        shelf(
+            "home-liked-scope", musicLibrary + Step.Press("Liked · 1"), "Liked Song 1",
+            why3 = "the Library opens on Albums, where Shuffle all is; Liked is one chip away",
+        ),
         // Listen › For You.
         shelf("listen-global-radio-hero", toMusicHome, "Global Radio"),
         shelf("listen-fast-launch", toMusicHome, "Recent Song 1"),

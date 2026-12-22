@@ -10,6 +10,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -21,6 +25,7 @@ import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
 import com.peartube.app.MusicPlayerController
 import com.peartube.app.RepeatMode
+import com.peartube.app.Room
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
@@ -124,7 +129,7 @@ class LibraryShuffleAllTest {
     /** Two albums of four; the second album streams from a peer. */
     private val library = (1..4).map { song("A", it) } + (1..4).map { song("B", it, local = false) }
 
-    private fun start(tab: ListenTab, entries: List<Entry> = library): AppModel {
+    private fun start(tab: ListenTab?, entries: List<Entry> = library): AppModel {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
@@ -227,6 +232,20 @@ class LibraryShuffleAllTest {
         }
     }
 
+    @Test fun theLibraryOpensOnAlbumsFirstAndThenOnTheViewUsedLast() {
+        val model = start(tab = null)
+        fun chip(label: String) = rule.onNode(hasText(label) and hasClickAction() and hasAnyAncestor(hasScrollAction()))
+        chip("Albums").assertIsSelected()
+        assertShown("the first view")
+        chip("Liked").performClick()
+        rule.waitForIdle()
+        model.selectRoomTab(Room.Music, 0)
+        rule.waitForIdle()
+        model.openMusicLibrary()
+        rule.waitForIdle()
+        chip("Liked").assertIsSelected()
+    }
+
     @Test fun likedKeepsItsOwnActionsAndAnEmptyLibraryHasNoRow() {
         val model = start(ListenTab.Albums)
         assertShown("Albums")
@@ -249,6 +268,22 @@ class LibraryShuffleAllTest {
         assertEquals(setOf("A-1", "A-2", "A-3", "A-4"), queued(model))
         assertTrue(exists(hasText("4 songs on this phone", substring = true)))
         assertFalse("one count, not two", exists(hasText("4 songs")))
+    }
+
+    @Test fun onThisPhoneAFilterWithNoMatchShowsZeroBesideTheButtonInPlace() {
+        val model = start(ListenTab.Tracks)
+        model.listenSavedOnly.value = true
+        model.listenTrackFilter.value = "Song A2"
+        rule.waitForIdle()
+        assertShown("On this phone")
+        val before = bounds()
+        assertTrue("the count of the narrowed list", exists(hasText("1 song")))
+        // Album B is in the library, but not on this phone.
+        model.listenTrackFilter.value = "Album B"
+        rule.waitForIdle()
+        shuffleAll().assertIsNotEnabled()
+        assertTrue("no match shows a zero", exists(hasText("0 songs")))
+        assertEquals("the button does not move or resize", before, bounds())
     }
 
     @Test fun theFilterNarrowsThePoolAndNoMatchDisablesTheButtonInPlace() {

@@ -214,6 +214,14 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     held.searchTimer = setTimeout(() => endSearch(held), LOOKUP_MS)
     held.searchTimer.unref?.()
   }
+  // A suspend aborts the queries, and the time limit can pass while the node sleeps. After a resume, the next round
+  // is a new search with its own limit.
+  function endSearches() {
+    for (const held of lookups.values()) {
+      held.unanswered = false
+      endSearch(held)
+    }
+  }
   function endSearch(held) {
     if (!held.searching) return
     clearTimeout(held.searchTimer)
@@ -532,6 +540,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       isStarted: () => started,
       isDiscoverySettled,
       isLookingUp,
+      endSearches,
       discoveredPeers,
       discoveries,
       joinOverlayTopic,

@@ -325,13 +325,13 @@ export function formatPlayResponse(res) {
   }
 }
 
-export async function searchPearTube(node, parsed, queryText) {
+export async function searchPearTube(node, parsed, queryText, background = false) {
   if (!node) return { library: [], global: [] }
   const library = parsed.id ? await node.search(parsed.id).catch(() => []) : []
   let global = []
   if (!node.privateRouting && (parsed.id || queryText)) {
     const gRes = await node
-      .searchGlobal({ id: parsed.id || null, query: queryText || '' })
+      .searchGlobal({ id: parsed.id || null, query: queryText || '', background })
       .catch(() => null)
     if (Array.isArray(gRes?.hits)) global = gRes.hits
     else if (Array.isArray(gRes)) global = gRes
@@ -373,7 +373,10 @@ export async function executeUnifiedSearch({
 
   const [pt, p2pHits, ixRes] = await Promise.all([
     includePearTube
-      ? withTimeout(searchPearTube(node, parsed, queryText), 4_000, { library: [], global: [] })
+      ? withTimeout(searchPearTube(node, parsed, queryText, rawReq._prewarm === true), 4_000, {
+          library: [],
+          global: []
+        })
       : Promise.resolve({ library: [], global: [] }),
     canUseP2p && hasMagnetQuery(parsed, queryText)
       ? withTimeout(

@@ -291,7 +291,7 @@ export function createExternalStreaming({
 
     if (!req.preferExternal && node && parsed.id && !node.privateRouting) {
       const gRes = await node
-        .searchGlobal({ id: parsed.id, query: req.title || '' })
+        .searchGlobal({ id: parsed.id, query: req.title || '', background: req._prewarm === true })
         .catch(() => null)
       let hits = []
       if (Array.isArray(gRes?.hits)) hits = gRes.hits
@@ -363,7 +363,7 @@ export function createExternalStreaming({
         ? { ok: true, id: parsed.id, mode: res.mode, cached: true }
         : { ok: false, id: parsed.id }
     }
-    const task = resolvePlay(req).then((res) => {
+    const task = resolvePlay({ ...req, _prewarm: true }).then((res) => {
       sessions.rememberPrewarmed(cacheKey, res)
       return res
     })

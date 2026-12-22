@@ -51,6 +51,25 @@ export function checkHit(hit) {
   return entry
 }
 
+// An empty search run replacing `old`; `before` lets a cast of an old row still shown find its relays.
+export function newRun(old, fields) {
+  return {
+    before: old?.gen === fields.gen && old.rows.size ? old : null,
+    busy: 0,
+    at: Date.now(),
+    rows: new Map(),
+    asked: new Set(),
+    buckets: new Map(),
+    topicAsked: 0,
+    nonTopicAsked: 0,
+    pending: 0,
+    answered: 0,
+    delivered: Boolean(old?.delivered),
+    waiters: [],
+    ...fields
+  }
+}
+
 // The relays that answered a hit for a file (`<blobs>:<blockOffset>`) in the searches kept (`runs`, newest last, each
 // row's relays newest last): those in `live` first, then the newest, at most 4. Every result a search shows is a row
 // of its run, so each keeps its relays as long as the search is kept.

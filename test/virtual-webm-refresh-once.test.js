@@ -140,7 +140,7 @@ test('a range that the fresh URL also refuses refreshes once per track, not once
   assert.equal(refreshes, 2)
 })
 
-test('a position served after a refusal refreshes again when its URL expires there later', async (t) => {
+test('a position served after a refusal refreshes again, once, when its URL expires there later', async (t) => {
   let minGen = 0
   let refreshes = 0
   const { files, late, read } = await startSession(
@@ -159,4 +159,9 @@ test('a position served after a refusal refreshes again when its URL expires the
     assert.deepEqual(await read(seg), want)
   }
   assert.equal(refreshes, 2)
+  // The URL expires there again and the fresh URL refuses too: one refresh, not one per player retry.
+  minGen = 4
+  await read(seg)
+  await read(seg)
+  assert.equal(refreshes, 3)
 })

@@ -1426,17 +1426,10 @@ impl Worker {
         open_auth: bool,
         settings: &Settings,
     ) -> Result<ReceiverInfo, String> {
-        self.call_as(
-            "receiverStart",
-            json!({
-                "name": name,
-                "openAuth": open_auth,
-                "settings": settings,
-                "guest": true,
-                "peerStorage": STORE_DIR.join("guest").to_string_lossy(),
-            }),
-        )
-        .await
+        let mut params = receiver_start_params(name, open_auth, "guest");
+        params["settings"] = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        params["guest"] = json!(true);
+        self.call_as("receiverStart", params).await
     }
 
     pub async fn receiver_start_with_options(
@@ -1447,10 +1440,7 @@ impl Worker {
         vault_key: Option<&str>,
         master_seed: Option<&str>,
     ) -> Result<ReceiverInfo, String> {
-        let mut params = json!({
-            "name": name,
-            "openAuth": open_auth,
-        });
+        let mut params = receiver_start_params(name, open_auth, "cast");
         if let Some(s) = settings {
             params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;
         }
@@ -1704,6 +1694,12 @@ pub fn node_storage_dir() -> PathBuf {
     STORE_DIR.join("node")
 }
 
+/// Every receiver start names its folder. The worklet keeps the last one, so after a link in the same run the
+/// receiver would go on in `guest/`.
+fn receiver_start_params(name: &str, open_auth: bool, folder: &str) -> Value {
+    json!({ "name": name, "openAuth": open_auth, "peerStorage": STORE_DIR.join(folder).to_string_lossy() })
+}
+
 /// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountStorage {
@@ -1755,6 +1751,14 @@ fn app_dir(in_home: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_receiver_start_names_its_own_folder() {
+        for folder in ["cast", "guest"] {
+            let params = receiver_start_params("TV", true, folder);
+            assert_eq!(params["peerStorage"], json!(STORE_DIR.join(folder)), "{folder}");
+        }
+    }
 
     #[test]
     fn an_account_folder_that_cannot_be_read_is_not_an_empty_one() {

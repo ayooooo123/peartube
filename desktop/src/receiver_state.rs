@@ -14,7 +14,7 @@ use peartube::external_api::{
 };
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{AccountStorage, DATA_DIR, Entry};
+use peartube::worker::{AccountStorage, DATA_DIR, Entry, IdentityInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -347,6 +347,11 @@ impl TvLink {
     }
 }
 
+/// The identity to show. Without a usable account, whatever the engine reports is not this TV's account.
+pub fn shown_identity(link: TvLink, identity: Option<&IdentityInfo>) -> Option<&IdentityInfo> {
+    identity.filter(|_| link.notice().is_none())
+}
+
 pub fn tv_link(settings: &Settings, storage: AccountStorage) -> TvLink {
     match storage {
         AccountStorage::Present => TvLink::Linked,
@@ -384,7 +389,6 @@ pub fn start_mode(settings: &Settings, link: TvLink) -> StartMode {
 pub fn guest_settings(settings: &Settings) -> Settings {
     let mut guest = settings.clone();
     guest.tracker.clear();
-    guest.mnemonic.clear();
     guest
 }
 
@@ -995,8 +999,27 @@ mod tests {
             assert_eq!(link.notice().is_some(), notice, "{name}");
             assert_eq!(link.can_link(), may_link, "{name}");
         }
-        assert_ne!(TvLink::Lost.notice(), TvLink::Unreadable.notice());
-        assert_eq!(guest_settings(&by_invite).tracker, "", "a guest does not open the old channel");
+        for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
+            let (headline, detail) = link.notice().expect("a notice");
+            assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+        }
+    }
+
+    #[test]
+    fn a_guest_opens_neither_the_old_channel_nor_the_old_phrase() {
+        let settings = Settings { tracker: "deadbeef".into(), mnemonic: "one two".into(), ..Settings::default() };
+        let guest = guest_settings(&settings);
+        assert_eq!((guest.tracker.as_str(), guest.mnemonic.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn only_a_usable_account_is_shown() {
+        let identity = IdentityInfo::default();
+        for (link, shown) in
+            [(TvLink::Linked, true), (TvLink::Unlinked, true), (TvLink::Lost, false), (TvLink::Unreadable, false)]
+        {
+            assert_eq!(shown_identity(link, Some(&identity)).is_some(), shown, "{link:?}");
+        }
     }
 
     #[test]

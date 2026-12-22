@@ -57,14 +57,14 @@ class WatchRipenessTest {
             Column {
                 TitleRipeness(tile(LibraryKind.Series, saved, second.copy(local = true)))
                 TitleRipeness(tile(LibraryKind.Series, saved, second))
-                TitleRipeness(tile(LibraryKind.Series, saved, second.copy(swarmState = "discovering")))
+                TitleRipeness(tile(LibraryKind.Series, saved, second.copy(swarmState = "discovering", healthOpen = true)))
                 TitleRipeness(tile(LibraryKind.Clip, film.copy(local = true, swarmState = "discovering")))
             }
         }
         rule.onNodeWithContentDescription("On this phone. No other copies seen right now.").assertIsDisplayed()
         rule.onNodeWithContentDescription("Ripe. 1 copy to play from.").assertIsDisplayed()
         rule.onNodeWithContentDescription("Still checking who has a copy.").assertIsDisplayed()
-        rule.onNodeWithContentDescription("On this phone. Still checking who else has a copy.").assertIsDisplayed()
+        rule.onNodeWithContentDescription("On this phone.").assertIsDisplayed()
     }
 
     @Test fun anUnsupportedFileCannotMakeATitleLookAvailable() {

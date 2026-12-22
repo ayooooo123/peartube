@@ -90,7 +90,7 @@ class MusicPlayerScreenTest {
     private val state get() = model.musicState.value
     private val first = TrackItem(
         entry = Entry(key = "song-1", id = "song-1", title = "Song 1", size = 1_000_000L, sha256 = "", local = false,
-            sourceKind = "channel", streamUrl = "", swarmState = "discovering"),
+            sourceKind = "channel", streamUrl = "", swarmState = "discovering", healthOpen = true),
         title = "Song 1", artist = "Artist A", album = "Album A", albumKey = "album-a", hue = 36, seed = 1L,
     )
     private val second = first.copy(entry = first.entry.copy(key = "song-2"), title = "Song 2")
@@ -107,11 +107,12 @@ class MusicPlayerScreenTest {
         (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
     }
 
-    private fun show(track: TrackItem = first, source: String = "Album A") {
+    private fun show(track: TrackItem = first, source: String = "Album A", library: List<Entry> = emptyList()) {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
         model = AppModel(activity.application)
+        model.entries.value = library
         @Suppress("UNCHECKED_CAST")
         val music = model.music.field("_state") as MutableStateFlow<MusicState>
         music.value = MusicState(queue = listOf(track, second), order = listOf(0, 1), index = 0,
@@ -149,8 +150,42 @@ class MusicPlayerScreenTest {
     private fun button(label: String) = rule.onNodeWithContentDescription(label)
     private fun text(label: String) = rule.onNodeWithText(label)
 
+    private fun claims(words: String) = rule.onAllNodes(hasContentDescription(words, substring = true, ignoreCase = true),
+        useUnmergedTree = true).fetchSemanticsNodes().size
+
+    @Test fun aSavedSongPlaysWithNoLineAboutCopies() {
+        // What an engine reports for a closed file: 'discovering', though no lookup runs.
+        val saved = first.copy(entry = first.entry.copy(local = true, healthOpen = false))
+        show(saved, library = listOf(saved.entry))
+        capture("saved")
+        text("Artist A").assertIsDisplayed()
+        assertEquals("the player claims a running check", 0, claims("checking"))
+        assertEquals("the player repeats that a playing song is here", 0, claims("On this phone"))
+    }
+
+    @Test fun theLibraryEntryDecidesTheLineAndNotTheQueuedCopy() {
+        val settled = first.entry.copy(swarmState = "settled", seeders = 2)
+        show(first, library = listOf(settled))
+        button("Ripe. 2 copies to play from.").assertIsDisplayed()
+        // The song was saved after it was queued.
+        rule.runOnIdle { model.entries.value = listOf(settled.copy(local = true, swarmState = "discovering")) }
+        rule.waitForIdle()
+        assertEquals("the queued copy decides", 0, claims("checking") + claims("Ripe."))
+        button("More for Song 1").performClick()
+        text("Song details").performClick()
+        text("Saved on device").assertIsDisplayed()
+    }
+
+    @Test fun aQueuedCopyThatTheLibraryDoesNotConfirmMakesNoClaim() {
+        show(first, library = listOf(first.entry.copy(healthOpen = false)))
+        assertEquals("a resting song claims a running check", 0, claims("checking"))
+        rule.runOnIdle { model.entries.value = emptyList() }
+        rule.waitForIdle()
+        assertEquals("a song that left the library claims a running check", 0, claims("checking"))
+    }
+
     @Test fun playerKeepsTransportAndOnlyOffersLyricsFromASource() {
-        show()
+        show(library = listOf(first.entry))
         capture("13")
         capture("13b")
         text("Playing from Album A").assertIsDisplayed()

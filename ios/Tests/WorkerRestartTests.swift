@@ -234,7 +234,7 @@ private func isWorkerSuspended(_ model: AppModel) -> Bool? {
 /// start and end of the app's background time. Every other caller gets the original: Bare Kit takes
 /// background time of its own, on its own threads.
 @MainActor
-private final class RuntimeHooks {
+final class RuntimeHooks {
     private(set) var created = 0
     private(set) var oldWorkletExitedAtCreation: [Bool] = []
     private(set) var expirationHandler: (() -> Void)?
@@ -322,12 +322,23 @@ private final class RuntimeHooks {
 }
 
 /// Scripts that speak just enough of the worker protocol: bare-stow frames around bare-rpc frames.
-private enum FakeWorker {
+enum FakeWorker {
     static let dying = "Bare.exit(7)"
 
     /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
     /// and that work ends the worker.
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
+    /// A worker with these library rows. It answers a play request with the library row of that id if the id is in
+    /// `reachable`, and with an error otherwise.
+    static func library(_ rows: [[String: Any]], reachable: [String]) throws -> String {
+        func json(_ value: Any) throws -> String {
+            String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+        }
+        return healthy
+            .replacingOccurrences(of: "const library = []", with: "const library = \(try json(rows))")
+            .replacingOccurrences(of: "const reachable = []", with: "const reachable = \(try json(reachable))")
+    }
 
     static let healthy = #"""
     const { IPC } = Bare
@@ -360,13 +371,22 @@ private enum FakeWorker {
     }
     Bare.on('suspend', () => suspends++)
     Bare.on('resume', () => resumes++)
+    const library = []
+    const reachable = []
+    let playRequestCount = 0
+    const playRequests = [] // the first three
     const results = {
-      search: () => [],
+      search: () => library,
+      'external.play': ({ id }) => {
+        if (++playRequestCount <= 3) playRequests.push(id)
+        if (!reachable.includes(id)) throw new Error('No streams found')
+        return { mode: 'peartube', source: 'library', entry: library.find((row) => row.id === id), streamUrl: '' }
+      },
       addSource: () => { sourcesAdded++; return {} },
-      openUri: () => { passesOpened++; return {} },
+      openUri: () => { passesOpened++; return { entry: library[0] } },
       accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),
       'discover.creators.add': () => { Bare.exit(3); return {} },
-      status: () => ({ suspends, resumes, sourcesAdded, passesOpened })
+      status: () => ({ suspends, resumes, sourcesAdded, passesOpened, playRequestCount, playRequests })
     }
     const onrequest = framer((frame) => {
       let at = 0
@@ -382,9 +402,18 @@ private enum FakeWorker {
       next() // payload size
       const size = next()
       const method = frame.subarray(at, at + size).toString()
+      at += size
+      const paramsSize = next()
+      const params = JSON.parse(frame.subarray(at, at + paramsSize).toString())
       if (method === 'hang') return send(1, Buffer.concat([u32(100), Buffer.from([2])]))
-      const json = Buffer.from(JSON.stringify(results[method] ? results[method]() : {}))
-      const body = Buffer.concat([uint(2), uint(id), Buffer.from([0, 0]), sized(sized(json))])
+      let reply
+      try {
+        const json = Buffer.from(JSON.stringify(results[method] ? results[method](params) : {}))
+        reply = [Buffer.from([0, 0]), sized(sized(json))]
+      } catch (err) {
+        reply = [Buffer.from([1, 0]), sized(Buffer.from(err.message)), sized(Buffer.from('ERR')), Buffer.from([0])]
+      }
+      const body = Buffer.concat([uint(2), uint(id), ...reply])
       send(1, Buffer.concat([u32(body.byteLength), body]))
     })
     IPC.on('data', framer((frame) => {

@@ -334,6 +334,7 @@ class TvRemoteServer(
     private val lock = Any()
     private val pool: ExecutorService = Executors.newCachedThreadPool()
     private var serverSocket: ServerSocket? = null
+    private val clients = mutableSetOf<Socket>()
     private var acceptThread: Thread? = null
     private var nsdListener: NsdManager.RegistrationListener? = null
     private var nsdManager: NsdManager? = null
@@ -347,11 +348,7 @@ class TvRemoteServer(
 
     fun start(name: String, preferredDeviceId: String? = null) {
         synchronized(lock) {
-            val cleanName = name.trim().ifEmpty { "PearTube TV" }
-            val cleanId = preferredDeviceId?.trim().orEmpty()
-            val identityChanged = (cleanName != deviceName) || (cleanId.isNotEmpty() && cleanId != deviceId)
-            deviceName = cleanName
-            if (cleanId.isNotEmpty()) deviceId = cleanId
+            updateIdentityLocked(name, preferredDeviceId.orEmpty())
 
             if (serverSocket == null || serverSocket?.isClosed == true) {
                 val ss = runCatching { ServerSocket(0, 32, InetAddress.getByName("0.0.0.0")) }.getOrNull() ?: return
@@ -365,6 +362,11 @@ class TvRemoteServer(
                             } catch (_: Exception) {
                                 break
                             }
+                            val accepted = synchronized(lock) { serverSocket === ss && clients.add(client) }
+                            if (!accepted) {
+                                runCatching { client.close() }
+                                break
+                            }
                             pool.execute { handleClient(client) }
                         }
                     },
@@ -374,19 +376,25 @@ class TvRemoteServer(
                     start()
                 }
                 registerNsdLocked()
-            } else if (identityChanged) {
-                unregisterNsdLocked()
-                registerNsdLocked()
             }
         }
     }
 
     fun updateIdentity(name: String, id: String) {
-        if (name.isBlank() && id.isBlank()) return
-        start(
-            name = name.ifBlank { deviceName },
-            preferredDeviceId = id.ifBlank { deviceId },
-        )
+        synchronized(lock) { updateIdentityLocked(name, id) }
+    }
+
+    // A late worker update can change the next advertisement, never start a listener.
+    private fun updateIdentityLocked(name: String, id: String) {
+        val cleanName = name.trim().ifEmpty { deviceName }
+        val cleanId = id.trim().ifEmpty { deviceId }
+        if (cleanName == deviceName && cleanId == deviceId) return
+        deviceName = cleanName
+        deviceId = cleanId
+        if (serverSocket?.isClosed == false) {
+            unregisterNsdLocked()
+            registerNsdLocked()
+        }
     }
 
     fun stop() {
@@ -395,6 +403,8 @@ class TvRemoteServer(
             runCatching { serverSocket?.close() }
             serverSocket = null
             acceptThread = null
+            for (client in clients) runCatching { client.close() }
+            clients.clear()
             listeningPort = 0
         }
     }
@@ -475,6 +485,7 @@ class TvRemoteServer(
             }
             val raw = String(buffer, 0, total, Charsets.UTF_8)
             val parsed = TvRemoteHttpCodec.parseHttpRequest(raw)
+            if (socket.isClosed) return
             val response = if (parsed == null) {
                 TvRemoteHttpCodec.jsonHttpResponse(
                     status = 400,
@@ -489,6 +500,7 @@ class TvRemoteServer(
             // Transient LAN probe socket closed early.
         } finally {
             runCatching { socket.close() }
+            synchronized(lock) { clients.remove(socket) }
         }
     }
 

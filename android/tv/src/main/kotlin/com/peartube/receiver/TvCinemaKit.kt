@@ -8,12 +8,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -69,6 +72,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.CatalogBrowseItem
+import com.peartube.player.tv.TvNowPlayingButton
+import com.peartube.player.tv.videoReturnCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
@@ -1150,20 +1155,16 @@ fun TvTopNavBar(
     showLinkTv: Boolean = false,
     onLinkTv: () -> Unit = {},
     modifier: Modifier = Modifier,
+    showTabs: Boolean = true,
+    videoLauncher: FocusRequester? = null,
+    onOpenVideoPlayer: (() -> Unit)? = null,
 ) {
     val clock = LocalTvClock.current
-    val downMod = if (downTarget != null) {
-        Modifier.focusProperties { down = downTarget }
-    } else {
-        Modifier
+    val downMod = Modifier.focusProperties {
+        if (downTarget != null) down = downTarget
+        if (onOpenVideoPlayer != null && videoLauncher != null) up = videoLauncher
     }
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 44.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+    val navigation: @Composable RowScope.(Boolean) -> Unit = { compact ->
         // Official PearTube rounded-square violet emblem + crisp wordmark
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1183,13 +1184,15 @@ fun TvTopNavBar(
             ) {
                 TvGlyphIcon(TvGlyph.Play, tint = TvWhite, size = 14.dp)
             }
-            Text(
-                text = "PearTube",
-                color = TvPearl,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.5).sp,
-            )
+            if (!compact) {
+                Text(
+                    text = "PearTube",
+                    color = TvPearl,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp,
+                )
+            }
             if (castActive) {
                 Box(
                     modifier = Modifier
@@ -1215,6 +1218,7 @@ fun TvTopNavBar(
                 TvTopNavPillItem(
                     label = tab.label,
                     selected = selected,
+                    compact = compact,
                     onClick = { onSelectTab(tab) },
                     modifier = downMod.then(if (req != null) Modifier.focusRequester(req) else Modifier),
                 )
@@ -1231,6 +1235,7 @@ fun TvTopNavBar(
                 TvTopNavPillItem(
                     label = "Link TV",
                     selected = true,
+                    compact = compact,
                     onClick = onLinkTv,
                     modifier = downMod.semantics {
                         contentDescription = "Link this TV to your phone"
@@ -1241,7 +1246,7 @@ fun TvTopNavBar(
                 TvMusicTopNavPill(
                     state = musicState,
                     onClick = onOpenMusicPlayer,
-                    modifier = downMod,
+                    modifier = if (compact) downMod.widthIn(max = 108.dp) else downMod,
                 )
             }
             if (queuedCount > 0 && !showMusicPill) {
@@ -1263,15 +1268,47 @@ fun TvTopNavBar(
                     modifier = downMod,
                 )
             }
-            Text(
-                text = clock.wallClockText,
-                color = TvWhite.copy(alpha = 0.92f),
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                softWrap = false,
-            )
+            if (!compact) {
+                Text(
+                    text = clock.wallClockText,
+                    color = TvWhite.copy(alpha = 0.92f),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
+    }
+    val bar = modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 12.dp)
+    if (onOpenVideoPlayer == null) {
+        Row(
+            modifier = bar,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) { navigation(false) }
+        return
+    }
+
+    // Only the existing actions scroll. Up from any tab jumps to the fixed video action.
+    Row(
+        modifier = bar,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.End,
+    ) {
+        if (showTabs) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                // Give the actions priority over the wordmark and clock. Keep scrolling for enlarged text.
+                val compact = maxWidth < 1040.dp
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()).widthIn(min = maxWidth).focusGroup(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) { navigation(compact) }
+            }
+            Spacer(Modifier.width(12.dp))
+        }
+        TvNowPlayingButton(onOpenVideoPlayer, videoLauncher, downTarget)
     }
 }
 
@@ -1279,6 +1316,7 @@ fun TvTopNavBar(
 private fun TvTopNavPillItem(
     label: String,
     selected: Boolean,
+    compact: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1306,7 +1344,7 @@ private fun TvTopNavPillItem(
                 onFocusChange = { focused = it },
                 onClick = onClick,
             )
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = if (compact) 8.dp else 16.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -1342,6 +1380,7 @@ private fun TvTopNavIconPill(
             .clip(CircleShape)
             .background(bg)
             .border(if (focused) TvStrokeFocus else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
+            .semantics { contentDescription = label }
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -1894,6 +1933,7 @@ fun TvSeeAllPosterCard(
                 color = if (focused) TvWhite else Color.Transparent,
                 shape = RoundedCornerShape(8.dp),
             )
+            .videoReturnCard()
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,

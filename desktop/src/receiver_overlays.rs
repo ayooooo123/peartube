@@ -26,7 +26,7 @@ use crate::qr::qr_card;
 use crate::receiver_screens::{badge_pill, tv_album_sleeve};
 use crate::receiver_state::{
     KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
-    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes,
+    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes, shown_identity,
 };
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, PEARL,
@@ -516,8 +516,7 @@ impl TvReceiverApp {
         } else {
             "Standalone TV — pair with your phone or Mac to sync library, watch history, and providers".into()
         };
-        // Without a usable account, whatever the engine reports is not this TV's account.
-        let identity = self.identity.as_ref().filter(|_| notice.is_none());
+        let identity = shown_identity(self.link, self.identity.as_ref());
         let writers = identity.map(|i| i.writers.clone()).unwrap_or_default();
         let can_revoke = identity.and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
 

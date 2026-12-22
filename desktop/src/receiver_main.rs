@@ -487,16 +487,20 @@ impl TvReceiverApp {
         }
     }
 
-    /// Whether a pairing may start. If not, it says why.
-    fn may_link(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.link.can_link() && !self.link_on_disk().can_link() {
+    /// The explanation, if the account cannot be read. Then nothing may be written, until the next launch.
+    fn unreadable_account(&mut self) -> Option<&'static str> {
+        if !self.link_on_disk().can_link() {
             self.link = TvLink::Unreadable;
         }
-        if !self.link.can_link() {
-            self.pair_error = self.link.notice().map(|(_, detail)| detail.into());
-            cx.notify();
-        }
-        self.link.can_link()
+        self.link.notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+    }
+
+    /// Whether a pairing may start. If not, it says why.
+    fn may_link(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(detail) = self.unreadable_account() else { return true };
+        self.pair_error = Some(detail.into());
+        cx.notify();
+        false
     }
 
     fn on_receiver_started(&mut self, info: ReceiverInfo, window: &mut Window, cx: &mut Context<Self>) {
@@ -2428,6 +2432,10 @@ impl TvReceiverApp {
     }
 
     pub(crate) fn apply_network_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(detail) = self.unreadable_account() {
+            self.set_error(detail, cx);
+            return;
+        }
         let prev_settings = self.settings.clone();
         let mut next = self.settings.clone();
         next.lan_discovery = self.net_lan;
@@ -2443,12 +2451,6 @@ impl TvReceiverApp {
         let open_auth = self.open_auth;
         self.link = self.link_on_disk();
         let mode = start_mode(&next, self.link);
-        if mode == StartMode::Blocked {
-            if let Some((_, detail)) = self.link.notice() {
-                self.set_error(detail, cx);
-            }
-            return;
-        }
         let vault_key = self.cached_vault_key.clone();
         let vault_pass = self.cached_vault_passphrase.clone();
         let existing_api_url = self
@@ -2500,6 +2502,7 @@ impl TvReceiverApp {
                     }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
+                            this.account_start_failed();
                             this.set_error(err, cx);
                             this.refresh_account_meta(cx);
                         });

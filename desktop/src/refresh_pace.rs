@@ -9,6 +9,28 @@ use std::time::{Duration, Instant};
 const FASTEST: Duration = Duration::from_secs(2);
 const SLOWEST: Duration = Duration::from_secs(16);
 
+/// What the app is doing when an update arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct Usage {
+    /// The window can be seen, or music plays from the library.
+    pub watched: bool,
+    /// The player covers the library.
+    pub playing: bool,
+    /// A global search was asked within the last minute.
+    pub searching: bool,
+}
+
+/// What the app reads from the engine at once for an update. The library waits for its pace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reads {
+    /// Ask the global search again.
+    pub search: bool,
+    /// Behind the player: the status and the downloads.
+    pub player: bool,
+    /// The status alone, so peers and rates stay live between two reloads.
+    pub status: bool,
+}
+
 /// Paces the library reloads that engine `update` events ask for. Each reload that finds nothing
 /// new doubles the gap to the next one, up to 16 s; one that finds something, or the window coming
 /// back, ends the wait. While nobody watches, updates only leave the library marked stale.
@@ -25,6 +47,22 @@ impl RefreshPace {
         self.pending = true;
     }
 
+    /// Takes an update and says what to read for it now.
+    pub fn on_update(&mut self, now: Instant, usage: Usage) -> Reads {
+        if !usage.playing {
+            self.update();
+        }
+        Reads {
+            // Relays answer a search over time, and the engine sends no other word of new rows.
+            search: usage.searching,
+            player: usage.playing,
+            status: !usage.playing
+                && self
+                    .due_in(now, usage.watched)
+                    .is_some_and(|wait| !wait.is_zero()),
+        }
+    }
+
     /// The window came back, or the engine named a real change: a stale library is due now.
     pub fn hurry(&mut self) {
         self.last = None;
@@ -33,8 +71,11 @@ impl RefreshPace {
     /// How long until the library must be reloaded, or `None` while nothing asks for it.
     /// `watched`: the window can be seen, or music plays from the library.
     pub fn due_in(&self, now: Instant, watched: bool) -> Option<Duration> {
-        (self.pending && watched)
-            .then(|| self.last.map_or(Duration::ZERO, |(at, gap)| (at + gap).saturating_duration_since(now)))
+        (self.pending && watched).then(|| {
+            self.last.map_or(Duration::ZERO, |(at, gap)| {
+                (at + gap).saturating_duration_since(now)
+            })
+        })
     }
 
     /// The library was reloaded; `changed` tells whether that brought anything new.
@@ -86,8 +127,15 @@ mod tests {
     fn a_visible_idle_window_reloads_at_most_every_16_seconds() {
         let mut pace = RefreshPace::default();
         let at = reloads(&mut pace, Instant::now(), 600, true, |_| false);
-        assert!(at.len() <= 41, "{} reloads in 10 idle minutes: {at:?}", at.len());
-        assert!(at.windows(2).all(|w| w[1] - w[0] <= 16), "an update waited over 16 s: {at:?}");
+        assert!(
+            at.len() <= 41,
+            "{} reloads in 10 idle minutes: {at:?}",
+            at.len()
+        );
+        assert!(
+            at.windows(2).all(|w| w[1] - w[0] <= 16),
+            "an update waited over 16 s: {at:?}"
+        );
     }
 
     #[test]
@@ -99,7 +147,11 @@ mod tests {
         pace.reloaded(hidden, false);
         assert_eq!(pace.due_in(hidden, false), None);
         pace.hurry();
-        assert_eq!(pace.due_in(hidden, true), None, "nothing happened while it was hidden");
+        assert_eq!(
+            pace.due_in(hidden, true),
+            None,
+            "nothing happened while it was hidden"
+        );
 
         pace.update();
         assert_eq!(pace.due_in(hidden, false), None, "still hidden");
@@ -108,12 +160,61 @@ mod tests {
     }
 
     #[test]
+    fn a_live_search_asks_again_on_every_update_in_every_window_state() {
+        for (watched, playing) in [(true, false), (false, false), (true, true), (false, true)] {
+            let start = Instant::now();
+            let mut pace = RefreshPace::default();
+            // Idle first, so that library reloads are at their slowest.
+            reloads(&mut pace, start, 300, true, |_| false);
+            for s in (300..360).step_by(2) {
+                let now = start + Duration::from_secs(s);
+                let usage = Usage {
+                    watched,
+                    playing,
+                    searching: true,
+                };
+                assert!(pace.on_update(now, usage).search, "at {s} s, {usage:?}");
+                let idle = Usage {
+                    searching: false,
+                    ..usage
+                };
+                assert!(
+                    !pace.on_update(now, idle).search,
+                    "no search is live, {idle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_idle_window_reads_nothing_for_an_update() {
+        let mut pace = RefreshPace::default();
+        let hidden = Usage {
+            watched: false,
+            playing: false,
+            searching: false,
+        };
+        let nothing = Reads {
+            search: false,
+            player: false,
+            status: false,
+        };
+        assert_eq!(pace.on_update(Instant::now(), hidden), nothing);
+    }
+
+    #[test]
     fn a_changing_library_keeps_reloading_on_every_update() {
         let start = Instant::now();
         let mut pace = RefreshPace::default();
         // Idle long enough to reach the slowest pace, then a sync or download starts.
         reloads(&mut pace, start, 300, true, |_| false);
-        let at = reloads(&mut pace, start + Duration::from_secs(300), 60, true, |_| true);
+        let at = reloads(
+            &mut pace,
+            start + Duration::from_secs(300),
+            60,
+            true,
+            |_| true,
+        );
         assert!(at[0] <= 16, "the first change took {} s", at[0]);
         assert!(at.windows(2).all(|w| w[1] - w[0] == 2), "{at:?}");
     }

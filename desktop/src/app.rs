@@ -24,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
-use peartube::refresh_pace::RefreshPace;
+use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
@@ -3799,6 +3799,14 @@ impl PearTube {
             });
         })
         .detach();
+    }
+
+    fn usage(&self) -> Usage {
+        Usage {
+            watched: self.window_visible || self.music_is_playing(),
+            playing: matches!(self.screen, Screen::Play(_)),
+            searching: self.global_search_live(),
+        }
     }
 
     fn global_search_live(&self) -> bool {
@@ -9849,20 +9857,14 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
     });
     let mut pace = RefreshPace::default();
     loop {
-        let Ok((watched, playing, revision)) = this.read_with(cx, |this, _| {
-            let watched = this.window_visible || this.music_is_playing();
-            (watched, matches!(this.screen, Screen::Play(_)), this.library_revision)
-        }) else {
+        let Ok((usage, revision)) = this.read_with(cx, |this, _| (this.usage(), this.library_revision)) else {
             return;
         };
-        let due = pace.due_in(Instant::now(), watched);
+        let due = pace.due_in(Instant::now(), usage.watched);
         if due == Some(Duration::ZERO) {
             refresh(&this, cx).await;
             let changed = this.read_with(cx, |this, _| this.library_revision != revision).unwrap_or(false);
             pace.reloaded(Instant::now(), changed);
-            if this.read_with(cx, |this, _| this.global_search_live()).unwrap_or(false) {
-                let _ = this.update(cx, |this, cx| this.fetch_global(cx));
-            }
             continue;
         }
         let executor = cx.background_executor().clone();
@@ -9951,13 +9953,19 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
         if needs_account_sync {
             let _ = this.update(cx, |this, cx| this.sync_from_account(cx));
         }
-        if needs_refresh && playing {
-            // Behind the player this reads only the status and the downloads.
-            refresh(&this, cx).await;
-        } else if needs_refresh {
-            pace.update();
+        if needs_refresh {
+            let Ok(usage) = this.read_with(cx, |this, _| this.usage()) else {
+                return;
+            };
+            let reads = pace.on_update(Instant::now(), usage);
+            if reads.search {
+                let _ = this.update(cx, |this, cx| this.fetch_global(cx));
+            }
+            if reads.player {
+                refresh(&this, cx).await;
+            }
             // Peers and rates stay live between two paced reloads.
-            if watched && pace.due_in(Instant::now(), watched) != Some(Duration::ZERO)
+            if reads.status
                 && let Ok(status) = w.status().await
             {
                 let _ = this.update(cx, |this, cx| this.apply_status(status, cx));

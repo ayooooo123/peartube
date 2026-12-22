@@ -26,7 +26,7 @@ use crate::qr::qr_card;
 use crate::receiver_screens::{badge_pill, tv_album_sleeve};
 use crate::receiver_state::{
     KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
-    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes,
+    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes, shown_identity,
 };
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, PEARL,
@@ -503,7 +503,10 @@ impl TvReceiverApp {
     pub fn render_account_tab(&self, cx: &mut Context<Self>) -> Div {
         let sub_focused = self.nav.zone == TvFocusZone::SubBar && self.overlay.is_none();
         let content_focused = self.nav.zone == TvFocusZone::Content && self.overlay.is_none();
-        let sync_line = if self.vault.configured && self.vault.locked {
+        let notice = self.link.notice();
+        let sync_line = if let Some((_, detail)) = notice {
+            detail.to_string()
+        } else if self.vault.configured && self.vault.locked {
             "Vault locked — unlock to sync account state".to_string()
         } else if self.account_sync.open {
             format!(
@@ -513,8 +516,9 @@ impl TvReceiverApp {
         } else {
             "Standalone TV — pair with your phone or Mac to sync library, watch history, and providers".into()
         };
-        let writers = self.identity.as_ref().map(|i| i.writers.clone()).unwrap_or_default();
-        let can_revoke = self.identity.as_ref().and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
+        let identity = shown_identity(self.link, self.identity.as_ref());
+        let writers = identity.map(|i| i.writers.clone()).unwrap_or_default();
+        let can_revoke = identity.and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
 
         v_flex()
             .gap_5()
@@ -536,7 +540,7 @@ impl TvReceiverApp {
                 v_flex()
                     .gap_3()
                     .child(div().text_sm().text_color(rgb(DIM)).child(sync_line))
-                    .when_some(self.identity.as_ref().filter(|i| !i.channel.is_empty()), |c, id| {
+                    .when_some(identity.filter(|i| !i.channel.is_empty()), |c, id| {
                         c.child(div().text_xs().text_color(rgb(DIM)).child(format!("Channel: {}", id.channel)))
                     })
                     .child(
@@ -544,7 +548,7 @@ impl TvReceiverApp {
                             .gap_3()
                             .child(dpad_wrap(
                                 content_focused && self.nav.content_idx == 0,
-                                Button::new("acct-link-tv").primary().label("Link TV to Account").on_click(cx.listener(|this, _, window, cx| {
+                                Button::new("acct-link-tv").primary().disabled(!self.link.can_link()).label("Link TV to Account").on_click(cx.listener(|this, _, window, cx| {
                                     this.pair_error = None;
                                     this.open_overlay(TvOverlay::PairJoin, cx);
                                     window.focus(&this.pair_join_input.read(cx).focus_handle(cx), cx);
@@ -552,7 +556,7 @@ impl TvReceiverApp {
                             ))
                             .child(dpad_wrap(
                                 content_focused && self.nav.content_idx == 1,
-                                Button::new("acct-add-dev").ghost().label("Add Another Device").on_click(cx.listener(|this, _, _, cx| {
+                                Button::new("acct-add-dev").ghost().disabled(notice.is_some()).label("Add Another Device").on_click(cx.listener(|this, _, _, cx| {
                                     this.start_add_device(cx);
                                 })),
                             )),

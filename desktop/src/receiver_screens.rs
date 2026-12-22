@@ -23,7 +23,7 @@ use peartube::worker::{Entry, GlobalHit};
 
 use crate::TvReceiverApp;
 use crate::receiver_state::{
-    DpadNavState, LibraryFilter, PlaybackOrigin, TvFocusZone, TvOverlay, TvTab,
+    DpadNavState, LibraryFilter, PlaybackOrigin, TvFocusZone, TvLink, TvOverlay, TvTab,
     TvTitleDetailState, TvTrackItem, can_save_candidate, canonical_media_id, entry_target_meta,
     first_episode_for_season, format_bytes, matches_query_words, seasons_for_episodes,
 };
@@ -350,22 +350,32 @@ impl TvReceiverApp {
                         .gap_3()
                         .rounded(px(16.))
                         .bg(rgb(CARD_ELEVATED))
-                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("Your TV is ready"))
-                        .child(div().text_sm().text_color(rgb(DIM)).child("Cast from any phone or Mac, browse Discover, or link your PearTube account under Account."))
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).child(self.link.notice().map_or("Your TV is ready", |(headline, _)| headline)))
+                        .child(div().text_sm().text_color(rgb(DIM)).child(self.link.notice().map_or(
+                            "Cast from any phone or Mac, browse Discover, or link your PearTube account under Account.",
+                            |(_, detail)| detail,
+                        )))
                         .child(
                             h_flex()
                                 .gap_3()
                                 .child(Button::new("home-go-discover").primary().label("Browse Discover").on_click(cx.listener(|this, _, _, cx| this.select_tab(TvTab::Discover, cx))))
-                                .child(Button::new("home-go-account").ghost().label("Link Account").on_click(cx.listener(|this, _, _, cx| this.select_tab(TvTab::Account, cx)))),
+                                .child(Button::new("home-go-account").ghost().label(self.account_button()).on_click(cx.listener(|this, _, _, cx| this.select_tab(TvTab::Account, cx)))),
                         ),
                 )
             })
     }
 
+    /// An unreadable account must not be replaced, so the button does not offer to link.
+    fn account_button(&self) -> &'static str {
+        if matches!(self.link, TvLink::Unlinked | TvLink::Lost) { "Link Account" } else { "Account" }
+    }
+
     fn render_home_hero(&self, sub_focused: bool, cx: &mut Context<Self>) -> Div {
-        let linked = self.settings.is_onboarded();
+        let linked = self.link == TvLink::Linked;
         let all_videos = self.all_catalog_videos();
-        let headline = if let Some(first) = self.discover_items.first() {
+        let headline = if let Some((headline, _)) = self.link.notice() {
+            headline.to_string()
+        } else if let Some(first) = self.discover_items.first() {
             format!("Featured · {}", first.title)
         } else if let Some(first_vid) = all_videos.first() {
             format!("In Your Library · {}", first_vid.title)
@@ -421,7 +431,7 @@ impl TvReceiverApp {
                             .rounded(px(10.))
                             .border_2()
                             .border_color(if sub_focused && self.nav.sub_idx == 2 { rgb(RING) } else { transparent_black().into() })
-                            .child(Button::new("hero-acct-btn").ghost().label(if linked { "Account" } else { "Link Account" }).on_click(cx.listener(|this, _, _, cx| {
+                            .child(Button::new("hero-acct-btn").ghost().label(self.account_button()).on_click(cx.listener(|this, _, _, cx| {
                                 this.select_tab(TvTab::Account, cx);
                             }))),
                     ),

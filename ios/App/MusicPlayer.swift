@@ -29,6 +29,7 @@ struct MusicQueueEngine {
     var repeatMode: RepeatMode = .off
     var pausedForVideo: Bool = false
     var finished: Bool = false
+    private var failuresInRow = 0
 
     var hasQueue: Bool { !queue.isEmpty && order.indices.contains(index) }
 
@@ -67,6 +68,7 @@ struct MusicQueueEngine {
 
         queue = playable
         self.sourceLabel = sourceLabel
+        failuresInRow = 0
         if let shuffleOn { shuffle = shuffleOn }
         pausedForVideo = false
         finished = false
@@ -191,6 +193,18 @@ struct MusicQueueEngine {
             return .finished
         }
         return .unchanged
+    }
+
+    /// The track that shuffle plays after the current one failed. It gives up after ten failures in a row, or when
+    /// every track failed: then the network is down, and the error stays on screen.
+    mutating func skipFailedTrack() -> StepOutcome {
+        guard shuffle, failuresInRow + 1 < min(order.count, 10) else { return .unchanged }
+        failuresInRow += 1
+        return advanceNext(automatic: false)
+    }
+
+    mutating func trackPlayed() {
+        failuresInRow = 0
     }
 
     mutating func stepPrevious(currentPositionMs: Double, hasError: Bool) -> StepOutcome {
@@ -595,6 +609,13 @@ final class MusicController: ObservableObject {
         audioPlayer.poll()
         let st = audioPlayer.state
         let err = st.error.isEmpty ? nil : st.error
+        if err != nil, isPlaying, !endedHandled, !engine.pausedForVideo {
+            endedHandled = true
+            if case .play(let nextTrack) = engine.skipFailedTrack() {
+                openAndPlay(nextTrack, at: 0)
+                return
+            }
+        }
         if errorMessage != err { errorMessage = err }
         if isPlaying != st.playing { isPlaying = st.playing }
         if isBuffering != st.buffering { isBuffering = st.buffering }
@@ -604,6 +625,7 @@ final class MusicController: ObservableObject {
             durationMs = st.durationMs
         }
         if st.playing {
+            if st.positionMs > 0 { engine.trackPlayed() }
             updatedAt = Date().timeIntervalSince1970 * 1000
             persist(force: false)
         }

@@ -482,8 +482,7 @@ fun ListenScreen(
             val pool = remember(listed) { shuffleAllPool(listed) }
             ShuffleAllRow(
                 enabled = pool.isNotEmpty(),
-                // On this phone has its own count line above the list.
-                count = pool.size.takeIf { view == ListenTab.Tracks && !savedOnly && trackFilter.isNotBlank() },
+                count = pool.size.takeIf { view == ListenTab.Tracks && trackFilter.isNotBlank() },
                 onShuffle = {
                     model.music.playTrackList(pool.map { it.toTrackItem() }, startIndex = -1, sourceLabel = "Library", shuffleOn = true)
                 },

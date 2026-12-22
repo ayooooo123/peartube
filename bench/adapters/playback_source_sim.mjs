@@ -18,7 +18,7 @@ export const SOURCE_CACHE_BYTES = 1024 * 1024
 
 export class DeterministicRng {
   constructor(seed) {
-    this.state = (Number(seed) >>> 0) || 0x9e3779b9
+    this.state = Number(seed) >>> 0 || 0x9e3779b9
   }
 
   nextU32() {
@@ -48,7 +48,9 @@ export function resolveProfile(profileName, profiles, vcMs) {
   if (!raw) throw new Error(`unknown netlab profile: ${profileName}`)
   if (raw.initial_profile && raw.handoff_profile) {
     const afterMs = Number(raw.handoff_after_s || 0) * 1000
-    return vcMs >= afterMs ? profiles.profiles[raw.handoff_profile] : profiles.profiles[raw.initial_profile]
+    return vcMs >= afterMs
+      ? profiles.profiles[raw.handoff_profile]
+      : profiles.profiles[raw.initial_profile]
   }
   return raw
 }
@@ -63,7 +65,7 @@ export class SourceModel {
     videoBytes,
     audioBytes,
     config,
-    faults = [],
+    faults = []
   }) {
     this.kind = kind
     this.variant = variant
@@ -94,7 +96,7 @@ export class SourceModel {
       redirect_events: 0,
       http_403_count: 0,
       refresh_events: 0,
-      stall_events: 0,
+      stall_events: 0
     }
     this.urlGeneration = 1
     this.armedRefresh = false
@@ -124,14 +126,19 @@ export class SourceModel {
     let rtt = 0
     for (let i = 0; i < rtts; i++) rtt += Math.max(0, base + this.rng.range(-jitter, jitter))
     let mbit = Number(prof.downlink_mbit || 1)
-    if (this.throttleMbit > 0 && vcMs < this.throttleUntilVc) mbit = Math.min(mbit, this.throttleMbit)
+    if (this.throttleMbit > 0 && vcMs < this.throttleUntilVc)
+      mbit = Math.min(mbit, this.throttleMbit)
     const transfer = bytes > 0 ? (bytes * 8 * 1000) / (mbit * 1e6) : 0
     let lossPenalty = 0
     const loss = prof.loss_model
     if (loss && this.rng.nextUnit() < Number(loss.p_loss_in_good_pct || 0) / 100) {
       lossPenalty = this.rng.range(0.5, 1.5) * Math.max(1, base)
     }
-    return { latency_ms: rtt + transfer + extraMs + lossPenalty, rtt_ms: rtt, transfer_ms: transfer }
+    return {
+      latency_ms: rtt + transfer + extraMs + lossPenalty,
+      rtt_ms: rtt,
+      transfer_ms: transfer
+    }
   }
 
   cacheMissing(start, end) {
@@ -156,7 +163,7 @@ export class SourceModel {
     return [{ start, end: Math.min(end, this.bytes.length) }]
   }
 
-  buildDescriptor(vcMs) {
+  buildDescriptor(_vcMs) {
     if (this.resolverCache) return this.resolverCache
     const durationSec = Number(this.config.duration_s ?? 12)
     let desc
@@ -169,7 +176,7 @@ export class SourceModel {
         manifest_type: 'dash',
         manifest_text: dashManifest(durationSec, this.urlGeneration),
         stream_token: this.urlGeneration,
-        media: 'video+audio',
+        media: 'video+audio'
       }
     } else if (this.kind === 'rumble' && this.variant === 'hls') {
       desc = {
@@ -181,7 +188,7 @@ export class SourceModel {
         master_text: hlsMasterPlaylist(),
         media_text: hlsMediaPlaylist(this.bytes.length, HLS_SEGMENT_BYTES),
         segments: fullPartitions(this.bytes.length, HLS_SEGMENT_BYTES),
-        media: 'video+audio',
+        media: 'video+audio'
       }
     } else if (this.kind === 'rumble' && this.variant === 'progressive_redirect') {
       desc = {
@@ -193,7 +200,7 @@ export class SourceModel {
         edge_url: 'local-fixture://rumble/edge/stream',
         origin_url: 'local-fixture://rumble/origin/stream',
         redirect_hops: 1,
-        media: 'video+audio',
+        media: 'video+audio'
       }
     } else if (this.kind === 'soundcloud') {
       desc = {
@@ -203,7 +210,7 @@ export class SourceModel {
         stream_len: this.bytes.length,
         manifest_type: 'audio_range',
         stream_url: 'local-fixture://soundcloud/stream',
-        media: 'audio',
+        media: 'audio'
       }
     } else if (this.kind === 'p2p') {
       desc = {
@@ -214,7 +221,7 @@ export class SourceModel {
         manifest_type: 'loopback_blocks',
         block_bytes: P2P_BLOCK_BYTES,
         key: 'local-fixture://p2p/hyperblob/synthetic-av',
-        media: 'video+audio',
+        media: 'video+audio'
       }
     } else {
       throw new Error(`unsupported source kind/variant: ${this.kind}/${this.variant}`)
@@ -312,7 +319,12 @@ export class ByteRangeCache {
       // Keep non-overlapping prefixes/suffixes of a partially overlapping entry.
       if (e.start < start) {
         const prefixEnd = start
-        kept.push({ ...e, end: prefixEnd, bytes: e.bytes.subarray(0, prefixEnd - e.start), lastUse: this.tick })
+        kept.push({
+          ...e,
+          end: prefixEnd,
+          bytes: e.bytes.subarray(0, prefixEnd - e.start),
+          lastUse: this.tick
+        })
       }
       if (e.end > end) {
         const suffixStart = end
@@ -321,7 +333,7 @@ export class ByteRangeCache {
           start: suffixStart,
           end: e.end,
           bytes: e.bytes.subarray(suffixStart - e.start),
-          lastUse: this.tick,
+          lastUse: this.tick
         })
       }
     }
@@ -365,9 +377,7 @@ function dashManifest(durationSec, gen) {
   const seconds = Math.max(1, Math.ceil(durationSec))
   const rows = []
   for (let i = 1; i <= seconds; i++) {
-    rows.push(
-      `      <SegmentURL media="local-fixture://youtube/seg/${i}.m4s?token=gen${gen}"/>`
-    )
+    rows.push(`      <SegmentURL media="local-fixture://youtube/seg/${i}.m4s?token=gen${gen}"/>`)
   }
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -382,7 +392,7 @@ function dashManifest(durationSec, gen) {
     '      </Representation>',
     '    </AdaptationSet>',
     '  </Period>',
-    '</MPD>',
+    '</MPD>'
   ].join('\n')
 }
 
@@ -391,12 +401,17 @@ function hlsMasterPlaylist() {
     '#EXTM3U',
     '#EXT-X-VERSION:7',
     '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=160x90,CODECS="avc1.42c01e,mp4a.40.2"',
-    'local-fixture://rumble/media.m3u8',
+    'local-fixture://rumble/media.m3u8'
   ].join('\n')
 }
 
 function hlsMediaPlaylist(length, chunk) {
-  const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-TARGETDURATION:2']
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-TARGETDURATION:2'
+  ]
   const parts = fullPartitions(length, chunk)
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i]

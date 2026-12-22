@@ -119,7 +119,7 @@ All sources use committed synthetic fixtures (no downloads, no network namespace
 
 - `bench/fixtures/synthetic_av.mp4` — 1,403,951 bytes, seed 20261222, 12 s neutral synthetic moving test pattern with tone (H.264 + AAC, 160×90, small deterministic ffmpeg fixture).
 - `bench/fixtures/synthetic_audio.wav` — 576,044 bytes, seed 20261222, 48 kHz stereo PCM neutral sine sweep.
-- `web/assets/peartube_web.wasm` — the shipped player engine, driven through its real C ABI by `bench/adapters/playback_wasm_driver.mjs`. The driver decodes real video/audio frames, computes SHA-256 of decoded YUV frames, and generates a per-run reference frame table (`reference_frames.json`) used to reject stale/misordered frames. No latency or frame numbers are synthesized.
+- `web/assets/peartube_web.wasm` — the shipped player engine, driven through its real C ABI by `bench/adapters/playback_wasm_driver.mjs` (CLI entry point; implementation split across `playback_runtime.mjs`, `playback_session*.mjs`, and `playback_driver*.mjs`). The driver decodes real video/audio frames, computes SHA-256 of decoded YUV frames, and generates a per-run reference frame table (`reference_frames.json`) used to reject stale/misordered frames. No latency or frame numbers are synthesized.
 - `bench/adapters/playback_source_sim.mjs` — deterministic local transport models for four source families:
   - **YouTube-like**: DASH manifest + range requests, CDN latency/transfer model, mid-stream HTTP 403 expired-URL refresh, mid-playback stall/throttle, and request counters.
   - **Rumble-like**: HLS master/media playlists with `BYTERANGE` requests, and progressive MP4 with 302 redirect hops.

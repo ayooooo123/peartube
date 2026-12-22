@@ -52,7 +52,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    account_storage, node_storage_dir, set_app_dir_name, worker,
+    engine_account, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -300,7 +300,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
-            link: tv_link(&settings, account_storage(&node_storage_dir())),
+            link: tv_link(&settings, engine_account()),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -435,7 +435,7 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let link = tv_link(&settings, account_storage(&node_storage_dir()));
+        let link = tv_link(&settings, engine_account());
         let started = match start_mode(&settings, link) {
             StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
                 Ok(st) => {
@@ -477,7 +477,7 @@ impl TvReceiverApp {
     }
 
     fn link_on_disk(&self) -> TvLink {
-        tv_link(&self.settings, account_storage(&node_storage_dir()))
+        tv_link(&self.settings, engine_account())
     }
 
     /// The account is on the disk, but the engine cannot open it.
@@ -3671,7 +3671,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
-    peartube::worker::move_engine_folders();
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

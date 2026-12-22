@@ -1136,7 +1136,7 @@ impl Worker {
         // and registers where casting keeps its identity.
         worker.control_call_blocking(
             "init",
-            json!({ "castStorage": engine_folders::folder(&STORE_DIR, &DATA_DIR, "cast").to_string_lossy() }),
+            json!({ "castStorage": FOLDERS.cast.to_string_lossy() }),
         )?;
         Ok(worker)
     }
@@ -1700,14 +1700,30 @@ fn app_dir_name() -> &'static str {
     APP_DIR_NAME.get().copied().unwrap_or("PearTube")
 }
 
+/// The same folders for the whole run, whatever the engine writes into them.
+static FOLDERS: LazyLock<engine_folders::Folders> =
+    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR));
+
 /// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it could not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
-    engine_folders::folder(&STORE_DIR, &DATA_DIR, "node")
+    FOLDERS.node.clone()
 }
 
-/// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock.
-pub fn move_engine_folders() {
-    engine_folders::move_all(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new));
+/// Whether the engine finds an account in its folder, or one from before #769 beside it.
+pub fn engine_account() -> AccountStorage {
+    engine_folders::account(&FOLDERS.node)
+}
+
+/// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
+/// returns `false`, a PearTube from before that lock is running: the user has been told, and this app must end.
+pub fn prepare_engine_folders() -> bool {
+    let ready = engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new));
+    if !ready {
+        let alert = "display alert \"Another PearTube is open\" message \
+                     \"An older PearTube is using your library. Quit it, then open this one again.\"";
+        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert]).status();
+    }
+    ready
 }
 
 /// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
@@ -1720,9 +1736,7 @@ pub enum AccountStorage {
     Unreadable,
 }
 
-pub fn account_storage(dir: &Path) -> AccountStorage {
-    storage_with(dir, &["identity.json", "vault.enc"])
-}
+pub(crate) const ACCOUNT_FILES: &[&str] = &["identity.json", "vault.enc"];
 
 /// Whether `dir` holds one of `files`.
 pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
@@ -1798,7 +1812,7 @@ mod tests {
             (root.join("a file"), AccountStorage::Unreadable),
             (root.join("a link to a missing disk"), AccountStorage::Unreadable),
         ];
-        let found = rows.each_ref().map(|(dir, _)| account_storage(dir));
+        let found = rows.each_ref().map(|(dir, _)| storage_with(dir, ACCOUNT_FILES));
         mode(&no_access, 0o700);
         std::fs::remove_dir_all(&root).expect("remove the temp dir");
         for ((dir, expected), found) in rows.iter().zip(found) {

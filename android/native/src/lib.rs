@@ -182,6 +182,17 @@ impl VideoSink for ObservingVideoSink {
         self.inner.push_frame(producer, frame, pts)
     }
 
+    // A preview is not playback: it reports no presented picture, so the
+    // position and the seek state that the app reads stay as they are.
+    fn push_preview(
+        &mut self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        self.inner.push_preview(producer, frame, pts)
+    }
+
     fn prepare_frame(
         &mut self,
         producer: ProducerId,

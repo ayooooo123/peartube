@@ -380,10 +380,7 @@ object LanTvCastClient {
     ): Result<LanTvCastSession> = withContext(Dispatchers.IO) {
         val streamUrl = if (title.streamUrl.isEmpty()) "" else exposeLoopbackUrlForLan(title.streamUrl)
         val body = title.copy(streamUrl = streamUrl).json().put("loadId", loadId)
-        if (queue.size > 1) {
-            val (items, index) = LanTvLoad.queueJson(queue, queueIndex)
-            body.put("queue", items).put("queueIndex", index)
-        }
+        if (queue.size > 1) LanTvLoad.putQueue(body, queue, queueIndex)
         postJson(device, "/cast/load", body).map { parseSession(device, it.optJSONObject("state")) }
     }
 

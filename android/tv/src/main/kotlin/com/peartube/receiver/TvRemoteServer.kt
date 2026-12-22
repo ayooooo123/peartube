@@ -12,6 +12,7 @@ import java.io.BufferedOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -134,6 +135,12 @@ object TvRemoteHttpCodec {
     /** The blob core that a watch link reads, or null when [link] is not a watch link. */
     fun watchLinkBlobs(link: String): String? =
         link.takeIf { it.length <= MAX_WATCH_LINK }?.let(WATCH_LINK::matchEntire)?.groupValues?.get(1)
+
+    /** [link] with a blob core that no node knows, all else the same. */
+    fun unknownWatchLink(link: String): String {
+        val core = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") { "%02x".format(it) }
+        return WATCH_LINK.matchEntire(link)?.groups?.get(1)?.range?.let { link.replaceRange(it, core) } ?: link
+    }
 
     // An address inside the phone's own app, which older phone apps send for a library title.
     private fun isPhoneInternal(url: String): Boolean =

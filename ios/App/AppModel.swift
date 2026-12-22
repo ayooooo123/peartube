@@ -5675,7 +5675,7 @@ final class AppModel: ObservableObject {
             case .waiting: continue
             case .failed(let reason):
                 let detail = reason.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-                return "\(device.name) can’t play this." + (detail.isEmpty ? "" : " \(detail).")
+                return "\(device.name) can’t play this." + (detail.isEmpty ? "" : " \(detail).") + LanTvLoad.pairHint(device, title)
             case .playing:
                 lanTvPlays(LanTvOrigin(deviceId: device.id, loadId: loadId, entry: target, isAudio: isAudio), state)
                 return nil
@@ -5683,7 +5683,7 @@ final class AppModel: ObservableObject {
         }
         // Still open there: it must not start later, with nobody waiting for it.
         await lanTvCast.stop(device)
-        return "\(device.name) did not start playing in time."
+        return "\(device.name) did not start playing in time." + LanTvLoad.pairHint(device, title)
     }
 
     private func lanTvPlays(_ origin: LanTvOrigin, _ state: LanTvCastSession) {

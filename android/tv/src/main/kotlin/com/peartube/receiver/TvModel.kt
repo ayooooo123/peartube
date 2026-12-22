@@ -2199,6 +2199,7 @@ class TvModel(
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
         private const val CHAPTER_FURTHEST_MAX = 500
+        private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -6755,9 +6756,14 @@ class TvModel(
         lanLoad = lanLoad?.takeIf { it.seq == seq }?.copy(phase = phase, error = error) ?: return
     }
 
-    /** The player could not start the cast load [seq]. The phone that sent it reads [error] in /cast/state. */
-    fun lanLoadFailed(seq: Long?, error: String) {
-        if (seq != null) setLanPhase(seq, TvLanPhase.Failed, error)
+    /**
+     * The cast load [seq] did not start. The phone that sent it reads one and the same text for every reason; the
+     * reason itself stays in the log of this TV.
+     */
+    fun lanLoadFailed(seq: Long?, reason: String) {
+        if (seq == null || lanLoad?.seq != seq) return
+        Log.w("PearTubeTV", "LAN load failed: $reason")
+        setLanPhase(seq, TvLanPhase.Failed, LAN_LOAD_FAILED)
     }
 
     private fun openLanLoad(load: TvLanLoad) {
@@ -6790,29 +6796,27 @@ class TvModel(
                     )
                 },
                 onFailure = { err ->
-                    Log.w("PearTubeTV", "LAN load failed: ${err.message}")
-                    val reason = (err as? LanLoadRefused)?.message ?: "The TV couldn’t open this title"
-                    _errorBanner.value = "Can’t play ${req.title}. $reason."
-                    lanLoadFailed(load.seq, reason)
+                    _errorBanner.value = "Can’t play ${req.title}. $LAN_LOAD_FAILED."
+                    lanLoadFailed(load.seq, err.message.orEmpty())
                 },
             )
         }
     }
 
-    private class LanLoadRefused(message: String) : Exception(message)
-
     /**
      * Opens a watch link from a phone that is not paired. The node reads the file by its link alone: it follows no
-     * channel and keeps no key. A private title of this TV's library stays closed, even though this node could
-     * decrypt it: only the people of that account may start it.
+     * channel and keeps no key.
+     *
+     * A private title of this TV's library stays closed, even though this node could decrypt it: only the people of
+     * that account may start it. The sender must not learn that the TV holds it, so the TV opens a file that nobody
+     * has in its place. From there on the load is that of an unknown title, with its steps, its time and its answer.
      */
     private suspend fun openLanTitle(link: String): Entry = withTimeout(20_000L) {
         val blobs = TvRemoteHttpCodec.watchLinkBlobs(link)
         val library = if (library.state.value.loaded) _entries.value else worker.search()
-        if (library.any { (it.isPrivate || it.locked) && TvRemoteHttpCodec.watchLinkBlobs(it.magnetUrl) == blobs }) {
-            throw LanLoadRefused("Only a paired phone can play this title")
-        }
-        worker.openUri(link).entry ?: throw LanLoadRefused("The link names no title")
+        val hidden = library.any { (it.isPrivate || it.locked) && TvRemoteHttpCodec.watchLinkBlobs(it.magnetUrl) == blobs }
+        worker.openUri(if (hidden) TvRemoteHttpCodec.unknownWatchLink(link) else link).entry
+            ?: throw IllegalStateException("The link names no title")
     }
 
     private fun playLanLoad(load: TvLanLoad, url: String, mode: String, source: TvDirectSource?) {

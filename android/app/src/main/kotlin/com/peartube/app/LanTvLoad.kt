@@ -50,8 +50,8 @@ object LanTvLoad {
     const val START_TIMEOUT_MS = 45_000L
     private const val WATCH_PREFIX = "peartube://watch/"
     private const val MAX_QUEUE = 100
-    // The TV reads a request of up to 64 KiB, headers included.
-    private const val MAX_QUEUE_CHARS = 40_000
+    // The TV reads one request of up to 64 KiB, headers included. The rest is for the request line and headers.
+    private const val MAX_BODY_BYTES = 65_536 - 1_024
 
     /** An address that only this app can open, never one for a TV. */
     fun isPhoneInternal(url: String): Boolean =
@@ -80,14 +80,23 @@ object LanTvLoad {
         }
     }
 
-    /** [tracks] around [index] that fit in one request, with the new place of the track at [index]. */
-    fun queueJson(tracks: List<LanTvTitle>, index: Int): Pair<JSONArray, Int> {
+    /**
+     * What to tell after a load of a library title that did not play. The TV gives no reason, so that nobody on the
+     * network can find out what it holds; pairing is the way to a title that only the TV's own account may play.
+     */
+    fun pairHint(tv: LanTvCastDevice, title: LanTvTitle): String =
+        if (tv.isAndroidTv && title.watchLink.isNotEmpty()) " Pair the TV to play titles that this list can’t." else ""
+
+    /** Adds to [body] the [tracks] around the one at [index] that fit with it in one request. */
+    fun putQueue(body: JSONObject, tracks: List<LanTvTitle>, index: Int) {
+        fun bytes(json: Any) = json.toString().toByteArray(Charsets.UTF_8).size
         var first = index
         var last = index
-        var size = tracks[index].json().toString().length
+        // With the queue's own names and numbers; each track also takes a comma.
+        var size = bytes(body) + 64 + bytes(tracks[index].json())
         fun take(i: Int): Boolean {
-            val more = tracks.getOrNull(i)?.json()?.toString()?.length ?: return false
-            if (last - first + 2 > MAX_QUEUE || size + more > MAX_QUEUE_CHARS) return false
+            val more = tracks.getOrNull(i)?.let { bytes(it.json()) + 1 } ?: return false
+            if (last - first + 2 > MAX_QUEUE || size + more > MAX_BODY_BYTES) return false
             size += more
             return true
         }
@@ -96,7 +105,7 @@ object LanTvLoad {
         while (take(first - 1)) first--
         val items = JSONArray()
         for (i in first..last) items.put(tracks[i].json())
-        return items to index - first
+        body.put("queue", items).put("queueIndex", index - first)
     }
 }
 

@@ -119,8 +119,8 @@ struct LanTvOrigin {
 enum LanTvLoad {
     static let watchLinkCapability = "watchLink"
     private static let maxQueue = 100
-    // The TV reads a request of up to 64 KiB, headers included.
-    private static let maxQueueBytes = 40_000
+    // The TV reads one request of up to 64 KiB, headers included. The rest is for the request line and headers.
+    private static let maxBodyBytes = 65_536 - 1_024
 
     /// An address that a TV can open: not one inside this phone.
     static func isReachable(_ url: String) -> Bool {
@@ -153,15 +153,26 @@ enum LanTvLoad {
             : "\(name) can’t play titles from your library. An Apple TV opens only direct streams from a phone."
     }
 
-    /// `tracks` around `index` that fit in one request, with the new place of the track at `index`.
-    static func queue(_ tracks: [LanTvTitle], around index: Int) -> (items: [[String: Any]], index: Int) {
-        func bytes(_ i: Int) -> Int { (try? JSONSerialization.data(withJSONObject: tracks[i].json).count) ?? maxQueueBytes }
+    /// What to tell after a load of a library title that did not play. The TV gives no reason, so that nobody on the
+    /// network can find out what it holds; pairing is the way to a title that only the TV's own account may play.
+    static func pairHint(_ tv: LanTvCastDevice, _ title: LanTvTitle) -> String {
+        tv.isAndroidTv && !title.watchLink.isEmpty ? " Pair the TV to play titles that this list can’t." : ""
+    }
+
+    /// `tracks` around `index` that fit in one request with `body`, and the new place of the track at `index`.
+    static func queue(
+        _ tracks: [LanTvTitle], around index: Int, besides body: [String: Any] = [:]
+    ) -> (items: [[String: Any]], index: Int) {
+        func bytes(_ json: [String: Any]) -> Int { (try? JSONSerialization.data(withJSONObject: json).count) ?? maxBodyBytes }
         var first = index
         var last = index
-        var size = bytes(index)
+        // With the queue's own names and numbers; each track also takes a comma.
+        var size = bytes(body) + 64 + bytes(tracks[index].json)
         func take(_ i: Int) -> Bool {
-            guard tracks.indices.contains(i), last - first + 2 <= maxQueue, size + bytes(i) <= maxQueueBytes else { return false }
-            size += bytes(i)
+            guard tracks.indices.contains(i), last - first + 2 <= maxQueue else { return false }
+            let more = bytes(tracks[i].json) + 1
+            guard size + more <= maxBodyBytes else { return false }
+            size += more
             return true
         }
         // The next tracks matter most; what room is left goes to the ones before.
@@ -362,7 +373,7 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
         var body = title.json
         body["loadId"] = loadId
         if queue.count > 1 {
-            let (items, index) = LanTvLoad.queue(queue, around: queueIndex)
+            let (items, index) = LanTvLoad.queue(queue, around: queueIndex, besides: body)
             body["queue"] = items
             body["queueIndex"] = index
         }

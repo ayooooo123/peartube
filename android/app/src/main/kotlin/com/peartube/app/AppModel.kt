@@ -4925,10 +4925,11 @@ class AppModel(private val app: Application) {
                 .getOrElse { return "${device.name} did not accept this title." }
             sent = true
             val (outcome, st) = withTimeoutOrNull(LanTvLoad.START_TIMEOUT_MS) { awaitLanTvStart(device, watch) }
-                ?: return "${device.name} did not start playing in time."
+                ?: return "${device.name} did not start playing in time." + LanTvLoad.pairHint(device, title)
             sent = false
             if (outcome is LanTvStart.Failed) {
-                return "${device.name} can’t play this." + outcome.reason.takeIf { it.isNotBlank() }?.let { " ${it.trimEnd('.')}." }.orEmpty()
+                val reason = outcome.reason.takeIf { it.isNotBlank() }?.let { " ${it.trimEnd('.')}." }.orEmpty()
+                return "${device.name} can’t play this.$reason" + LanTvLoad.pairHint(device, title)
             }
             onLanTvPlaying(LanTvOrigin(device.id, loadId, pending), st)
             return null

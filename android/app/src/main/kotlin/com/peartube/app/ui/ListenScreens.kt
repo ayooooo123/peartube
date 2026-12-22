@@ -1017,10 +1017,10 @@ fun ListenScreen(
                     }
 
                     if (savedOnly && tracks.isNotEmpty()) {
-                        val count = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone"
-                            else "${tracks.size} matching"
+                        // While the filter words narrow the list, the count is beside Shuffle all.
+                        val size = formatBytes(tracks.sumOf { it.size })
                         Text(
-                            text = "$count · ${formatBytes(tracks.sumOf { it.size })}",
+                            text = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone · $size" else size,
                             color = Dim,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),

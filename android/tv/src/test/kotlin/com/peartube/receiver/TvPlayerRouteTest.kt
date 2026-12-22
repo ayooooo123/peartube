@@ -158,6 +158,20 @@ class TvPlayerRouteTest {
     }
 
     @Test
+    fun aMenuHidesTheCornerAndBackReturnsToTheSameVideo() {
+        play()
+        repeat(2) { press(KeyEvent.KEYCODE_BACK) }
+        mini.assertIsDisplayed()
+        ShadowPlayer.commands.clear()
+        rule.runOnUiThread { app.model.openCastQrOverlay() }
+        settle()
+        mini.assertDoesNotExist()
+        press(KeyEvent.KEYCODE_BACK)
+        mini.assertIsDisplayed()
+        assertEquals("The menu touched the video", emptyList<String>(), ShadowPlayer.commands)
+    }
+
+    @Test
     fun switchingTheReceiverOffGivesUpWakingTheTv() {
         val screen = shadowOf(controller.get())
         app.setKeepReceiverAvailable(true)

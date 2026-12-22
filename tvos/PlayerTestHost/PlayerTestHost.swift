@@ -147,12 +147,14 @@ private struct PlayerTestSurface: View {
                 Spacer()
                 Text("In your library").font(.headline)
                     .accessibilityIdentifier("browser.libraryHeading")
+                // One item can fill the page and leave no corner for the picture.
+                let fillsPage = ProcessInfo.processInfo.arguments.contains("full-page-card")
                 HStack(spacing: 32) {
-                    ForEach(library.indices, id: \.self) { index in
+                    ForEach(fillsPage ? library.indices.prefix(1) : library.indices[...], id: \.self) { index in
                         Button { featured = index } label: {
                             Text(library[index])
                                 .font(.headline)
-                                .frame(maxWidth: .infinity, minHeight: 200)
+                                .frame(maxWidth: .infinity, minHeight: fillsPage ? 640 : 200)
                                 .background(Color.indigo.gradient, in: RoundedRectangle(cornerRadius: 18))
                         }
                         .buttonStyle(.card)

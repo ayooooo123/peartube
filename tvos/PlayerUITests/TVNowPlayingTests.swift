@@ -91,10 +91,25 @@ final class TVNowPlayingTests: XCTestCase {
         expectFocus(transport)
         // A replacement session would start playing.
         XCTAssertEqual(transport.label, "Play")
-        for identifier in ["backward", "forward", "minimize", "info", "stop"] {
-            remote.press(.right)
-            expectFocus(app.buttons["tv.transport.\(identifier)"])
+        func walk(to last: String) {
+            for identifier in ["backward", "forward", "minimize", "info", "stop"] {
+                remote.press(.right)
+                expectFocus(app.buttons["tv.transport.\(identifier)"])
+                if identifier == last { return }
+            }
         }
+        // Behind the sheet, Right once reached Stop and Select ended the video.
+        walk(to: "info")
+        remote.press(.select)
+        let closeInfo = app.buttons["Close"]
+        expectFocus(closeInfo)
+        attachScreen("tv-production-info")
+        remote.press(.right)
+        expectFocus(closeInfo)
+        remote.press(.select)
+        XCTAssertTrue(closeInfo.waitForNonExistence(timeout: 5))
+        expectFocus(transport)
+        walk(to: "stop")
         remote.press(.select)
         XCTAssertTrue(transport.waitForNonExistence(timeout: 5))
         XCTAssertFalse(launcher.exists)
@@ -102,6 +117,32 @@ final class TVNowPlayingTests: XCTestCase {
         XCTAssertTrue(home.isSelected)
         attachScreen("tv-production-after-stop")
     }
+    /// With no free corner, the picture hides instead of covering the focused item.
+    @MainActor
+    func testTheCornerHidesWhileAFocusedItemFillsThePage() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let remote = XCUIRemote.shared
+        app.launchArguments = ["full-page-card"]
+        app.launch()
+        let status = app.staticTexts["browser.featured"]
+        let mini = app.descendants(matching: .any)["tv.mini"]
+        let launcher = app.buttons["tv.nowPlaying"], card = app.buttons["library.0"]
+        // tvOS may start on the card. Begin in the top bar, where a corner is free.
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        remote.press(.up)
+        XCTAssertTrue(mini.waitForExistence(timeout: 5))
+        let corner = mini.frame
+        XCTAssertTrue(card.frame.intersects(corner))
+        remote.press(.down)
+        XCTAssertTrue(holdsFocus(card, status: status, within: 5), "Got \(String(describing: status.value))")
+        XCTAssertTrue(mini.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(launcher.exists)
+        remote.press(.up)
+        XCTAssertTrue(mini.waitForExistence(timeout: 5))
+        XCTAssertEqual(mini.frame, corner)
+    }
+
     /// Close must give focus back to the tab in use, not only to Home.
     @MainActor
     func testClosingTheCornerOnAnotherTabReturnsToThatTab() {

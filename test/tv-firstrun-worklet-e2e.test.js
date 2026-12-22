@@ -882,6 +882,10 @@ test('A switchable TV receiver opens suspend-safe guest and linked stores', asyn
   }
   const guest = await tv.call('start', { ...options, guest: true })
   assert.equal(blobGcCutoff(guest.storageDir), '0.250000', 'suspendable guest')
-  const linked = await tv.call('start', { ...options, guest: false, storageDir: join(root, 'linked') })
+  const linked = await tv.call('start', {
+    ...options,
+    guest: false,
+    storageDir: join(root, 'linked')
+  })
   assert.equal(blobGcCutoff(linked.storageDir), '0.250000', 'suspendable linked account')
 })

@@ -256,10 +256,10 @@ class TvNowPlayingTest {
             press(Key.DirectionDown)
             focus("Minimize player")
             press(Key.DirectionRight)
-            focus("Stop")
-            press(Key.DirectionRight)
             focus("Next")
             press(Key.DirectionCenter)
+            press(Key.DirectionRight)
+            focus("Stop")
             for (label in listOf("Audio", "Subtitles", "Info")) {
                 press(Key.DirectionRight)
                 rule.onNodeWithText(label).assertIsFocused().assertIsDisplayed()
@@ -343,6 +343,10 @@ class TvNowPlayingTest {
             val content = activity.findViewById<View>(android.R.id.content)
             content.setBackgroundColor(android.graphics.Color.BLACK)
             lateinit var player: TvPlayer
+            val evening = Calendar.getInstance().apply {
+                clear()
+                set(2026, Calendar.NOVEMBER, 28, 22, 58)
+            }.let { TvClockState(it.timeInMillis, is24Hour = false) }
             activity.setContent {
                 val presentation = TvPlayer.start(1L)
                 SideEffect { player = presentation }
@@ -360,20 +364,22 @@ class TvNowPlayingTest {
                         val tabs = remember { TvTab.entries.associateWith { FocusRequester() } }
                         val launcher = remember { FocusRequester() }
                         Box(Modifier.fillMaxSize().background(TvBg)) {
-                            TvTopNavBar(
-                                activeTab = TvTab.Library,
-                                tabFocusRequesters = tabs,
-                                castActive = false,
-                                peerCount = 0L,
-                                queuedCount = 2,
-                                onSelectTab = { error("Unexpected tab selection: $it") },
-                                onOpenQueue = { error("Unexpected queue navigation") },
-                                onOpenCastQr = { error("Unexpected cast navigation") },
-                                showLinkTv = guest,
-                                onLinkTv = { error("Unexpected link navigation") },
-                                videoLauncher = launcher,
-                                onOpenVideoPlayer = presentation::showControls,
-                            )
+                            CompositionLocalProvider(LocalTvClock provides evening) {
+                                TvTopNavBar(
+                                    activeTab = TvTab.Library,
+                                    tabFocusRequesters = tabs,
+                                    castActive = false,
+                                    peerCount = 0L,
+                                    queuedCount = 2,
+                                    onSelectTab = { error("Unexpected tab selection: $it") },
+                                    onOpenQueue = { error("Unexpected queue navigation") },
+                                    onOpenCastQr = { error("Unexpected cast navigation") },
+                                    showLinkTv = guest,
+                                    onLinkTv = { error("Unexpected link navigation") },
+                                    videoLauncher = launcher,
+                                    onOpenVideoPlayer = presentation::showControls,
+                                )
+                            }
                         }
                     }
                 }
@@ -391,6 +397,12 @@ class TvNowPlayingTest {
                     assertTrue("Clipped top bar action: $node", node.boundsInWindow.width + 1f >= node.size.width)
                 }
                 if (guest) rule.onNodeWithText("Link TV").assertIsDisplayed()
+                // The widest 12-hour clock. A guest's Link TV button takes its place.
+                val time = rule.onNodeWithText("10:58 PM")
+                if (guest) time.assertDoesNotExist()
+                else time.assertIsDisplayed().fetchSemanticsNode().let {
+                    assertTrue("Clipped clock: $it", it.boundsInWindow.width + 1f >= it.size.width)
+                }
             }
             checkBar()
             rule.onNodeWithText(TvTab.Library.label).performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
@@ -399,6 +411,10 @@ class TvNowPlayingTest {
             press(Key.DirectionLeft)
             cast.assertIsFocused()
             checkBar()
+            press(Key.DirectionRight)
+            launcher.assertIsFocused()
+            press(Key.DirectionLeft)
+            cast.assertIsFocused()
             press(Key.DirectionUp)
             launcher.assertIsFocused()
             press(Key.DirectionCenter)

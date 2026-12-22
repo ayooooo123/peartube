@@ -25,7 +25,7 @@ use crate::TvReceiverApp;
 use crate::qr::qr_card;
 use crate::receiver_screens::{badge_pill, tv_album_sleeve};
 use crate::receiver_state::{
-    KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
+    KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvLink, TvOverlay, TvSourcesPickerState, TvTrackItem,
     build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes,
 };
 use crate::theme::{
@@ -503,7 +503,9 @@ impl TvReceiverApp {
     pub fn render_account_tab(&self, cx: &mut Context<Self>) -> Div {
         let sub_focused = self.nav.zone == TvFocusZone::SubBar && self.overlay.is_none();
         let content_focused = self.nav.zone == TvFocusZone::Content && self.overlay.is_none();
-        let sync_line = if self.vault.configured && self.vault.locked {
+        let sync_line = if self.link == TvLink::Lost {
+            "This TV must be linked again. Its account data is no longer on this Mac.".to_string()
+        } else if self.vault.configured && self.vault.locked {
             "Vault locked — unlock to sync account state".to_string()
         } else if self.account_sync.open {
             format!(

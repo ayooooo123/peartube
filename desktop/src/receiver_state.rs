@@ -313,8 +313,39 @@ pub fn prepare_post_pair_settings(current: &Settings, joined_channel: &str) -> S
     next
 }
 
-pub fn has_tv_account(settings: &Settings, has_linked_storage: bool) -> bool {
-    settings.has_sources() || has_linked_storage
+/// Whether the account of this TV is really here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvLink {
+    /// Never linked.
+    Unlinked,
+    Linked,
+    /// Linked once, but the engine folder with the account is gone.
+    Lost,
+}
+
+pub fn tv_link(settings: &Settings, has_linked_storage: bool) -> TvLink {
+    if has_linked_storage {
+        TvLink::Linked
+    } else if settings.onboarding_completed {
+        TvLink::Lost
+    } else {
+        TvLink::Unlinked
+    }
+}
+
+pub fn has_tv_account(settings: &Settings, link: TvLink) -> bool {
+    link == TvLink::Linked || (link == TvLink::Unlinked && settings.has_sources())
+}
+
+/// The settings to start the engine with. A TV that lost its account starts without its old channel: the engine
+/// writes a new identity as soon as it opens a channel, and the TV would look linked again.
+pub fn boot_settings(settings: &Settings, link: TvLink) -> Settings {
+    let mut boot = settings.clone();
+    if link == TvLink::Lost {
+        boot.tracker.clear();
+        boot.mnemonic.clear();
+    }
+    boot
 }
 
 pub fn standalone_restart_required_for_settings(
@@ -894,11 +925,31 @@ mod tests {
     #[test]
     fn phrase_link_restart_keeps_canonical_account_state() {
         let phrase_settings = prepare_post_pair_settings(&Settings::default(), "");
-        assert!(has_tv_account(&phrase_settings, true));
-        assert!(!has_tv_account(&phrase_settings, false));
-        let invite_settings = prepare_post_pair_settings(&Settings::default(), "deadbeef");
-        assert!(has_tv_account(&invite_settings, false));
+        assert!(has_tv_account(&phrase_settings, tv_link(&phrase_settings, true)));
+        assert!(!has_tv_account(&phrase_settings, tv_link(&phrase_settings, false)));
         assert!(peartube::worker::node_storage_dir().ends_with("node"));
+    }
+
+    #[test]
+    fn a_tv_is_linked_only_while_its_account_storage_exists() {
+        let fresh = Settings::default();
+        let follows = Settings { tracker: "cafe".into(), ..Settings::default() };
+        let by_phrase = prepare_post_pair_settings(&Settings::default(), "");
+        let by_invite = prepare_post_pair_settings(&Settings::default(), "deadbeef");
+        // settings, storage, link, takes the account start, channel at the start
+        let rows = [
+            ("fresh TV", &fresh, false, TvLink::Unlinked, false, ""),
+            ("follows a channel, never linked", &follows, false, TvLink::Unlinked, true, "cafe"),
+            ("linked by phrase", &by_phrase, true, TvLink::Linked, true, ""),
+            ("linked by invite", &by_invite, true, TvLink::Linked, true, "deadbeef"),
+            ("phrase, storage gone", &by_phrase, false, TvLink::Lost, false, ""),
+            ("invite, storage gone", &by_invite, false, TvLink::Lost, false, ""),
+        ];
+        for (name, settings, storage, link, account, channel) in rows {
+            assert_eq!(tv_link(settings, storage), link, "{name}");
+            assert_eq!(has_tv_account(settings, link), account, "{name}");
+            assert_eq!(boot_settings(settings, link).tracker, channel, "{name}");
+        }
     }
 
     #[test]

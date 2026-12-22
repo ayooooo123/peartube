@@ -23,7 +23,7 @@ use peartube::worker::{Entry, GlobalHit};
 
 use crate::TvReceiverApp;
 use crate::receiver_state::{
-    DpadNavState, LibraryFilter, PlaybackOrigin, TvFocusZone, TvOverlay, TvTab,
+    DpadNavState, LibraryFilter, PlaybackOrigin, TvFocusZone, TvLink, TvOverlay, TvTab,
     TvTitleDetailState, TvTrackItem, can_save_candidate, canonical_media_id, entry_target_meta,
     first_episode_for_season, format_bytes, matches_query_words, seasons_for_episodes,
 };
@@ -363,9 +363,11 @@ impl TvReceiverApp {
     }
 
     fn render_home_hero(&self, sub_focused: bool, cx: &mut Context<Self>) -> Div {
-        let linked = self.settings.is_onboarded();
+        let linked = self.link == TvLink::Linked;
         let all_videos = self.all_catalog_videos();
-        let headline = if let Some(first) = self.discover_items.first() {
+        let headline = if self.link == TvLink::Lost {
+            "This TV must be linked again".to_string()
+        } else if let Some(first) = self.discover_items.first() {
             format!("Featured · {}", first.title)
         } else if let Some(first_vid) = all_videos.first() {
             format!("In Your Library · {}", first_vid.title)

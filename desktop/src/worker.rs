@@ -1171,6 +1171,20 @@ impl Worker {
         self.start_with_options(settings, master_seed, None, false).await
     }
 
+    /// Starts a receiver's engine without an account: it writes no identity until the user links the TV.
+    pub async fn start_guest(&self, settings: &Settings) -> Result<Status, String> {
+        self.call_as(
+            "start",
+            json!({
+                "storageDir": node_storage_dir().to_string_lossy(),
+                "settings": settings,
+                "useReceiverKey": true,
+                "guest": true,
+            }),
+        )
+        .await
+    }
+
     pub async fn start_with_options(
         &self,
         settings: &Settings,
@@ -1401,7 +1415,7 @@ impl Worker {
     }
 
     pub async fn receiver_start(&self, name: &str, open_auth: bool) -> Result<ReceiverInfo, String> {
-        self.receiver_start_with_options(name, open_auth, None, None, None).await
+        self.receiver_start_with_options(name, open_auth, None, None, None, false).await
     }
 
     pub async fn receiver_start_with_options(
@@ -1411,10 +1425,12 @@ impl Worker {
         settings: Option<&Settings>,
         vault_key: Option<&str>,
         master_seed: Option<&str>,
+        guest: bool,
     ) -> Result<ReceiverInfo, String> {
         let mut params = json!({
             "name": name,
             "openAuth": open_auth,
+            "guest": guest,
         });
         if let Some(s) = settings {
             params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;

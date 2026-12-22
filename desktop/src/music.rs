@@ -1063,6 +1063,59 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_button_starts_on_a_random_track_and_keeps_every_track() {
+        let mut firsts = HashSet::new();
+        let mut orders = HashSet::new();
+        for seed in 1..=40 {
+            let mut q = MusicQueue::default();
+            q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), seed);
+            assert!(q.shuffle);
+            assert_eq!(q.index, 0);
+            let mut sorted = q.order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+            firsts.insert(q.current().unwrap().title.clone());
+            orders.insert(q.order);
+        }
+        assert_eq!(firsts.len(), 5, "every track can come first, got {firsts:?}");
+        assert!(orders.len() > 20, "a new seed mixes again");
+    }
+
+    #[test]
+    fn second_shuffle_replaces_the_queue_with_a_new_mix() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 1);
+        let first = q.order.clone();
+        q.next(false);
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 3);
+        assert_ne!(q.order, first);
+        assert_ne!(q.order[0], first[0], "seeds 1 and 3 start on different tracks");
+        assert_eq!(q.index, 0);
+        assert_eq!(q.queue.len(), 5);
+    }
+
+    #[test]
+    fn shuffling_one_track_plays_it_and_an_empty_list_changes_nothing() {
+        let mut q = MusicQueue::default();
+        assert!(q.play_list_with_seed(vec![], 0, "Library", Some(true), 1).is_none());
+        assert!(!q.shuffle);
+        assert!(!q.has_list());
+        assert_eq!(
+            q.play_list_with_seed(vec![track(1)], 0, "Library", Some(true), 1).unwrap().title,
+            "Track 1"
+        );
+    }
+
+    #[test]
+    fn a_tapped_row_plays_first_while_shuffle_stays_on() {
+        let mut q = MusicQueue { shuffle: true, ..MusicQueue::default() };
+        for seed in 1..=10 {
+            q.play_list_with_seed((1..=5).map(track).collect(), 3, "Tracks", None, seed);
+            assert_eq!(q.current().unwrap().title, "Track 4");
+        }
+    }
+
+    #[test]
     fn repeat_modes_and_navigation() {
         let mut q = MusicQueue::default();
         q.play_list_with_seed(vec![track(1), track(2)], 1, "Album", Some(false), 1);

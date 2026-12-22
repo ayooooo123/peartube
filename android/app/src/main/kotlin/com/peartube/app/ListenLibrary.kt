@@ -29,7 +29,7 @@ fun listenTrackRows(
  * What Shuffle all plays from the [listed] rows: every track that can play, whether it is on this phone or
  * streams from a peer. Locked and unavailable tracks drop out.
  */
-fun shuffleAllPool(listed: List<TrackRow>): List<TrackRow> = listed
+fun shuffleAllPool(listed: List<TrackRow>): List<TrackRow> = listed.filter { isPlayableMusicEntry(it.entry) }
 
 /**
  * The Albums and Artists grids with Saved on device on: every album that has at least one saved track. Each tile

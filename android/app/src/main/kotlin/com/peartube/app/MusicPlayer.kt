@@ -992,6 +992,9 @@ class MusicPlayerController(
     private var pendingRemoteState: AccountMusicState? = null
     private var persistCounter = 0
 
+    /** Library tracks that failed one after the other while shuffling; [skipFailedTrack] stops at the limit. */
+    private var failedInARow = 0
+
     /** Orders a shuffled list; tests set a seeded one. */
     internal var shuffleRandom: Random = Random.Default
 
@@ -1047,6 +1050,7 @@ class MusicPlayerController(
         autoplayJob?.cancel()
         lastAutoplaySeedKey = null
         onStartingMusic()
+        failedInARow = 0
         val step = MusicQueue.playList(_state.value, items, startIndex, sourceLabel, shuffleOn, random = shuffleRandom)
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
@@ -1671,6 +1675,29 @@ class MusicPlayerController(
         }
     }
 
+    /**
+     * While shuffling, a library track that cannot open or play gives way to the next one. Returns false when the
+     * track must show its error instead: the user tapped this very track, nothing follows, or [MAX_SHUFFLE_SKIPS]
+     * tracks failed in a row (the engine or the network is down, not one track).
+     */
+    private fun skipFailedTrack(isUserSelectedTrack: Boolean): Boolean {
+        val cur = _state.value
+        if (!cur.playing || !cur.shuffle || cur.currentTrack?.isExternalStream != false) return false
+        if (isUserSelectedTrack || cur.upNextCount == 0 || failedInARow >= MAX_SHUFFLE_SKIPS) {
+            failedInARow = 0
+            return false
+        }
+        // As a user's Next: Repeat one must not open the failed track again.
+        val step = MusicQueue.next(cur, userTriggered = true)
+        val track = step.openTrack ?: return false
+        failedInARow++
+        _state.value = step.state
+        persist(step.state)
+        openAndPlay(track, seekMs = 0L)
+        maybeRefillAutoplay()
+        return true
+    }
+
     private fun openAndPlay(
         track: TrackItem,
         seekMs: Long,
@@ -1694,6 +1721,8 @@ class MusicPlayerController(
                 val useIpcSource = bridge != null &&
                     isP2PMediaTarget(resolved.key, rawUrl, resolved.locked, resolved.sourceKind)
                 if (!useIpcSource && rawUrl.isBlank()) {
+                    ensureActive()
+                    if (skipFailedTrack(isUserSelectedTrack)) return@launch
                     _state.value = _state.value.copy(
                         playing = false,
                         buffering = false,
@@ -1740,6 +1769,7 @@ class MusicPlayerController(
                         return@withContext
                     }
                     if (opened == 0L) {
+                        if (skipFailedTrack(isUserSelectedTrack)) return@withContext
                         _state.value = _state.value.copy(
                             playing = false,
                             buffering = false,
@@ -1750,7 +1780,7 @@ class MusicPlayerController(
                     }
                     handle = opened
                     openedKey = track.key
-                    ensurePolling(opened)
+                    ensurePolling(opened, isUserSelectedTrack)
                     schedulePrefetchUpcoming()
                 }
                 return@launch
@@ -2027,7 +2057,7 @@ class MusicPlayerController(
         }
     }
 
-    private fun ensurePolling(h: Long) {
+    private fun ensurePolling(h: Long, isUserSelectedTrack: Boolean = false) {
         pollJob?.cancel()
         pollJob = scope.launch {
             while (handle == h && h != 0L) {
@@ -2066,6 +2096,11 @@ class MusicPlayerController(
                             closeHandle()
                             onPlaybackActiveChanged(false)
                         }
+                        break
+                    }
+                    if (ps.error == null) {
+                        if (ps.positionMs > 0L) failedInARow = 0
+                    } else if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) {
                         break
                     }
                     val updated = cur.copy(
@@ -2107,5 +2142,6 @@ class MusicPlayerController(
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
         private const val MAX_SOURCE_FAILOVERS = 3
+        private const val MAX_SHUFFLE_SKIPS = 5
     }
 }

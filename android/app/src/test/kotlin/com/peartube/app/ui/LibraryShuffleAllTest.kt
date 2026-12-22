@@ -195,14 +195,15 @@ class LibraryShuffleAllTest {
 
     @Test fun eachViewShufflesTheWholeLibraryFromARandomTrackAndAgainOnASecondTap() {
         val model = start(ListenTab.Albums)
+        // The first seed whose order does not start at the first track, so a fixed start cannot pass.
+        val seed = generateSequence(1) { it + 1 }.first { library.indices.shuffled(Random(it)).first() != 0 }
+        val expected = Random(seed).let { random -> List(2) { library.indices.shuffled(random) } }
+        assertNotEquals("the seed must give two different orders", expected[0], expected[1])
         for (tab in listOf(ListenTab.Albums, ListenTab.Artists, ListenTab.Tracks)) {
             model.openMusicLibrary(tab)
             rule.waitForIdle()
             assertShown(tab.name)
-            val expected = Random(3).let { random -> List(2) { library.indices.shuffled(random) } }
-            assertNotEquals("the seed must not start at the first track", 0, expected[0].first())
-            assertNotEquals("the seed must give two different orders", expected[0], expected[1])
-            model.music.shuffleRandom = Random(3)
+            model.music.shuffleRandom = Random(seed)
             for (tap in expected) {
                 shuffleAll().performClick()
                 rule.waitForIdle()

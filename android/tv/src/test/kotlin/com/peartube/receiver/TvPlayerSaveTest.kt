@@ -927,6 +927,23 @@ class TvPlayerSaveTest {
         }
     }
 
+    // A job list can show a save of the video that runs, but never a save of its audio: a Soulseek job has no music
+    // tags. So a tap on Save Audio sends its save request at once: unlike a tap on Save of the video, it reads no job
+    // list first.
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun tapOnSaveAudioReadsNoJobListBeforeItsSaveRequest() {
+        jobs = emptyList()
+        audioSave = true
+        val readsAtTheSave = AtomicInteger(-1)
+        onSave = { readsAtTheSave.set(lists.get()) }
+        onThePage {
+            val reads = lists.get()
+            compose.onNodeWithText("Save Audio").performClick()
+            waitFor("the audio save request reached the relay") { saves.get() == 1 }
+            assertEquals("job list reads from the tap on Save Audio to its save request", reads, readsAtTheSave.get())
+        }
+    }
+
     // The save request returned j1, and a job list showed j1 running. Then the engine forgot j1, but the replies to the
     // next reads of the job list are no job lists: no jobs, jobs that are no list, a job that is no object, provider
     // jobs that are no list or null, a job with no job id and no id. Such a reply shows nothing about j1: the page goes

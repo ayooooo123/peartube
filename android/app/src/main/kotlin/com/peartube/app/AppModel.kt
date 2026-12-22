@@ -5832,6 +5832,8 @@ class AppModel(private val app: Application) {
 
     private val starts = Channel<Settings>(Channel.UNLIMITED)
     private val refreshes = Channel<Unit>(Channel.CONFLATED)
+    private val lookups = RunningLookups()
+    private var lookupEnds: Job? = null
 
     init {
         val initial = settings.value
@@ -12962,6 +12964,24 @@ class AppModel(private val app: Application) {
         networkHistory.value = networkHistory.value.append(st.downBps, st.upBps, maxSamples = 40)
     }
 
+    /** Puts a list from the engine on screen. When a lookup in it is overdue, ends it and asks the engine again. */
+    private fun showEntries(loaded: List<Entry>) {
+        fun now() = android.os.SystemClock.elapsedRealtime()
+        fun publish(list: List<Entry>) {
+            entries.value = list
+            music.refreshEntries(list)
+        }
+        publish(lookups.read(loaded, now()))
+        lookupEnds?.cancel()
+        lookupEnds = scope.launch {
+            while (true) {
+                delay(lookups.nextEndIn(now()) ?: break)
+                publish(lookups.ended(entries.value, now()))
+                refreshes.trySend(Unit)
+            }
+        }
+    }
+
     private suspend fun refresh() {
         try {
             // Keep the worklet's QuickJS thread wide open once video frames are flowing.
@@ -12978,8 +12998,7 @@ class AppModel(private val app: Application) {
                     val ac = async { runCatching { worker.accountSyncStatus() }.getOrNull() }
                     recordStatus(st.await())
                     val loaded = en.await()
-                    entries.value = loaded
-                    music.refreshEntries(loaded)
+                    showEntries(loaded)
                     id.await()?.let { identity.value = it }
                     vt.await()?.let {
                         val effective = if (pendingVaultLock && !it.locked) it.copy(locked = true) else it

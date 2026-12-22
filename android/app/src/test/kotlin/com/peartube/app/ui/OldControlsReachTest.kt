@@ -381,6 +381,15 @@ class OldControlsReachTest {
                     why3 = "main's chip sat inside the Listen room; it is now a chip inside Music › Library",
                 ),
             )
+            add(
+                Reach(
+                    "Listen.Shuffle all", musicLibrary, Goal.Shows("Shuffle all"),
+                    then = Step.Press("Shuffle all") to Goal.State("shuffle the library") {
+                        it.musicState.value.run { shuffle && sourceLabel == "Library" && queue.isNotEmpty() }
+                    },
+                    why3 = "two taps reach the Library; the third starts shuffled playback",
+                ),
+            )
             // The album and artist pages keep main's Play, Shuffle and More options.
             for ((page, opener) in listOf("Album" to "Album B", "Artist" to "Band B")) {
                 val toPage = listOf(music, Step.Press(opener))

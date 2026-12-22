@@ -992,6 +992,9 @@ class MusicPlayerController(
     private var pendingRemoteState: AccountMusicState? = null
     private var persistCounter = 0
 
+    /** Orders a shuffled list; tests set a seeded one. */
+    internal var shuffleRandom: Random = Random.Default
+
     private val stateWriter = CoalescingStateWriter<MusicState>(scope, ::writeAtomicState)
 
     private fun loadPersisted(): MusicState = runCatching {
@@ -1044,7 +1047,7 @@ class MusicPlayerController(
         autoplayJob?.cancel()
         lastAutoplaySeedKey = null
         onStartingMusic()
-        val step = MusicQueue.playList(_state.value, items, startIndex, sourceLabel, shuffleOn)
+        val step = MusicQueue.playList(_state.value, items, startIndex, sourceLabel, shuffleOn, random = shuffleRandom)
         _state.value = step.state.copy(autoplayLoading = false)
         persist(step.state)
         if (step.openTrack != null) {

@@ -49,6 +49,23 @@ class MusicQueueTest {
     }
 
     @Test
+    fun shufflingAWholeListStartsAtARandomTrackAndHoldsEachTrackOnce() {
+        val tracks = (1..8).map { track(it, album = "Album A", artist = "Artist A") }
+        val firsts = (1..20).map { seed ->
+            val step = MusicQueue.playList(MusicState(), tracks, startIndex = -1, sourceLabel = "Library", shuffleOn = true, random = Random(seed))
+            assertEquals(tracks.indices.toSet(), step.state.order.toSet())
+            assertEquals(tracks.size, step.state.order.size)
+            assertEquals(0, step.state.index)
+            assertEquals(tracks[step.state.order.first()], step.openTrack)
+            step.state.order.first()
+        }
+        assertTrue("the first track varies with the seed: $firsts", firsts.toSet().size > 1)
+
+        val one = MusicQueue.playList(MusicState(), tracks.take(1), startIndex = -1, sourceLabel = "Library", shuffleOn = true)
+        assertEquals("track-1", one.openTrack?.key)
+    }
+
+    @Test
     fun toggleShuffleMixesTailAndRestoresOriginalOrderWhenOff() {
         val tracks = (1..8).map { track(it) }
         val start = MusicQueue.playList(MusicState(), tracks, startIndex = 1, sourceLabel = "Blue Train", shuffleOn = false).state

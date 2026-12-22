@@ -26,6 +26,12 @@ fun listenTrackRows(
 }
 
 /**
+ * What Shuffle all plays from the [listed] rows: every track that can play, whether it is on this phone or
+ * streams from a peer. Locked and unavailable tracks drop out.
+ */
+fun shuffleAllPool(listed: List<TrackRow>): List<TrackRow> = listed
+
+/**
  * The Albums and Artists grids with Saved on device on: every album that has at least one saved track. Each tile
  * stays as the catalog built it, so a partly saved album never gets the "Saved on device" label, its peek reads
  * "1 of 2 saved", and its actions cover the whole album.

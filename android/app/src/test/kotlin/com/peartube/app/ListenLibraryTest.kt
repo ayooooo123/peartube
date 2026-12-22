@@ -89,6 +89,26 @@ class ListenLibraryTest {
         assertEquals(listOf("So What", "Freddie Freeloader"), names(savedOnly = false))
     }
 
+    @Test
+    fun shuffleAllDropsLockedAndUnavailableTracksAndKeepsTheListsNarrowing() {
+        fun song(n: Int, local: Boolean = true) = albumTrack("album-a", n, "Artist A", "Album A", "Song $n", local)
+        val catalog = LibraryCatalog.build(listOf(song(1), song(2, local = false), song(3)))
+        fun pool(savedOnly: Boolean, filter: String) =
+            shuffleAllPool(listenTrackRows(catalog.albums, savedOnly, filter, TrackSort.LibraryOrder, ascending = true)).map { it.name }
+
+        assertEquals("a track on another peer is in", listOf("Song 1", "Song 2", "Song 3"), pool(savedOnly = false, filter = ""))
+        assertEquals(listOf("Song 1", "Song 3"), pool(savedOnly = true, filter = ""))
+        assertEquals(listOf("Song 2"), pool(savedOnly = false, filter = "Song 2"))
+        assertEquals(listOf("Song 3"), pool(savedOnly = true, filter = "Song 3"))
+        assertEquals(emptyList<String>(), pool(savedOnly = false, filter = "no such words"))
+        assertEquals(emptyList<TrackRow>(), shuffleAllPool(emptyList()))
+
+        val row = catalog.allTracks.first()
+        val locked = row.copy(item = row.item.copy(entry = song(4).copy(locked = true)))
+        val unavailable = row.copy(item = row.item.copy(entry = song(5).copy(swarmState = "settled", playable = false)))
+        assertEquals(listOf(row), shuffleAllPool(listOf(locked, row, unavailable)))
+    }
+
     private fun albumTrack(rel: String, ep: Int, artist: String, album: String, title: String, local: Boolean) = Entry(
         key = "$rel-$ep",
         id = "mb:$rel:s01e0$ep",

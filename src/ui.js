@@ -1158,7 +1158,7 @@ export const page = `<!doctype html>
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
   .listen-row { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
   .listen-row .count { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  #shuffleAll { min-height: 42px; padding: 0 22px; border-radius: var(--r-pill); }
+  #shuffleAll { min-height: 44px; padding: 0 22px; border-radius: var(--r-pill); }
   @media (max-width: 599.98px) {
     #shuffleAll { flex: 1; min-height: 48px; }
     /* Room for a five-digit count, so the pill keeps its width while the filter changes the number. */

@@ -65,6 +65,7 @@ pub mod contract_ids {
     pub const SEARCH_FIELD: &str = "search.field";
     pub const LIBRARY_SETTINGS: &str = "library.settings";
     pub const LIBRARY_HOOD: &str = "library.hood";
+    pub const LIBRARY_SHUFFLE_ALL: &str = "library.shuffleAll";
     pub const FILTERS_ALL: &str = "filters.all";
     pub const FILTERS_MOVIES: &str = "filters.movies";
     pub const FILTERS_SERIES: &str = "filters.series";

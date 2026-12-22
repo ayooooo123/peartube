@@ -3058,7 +3058,7 @@ private fun VideoPageDetails(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (entry.isSwarmVideo()) RipenessLabel(ripenessOf(entry))
+            if (entry.isSwarmVideo()) ripenessOf(entry)?.let { RipenessLabel(it) }
             Text(specs.ifBlank { "Video details" }, color = Ink, fontSize = 13.sp, modifier = Modifier.weight(1f))
             Icon(InfoIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
         }

@@ -1690,6 +1690,13 @@ object ExternalDiscoveryApi {
     private const val EXTERNAL_VIDEOS_TTL_MS = 15 * 60_000L
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
 
+    /** The late-range probe reads this many bytes near [LATE_PROBE_MEDIA_MS] of media. */
+    private const val LATE_PROBE_BYTES = 1024L
+    private const val LATE_PROBE_MEDIA_MS = 90_000L
+    private const val LATE_PROBE_TIMEOUT_MS = 5_000
+    /** Fresh visitors tried when googlevideo cuts a reply after about a minute. */
+    private const val LATE_PROBE_FRESH_VISITORS = 3
+
     /** Text-search audio sources that the engine's `discover.audio` must never use for a track. */
     private val TEXT_SEARCH_AUDIO_SOURCES = setOf(
         AudioStreamSource.BANDCAMP,
@@ -2535,15 +2542,75 @@ object ExternalDiscoveryApi {
      */
     internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): String? = withContext(Dispatchers.IO) {
         val origin = youTubeStreamOrigins[refusedUrl] ?: return@withContext null
-        val visitor = fetchYouTubeVisitorData(origin.videoId)
-        val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext null
-        val streamingData = runCatching { JSONObject(body).optJSONObject("streamingData") }.getOrNull()
-            ?: return@withContext null
-        val same = youTubeAudioCandidates(streamingData).filter { it.formatId == origin.format }
-        val best = pickYouTubeAudio(same) ?: return@withContext null
-        youTubeStreamOrigins[best.url] = origin
-        best.url
+        var lastUrl: String? = null
+        for (attempt in 0..LATE_PROBE_FRESH_VISITORS) {
+            val visitor = fetchYouTubeVisitorData(origin.videoId, forceFresh = attempt > 0)
+            if (attempt > 0 && visitor.isEmpty()) break
+            val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext lastUrl
+            val streamingData = runCatching { JSONObject(body).optJSONObject("streamingData") }.getOrNull()
+                ?: return@withContext lastUrl
+            val same = youTubeAudioCandidates(streamingData).filter { it.formatId == origin.format }
+            val best = pickYouTubeAudio(same) ?: return@withContext lastUrl
+            youTubeStreamOrigins[best.url] = origin
+            lastUrl = best.url
+            if (!isLateRangeRefused(best.url, best.contentLength, best.durationMs, origin.profile.userAgent)) {
+                if (attempt > 0) cachedVisitorData = System.currentTimeMillis() to visitor
+                return@withContext best.url
+            }
+            // googlevideo cuts this visitor's URLs after about a minute: never mint with it again.
+            // The sw.js_data fallback caches even fresh visitors, so clear after every refusal.
+            cachedVisitorData = null
+        }
+        lastUrl
     }
+
+    /**
+     * Whether googlevideo refuses a range near the one-minute mark of [url]. Replies minted for
+     * a flagged visitor serve only about the first minute of media, then answer 403.
+     * HLS, non-googlevideo hosts and unknown sizes are never reported refused.
+     */
+    private fun isLateRangeRefused(
+        url: String,
+        contentLength: Long,
+        durationMs: Long,
+        userAgent: String,
+        isHls: Boolean = false,
+    ): Boolean {
+        if (isHls || contentLength <= LATE_PROBE_BYTES || durationMs <= 0L) return false
+        val host = runCatching { URL(url).host.lowercase() }.getOrNull() ?: return false
+        if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return false
+        val start = minOf(
+            contentLength - LATE_PROBE_BYTES,
+            contentLength * minOf(LATE_PROBE_MEDIA_MS, durationMs) / durationMs,
+        )
+        val probeUrl = url + (if ('?' in url) "&" else "?") + "range=$start-${start + LATE_PROBE_BYTES - 1}"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(probeUrl)).apply {
+                requestMethod = "GET"
+                connectTimeout = LATE_PROBE_TIMEOUT_MS
+                readTimeout = LATE_PROBE_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+            }
+            val code = conn.responseCode
+            if (code == 403) {
+                logDiscoverWarn("googlevideo refused the late range at byte $start (HTTP 403)")
+                true
+            } else {
+                if (code !in 200..299) logDiscoverWarn("late range probe at byte $start -> HTTP $code")
+                false
+            }
+        } catch (e: Exception) {
+            logDiscoverWarn("late range probe failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun isLateRangeRefused(stream: ResolvedAudioStream): Boolean =
+        isLateRangeRefused(stream.streamUrl, stream.contentLength, stream.durationMs, stream.userAgent, stream.isHls)
 
     private class AudioCand(
         val url: String,
@@ -2768,13 +2835,37 @@ object ExternalDiscoveryApi {
                         }
                     }
                 }
-                val resolvedStream = outcome.stream
-                if (resolvedStream != null) {
+                val firstStream = outcome.stream
+                if (firstStream != null) {
                     AudioStreamBalancer.recordSuccess(AudioStreamSource.YOUTUBE)
-                    if (nextVisitor.isNotEmpty()) {
-                        cachedVisitorData = System.currentTimeMillis() to nextVisitor
+                    var resolvedStream: ResolvedAudioStream = firstStream
+                    var refused = isLateRangeRefused(resolvedStream)
+                    if (refused) {
+                        // googlevideo cuts this visitor's replies after about a minute of media:
+                        // drop it and mint again with fresh visitors.
+                        cachedVisitorData = null
+                        for (attempt in 1..LATE_PROBE_FRESH_VISITORS) {
+                            currentCoroutineContext().ensureActive()
+                            val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                            if (freshVisitor.isEmpty()) break
+                            val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                            val retryStream = retryOutcome.stream ?: break
+                            outcome = retryOutcome
+                            nextVisitor = retryVisitor
+                            resolvedStream = retryStream
+                            refused = isLateRangeRefused(retryStream)
+                            if (!refused) break
+                        }
                     }
-                    resolvedAudioCache[cleanId] = System.currentTimeMillis() to resolvedStream
+                    if (!refused) {
+                        if (nextVisitor.isNotEmpty()) {
+                            cachedVisitorData = System.currentTimeMillis() to nextVisitor
+                        }
+                        resolvedAudioCache[cleanId] = System.currentTimeMillis() to resolvedStream
+                    } else {
+                        // The sw.js_data fallback caches even fresh visitors: drop the cut one.
+                        cachedVisitorData = null
+                    }
                     return@withTimeoutOrNull outcome
                 }
             } else if (AudioStreamBalancer.isYouTubeBotBlocked()) {

@@ -98,6 +98,12 @@ jobs:
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      # The step above does not build the test targets. This one adds only them; it does not run the tests.
+      - name: Build the iOS test targets
+        run: >-
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build-for-testing
 
   ios:
     needs: [changes, ios-build]
@@ -165,8 +171,8 @@ jobs:
       - run: sh worklet/bare-kit.sh darwin
       - run: sh desktop/bundle.sh --engine js
       - run: sh desktop/bundle.sh --receiver --engine js
-      - name: Run the desktop library and app unit tests
-        run: cargo test --manifest-path desktop/Cargo.toml --lib --bin PearTube
+      - name: Run every desktop test (library, app, receiver, and the worklet's real IPC)
+        run: cargo test --manifest-path desktop/Cargo.toml --lib --bins --test ipc_media_read
       - name: Run the Mac updater tests (its worklet against a local testnet)
         run: "cargo test --manifest-path desktop/Cargo.toml --lib --features updater update::"
 

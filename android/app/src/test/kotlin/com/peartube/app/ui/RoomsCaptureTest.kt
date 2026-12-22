@@ -388,8 +388,8 @@ class RoomsCaptureTest {
         rule.onNodeWithTag(ContractIds.navMenu).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("Clip 1").assertIsDisplayed()
-        rule.onNode(hasContentDescription("On this phone. Still checking who else has a copy.")).assertIsDisplayed()
-        rule.onNodeWithText("Here · checking", useUnmergedTree = true).assertExists()
+        rule.onNode(hasContentDescription("On this phone.")).assertIsDisplayed()
+        rule.onNodeWithText("Here", useUnmergedTree = true).assertExists()
     }
 
     @Test @Config(qualifiers = "w320dp-h800dp-xhdpi")

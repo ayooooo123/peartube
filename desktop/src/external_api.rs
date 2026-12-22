@@ -667,7 +667,8 @@ fn peartube_entry_into_playable(
         lib_entry.stream_url = fallback_stream_url.to_string();
     }
     let entry = lib_entry.into_entry(client);
-    if entry.stream_url.trim().is_empty() {
+    // The engine sends no stream URL for its own entries: they play over IPC, by their key.
+    if entry.stream_url.trim().is_empty() && !crate::media_source::is_p2p_entry(&entry) {
         return Err("PearTube entry has no playable stream URL".into());
     }
     Ok((entry, None))
@@ -1764,6 +1765,34 @@ mod tests {
             "fileIdx": u64::from(u32::MAX) + 1
         }));
         assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn peartube_film_without_a_stream_url_plays_by_its_key() {
+        let client = ApiClient::new("http://peartube.ipc");
+        let meta = PlayTargetMeta {
+            id: "imdb:tt0000001".into(),
+            title: "Demo Film".into(),
+            year: None,
+            season: None,
+            episode: None,
+        };
+        let reply = |source: &str, key: &str| -> ExternalPlayResult {
+            serde_json::from_value(json!({
+                "mode": "peartube",
+                "kind": "peartube",
+                "source": source,
+                "streamUrl": "",
+                "entry": { "key": key, "id": "imdb:tt0000001", "title": "Demo Film", "size": 1000, "streamUrl": "" }
+            }))
+            .expect("parse play reply")
+        };
+        // The film sits on another peer: in a followed channel, or found by global search.
+        for source in ["library", "global"] {
+            let played = reply(source, "aa/imdb:tt0000001").into_playable(&meta, &client);
+            assert_eq!(played.map(|(e, ctx)| (e.key, ctx.is_none())), Ok(("aa/imdb:tt0000001".into(), true)));
+        }
+        assert!(reply("library", "").into_playable(&meta, &client).is_err());
     }
 
     #[test]

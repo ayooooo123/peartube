@@ -74,6 +74,53 @@ final class MusicHubAndCraftUITests: XCTestCase {
         XCTAssertTrue(dock.waitForNonExistence(timeout: 5))
     }
 
+    func testShuffleAllIsTheOnePlayButtonOfTheLibrary() {
+        XCTAssertTrue(element("nav.listen").waitForExistence(timeout: 15))
+        tapElement("nav.listen")
+
+        // 1. One labelled button on each section; Liked keeps its own Play and Shuffle.
+        let shuffleAll = app.buttons["library.shuffleAll"]
+        for section in ["foryou", "albums", "artists", "tracks"] {
+            tapElement("listen.section.\(section)")
+            XCTAssertTrue(shuffleAll.waitForExistence(timeout: 5), "No Shuffle all on \(section)")
+            XCTAssertTrue(shuffleAll.isEnabled, "Shuffle all is disabled on \(section)")
+            XCTAssertEqual(shuffleAll.label, "Shuffle all")
+        }
+        tapElement("listen.section.liked")
+        XCTAssertTrue(shuffleAll.waitForNonExistence(timeout: 5))
+
+        // 2. One saved chip narrows the list, and the count shows only then.
+        tapElement("listen.section.albums")
+        let count = element("listen.shuffleCount")
+        XCTAssertTrue(shuffleAll.waitForExistence(timeout: 5))
+        XCTAssertFalse(count.exists)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Saved on'")).count, 1)
+        tapElement("listen.saved")
+        XCTAssertTrue(count.waitForExistence(timeout: 5))
+        XCTAssertEqual(count.label, "2 tracks")
+        tapElement("listen.saved")
+        XCTAssertTrue(count.waitForNonExistence(timeout: 5))
+
+        // 3. A filter with no match disables the button and does not move it.
+        tapElement("listen.section.tracks")
+        tapElement("listen.tracks.filter")
+        app.typeText("quiet")
+        XCTAssertTrue(count.waitForExistence(timeout: 5))
+        XCTAssertEqual(count.label, "1 track")
+        let frame = shuffleAll.frame
+        app.typeText("zz")
+        XCTAssertTrue(app.staticTexts["0 tracks"].waitForExistence(timeout: 5))
+        XCTAssertFalse(shuffleAll.isEnabled)
+        XCTAssertEqual(shuffleAll.frame, frame)
+        app.buttons["Clear track filter"].tap()
+
+        // 4. A tap starts the music.
+        XCTAssertTrue(count.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(element("music.dock").exists)
+        shuffleAll.tap()
+        XCTAssertTrue(element("music.dock").waitForExistence(timeout: 10))
+    }
+
     func testCastMusicFromIosToAppleTvSimulator() throws {
         // Requires a running Apple TV Simulator advertising _peartube-tvcast._tcp on the local machine
         app.terminate()

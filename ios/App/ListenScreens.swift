@@ -10,6 +10,36 @@ enum ListenSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+extension LibraryCatalog {
+    func listedAlbums(savedOnly: Bool) -> [LibraryTile] {
+        savedOnly ? albums.filter(\.isFullySaved) : albums
+    }
+
+    func listedArtists(savedOnly: Bool) -> [ArtistGroup] {
+        guard savedOnly else { return artists }
+        return artists.compactMap { artist in
+            let savedAlbums = artist.albums.filter(\.isFullySaved)
+            guard !savedAlbums.isEmpty else { return nil }
+            let keys = Set(savedAlbums.map(\.key))
+            return ArtistGroup(id: artist.id, name: artist.name, albums: savedAlbums, tracks: artist.tracks.filter { keys.contains($0.albumKey) })
+        }
+    }
+
+    /// What Shuffle all plays: every playable track that the section lists. For You lists the whole library, and
+    /// Liked has its own Shuffle.
+    func shufflePool(for section: ListenSection, filter: String, savedOnly: Bool) -> [TrackRow] {
+        let listed: [TrackRow]
+        switch section {
+        case .forYou: listed = tracks
+        case .liked: listed = []
+        case .albums: listed = listedAlbums(savedOnly: savedOnly).flatMap { tracks(forAlbum: $0) }
+        case .artists: listed = listedArtists(savedOnly: savedOnly).flatMap(\.tracks)
+        case .tracks: listed = sortedTracks(filter: filter, sortBy: .library, ascending: true, savedOnly: savedOnly)
+        }
+        return listed.filter(\.entry.playable)
+    }
+}
+
 @MainActor
 struct ListenScreen: View {
     @ObservedObject var model: AppModel
@@ -40,17 +70,11 @@ struct ListenScreen: View {
     }
 
     private var filteredAlbums: [LibraryTile] {
-        savedOnly ? model.catalog.albums.filter(\.isFullySaved) : model.catalog.albums
+        model.catalog.listedAlbums(savedOnly: savedOnly)
     }
 
     private var filteredArtists: [ArtistGroup] {
-        guard savedOnly else { return model.catalog.artists }
-        return model.catalog.artists.compactMap { artist in
-            let savedAlbums = artist.albums.filter(\.isFullySaved)
-            guard !savedAlbums.isEmpty else { return nil }
-            let keys = Set(savedAlbums.map(\.key))
-            return ArtistGroup(id: artist.id, name: artist.name, albums: savedAlbums, tracks: artist.tracks.filter { keys.contains($0.albumKey) })
-        }
+        model.catalog.listedArtists(savedOnly: savedOnly)
     }
 
     private var filteredTracks: [TrackRow] {
@@ -63,35 +87,6 @@ struct ListenScreen: View {
             discoverTracks: model.listenDiscoverTracks,
             selectedMood: model.listenDiscoverGenre
         )
-    }
-
-    private var activePlayList: [TrackRow] {
-        switch section {
-        case .forYou, .albums:
-            return filteredAlbums.flatMap { model.catalog.tracks(forAlbum: $0) }
-        case .liked:
-            return model.likedSongs.compactMap { $0.resolvePlayableTrack(in: model.catalog) }
-        case .artists:
-            return filteredArtists.flatMap(\.tracks)
-        case .tracks:
-            return filteredTracks
-        }
-    }
-
-    private var activeSourceLabel: String {
-        switch section {
-        case .forYou, .albums, .artists:
-            return "Library"
-        case .liked:
-            return "Liked Songs"
-        case .tracks:
-            return trackFilter.isEmpty ? "Tracks" : "Tracks · \(trackFilter)"
-        }
-    }
-
-    private var waitingPausedTrack: TrackRow? {
-        guard let cur = music.currentTrack, !music.isPlaying else { return nil }
-        return cur
     }
 
     private let twoColumns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
@@ -115,53 +110,6 @@ struct ListenScreen: View {
                         .font(.title2.weight(.bold))
                         .foregroundStyle(PTColor.ink)
                     Spacer(minLength: 8)
-                    if hasLibraryMusic {
-                        Button {
-                            if waitingPausedTrack != nil {
-                                music.togglePlayPause()
-                            } else {
-                                music.playTrackList(activePlayList, startIndex: 0, sourceLabel: activeSourceLabel, shuffleOn: false)
-                            }
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(PTColor.pearlInk)
-                                .frame(width: 34, height: 34)
-                                .background(PTColor.pearl, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activePlayList.isEmpty && waitingPausedTrack == nil)
-                        .accessibilityLabel(waitingPausedTrack != nil ? "Resume" : "Play all")
-                        .accessibilityIdentifier("listen.playAll")
-
-                        Button {
-                            music.playTrackList(activePlayList, startIndex: nil, sourceLabel: activeSourceLabel, shuffleOn: true)
-                        } label: {
-                            Image(systemName: "shuffle")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(PTColor.ink)
-                                .frame(width: 34, height: 34)
-                                .background(PTColor.raised, in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(activePlayList.isEmpty)
-                        .accessibilityLabel("Shuffle")
-                        .accessibilityIdentifier("listen.shuffle")
-
-                        Button {
-                            savedOnly.toggle()
-                        } label: {
-                            Image(systemName: savedOnly ? "arrow.down.circle.fill" : "arrow.down.circle")
-                                .font(.body)
-                                .foregroundStyle(savedOnly ? PTColor.brandRing : PTColor.dim)
-                                .frame(width: 34, height: 34)
-                                .background(savedOnly ? PTColor.brand.opacity(0.18) : PTColor.raised, in: Circle())
-                                .overlay(Circle().strokeBorder(savedOnly ? PTColor.brand.opacity(0.7) : Color.clear, lineWidth: PTStroke.hairline))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Saved on this device")
-                        .accessibilityIdentifier("listen.saved")
-                    }
                     PTStatusDotButton(model: model)
                 }
                 .padding(.horizontal, 16)
@@ -245,11 +193,83 @@ struct ListenScreen: View {
         }
     }
 
+    // MARK: - Shuffle all
+
+    /// The first row of every section but Liked. The saved chip narrows the list and the shuffle; For You has no chip,
+    /// because its shelves do not narrow.
+    @ViewBuilder
+    private var shuffleAllRow: some View {
+        if !model.catalog.tracks.isEmpty {
+            let pool = model.catalog.shufflePool(for: section, filter: trackFilter, savedOnly: savedOnly)
+            // The first layout needs a 600 pt screen: 568 pt between the 16 pt margins.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    shuffleAllButton(pool, fullWidth: false)
+                    savedChip
+                    shuffleCount(pool)
+                    Spacer(minLength: 0)
+                }
+                .frame(minWidth: 568)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        shuffleAllButton(pool, fullWidth: true)
+                        shuffleCount(pool)
+                    }
+                    savedChip
+                }
+            }
+        }
+    }
+
+    private func shuffleAllButton(_ pool: [TrackRow], fullWidth: Bool) -> some View {
+        Button {
+            music.playTrackList(pool, sourceLabel: "Library", shuffleOn: true)
+        } label: {
+            Label("Shuffle all", systemImage: "shuffle")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(PTColor.pearlInk)
+                .padding(.horizontal, 22)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .frame(height: 48)
+                .background(PTColor.pearl, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(pool.isEmpty)
+        .opacity(pool.isEmpty ? 0.4 : 1)
+        .accessibilityIdentifier(PTContractID.libraryShuffleAll)
+    }
+
+    @ViewBuilder
+    private var savedChip: some View {
+        if section != .forYou {
+            PTChipButton(title: "Saved on device", selected: savedOnly, identifier: "listen.saved") {
+                savedOnly.toggle()
+            }
+        }
+    }
+
+    /// Shown only while the list is narrowed. The minimum width keeps the button in place when the number changes.
+    @ViewBuilder
+    private func shuffleCount(_ pool: [TrackRow]) -> some View {
+        let filtering = !trackFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if (savedOnly && section != .forYou) || (filtering && section == .tracks) {
+            Text(plural(pool.count, "track", "tracks"))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(PTColor.dim)
+                .lineLimit(1)
+                .frame(minWidth: 72, alignment: .leading)
+                .accessibilityIdentifier("listen.shuffleCount")
+        }
+    }
+
     // MARK: - For You Hub
 
     private var forYouBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
+                shuffleAllRow
+                    .padding(.horizontal, 16)
                 LikedSongsQuickHeroCard(
                     count: model.likedSongs.count,
                     onOpen: { onNavigate(.likedSongs) },
@@ -357,17 +377,7 @@ struct ListenScreen: View {
     private var albumsBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                if !model.catalog.albums.isEmpty {
-                    HStack {
-                        PTChipButton(title: "Saved on device", selected: savedOnly) {
-                            savedOnly.toggle()
-                        }
-                        Spacer()
-                        Text(plural(filteredAlbums.count, "album", "albums"))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(PTColor.dim)
-                    }
-                }
+                shuffleAllRow
 
                 if filteredAlbums.isEmpty {
                     emptyListenState(savedOnly ? "No albums are saved on this device yet." : "No albums in your library yet.")
@@ -392,6 +402,8 @@ struct ListenScreen: View {
     private var artistsBody: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
+                shuffleAllRow
+
                 if filteredArtists.isEmpty {
                     emptyListenState(savedOnly ? "No artists with saved albums yet." : "No artists in your library yet.")
                 } else {
@@ -430,9 +442,10 @@ struct ListenScreen: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 if !model.catalog.tracks.isEmpty {
+                    shuffleAllRow
                     tracksToolbar
                     if filteredTracks.isEmpty {
-                        emptyListenState(trackFilter.isEmpty ? "No tracks in your library yet." : "No tracks match \"\(trackFilter)\".")
+                        emptyListenState(trackFilter.isEmpty ? "No tracks are saved on this device yet." : "No tracks match \"\(trackFilter)\".")
                     } else {
                         let list = filteredTracks
                         LazyVStack(spacing: 0) {
@@ -592,7 +605,7 @@ struct ListenScreen: View {
                 HStack(spacing: 4) {
                     Text(sortField == .library ? "Order" : sortField.rawValue)
                         .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down").font(.caption2)
+                    Image(systemName: sortAscending ? "arrow.up" : "arrow.down").font(.caption2.weight(.semibold))
                 }
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(PTColor.ink)
@@ -600,21 +613,8 @@ struct ListenScreen: View {
                 .padding(.vertical, 9)
                 .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
             }
-            .accessibilityLabel("Sort tracks: \(sortField.rawValue)")
+            .accessibilityLabel("Sort tracks: \(sortField.rawValue), \(sortAscending ? "ascending" : "descending")")
             .accessibilityIdentifier("listen.tracks.sort")
-
-            Button {
-                sortAscending.toggle()
-            } label: {
-                Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(PTColor.ink)
-                    .frame(width: 38, height: 38)
-                    .ptCard(fill: PTColor.raised, cornerRadius: PTRadius.control)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(sortAscending ? "Ascending order" : "Descending order")
-            .accessibilityIdentifier("listen.tracks.sortDirection")
         }
     }
 
@@ -738,18 +738,10 @@ private struct ListenTrackRow: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        if isCurrent {
-                            Image(systemName: music.isPlaying ? "waveform" : "pause.fill")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.brand)
-                        }
-                        if let quality = row.qualityLabel {
-                            Text(quality)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(row.entry.isYouTube ? PTColor.warn : PTColor.dim)
-                                .lineLimit(1)
-                        }
+                    if isCurrent {
+                        Image(systemName: music.isPlaying ? "waveform" : "pause.fill")
+                            .font(.caption)
+                            .foregroundStyle(PTColor.brand)
                     }
                 }
                 .padding(.vertical, 10)

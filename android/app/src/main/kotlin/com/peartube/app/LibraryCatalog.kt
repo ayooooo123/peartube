@@ -259,7 +259,7 @@ fun isStreamableLibraryEntry(e: Entry): Boolean {
     if (e.key.isBlank()) return false
     // A swarm we actually probed that reports no seeders and no complete local copy is genuinely
     // unplayable: hide it and let the external/Discover fallback take over. While the swarm is still
-    // 'discovering' (or an older engine sent no field), keep the structural rule so a cold boot never
+    // 'discovering' or 'idle' (or an older engine sent no field), keep the structural rule so a cold boot never
     // flickers the library empty.
     if (e.swarmState.equals("settled", ignoreCase = true) && e.playable == false) return false
     val isP2pSource = e.sourceKind.equals("channel", ignoreCase = true) ||

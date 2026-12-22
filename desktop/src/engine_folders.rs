@@ -17,6 +17,8 @@ enum Holds {
     Account,
     /// Nobody can tell, so it may be an account.
     Unreadable,
+    /// An account in `trackers/` that the engine does not take over from there.
+    Stuck,
     /// The engine's store without an identity: a channel, or what a guest start left.
     Data,
     Nothing,
@@ -34,6 +36,20 @@ fn holds(dir: &Path, files: &[&str]) -> Holds {
     }
 }
 
+/// The engine's rules for `trackers/`, from worklet/helpers.js. The test runs the engine's own code against them.
+/// `isUnusedDir`: it takes a store over only if `node/` is missing or an empty folder, and not a link.
+fn is_unused(dir: &Path) -> bool {
+    match dir.symlink_metadata() {
+        Ok(meta) => meta.is_dir() && std::fs::read_dir(dir).is_ok_and(|mut files| files.next().is_none()),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// `isNodeStore`: a real folder with a real `corestore/`.
+fn is_node_store(dir: &Path) -> bool {
+    [dir.to_path_buf(), dir.join("corestore")].iter().all(|it| it.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+}
+
 fn in_node(root: &Path) -> Holds {
     holds(&root.join("node"), ACCOUNT_FILES)
 }
@@ -48,18 +64,24 @@ fn in_trackers(root: &Path) -> Holds {
     let found: Vec<Holds> = entries
         .map(|entry| match entry {
             Ok(entry) if entry.path().is_file() => Holds::Nothing,
-            Ok(entry) => holds(&entry.path(), ACCOUNT_FILES),
+            Ok(entry) => match holds(&entry.path(), ACCOUNT_FILES) {
+                Holds::Account | Holds::Data if !is_node_store(&entry.path()) => Holds::Stuck,
+                found => found,
+            },
             Err(_) => Holds::Unreadable,
         })
         .collect();
-    [Holds::Unreadable, Holds::Account, Holds::Data].into_iter().find(|it| found.contains(it)).unwrap_or(Holds::Nothing)
+    [Holds::Unreadable, Holds::Account, Holds::Stuck, Holds::Data]
+        .into_iter()
+        .find(|it| found.contains(it))
+        .unwrap_or(Holds::Nothing)
 }
 
 /// What the engine would open in this root.
 fn in_root(root: &Path) -> Holds {
-    match in_node(root) {
-        Holds::Nothing => in_trackers(root),
-        found => found,
+    match (in_node(root), in_trackers(root)) {
+        (Holds::Nothing, Holds::Account | Holds::Data) if !is_unused(&root.join("node")) => Holds::Stuck,
+        (Holds::Nothing, found) | (found, _) => found,
     }
 }
 
@@ -69,10 +91,12 @@ fn in_cast(root: &Path) -> Holds {
 
 /// An account in the new place wins. After that, whatever may be one: a store without an identity never hides it.
 fn keep_old(old: Holds, new: Holds) -> bool {
-    use Holds::{Account, Data, Nothing, Unreadable};
+    use Holds::{Account, Data, Nothing, Stuck, Unreadable};
     match (old, new) {
         (_, Account | Unreadable) => false,
         (Account | Unreadable, _) => true,
+        (_, Stuck) => false,
+        (Stuck, _) => true,
         (_, Data) => false,
         (Data, Nothing) => true,
         (Nothing, Nothing) => false,
@@ -97,7 +121,7 @@ pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
 pub fn account(node: &Path) -> AccountStorage {
     match node.parent().map_or(Holds::Nothing, in_root) {
         Holds::Account => AccountStorage::Present,
-        Holds::Unreadable => AccountStorage::Unreadable,
+        Holds::Unreadable | Holds::Stuck => AccountStorage::Unreadable,
         Holds::Data | Holds::Nothing => AccountStorage::Absent,
     }
 }
@@ -124,24 +148,43 @@ fn locked_by_another(file: &Path) -> bool {
 /// Moves the account and the receiver's folder, each with one rename. What does not move is used where it is
 /// (`choose`), and the next launch tries again. Call it once, after the single-instance lock.
 ///
-/// Returns `false` if an app from before that lock has a store open. Then this launch must not start the engine: it
-/// would open, or take over, a store that is in use.
-pub fn prepare(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> bool {
-    if old_root == new_root {
-        return true;
+/// Only after `Ready` may this launch start the engine.
+pub fn prepare(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> Start {
+    if old_root != new_root {
+        if ["node", "trackers", "cast"].iter().any(|name| in_use(&old_root.join(name))) {
+            eprintln!("PearTube: another PearTube has the library in Caches open");
+            return Start::OtherAppOpen;
+        }
+        move_out(old_root, new_root, rename);
     }
-    if ["node", "trackers", "cast"].iter().any(|name| in_use(&old_root.join(name))) {
-        eprintln!("PearTube: another PearTube has the library in Caches open");
-        return false;
+    let node = choose(old_root, new_root).node;
+    match node.parent() {
+        Some(root) if in_root(root) == Holds::Stuck => {
+            eprintln!("PearTube: the engine cannot open the account in {}", root.join("trackers").display());
+            Start::Stuck(root.to_path_buf())
+        }
+        _ => Start::Ready,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    Ready,
+    /// An app from before the single-instance lock has a store open. The engine would open it, or take it over.
+    OtherAppOpen,
+    /// This root has an account that the engine would pass over, and it would write a new one.
+    Stuck(PathBuf),
+}
+
+fn move_out(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) {
     let (account, cast) = ((in_root(old_root), in_root(new_root)), (in_cast(old_root), in_cast(new_root)));
     if [account.0, account.1, cast.0, cast.1].contains(&Holds::Unreadable) {
         eprintln!("PearTube: nothing moves out of Caches: a folder cannot be read");
-        return true;
+        return;
     }
     let move_one = |name: &str, must_be_free: &[&str]| {
         let old = old_root.join(name);
-        let moved = if must_be_free.iter().any(|name| new_root.join(name).symlink_metadata().is_ok()) {
+        let moved = if must_be_free.iter().any(|name| !is_unused(&new_root.join(name))) {
             Err(io::Error::other("Application Support has such a folder too"))
         } else if old.is_symlink() {
             // Someone put the folder elsewhere on purpose, and a relative link would break.
@@ -157,12 +200,13 @@ pub fn prepare(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) -
     if keep_old(account.0, account.1) {
         // Only the folder that the engine would open: a leftover trackers/ beside an account stays.
         let name = if in_node(old_root) == Holds::Nothing { "trackers" } else { "node" };
-        move_one(name, &["node", name]);
+        if name == "node" || in_trackers(old_root) != Holds::Stuck {
+            move_one(name, &["node", name]);
+        }
     }
     if keep_old(cast.0, cast.1) {
         move_one("cast", &["cast"]);
     }
-    true
 }
 
 #[cfg(test)]
@@ -175,13 +219,40 @@ mod tests {
     const LOG: &str = "node/diagnostics.log";
     const CAST: &str = "cast/receiver.json";
     const TRACKERS: &str = "trackers/default/identity.json";
+    /// The engine takes over only a folder with a `corestore/`.
+    const TRACKERS_STORE: &str = "trackers/default/corestore/db/CURRENT";
     const TRACKERS_LOG: &str = "trackers/diagnostics.log";
+
+    /// Runs the engine's own take-over (worklet/helpers.js) in each place that this launch would open, and names
+    /// the account that `node/` has then by the place where it was written.
+    fn opened_by_the_engine(launches: &[&Roots]) -> Vec<String> {
+        let nodes: Vec<PathBuf> = launches.iter().map(|roots| roots.choose().node).collect();
+        let engine = "import { adoptLegacyNodeStore } from './worklet/helpers.js'
+            for (const node of process.argv.slice(1)) adoptLegacyNodeStore(node, {})";
+        let ran = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", engine])
+            .args(&nodes)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run node");
+        assert!(ran.success());
+        let account = |node: &PathBuf| {
+            ["identity.json", "vault.enc", "corestore/db/CURRENT"]
+                .iter()
+                .find_map(|file| std::fs::read_to_string(node.join(file)).ok())
+                .unwrap_or_default()
+        };
+        nodes.iter().map(account).collect()
+    }
 
     struct Roots(PathBuf);
 
     impl Roots {
         fn new(old: &[&str], new: &[&str]) -> Self {
-            let root = std::env::temp_dir().join(format!("peartube-engine-folders-{:?}", std::thread::current().id()));
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("peartube-engine-folders-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let roots = Self(root);
             for (at, files) in [("Caches", old), ("Support", new)] {
@@ -193,22 +264,14 @@ mod tests {
             }
             roots
         }
-        fn prepare(&self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> bool {
+        fn prepare(&self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> Start {
             prepare(&self.0.join("Caches"), &self.0.join("Support"), rename)
         }
         fn choose(&self) -> Folders {
             choose(&self.0.join("Caches"), &self.0.join("Support"))
         }
-        /// The account that the engine opens, named by the place where it was written: from `node/`, or taken over
-        /// from the `trackers/` beside it when `node/` is missing or empty (worklet/helpers.js).
         fn opened(&self) -> String {
-            let node = self.choose().node;
-            let unused = std::fs::read_dir(&node).map_or(true, |mut files| files.next().is_none());
-            let store = if unused { node.with_file_name("trackers").join("default") } else { node };
-            ["identity.json", "vault.enc", "corestore/db/CURRENT"]
-                .iter()
-                .find_map(|file| std::fs::read_to_string(store.join(file)).ok())
-                .unwrap_or_default()
+            opened_by_the_engine(&[self]).remove(0)
         }
         /// Every file below a root: what moved, what stayed, and that nothing is lost.
         fn files(&self, root: &str) -> Vec<String> {
@@ -240,8 +303,11 @@ mod tests {
 
     #[test]
     fn the_account_moves_out_of_caches_once_and_is_never_passed_over() {
-        // name, files in Caches and in Application Support, the same after the launch, the account that opens
+        // name, files in Caches and in Application Support, the same after the launch, the account that opens; `STUCK`
+        // if the engine would open none of them, so the launch must stop
+        const STUCK: &str = "stuck";
         type Files = &'static [&'static str];
+        const BEFORE_769: Files = &[TRACKERS_STORE, TRACKERS];
         let rows: &[(&str, Files, Files, Files, Files, &str)] = &[
             ("first launch", &[CAST, NODE], &[], &[], &[CAST, NODE], "Caches node/identity.json"),
             ("a vault without an identity file", &[VAULT], &[], &[], &[VAULT], "Caches node/vault.enc"),
@@ -254,36 +320,58 @@ mod tests {
             ("the new one has only a guest's store", &[NODE], &[STORE], &[NODE], &[STORE], "Caches node/identity.json"),
             ("a store against a log", &[STORE], &[LOG], &[STORE], &[LOG], "Caches node/corestore/db/CURRENT"),
             ("neither has an account", &[LOG], &[LOG], &[LOG], &[LOG], ""),
-            ("before #769", &[TRACKERS], &[], &[], &[TRACKERS], "Caches trackers/default/identity.json"),
-            ("before #769, a log in the new trackers", &[TRACKERS], &[TRACKERS_LOG], &[TRACKERS], &[TRACKERS_LOG], "Caches trackers/default/identity.json"),
-            ("before #769, a log in the new node", &[TRACKERS], &[LOG], &[TRACKERS], &[LOG], "Caches trackers/default/identity.json"),
-            ("before #769, a log in the old node", &[LOG, TRACKERS], &[], &[LOG], &[TRACKERS], "Caches trackers/default/identity.json"),
-            ("a leftover from before #769", &[NODE, TRACKERS], &[], &[TRACKERS], &[NODE], "Caches node/identity.json"),
+            ("before #769", BEFORE_769, &[], &[], BEFORE_769, "Caches trackers/default/identity.json"),
+            ("before #769, a log in the new trackers", BEFORE_769, &[TRACKERS_LOG], BEFORE_769, &[TRACKERS_LOG], "Caches trackers/default/identity.json"),
+            ("before #769, a log in the new node", BEFORE_769, &[LOG], BEFORE_769, &[LOG], "Caches trackers/default/identity.json"),
+            ("before #769, a log in the old node", &[LOG, TRACKERS_STORE, TRACKERS], &[], &[LOG], BEFORE_769, "Caches trackers/default/identity.json"),
+            ("before #769, a log in both nodes", &[LOG, TRACKERS_STORE, TRACKERS], &[LOG], &[LOG, TRACKERS_STORE, TRACKERS], &[LOG], STUCK),
+            ("before #769, logs in the old node and the new trackers", &[LOG, TRACKERS_STORE, TRACKERS], &[TRACKERS_LOG], &[LOG, TRACKERS_STORE, TRACKERS], &[TRACKERS_LOG], STUCK),
+            ("before #769, without a corestore", &[TRACKERS], &[], &[TRACKERS], &[], STUCK),
+            ("before #769, stuck, but the new place has an account", &[LOG, TRACKERS_STORE, TRACKERS], &[NODE], &[LOG, TRACKERS_STORE, TRACKERS], &[NODE], "Support node/identity.json"),
+            ("a leftover from before #769", &[NODE, TRACKERS_STORE, TRACKERS], &[], BEFORE_769, &[NODE], "Caches node/identity.json"),
             ("a log in the new trackers", &[NODE], &[TRACKERS_LOG], &[], &[NODE, TRACKERS_LOG], "Caches node/identity.json"),
         ];
+        let mut launched = Vec::new();
         for (name, old, new, old_left, new_left, opened) in rows {
             let roots = Roots::new(old, new);
             // The second launch must change nothing.
             for launch in ["first", "second"] {
-                assert!(roots.prepare(rename), "{name}");
+                let start = if *opened == STUCK { Start::Stuck(roots.0.join("Caches")) } else { Start::Ready };
+                assert_eq!(roots.prepare(rename), start, "{name}, {launch} launch");
                 assert_eq!(roots.files("Caches"), *old_left, "{name}: Caches, {launch} launch");
                 assert_eq!(roots.files("Support"), *new_left, "{name}: Application Support, {launch} launch");
-                assert_eq!(roots.opened(), *opened, "{name}, {launch} launch");
             }
+            launched.push(roots);
+        }
+        let opens = opened_by_the_engine(&launched.iter().collect::<Vec<_>>());
+        for ((name, .., opened), found) in rows.iter().zip(opens) {
+            assert_eq!(found, if *opened == STUCK { "" } else { opened }, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_linked_node_folder_blocks_the_take_over_as_in_the_engine() {
+        for (new, stuck) in [(&[][..], false), (&[LOG][..], true)] {
+            let roots = Roots::new(&[TRACKERS_STORE, TRACKERS], new);
+            std::fs::create_dir(roots.0.join("empty")).unwrap();
+            std::os::unix::fs::symlink("../empty", roots.0.join("Caches/node")).unwrap();
+            let start = if stuck { Start::Stuck(roots.0.join("Caches")) } else { Start::Ready };
+            assert_eq!(roots.prepare(rename), start);
+            assert_eq!(roots.opened(), if stuck { "" } else { "Caches trackers/default/identity.json" });
         }
     }
 
     #[test]
     fn what_cannot_move_is_used_where_it_is() {
-        for (files, opened) in [(&[CAST, NODE][..], "Caches node/identity.json"), (&[TRACKERS], "Caches trackers/default/identity.json")] {
+        for (files, opened) in [(&[CAST, NODE][..], "Caches node/identity.json"), (&[TRACKERS_STORE, TRACKERS], "Caches trackers/default/identity.json")] {
             let roots = Roots::new(files, &[]);
-            assert!(roots.prepare(|_, _| Err(io::ErrorKind::CrossesDevices.into())));
+            assert_eq!(roots.prepare(|_, _| Err(io::ErrorKind::CrossesDevices.into())), Start::Ready);
             assert_eq!(roots.files("Caches"), files);
             assert_eq!(roots.opened(), opened);
         }
         // The receiver's folder on its own: its key pair is what the paired phones know.
         let roots = Roots::new(&[CAST], &["cast/diagnostics.log"]);
-        assert!(roots.prepare(rename));
+        assert_eq!(roots.prepare(rename), Start::Ready);
         assert_eq!(roots.choose().cast, roots.0.join("Caches/cast"));
     }
 
@@ -291,7 +379,7 @@ mod tests {
     fn a_linked_folder_stays_a_working_link() {
         let roots = Roots::new(&["elsewhere/identity.json"], &[]);
         std::os::unix::fs::symlink("elsewhere", roots.0.join("Caches/node")).unwrap();
-        assert!(roots.prepare(rename));
+        assert_eq!(roots.prepare(rename), Start::Ready);
         assert_eq!(roots.opened(), "Caches elsewhere/identity.json");
     }
 
@@ -299,7 +387,7 @@ mod tests {
     fn one_place_for_both_moves_nothing() {
         let roots = Roots::new(&[NODE], &[]);
         let only = roots.0.join("Caches");
-        assert!(prepare(&only, &only, |_, _| panic!("nothing to move")));
+        assert_eq!(prepare(&only, &only, |_, _| panic!("nothing to move")), Start::Ready);
         assert_eq!(choose(&only, &only).node, only.join("node"));
     }
 
@@ -314,7 +402,7 @@ mod tests {
             ("the old store", &[STORE], &[LOG], "Caches/node/corestore", "Caches/node", AccountStorage::Unreadable),
             ("the new account", &[CAST, NODE], &[NODE], "Support/node", "Support/node", AccountStorage::Unreadable),
             ("the old one beside a new account", &[CAST, NODE], &[NODE], "Caches/node", "Support/node", AccountStorage::Present),
-            ("before #769", &[TRACKERS], &[], "Caches/trackers/default", "Caches/node", AccountStorage::Unreadable),
+            ("before #769", &[TRACKERS_STORE, TRACKERS], &[], "Caches/trackers/default", "Caches/node", AccountStorage::Unreadable),
         ];
         for (name, old, new, blocked, node, known) in rows {
             let roots = Roots::new(old, new);
@@ -325,7 +413,7 @@ mod tests {
             let used = roots.choose().node;
             let found = account(&used);
             mode(0o700);
-            assert!(ready, "{name}");
+            assert_eq!(ready, Start::Ready, "{name}");
             assert_eq!(used, roots.0.join(node), "{name}");
             assert_eq!(found, known, "{name}");
             assert_eq!(roots.files("Caches"), old, "{name}: Caches");
@@ -351,9 +439,9 @@ mod tests {
         let while_open = roots.files("Caches");
         drop(app.stdin.take());
         app.wait().unwrap();
-        assert!(!ready, "this launch must not start the engine");
+        assert_eq!(ready, Start::OtherAppOpen, "this launch must not start the engine");
         assert_eq!(while_open, [LOCK, TRACKERS], "nothing moves");
-        assert!(roots.prepare(rename), "the older app has ended");
+        assert_eq!(roots.prepare(rename), Start::Ready, "the older app has ended");
         assert_eq!(roots.files("Support"), [LOCK, TRACKERS]);
     }
 }

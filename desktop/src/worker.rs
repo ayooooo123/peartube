@@ -1706,15 +1706,26 @@ pub fn engine_account() -> AccountStorage {
 }
 
 /// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
-/// returns `false`, a PearTube from before that lock is running: the user has been told, and this app must end.
+/// returns `false`, the engine must not start: the user has been told why, and this app must end.
 pub fn prepare_engine_folders() -> bool {
-    let ready = engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new));
-    if !ready {
-        let alert = "display alert \"Another PearTube is open\" message \
-                     \"An older PearTube is using your library. Quit it, then open this one again.\"";
-        let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert]).status();
-    }
-    ready
+    let (title, message) = match engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new)) {
+        engine_folders::Start::Ready => return true,
+        engine_folders::Start::OtherAppOpen => (
+            "Another PearTube is open",
+            "An older PearTube is using your library. Quit it, then open this one again.".to_string(),
+        ),
+        engine_folders::Start::Stuck(root) => (
+            "PearTube can't open your account",
+            format!(
+                "It is in the trackers folder, in a place where this version does not take it over. PearTube changed \
+                 nothing.\n\nThe folder: {}",
+                root.display()
+            ),
+        ),
+    };
+    let alert = "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv)\nend run";
+    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert, title, &message]).status();
+    false
 }
 
 /// Every receiver start names its folder. The worklet keeps the last one, so after a link in the same run the

@@ -42,9 +42,34 @@ export function parseNzb(xmlText) {
   return files
 }
 
+// CRC-32 (IEEE 802.3), the checksum yEnc puts in `pcrc32`/`crc32`. Bare has no zlib.crc32; this
+// table loop costs about 2 ms per 750 KB article in both Node and Bare.
+const CRC_TABLE = new Int32Array(256)
+for (let i = 0; i < 256; i++) {
+  let c = i
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+  CRC_TABLE[i] = c
+}
+
+function crc32(bytes) {
+  let c = -1
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ -1) >>> 0
+}
+
+const PCRC32_RE = /(?:^|\s)pcrc32=([0-9a-f]{8})(?=\s|$)/i
+const CRC32_RE = /(?:^|\s)crc32=([0-9a-f]{8})(?=\s|$)/i
+
+// Decodes one yEnc article and proves the part whole before any byte is used: the decoded length
+// must equal the part's span (`=ypart begin/end`, or `size` on a single-part article), and its
+// `pcrc32` (`crc32` on a single-part article) must match when present. yEnc lines carry no
+// offsets, so a duplicated, missing or damaged line would otherwise yield wrong bytes silently.
 export function decodeYenc(rawText) {
   const lines = String(rawText || '').split(/\r?\n/)
   let inBody = false
+  let sawHeader = false
+  let sawPart = false
+  let endLine = null
   let begin = 0
   let end = 0
   let totalSize = 0
@@ -53,18 +78,23 @@ export function decodeYenc(rawText) {
   for (const line of lines) {
     if (line.startsWith('=ybegin ')) {
       inBody = true
+      sawHeader = true
       const sz = /\bsize=(\d+)/.exec(line)
       if (sz) totalSize = Number(sz[1])
       continue
     }
     if (line.startsWith('=ypart ')) {
+      sawPart = true
       const b = /\bbegin=(\d+)/.exec(line)
       const e = /\bend=(\d+)/.exec(line)
       if (b) begin = Number(b[1]) - 1
       if (e) end = Number(e[1])
       continue
     }
-    if (line.startsWith('=yend ')) break
+    if (line.startsWith('=yend ')) {
+      endLine = line
+      break
+    }
     if (!inBody) continue
     let escaped = false
     for (let i = 0; i < line.length; i++) {
@@ -80,7 +110,21 @@ export function decodeYenc(rawText) {
       }
     }
   }
-  return { bytes: b4a.from(out), begin, end, totalSize }
+  if (!sawHeader) throw new Error('Missing yEnc header')
+  if (!sawPart) {
+    if (!totalSize) throw new Error('Missing yEnc decoded size')
+    begin = 0
+    end = totalSize
+  }
+  if (!(end > begin)) throw new Error('Invalid yEnc part span')
+  const span = end - begin
+  if (out.length > span) throw new Error('NNTP data exceeds its yEnc span')
+  if (out.length < span) throw new Error('NNTP article is shorter than its =ypart span')
+  const bytes = b4a.from(out)
+  const crc =
+    (endLine && PCRC32_RE.exec(endLine)) || (endLine && !sawPart && CRC32_RE.exec(endLine))
+  if (crc && parseInt(crc[1], 16) !== crc32(bytes)) throw new Error('NNTP part fails its yEnc CRC')
+  return { bytes, begin, end, totalSize }
 }
 
 async function openNntpSocket(server, timeoutMs) {

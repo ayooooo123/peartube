@@ -2558,7 +2558,8 @@ object ExternalDiscoveryApi {
                 return@withContext best.url
             }
             // googlevideo cuts this visitor's URLs after about a minute: never mint with it again.
-            if (attempt == 0) cachedVisitorData = null
+            // The sw.js_data fallback caches even fresh visitors, so clear after every refusal.
+            cachedVisitorData = null
         }
         lastUrl
     }
@@ -2861,6 +2862,9 @@ object ExternalDiscoveryApi {
                             cachedVisitorData = System.currentTimeMillis() to nextVisitor
                         }
                         resolvedAudioCache[cleanId] = System.currentTimeMillis() to resolvedStream
+                    } else {
+                        // The sw.js_data fallback caches even fresh visitors: drop the cut one.
+                        cachedVisitorData = null
                     }
                     return@withTimeoutOrNull outcome
                 }

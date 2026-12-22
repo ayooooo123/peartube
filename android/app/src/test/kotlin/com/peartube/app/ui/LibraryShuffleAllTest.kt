@@ -19,6 +19,7 @@ import com.peartube.app.Entry
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ListenTab
 import com.peartube.app.MusicMeta
+import com.peartube.app.MusicPlayerController
 import com.peartube.app.RepeatMode
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.player.NativePlayer
@@ -49,6 +50,7 @@ import org.robolectric.annotation.Implements
 import java.io.File
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
@@ -66,29 +68,32 @@ class LibraryShuffleAllTest {
     private val models = mutableListOf<AppModel>()
     private lateinit var activity: ComponentActivity
 
-    /** Tracks whose key is in [cannotOpen] never open; those in [cannotPlay] open, then report an error. */
+    /** How a track fares: it never opens, it opens and then reports an error, or it plays. */
+    enum class Outcome { CannotOpen, CannotPlay, Plays }
+
+    /** The tracks opened first take their outcome from [first], in order; every later one gets [rest]. */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
     class Player {
         companion object {
-            val cannotOpen: MutableSet<String> = ConcurrentHashMap.newKeySet()
-            val cannotPlay: MutableSet<String> = ConcurrentHashMap.newKeySet()
+            val first = ConcurrentLinkedQueue<Outcome>()
+            @Volatile var rest = Outcome.Plays
             private val handles = AtomicLong()
-            private val opened = ConcurrentHashMap<Long, String>()
+            private val opened = ConcurrentHashMap<Long, Outcome>()
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             @JvmStatic @JvmOverloads @Implementation
             fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
-                val key = url.substringAfterLast('/')
-                if (key in cannotOpen) return 0L
-                return handles.incrementAndGet().also { opened[it] = key }
+                val outcome = first.poll() ?: rest
+                if (outcome == Outcome.CannotOpen) return 0L
+                return handles.incrementAndGet().also { opened[it] = outcome }
             }
             @JvmStatic @Implementation fun close(handle: Long) {}
             @JvmStatic @Implementation fun play(handle: Long) {}
             @JvmStatic @Implementation fun pause(handle: Long) {}
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun state(handle: Long): String =
-                if (opened[handle] in cannotPlay) {
+                if (opened[handle] == Outcome.CannotPlay) {
                     """{"positionMs":0,"playing":false,"buffering":false,"ended":false,"error":"no peer answered","tracks":[]}"""
                 } else {
                     """{"positionMs":500,"durationMs":120000,"playing":true,"buffering":false,"ended":false,"tracks":[]}"""
@@ -106,8 +111,8 @@ class LibraryShuffleAllTest {
             (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
         }
         ExternalDiscoveryApi.clearnetRequestHook = null
-        Player.cannotOpen.clear()
-        Player.cannotPlay.clear()
+        Player.first.clear()
+        Player.rest = Outcome.Plays
     }
 
     private fun song(album: String, n: Int, local: Boolean = true) = Entry(
@@ -134,11 +139,18 @@ class LibraryShuffleAllTest {
 
     private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
 
-    private val button = hasTestTag(ContractIds.libraryShuffleAll)
+    private val button = hasTestTag("library.shuffleAll")
     private fun shuffleAll() = rule.onNode(button)
     private fun assertShown(where: String) = assertTrue("$where has no Shuffle all", exists(button))
     private fun bounds(): Rect = shuffleAll().fetchSemanticsNode().boundsInRoot
     private fun dp(value: Float) = value * activity.resources.displayMetrics.density
+
+    /** Read by name, so that this file also compiles, and fails, on code that has no random source to set. */
+    private fun setRandom(model: AppModel, seed: Int) {
+        val source = MusicPlayerController::class.java.declaredFields.firstOrNull { it.name == "shuffleRandom" }
+        assertNotNull("the player has no random source to set", source)
+        source!!.apply { isAccessible = true }.set(model.music, Random(seed))
+    }
 
     private fun queued(model: AppModel) = model.musicState.value.queue.map { it.key }.toSet()
     private fun order(model: AppModel) = model.musicState.value.order
@@ -203,7 +215,7 @@ class LibraryShuffleAllTest {
             model.openMusicLibrary(tab)
             rule.waitForIdle()
             assertShown(tab.name)
-            model.music.shuffleRandom = Random(seed)
+            setRandom(model, seed)
             for (tap in expected) {
                 shuffleAll().performClick()
                 rule.waitForIdle()
@@ -273,14 +285,6 @@ class LibraryShuffleAllTest {
         assertEquals("A-1", model.musicState.value.currentTrack?.key)
     }
 
-    private fun shuffled(model: AppModel, repeat: RepeatMode = RepeatMode.Off): List<String> {
-        while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
-        val items = model.catalog.value.allTracks.map { it.toTrackItem() }
-        val keys = items.indices.shuffled(Random(3)).map { items[it].key }
-        model.music.shuffleRandom = Random(3)
-        return keys
-    }
-
     private fun play(model: AppModel, startIndex: Int = -1) =
         model.music.playTrackList(model.catalog.value.allTracks.map { it.toTrackItem() }, startIndex, "Library", shuffleOn = true)
 
@@ -288,33 +292,29 @@ class LibraryShuffleAllTest {
         // Repeat one must not hold the queue on a track that cannot play.
         for (repeat in listOf(RepeatMode.Off, RepeatMode.One)) {
             val model = start(ListenTab.Tracks)
-            val keys = shuffled(model, repeat)
-            Player.cannotOpen += keys[0]
-            Player.cannotPlay += keys[1]
+            while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
+            Player.first += listOf(Outcome.CannotOpen, Outcome.CannotPlay)
             play(model)
             await("a track plays or the queue stops") { model.musicState.value.run { positionMs == 500L || error != null } }
             assertNull(model.musicState.value.error)
-            assertEquals("the third track plays", keys[2], model.musicState.value.currentTrack?.key)
-            Player.cannotOpen.clear()
-            Player.cannotPlay.clear()
+            assertEquals("the third track plays", 2, model.musicState.value.index)
         }
     }
 
     @Test fun shufflingStopsWithTheErrorAfterFiveSkipsInARow() {
         val model = start(ListenTab.Tracks)
-        val keys = shuffled(model)
-        Player.cannotPlay += keys
+        Player.rest = Outcome.CannotPlay
         play(model)
         await("the error shows") { model.musicState.value.error != null }
         repeat(5) { shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(600)); Thread.sleep(20) }
         assertNotNull(model.musicState.value.error)
-        assertEquals("the sixth track holds the error", keys[5], model.musicState.value.currentTrack?.key)
+        assertEquals("the sixth track holds the error", 5, model.musicState.value.index)
     }
 
     @Test fun aTrackTheUserTappedShowsItsErrorInsteadOfAnotherSong() {
         val model = start(ListenTab.Tracks)
         val tapped = model.catalog.value.allTracks[2].entry.key
-        Player.cannotPlay += tapped
+        Player.rest = Outcome.CannotPlay
         play(model, startIndex = 2)
         await("the error shows") { model.musicState.value.error != null }
         assertEquals(tapped, model.musicState.value.currentTrack?.key)

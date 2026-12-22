@@ -1427,7 +1427,8 @@ impl Worker {
         open_auth: bool,
         settings: &Settings,
     ) -> Result<ReceiverInfo, String> {
-        let mut params = receiver_start_params(name, open_auth, "guest");
+        // Nothing in it is worth keeping, so it stays in Caches.
+        let mut params = receiver_start_params(name, open_auth, &STORE_DIR.join("guest"));
         params["settings"] = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         params["guest"] = json!(true);
         self.call_as("receiverStart", params).await
@@ -1441,7 +1442,7 @@ impl Worker {
         vault_key: Option<&str>,
         master_seed: Option<&str>,
     ) -> Result<ReceiverInfo, String> {
-        let mut params = receiver_start_params(name, open_auth, "cast");
+        let mut params = receiver_start_params(name, open_auth, &FOLDERS.cast);
         if let Some(s) = settings {
             params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;
         }
@@ -1718,8 +1719,8 @@ pub fn prepare_engine_folders() -> bool {
 
 /// Every receiver start names its folder. The worklet keeps the last one, so after a link in the same run the
 /// receiver would go on in `guest/`.
-fn receiver_start_params(name: &str, open_auth: bool, folder: &str) -> Value {
-    json!({ "name": name, "openAuth": open_auth, "peerStorage": STORE_DIR.join(folder).to_string_lossy() })
+fn receiver_start_params(name: &str, open_auth: bool, folder: &Path) -> Value {
+    json!({ "name": name, "openAuth": open_auth, "peerStorage": folder.to_string_lossy() })
 }
 
 /// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
@@ -1778,9 +1779,8 @@ mod tests {
 
     #[test]
     fn each_receiver_start_names_its_own_folder() {
-        for folder in ["cast", "guest"] {
-            let params = receiver_start_params("TV", true, folder);
-            assert_eq!(params["peerStorage"], json!(STORE_DIR.join(folder)), "{folder}");
+        for folder in ["/a/cast", "/b/guest"] {
+            assert_eq!(receiver_start_params("TV", true, Path::new(folder))["peerStorage"], folder);
         }
     }
 

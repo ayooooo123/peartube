@@ -1866,14 +1866,68 @@ for (const [name, [place, button]] of Object.entries(SHUFFLES)) {
           await waitFor(`npState === 'playing'`, 'the first track')
         }
         await waitFor(`${button}?.offsetParent`, 'the Shuffle button')
-        await evaluate(`${button}.click()`)
-        if (bar) await evaluate(`$('npNext').click()`)
-        assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key]`), [
-          'loading',
-          bar ? 'Cedar' : 'Ash'
-        ])
+        // One call presses and reads: between two calls the track can already fail.
+        const pressed = await evaluate(`(() => {
+          ${button}.click()
+          if (${bar}) $('npNext').click()
+          return [npState, queue[queueIndex].key]
+        })()`)
+        assert.deepEqual(pressed, ['loading', bar ? 'Cedar' : 'Ash'])
         await waitFor(endOfLoad, 'the end of a load')
         assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key]`), ['playing', 'Birch'])
+      },
+      { audio }
+    )
+  })
+}
+
+// The page asks the relay why a track failed. Here the answer comes after the switch to another track.
+for (const [name, press, next] of [
+  ['Next', `$('npNext').click()`, 'Cedar'],
+  ['Previous', `$('npPrev').click()`, 'Ash'],
+  ['Shuffle on the album page', `${shuffleButton('#detailBody .page-acts')}.click()`, 'Ash']
+]) {
+  test(`A late answer about a broken track leaves the track that ${name} chose`, async () => {
+    const audio = makeFlacBytes({
+      artist: 'Band',
+      album: 'Album',
+      title: 'Tone',
+      trackNo: 1,
+      hz: 440,
+      secs: 30
+    })
+    const results = ['Ash', 'Birch', 'Cedar'].map((track, i) => demoTrack(track, i))
+    results[1].streamUrl = '/broken/Birch'
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#listen/tracks' })
+        await waitFor(`document.querySelectorAll('#albums [data-track]').length === 3`, 'tracks')
+        await evaluate(`(() => {
+          Math.random = () => 0.99
+          const real = window.fetch
+          window.fetch = (url, opts) =>
+            String(url).includes('/broken/')
+              ? new Promise((resolve) => { window.answer = () => resolve(real(url, opts)) })
+              : real(url, opts)
+          location.hash = '#album/' + encodeURIComponent(libraryTiles()[0].key)
+        })()`)
+        const shuffle = shuffleButton('#detailBody .page-acts')
+        await waitFor(`${shuffle}?.offsetParent`, 'the album page')
+        await evaluate(`${shuffle}.click()`)
+        await waitFor(`npState === 'playing'`, 'the first track')
+        await evaluate(`$('npNext').click()`)
+        await waitFor(`npState === 'error' && window.answer`, 'the broken track')
+        await evaluate(press)
+        await waitFor(`npState === 'playing'`, 'the chosen track')
+        await evaluate(`window.answer()`)
+        await sleep(300)
+        assert.deepEqual(
+          await evaluate(
+            `[npState, queue[queueIndex].key, npError, audioEl.paused, document.body.innerText.includes('Could not play')]`
+          ),
+          ['playing', next, '', false, false]
+        )
       },
       { audio }
     )

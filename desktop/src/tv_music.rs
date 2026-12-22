@@ -96,7 +96,7 @@ impl TvMusicPlayer {
             ..PlayerOptions::default()
         };
         let backend = AppleBackend::new();
-        let player = Player::open(&track.entry.stream_url, backend, crate::playback::CODECS.clone(), options, move |event| {
+        let player = crate::media_source::open_player_for_entry(&track.entry, backend, options, move |event| {
             let _ = tx.unbounded_send(event);
         });
         self.player = Some(Arc::new(player));

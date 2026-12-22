@@ -46,7 +46,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bytes = "1"
 tokio = { version = "1", features = ["io-util", "rt", "rt-multi-thread", "sync"] }
-bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "be64586c647f8339ab6f56dd722c3edcb29624d2" }
+bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "ee980b9f46da37bc7f3a1eb0bcdd052b5eaa2c25" }
 compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.

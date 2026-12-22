@@ -1721,8 +1721,13 @@ pub enum AccountStorage {
 }
 
 pub fn account_storage(dir: &Path) -> AccountStorage {
+    storage_with(dir, &["identity.json", "vault.enc"])
+}
+
+/// Whether `dir` holds one of `files`.
+pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
     let mut found = AccountStorage::Absent;
-    for file in ["identity.json", "vault.enc"].map(|file| dir.join(file)) {
+    for file in files.iter().map(|file| dir.join(file)) {
         match std::fs::metadata(&file) {
             Ok(meta) if meta.is_file() => return AccountStorage::Present,
             // Missing, and not behind a link to a place that is not there now.

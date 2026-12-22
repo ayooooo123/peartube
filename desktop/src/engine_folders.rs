@@ -6,20 +6,43 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::worker::{AccountStorage, account_storage, storage_with};
+
 /// `trackers/` is the layout before #769: the engine adopts an account from the `trackers/` beside its `node/`.
 /// `cast/` holds the receiver's key pair and its paired senders. In the order in which they move.
 const FOLDERS: [&str; 3] = ["trackers", "cast", "node"];
+
+/// Whether a root's folder holds what cannot be made again.
+fn storage(root: &Path, name: &str) -> AccountStorage {
+    let dir = root.join(name);
+    match name {
+        "cast" => storage_with(&dir, &["receiver.json", "identity.json", "vault.enc"]),
+        // One account per folder in it.
+        "trackers" => {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => return AccountStorage::Absent,
+                Err(_) => return AccountStorage::Unreadable,
+            };
+            let accounts: Vec<_> = entries
+                .map(|entry| entry.map_or(AccountStorage::Unreadable, |entry| match entry.file_type() {
+                    Ok(kind) if kind.is_file() => AccountStorage::Absent,
+                    _ => account_storage(&entry.path()),
+                }))
+                .collect();
+            [AccountStorage::Present, AccountStorage::Unreadable]
+                .into_iter()
+                .find(|answer| accounts.contains(answer))
+                .unwrap_or(AccountStorage::Absent)
+        }
+        _ => account_storage(&dir),
+    }
+}
 
 /// `dir` and the folders in it: `trackers/` has one account per folder.
 fn stores(dir: &Path) -> Vec<PathBuf> {
     let inner = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
     std::iter::once(dir.to_path_buf()).chain(inner).collect()
-}
-
-fn holds_account(dir: &Path) -> bool {
-    stores(dir).iter().any(|store| {
-        ["identity.json", "vault.enc", "receiver.json"].iter().any(|file| store.join(file).is_file())
-    })
 }
 
 /// Whether another process has a store in `dir` open. An app from before the single-instance lock shows only here.
@@ -40,15 +63,17 @@ fn locked_by_another(file: &Path) -> bool {
     }
 }
 
-/// The folder to use: the new one, unless only the old one is there or only the old one holds an account.
+/// The folder to use: the new one, unless only the old one is there or only the old one may hold an account. An old
+/// one that cannot be read counts as one that may, so that nothing new starts in its place.
 pub fn folder(old_root: &Path, new_root: &Path, name: &str) -> PathBuf {
     let (old, new) = (old_root.join(name), new_root.join(name));
+    let nothing = |root| storage(root, name) == AccountStorage::Absent;
     let left_behind = name == "node"
         && !old.exists()
         && !new.exists()
         && old_root.join("trackers").exists()
         && !new_root.join("trackers").exists();
-    if left_behind || (old.exists() && (!new.exists() || (holds_account(&old) && !holds_account(&new)))) {
+    if left_behind || (nothing(new_root) && (!nothing(old_root) || (old.exists() && !new.exists()))) {
         old
     } else {
         new
@@ -65,7 +90,12 @@ pub fn move_all(old_root: &Path, new_root: &Path, rename: impl Fn(&Path, &Path) 
         eprintln!("PearTube: {name}/ stays in Caches: another PearTube has it open");
         return;
     }
-    let account = [old_root, new_root].iter().any(|root| holds_account(&root.join("node")));
+    let unreadable = |name: &&&str| [old_root, new_root].iter().any(|root| storage(root, name) == AccountStorage::Unreadable);
+    if let Some(name) = FOLDERS.iter().find(unreadable) {
+        eprintln!("PearTube: nothing moves out of Caches: {name}/ cannot be read");
+        return;
+    }
+    let account = [old_root, new_root].iter().any(|root| storage(root, "node") == AccountStorage::Present);
     for name in FOLDERS {
         let (old, new) = (old_root.join(name), new_root.join(name));
         // Beside an account, an old trackers/ is a leftover, and its vault would make the app look locked.
@@ -189,6 +219,32 @@ mod tests {
             roots.move_all(|_, _| Err(io::ErrorKind::CrossesDevices.into()));
             assert_eq!(roots.files(&roots.old()), files);
             assert_eq!(folder(&roots.old(), &roots.new_root(), "node"), roots.old().join("node"));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_moves_nothing_and_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        const LOG: &str = "node/diagnostics.log";
+        // name, files in Caches, files in Application Support, the folder without access, the node/ that the app opens
+        let rows: [(&str, &[&str], &[&str], &str, &str); 5] = [
+            ("the old account", &[CAST, NODE], &[], "Caches/node", "Caches/node"),
+            ("the old account, a new log", &[CAST, NODE], &[LOG], "Caches/node", "Caches/node"),
+            ("the new account", &[CAST, NODE], &[NODE], "Support/node", "Support/node"),
+            ("both, the old one unreadable", &[CAST, NODE], &[NODE], "Caches/node", "Support/node"),
+            ("an account from before #769", &[TRACKERS], &[], "Caches/trackers/default", "Caches/node"),
+        ];
+        for (name, old, new, blocked, node) in rows {
+            let roots = Roots::new(old, new);
+            let blocked = roots.0.join(blocked);
+            let mode = |mode| std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o000);
+            roots.move_all(rename);
+            let used = folder(&roots.old(), &roots.new_root(), "node");
+            mode(0o700);
+            assert_eq!(used, roots.0.join(node), "{name}");
+            assert_eq!(roots.files(&roots.old()), old, "{name}: Caches");
+            assert_eq!(roots.files(&roots.new_root()), new, "{name}: Application Support");
         }
     }
 

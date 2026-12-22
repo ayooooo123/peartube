@@ -824,6 +824,8 @@ class PlayerSession {
       firstAudio = null
       end = null
       let restarted = false
+      const pendingVideo = []
+      const pendingAudio = []
       while (steps < maxSteps) {
         steps++
         engine.beginCall(this.source)
@@ -840,13 +842,13 @@ class PlayerSession {
         if (code < 0) throw new Error(`seek_step_failed:${code}:${engine.lastError()}`)
         if (this.isVideoCode(code)) {
           const ev = engine.readVideoFrame()
-          this.recordVideo(ev)
+          pendingVideo.push(ev)
           if (!firstVideo) firstVideo = ev
         } else if (this.isAudioCode(code)) {
           const ev = engine.readAudioChunk()
           ev.vc = this.driver.vc
           ev.real = nowMs()
-          this.emitAudio(ev)
+          pendingAudio.push(ev)
           if (!firstAudio) firstAudio = ev
         }
         if (firstVideo && firstAudio) {
@@ -854,7 +856,14 @@ class PlayerSession {
           break
         }
       }
-      if (firstVideo && firstAudio) break
+      if (firstVideo && firstAudio) {
+        // Commit only the landed pass. A mid-decode range miss restarts the seek
+        // from the keyframe, so frames/audio from aborted passes must not be
+        // double-counted or duplicated into the output sink.
+        for (const ev of pendingVideo) this.recordVideo(ev)
+        for (const ev of pendingAudio) this.emitAudio(ev)
+        break
+      }
       if (!restarted) break
     }
     if (!firstVideo) throw new Error('open_missing_video')

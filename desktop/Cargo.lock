@@ -560,7 +560,7 @@ dependencies = [
 [[package]]
 name = "bare-rpc-rs"
 version = "0.1.0"
-source = "git+https://github.com/ayooooo123/bare-rpc-rs?rev=75d723ff22bec4b97741875aa9d0584823b664be#75d723ff22bec4b97741875aa9d0584823b664be"
+source = "git+https://github.com/ayooooo123/bare-rpc-rs?rev=ee980b9f46da37bc7f3a1eb0bcdd052b5eaa2c25#ee980b9f46da37bc7f3a1eb0bcdd052b5eaa2c25"
 dependencies = [
  "bytes",
  "compact-encoding-rs",

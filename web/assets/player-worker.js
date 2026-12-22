@@ -3889,7 +3889,10 @@ function feedWebCodecs () {
 
 async function setupWebCodecsIfPossible (hint) {
   closeWebCodecs()
-  if (!hint || !hint.codec || typeof self.VideoDecoder !== 'function') return false
+  if (!hint || !hint.codec || typeof self.VideoDecoder !== 'function') {
+    self.postMessage({ type: 'diag', where: 'setupNoHint', hasHint: Boolean(hint), hasCodec: Boolean(hint?.codec), vd: typeof self.VideoDecoder })
+    return false
+  }
   const baseCfg = {
     codec: hint.codec,
     codedWidth: hint.width,
@@ -3903,21 +3906,30 @@ async function setupWebCodecsIfPossible (hint) {
     baseCfg.description = bytes
   }
   const candidates = hint.colorSpace ? [{ ...baseCfg, colorSpace: hint.colorSpace }, baseCfg] : [baseCfg]
+  const setupResults = []
   for (const cfg of candidates) {
     try {
       const sup = await self.VideoDecoder.isConfigSupported(cfg)
+      setupResults.push({ supported: Boolean(sup && sup.supported), hasColorSpace: Boolean(cfg.colorSpace), error: null })
       if (sup && sup.supported) {
         wcConfig = sup.config || cfg
+        self.postMessage({ type: 'diag', where: 'setupOk', results: setupResults })
         return true
       }
-    } catch {}
+    } catch (err) {
+      setupResults.push({ supported: false, hasColorSpace: Boolean(cfg.colorSpace), error: String(err) })
+    }
   }
+  self.postMessage({ type: 'diag', where: 'setupFailed', results: setupResults })
   return false
 }
 
 function openWebCodecsInstance (seq, minPts) {
   closeWebCodecs()
-  if (!wcConfig || typeof self.VideoDecoder !== 'function') return false
+  if (!wcConfig || typeof self.VideoDecoder !== 'function') {
+    self.postMessage({ type: 'diag', where: 'openFalse', seq, wcConfig: Boolean(wcConfig), vd: typeof self.VideoDecoder })
+    return false
+  }
   wcMinPts = minPts
   try {
     const decInst = new self.VideoDecoder({
@@ -3953,8 +3965,10 @@ function openWebCodecsInstance (seq, minPts) {
     })
     decInst.configure(wcConfig)
     wcDecoder = decInst
+    self.postMessage({ type: 'diag', where: 'openOk', seq })
     return true
-  } catch {
+  } catch (err) {
+    self.postMessage({ type: 'diag', where: 'openCatch', seq, error: String(err) })
     return false
   }
 }
@@ -4750,11 +4764,13 @@ async function handleCmd (msg) {
     abortHiddenPrefetch()
     closeWebCodecs()
     const target = Math.max(0, Number(msg.time) || 0)
+    self.postMessage({ type: 'diag', where: 'seekPre', seq, allowWebCodecs: Boolean(msg.allowWebCodecs), useMse, hasVideo, hasConfig: Boolean(wcConfig), hasSetupPromise: Boolean(wcSetupPromise), hasSetupHint: Boolean(wcSetupHint) })
     if (!useMse && hasVideo && Boolean(msg.allowWebCodecs) && !wcConfig && (wcSetupPromise || wcSetupHint)) {
       await (wcSetupPromise || setupWebCodecsIfPossible(wcSetupHint))
       if (closed || seq < latestQueuedSeq) return
     }
     useWebCodecs = !useMse && hasVideo && Boolean(msg.allowWebCodecs) && openWebCodecsInstance(activeSeq, target)
+    self.postMessage({ type: 'diag', where: 'seekPost', seq, useWebCodecs, hasConfig: Boolean(wcConfig) })
     streamingMode = true
     playerPrimed = false
     mseBufferedAheadSec = 0

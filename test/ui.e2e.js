@@ -1079,22 +1079,33 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     await waitFor(`S.entries.some(e => e.id === 'clip:variableaspect')`, 'variable-aspect clip in library', 15_000)
     await evaluate(`(() => { openPlayer(S.entries.find(e => e.id === 'clip:variableaspect')); return true })()`)
     await waitFor(`!!player && player.manifest`, 'variable-aspect manifest ready', 15_000)
-    await evaluate(`(() => { if (player.useMse) { player.mseSupported = false; $('pVideo').onerror(); } return true })()`)
-    await waitFor(`!!player && player.primed && player.usingWebCodecs`, 'WebCodecs variable-aspect playback', 30_000)
     await evaluate(`(() => {
-      window.__diag = []
       window.__wmsgs = []
-      const p = player
-      const w = p.worker
-      const prev = w.onmessage
-      w.onmessage = ev => {
+      player.worker.addEventListener('message', ev => {
         const m = ev.data || {}
-        if (m.type === 'videoCrop' || m.type === 'videoFrame' || m.type === 'videoPrimed' || m.type === 'webCodecsError' || m.type === 'error' || m.type === 'stage' || m.type === 'manifest') {
-          window.__wmsgs.push({ type: m.type, seq: m.seq, hw: Boolean(m.hwFrame), yuv: Boolean(m.yuv), full: m.full, crop: m.type === 'videoCrop' ? { l: m.left, t: m.top, r: m.right, b: m.bottom, w: m.w, h: m.h } : null })
+        if (m.type === 'diag' || m.type === 'videoCrop' || m.type === 'videoPrimed' || m.type === 'webCodecsError' || m.type === 'error' || m.type === 'stage' || m.type === 'manifest') {
+          window.__wmsgs.push({ type: m.type, seq: m.seq, diag: m.type === 'diag' ? m : null, crop: m.type === 'videoCrop' ? { l: m.left, t: m.top, r: m.right, b: m.bottom, w: m.w, h: m.h, full: m.full } : null })
           if (window.__wmsgs.length > 200) window.__wmsgs.splice(0, 100)
         }
-        if (typeof prev === 'function') prev.call(w, ev)
+      })
+      return true
+    })()`)
+    await evaluate(`(() => { if (player.useMse) { player.mseSupported = false; $('pVideo').onerror(); } return true })()`)
+    await waitFor(`!!player && player.primed && player.usingWebCodecs`, 'WebCodecs variable-aspect playback', 30_000)
+    console.log('DIAG_WC ' + await evaluate(`(async () => {
+      const hint = player.manifest.webCodecs
+      const baseCfg = { codec: hint.codec, codedWidth: hint.width, codedHeight: hint.height }
+      const bytes = new Uint8Array(hint.descriptionHex.length >> 1)
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Number.parseInt(hint.descriptionHex.slice(i * 2, i * 2 + 2), 16)
+      baseCfg.description = bytes
+      const out = []
+      for (const cfg of (hint.colorSpace ? [{ ...baseCfg, colorSpace: hint.colorSpace }, baseCfg] : [baseCfg])) {
+        try { const r = await VideoDecoder.isConfigSupported(cfg); out.push({ supported: r.supported, cfg: r.config }) } catch (err) { out.push({ error: String(err) }) }
       }
+      return JSON.stringify({ out, hint, ua: navigator.userAgent, wcSupported: player.webCodecsSupported })
+    })()`))
+    await evaluate(`(() => {
+      window.__diag = []
       window.__diagTimer = setInterval(() => {
         const q = player
         if (!q) return

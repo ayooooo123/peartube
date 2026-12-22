@@ -2729,15 +2729,8 @@ impl PearTube {
         let Some(track) = self.music_queue.current().cloned() else {
             return;
         };
-        if track.entry.locked {
-            self.fail(
-                "Subscriber pass needed: paste this channel's peartube://access/… pass in Add to library.".into(),
-                cx,
-            );
-            return;
-        }
-        if track.entry.stream_url.is_empty() {
-            self.fail("This track has no local stream URL yet.".into(), cx);
+        if let Some(error) = track.open_error() {
+            self.fail(error.into(), cx);
             return;
         }
 

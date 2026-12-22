@@ -118,6 +118,18 @@ impl TrackItem {
         }
     }
 
+    /// Why this track cannot open, or `None` when it can. The engine sends no stream URL for library
+    /// tracks: they play over IPC, by their key.
+    pub fn open_error(&self) -> Option<&'static str> {
+        if self.entry.locked {
+            Some("Subscriber pass needed: paste this channel's peartube://access/… pass in Add to library.")
+        } else if self.entry.stream_url.is_empty() && !peartube::media_source::is_p2p_entry(&self.entry) {
+            Some("This track has no local stream URL yet.")
+        } else {
+            None
+        }
+    }
+
     pub fn from_entry(entry: &Entry) -> TrackItem {
         let title = track_name(entry);
         let artist = entry
@@ -768,12 +780,11 @@ impl MusicQueue {
         let mut changed = false;
         for track in &mut self.queue {
             if let Some(live) = by_key.get(track.entry.key.as_str()) {
-                if !live.stream_url.is_empty()
-                    && (track.entry.stream_url != live.stream_url
-                        || track.entry.download_url != live.download_url
-                        || track.entry.locked != live.locked
-                        || track.entry.local != live.local
-                        || track.entry.cached_bytes != live.cached_bytes)
+                if track.entry.stream_url != live.stream_url
+                    || track.entry.download_url != live.download_url
+                    || track.entry.locked != live.locked
+                    || track.entry.local != live.local
+                    || track.entry.cached_bytes != live.cached_bytes
                 {
                     track.entry.stream_url = live.stream_url.clone();
                     track.entry.download_url = live.download_url.clone();
@@ -969,6 +980,52 @@ mod tests {
             monogram: "AL".to_string(),
             track_no: format!("{n:02}"),
         }
+    }
+
+    fn ipc_track(n: usize) -> TrackItem {
+        let mut t = track(n);
+        t.entry.stream_url.clear();
+        t
+    }
+
+    #[test]
+    fn library_tracks_open_without_a_stream_url_through_the_whole_queue() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=3).map(ipc_track).collect(), 0, "Album", Some(false), 1);
+        assert_eq!(q.current().unwrap().open_error(), None);
+        assert_eq!(q.next(true).unwrap().open_error(), None);
+        assert_eq!(q.next(false).unwrap().open_error(), None);
+        assert_eq!(q.previous(0), PreviousAction::Track);
+        assert_eq!(q.current().unwrap().open_error(), None);
+
+        // The queue file brings the same track back after a restart.
+        let saved = serde_json::to_vec(&q).unwrap();
+        let restored: MusicQueue = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.current().unwrap().title, "Track 2");
+        assert_eq!(restored.current().unwrap().open_error(), None);
+    }
+
+    #[test]
+    fn locked_and_sourceless_tracks_do_not_open() {
+        let mut locked = ipc_track(1);
+        locked.entry.locked = true;
+        assert!(locked.open_error().unwrap().starts_with("Subscriber pass needed"));
+        for key in ["external:1", "discover-song:1", ""] {
+            let mut t = ipc_track(1);
+            t.entry.key = key.to_string();
+            assert!(t.open_error().is_some(), "{key:?} has nothing to play from");
+        }
+    }
+
+    #[test]
+    fn a_queued_track_unlocks_when_its_library_entry_has_no_stream_url() {
+        let mut locked = track(1);
+        locked.entry.locked = true;
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed(vec![locked], 0, "Album", Some(false), 1);
+        assert!(q.refresh_entries(&[ipc_track(1).entry], None));
+        assert_eq!(q.current().unwrap().open_error(), None);
+        assert!(!q.refresh_entries(&[ipc_track(1).entry], None));
     }
 
     #[test]

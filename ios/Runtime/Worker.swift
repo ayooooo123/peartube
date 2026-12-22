@@ -9,15 +9,32 @@ struct WorkerError: LocalizedError {
 /// The P2P worker over bare-kit-swift (`Runtime/BareKit`), `BareStowHost`, and
 /// multiplexed `HRPC` (`WorkerRPCTransport`). All binary framing, media streaming,
 /// and socket I/O run off `@MainActor` inside `WorkerRPCTransport`.
+///
+/// The app keeps one `Worker` for as long as it lives. `reopen` replaces a closed worklet inside it, so code that
+/// holds the worker across an `await` always calls the current worklet.
 @MainActor
 final class Worker {
     var onEvent: (([String: Any]) -> Void)?
     private var transport: WorkerRPCTransport?
+    private var worklet: Worklet?
     private let bonjour = BonjourHost()
     private var suspended = false
     private var closed = false
+    private var closeMessage: String?
+    private var exited = false
+
+    /// Why the worker closed, or `nil` while it is open.
+    var closeReason: String? { closeMessage ?? transport?.closeReason }
+    var isClosed: Bool { closeReason != nil }
 
     init() throws {
+        bonjour.send = { [weak self] message in
+            self?.sendHostEvent(message)
+        }
+        try open()
+    }
+
+    private func open() throws {
         guard let bundle = Bundle.main.url(forResource: "worker", withExtension: "bundle") else {
             throw WorkerError(message: "The PearTube worklet is missing from this app.")
         }
@@ -32,10 +49,16 @@ final class Worker {
         } catch {
             throw WorkerError(message: "Cannot start the embedded P2P runtime: \(error)")
         }
+        self.worklet = worklet
+        suspended = false
+        closed = false
+        closeMessage = nil
+        exited = false
         let stow = BareStowHost.IPC(rawIpc, kill: { worklet.terminate() }, timeout: 30)
-        Task.detached {
+        Task.detached { [weak self] in
             let code = await worklet.wait()
             stow.exited(code: code)
+            await self?.markExited()
         }
 
         self.transport = WorkerRPCTransport(
@@ -52,15 +75,11 @@ final class Worker {
                 }
             }
         )
-
-        bonjour.send = { [weak self] message in
-            self?.sendHostEvent(message)
-        }
     }
 
     func request(_ method: String, _ params: [String: Any] = [:]) async throws -> Any {
         guard !closed, let transport else {
-            throw WorkerError(message: "The P2P worker is closed.")
+            throw WorkerError(message: closeReason ?? "The P2P worker is closed.")
         }
         return try await transport.controlCall(method, params: params)
     }
@@ -212,10 +231,29 @@ final class Worker {
         }
     }
 
+    private func markExited() { exited = true }
+
+    /// Replaces the worklet of a closed worker and then calls `opened`. The old worklet must be gone first,
+    /// because it can hold the storage lock until then. Of several callers, one replaces it.
+    func reopen(_ opened: () -> Void) async throws {
+        for tick in 0..<120 {
+            if !isClosed { return }
+            if closed && exited {
+                try open()
+                return opened()
+            }
+            // `BareStowHost` stops a worklet after 5 s, but not one that only closed its end of the transport.
+            if tick == 60 { worklet?.terminate() }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw WorkerError(message: "The previous P2P worker did not stop.")
+    }
+
     private func handleTransportDisconnect(_ message: String) {
         guard !closed else { return }
         bonjour.close()
         closed = true
+        closeMessage = message
         let active = transport
         transport = nil
         active?.close()
@@ -239,13 +277,5 @@ final class Worker {
         bonjour.refreshBrowsers()
     }
 
-    func close() {
-        guard !closed else { return }
-        bonjour.close()
-        closed = true
-        let active = transport
-        transport = nil
-        active?.close()
-        onEvent?(["event": "fatal", "error": "The P2P worker was closed."])
-    }
+    func close() { handleTransportDisconnect("The P2P worker was closed.") }
 }

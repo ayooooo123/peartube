@@ -32,6 +32,7 @@ import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -101,7 +102,7 @@ class WatchCaptureTest {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         val film = Entry(
             key = "film", id = "imdb:tt0103064", title = "Film A", size = 100, sha256 = "a",
-            local = false, streamUrl = "", sourceKind = "channel",
+            local = false, streamUrl = "", sourceKind = "channel", swarmState = "discovering", healthOpen = true,
         )
         val show = film.copy(key = "show", id = "imdb:tt0417299:s01e01", title = "Show B", season = 1, episode = 1)
         val model = show(listOf(film, show))
@@ -122,6 +123,34 @@ class WatchCaptureTest {
         assertEquals("My list should report checking on both rows", 2, rows)
         assertTrue("Film page should report checking", filmPage)
         assertTrue("Show page should report checking", reveal(checking))
+    }
+
+    @Test
+    fun aSavedFilmReadsHereAndARestingShowMakesNoClaim() {
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
+        // What an engine reports for a closed file: 'discovering', though no lookup runs.
+        val film = Entry(
+            key = "film", id = "imdb:tt0103064", title = "Film A", size = 100, sha256 = "a",
+            local = true, streamUrl = "", sourceKind = "channel", swarmState = "discovering",
+        )
+        val show = film.copy(key = "show", id = "imdb:tt0417299:s01e01", title = "Show B", season = 1, episode = 1, local = false)
+        val model = show(listOf(film, show))
+        val checking = hasContentDescription("checking", substring = true, ignoreCase = true)
+        val here = hasContentDescription("On this phone.")
+        tapBar("Watch")
+        assertFalse("Home claims a running check", reveal(checking))
+        rule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")).onFirst().performClick()
+        capture("resting-list")
+        assertFalse("My list claims a running check", exists(checking))
+        assertEquals("only the saved film is here", 1, rule.onAllNodes(here).fetchSemanticsNodes().size)
+        model.pushScreen(Screen.TitleDetail(FILM_KEY))
+        rule.waitForIdle()
+        assertTrue("the film's page says it is here", reveal(here))
+        assertFalse("the film's page claims a running check", exists(checking))
+        model.popScreen()
+        model.pushScreen(Screen.TitleDetail(SHOW_KEY))
+        rule.waitForIdle()
+        assertFalse("the show's page claims a running check", reveal(checking))
     }
 
     private fun show(entries: List<Entry>): AppModel {

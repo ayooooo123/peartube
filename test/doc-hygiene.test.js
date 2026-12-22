@@ -46,6 +46,14 @@ const DISALLOWED_DOC_PATHS = [
   /^\.(?:cursorrules|clinerules|windsurfrules)$/i
 ]
 
+// The guides the README links. Any other file in docs/ stays blocked, so plans and notes cannot collect there.
+const ALLOWED_DOCS = [
+  'docs/relay-install.md',
+  'docs/settings.md',
+  'docs/http-api.md',
+  'docs/development.md'
+]
+
 const ALLOWED_IMAGE_PATHS = [
   /^android\/[^/]+\/src\/main\/res\//,
   /^ios\/App\/Assets\.xcassets\//,
@@ -68,7 +76,7 @@ test('repo tracks no plan/archive/doc-bloat directories or PR screenshots', () =
   const strayImages = []
 
   for (const rel of files) {
-    if (DISALLOWED_DOC_PATHS.some((re) => re.test(rel))) {
+    if (!ALLOWED_DOCS.includes(rel) && DISALLOWED_DOC_PATHS.some((re) => re.test(rel))) {
       blocked.push(rel)
     }
     if (/\.(?:png|jpe?g|webp|gif)$/i.test(rel) && !ALLOWED_IMAGE_PATHS.some((re) => re.test(rel))) {

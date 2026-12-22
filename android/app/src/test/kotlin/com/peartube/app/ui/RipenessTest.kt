@@ -41,18 +41,31 @@ class RipenessTest {
         cached: Long = 0,
         seeders: Int = 0,
         swarm: String = "discovering",
+        open: Boolean = true,
     ) = Entry(
         key = "k", id = "", title = "Song 1", size = 100, sha256 = "sha", local = local, cachedBytes = cached,
-        streamUrl = "", seeders = seeders, swarmState = swarm,
+        streamUrl = "", seeders = seeders, swarmState = swarm, healthOpen = open,
     )
+
+    @Test fun aTitleWithNoRunningLookupMakesNoClaim() {
+        // Engines without the 'idle' state report 'discovering' for a closed file, which has no lookup.
+        assertNull("a closed file", of(song(open = false)))
+        for (state in listOf("idle", "", "later")) {
+            assertNull("state '$state'", of(song(seeders = 3, swarm = state)))
+            assertEquals("saved, state '$state'", "Here | On this phone.", of(song(local = true, seeders = 3, swarm = state)))
+        }
+        val ripe = song(seeders = 4, swarm = "settled")
+        assertNull("an album with a resting song", ofAlbum(listOf(ripe, song(open = false))))
+        assertEquals("a saved album", "Here | On this phone.", ofAlbum(listOf(song(local = true, open = false))))
+    }
 
     @Test fun aRustEngineThatSendsNoSeedersStillSaysChecking() {
         assertEquals("Checking | Still checking who has a copy.", of(song()))
         assertEquals("Checking | Still checking who has a copy.", of(song(seeders = 3)))
     }
 
-    @Test fun aWholeCopyHereBeforeTheSwarmSettlesIsHereChecking() {
-        val line = "Here · checking | On this phone. Still checking who else has a copy."
+    @Test fun aWholeCopyHereBeforeTheSwarmSettlesIsJustHere() {
+        val line = "Here | On this phone."
         assertEquals(line, of(song(local = true)))
         // A cache can be evicted: only a saved copy is here.
         assertEquals("a fully cached copy is not here", "Checking | Still checking who has a copy.", of(song(cached = 100)))
@@ -126,8 +139,8 @@ class RipenessTest {
             ofAlbum(listOf(song(local = true, seeders = 1, swarm = "settled"), shared)),
         )
         assertEquals(
-            "a saved song still checking",
-            "Here · checking | On this phone. Still checking who else has a copy.",
+            "a saved song not settled",
+            "Here | On this phone.",
             ofAlbum(listOf(alone, shared, checking)),
         )
 

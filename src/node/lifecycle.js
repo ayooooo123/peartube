@@ -63,6 +63,7 @@ export function createLifecycle(ctx) {
       await ctx.storage.store.resume()
       ctx.localDb?.resume?.()
       ctx.blobs.resume?.()
+      ctx.net.endSearches?.()
       await ctx.net.swarm.resume()
       ctx.life.suspended = false
       await ctx.account.resume()

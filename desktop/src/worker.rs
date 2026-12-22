@@ -166,6 +166,11 @@ pub struct Entry {
     #[serde(default)]
     pub locked: bool,
     pub stream_url: String,
+    /// `settled` once the engine looked for peers that hold the file; before that `playable` can still change.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub swarm_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playable: Option<bool>,
     #[serde(default)]
     pub magnet_url: String,
     #[serde(default)]

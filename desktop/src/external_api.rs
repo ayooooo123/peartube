@@ -468,6 +468,8 @@ impl ExternalLibraryEntry {
             year: self.year,
             download_url: self.download_url,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         }
     }
 }
@@ -550,6 +552,8 @@ impl ExternalPearTubeHit {
             year: self.year,
             download_url: self.download_url,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         }
     }
 }
@@ -761,6 +765,8 @@ impl ExternalPlayResult {
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         };
         Ok((entry, None))
     }
@@ -827,6 +833,8 @@ impl ExternalPlayResult {
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         };
 
         let ctx = ExternalPlayContext {

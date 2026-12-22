@@ -2729,7 +2729,11 @@ impl PearTube {
             return;
         };
         if let Some(error) = track.open_error() {
-            self.fail(error.into(), cx);
+            if self.music_queue.skip_failed() {
+                self.open_current_music_track(0, window, cx);
+            } else {
+                self.fail(error.into(), cx);
+            }
             return;
         }
 

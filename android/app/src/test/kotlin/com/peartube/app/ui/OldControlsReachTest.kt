@@ -383,11 +383,9 @@ class OldControlsReachTest {
             )
             add(
                 Reach(
-                    "Listen.Shuffle all", musicLibrary, Goal.Shows("Shuffle all"),
-                    then = Step.Press("Shuffle all") to Goal.State("shuffle the library") {
-                        it.musicState.value.run { shuffle && sourceLabel == "Library" && queue.isNotEmpty() }
-                    },
-                    why3 = "two taps reach the Library; the third starts shuffled playback",
+                    "Listen.Shuffle all", musicLibrary, Goal.Shows("Albums"),
+                    then = Step.Press("Albums") to Goal.Shows("Shuffle all"),
+                    why3 = "the Library opens on Liked, which keeps its own Play and Shuffle",
                 ),
             )
             // The album and artist pages keep main's Play, Shuffle and More options.

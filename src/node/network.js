@@ -272,6 +272,11 @@ export async function createNetwork(ctx) {
     return lan.dialOnce(b4a.from(keyHex, 'hex'), host, port, topics)
   }
 
+  // Closes the connection if `dialHome` opened it: one that LAN discovery made stays.
+  function closeHomeRelay(conn) {
+    if (homeConns.has(conn)) conn.destroy()
+  }
+
   async function initLan(createLan) {
     if (isPrivate) {
       refreshTimer = setInterval(() => {
@@ -412,7 +417,7 @@ export async function createNetwork(ctx) {
     setLan,
     initLan,
     dialHome,
-    connectHomeRelay: (relay) => connectHomeRelay(ctx, relay),
+    homeRelay: { connect: (relay) => connectHomeRelay(ctx, relay), close: closeHomeRelay },
     setAllowedPeers,
     inflightRange: () => inflightRange,
     setInflightRange: (r) => {

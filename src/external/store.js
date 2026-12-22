@@ -367,7 +367,7 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
       }
       next.homeRelay = {
         enabled: Boolean(hr.enabled),
-        url: cleanUrl(hr.url, 'homeRelay.url'),
+        url: Object.hasOwn(hr, 'url') ? cleanUrl(hr.url, 'homeRelay.url') : cur.homeRelay.url,
         apiToken: apiToken.slice(0, 512)
       }
     }

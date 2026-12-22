@@ -5,7 +5,9 @@
 //   4. again after the relay restarts on another port;
 //   5. a relay that is down, or that answers slowly, holds up neither the public search nor its result;
 //   6. with no Home relay URL set, nothing is read and nothing is dialed;
-//   7. a channel that the device follows syncs on this connection, also when it replaces the public one.
+//   7. only the URL decides that: the switch beside it says where saves go, and an empty URL closes the connection;
+//   8. what answers at the URL and is not the relay gets no token and is asked less and less often;
+//   9. a channel that the device follows syncs on this connection, also when it replaces the public one.
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -66,11 +68,22 @@ async function addFilm(node, meta = { id: ID, title: TITLE }) {
 
 // The relay's /v1/status. `status()` may return null, for a relay that takes the request and never answers.
 async function serveStatus(s, status) {
-  const seen = { count: 0 }
+  const seen = { count: 0, saves: 0 }
   const server = createServer((req, res) => {
-    seen.count++
-    const body = req.url === '/v1/status' ? status() : null
-    if (body) res.end(JSON.stringify(body))
+    if (req.url === '/v1/status') {
+      seen.count++
+      const body = status()
+      if (body) res.end(JSON.stringify(body))
+    } else if (req.url === '/v1/acquire') {
+      seen.saves++
+      req.resume()
+      res.end(JSON.stringify({ jobId: 'relay-job' }))
+    } else {
+      // The same server is the indexer of the save test.
+      res.end(
+        JSON.stringify({ streams: [{ title: `${TITLE} 1080p`, url: `${seen.url}/film.mp4` }] })
+      )
+    }
   })
   await new Promise((resolve) => server.listen(0, HOST, resolve))
   s.defer(async () => {
@@ -88,18 +101,19 @@ const keyless = (node) => {
 }
 const statusOf = (node) => ({ ...keyless(node), peerKey: node.peerKey })
 
-async function openDevice(s, url, opts = {}) {
+async function openDevice(s, url, { getAcquirer = null, ...opts } = {}) {
   const node = await createNode({ storage: join(s.dir, 'device'), bootstrap: [], lan, ...opts })
   const external = createExternalStreaming({
     storage: join(s.dir, 'device-external'),
     getNode: () => node,
+    getAcquirer,
     allowPrivateUrls: true
   })
   s.defer(async () => {
     await external.close()
     await node.close()
   })
-  if (url) await external.updateConfig({ homeRelay: { enabled: true, url } })
+  if (url) await external.updateConfig({ homeRelay: { enabled: false, url } })
   await external.applyNodeState()
   return { node, external }
 }
@@ -282,11 +296,122 @@ test(
       if (SEARCH_TOPIC.equals(topic)) lookups.push(topic)
       return lookup.call(this, topic, opts)
     }
-    await external.updateConfig({ homeRelay: { enabled: false, url: http.url } })
+    await external.updateConfig({ homeRelay: { enabled: true, url: '' } })
     await sleep(1500)
     assert.equal(http.count, 0)
     assert.equal(lookups.length, 0)
     assert.equal(node.status().lanPeers, 0)
+  }
+)
+
+test(
+  'only the URL decides the dial, only the switch where saves go',
+  { timeout: 60_000 },
+  async (t) => {
+    const s = scratch(t)
+    const relay = await openRelay(s)
+    const http = await serveStatus(s, () => statusOf(relay))
+    const local = []
+    const getAcquirer = () => ({ add: (job) => local.push(job) && { jobId: 'local-job' } })
+    const { node, external } = await openDevice(s, http.url, { getAcquirer })
+    await until(() => node.status().lanPeers === 1, 'the connection with the switch off')
+
+    await external.updateConfig({ indexers: [{ type: 'stremio', name: 'Films', url: http.url }] })
+    const found = await external.searchStreams({ id: ID, type: 'movie', title: TITLE })
+    const save = { candidateId: found.candidates[0].id, id: ID, title: TITLE }
+    assert.equal((await external.saveToPearTube(save)).target, 'local')
+    assert.equal(local.length, 1)
+    assert.equal(http.saves, 0)
+
+    // A change of the switch alone keeps the URL.
+    await external.updateConfig({ homeRelay: { enabled: true } })
+    assert.equal(external.getConfig().homeRelay.url, http.url)
+    assert.equal((await external.saveToPearTube(save)).target, 'relay')
+    assert.equal(http.saves, 1)
+    await external.updateConfig({ homeRelay: { enabled: false } })
+    assert.equal(external.getConfig().homeRelay.url, http.url)
+    assert.equal(node.status().lanPeers, 1)
+  }
+)
+
+test('an empty URL closes the connection and ends the retries', { timeout: 60_000 }, async (t) => {
+  const s = scratch(t)
+  const relay = await openRelay(s)
+  const http = await serveStatus(s, () => statusOf(relay))
+  const { node, external } = await openDevice(s, http.url)
+  await until(() => node.status().lanPeers === 1, 'the Home relay connection')
+
+  await external.updateConfig({ homeRelay: { enabled: false, url: '' } })
+  await until(() => node.status().lanPeers === 0, 'the connection to close', 5000)
+  const reads = http.count
+  await sleep(2500)
+  assert.equal(http.count, reads)
+  assert.equal(node.status().lanPeers, 0)
+})
+
+// Account Sync copies the URL to the user's other devices, and away from home another machine can have its address.
+test(
+  'a stranger at the URL gets no token and is asked less and less often',
+  { timeout: 60_000 },
+  async (t) => {
+    const s = scratch(t)
+    const requests = []
+    const strangers = {
+      '/page': (res) => res.end('<html>router</html>'),
+      '/missing': (res) => res.writeHead(404).end(),
+      '/json': (res) => res.end('{"status":"ok"}'),
+      '/elsewhere': (res) => res.writeHead(302, { location: '/target' }).end(),
+      '/hangup': (res) => res.destroy()
+    }
+    const server = createServer((req, res) => {
+      requests.push(req)
+      strangers[req.url.replace('/v1/status', '')]?.(res)
+    })
+    await new Promise((resolve) => server.listen(0, HOST, resolve))
+    s.defer(async () => server.close())
+
+    const link = await import('../src/external/home-relay.js').catch(() => ({}))
+    assert.equal(typeof link.createHomeRelayLink, 'function', 'the node keeps a Home relay link')
+    const dials = []
+    let port = 4100
+    const node = {
+      lanEndpoint: () => ({ host: '192.0.2.20', port }),
+      homeRelay: { connect: async (relay) => dials.push(relay) && null, close() {} }
+    }
+    const links = Object.keys(strangers).map((path) => {
+      const homeRelay = {
+        enabled: true,
+        url: `http://${HOST}:${server.address().port}${path}`,
+        apiToken: 'owner-token'
+      }
+      const own = link.createHomeRelayLink({
+        getNode: () => node,
+        store: { get: () => ({ homeRelay }) },
+        allowPrivate: true,
+        retryMinMs: 20,
+        homeMaxMs: 20,
+        awayMaxMs: 60_000,
+        lookMs: 50
+      })
+      s.defer(async () => own.close())
+      own.update()
+      return own
+    })
+    const asked = (path) => requests.filter((req) => req.url === `${path}/v1/status`).length
+    await sleep(1500)
+    for (const path of Object.keys(strangers)) {
+      assert.ok(asked(path) >= 2 && asked(path) <= 8, `${path} was asked ${asked(path)} times`)
+    }
+    assert.ok(!requests.some((req) => req.url === '/target'), 'no redirect is followed')
+    assert.ok(!requests.some((req) => req.headers.authorization), 'no token is sent')
+    assert.deepEqual(dials, [])
+
+    // Back on another network, the relay is asked at once and not after the long wait.
+    await until(() => asked('/json') >= 7, 'a wait of more than a second')
+    const before = asked('/json')
+    port = 4200
+    await until(() => asked('/json') > before, 'a try on the new network', 500)
+    for (const own of links) own.close()
   }
 )
 

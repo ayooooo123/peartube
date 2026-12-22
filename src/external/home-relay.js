@@ -2,7 +2,10 @@
 // not connect the two: a relay behind another NAT or a VPN fails to punch, and mDNS does not leave a subnet.
 //   The relay's /v1/status gives its LAN endpoint, read again before each dial because the port changes on a restart.
 //   It is dialed only when it is the host of the configured URL: a status cannot point this node at another address.
-// Nothing here is awaited by a search, and with no Home relay URL set nothing runs.
+// Only the Relay URL matters here. The `enabled` switch beside it says where saves go (manager.js).
+// Account Sync copies the URL to the user's other devices. Away from home its private address can be a stranger's
+// machine: the request carries no token and follows no redirect, and what is not a relay's status ends the try.
+// Nothing here is awaited by a search, and with no URL set nothing runs.
 import { lookup } from 'node:dns'
 import { isIPv4 } from 'node:net'
 import b4a from 'b4a'
@@ -10,8 +13,11 @@ import { HEX64, str } from '../protocol.js'
 import { httpJson } from './http-client.js'
 
 const RETRY_MIN_MS = 1000
-const RETRY_MAX_MS = 60_000
+const HOME_MAX_MS = 60_000 // the longest wait on the network where the relay was last connected
+const AWAY_MAX_MS = 15 * 60_000 // and on any other
+const LOOK_MS = 30_000 // a waiting retry looks this often whether the device is on another network
 const STATUS_TIMEOUT_MS = 5000
+const MAX_STATUS_BYTES = 1024 * 1024
 const STABLE_MS = 30_000 // a connection that lasted this long starts the backoff again when it closes
 
 export const homeRelayAuth = (token) => (token ? { authorization: `Bearer ${token}` } : {})
@@ -30,29 +36,38 @@ export function createHomeRelayLink({
   store,
   allowPrivate,
   retryMinMs = RETRY_MIN_MS,
-  retryMaxMs = RETRY_MAX_MS
+  homeMaxMs = HOME_MAX_MS,
+  awayMaxMs = AWAY_MAX_MS,
+  lookMs = LOOK_MS
 }) {
-  let target = '' // the URL and token in use, '' when there is none
+  let target = '' // the URL in use, '' when there is none
   let run = 0 // counts targets; work of an older one ends
   let busy = false
   let conn = null
   let lastKey = null // the relay's proven key, for this target
+  let network = '' // this node's own LAN endpoint at the last try; another network gives another one
+  let home = '' // the one at the last connection
   let wait = retryMinMs
   let timer = null
   let reported = ''
 
-  async function connect() {
+  // Without LAN discovery there is no socket to dial from, and private routing dials no address directly.
+  function ownEndpoint() {
     const node = getNode?.()
-    // Without LAN discovery there is no socket to dial from, and private routing dials no address directly.
-    if (!node?.connectHomeRelay || node.privateRouting || !node.hasLan()) return null
-    const { url, apiToken } = store.get().homeRelay
-    const base = url.replace(/\/+$/, '')
+    const lan = node?.homeRelay && !node.privateRouting ? node.lanEndpoint() : null
+    return lan ? `${lan.host}:${lan.port}` : ''
+  }
+
+  async function connect() {
+    if (!network) return null
+    const base = target.replace(/\/+$/, '')
     const [res, own] = await Promise.all([
       httpJson(`${base}/v1/status`, {
-        headers: homeRelayAuth(apiToken),
         timeoutMs: STATUS_TIMEOUT_MS,
+        maxBytes: MAX_STATUS_BYTES,
         allowPrivate,
-        allowLan: true
+        allowLan: true,
+        allowHop: () => false
       }),
       addressesOf(new URL(base).hostname)
     ])
@@ -62,7 +77,7 @@ export function createHomeRelayLink({
     if (!own.includes(lan.host))
       throw new Error('Home relay names a LAN address other than its own')
     const followed = Array.isArray(sources) ? sources : []
-    return node.connectHomeRelay({
+    return getNode()?.homeRelay.connect({
       host: lan.host,
       port: lan.port,
       key: str(peerKey, HEX64) ? peerKey : null,
@@ -78,16 +93,28 @@ export function createHomeRelayLink({
   }
 
   function retry() {
+    const due = Date.now() + wait
+    wait = Math.min(wait * 2, network && network === home ? homeMaxMs : awayMaxMs)
+    const look = () => {
+      const left = due - Date.now()
+      if (ownEndpoint() !== network) wait = retryMinMs
+      else if (left > 0) {
+        timer = setTimeout(look, Math.min(left, lookMs))
+        timer.unref?.()
+        return
+      }
+      attempt()
+    }
     clearTimeout(timer)
-    timer = setTimeout(attempt, wait)
+    timer = setTimeout(look, Math.min(due - Date.now(), lookMs))
     timer.unref?.()
-    wait = Math.min(wait * 2, retryMaxMs)
   }
 
   async function attempt() {
     clearTimeout(timer)
     const mine = run
     busy = true
+    network = ownEndpoint()
     let opened = null
     let reason = ''
     try {
@@ -95,7 +122,10 @@ export function createHomeRelayLink({
     } catch (err) {
       reason = err?.message || String(err)
     }
-    if (mine !== run) return
+    if (mine !== run) {
+      getNode?.()?.homeRelay?.close(opened)
+      return
+    }
     busy = false
     report(reason)
     if (!opened || opened.destroyed) {
@@ -103,6 +133,7 @@ export function createHomeRelayLink({
       return
     }
     conn = opened
+    home = network
     lastKey = b4a.toString(opened.remotePublicKey, 'hex')
     const at = Date.now()
     opened.once('close', () => {
@@ -113,29 +144,27 @@ export function createHomeRelayLink({
     })
   }
 
-  // Follows the setting, and dials at once unless a connection is open or a dial runs. Called when the node starts and
+  // Follows the URL, and dials at once unless a connection is open or a dial runs. Called when the node starts and
   // when the configuration changes.
   function update() {
-    const { enabled, url, apiToken } = store.get().homeRelay
-    const next = enabled && url ? JSON.stringify([url, apiToken]) : ''
-    if (next !== target) {
+    const { url } = store.get().homeRelay
+    if (url !== target) {
       close()
-      target = next
+      target = url
     }
     if (!target || busy || conn) return
     wait = retryMinMs
     attempt()
   }
 
-  // Stops dialing. An open connection stays: something may be playing from it.
+  // Stops the retries and closes the connection that this link opened.
   function close() {
     run++
     clearTimeout(timer)
-    target = ''
+    getNode?.()?.homeRelay?.close(conn)
+    target = home = reported = ''
     busy = false
-    conn = null
-    lastKey = null
-    reported = ''
+    conn = lastKey = null
   }
 
   return { update, close }

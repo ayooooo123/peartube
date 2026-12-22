@@ -1857,6 +1857,9 @@ fun ExternalStreamingSettingsSection(
                     singleLine = true,
                     label = { Text("Home Relay URL") },
                     placeholder = { Text("http://192.168.1.20:8174") },
+                    supportingText = {
+                        Text("With a URL set, this device also connects directly to that relay when both are at home.")
+                    },
                     shape = CardShape,
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),

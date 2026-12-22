@@ -45,7 +45,7 @@ xattr -dr com.apple.quarantine /Applications/PearTube.app
 
 - **Relay:** `bin/relay.js` runs the engine in `src/` on the Bare runtime. One port serves the web UI, the `/v1` API, video, the Stremio addon and the M3U playlist.
 - **Apps:** the Android, macOS and iOS apps embed the same engine as a Bare worklet. Android and macOS can also be built with the Rust engine from [peartube-native](https://github.com/ayooooo123/peartube-native), which `native.lock` pins.
-- **Player:** [peartube-media](https://github.com/ayooooo123/peartube-media) decodes video in the apps and, as WebAssembly, in the browser.
+- **Player:** [peartube-media](https://github.com/ayooooo123/peartube-media) decodes video in the Android, macOS and iOS apps and, as WebAssembly, in the browser. The tvOS app uses `AVPlayer`.
 
 | Path | Holds |
 |---|---|

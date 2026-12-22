@@ -1,12 +1,13 @@
 # Settings and environment variables
 
-Settings live in `settings.json` (`0600`) in `PEARTUBE_STORAGE`, never in the Corestore. Precedence: `settings.json` > env var > default. On the Settings tab a card changes nothing until **Save changes**; most settings apply in place (**Applies on save**), and those that shape the node (peer port, channel, bootstrap, private routing, HiveRelays, channel publishing) reopen the node, jobs, plugins and cast stack in the same process, dropping peers for a few seconds (**Applies on save, reconnects peers**). `PUT /v1/settings` with `null` puts a value back to its env var or default. **Restart relay** under Access reopens everything the same way. The peer port and the guard port can't share a fixed port.
+Settings live in `settings.json` (`0600`) in `PEARTUBE_STORAGE`, never in the Corestore. Precedence: `settings.json` > env var > default. On the Settings tab most cards change nothing until **Save changes**; the metadata switches save at once. Most settings apply in place (**Applies on save**), and those that shape the node (peer port, channel, bootstrap, blind relays, private routing, HiveRelays, channel publishing, Soulseek port and sharing) reopen the node, jobs, plugins and cast stack in the same process, dropping peers for a few seconds (**Applies on save, reconnects peers**). `PUT /v1/settings` with `null` puts a value back to its env var or default. **Restart relay** under Access reopens everything the same way. The peer port and the guard port can't share a fixed port.
 
 Every variable except `PEARTUBE_STORAGE`, `PEARTUBE_API_HOST`, `PEARTUBE_API_PORT`,
 `PEARTUBE_API_TOKEN`, `PEARTUBE_SOURCES`, `PEARTUBE_PLUGINS_DIR`, `PEARTUBE_WATCH_DIR`,
 `PEARTUBE_ALLOW_PRIVATE_URLS`, `PEARTUBE_SLSK_SHARE_DIR`, `UBIT_CONFIG_DIR`, `UBIT_BIN`, the
-`PEARTUBE_PRIVATE_RELAY*` guard mode and those marked "Env only" is also a setting in the web UI. An env var is that setting's starting value; a change
-saved in the UI overrides it until you put the env value back.
+`PEARTUBE_PRIVATE_RELAY*` guard mode and those marked "Env only" is also a setting in `/v1/settings`. All of
+those settings except `PEARTUBE_CACHE_MAX_GB` have a control in the web UI. An env var is that setting's starting value; a change
+saved in the UI or through the API overrides it until you put the env value back.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -50,11 +51,11 @@ saved in the UI overrides it until you put the env value back.
 | `UBIT_CONFIG_DIR` | `<PEARTUBE_STORAGE>/ubit` | Config and scratch folder passed to `bare-ubit` / `ubit` |
 | `UBIT_BIN` | bundled `bare-ubit` | Override path or binary name for page link metadata and downloads |
 | `PEARTUBE_ALLOWED_PEERS` | none | Comma-separated 64-hex Noise public keys allowed through the swarm firewall |
-| `PEARTUBE_API_TOKEN` | none | Bearer token required for writes on `/v1/*` and for every request to the owner routes, such as `/v1/settings` and `/v1/identity`; see [HTTP API](http-api.md) |
+| `PEARTUBE_API_TOKEN` | none | Bearer token required for writes on `/v1/*` and to use the owner routes, such as `/v1/settings` and `/v1/identity`; see [HTTP API](http-api.md) for the exact rules |
 | `PEARTUBE_ALLOW_PRIVATE_URLS` | off | `1`: let direct downloads, feeds and link identification fetch from loopback and private (LAN, CGNAT, ULA) addresses. Off, those are refused at every redirect and after DNS resolution. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, cloud metadata) are refused either way |
-| `PEARTUBE_CACHE_MAX_GB` | `0` | Limit of the playback cache in GB; `0` means no limit |
+| `PEARTUBE_CACHE_MAX_GB` | `0` | Limit of the playback cache in GB; `0` means no limit. Set it here or with `PUT /v1/settings` (`cacheMaxGb`); the web UI has no control for it |
 | `PEARTUBE_META_SOURCES` | none | Comma-separated keys of the metadata channels to follow |
-| `PEARTUBE_P2P_ONLY_METADATA` | off | `1`: get metadata only from peers; blocks clearnet metadata and IntroDB lookups |
+| `PEARTUBE_P2P_ONLY_METADATA` | off | `1`: turns off IntroDB lookups and the metadata auto-mirror, and relies on metadata from peers. `/v1/identify` still asks Cinemeta |
 | `PEARTUBE_SEED_FULL_METADATA` | off | `1`: seed the full catalog of every followed metadata channel |
 | `PEARTUBE_AUTO_MIRROR_METADATA` | off | `1`: mirror the metadata of this relay's library into its own metadata channel. Has no effect with private routing or P2P-only metadata |
 | `PEARTUBE_RECHUNK` | off | `1`: at every start, move videos from the old shared storage into their own files |

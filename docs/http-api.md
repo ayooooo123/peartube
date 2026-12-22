@@ -2,16 +2,16 @@
 
 One port serves the UI at `/`, the `/v1` API, video at `/v1/blob`, the Stremio addon and the M3U playlist; the node's blob server stays on loopback behind `/v1/blob`.
 
-- **With `PEARTUBE_API_TOKEN`:** `POST`/`PUT`/`DELETE` on `/v1/*` require `Authorization: Bearer <token>`. So does every method on the owner routes: `/v1/settings`, `/v1/restart`, `/v1/diagnostics`, `/v1/identity`, `/v1/vault`, `/v1/account`, `/v1/pair`, `/v1/discover`, `/v1/external` and `/v1/providers/:name/thumb/:id`, except the media links under `/v1/discover/stream/`, `/v1/discover/sub/` and `/v1/external/stream/`. `GET` playback, Stremio and M3U routes stay open.
+- **With `PEARTUBE_API_TOKEN`:** `POST`/`PUT`/`DELETE` on `/v1/*` require `Authorization: Bearer <token>`. So does any method but `OPTIONS` on the owner routes: `/v1/settings`, `/v1/restart`, `/v1/diagnostics`, `/v1/identity`, `/v1/vault`, `/v1/account`, `/v1/pair`, `/v1/discover` and `/v1/external`. The media links under `/v1/discover/stream/`, `/v1/discover/sub/` and `/v1/external/stream/` are not owner routes. `GET /v1/providers/:name/thumb/:id` is not an owner route either, but it needs the token too. `GET` playback, Stremio and M3U routes stay open.
 - **Without a token:** clients on private addresses reached by IP literal, `localhost` or `.local` may use every write and owner route; public clients and DNS-rebound `Host` headers get `403`. Anyone on that network can queue a download of any public URL.
-- **Either way:** a write whose `Origin` is not the relay's own page gets `403`. Replies to writes and from the owner routes carry no `Access-Control-Allow-Origin`, so another site's page cannot read them. Other `GET`/`HEAD` replies carry `*`. Every `OPTIONS` reply carries `*` too, on any path, but allows only `GET`, `HEAD` and `OPTIONS`.
+- **Either way:** a write or owner-route request that has access but whose `Origin` is not the relay's own page gets `403`. Replies to `POST`/`PUT`/`DELETE`, from the owner routes and to a provider thumbnail `GET` carry no `Access-Control-Allow-Origin`, so another site's page cannot read them. The public `GET`/`HEAD` routes answer with `*`. `OPTIONS` answers `204` with `*` on any path, owner routes included, and allows `GET`, `HEAD` and `OPTIONS`.
 
-These are the main routes; `src/http.js` has all of them.
+These are the main routes, not a full list. The rest are in `src/http.js` and the files it calls.
 
 | Route | Does |
 |---|---|
 | `GET /` | Web UI |
-| `GET/PUT /v1/settings` | Settings with each one's `value`, `source` (`file`, `env` or `default`), `env`, `envSet`, `live` flag and `restartNeeded`. `PUT` applies before it answers; `null` puts a value back to its env var or default; secrets inside URLs never return |
+| `GET/PUT /v1/settings` | Settings with each one's `value`, `source` (`file`, `env` or `default`), `env`, `envSet`, `live` flag and `restartNeeded`. `PUT` applies before it answers; `null` puts a value back to its env var or default; passwords, API keys and the secrets inside feed and HiveRelay URLs never return |
 | `GET /v1/identity`, `POST /v1/identity/{writers,epoch,recover}`, `PATCH/DELETE /v1/identity/writers/:key` | Channel writer ACL, 12-word recovery phrase (`?reveal=1` / `recover`), and paid subscriber epoch pass rotation; same token and origin gate as `/v1/settings` |
 | `POST /v1/restart` | Reopens the node, jobs, plugins and cast stack in the running process; same auth and origin rules as settings |
 | `POST /v1/identify` `{url}` | Link contents: parsed name, Cinemeta `candidates` and `match`, or a plain `clip:` fallback |

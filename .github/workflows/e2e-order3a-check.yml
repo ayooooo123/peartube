@@ -1,0 +1,36 @@
+# One-off full UI e2e check for the variable-aspect crop fix. Not for merging.
+name: e2e order3a check
+on:
+  push:
+    branches: [ci/order3a-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: ui e2e first test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 91ad9dc31cded1ababf3717f0f3ab8ddbf14020c
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: test/ui.e2e.js (first test)
+        run: node --test --test-name-pattern='settings, plugins' test/ui.e2e.js
+        env:
+          PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-order3a-check
+          path: desktop/target/e2e
+          if-no-files-found: ignore
+          retention-days: 7

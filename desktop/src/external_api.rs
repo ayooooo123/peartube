@@ -667,7 +667,8 @@ fn peartube_entry_into_playable(
         lib_entry.stream_url = fallback_stream_url.to_string();
     }
     let entry = lib_entry.into_entry(client);
-    if entry.stream_url.trim().is_empty() {
+    // The engine sends no stream URL for its own entries: they play over IPC, by their key.
+    if entry.stream_url.trim().is_empty() && !crate::media_source::is_p2p_entry(&entry) {
         return Err("PearTube entry has no playable stream URL".into());
     }
     Ok((entry, None))

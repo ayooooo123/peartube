@@ -15,7 +15,6 @@ use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
-use peartube::playback::CODECS;
 use peartube::settings::Settings;
 use peartube::soundfont;
 use peartube::worker::{DATA_DIR, Entry};
@@ -789,7 +788,7 @@ impl TvMusicPlayer {
             ..PlayerOptions::default()
         };
         let backend = AppleBackend::new();
-        let player = Player::open(&track.entry.stream_url, backend, CODECS.clone(), options, move |event| {
+        let player = peartube::media_source::open_player_for_entry(&track.entry, backend, options, move |event| {
             let _ = tx.unbounded_send(event);
         });
         self.player = Some(Arc::new(player));

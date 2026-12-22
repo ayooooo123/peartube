@@ -34,6 +34,10 @@ class YouTubeLateProbeTest {
     private val visitorCount = AtomicInteger()
     private val mints = AtomicInteger()
 
+    /** When set, the visitor_id endpoint answers without a visitor, so visitors come from sw.js_data. */
+    @Volatile
+    private var visitorEndpointDown = false
+
     /** Visitors whose replies googlevideo cuts after one minute. */
     @Volatile
     private var flagged: (visitor: String) -> Boolean = { false }
@@ -107,7 +111,14 @@ class YouTubeLateProbeTest {
                     conn
                 }
                 text.contains("visitor_id") -> Api(url) {
-                    """{"responseContext":{"visitorData":"vis${visitorCount.incrementAndGet()}"}}"""
+                    if (visitorEndpointDown) {
+                        "{}"
+                    } else {
+                        """{"responseContext":{"visitorData":"vis${visitorCount.incrementAndGet()}"}}"""
+                    }
+                }
+                text.contains("sw.js_data") -> Api(url) {
+                    """[["Cg${"s".repeat(100)}${visitorCount.incrementAndGet()}"]]"""
                 }
                 else -> Api(url) { "{}" }
             }
@@ -154,6 +165,20 @@ class YouTubeLateProbeTest {
             "a cut visitor must not be reused",
             playerVisitors.drop(4).none { it in setOf("vis1", "vis2", "vis3", "vis4") },
         )
+    }
+
+    @Test
+    fun cutVisitorFromTheSwFallbackIsNotUsedForTheNextSong() {
+        visitorEndpointDown = true
+        flagged = { true }
+        resolve("lateProbeSw1")
+        val cut = playerVisitors.toSet()
+        assertTrue("the fallback must supply visitors", cut.all { it.startsWith("Cg") })
+
+        val before = playerVisitors.size
+        resolve("lateProbeSw2")
+        val next = playerVisitors.getOrNull(before)
+        assertTrue("the next song must not use a cut visitor, got $next", next != null && next !in cut)
     }
 
     @Test

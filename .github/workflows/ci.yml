@@ -67,6 +67,42 @@ jobs:
           # A re-run replays the old event, even if the author corrected the PR description.
           PROOF_BODY_TOKEN: ${{ github.run_attempt > 1 && github.token || '' }}
 
+  # Deterministic offline playback & chaos benchmark: fast unit tests, the PR-profile
+  # multi-source suite with a committed latency baseline, and mandatory positive/negative controls.
+  playback-chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Playback harness unit tests
+        run: python3 -m unittest discover -s bench -p 'test_playback.py' -v
+      - name: Offline playback & chaos PR gate + baseline regression check
+        run: |
+          python3 bench/run.py playback-run \
+            --profile playback-pr \
+            --out "$RUNNER_TEMP/playback-pr" \
+            --baseline bench/baselines/playback_pr_baseline.json
+      - name: Verify BENCH.v1 playback record
+        run: python3 bench/run.py verify "$RUNNER_TEMP/playback-pr/BENCH.v1.json"
+      - name: Positive and negative controls
+        run: python3 bench/run.py playback-controls --out "$RUNNER_TEMP/playback-controls"
+      - name: Upload playback PR artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-pr
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/playback-pr/BENCH.v1.json
+            ${{ runner.temp }}/playback-pr/summary.md
+            ${{ runner.temp }}/playback-pr/reference_frames.json
+            ${{ runner.temp }}/playback-pr/cases/
+            ${{ runner.temp }}/playback-controls/controls.json
+            ${{ runner.temp }}/playback-controls/controls.md
+
   cast:
     runs-on: ubuntu-latest
     timeout-minutes: 3

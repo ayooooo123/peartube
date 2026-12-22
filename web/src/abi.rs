@@ -2356,6 +2356,184 @@ mod tests {
         out
     }
 
+    /// One block or sample: time in ms, keyframe mark, and synthetic NAL units (type, payload byte).
+    type HevcUnit = (i64, bool, Vec<(u8, u8)>);
+
+    /// A Matroska file with one HEVC track and one cluster, one `SimpleBlock` per unit.
+    fn build_hevc_mkv(units: &[HevcUnit]) -> Vec<u8> {
+        let mut ebml = Vec::new();
+        ebml_uint(&mut ebml, 0x4286, 1); // EBMLVersion
+        ebml_uint(&mut ebml, 0x42F7, 1); // EBMLReadVersion
+        ebml_uint(&mut ebml, 0x42F2, 4); // EBMLMaxIDLength
+        ebml_uint(&mut ebml, 0x42F3, 8); // EBMLMaxSizeLength
+        ebml_bytes(&mut ebml, 0x4282, b"matroska");
+        ebml_uint(&mut ebml, 0x4287, 4); // DocTypeVersion
+        ebml_uint(&mut ebml, 0x4285, 2); // DocTypeReadVersion
+
+        let mut info = Vec::new();
+        ebml_uint(&mut info, 0x2AD7B1, 1_000_000); // TimestampScale: 1 ms
+
+        // An hvcC record without parameter set arrays: Main 10, level 5.0, 4-byte NAL lengths.
+        let mut hvcc = vec![1u8, 0x02, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 150];
+        hvcc.extend_from_slice(&[0xF0, 0, 0xFC, 0xFD, 0xFA, 0xFA, 0, 0, 0x03, 0]);
+        let mut video = Vec::new();
+        ebml_uint(&mut video, 0xB0, 3840); // PixelWidth
+        ebml_uint(&mut video, 0xBA, 2160); // PixelHeight
+        let mut entry = Vec::new();
+        ebml_uint(&mut entry, 0xD7, 1); // TrackNumber
+        ebml_uint(&mut entry, 0x73C5, 1); // TrackUID
+        ebml_uint(&mut entry, 0x83, 1); // TrackType = video
+        ebml_bytes(&mut entry, 0x86, b"V_MPEGH/ISO/HEVC"); // CodecID
+        ebml_bytes(&mut entry, 0x63A2, &hvcc); // CodecPrivate
+        ebml_bytes(&mut entry, 0xE0, &video);
+        let mut tracks = Vec::new();
+        ebml_bytes(&mut tracks, 0xAE, &entry);
+
+        let mut cluster = Vec::new();
+        ebml_uint(&mut cluster, 0xE7, 0); // Cluster Timestamp
+        for (ms, key, nals) in units {
+            let mut block = vec![0x81]; // track 1
+            block.extend_from_slice(&(*ms as i16).to_be_bytes());
+            block.push(if *key { 0x80 } else { 0 });
+            for &(kind, payload) in nals {
+                block.extend_from_slice(&4u32.to_be_bytes());
+                block.extend_from_slice(&[kind << 1, 1, payload, 0x80]);
+            }
+            ebml_bytes(&mut cluster, 0xA3, &block);
+        }
+
+        let mut segment = Vec::new();
+        ebml_bytes(&mut segment, 0x1549_A966, &info);
+        ebml_bytes(&mut segment, 0x1654_AE6B, &tracks);
+        ebml_bytes(&mut segment, 0x1F43_B675, &cluster);
+        let mut file = Vec::new();
+        ebml_bytes(&mut file, 0x1A45_DFA3, &ebml);
+        ebml_bytes(&mut file, 0x1853_8067, &segment);
+        file
+    }
+
+    /// The NAL units of a sample with 4-byte lengths, which must fill it.
+    fn hevc_sample_nals(sample: &[u8]) -> Vec<(u8, u8)> {
+        let mut nals = Vec::new();
+        let mut rest = sample;
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            nals.push(((rest[4] >> 1) & 0x3F, rest[6]));
+            rest = &rest[4 + len..];
+        }
+        nals
+    }
+
+    /// The samples of one fMP4 segment, read from its `tfdt`, `trun` and `mdat`.
+    fn fmp4_samples(seg: &[u8]) -> Vec<HevcUnit> {
+        let u32_at = |at: usize| u32::from_be_bytes(seg[at..at + 4].try_into().unwrap());
+        let find = |name: &[u8]| seg.windows(4).position(|w| w == name).unwrap() + 4;
+        let tfdt = find(b"tfdt") + 4;
+        let mut dts = i64::from_be_bytes(seg[tfdt..tfdt + 8].try_into().unwrap());
+        let trun = find(b"trun") + 4;
+        let mut data = find(b"mdat");
+        let mut out = Vec::new();
+        for i in 0..u32_at(trun) as usize {
+            let at = trun + 8 + i * 16;
+            let size = u32_at(at + 4) as usize;
+            let pts = dts + i64::from(u32_at(at + 12) as i32);
+            out.push((pts / 90, u32_at(at + 8) == 0x0200_0000, hevc_sample_nals(&seg[data..data + size])));
+            dts += i64::from(u32_at(at));
+            data += size;
+        }
+        assert_eq!(data, seg.len(), "the samples fill the mdat box");
+        out
+    }
+
+    /// Plays a Matroska file with these blocks through the ABI. Returns what the browser gets.
+    fn browser_gets(units: &[HevcUnit], mode: i32) -> Vec<HevcUnit> {
+        let file = build_hevc_mkv(units);
+        let len = file.len() as u64;
+        pt_cache_clear_all();
+        pt_cache_set_stream_len(len);
+        unsafe { pt_cache_put_head(file.as_ptr(), file.len()) };
+        ffi::test_host::install(len, move |offset, dst| {
+            let from = (offset as usize).min(file.len());
+            let n = dst.len().min(file.len() - from);
+            dst[..n].copy_from_slice(&file[from..from + n]);
+            n as isize
+        });
+        let ext = b"mkv";
+        assert_eq!(unsafe { pt_open(ext.as_ptr(), ext.len()) }, 0);
+        assert_eq!(pt_configure(0, -1, -1, mode), 0);
+        let mut got = Vec::new();
+        let mut ended = false;
+        for _ in 0..1_000 {
+            let step = pt_step();
+            let out = || unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
+            match step {
+                STEP_EOF => {
+                    ended = true;
+                    break;
+                }
+                STEP_MSE_SEGMENT => got.extend(fmp4_samples(out())),
+                STEP_VIDEO_PACKET => got.push((
+                    (pt_out_pts() * 1_000.0).round() as i64,
+                    pt_out_w() != 0,
+                    hevc_sample_nals(out()),
+                )),
+                STEP_MSE_INIT | STEP_YIELD | STEP_YIELD_BLOCK => {}
+                other => panic!("step {other}"),
+            }
+        }
+        assert!(ended, "the file ends");
+        pt_close();
+        pt_cache_clear_all();
+        ffi::test_host::clear();
+        got
+    }
+
+    /// At the end of each group the last picture has no RPU, and a block without a picture has it.
+    /// The NAL types and times come from a device log; the payloads are synthetic.
+    #[test]
+    fn browser_gets_every_dolby_vision_picture_with_its_rpu() {
+        let blocks: Vec<HevcUnit> = vec![
+            (0, true, vec![(32, 1), (33, 2), (34, 3), (39, 4), (21, 5), (62, 6)]),
+            (42, false, vec![(39, 7), (1, 8), (62, 9)]),
+            (83, false, vec![(39, 10), (1, 11)]),
+            (125, false, vec![(32, 1), (33, 2), (34, 3), (62, 12)]),
+            (125, true, vec![(32, 1), (33, 2), (34, 3), (39, 13), (21, 14), (62, 15)]),
+            (167, false, vec![(39, 16), (1, 17)]),
+            (208, false, vec![(32, 1), (33, 2), (34, 3), (62, 18)]),
+            (208, true, vec![(32, 1), (33, 2), (34, 3), (39, 19), (21, 20), (62, 21)]),
+        ];
+        let pictures: Vec<HevcUnit> = vec![
+            (0, true, vec![(32, 1), (33, 2), (34, 3), (39, 4), (21, 5), (62, 6)]),
+            (42, false, vec![(39, 7), (1, 8), (62, 9)]),
+            (83, false, vec![(39, 10), (1, 11), (62, 12)]),
+            (125, true, vec![(32, 1), (33, 2), (34, 3), (39, 13), (21, 14), (62, 15)]),
+            (167, false, vec![(39, 16), (1, 17), (62, 18)]),
+            (208, true, vec![(32, 1), (33, 2), (34, 3), (39, 19), (21, 20), (62, 21)]),
+        ];
+        let got = [MODE_MSE, MODE_WEBCODECS].map(|mode| browser_gets(&blocks, mode));
+        assert_eq!(got, [pictures.clone(), pictures], "MSE, then WebCodecs");
+    }
+
+    /// The same without Dolby Vision: parameter sets in a block of their own go into the next picture.
+    #[test]
+    fn browser_never_gets_a_sample_without_a_picture() {
+        let blocks: Vec<HevcUnit> = vec![
+            (0, true, vec![(32, 1), (33, 2), (34, 3), (19, 4)]),
+            (42, false, vec![(1, 5)]),
+            (83, false, vec![(32, 6), (33, 7), (34, 8)]),
+            (83, true, vec![(39, 9), (19, 10)]),
+            (125, false, vec![(1, 11)]),
+        ];
+        let pictures: Vec<HevcUnit> = vec![
+            (0, true, vec![(32, 1), (33, 2), (34, 3), (19, 4)]),
+            (42, false, vec![(1, 5)]),
+            (83, true, vec![(32, 6), (33, 7), (34, 8), (39, 9), (19, 10)]),
+            (125, false, vec![(1, 11)]),
+        ];
+        let got = [MODE_MSE, MODE_WEBCODECS].map(|mode| browser_gets(&blocks, mode));
+        assert_eq!(got, [pictures.clone(), pictures], "MSE, then WebCodecs");
+    }
+
     /// Builds the front header + Cluster 0 of a virtual 10 GiB MKV whose `SeekHead` points to a
     /// deferred EOF `Cues` (or secondary `SeekHead`) at `tail_abs_off` without writing the tail.
     fn build_virtual_large_mkv_head(

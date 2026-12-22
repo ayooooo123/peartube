@@ -389,6 +389,7 @@ pub fn start_mode(settings: &Settings, link: TvLink) -> StartMode {
 pub fn guest_settings(settings: &Settings) -> Settings {
     let mut guest = settings.clone();
     guest.tracker.clear();
+    guest.mnemonic.clear();
     guest
 }
 

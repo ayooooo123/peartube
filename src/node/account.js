@@ -293,8 +293,6 @@ export async function createAccountSync(ctx) {
     while (bee.local.length <= before) {
       if (ctx.life.closing || ctx.life.suspended || accountBee !== bee)
         throw new Error('Account sync closed before write was durable')
-      if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0)
-        throw new Error('Account sync requires a connected peer to index write')
       if (Date.now() >= deadline) throw new Error('Timed out waiting for account write to index')
       await new Promise((resolve) => setTimeout(resolve, 250))
       await bee.update()

@@ -284,6 +284,12 @@ fn extract_mkv_layout(
     })
 }
 
+/// The wrappers of every demuxer, as in the player: each HEVC picture becomes one packet with its Dolby Vision
+/// metadata, then each packet gets its display time.
+fn wrap_demuxer(inner: Box<dyn Demuxer>) -> Box<decode_order::DecodeOrderDemuxer> {
+    decode_order::wrap(hevc_packets::wrap(inner))
+}
+
 /// Opens a demuxer from `ctx`, configuring Matroska/WebM for `SeekPrecision::Index` so HTTP
 /// Range seeks jump directly to the Cue Cluster offset in O(1) without scanning 3-6 MiB forward
 /// synchronously and rewinding back to the same offset. For large MKV/WebM streams (>4 MiB),
@@ -334,7 +340,7 @@ fn open_demuxer_fast(
                         .flatten()
                 });
                 return Ok((
-                    decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
+                    wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>),
                     deferred,
                     cues,
                     layout,
@@ -352,7 +358,7 @@ fn open_demuxer_fast(
             let layout = extract_mkv_layout(&mkv, probe_buf);
             mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
             return Ok((
-                decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
+                wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>),
                 None,
                 cues,
                 layout,
@@ -368,7 +374,7 @@ fn open_demuxer_fast(
         let layout = extract_mkv_layout(&mkv, probe_buf);
         mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
         return Ok((
-            decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>),
+            wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>),
             None,
             cues,
             layout,
@@ -379,7 +385,7 @@ fn open_demuxer_fast(
         let mp4 = oxideav_mp4::demux::open_typed(Box::new(src), &ctx.codecs)?;
         let cues = extract_mp4_seek_cues(&mp4);
         return Ok((
-            decode_order::wrap(Box::new(mp4) as Box<dyn Demuxer>),
+            wrap_demuxer(Box::new(mp4) as Box<dyn Demuxer>),
             None,
             cues,
             None,
@@ -388,7 +394,7 @@ fn open_demuxer_fast(
     let _ = probe_buf;
     ctx.containers
         .open_demuxer(name, Box::new(src), &ctx.codecs)
-        .map(|d| (decode_order::wrap(d), None, Vec::new(), None))
+        .map(|d| (wrap_demuxer(d), None, Vec::new(), None))
 }
 
 #[unsafe(no_mangle)]
@@ -1142,7 +1148,7 @@ pub extern "C" fn pt_prepare_mkv_cues() -> i32 {
                 mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
                 let active = sess.active_stream_indices();
                 mkv.set_active_streams(&active);
-                let mut standby = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                let mut standby = wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>);
                 standby.copy_trust_from(&sess.demuxer);
                 sess.standby_demuxer = Some(standby);
                 sess.seek_cues = cues;
@@ -1291,7 +1297,7 @@ fn reopen_mkv_with_synthetic_cue(sess: &mut WebSession, cue: Option<SeekCue>) ->
         mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
         let active = sess.active_stream_indices();
         mkv.set_active_streams(&active);
-        let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+        let mut wrapped = wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>);
         wrapped.copy_trust_from(&sess.demuxer);
         sess.demuxer = wrapped;
         sess.using_synthetic_cues = cue.is_some();
@@ -1396,7 +1402,7 @@ fn seek_session_inner(
                 {
                     sess.seek_cues = mkv_cues_for_stream(&mkv, Some(seek_stream));
                     mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
-                    let mut wrapped = decode_order::wrap(Box::new(mkv) as Box<dyn Demuxer>);
+                    let mut wrapped = wrap_demuxer(Box::new(mkv) as Box<dyn Demuxer>);
                     wrapped.copy_trust_from(&sess.demuxer);
                     sess.demuxer = wrapped;
                     sess.deferred_tail_offset = None;

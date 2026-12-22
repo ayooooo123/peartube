@@ -140,6 +140,35 @@ class SearchRoomTest {
         assertEquals("@channel", model.query.value)
     }
 
+    @Test fun watchSearchShowsWhyCatalogSearchFailed() {
+        showSearch(Room.Watch)
+        rule.waitForIdle()
+        model.query.value = "weeds"
+        rule.waitForIdle()
+        rule.waitUntil { model.catalogSearch.value.query == "weeds" }
+        rule.waitForIdle()
+        model.catalogSearch.value = CatalogSearchState(query = "weeds", error = "Catalog answered 500")
+        rule.waitForIdle()
+        rule.onNode(hasText("Catalog answered 500")).assertIsDisplayed()
+    }
+
+    @Test fun watchSearchExplainsWhenClearnetMetadataIsBlocked() {
+        showSearch(Room.Watch)
+        rule.waitForIdle()
+        model.query.value = "weeds"
+        rule.waitForIdle()
+        rule.waitUntil { model.catalogSearch.value.query == "weeds" }
+        rule.waitForIdle()
+        model.catalogSearch.value = CatalogSearchState(
+            query = "weeds",
+            note = "Clearnet metadata disabled",
+        )
+        rule.waitForIdle()
+        rule.onNode(
+            hasText("Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."),
+        ).assertIsDisplayed()
+    }
+
     @Test fun aNewCatalogQueryDropsOldMoviesAndShowsButARefreshKeepsThem() {
         val movie = CatalogBrowseItem("tt1", "film", title = "First film")
         val show = CatalogBrowseItem("tt2", "show", type = "series", title = "First show")

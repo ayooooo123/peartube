@@ -151,6 +151,17 @@ final class PearTubeTVUITests: XCTestCase {
         let appeared = message.waitForExistence(timeout: 15)
         capture("13-tvos-film-cannot-play")
         XCTAssertTrue(appeared, "Expected a message in place of a black picture")
+        // The phone that sent the film reads the same.
+        var state: [String: Any] = [:]
+        let answered = expectation(description: "GET /cast/state")
+        URLSession.shared.dataTask(with: try XCTUnwrap(URL(string: "http://127.0.0.1:18176/cast/state"))) { data, _, _ in
+            let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            state = reply?["state"] as? [String: Any] ?? [:]
+            answered.fulfill()
+        }.resume()
+        wait(for: [answered], timeout: 8)
+        XCTAssertEqual(state["status"] as? String, "error")
+        XCTAssertEqual(state["playing"] as? Bool, false)
         XCTAssertTrue(app.buttons["Back"].hasFocus, "Expected the remote to rest on Back")
         press(.select, count: 1, pause: 1.0)
         XCTAssertFalse(message.exists, "Expected Back to leave the player")

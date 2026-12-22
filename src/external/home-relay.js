@@ -58,18 +58,20 @@ export function createHomeRelayLink({
     return lan ? `${lan.host}:${lan.port}` : ''
   }
 
-  async function connect() {
+  async function connect(live) {
     if (!network) return null
-    const base = target.replace(/\/+$/, '')
+    const url = new URL(`${target.replace(/\/+$/, '')}/v1/status`)
+    // A user and password in the URL would go out as an Authorization header.
+    url.username = url.password = ''
     const [res, own] = await Promise.all([
-      httpJson(`${base}/v1/status`, {
+      httpJson(url.href, {
         timeoutMs: STATUS_TIMEOUT_MS,
         maxBytes: MAX_STATUS_BYTES,
         allowPrivate,
         allowLan: true,
         allowHop: () => false
       }),
-      addressesOf(new URL(base).hostname)
+      addressesOf(url.hostname)
     ])
     if (res.status !== 200 || !res.data) throw new Error(`Home relay answered HTTP ${res.status}`)
     const { lan, peerKey, channel, sources } = res.data
@@ -82,6 +84,7 @@ export function createHomeRelayLink({
       port: lan.port,
       key: str(peerKey, HEX64) ? peerKey : null,
       lastKey,
+      live,
       channels: [channel, ...followed.filter((s) => s?.kind === 'channel').map((s) => s.key)]
     })
   }
@@ -118,7 +121,7 @@ export function createHomeRelayLink({
     let opened = null
     let reason = ''
     try {
-      opened = await connect()
+      opened = await connect(() => mine === run)
     } catch (err) {
       reason = err?.message || String(err)
     }

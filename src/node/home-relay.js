@@ -30,17 +30,24 @@ async function* announcers(dht) {
 // Connects to the Home relay at the LAN endpoint that its own status gave. `key` is its peer key from that status, and
 // then the only one tried. An older relay names none: `lastKey` (the key it had before) and then the keys that announce
 // the search topic are tried at that endpoint alone, one at a time. `channels` are the channels the relay carries.
-// Resolves to the connection or null.
-export async function connectHomeRelay(ctx, { host, port, key, lastKey, channels }) {
+// `live()` says whether the link that asked is still wanted: once not, nothing more is looked up or dialed, and a dial
+// that opens is closed. Resolves to the connection or null.
+export async function connectHomeRelay(ctx, { host, port, key, lastKey, channels, live }) {
   const topics = channels
     .filter((k) => str(k, HEX64))
     .map((k) => hypercoreCrypto.discoveryKey(b4a.from(k, 'hex')))
-  const dial = (hex) => ctx.net.dialHome(hex, { host, port, topics })
+  const dial = async (hex) => {
+    if (!live()) return null
+    const conn = await ctx.net.dialHome(hex, { host, port, topics })
+    if (live()) return conn
+    ctx.net.homeRelay.close(conn)
+    return null
+  }
   if (key) return dial(key)
   const known = lastKey ? await dial(lastKey) : null
-  if (known) return known
+  if (known || !live()) return known
   for await (const hex of announcers(ctx.net.swarm.dht)) {
-    if (ctx.life.closing || !ctx.net.lan) return null
+    if (!live() || ctx.life.closing || !ctx.net.lan) return null
     const conn = hex === lastKey ? null : await dial(hex)
     if (conn) return conn
   }

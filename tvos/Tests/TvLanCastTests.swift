@@ -70,6 +70,15 @@ final class TvLanCastTests: XCTestCase {
         XCTAssertNil(model.activePlayback)
     }
 
+    func testARelayThatDoesNotAnswerIsNotSaidToLackTheTitle() async throws {
+        relay.stop()
+        try cast(["entryKey": "film", "watchLink": link(film)])
+        await settled()
+        let state = model.remoteStateDictionary()
+        XCTAssertEqual(state["loadState"] as? String, "failed")
+        XCTAssertTrue((state["loadError"] as? String)?.contains("can’t reach") == true, "\(state["loadError"] ?? "")")
+    }
+
     func testTheTracksOfTheQueueThatTheRelayHasPlayInOrder() async throws {
         relay.entries = [row("one", song), row("three", nextSong)]
         let queue = ["one", "two", "three"].map { ["entryKey": $0, "title": "Song \($0)", "mediaKind": "music"] }
@@ -110,7 +119,8 @@ final class TvLanCastTests: XCTestCase {
     }
 }
 
-/// Answers `/v1/entries` with the rows that the test sets, and everything else with 404.
+/// Answers `/v1/entries` with the rows that the test sets, in the shape of the relay (`{ results }`, src/http.js), and
+/// everything else with 404.
 private final class FakeRelay: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "fake-relay")
@@ -129,7 +139,7 @@ private final class FakeRelay: @unchecked Sendable {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
                 guard let self else { return }
                 let found = String(decoding: data ?? Data(), as: UTF8.self).hasPrefix("GET /v1/entries")
-                let body = found ? ((try? JSONSerialization.data(withJSONObject: self.rows)) ?? Data()) : Data()
+                let body = found ? ((try? JSONSerialization.data(withJSONObject: ["results": self.rows])) ?? Data()) : Data()
                 let head = "HTTP/1.1 \(found ? "200 OK" : "404 Not Found")\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
             }

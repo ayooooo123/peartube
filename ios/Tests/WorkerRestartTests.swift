@@ -330,7 +330,7 @@ enum FakeWorker {
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in
-    /// `reachable`, and with an error otherwise.
+    /// `reachable`, and with an error otherwise: the first request after 300 ms, each later one after 1 s.
     static func library(_ rows: [[String: Any]], reachable: [String]) throws -> String {
         func json(_ value: Any) throws -> String {
             String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)
@@ -374,6 +374,7 @@ enum FakeWorker {
     const library = []
     const reachable = []
     let playRequestCount = 0
+    let playAnswerCount = 0
     const playRequests = [] // the first three
     const results = {
       search: () => library,
@@ -386,7 +387,7 @@ enum FakeWorker {
       openUri: () => { passesOpened++; return { entry: library[0] } },
       accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),
       'discover.creators.add': () => { Bare.exit(3); return {} },
-      status: () => ({ suspends, resumes, sourcesAdded, passesOpened, playRequestCount, playRequests })
+      status: () => ({ suspends, resumes, sourcesAdded, passesOpened, playRequestCount, playAnswerCount, playRequests })
     }
     const onrequest = framer((frame) => {
       let at = 0
@@ -414,7 +415,9 @@ enum FakeWorker {
         reply = [Buffer.from([1, 0]), sized(Buffer.from(err.message)), sized(Buffer.from('ERR')), Buffer.from([0])]
       }
       const body = Buffer.concat([uint(2), uint(id), ...reply])
-      send(1, Buffer.concat([u32(body.byteLength), body]))
+      const answer = () => send(1, Buffer.concat([u32(body.byteLength), body]))
+      if (method !== 'external.play') return answer()
+      setTimeout(() => { playAnswerCount++; answer() }, playRequestCount === 1 ? 300 : 1000)
     })
     IPC.on('data', framer((frame) => {
       if (frame[0] === 1) return onrequest(frame.subarray(1))

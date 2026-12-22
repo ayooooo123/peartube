@@ -17,6 +17,10 @@ final class LibraryPlaybackTests: XCTestCase {
     private let otherFilm = "imdb:tt0068646"
     private let episode = "imdb:tt0903747:s01e02"
     private let song = "album:nocturne:s01e01"
+    private let savedFilm = "imdb:tt0050083"
+    private let savedEpisode = "imdb:tt0903747:s01e01"
+    private let lockedFilm = "imdb:tt0060196"
+    private let filmWithoutKey = "imdb:tt0108052"
 
     override func setUp() async throws {
         savedOnboarding = UserDefaults.standard.object(forKey: onboardingKey)
@@ -77,16 +81,94 @@ final class LibraryPlaybackTests: XCTestCase {
         try await start(reachable: [film, otherFilm])
         let items = [try entry(film), try entry(otherFilm)].map { VideoQueueItem.fromEntry($0) }
         model.startVideoQueue(items)
-        while !model.externalPlayBusy { await Task.yield() }
+        try await waitForWorker("playRequestCount", 1)
         model.playNextInVideoQueue()
         var opened: [String] = []
         let sink = model.player.$entry.sink { if let id = $0?.mediaID { opened.append(id) } }
-        await settle()
+        await settle { self.model.player.entry?.mediaID == self.otherFilm }
         sink.cancel()
         XCTAssertEqual(opened, [otherFilm])
         XCTAssertEqual(model.videoQueueIndex, 1)
         XCTAssertFalse(model.externalPlayBusy)
     }
+
+    // MARK: One play request at a time, the last one
+
+    func testPlayWorksAfterThePlayerWasClosedDuringAQueueRequest() async throws {
+        try await start(reachable: [film, otherFilm])
+        try await startQueue()
+        model.closePlayback()
+        XCTAssertFalse(model.externalPlayBusy)
+        try await waitForAnswer()
+        XCTAssertFalse(model.externalPlayBusy)
+        XCTAssertNil(model.player.entry)
+
+        model.play(try entry(otherFilm))
+        await settle()
+        XCTAssertEqual(model.player.entry?.mediaID, otherFilm)
+        XCTAssertFalse(model.externalPlayBusy)
+        try await expectRequests([film, otherFilm])
+    }
+
+    func testClosingThePlayerDropsTheRequestForTheNextFilm() async throws {
+        try await start(reachable: [film])
+        model.play(try entry(savedFilm))
+        model.play(try entry(film))
+        try await waitForWorker("playRequestCount", 1)
+        model.closePlayback()
+        try await waitForAnswer()
+        XCTAssertNil(model.player.entry)
+        XCTAssertFalse(model.externalPlayBusy)
+    }
+
+    func testALateQueueAnswerDoesNotReplaceASavedFilm() async throws {
+        try await expectLateQueueAnswerIsIgnored(after: savedFilm)
+    }
+
+    func testALateQueueAnswerDoesNotReplaceASavedEpisode() async throws {
+        try await expectLateQueueAnswerIsIgnored(after: savedEpisode)
+    }
+
+    func testALateQueueAnswerDoesNotReplaceTheEpisodeThatWasChosenNext() async throws {
+        try await start(reachable: [film, otherFilm, episode])
+        try await startQueue()
+        model.play(try entry(episode))
+        try await expectOnlyTheLastRequestCounts(opens: episode, requests: [film, episode])
+    }
+
+    func testTheLastOfTwoFilmsOpens() async throws {
+        try await start(reachable: [film, otherFilm])
+        model.play(try entry(film))
+        try await waitForWorker("playRequestCount", 1)
+        model.play(try entry(otherFilm))
+        try await expectOnlyTheLastRequestCounts(opens: otherFilm, requests: [film, otherFilm])
+    }
+
+    func testTheErrorOfAnEarlierRequestIsNotShown() async throws {
+        try await start(reachable: [otherFilm])
+        model.play(try entry(film))
+        try await waitForWorker("playRequestCount", 1)
+        model.play(try entry(otherFilm))
+        try await expectOnlyTheLastRequestCounts(opens: otherFilm, requests: [film, otherFilm])
+    }
+
+    // MARK: Answers that cannot play
+
+    func testAnAnswerWithoutAStreamAndAKeyShowsAnError() async throws {
+        try await start(reachable: [filmWithoutKey])
+        await model.playAnyTitle(id: filmWithoutKey, title: "Film")
+        XCTAssertNil(model.player.entry)
+        XCTAssertEqual(model.error, "PearTube entry has no playable stream URL")
+    }
+
+    func testAnAnswerThatIsLockedAsksForThePass() async throws {
+        try await start(reachable: [lockedFilm])
+        await model.playAnyTitle(id: lockedFilm, title: "Film")
+        XCTAssertNil(model.player.entry)
+        XCTAssertEqual(model.error?.hasPrefix("Subscriber pass needed"), true, model.error ?? "no error")
+    }
+
+    // MARK: Every way to a relay film
 
     func testContinueWatchingOpensARelayFilmOnce() async throws {
         try await start(reachable: [film])
@@ -120,17 +202,71 @@ final class LibraryPlaybackTests: XCTestCase {
     // MARK: Helpers
 
     private func start(reachable: [String], cachedBytes: Int = 0) async throws {
-        var rows: [[String: Any]] = [film, otherFilm, episode, song].map {
+        var rows: [[String: Any]] = [film, otherFilm, episode, song, savedFilm, savedEpisode, lockedFilm, filmWithoutKey].map {
             ["key": "key-\($0)", "id": $0, "title": "Title \($0)", "size": 20_000_000, "cachedBytes": cachedBytes, "streamUrl": ""]
         }
         rows[2].merge(["season": 1, "episode": 2, "seriesKey": "imdb:tt0903747"]) { $1 }
         rows[3].merge(["season": 1, "episode": 1, "seriesKey": "album:nocturne"]) { $1 }
+        rows[4]["local"] = true
+        rows[5].merge(["season": 1, "episode": 1, "seriesKey": "imdb:tt0903747", "local": true]) { $1 }
+        rows[6]["locked"] = true
+        rows[7]["key"] = ""
         hooks = try RuntimeHooks(script: try FakeWorker.library(rows, reachable: reachable))
         model = AppModel()
         await wait { !self.model.busy }
         model.onboardingCompleted = false
         await model.start()
-        XCTAssertEqual(model.entries.count, 4)
+        XCTAssertEqual(model.entries.count, 7, "All rows but the one without a key")
+    }
+
+    /// Starts a queue of two relay films, and returns when the worker has the request for the first one.
+    private func startQueue() async throws {
+        model.startVideoQueue([try entry(film), try entry(otherFilm)].map { VideoQueueItem.fromEntry($0) })
+        try await waitForWorker("playRequestCount", 1)
+    }
+
+    private func expectLateQueueAnswerIsIgnored(after saved: String) async throws {
+        try await start(reachable: [film, otherFilm])
+        try await startQueue()
+        model.play(try entry(saved))
+        XCTAssertEqual(model.player.entry?.mediaID, saved)
+        try await waitForAnswer()
+        XCTAssertEqual(model.player.entry?.mediaID, saved)
+        XCTAssertFalse(model.externalPlayBusy)
+
+        model.play(try entry(otherFilm))
+        await settle { self.model.player.entry?.mediaID == self.otherFilm }
+        XCTAssertEqual(model.player.entry?.mediaID, otherFilm)
+    }
+
+    /// The first answer comes long before the second one. It must neither open nor show anything, and the app must
+    /// still be busy with the second one.
+    private func expectOnlyTheLastRequestCounts(
+        opens id: String, requests: [String], file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        try await waitForAnswer()
+        XCTAssertNil(model.player.entry, "The earlier answer must not open", file: file, line: line)
+        XCTAssertTrue(model.externalPlayBusy, "The last request is still open", file: file, line: line)
+        await settle()
+        XCTAssertEqual(model.player.entry?.mediaID, id, file: file, line: line)
+        XCTAssertNil(model.error, file: file, line: line)
+        XCTAssertFalse(model.externalPlayBusy, file: file, line: line)
+        try await expectRequests(requests, file: file, line: line)
+    }
+
+    /// Waits for the first answer to a play request, and a moment longer for the app to take it.
+    private func waitForAnswer() async throws {
+        try await waitForWorker("playAnswerCount", 1)
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    private func waitForWorker(_ counter: String, _ count: Int) async throws {
+        for _ in 0..<200 {
+            let status = try await XCTUnwrap(WorkerRPCTransport.current).controlCall("status") as? [String: Any]
+            if status?[counter] as? Int == count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("The worker never had \(counter) \(count)")
     }
 
     private func entry(_ id: String) throws -> MediaEntry {

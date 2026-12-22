@@ -1715,12 +1715,19 @@ pub enum AccountStorage {
 }
 
 pub fn account_storage(dir: &Path) -> AccountStorage {
-    let files = ["identity.json", "vault.enc"].map(|file| dir.join(file));
-    if files.iter().any(|file| file.is_file()) {
-        AccountStorage::Present
-    } else {
-        AccountStorage::Absent
+    let mut found = AccountStorage::Absent;
+    for file in ["identity.json", "vault.enc"].map(|file| dir.join(file)) {
+        match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => return AccountStorage::Present,
+            // Missing, and not behind a link to a place that is not there now.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !file.is_symlink()
+                    && (dir.exists() || !dir.is_symlink()) => {}
+            _ => found = AccountStorage::Unreadable,
+        }
     }
+    found
 }
 
 /// Where the app keeps its settings and the engine's unpacked assets: the same

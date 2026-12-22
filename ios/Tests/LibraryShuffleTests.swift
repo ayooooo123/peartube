@@ -18,14 +18,15 @@ final class LibraryShuffleTests: XCTestCase {
         )
     }
 
-    /// Album A is saved. Album B is on other peers, except b1. Album C cannot play.
+    /// Album A is saved. Album B is on other peers, except b1; b2 has no stream URL, like every library track on iOS.
+    /// Album C cannot play: one track is locked, the other has neither a stream URL nor the key of a library file.
     private lazy var catalog = LibraryCatalog.build(entries: [
         entry("a1", album: "A", track: 1),
         entry("a2", album: "A", track: 2),
         entry("b1", album: "B", track: 1),
-        entry("b2", album: "B", track: 2, saved: false),
+        entry("b2", album: "B", track: 2, saved: false, stream: false),
         entry("c1", album: "C", track: 1, locked: true),
-        entry("c2", album: "C", track: 2, stream: false)
+        entry("ext:c2", album: "C", track: 2, stream: false)
     ])
 
     private func pool(_ section: ListenSection, filter: String = "", savedOnly: Bool = false) -> [String] {

@@ -226,6 +226,18 @@ impl ByteSource for IpcByteSource {
     }
 }
 
+/// Where the player reads an entry from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaySource<'a> {
+    /// The engine opens the entry by its key. It has no stream URL.
+    Ipc,
+    Url(&'a str),
+}
+
+pub fn play_source(entry: &Entry) -> PlaySource<'_> {
+    if is_p2p_entry(entry) { PlaySource::Ipc } else { PlaySource::Url(&entry.stream_url) }
+}
+
 /// Opens a `peartube-media` `Player` for `entry`, routing P2P entries directly
 /// through HRPC `IpcByteSource` and non-P2P HTTP/HTTPS streams through `Player::open`.
 pub fn open_player_for_entry(
@@ -234,17 +246,12 @@ pub fn open_player_for_entry(
     options: PlayerOptions,
     on_event: impl Fn(Event) + Send + Sync + 'static,
 ) -> Player {
-    if is_p2p_entry(entry) {
-        let source: Arc<dyn ByteSource> = Arc::new(IpcByteSource::from_entry(entry));
-        Player::open_source(source, backend, CODECS.clone(), options, on_event)
-    } else {
-        Player::open(
-            &entry.stream_url,
-            backend,
-            CODECS.clone(),
-            options,
-            on_event,
-        )
+    match play_source(entry) {
+        PlaySource::Ipc => {
+            let source: Arc<dyn ByteSource> = Arc::new(IpcByteSource::from_entry(entry));
+            Player::open_source(source, backend, CODECS.clone(), options, on_event)
+        }
+        PlaySource::Url(url) => Player::open(url, backend, CODECS.clone(), options, on_event),
     }
 }
 
@@ -413,6 +420,15 @@ mod tests {
         assert_eq!(download_source(&entry), Some(DownloadSource::Http(download.into())));
         entry.download_url = Some(" ".into());
         assert_eq!(download_source(&entry), Some(DownloadSource::Http(stream.into())));
+    }
+
+    #[test]
+    fn a_library_song_plays_over_ipc_and_an_external_one_by_its_url() {
+        let library = Entry { key: "channel:aa/album:demo:s01e01".into(), ..Entry::default() };
+        assert_eq!(play_source(&library), PlaySource::Ipc);
+        let url = "http://192.0.2.1/song.flac";
+        let external = Entry { key: "external:song".into(), stream_url: url.into(), ..Entry::default() };
+        assert_eq!(play_source(&external), PlaySource::Url(url));
     }
 
     #[test]

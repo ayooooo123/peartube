@@ -15,7 +15,10 @@ const homes = [...new Set([homedir(), userInfo().homedir])].filter((home) => hom
 if (homes.length === 0) throw new Error('The home folder of this user is unknown')
 
 const files = readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
-if (files.length === 0) throw new Error(`No files in ${folder}`)
+if (files.length === 0) {
+  console.error('The package has no files')
+  process.exit(1)
+}
 const found = files
   .map((entry) => join(entry.parentPath, entry.name))
   .filter((file) => {

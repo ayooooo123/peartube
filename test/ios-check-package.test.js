@@ -15,10 +15,12 @@ function check(t, files, env = {}) {
     mkdirSync(dirname(join(folder, name)), { recursive: true })
     writeFileSync(join(folder, name), bytes)
   }
-  return spawnSync(process.execPath, [script, folder], {
+  const run = spawnSync(process.execPath, [script, folder], {
     encoding: 'utf8',
     env: { ...process.env, ...env }
   })
+  assert.ok(!run.stderr.includes(folder), 'the output has only names inside the package')
+  return run
 }
 // A debug path between other bytes, as in a binary.
 const binary = (home) =>
@@ -56,5 +58,5 @@ test('$HOME counts too, and an empty folder does not pass', (t) => {
     check(t, { app: binary('/home-of-the-build') }, { HOME: '/home-of-the-build' }).status,
     1
   )
-  assert.notEqual(check(t, {}).status, 0)
+  assert.equal(check(t, {}).status, 1)
 })

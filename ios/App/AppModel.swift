@@ -1026,10 +1026,12 @@ final class AppModel: ObservableObject {
         playEntryInternal(entry, at: position, localOnly: localOnly, preserveQueue: false)
     }
 
+    /// `resolved`: the worker already chose this entry for a play request, so do not ask it again.
     private func playEntryInternal(
         _ entry: MediaEntry,
         at position: Double? = nil,
         localOnly: Bool = false,
+        resolved: Bool = false,
         preserveQueue: Bool
     ) {
         if entry.locked {
@@ -1079,7 +1081,7 @@ final class AppModel: ObservableObject {
             Task { await castPlay(receiver: receiver, entry: entry, position: start) }; return
         }
         let heldLocally = entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size)
-        if !localOnly && !heldLocally {
+        if !localOnly && !resolved && !heldLocally {
             let parts = entry.mediaID.split(separator: ":")
             let imdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
                 ? String(parts[1]).lowercased()
@@ -1097,7 +1099,9 @@ final class AppModel: ObservableObject {
                         title: title,
                         year: yearInt,
                         season: entry.seasonNumber,
-                        episode: entry.episodeNumber
+                        episode: entry.episodeNumber,
+                        preserveQueue: preserveQueue,
+                        startPosition: position
                     )
                 }
                 return
@@ -4090,11 +4094,16 @@ final class AppModel: ObservableObject {
         season: Int? = nil,
         episode: Int? = nil,
         query: String? = nil,
-        preferExternal: Bool = false
+        preferExternal: Bool = false,
+        preserveQueue: Bool = false,
+        startPosition: Double? = nil
     ) async {
         guard !externalPlayBusy else { return }
         externalPlayBusy = true
-        defer { externalPlayBusy = false }
+        let token = videoQueuePlayToken
+        // The user can skip to another queue item during the request. Then this answer is no longer wanted.
+        var skipped: Bool { preserveQueue && videoQueuePlayToken != token }
+        defer { if !skipped { externalPlayBusy = false } }
         do {
             let api = try await ensureLoopback()
             let res = try await api.playExternal(
@@ -4108,16 +4117,19 @@ final class AppModel: ObservableObject {
                 query: query,
                 preferExternal: preferExternal
             )
+            guard !skipped else { return }
             openExternalPlayResult(
                 res,
                 canonicalId: canonicalMediaId(id: id, imdbId: imdbId, season: season, episode: episode),
                 title: title,
                 year: year,
                 season: season,
-                episode: episode
+                episode: episode,
+                preserveQueue: preserveQueue,
+                startPosition: startPosition
             )
         } catch {
-            self.error = error.localizedDescription
+            if !skipped { self.error = error.localizedDescription }
         }
     }
 
@@ -4307,7 +4319,11 @@ final class AppModel: ObservableObject {
         externalSourcesTarget = nil
         if result.isPearTube, var entry = result.entry {
             if entry.streamURL.isEmpty { entry.streamURL = result.streamUrl }
-            playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: preserveQueue)
+            guard entry.playable || entry.locked else {
+                self.error = "PearTube entry has no playable stream URL"
+                return
+            }
+            playEntryInternal(entry, at: startPosition, resolved: true, preserveQueue: preserveQueue)
             return
         }
         guard !result.streamUrl.isEmpty else {

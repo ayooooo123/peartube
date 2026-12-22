@@ -259,7 +259,8 @@ struct MediaEntry: Identifiable, Hashable {
     var seriesTitle: String { baseTitle }
     var groupKey: String { seasonNumber != nil ? seriesKey : "movie:\(mediaID)" }
     var saved: Bool { local || (size > 0 && cachedBytes >= size) }
-    var playable: Bool { !streamURL.isEmpty && !locked }
+    /// An entry of a PearTube channel plays by its key over IPC, so on iOS it has no stream URL.
+    var playable: Bool { (!streamURL.isEmpty || isP2PEntry(self)) && !locked }
     var isYouTube: Bool { mediaID.hasPrefix("yt:") }
     var isAlbumTrack: Bool { !mediaID.hasPrefix("imdb:") && seasonNumber != nil }
     var canQueueAsTrack: Bool { playable && isAlbumTrack && episodeNumber != nil }

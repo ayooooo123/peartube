@@ -11602,14 +11602,18 @@ function externalSettingsCard () {
   const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
   const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
   const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl),
+    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl,
+      h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
     h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
       h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
   hrForm.onsubmit = ev => {
     ev.preventDefault()
     const url = hrUrl.value.trim()
     act(hrForm.querySelector('button[type=submit]'), async () => {
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled: Boolean(url), url, apiToken: hrTok.value.trim() } } })
+      // This page has no switch for where saves go: the same URL keeps what another page set.
+      const cur = (extCfg && extCfg.homeRelay) || {}
+      const enabled = url === cur.url ? Boolean(cur.enabled) : Boolean(url)
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled, url, apiToken: hrTok.value.trim() } } })
       hrTok.value = ''
       paintExternalSettings()
       say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')

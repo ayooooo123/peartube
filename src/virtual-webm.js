@@ -202,11 +202,27 @@ export async function createVirtualWebmSession({
           return refreshInFlight
         }
       : null
+  // Each track refreshes its URLs at most once for a refused upstream position, until the
+  // track serves bytes at that position. A player that keeps asking for a range the fresh
+  // URL refuses too then gets the refusal at once, not a new mint for each retry.
+  const refused = { video: new Set(), audio: new Set() }
+  const refreshAt = (track) =>
+    refresh &&
+    ((pos) => {
+      if (refused[track].has(pos)) return null
+      refused[track].add(pos)
+      return refresh()
+    })
+  const served = (track, from, to) => {
+    for (const pos of refused[track]) if (pos >= from && pos < to) refused[track].delete(pos)
+  }
+  const refreshVideo = refreshAt('video')
   const agent = openStream === openUpstreamStream ? createGuardedHttpsAgent(allowPrivate) : false
-  const fetchOpts = { headers, allowPrivate, openStream, refresh, agent }
+  const videoOpts = { headers, allowPrivate, openStream, refresh: refreshVideo, agent }
+  const audioOpts = { headers, allowPrivate, openStream, refresh: refreshAt('audio'), agent }
   const [vHdr, aHdr] = await Promise.all([
-    fetchWebmHeaderAuto(() => urls.video, videoSize, videoIndexEnd, fetchOpts),
-    fetchWebmHeaderAuto(() => urls.audio, audioSize, audioIndexEnd, fetchOpts)
+    fetchWebmHeaderAuto(() => urls.video, videoSize, videoIndexEnd, videoOpts),
+    fetchWebmHeaderAuto(() => urls.audio, audioSize, audioIndexEnd, audioOpts)
   ])
   const layout = buildVirtualWebmLayout({
     videoParsed: parseWebmInitAndCues(vHdr, Number(videoSize)),
@@ -238,9 +254,10 @@ export async function createVirtualWebmSession({
         () => urls.audio,
         seg.upstreamStart,
         seg.upstreamStart + seg.size - 1,
-        fetchOpts
+        audioOpts
       )
         .then((raw) => {
+          served('audio', seg.upstreamStart, seg.upstreamStart + seg.size)
           const patched = patchAudioClusterTrackNumber(raw, 0x82)
           audioCache.set(seg.upstreamStart, patched)
           while (audioCache.size > AUDIO_CLUSTER_CACHE_MAX)
@@ -294,10 +311,11 @@ export async function createVirtualWebmSession({
         closeUp(up)
         return
       }
-      if (REFRESH_STATUS.has(up.status) && refresh && !refreshed) {
+      const pending = REFRESH_STATUS.has(up.status) && !refreshed && refreshVideo?.(cursor)
+      if (pending) {
         closeUp(up)
         refreshed = true
-        await refresh()
+        await pending
         continue
       }
       if (RETRYABLE_STATUS.has(up.status) && attempt < RETRY_DELAYS_MS.length) {
@@ -321,6 +339,7 @@ export async function createVirtualWebmSession({
         sliceEnd - cursor + 1,
         beforeWrite
       )
+      served('video', cursor, cursor + written)
       cursor += written
       if (cursor > sliceEnd || res.destroyed) return
       if (attempt < RETRY_DELAYS_MS.length) {

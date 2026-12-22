@@ -3,6 +3,7 @@
 //   - Odysee (Lighthouse search, LBRY resolve & channel claim_search, direct MP4)
 //   - PeerTube (SepiaSearch federated search, instance video & channel APIs, multi-quality MP4)
 import { acquireIdFor, asText, sha256Hex } from './discover-feeds.js'
+import { buildRangeRequestTarget } from './discover-formats.js'
 import { BROWSER_UA } from './external/http-client.js'
 
 export const YT_VISIONOS_UA =
@@ -57,6 +58,13 @@ const YT_SEEKABLE_CLIENTS = [YT_VISIONOS_CLIENT, ...YT_INNERTUBE_CLIENTS]
 const YT_VISITOR_TTL_MS = 6 * 60 * 60 * 1000
 const YT_PLAYER_CACHE_TTL_MS = 60_000
 const YT_PLAYER_CACHE_MAX = 16
+// googlevideo refuses (HTTP 403) every range past about one minute of media in replies
+// minted for a flagged visitor. A playback mint reads 1 KiB at 90 s to find out, and then
+// mints again with up to 3 fresh visitors.
+const YT_LATE_PROBE_MS = 90_000
+const YT_LATE_PROBE_BYTES = 1024
+const YT_LATE_PROBE_TIMEOUT_MS = 5_000
+const YT_FRESH_VISITOR_TRIES = 3
 let cachedYtVisitorData = ''
 let cachedYtVisitorAt = 0
 const ytPlayerCache = new Map()
@@ -233,6 +241,49 @@ async function tryYoutubePlayerLadder({
   }
 }
 
+// True only when googlevideo refuses 1 KiB of the reply at 90 s (the last KiB of shorter
+// media) with 403. Every URL of one reply has the same cut, so one sized format is enough;
+// audio comes first because its bytes follow media time closely. A reply without a sized
+// googlevideo format, or a probe without an answer, keeps the reply.
+async function lateRangeRefused(data, fetchBytes) {
+  const sd = data?.streamingData || {}
+  const listedMs = Number(data?.videoDetails?.lengthSeconds) * 1000
+  const sized = [sd.adaptiveFormats, sd.formats]
+    .flatMap((list) => (Array.isArray(list) ? list : []))
+    .filter(
+      (f) =>
+        f?.url &&
+        Number(f.contentLength) > YT_LATE_PROBE_BYTES &&
+        (Number(f.approxDurationMs) || listedMs) > 0
+    )
+  const f = sized.find((x) => /^audio\//i.test(x.mimeType || '')) || sized[0]
+  if (!f) return false
+  const size = Number(f.contentLength)
+  const durMs = Number(f.approxDurationMs) || listedMs
+  const start = Math.min(
+    size - YT_LATE_PROBE_BYTES,
+    Math.floor((size * Math.min(YT_LATE_PROBE_MS, durMs)) / durMs)
+  )
+  const { url, useQueryRange } = buildRangeRequestTarget(
+    f.url,
+    start,
+    start + YT_LATE_PROBE_BYTES - 1
+  )
+  if (!useQueryRange) return false
+  try {
+    const res = await fetchBytes(url, {
+      method: 'GET',
+      headers: { 'user-agent': data._ytUserAgent },
+      timeoutMs: YT_LATE_PROBE_TIMEOUT_MS,
+      maxBytes: 64 * 1024
+    })
+    return res.status === 403
+  } catch {
+    // A probe without an answer says nothing about the visitor.
+    return false
+  }
+}
+
 export async function fetchYoutubeInnerTubePlayer(
   videoId,
   fetchBytes,
@@ -295,11 +346,35 @@ export async function fetchYoutubeInnerTubePlayer(
   }
   if (!outcome.ok) throw outcome.err
 
-  if (outcome.visitor) {
+  // A playback mint keeps a visitor, and caches its reply, only when googlevideo serves the
+  // reply past the one-minute cut.
+  let refused = preferSeekable && (await lateRangeRefused(outcome.result, fetchBytes))
+  if (refused) {
+    cachedYtVisitorData = ''
+    cachedYtVisitorAt = 0
+  }
+  for (let tries = 0; refused && tries < YT_FRESH_VISITOR_TRIES; tries++) {
+    const freshVisitor = await fetchYoutubeVisitorId(cleanBase, fetchBytes)
+    if (!freshVisitor) break
+    const retry = await tryYoutubePlayerLadder({
+      endpoint,
+      videoId,
+      fetchBytes,
+      clients,
+      initialVisitor: freshVisitor,
+      requireStreams,
+      acceptStreams
+    })
+    if (!retry.ok) break
+    outcome = retry
+    refused = await lateRangeRefused(outcome.result, fetchBytes)
+  }
+
+  if (outcome.visitor && !refused) {
     cachedYtVisitorData = outcome.visitor
     cachedYtVisitorAt = Date.now()
   }
-  if (hasPlayableYoutubeUrl(outcome.result)) {
+  if (hasPlayableYoutubeUrl(outcome.result) && !refused) {
     ytPlayerCache.set(cacheKey, {
       at: Date.now(),
       data: outcome.result,

@@ -25,6 +25,7 @@ import {
   resolveSaveUpstreamUrl,
   serveProxiedStream
 } from './proxy.js'
+import { createHomeRelayLink, homeRelayAuth } from './home-relay.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
@@ -65,6 +66,8 @@ export function createExternalStreaming({
     allowPrivate: allowPrivateUrls
   })
 
+  const homeRelay = createHomeRelayLink({ getNode, store, allowPrivate: allowPrivateUrls })
+
   const prewarmInFlight = new Map()
   const sessions = createStreamSessions({
     onRelease(entry) {
@@ -95,6 +98,7 @@ export function createExternalStreaming({
   }
 
   async function applyNodeState() {
+    homeRelay.update()
     const cfg = store.get()
     const priv = isPrivateRouting()
     const node = getNode?.()
@@ -423,12 +427,9 @@ export function createExternalStreaming({
 
     if (target === 'relay') {
       const base = cfg.homeRelay.url.replace(/\/+$/, '')
-      const headers = cfg.homeRelay.apiToken
-        ? { authorization: `Bearer ${cfg.homeRelay.apiToken}` }
-        : {}
       const res = await httpJson(`${base}/v1/acquire`, {
         method: 'POST',
-        headers,
+        headers: homeRelayAuth(cfg.homeRelay.apiToken),
         body: { id: mediaId, title, source: { url: upstreamUrl }, private: Boolean(req.private) },
         timeoutMs: 15_000,
         allowPrivate: allowPrivateUrls,
@@ -512,6 +513,7 @@ export function createExternalStreaming({
   }
 
   async function close() {
+    homeRelay.close()
     sessions.clearAll()
     await torrent.close?.()
   }

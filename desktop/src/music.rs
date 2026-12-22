@@ -231,6 +231,11 @@ pub struct MusicQueue {
     pub finished: bool,
     #[serde(skip)]
     pub pending_remote: Option<AccountMusicStatePlan>,
+    #[serde(skip)]
+    failed_skips: u8,
+    /// The user tapped the current track, so it shows its own error instead of giving way.
+    #[serde(skip)]
+    tapped: bool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -291,6 +296,9 @@ fn default_seed() -> u64 {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9e37_79b9_7f4a_7c15)
 }
+
+/// Failed tracks that shuffle skips in a row before it stops on the error, as Android's MAX_SHUFFLE_SKIPS.
+const MAX_FAILED_SKIPS: u8 = 5;
 
 fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
     if slice.len() <= 1 {
@@ -401,6 +409,8 @@ impl MusicQueue {
             .collect()
     }
 
+    /// `Some(true)` is a Shuffle button: every track is mixed and any of them can come first, so
+    /// `start_index` is not used. With `None` a tapped row keeps its place in front.
     pub fn play_list(
         &mut self,
         items: Vec<TrackItem>,
@@ -431,23 +441,47 @@ impl MusicQueue {
         self.paused_for_video = false;
         self.finished = false;
         self.pending_remote = None;
+        self.failed_skips = 0;
+        self.tapped = shuffle_override != Some(true);
         self.saved_position_ms = 0;
         self.saved_duration_ms = 0;
         self.updated_at = now_epoch_ms();
 
-        if self.shuffle {
-            let mut rest: Vec<usize> = (0..self.queue.len()).filter(|&i| i != start).collect();
-            shuffle_slice(&mut rest, seed);
-            let mut order = Vec::with_capacity(self.queue.len());
-            order.push(start);
-            order.extend(rest);
-            self.order = order;
-            self.index = 0;
+        self.order = (0..self.queue.len()).collect();
+        self.index = 0;
+        if shuffle_override == Some(true) {
+            shuffle_slice(&mut self.order, seed);
+        } else if self.shuffle {
+            self.order.swap(0, start);
+            shuffle_slice(&mut self.order[1..], seed);
         } else {
-            self.order = (0..self.queue.len()).collect();
             self.index = start;
         }
         self.current()
+    }
+
+    /// `skip_failed` for a track that the player has open. A track that plays resets the count.
+    pub fn skip_failed_track(&mut self, state: &State) -> bool {
+        if state.error.is_some() {
+            return self.skip_failed();
+        }
+        if !state.position.is_zero() {
+            self.failed_skips = 0;
+        }
+        false
+    }
+
+    /// Moves on when the current track failed while shuffle is on. Returns `true` if the next
+    /// track must open. After `MAX_FAILED_SKIPS` in a row it stays on the failed track, so being
+    /// offline never runs through the whole library.
+    pub fn skip_failed(&mut self) -> bool {
+        let has_next = self.index + 1 < self.order.len()
+            || (self.repeat == RepeatMode::All && self.order.len() > 1);
+        if !self.shuffle || self.tapped || !has_next || self.failed_skips >= MAX_FAILED_SKIPS {
+            return false;
+        }
+        self.failed_skips += 1;
+        self.next(false).is_some()
     }
 
     /// Inserts `items` right after the currently playing track.
@@ -496,6 +530,7 @@ impl MusicQueue {
         if !self.has_list() {
             return None;
         }
+        self.tapped = false;
         self.paused_for_video = false;
         self.pending_remote = None;
         self.updated_at = now_epoch_ms();
@@ -552,6 +587,7 @@ impl MusicQueue {
             return None;
         }
         self.index = order_idx;
+        self.tapped = true;
         self.paused_for_video = false;
         self.finished = false;
         self.pending_remote = None;
@@ -1063,6 +1099,133 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_button_starts_on_a_random_track_and_keeps_every_track() {
+        let mut firsts = HashSet::new();
+        let mut orders = HashSet::new();
+        for seed in 1..=40 {
+            let mut q = MusicQueue::default();
+            q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), seed);
+            assert!(q.shuffle);
+            assert_eq!(q.index, 0);
+            let mut sorted = q.order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+            firsts.insert(q.current().unwrap().title.clone());
+            orders.insert(q.order);
+        }
+        assert_eq!(firsts.len(), 5, "every track can come first, got {firsts:?}");
+        assert!(orders.len() > 20, "a new seed mixes again");
+    }
+
+    #[test]
+    fn second_shuffle_replaces_the_queue_with_a_new_mix() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 1);
+        let first = q.order.clone();
+        q.next(false);
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 3);
+        assert_ne!(q.order, first);
+        assert_ne!(q.order[0], first[0], "seeds 1 and 3 start on different tracks");
+        assert_eq!(q.index, 0);
+        assert_eq!(q.queue.len(), 5);
+    }
+
+    #[test]
+    fn shuffling_one_track_plays_it_and_an_empty_list_changes_nothing() {
+        let mut q = MusicQueue::default();
+        assert!(q.play_list_with_seed(vec![], 0, "Library", Some(true), 1).is_none());
+        assert!(!q.shuffle);
+        assert!(!q.has_list());
+        assert_eq!(
+            q.play_list_with_seed(vec![track(1)], 0, "Library", Some(true), 1).unwrap().title,
+            "Track 1"
+        );
+    }
+
+    fn failed() -> State {
+        State { error: Some("no route to the source".to_string()), ..State::default() }
+    }
+
+    fn shuffled(len: usize) -> MusicQueue {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=len).map(track).collect(), 0, "Library", Some(true), 1);
+        q
+    }
+
+    #[test]
+    fn a_failed_track_is_skipped_while_shuffling() {
+        let mut q = shuffled(5);
+        q.repeat = RepeatMode::One;
+        assert!(q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 1);
+
+        // Without shuffle the failed track stays, with its error.
+        q.toggle_shuffle_with_seed(1);
+        let at = q.index;
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.index, at);
+    }
+
+    #[test]
+    fn failures_in_a_row_stop_after_the_limit_and_a_playing_track_resets_it() {
+        let mut q = shuffled(50);
+        q.repeat = RepeatMode::All;
+        let skips = (0..200).filter(|_| q.skip_failed_track(&failed())).count();
+        assert_eq!(skips, 5);
+        assert_eq!(q.index, 5);
+        assert!(!q.finished);
+
+        // Opening the next track is not playing it yet.
+        q.next(false);
+        assert!(!q.skip_failed_track(&State::default()));
+        assert!(!q.skip_failed_track(&failed()));
+
+        let playing = State { position: Duration::from_millis(250), playing: true, ..State::default() };
+        assert!(!q.skip_failed_track(&playing));
+        assert!(q.skip_failed_track(&failed()));
+    }
+
+    #[test]
+    fn a_tapped_track_shows_its_own_error_while_shuffle_is_on() {
+        let mut q = shuffled(5);
+        q.jump_to_order(2);
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 2);
+        // The next track was not tapped, so it gives way.
+        q.next(true);
+        assert!(q.skip_failed());
+        assert_eq!(q.index, 4);
+
+        q.play_list_with_seed((1..=5).map(track).collect(), 3, "Tracks", None, 1);
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.current().unwrap().title, "Track 4");
+    }
+
+    #[test]
+    fn a_failed_last_track_keeps_its_error() {
+        let mut q = shuffled(2);
+        q.next(false);
+        assert!(!q.skip_failed_track(&failed()));
+        assert!(!q.finished);
+        q.repeat = RepeatMode::All;
+        assert!(q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 0);
+
+        let mut one = shuffled(1);
+        one.repeat = RepeatMode::All;
+        assert!(!one.skip_failed_track(&failed()));
+    }
+
+    #[test]
+    fn a_tapped_row_plays_first_while_shuffle_stays_on() {
+        let mut q = MusicQueue { shuffle: true, ..MusicQueue::default() };
+        for seed in 1..=10 {
+            q.play_list_with_seed((1..=5).map(track).collect(), 3, "Tracks", None, seed);
+            assert_eq!(q.current().unwrap().title, "Track 4");
+        }
+    }
+
+    #[test]
     fn repeat_modes_and_navigation() {
         let mut q = MusicQueue::default();
         q.play_list_with_seed(vec![track(1), track(2)], 1, "Album", Some(false), 1);
@@ -1126,7 +1289,7 @@ mod tests {
     #[test]
     fn to_account_music_state_emits_all_11_fields_and_tracks_finished_and_updated_at() {
         let mut q = MusicQueue::default();
-        q.play_list_with_seed(vec![track(1), track(2)], 0, "Blue Train", Some(true), 7);
+        q.play_list_with_seed(vec![track(1), track(2)], 0, "Blue Train", Some(true), 3);
         q.cycle_repeat();
         q.pause_for_video(12_345, 90_000);
 

@@ -5,6 +5,7 @@ import { tuneUdxSocket } from '../lan.js'
 import { createPrivateSwarm } from '../private-overlay.js'
 import { SEARCH_TOPIC } from '../search.js'
 import { MAGNET_INDEX_TOPIC } from '../magnet-index.js'
+import { connectHomeRelay } from './home-relay.js'
 import { createNetworkTopics, scopeOfOverlayId } from './network-topics.js'
 import { loadDhtNodes, saveDhtNodes } from './dht-cache.js'
 
@@ -45,6 +46,7 @@ export async function createNetwork(ctx) {
       ? new Set(allowedPeers.map((k) => String(k).toLowerCase()))
       : null
   const lanPeers = new Set()
+  const homeConns = new Set() // of `lanPeers`, those to the Home relay (`dialHome`)
   const hasLanPeer = (keyBuf) =>
     Boolean(
       keyBuf &&
@@ -156,6 +158,11 @@ export async function createNetwork(ctx) {
       return
     }
     if (hasLanPeer(conn.remotePublicKey)) {
+      // The Home relay's connection names no topics itself: it takes over those that the swarm found the relay on.
+      for (const home of homeConns) {
+        if (b4a.equals(home.remotePublicKey, conn.remotePublicKey))
+          ctx.replication.grantTopicsOnConn(home, peerInfo?.topics || [])
+      }
       conn.destroy()
       return
     }
@@ -219,17 +226,26 @@ export async function createNetwork(ctx) {
       }
       lanPeers.add(conn)
       conn.once('close', () => lanPeers.delete(conn))
+      const topics = [...info.topics]
+      if (info.home) {
+        homeConns.add(conn)
+        conn.once('close', () => homeConns.delete(conn))
+        // With SEARCH_TOPIC alone, replication keeps the connection to search answers.
+        topics.push(SEARCH_TOPIC)
+      }
       if (conn.remotePublicKey) {
         for (const sc of swarm.connections) {
           if (
             !sc.destroyed &&
             sc.remotePublicKey &&
             b4a.equals(sc.remotePublicKey, conn.remotePublicKey)
-          )
+          ) {
+            if (info.home) topics.push(...(peerInfos.get(sc)?.topics || []))
             sc.destroy()
+          }
         }
       }
-      trackConn(conn, traffic.lan, info)
+      trackConn(conn, traffic.lan, { ...info, topics })
     })
     next.on('peer-topic', (conn, topic) => {
       ctx.replication.grantTopicsOnConn(conn, [topic])
@@ -247,6 +263,18 @@ export async function createNetwork(ctx) {
     }
     topics.joinLan(next)
     lan = next
+  }
+
+  // Dials the Home relay once at its LAN endpoint. `topics` are those of the channels that the relay carries; the
+  // connection serves the ones that this node has joined.
+  function dialHome(keyHex, { host, port, topics }) {
+    if (!lan || ctx.life.closing) return Promise.resolve(null)
+    return lan.dialOnce(b4a.from(keyHex, 'hex'), host, port, topics)
+  }
+
+  // Closes the connection if `dialHome` opened it: one that LAN discovery made stays.
+  function closeHomeRelay(conn) {
+    if (homeConns.has(conn)) conn.destroy()
   }
 
   async function initLan(createLan) {
@@ -388,6 +416,8 @@ export async function createNetwork(ctx) {
     },
     setLan,
     initLan,
+    dialHome,
+    homeRelay: { connect: (relay) => connectHomeRelay(ctx, relay), close: closeHomeRelay },
     setAllowedPeers,
     inflightRange: () => inflightRange,
     setInflightRange: (r) => {

@@ -191,7 +191,6 @@ pub enum TrackSortCol {
     Artist,
     Album,
     Quality,
-    Size,
     Time,
 }
 
@@ -2730,7 +2729,11 @@ impl PearTube {
             return;
         };
         if let Some(error) = track.open_error() {
-            self.fail(error.into(), cx);
+            if self.music_queue.skip_failed() {
+                self.open_current_music_track(0, window, cx);
+            } else {
+                self.fail(error.into(), cx);
+            }
             return;
         }
 
@@ -2797,6 +2800,17 @@ impl PearTube {
         let st = self.music_audio.state();
         self.music_audio.apply_pending_seek(&st);
         self.music_state = st;
+
+        if self.music_queue.skip_failed_track(&self.music_state) {
+            self.open_current_music_track(0, window, cx);
+            return;
+        }
+        if self.music_queue.shuffle
+            && prev_sig.4.is_none()
+            && let Some(error) = self.music_state.error.clone()
+        {
+            self.fail(error, cx);
+        }
 
         if ended {
             if self.music_queue.next(true).is_some() {
@@ -3165,17 +3179,6 @@ impl PearTube {
             self.push_music_state_to_account(true, cx);
             self.show_notice("Added to Up next".into(), cx);
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn play_all_library_tracks(
-        &mut self,
-        shuffle_override: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let items: Vec<TrackItem> = self.catalog.tracks.iter().map(TrackItem::from_track_row).collect();
-        self.play_music_list(items, 0, "Library".to_string(), shuffle_override, window, cx);
     }
 
     pub fn play_album_key(

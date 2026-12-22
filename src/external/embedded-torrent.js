@@ -7,6 +7,7 @@ import { Readable } from 'streamx'
 import { logger } from '#logger'
 import { purgeDirContentsSafe } from '../node/safe-dir-scan.js'
 import { createDebridClient, resolveWithDebrid } from './debrid.js'
+import { homeRelayAuth } from './home-relay.js'
 import { httpJson } from './http-client.js'
 import { testIndexer } from './indexers.js'
 import { testNntpServer } from './usenet.js'
@@ -346,9 +347,8 @@ export async function runExternalConnectionTest({
     const url = (item.url || saved.homeRelay.url || '').replace(/\/+$/, '')
     const token = item.apiToken || saved.homeRelay.apiToken || ''
     if (!url) throw Object.assign(new Error('Home relay URL is required'), { status: 400 })
-    const headers = token ? { authorization: `Bearer ${token}` } : {}
     const res = await httpJson(`${url}/v1/status`, {
-      headers,
+      headers: homeRelayAuth(token),
       timeoutMs: 8_000,
       allowPrivate: allowPrivateUrls,
       allowLan: true

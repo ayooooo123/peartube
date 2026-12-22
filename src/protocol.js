@@ -350,6 +350,15 @@ export function parseUri(input) {
   throw new Error(`Unsupported PearTube URI action: ${verb}`)
 }
 
+// Why a node must not write `op`, or null. Checked when a node writes, not in decodeOp: replicated apply must index
+// the same ops as older nodes do. A fixture node (createNode `fixture`) writes only announces marked synthetic.
+export function announceWriteError(op, fixture) {
+  if (op?.type !== 'announce') return null
+  if (fixture) return op.synthetic === true ? null : 'A fixture node publishes only synthetic media'
+  const flag = op.synthetic
+  return flag === undefined || typeof flag === 'boolean' ? null : 'synthetic must be true or false'
+}
+
 export function decodeOp(value) {
   let op
   try {

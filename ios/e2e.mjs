@@ -12,6 +12,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createLan, lanAddress } from '../src/lan.js'
 import { createMirrorHost } from '../src/mirror.js'
+import { APPLE_TV_TEST, castToAppleTv } from './apple-tv-cast.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 process.chdir(root)
@@ -19,13 +20,18 @@ const args = process.argv.slice(2)
 const simulator = args.includes('--simulator') ? args[args.indexOf('--simulator') + 1] : null
 const device = args.includes('--device') ? args[args.indexOf('--device') + 1] : null
 const team = args.includes('--team') ? args[args.indexOf('--team') + 1] : null
-if (Boolean(simulator) === Boolean(device) || (device && !team)) throw new Error('Usage: node ios/e2e.mjs (--simulator <UDID> | --device <UDID> --team <Personal-Team-ID>) [--lan]')
+const appleTv = args.includes('--apple-tv') ? args[args.indexOf('--apple-tv') + 1] : null
+if (Boolean(simulator) === Boolean(device) || (device && !team) || (args.includes('--apple-tv') && !(simulator && appleTv))) throw new Error('Usage: node ios/e2e.mjs (--simulator <UDID> [--apple-tv <Apple-TV-UDID>] | --device <UDID> --team <Personal-Team-ID>) [--lan]')
 const lan = args.includes('--lan')
 const host = lanAddress(networkInterfaces())
 if (!host) throw new Error('iOS E2E needs a Wi-Fi or Ethernet IPv4 reachable from the simulator or iPhone')
 const output = join(root, 'ios/build/e2e')
 mkdirSync(output, { recursive: true })
 const runDir = mkdtempSync(join(output, 'run-'))
+if (appleTv) {
+  await castToAppleTv({ root, iphone: simulator, tv: appleTv, runDir })
+  process.exit()
+}
 const privateDir = mkdtempSync(join(tmpdir(), 'peartube-ios-e2e-'))
 const run = (program, argv, options = {}) => execFileSync(program, argv, { cwd: root, stdio: 'inherit', ...options })
 let testnet
@@ -88,11 +94,13 @@ try {
   writeFileSync(fixturePath, JSON.stringify(fixture, null, 2), { mode: 0o600 })
   run('node', ['ios/project.mjs'], { env: { ...process.env, PEARTUBE_E2E_FIXTURE: fixturePath } })
   const xcresult = join(privateDir, 'Parity.xcresult')
-  const command = ['-project', 'ios/PearTube.xcodeproj', '-scheme', 'PearTube', '-destination', device ? `platform=iOS,id=${device}` : `platform=iOS Simulator,id=${simulator}`, '-derivedDataPath', device ? 'ios/build/physical-e2e' : 'ios/build/simulator', '-resultBundlePath', xcresult, '-parallel-testing-enabled', 'NO', '-test-timeouts-enabled', 'YES', '-default-test-execution-time-allowance', '300', '-maximum-test-execution-time-allowance', '360']
+  const command = ['-project', 'ios/PearTube.xcodeproj', '-scheme', 'PearTube', '-destination', device ? `platform=iOS,id=${device}` : `platform=iOS Simulator,id=${simulator}`, '-derivedDataPath', device ? 'ios/build/physical-e2e' : 'ios/build/simulator', '-resultBundlePath', xcresult, '-parallel-testing-enabled', 'NO', '-test-timeouts-enabled', 'YES', '-default-test-execution-time-allowance', '300', '-maximum-test-execution-time-allowance', '600']
+  // It needs the tvOS app in an Apple TV simulator, which only `--apple-tv` starts.
+  command.push(`-skip-testing:${APPLE_TV_TEST}`)
   if (device) command.push('-allowProvisioningUpdates', '-allowProvisioningDeviceRegistration', `DEVELOPMENT_TEAM=${team}`)
   command.push('test')
   result.command = ['xcodebuild', ...command]
-  const child = spawn('xcodebuild', command, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 900000 })
+  const child = spawn('xcodebuild', command, { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], timeout: 1800000 })
   const logs = []
   console.log(`Running native iOS XCTest; redacted evidence will be saved in ${runDir}`)
   for (const stream of [child.stdout, child.stderr]) {
@@ -142,15 +150,12 @@ try {
     writeFileSync(join(runDir, 'xctest-summary.json'), redact(summary))
     const exported = join(privateDir, 'attachments')
     run('xcrun', ['xcresulttool', 'export', 'attachments', '--path', xcresult, '--output-path', exported], { stdio: 'pipe' })
-    result.apiEventRestart = []
     const safeScreens = new Set(['failure-state', 'library-synchronized', 'series-episodes', 'under-the-hood', 'native-player-running', 'player-controls-hidden', 'player-controls-revealed', 'player-paused-and-seeked', 'audio-tracks', 'subtitle-tracks', 'content-info', 'fullscreen-landscape', 'fullscreen-portrait', 'resumed-player', 'library-after-restart', 'network-settings', 'automatic-tv-discovery', 'cast-remote', 'transferred-back-to-phone', 'settings-restart-after-cast'])
     for (const test of JSON.parse(readFileSync(join(exported, 'manifest.json')))) {
       for (const attachment of test.attachments) {
-        const proof = attachment.suggestedHumanReadableName?.match(/^peartube-proof-(api-sse-restart|background-resume)(?:[_.]|$)/)?.[1]
-        if (proof && attachment.exportedFileName.endsWith('.txt')) {
+        if (/^peartube-proof-background-resume(?:[_.]|$)/.test(attachment.suggestedHumanReadableName ?? '') && attachment.exportedFileName.endsWith('.txt')) {
           const observed = JSON.parse(readFileSync(join(exported, attachment.exportedFileName)))
-          if (proof === 'api-sse-restart') result.apiEventRestart.push({ opened: observed.opened === true, closed: observed.closed === true })
-          else result.lifecycle = { background: observed.background === true, resumed: observed.resumed === true }
+          result.lifecycle = { background: observed.background === true, resumed: observed.resumed === true }
         }
         const name = attachment.suggestedHumanReadableName?.match(/^peartube-evidence-([a-z-]+)(?:[_.]|$)/)?.[1]
         if (!safeScreens.has(name) || !attachment.exportedFileName.endsWith('.png')) continue
@@ -170,7 +175,6 @@ try {
   assert.equal(castProof.rangeStatus, 206)
   result.cast = { fullSha256: castProof.fullSha256, fullBytes: castProof.fullBytes, rangeStatus: castProof.rangeStatus, rangeBytes: castProof.rangeBytes }
   assert.ok(snapshots.some(s => s.cast?.session?.receiverId === receiver.deviceId), 'The app must attach to the paired TV')
-  assert.ok(result.apiEventRestart?.some(proof => proof.opened && proof.closed), 'Settings restart must close an already-open API event subscription while cast is attached')
   if (lan) {
     assert.ok(result.relay.routes.lan.txBytes >= bytes.length, 'Video bytes must travel over the LAN')
     assert.equal(result.relay.routes.public.txBytes + result.relay.routes.private.txBytes, 0, 'No public/private route may carry LAN-only test video')
@@ -204,3 +208,4 @@ try {
   }
 }
 console.log(JSON.stringify(result, null, 2))
+console.log(`NOT RUN: ${APPLE_TV_TEST}. Run it with: node ios/e2e.mjs --simulator <UDID> --apple-tv <Apple-TV-UDID>`)

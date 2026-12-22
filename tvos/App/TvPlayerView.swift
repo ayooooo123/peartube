@@ -24,6 +24,7 @@ struct TvPlayerView: View {
         case upNextPlayNow
         case upNextCancel
         case scrubBar
+        case failedBack
     }
 
     @StateObject private var controller = TvPlayerController()
@@ -65,6 +66,7 @@ struct TvPlayerView: View {
         guard !showInfoSheet,
               !showChapterRail,
               upNextCountdown == nil,
+              !controller.failed,
               controller.durationMs > 0 else { return nil }
         let posMs = Double(controller.positionMs)
         let durMs = Double(controller.durationMs)
@@ -101,7 +103,7 @@ struct TvPlayerView: View {
             // Focus rests here while the controls are hidden. Below the video it cannot take focus.
             // On the container, even focusable(false) keeps the remote from the buttons inside it.
             Color.clear.contentShape(Rectangle())
-                .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil)
+                .focusable(!hudVisible && !showInfoSheet && !showChapterRail && activeSkipPrompt == nil && upNextCountdown == nil && !controller.failed)
 
             // Quick-Seek Overlay (shown when tapping Left/Right while full HUD is hidden)
             if quickSeekVisible && !hudVisible {
@@ -142,7 +144,7 @@ struct TvPlayerView: View {
             }
 
             // Full Translucent Apple TV+ Player HUD
-            if hudVisible {
+            if hudVisible && !controller.failed {
                 VStack {
                     // Top header bar
                     HStack(alignment: .top) {
@@ -370,9 +372,27 @@ struct TvPlayerView: View {
                     onDismiss: { showInfoSheet = false }
                 )
             }
+
+            if controller.failed {
+                VStack(spacing: 18) {
+                    Text("Can’t play this file")
+                        .font(.system(size: 36, weight: .heavy))
+                        .foregroundStyle(.white)
+                    Text(session.title)
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(TvColor.dim)
+                        .lineLimit(2)
+                    Button("Back") { closePlayer() }
+                        .buttonStyle(TvActionPillButtonStyle(primary: true))
+                        .focused($focusedTarget, equals: .failedBack)
+                        .onAppear { focusedTarget = .failedBack }
+                        .padding(.top, 12)
+                }
+                .padding(.horizontal, 80)
+            }
         }
         .onMoveCommand { direction in
-            guard !hudVisible && !showInfoSheet && !showChapterRail && upNextCountdown == nil else { return }
+            guard !hudVisible && !showInfoSheet && !showChapterRail && upNextCountdown == nil && !controller.failed else { return }
             switch direction {
             case .right:
                 triggerQuickSeek(forward: true)
@@ -391,7 +411,9 @@ struct TvPlayerView: View {
             }
         }
         .onPlayPauseCommand {
-            if upNextCountdown != nil {
+            if controller.failed {
+                return
+            } else if upNextCountdown != nil {
                 playNextEpisodeNow()
             } else if quickSeekVisible {
                 commitQuickSeekNow()
@@ -404,7 +426,9 @@ struct TvPlayerView: View {
             }
         }
         .onExitCommand {
-            if scrubPendingMs != nil {
+            if controller.failed {
+                closePlayer()
+            } else if scrubPendingMs != nil {
                 cancelScrub()
             } else if showChapterRail {
                 showChapterRail = false
@@ -436,6 +460,15 @@ struct TvPlayerView: View {
             } else if focusedTarget == .skipPrimary || focusedTarget == .skipDismiss {
                 focusedTarget = nil
             }
+        }
+        .onChange(of: controller.failed) { _, failed in
+            guard failed else { return }
+            // Nothing may cover the message or hold the remote.
+            quickSeekCommitTask?.cancel()
+            quickSeekVisible = false
+            scrubPendingMs = nil
+            showInfoSheet = false
+            showChapterRail = false
         }
         .onChange(of: upNextCountdown != nil) { _, active in
             if active {
@@ -801,7 +834,10 @@ final class TvPlayerController: ObservableObject {
     @Published var resolutionText: String = ""
     @Published var codecSummary: String = ""
     @Published var chapters: [TvPlayerChapter] = []
+    /// AVPlayer cannot play this file. It stays so until the next `open`.
+    @Published private(set) var failed = false
 
+    private var statusObserver: NSKeyValueObservation?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var chapterTask: Task<Void, Never>?
@@ -816,6 +852,14 @@ final class TvPlayerController: ObservableObject {
         stop()
         guard let url = URL(string: urlString) else { return }
         let item = AVPlayerItem(url: url)
+        statusObserver = item.observe(\.status) { [weak self] observed, _ in
+            guard observed.status == .failed else { return }
+            Task { @MainActor in
+                guard let self, self.player.currentItem === observed else { return }
+                self.isPlaying = false
+                self.failed = true
+            }
+        }
         player.replaceCurrentItem(with: item)
         if startPositionMs > 0 {
             let target = CMTime(value: startPositionMs, timescale: 1000)
@@ -928,6 +972,8 @@ final class TvPlayerController: ObservableObject {
     }
 
     func stop() {
+        statusObserver = nil
+        failed = false
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil

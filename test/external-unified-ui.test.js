@@ -241,6 +241,10 @@ test(
 
     // Discover Movies shows 'Sources', Series shows 'Sources S1E1'
     await page.click('a[data-tab="discover"]')
+    // The creators' answer changes the height of the feed above the chips. A click measured before it misses the chip.
+    await waitFor(() => page.evalJs('discState.loaded && !discState.loadingCreators'), {
+      label: 'Discover creators load'
+    })
     await page.waitForSelector('#extBrowseMovies', { visible: true })
     await page.click('#extBrowseMovies')
     await waitFor(

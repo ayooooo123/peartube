@@ -1,4 +1,5 @@
 import Combine
+import Network
 import XCTest
 #if canImport(PearTube)
 @testable import PearTube
@@ -199,6 +200,28 @@ final class LibraryPlaybackTests: XCTestCase {
         try await expectRequests([])
     }
 
+    // MARK: Cast to a TV of the list "PearTube TVs" that is not paired
+
+    func testALibraryFilmCastsToATvOnThisNetwork() async throws {
+        try await start(reachable: [])
+        let tv = try await LanTv()
+        defer { tv.stop() }
+        model.chooseCast(try entry(film))
+        await model.castToLanTv(tv.device)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(tv.loads.map { $0["entryKey"] as? String }, ["key-\(film)"])
+    }
+
+    func testALibraryTrackCastsToATvOnThisNetwork() async throws {
+        try await start(reachable: [])
+        let tv = try await LanTv()
+        defer { tv.stop() }
+        model.chooseCastMusic(try XCTUnwrap(model.catalog.trackRow(forKey: "key-\(song)")))
+        await model.castToLanTv(tv.device)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(tv.loads.map { $0["entryKey"] as? String }, ["key-\(song)"])
+    }
+
     // MARK: Helpers
 
     private func start(reachable: [String], cachedBytes: Int = 0) async throws {
@@ -296,5 +319,42 @@ final class LibraryPlaybackTests: XCTestCase {
     private func wait(_ condition: () -> Bool) async {
         let deadline = Date().addingTimeInterval(5)
         while !condition() && Date() < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+}
+
+/// A TV that takes every `/cast/load` and records it.
+private final class LanTv: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "lan-tv")
+    private var recorded: [[String: Any]] = []
+    var loads: [[String: Any]] { queue.sync { recorded } }
+    var device: LanTvCastDevice {
+        LanTvCastDevice(id: "tv", name: "TV", host: "127.0.0.1", port: Int(listener.port?.rawValue ?? 0), platform: "tvos")
+    }
+
+    init() async throws {
+        listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { [weak self] in self?.receive($0, Data()) }
+        await withCheckedContinuation { ready in
+            listener.stateUpdateHandler = { if case .ready = $0 { ready.resume() } }
+            listener.start(queue: queue)
+        }
+    }
+
+    func stop() { listener.cancel() }
+
+    private func receive(_ connection: NWConnection, _ before: Data) {
+        if before.isEmpty { connection.start(queue: queue) }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, error in
+            let all = before + (data ?? Data())
+            guard let self, error == nil, let head = all.range(of: Data("\r\n\r\n".utf8)) else { return }
+            if let load = try? JSONSerialization.jsonObject(with: Data(all[head.upperBound...])) as? [String: Any] {
+                self.recorded.append(load)
+            } else if String(decoding: all[..<head.lowerBound], as: UTF8.self).hasPrefix("POST") {
+                return self.receive(connection, all)
+            }
+            let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+            connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
     }
 }

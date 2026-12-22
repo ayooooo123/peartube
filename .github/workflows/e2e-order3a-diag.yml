@@ -1,0 +1,27 @@
+# One-off diagnostic run for the variable-aspect crop test. Not for merging.
+name: e2e order3a diag
+on:
+  push:
+    branches: [ci/order3a-diag]
+permissions:
+  contents: read
+jobs:
+  diag:
+    name: ui e2e first test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: node --test --test-name-pattern='settings, plugins' test/ui.e2e.js
+        env:
+          PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}

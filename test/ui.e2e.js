@@ -1081,6 +1081,32 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     await waitFor(`!!player && player.manifest`, 'variable-aspect manifest ready', 15_000)
     await evaluate(`(() => { if (player.useMse) { player.mseSupported = false; $('pVideo').onerror(); } return true })()`)
     await waitFor(`!!player && player.primed && player.usingWebCodecs`, 'WebCodecs variable-aspect playback', 30_000)
+    await evaluate(`(() => {
+      window.__diag = []
+      window.__wmsgs = []
+      const p = player
+      const w = p.worker
+      const prev = w.onmessage
+      w.onmessage = ev => {
+        const m = ev.data || {}
+        if (m.type === 'videoCrop' || m.type === 'videoFrame' || m.type === 'videoPrimed' || m.type === 'webCodecsError' || m.type === 'error' || m.type === 'stage' || m.type === 'manifest') {
+          window.__wmsgs.push({ type: m.type, seq: m.seq, hw: Boolean(m.hwFrame), yuv: Boolean(m.yuv), full: m.full, crop: m.type === 'videoCrop' ? { l: m.left, t: m.top, r: m.right, b: m.bottom, w: m.w, h: m.h } : null })
+          if (window.__wmsgs.length > 200) window.__wmsgs.splice(0, 100)
+        }
+        if (typeof prev === 'function') prev.call(w, ev)
+      }
+      window.__diagTimer = setInterval(() => {
+        const q = player
+        if (!q) return
+        const c = $('pCanvas')
+        const g = $('pGlCanvas')
+        window.__diag.push({ t: Math.round(performance.now()), useMse: q.useMse, allowWc: q.allowWebCodecs, usingWc: q.usingWebCodecs, primed: q.primed, drawn: q.drawnFrames, swFrames: q.swFrames.length, crop: q.videoCrop, pDisp: c.style.display, pW: c.width, pH: c.height, gDisp: g.style.display, gW: g.width, gH: g.height, tier: q.manifest?.tier, codec: q.manifest?.tracks?.find(t => t.stream === q.videoStream)?.codec, wcSup: q.webCodecsSupported, paused: q.paused, rebuf: q.rebuffering, clockPlaying: q.clockPlaying, clock: $('pClock').textContent })
+      }, 100)
+      return true
+    })()`)
+    await sleep(3000)
+    console.log('DIAG_STATE ' + await evaluate(`JSON.stringify(window.__diag)`))
+    console.log('DIAG_MSGS ' + await evaluate(`JSON.stringify(window.__wmsgs.slice(-80))`))
     await waitFor(`player.videoCrop?.h < 160 && ($('pCanvas').style.display === 'block' ? $('pCanvas') : $('pGlCanvas')).height === player.videoCrop.h`, 'encoded scope picture fills the stage without second side bars', 10_000)
     await shot('player-scope-1440-dark', true)
     const cropped = await evaluate(`({ width: ($('pCanvas').style.display === 'block' ? $('pCanvas') : $('pGlCanvas')).width, height: ($('pCanvas').style.display === 'block' ? $('pCanvas') : $('pGlCanvas')).height, crop: player.videoCrop })`)

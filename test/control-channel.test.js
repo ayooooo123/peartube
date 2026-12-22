@@ -61,6 +61,10 @@ function echo(query) {
 
 // Two nodes' worth of connection: Noise, Corestore replication, and the envelope serving SPEC on `a`.
 async function setup(t) {
+  // These streams are in memory and the envelope's timers do not keep the process up; an app's sockets do. Without a
+  // stand-in for them, Node 22 ends the file while a test still waits.
+  const loop = setInterval(() => {}, 1_000)
+  t.after(() => clearInterval(loop))
   const a = new SecretStream(true)
   const b = new SecretStream(false)
   a.rawStream.pipe(b.rawStream).pipe(a.rawStream)

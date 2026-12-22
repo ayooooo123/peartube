@@ -103,7 +103,8 @@ fn resolves_into(node: &Path, dir: &Path) -> bool {
 
 pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
     let (node, old) = (NODE.choose(old_root, new_root), old_root.join("node"));
-    let passed_over = account(&old) == AccountStorage::Present;
+    // The old place is only passed over when the new place is used: in Caches the engine takes `trackers/` over.
+    let passed_over = node != old && account(&old) == AccountStorage::Present;
     let other_account = passed_over
         .then(|| if is_free(&old) { old_root.join("trackers") } else { old.clone() })
         .filter(|other| !resolves_into(&node, other));
@@ -535,6 +536,9 @@ mod tests {
         let roots = Roots::new(&[NODE], &[]);
         assert_eq!(choose(&roots.old(), &roots.old()).other_account_note(), None, "one place for both");
         assert_eq!(roots.choose().other_account_note(), None, "the account in Caches is the one in use");
+        let roots = Roots::new(&["trackers/channel/identity.json"], &[]);
+        assert_eq!(roots.choose().node, roots.old().join("node"));
+        assert_eq!(roots.choose().other_account_note(), None, "the engine takes it over in Caches");
     }
 
     #[test]

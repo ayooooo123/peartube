@@ -1767,6 +1767,34 @@ mod tests {
     }
 
     #[test]
+    fn peartube_film_without_a_stream_url_plays_by_its_key() {
+        let client = ApiClient::new("http://peartube.ipc");
+        let meta = PlayTargetMeta {
+            id: "imdb:tt0000001".into(),
+            title: "Demo Film".into(),
+            year: None,
+            season: None,
+            episode: None,
+        };
+        let reply = |source: &str, key: &str| -> ExternalPlayResult {
+            serde_json::from_value(json!({
+                "mode": "peartube",
+                "kind": "peartube",
+                "source": source,
+                "streamUrl": "",
+                "entry": { "key": key, "id": "imdb:tt0000001", "title": "Demo Film", "size": 1000, "streamUrl": "" }
+            }))
+            .expect("parse play reply")
+        };
+        // The film sits on another peer: in a followed channel, or found by global search.
+        for source in ["library", "global"] {
+            let played = reply(source, "aa/imdb:tt0000001").into_playable(&meta, &client);
+            assert_eq!(played.map(|(e, ctx)| (e.key, ctx.is_none())), Ok(("aa/imdb:tt0000001".into(), true)));
+        }
+        assert!(reply("library", "").into_playable(&meta, &client).is_err());
+    }
+
+    #[test]
     fn peartube_play_reply_without_entry_never_falls_back_to_external() {
         let client = ApiClient::new("http://127.0.0.1:8174");
         let meta = PlayTargetMeta {

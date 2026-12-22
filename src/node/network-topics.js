@@ -13,6 +13,8 @@ const MAX_ANNOUNCED = 48
 const ANNOUNCE_ROTATE_MS = 20_000
 // Titles looked up at once: the one playing and the last few opened.
 const MAX_LOOKUPS = 4
+// How long a lookup without an answer counts as running. A DHT query or a swarm flush can hang offline.
+const LOOKUP_MS = 15_000
 // Ephemeral watch-link source swarms and opt-in coarse 256-bucket content topics.
 const MAX_EPHEMERAL_SOURCES = 4
 const MAX_CONTENT_BUCKETS = 16
@@ -196,6 +198,38 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   const announced = new Map() // blobsHex -> { topic, session }, least recently served first
   const lookups = new Map() // the same, least recently read first
   const lastLookupRefresh = new Map()
+  // Whether a lookup for this blob runs now. Reads during playback start round after round, so the limit runs from
+  // the first round that is still unanswered, not from the latest. A caller that sees a lookup run is told when it
+  // ends: no other event reports a lookup that found no peer.
+  function isLookingUp(hex) {
+    const held = lookups.get(hex)
+    if (!held?.searching || swarm.suspended || ctx.life.suspended) return false
+    held.reported = true
+    return true
+  }
+  function startSearch(held) {
+    if (held.unanswered) return
+    held.unanswered = true
+    held.searching = true
+    held.searchTimer = setTimeout(() => endSearch(held), LOOKUP_MS)
+    held.searchTimer.unref?.()
+  }
+  // A suspend aborts the queries, and the time limit can pass while the node sleeps. After a resume, the next round
+  // is a new search with its own limit.
+  function endSearches() {
+    for (const held of lookups.values()) {
+      held.unanswered = false
+      endSearch(held)
+    }
+  }
+  function endSearch(held) {
+    if (!held.searching) return
+    clearTimeout(held.searchTimer)
+    held.searching = false
+    if (!held.reported) return
+    held.reported = false
+    if (!ctx.life.closing && ctx.opts.onchange) queueMicrotask(ctx.opts.onchange)
+  }
   // A blob's discovery settles once the latest lookup round for its own topic finishes and the swarm flushes the
   // connections it found. The verdict holds only while every peer that the round found is still connected, also a
   // peer that left before the flush ended: a seeder that left makes the verdict stale until a later round settles
@@ -233,8 +267,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
   }
   // One lookup round for a held topic; a round already in flight is joined, not repeated. Hyperswarm reports
   // a failed topic query as false (or a rejection when joined), and swarm.flush() resolves true anyway, so
-  // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob stays
-  // 'discovering' until a later round for the same topic succeeds. A suspended swarm runs no query at all.
+  // only the topic's own result counts. A failed round proves nothing about the seeder count: the blob does not
+  // settle until a later round for the same topic succeeds. A suspended swarm runs no query at all.
   // Each round clears the last verdict, and only the latest round may settle: an older round that finishes late
   // says nothing about the peers now.
   function lookupRound(hex, held) {
@@ -242,6 +276,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     held.round = round
     held.settled = false
     held.seen = new Set(discoveredPeers(hex).map(keyHex))
+    startSearch(held)
     const latest = () => lookups.get(hex) === held && held.round === round
     held.session
       .refresh()
@@ -254,6 +289,11 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
         held.settled = true
       })
       .catch(topicError)
+      .then(() => {
+        if (held.round !== round) return
+        held.unanswered = false
+        endSearch(held)
+      })
   }
   const usable = (hex) => !isPrivate && !ctx.life.closing && str(hex, HEX64)
   const holdsAll = (hex) => {
@@ -264,7 +304,10 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     const held = map.get(hex)
     if (!held) return
     map.delete(hex)
-    if (map === lookups) lastLookupRefresh.delete(hex)
+    if (map === lookups) {
+      lastLookupRefresh.delete(hex)
+      endSearch(held)
+    }
     if (!announced.has(hex) && !lookups.has(hex)) {
       ctx.replication.unregisterTopic(held.topic, `watch:${hex}`)
     }
@@ -297,6 +340,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     }
     const looked = lookups.get(hex)
     lookups.delete(hex)
+    if (looked) endSearch(looked)
     looked?.session.refresh({ server: true, client: false }).catch(topicError)
     announced.set(hex, looked || joinTopic(hex, { server: true, client: false }))
   }
@@ -495,6 +539,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
       start,
       isStarted: () => started,
       isDiscoverySettled,
+      isLookingUp,
+      endSearches,
       discoveredPeers,
       discoveries,
       joinOverlayTopic,

@@ -33,6 +33,7 @@ MEDIA_CRATES = (
     "player",
     "codecs",
     "audio-trim",
+    "hevc-packets",
     "codec-mlp",
     "codec-dca",
     "codec-lpcm",

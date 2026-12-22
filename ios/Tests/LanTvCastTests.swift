@@ -159,7 +159,7 @@ final class LanTvCastTests: XCTestCase {
 
     func testTheQueueGoesWithItsTrackAndTheStopFindsTheTrackThatTheTvReached() async throws {
         await wait { self.model.catalog.trackRow(forKey: "key-\(self.nextSong)") != nil }
-        // A stream address makes the tracks playable here; the TV still gets their links.
+        // An address inside this phone stays here: the TV gets the links.
         for i in model.entries.indices { model.entries[i].streamURL = "http://127.0.0.1:9/song" }
         let rows = try [song, nextSong].map { try XCTUnwrap(model.catalog.trackRow(forKey: "key-\($0)")) }
         model.music.playTrackList(rows, startIndex: 0, sourceLabel: "Nocturne", shuffleOn: false)

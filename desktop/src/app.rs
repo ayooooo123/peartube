@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
+use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::update;
@@ -416,6 +417,10 @@ pub struct PearTube {
     pub(crate) discover_thumbs_failed: HashMap<String, Instant>,
     pub(crate) last_scroll_prefetch: Option<Instant>,
     _window_activation_sub: Subscription,
+    _window_visibility_sub: Subscription,
+    window_visible: bool,
+    /// Counts the reloads that brought a different library.
+    library_revision: u64,
     idle_trim_task: Option<Task<()>>,
     discover_clear_input: bool,
     pub ext_video_url: String,
@@ -928,6 +933,15 @@ impl PearTube {
         });
 
         let (status_poll_wake, status_poll_wake_rx) = futures_channel::mpsc::unbounded();
+        let (window_shown, window_shown_rx) = futures_channel::mpsc::unbounded();
+        let app = cx.weak_entity();
+        let window_visibility_sub = window.observe_window_visibility(move |visibility, _, cx| {
+            let visible = visibility.is_visible();
+            let _ = app.update(cx, |this, _| this.window_visible = visible);
+            if visible {
+                let _ = window_shown.unbounded_send(());
+            }
+        });
 
         PearTube {
             settings,
@@ -1020,6 +1034,9 @@ impl PearTube {
             discover_thumbs_failed: HashMap::new(),
             last_scroll_prefetch: None,
             _window_activation_sub: window_activation_sub,
+            _window_visibility_sub: window_visibility_sub,
+            window_visible: true,
+            library_revision: 0,
             idle_trim_task: None,
             discover_clear_input: false,
             ext_video_url: String::new(),
@@ -1129,7 +1146,7 @@ impl PearTube {
             had_active_jobs: false,
             start: None,
             player_events: None,
-            _worker: cx.spawn(async move |this, cx| follow(this, cx).await),
+            _worker: cx.spawn(async move |this, cx| follow(this, window_shown_rx, cx).await),
             _urls: cx.spawn(async move |this, cx| follow_urls(this, url_rx, cx).await),
             _updates: cx.spawn(async move |this, cx| follow_updates(this, cx).await),
             _search: inputs.search_sub,
@@ -1651,6 +1668,26 @@ impl PearTube {
             }
         }
         cx.notify();
+    }
+
+    /// Takes a status reply and redraws only if something on screen shows what changed.
+    fn apply_status(&mut self, status: Status, cx: &mut Context<Self>) {
+        // These draw the transfer rates and totals, which move on every reply.
+        let draws_traffic = !matches!(self.screen, Screen::List)
+            || self.hood_open
+            || self.menu_drawer_open
+            || (self.detail.is_none() && matches!(self.room, Room::Network(_)));
+        let redraw = draws_traffic
+            || self.status.as_ref().is_none_or(|old| {
+                crate::list::total_peers(old) != crate::list::total_peers(&status)
+                    || old.writable != status.writable
+                    || old.sources != status.sources
+                    || old.discovered_sources != status.discovered_sources
+            });
+        self.record_status_sample(status);
+        if redraw {
+            cx.notify();
+        }
     }
 
     pub fn record_status_sample(&mut self, status: Status) {
@@ -3762,6 +3799,14 @@ impl PearTube {
             });
         })
         .detach();
+    }
+
+    fn usage(&self) -> Usage {
+        Usage {
+            watched: self.window_visible || self.music_is_playing(),
+            playing: matches!(self.screen, Screen::Play(_)),
+            searching: self.global_search_live(),
+        }
     }
 
     fn global_search_live(&self) -> bool {
@@ -9796,7 +9841,7 @@ fn local_device_name() -> String {
         .unwrap_or_else(|| "PearTube Mac".to_string())
 }
 
-async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
+async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<()>, cx: &mut AsyncApp) {
     let w = match worker() {
         Ok(w) => w,
         Err(err) => {
@@ -9810,7 +9855,34 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
             this.start(this.settings.clone(), cx);
         }
     });
-    while let Some(mut event) = events.next().await {
+    let mut pace = RefreshPace::default();
+    loop {
+        let Ok((usage, revision)) = this.read_with(cx, |this, _| (this.usage(), this.library_revision)) else {
+            return;
+        };
+        let due = pace.due_in(Instant::now(), usage.watched);
+        if due == Some(Duration::ZERO) {
+            refresh(&this, cx).await;
+            let changed = this.read_with(cx, |this, _| this.library_revision != revision).unwrap_or(false);
+            pace.reloaded(Instant::now(), changed);
+            continue;
+        }
+        let executor = cx.background_executor().clone();
+        let reload_due = std::pin::pin!(async move {
+            match due {
+                Some(wait) => executor.timer(wait).await,
+                None => std::future::pending().await,
+            }
+        });
+        let mut event = match select(events.next(), select(window_shown.next(), reload_due)).await {
+            Either::Left((Some(event), _)) => event,
+            Either::Left((None, _)) | Either::Right((Either::Left((None, _)), _)) => return,
+            Either::Right((Either::Left((Some(()), _)), _)) => {
+                pace.hurry();
+                continue;
+            }
+            Either::Right((Either::Right(_), _)) => continue,
+        };
         let mut needs_refresh = false;
         let mut needs_account_sync = false;
         let mut saw_fatal = false;
@@ -9820,6 +9892,7 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                 Event::Update => needs_refresh = true,
                 Event::Sources(list) => {
                     needs_refresh = true;
+                    pace.hurry();
                     let _ = this.update(cx, |this, _| {
                         sync_sources_from_daemon(&mut this.settings, list, this.vault.configured)
                     });
@@ -9831,6 +9904,7 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     });
                 }
                 Event::Vault(st) => {
+                    pace.hurry();
                     let _ = this.update(cx, |this, cx| {
                         let now_locked = st.configured && st.locked;
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
@@ -9843,9 +9917,11 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     });
                 }
                 Event::Account => {
+                    pace.hurry();
                     needs_account_sync = true;
                 }
                 Event::Pair(st) => {
+                    pace.hurry();
                     let _ = this.update(cx, |this, cx| {
                         let active = st.active;
                         this.pair_status = st;
@@ -9878,9 +9954,21 @@ async fn follow(this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
             let _ = this.update(cx, |this, cx| this.sync_from_account(cx));
         }
         if needs_refresh {
-            refresh(&this, cx).await;
-            if this.read_with(cx, |this, _| this.global_search_live()).unwrap_or(false) {
+            let Ok(usage) = this.read_with(cx, |this, _| this.usage()) else {
+                return;
+            };
+            let reads = pace.on_update(Instant::now(), usage);
+            if reads.search {
                 let _ = this.update(cx, |this, cx| this.fetch_global(cx));
+            }
+            if reads.player {
+                refresh(&this, cx).await;
+            }
+            // Peers and rates stay live between two paced reloads.
+            if reads.status
+                && let Ok(status) = w.status().await
+            {
+                let _ = this.update(cx, |this, cx| this.apply_status(status, cx));
             }
         }
     }
@@ -9999,24 +10087,7 @@ async fn poll_network_status(
         if let Ok(w) = worker()
             && let Ok(st) = w.status().await
         {
-            let _ = this.update(cx, |this, cx| {
-                let prev = this.status.as_ref();
-                let visible_changed = on_net_room
-                    || prev.is_none_or(|p| {
-                        p.peers != st.peers
-                            || p.lan_peers != st.lan_peers
-                            || p.sources.len() != st.sources.len()
-                            || p.discovered_sources.len() != st.discovered_sources.len()
-                            || (p.down_bps > 0) != (st.down_bps > 0)
-                            || (p.up_bps > 0) != (st.up_bps > 0)
-                            || st.down_bps > 0
-                            || st.up_bps > 0
-                    });
-                this.record_status_sample(st);
-                if visible_changed {
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.apply_status(st, cx));
         }
         let cc_client = this
             .read_with(cx, |this, _| {
@@ -10114,6 +10185,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                     if this.entries != entries {
                         this.catalog = build_catalog(&entries);
                         this.entries = entries;
+                        this.library_revision += 1;
                     }
                     let api_base = this.status.as_ref().and_then(|s| s.api_url.as_deref());
                     if this.music_queue.refresh_entries(&this.entries, api_base)

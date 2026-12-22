@@ -51,9 +51,9 @@ export function createNodeMethods({
       (await (await current()).search(id, { source, query, limit, offset })).map(withDownload),
     // Relays this device does not follow, searched by words in any order and/or a media id (src/search.js). Rows carry
     // `magnetUrl`: play one with openUri. The same query again within 10 s returns the answers that arrived since;
-    // after that it asks the relays again.
-    searchGlobal: async ({ query = '', id = null, limit = 0 } = {}) =>
-      (await current()).searchGlobal({ query, id, limit }),
+    // after that it asks the relays again. `cached` returns only the rows in hand, asking no relay.
+    searchGlobal: async ({ query = '', id = null, limit = 0, cached = false } = {}) =>
+      (await current()).searchGlobal({ query, id, limit, cached: cached === true }),
     focusSource: async ({ key }) => ({ ok: await (await current()).focusSource(key) }),
     stagedCopies: async ({ drop = false } = {}) =>
       getPeerApi()?.state?.mirror?.stagedCopies({ drop: drop === true }) ?? null,

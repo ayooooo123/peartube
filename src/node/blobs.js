@@ -2185,11 +2185,13 @@ export async function createBlobs(ctx) {
       epoch: explicitEpoch = null,
       store: storeName = null,
       music = null,
-      synthetic = false
+      synthetic = ctx.opts.fixture === true
     } = meta
     if (!str(id, ID)) throw new Error(`Invalid id ${id}`)
     // Checked here, not in decodeOp: replicated apply must index the same ops as older nodes do.
     if (typeof synthetic !== 'boolean') throw new Error('synthetic must be true or false')
+    if (ctx.opts.fixture === true && !synthetic)
+      throw new Error('A fixture node publishes only synthetic media')
     const wantPrivate = Boolean(isPrivate || explicitEpoch)
     let videoKey = null
     let ep = 0
@@ -2983,8 +2985,9 @@ export async function createBlobs(ctx) {
       peers: peers.length,
       wholePeers: peers.filter((p) => core.length > 0 && p.remoteContiguousLength >= core.length)
         .length,
-      // Both read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
+      // All read the serving core's own topic: after a failover, the lookup and the peers are the other copy's.
       discoverySettled: ctx.net.isDiscoverySettled(serving),
+      discovering: ctx.net.isLookingUp(serving),
       rangesKnown: rangesKnown(core, ctx.net.discoveredPeers(serving)),
       lanPeers: peers.filter((p) => ctx.net.hasLanPeer(p.remotePublicKey)).length,
       ...readMeter(serving)

@@ -1,0 +1,269 @@
+// A listing says 'discovering' only while a lookup for the file runs. A closed core, a file that needs no peer and a
+// lookup that gave no answer are 'idle': nothing is being checked. On a local testnet.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { Readable } from 'node:stream'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import createTestnet from 'hyperdht/testnet.js'
+import { createNode } from '../src/index.js'
+
+const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-swarm-state-'))
+const LOOKUP_MS = 15_000
+
+async function until(fn, ms = 60_000) {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = await fn()
+    if (value) return value
+    if (Date.now() > end) return value
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
+async function play(hit, range = null) {
+  const res = await fetch(hit.streamUrl, range ? { headers: { Range: range } } : {})
+  return Buffer.from(await res.arrayBuffer())
+}
+
+const row = async (node, id) => (await node.search(id))[0]
+
+// The node gives updates for other reasons too: wait until none came for a while.
+async function quiet(count) {
+  for (let last = -1; last !== count();) {
+    last = count()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+  }
+}
+
+// A read 6 s from now, so that it starts a new lookup round.
+function lookUpLater(t, node, blobs, ms = 6_000) {
+  const realNow = Date.now
+  const clock = t.mock.method(Date, 'now', () => realNow() + ms)
+  node.lookupContent(blobs)
+  clock.mock.restore()
+}
+
+// Records each time limit of a lookup, so that a test can say when it passes. Other parts of the node also have timers
+// of 15 s, so only the ones that the lookups set count.
+function lookupLimits(t) {
+  const limits = []
+  const realSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const timer = realSetTimeout(fn, ms, ...args)
+    if (ms === LOOKUP_MS && new Error().stack.includes('network-topics.js')) limits.push(fn)
+    return timer
+  })
+  return limits
+}
+
+// A viewer that has read the start of the file and whose swarm flushes hang from then on.
+async function hungViewer(t, id) {
+  const { pub, channel, bootstrap } = await publisher(t, id, 6 * 1024 * 1024)
+  const count = { updates: 0 }
+  const viewer = await createNode({ storage: tmp(), bootstrap, onchange: () => count.updates++ })
+  const flushes = []
+  t.after(async () => {
+    delete viewer.swarm.flush
+    for (const resolve of flushes) resolve(true)
+    await viewer.close()
+  })
+  await viewer.addSource({ key: channel, kind: 'channel' })
+  const hit = await until(() => row(viewer, id))
+  viewer.swarm.flush = () => new Promise((resolve) => flushes.push(resolve))
+  await play(hit, 'bytes=0-1023')
+  return { viewer, pub, flushes, count }
+}
+
+// A publisher with one file, and the options of a viewer that follows it.
+async function publisher(t, id, size) {
+  const testnet = await createTestnet(3)
+  const seeder = await createNode({ storage: tmp(), bootstrap: testnet.bootstrap })
+  let closed = false
+  const goOffline = async () => {
+    if (closed) return
+    closed = true
+    await seeder.close()
+    await testnet.destroy()
+  }
+  t.after(goOffline)
+  const bytes = randomBytes(size)
+  const pub = await seeder.publish({ id, title: 'Test file' }, Readable.from([bytes]))
+  return { bytes, pub, goOffline, channel: seeder.status().channel, bootstrap: testnet.bootstrap }
+}
+
+test('a published file is idle: closed at rest, and while it plays with no peer', async (t) => {
+  const node = await createNode({ storage: tmp(), bootstrap: [] })
+  t.after(() => node.close())
+  const id = 'mb:testowned:s01e01'
+  const bytes = randomBytes(300_000)
+  await node.publish({ id, title: 'Test file' }, Readable.from([bytes]))
+
+  const rest = await row(node, id)
+  assert.equal(rest.playable, true)
+  assert.equal(rest.swarmState, 'idle', 'no lookup runs for a file that nobody plays')
+
+  assert.deepEqual(await play(rest), bytes)
+  assert.equal((await row(node, id)).swarmState, 'idle', 'a whole local file needs no lookup')
+})
+
+test(
+  'a saved copy that plays offline does not stay discovering',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testsaved:s01e01'
+    const { bytes, channel, bootstrap, goOffline } = await publisher(t, id, 700_000)
+    const viewer = await createNode({ storage: tmp(), bootstrap })
+    t.after(() => viewer.close())
+    await viewer.addSource({ key: channel, kind: 'channel' })
+    const hit = await until(() => row(viewer, id))
+    assert.equal(hit.open, false)
+    assert.equal(hit.swarmState, 'idle', 'a file that nobody opened is not being looked up')
+    assert.deepEqual(await play(hit), bytes)
+
+    // The only seeder leaves, so the verdict that counted it no longer stands.
+    await goOffline()
+    const alone = await until(async () => {
+      const r = await row(viewer, id)
+      return r.swarmState !== 'discovering' && r.seeders === 0 && r
+    }, 30_000)
+    assert.ok(alone, 'the open core leaves discovering when its seeder is gone')
+    assert.equal(alone.playable, true)
+  }
+)
+
+test(
+  'a saved copy that plays after a restart with no network is idle',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testrestart:s01e01'
+    const { bytes, channel, bootstrap, goOffline } = await publisher(t, id, 700_000)
+    const storage = tmp()
+    let viewer = await createNode({ storage, bootstrap })
+    t.after(() => viewer.close())
+    await viewer.addSource({ key: channel, kind: 'channel' })
+    assert.deepEqual(await play(await until(() => row(viewer, id))), bytes)
+    await viewer.close()
+    await goOffline()
+
+    viewer = await createNode({ storage, bootstrap: [] })
+    await viewer.addSource({ key: channel, kind: 'channel' })
+    const saved = await until(() => row(viewer, id))
+    assert.equal(saved.cachedBytes, bytes.length)
+    assert.deepEqual(await play(saved), bytes)
+    const playing = await row(viewer, id)
+    assert.equal(playing.open, true, 'the core that plays is open')
+    assert.equal(playing.swarmState, 'idle', 'a complete file is not looked up')
+  }
+)
+
+test(
+  'a private-mode file that plays is idle, because private mode looks no file up',
+  { timeout: 120_000 },
+  async (t) => {
+    const testnet = await createTestnet(3)
+    const node = await createNode({
+      storage: tmp(),
+      bootstrap: testnet.bootstrap,
+      privateRouting: true
+    })
+    t.after(async () => {
+      await node.close()
+      await testnet.destroy()
+    })
+    const id = 'mb:testprivate:s01e01'
+    const bytes = randomBytes(300_000)
+    await node.publish({ id, title: 'Test file' }, Readable.from([bytes]))
+    assert.deepEqual(await play(await row(node, id)), bytes)
+    node.lookupContent((await node.findEntry((await row(node, id)).key)).blobs)
+    assert.equal((await row(node, id)).swarmState, 'idle')
+  }
+)
+
+test(
+  'a lookup that gets no answer is discovering for a limited time, and its end is reported',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testhung:s01e01'
+    const limits = lookupLimits(t)
+    const { viewer, pub, flushes, count } = await hungViewer(t, id)
+    assert.equal((await row(viewer, id)).open, true)
+    assert.equal((await row(viewer, id)).swarmState, 'discovering', 'the lookup runs')
+
+    // Reads go on, and each starts a new round. The limit still runs from the first one.
+    lookUpLater(t, viewer, pub.blobs)
+    assert.equal((await row(viewer, id)).swarmState, 'discovering')
+    // Nothing reads the listing between the limit and the count, because a read can give an update itself.
+    await quiet(() => count.updates)
+    const before = count.updates
+    for (const fn of limits) fn()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(count.updates, before + 1, 'a client that saw discovering is told to read again')
+    assert.equal((await row(viewer, id)).swarmState, 'idle', 'a hung lookup stops being reported')
+
+    // The late answer of the latest round still settles the file.
+    await until(() => flushes.length >= 2)
+    for (const resolve of flushes) resolve(true)
+    const settled = await until(async () => {
+      const r = await row(viewer, id)
+      return r.swarmState === 'settled' && r
+    })
+    assert.ok(settled, 'the answer that came late settles the file')
+    assert.equal(settled.seeders, 1)
+  }
+)
+
+test('a lookup that fails is idle at once', { timeout: 180_000 }, async (t) => {
+  const id = 'mb:testfailed:s01e01'
+  const { viewer, pub, flushes } = await hungViewer(t, id)
+  await until(() => flushes.length >= 1)
+  for (const resolve of flushes) resolve(true)
+  assert.ok(await until(async () => (await row(viewer, id)).swarmState === 'settled'))
+
+  // The DHT query of the next round fails when the test says so. The time limit is 15 s away.
+  let fail = null
+  viewer.swarm.dht.lookup = () => ({
+    closestNodes: null,
+    destroy() {},
+    [Symbol.asyncIterator]: () => ({
+      next: () =>
+        new Promise((resolve, reject) => {
+          fail = () => reject(new Error('dht down'))
+        })
+    })
+  })
+  t.after(() => delete viewer.swarm.dht.lookup)
+  lookUpLater(t, viewer, pub.blobs)
+  await until(() => fail)
+  assert.equal((await row(viewer, id)).swarmState, 'discovering', 'the query runs')
+  fail()
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal((await row(viewer, id)).swarmState, 'idle', 'a failed lookup checks nothing')
+})
+
+test(
+  'a lookup after a resume is discovering again, also when the time limit passed while suspended',
+  { timeout: 180_000 },
+  async (t) => {
+    const id = 'mb:testresume:s01e01'
+    const limits = lookupLimits(t)
+    const { viewer, pub } = await hungViewer(t, id)
+    const health = () => viewer.entryHealth(pub)
+    assert.equal((await row(viewer, id)).swarmState, 'discovering')
+
+    await viewer.suspend()
+    assert.equal(health().open, true)
+    assert.equal(health().discovering, false, 'a suspended swarm looks nothing up')
+    for (const fn of limits.splice(0)) fn()
+    await viewer.resume()
+    assert.equal(health().discovering, false, 'no new round started yet')
+
+    lookUpLater(t, viewer, pub.blobs, 12_000)
+    assert.equal((await row(viewer, id)).swarmState, 'discovering', 'the new round runs')
+    assert.equal(limits.length, 1, 'the new round has its own time limit')
+    limits[0]()
+    assert.equal((await row(viewer, id)).swarmState, 'idle')
+  }
+)

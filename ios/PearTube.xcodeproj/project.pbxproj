@@ -56,9 +56,11 @@
 		C178DD89012E6D7D88C503BD /* BareRPC in Frameworks */ = {isa = PBXBuildFile; productRef = DA2E199ACA697AFF055B95B9 /* BareRPC */; };
 		C5ED418364CD8EC70A2A40DF /* LibraryCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC1B8B5614C68379B8548F6C /* LibraryCatalog.swift */; };
 		C80823F68FEFB3999D1E105C /* HardwarePrimitives.swift in Sources */ = {isa = PBXBuildFile; fileRef = 653EFE46C4A72034816BE162 /* HardwarePrimitives.swift */; };
+		CE377A681B32768AEE0F86CB /* LanTvCastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C81FE5EE23F1997A5C50246 /* LanTvCastTests.swift */; };
 		D8CA39D8B5E1828E75D3D4E8 /* NetworkScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28B60B9D8C6D26F6D6E18D7F /* NetworkScreen.swift */; };
 		D9B1E459BFCB12D00F3DAF5D /* IpcMigrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDA7EF216724DDAA9C55C4B2 /* IpcMigrationTests.swift */; };
 		DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */; };
+		E1AD25A287EBEF418F6B3257 /* WorkerRestartTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 205946E4675FE005E815805A /* WorkerRestartTests.swift */; };
 		EBBE18BE64095B9B51DBA905 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20564F2F04FAA4534275F6F /* ShareViewController.swift */; };
 		EFDF1D47197F2397E7C8012A /* HRPC in Frameworks */ = {isa = PBXBuildFile; productRef = 25E9D09C959716A42E18334A /* HRPC */; };
 		F0A7E2AD92A991E21D5FC85B /* LoopbackApi.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0906D5F89734AF206B8A836 /* LoopbackApi.swift */; };
@@ -114,10 +116,12 @@
 		1CADB987189272EBD0B66D6B /* Bonjour.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Bonjour.swift; sourceTree = "<group>"; };
 		1DCC35DCF065A82CDC3EF163 /* ExternalStreamingApi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalStreamingApi.swift; sourceTree = "<group>"; };
 		1EC70E0249F86081923DA268 /* WorkerRPC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerRPC.swift; sourceTree = "<group>"; };
+		205946E4675FE005E815805A /* WorkerRestartTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkerRestartTests.swift; sourceTree = "<group>"; };
 		2819498E04189DE028CFDEBA /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		28491D151A9B11E4FF348F8B /* LikedSongsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LikedSongsScreen.swift; sourceTree = "<group>"; };
 		28B60B9D8C6D26F6D6E18D7F /* NetworkScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkScreen.swift; sourceTree = "<group>"; };
 		2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalStreamingApiTests.swift; sourceTree = "<group>"; };
+		2C81FE5EE23F1997A5C50246 /* LanTvCastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanTvCastTests.swift; sourceTree = "<group>"; };
 		3716ED4FBC67F1A0D2FFC3B9 /* PearTube-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "PearTube-Bridging-Header.h"; sourceTree = "<group>"; };
 		37622470725ED9364D3632D5 /* LanTvCastClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanTvCastClient.swift; sourceTree = "<group>"; };
 		37825C78A272410FA627CFC9 /* CatalogShelfLogicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogShelfLogicTests.swift; sourceTree = "<group>"; };
@@ -298,9 +302,11 @@
 				4600B7C0BD1D3D009E051925 /* DiscoverModelsTests.swift */,
 				2C67676E08A74821433F5986 /* ExternalStreamingApiTests.swift */,
 				BDA7EF216724DDAA9C55C4B2 /* IpcMigrationTests.swift */,
+				2C81FE5EE23F1997A5C50246 /* LanTvCastTests.swift */,
 				D93FC1480F4113EDBF6D1E63 /* LibraryShuffleTests.swift */,
 				E5E9DBC8B996AF34658DA828 /* LikedSongsStoreTests.swift */,
 				435E4188FB3FA35AB566B969 /* PlaybackContinuityTests.swift */,
+				205946E4675FE005E815805A /* WorkerRestartTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -513,9 +519,11 @@
 				0B738AFD1D8209FDA66DE2AB /* DiscoverModelsTests.swift in Sources */,
 				DFEC9338228F04D4FC4289F8 /* ExternalStreamingApiTests.swift in Sources */,
 				D9B1E459BFCB12D00F3DAF5D /* IpcMigrationTests.swift in Sources */,
+				CE377A681B32768AEE0F86CB /* LanTvCastTests.swift in Sources */,
 				0F11E5B16E63519CE1E94DE9 /* LibraryShuffleTests.swift in Sources */,
 				70467155348585C6961E7950 /* LikedSongsStoreTests.swift in Sources */,
 				0220B61A1FBD848C713BA0D2 /* PlaybackContinuityTests.swift in Sources */,
+				E1AD25A287EBEF418F6B3257 /* WorkerRestartTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

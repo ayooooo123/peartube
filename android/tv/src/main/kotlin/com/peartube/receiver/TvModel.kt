@@ -3212,6 +3212,7 @@ class TvModel(
         externalSavesPoll = scope.launch {
             while (_saves.value.follows || _acquireJobs.value.any { it.isActive }) {
                 delay(2_000L)
+                worker.awaitActive()
                 if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
                 val load = library.state.value
                 if (_saves.value.awaitsLibrary && !load.refreshing && !load.unlinked) {

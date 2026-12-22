@@ -1,4 +1,5 @@
 import SwiftUI
+import TVPlayerUI
 import UIKit
 
 // MARK: - Async Cached Image View
@@ -40,6 +41,13 @@ struct TvAsyncImageView: View {
 
 // MARK: - Floating Frosted-Glass Top Navigation Bar (Apple TV+ / Velvet Style)
 
+struct TvNowPlayingButton: View {
+    var body: some View {
+        TVNowPlayingButton()
+            .buttonStyle(TvActionPillButtonStyle(compact: true))
+    }
+}
+
 struct TvTopNavBar: View {
     let activeTab: TvTab
     let relayConnected: Bool
@@ -79,6 +87,7 @@ struct TvTopNavBar: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 12) {
+                TvNowPlayingButton()
                 if musicState.isActive && !musicState.expanded {
                     TvMusicTopNavPill(
                         state: musicState,
@@ -118,27 +127,35 @@ private struct TvTopNavPill: View {
     let label: String
     let selected: Bool
     let onSelect: () -> Void
-    @FocusState private var isFocused: Bool
 
     var body: some View {
-        Button(action: onSelect) {
-            Text(label)
-                .font(.system(size: 20, weight: (isFocused || selected) ? .bold : .medium))
-                .foregroundStyle(isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.76)))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .background(
-                    isFocused ? TvColor.pearl : (selected ? Color.white.opacity(0.16) : Color.clear),
-                    in: Capsule()
-                )
-        }
-        .buttonStyle(TvPlainCardButtonStyle())
-        .focused($isFocused)
-        .scaleEffect(isFocused ? 1.05 : 1.0)
-        .animation(.easeOut(duration: 0.14), value: isFocused)
-        .accessibilityIdentifier("nav.\(label.lowercased())")
+        Button(label, action: onSelect)
+            .buttonStyle(TvTabStyle(selected: selected))
+            .modifier(TVPlayerReturnTarget(selected: selected))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("nav.\(label.lowercased())")
+    }
+}
+
+private struct TvTabStyle: ButtonStyle {
+    let selected: Bool
+    @Environment(\.isFocused) private var isFocused
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 20, weight: (isFocused || selected) ? .bold : .medium))
+            .foregroundStyle(isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.76)))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+            .background(
+                isFocused ? TvColor.pearl : (selected ? Color.white.opacity(0.16) : Color.clear),
+                in: Capsule()
+            )
+            .scaleEffect(configuration.isPressed ? 0.97 : (isFocused ? 1.05 : 1.0))
+            .animation(.easeOut(duration: 0.14), value: isFocused)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }
 

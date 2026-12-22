@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +75,9 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.tileFactsLine
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
+import com.peartube.player.tv.LocalVideoNavigationFocus
+import com.peartube.player.tv.VideoNavigationFocus
+import com.peartube.player.tv.videoReturnCard
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
@@ -103,9 +107,21 @@ private val DISCOVER_GENRES = listOf(
 )
 
 @Composable
+private fun InitialContentFocus(delayMs: Long, key: Any? = Unit, secondKey: Any? = Unit, focus: suspend () -> Unit) {
+    val navigation = LocalVideoNavigationFocus.current
+    LaunchedEffect(key, secondKey) {
+        if (navigation == null) delay(delayMs)
+        // Late shelf/detail loads must not pull focus back from the launcher or its controls.
+        if (navigation?.visitedNavigation != true) focus()
+    }
+}
+
+@Composable
 fun TvRootScreen(
     model: TvModel,
     onExitApp: () -> Unit = {},
+    onOpenVideoPlayer: (() -> Unit)? = null,
+    onVideoObscured: (Boolean) -> Unit = {},
 ) {
     val navState by model.navState.collectAsState()
     val firstRunState by model.firstRunState.collectAsState()
@@ -123,6 +139,15 @@ fun TvRootScreen(
     var quickMenu by remember { mutableStateOf<TvQuickActionMenu?>(null) }
     var quickMenuReturnFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var tabSelectTick by remember { mutableIntStateOf(0) }
+    val activeFirstRunStep = firstRunState.effectiveStep
+    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
+    val videoObscured = activeFirstRunStep != null || hasAnyModal
+    val navigation = remember(navState.activeTab, navState.currentRoute) { VideoNavigationFocus() }
+    val videoFocus = if (onOpenVideoPlayer != null) navigation else null
+    LaunchedEffect(videoObscured) {
+        if (videoObscured) navigation.cancelReturn()
+        onVideoObscured(videoObscured)
+    }
 
     LaunchedEffect(topLevelNavTick) {
         if (topLevelNavTick > 0L && quickMenu != null) {
@@ -136,6 +161,7 @@ fun TvRootScreen(
     var lastQuickMenuOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        if (videoFocus != null) return@LaunchedEffect
         view.requestFocus()
         delay(90)
         val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
@@ -145,6 +171,7 @@ fun TvRootScreen(
     }
 
     LaunchedEffect(navState.activeTab, tabSelectTick) {
+        if (videoFocus != null) return@LaunchedEffect
         if (tabSelectTick > 0 || navState.currentRoute == TvRoute.Main) {
             delay(130)
             val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
@@ -155,13 +182,23 @@ fun TvRootScreen(
         }
     }
 
-    LaunchedEffect(navState.overlay, navState.currentRoute, quickMenu != null, musicExpanded) {
+    LaunchedEffect(
+        navState.overlay, navState.currentRoute, quickMenu != null, musicExpanded, activeFirstRunStep,
+        videoFocus, if (videoFocus != null) tabSelectTick else 0,
+    ) {
         val overlayJustClosed = lastOverlay != TvOverlay.None && navState.overlay == TvOverlay.None
         val quickJustClosed = lastQuickMenuOpen && quickMenu == null
         lastOverlay = navState.overlay
         lastQuickMenuOpen = quickMenu != null
-        if (navState.overlay == TvOverlay.None && quickMenu == null && !musicExpanded) {
-            delay(80)
+        if (!videoObscured) {
+            // Close removes the launcher. Menu keeps it and restores the previous card instead.
+            if (videoFocus == null && navigation.returningFromControls) {
+                view.requestFocus()
+                val tab = if (navState.currentRoute == TvRoute.Main) tabFocusRequesters[navState.activeTab] else null
+                navigation.returnAfterClose(tab, contentFocusRequester)
+                return@LaunchedEffect
+            }
+            if (videoFocus == null) delay(80)
             view.requestFocus()
             if (quickJustClosed) {
                 val restored = quickMenuReturnFocus?.let { runCatching { it.requestFocus() }.isSuccess } == true
@@ -169,6 +206,8 @@ fun TvRootScreen(
                 if (!restored) {
                     runCatching { contentFocusRequester.requestFocus() }
                 }
+            } else if (videoFocus != null) {
+                if (!contentFocusRequester.requestFocus()) videoFocus.launcher.requestFocus()
             } else if (navState.currentRoute == TvRoute.Main && !overlayJustClosed) {
                 val landed = runCatching { contentFocusRequester.requestFocus() }.isSuccess
                 if (!landed) {
@@ -180,7 +219,7 @@ fun TvRootScreen(
         }
     }
 
-    var topNavFocused by remember { mutableStateOf(false) }
+    var topNavFocused by remember(navState.currentRoute) { mutableStateOf(false) }
     LaunchedEffect(notice) {
         val msg = notice ?: return@LaunchedEffect
         if (msg.isNotBlank()) {
@@ -199,7 +238,6 @@ fun TvRootScreen(
             }
         }
     }
-    val activeFirstRunStep = firstRunState.effectiveStep
     if (activeFirstRunStep != null) {
         Box(
             modifier = Modifier
@@ -218,7 +256,8 @@ fun TvRootScreen(
         return
     }
 
-    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
+    val isMainRoute = navState.currentRoute == TvRoute.Main
+    val showVideoAction = videoFocus != null && !videoObscured
     BackHandler(enabled = hasAnyModal || navState.backStack.size > 1 || navState.activeTab != TvTab.Home || !topNavFocused) {
         when {
             musicExpanded -> model.minimizeMusicPlayer()
@@ -233,19 +272,21 @@ fun TvRootScreen(
             .fillMaxSize()
             .background(TvBg),
     ) {
-        // Full-bleed main content canvas (backdrops bleed edge-to-edge behind the slim left rail)
+        // Detail routes have no reserved app bar. Keep their own headers below the video action.
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .padding(top = if (!isMainRoute && videoFocus != null) 64.dp else 0.dp)
                 .focusRequester(contentFocusRequester)
-                .focusGroup()
                 .focusProperties {
                     onEnter = {
                         if (hasAnyModal) cancelFocusChange()
+                        else videoFocus?.cancelReturn()
                     }
-                },
+                    if (videoFocus != null) onExit = { contentFocusRequester.saveFocusedChild() }
+                }
+                .focusGroup(),
         ) {
-            val isMainRoute = navState.currentRoute == TvRoute.Main
             val isFullBleedScreen = when (navState.currentRoute) {
                 TvRoute.Main -> navState.activeTab in setOf(TvTab.Home, TvTab.Library, TvTab.Discover)
                 TvRoute.WatchHistory,
@@ -263,8 +304,8 @@ fun TvRootScreen(
             }
 
             Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    Box(contentModifier) {
+                Box(Modifier.weight(1f).then(contentModifier)) {
+                    CompositionLocalProvider(LocalVideoNavigationFocus provides videoFocus) {
                         when (val route = navState.currentRoute) {
                             TvRoute.Main -> when (navState.activeTab) {
                                 TvTab.Home -> TvHomeScreen(
@@ -316,8 +357,7 @@ fun TvRootScreen(
             }
         }
 
-        // Apple TV+ / Velvet floating frosted-glass top navigation bar on main tabs
-        if (navState.currentRoute == TvRoute.Main && !musicExpanded) {
+        if ((isMainRoute && !musicExpanded) || showVideoAction) {
             TvTopNavBar(
                 activeTab = navState.activeTab,
                 tabFocusRequesters = tabFocusRequesters,
@@ -335,9 +375,30 @@ fun TvRootScreen(
                 onOpenMusicPlayer = model::expandMusicPlayer,
                 showLinkTv = firstRunState.accountMode == TvAccountMode.Guest,
                 onLinkTv = model::startLinkCandidate,
+                showTabs = isMainRoute,
+                videoLauncher = videoFocus?.launcher,
+                onOpenVideoPlayer = if (showVideoAction && onOpenVideoPlayer != null) {
+                    {
+                        videoFocus.openControls()
+                        onOpenVideoPlayer()
+                    }
+                } else null,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .onFocusChanged { topNavFocused = it.hasFocus },
+                    .onFocusChanged {
+                        topNavFocused = it.hasFocus
+                        if (it.hasFocus) videoFocus?.navigationFocused()
+                    }
+                    .focusProperties {
+                        onEnter = {
+                            if (hasAnyModal) {
+                                cancelFocusChange()
+                            } else if (videoFocus?.returningFromControls == true) {
+                                if (videoFocus.returnAfterDismiss(contentFocusRequester)) cancelFocusChange()
+                            }
+                        }
+                    }
+                    .focusGroup(),
             )
         }
 
@@ -590,6 +651,7 @@ private fun TvRecentWatchCard(
                 scaleX = s
                 scaleY = s
             }
+            .videoReturnCard()
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -693,6 +755,7 @@ private fun TvWatchHistorySeeAllCard(
                 scaleX = s
                 scaleY = s
             }
+            .videoReturnCard()
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -808,9 +871,8 @@ private fun TvHomeScreen(
 
     val firstPosterFocus = remember { FocusRequester() }
     var initialPosterFocused by remember { mutableStateOf(false) }
-    LaunchedEffect(hasAnyShelf) {
+    InitialContentFocus(160, hasAnyShelf) {
         if (hasAnyShelf && !initialPosterFocused) {
-            delay(160)
             if (runCatching { firstPosterFocus.requestFocus() }.isSuccess) {
                 initialPosterFocused = true
             }
@@ -1343,8 +1405,7 @@ private fun TvLibraryScreen(
         }
     }
     val initialLibraryFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(100)
+    InitialContentFocus(100) {
         runCatching { initialLibraryFocus.requestFocus() }
     }
     // A Retry goes away when a list arrives. If it had the focus, the focus goes to the filter tabs, not nowhere.
@@ -1630,8 +1691,7 @@ private fun TvDiscoverScreen(
         )
     }
     val initialDiscoverFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(100)
+    InitialContentFocus(100) {
         runCatching { initialDiscoverFocus.requestFocus() }
     }
 
@@ -2029,9 +2089,8 @@ private fun TvShelfBrowseScreen(
     }
     val firstPosterFocus = remember { FocusRequester() }
     var initialFocused by remember(route.shelfId) { mutableStateOf(false) }
-    LaunchedEffect(items.isNotEmpty(), route.shelfId) {
+    InitialContentFocus(100, items.isNotEmpty(), route.shelfId) {
         if (items.isNotEmpty() && !initialFocused) {
-            delay(100)
             if (runCatching { firstPosterFocus.requestFocus() }.isSuccess) {
                 initialFocused = true
             }
@@ -2241,8 +2300,7 @@ private fun TvWatchHistoryScreen(
         } ?: ("" to "")
     }
     val firstFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(100)
+    InitialContentFocus(100) {
         runCatching { firstFocus.requestFocus() }
     }
 
@@ -3099,8 +3157,7 @@ private fun TvTitleDetailScreen(
 
     val primaryActionFocus = remember { FocusRequester() }
     val detailListState = rememberLazyListState()
-    LaunchedEffect(route, detail != null) {
-        delay(100)
+    InitialContentFocus(100, route, detail != null) {
         runCatching { primaryActionFocus.requestFocus() }
         delay(90)
         detailListState.scrollToItem(0)
@@ -3601,8 +3658,7 @@ private fun TvLibraryShowDetailScreen(
     val tile = catalog.tileByKey(tileKey)
     val primaryActionFocus = remember { FocusRequester() }
 
-    LaunchedEffect(tileKey, tile != null) {
-        delay(60)
+    InitialContentFocus(60, tileKey, tile != null) {
         runCatching { primaryActionFocus.requestFocus() }
     }
 
@@ -3806,8 +3862,7 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
     val tile = catalog.tileByKey(tileKey)
     val primaryActionFocus = remember { FocusRequester() }
 
-    LaunchedEffect(tileKey, tile != null) {
-        delay(60)
+    InitialContentFocus(60, tileKey, tile != null) {
         runCatching { primaryActionFocus.requestFocus() }
     }
 
@@ -3962,8 +4017,7 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
     val album = catalog.albumByKey(tileKey)
     val primaryActionFocus = remember { FocusRequester() }
 
-    LaunchedEffect(tileKey, album != null) {
-        delay(60)
+    InitialContentFocus(60, tileKey, album != null) {
         runCatching { primaryActionFocus.requestFocus() }
     }
 
@@ -4097,6 +4151,7 @@ private fun TvCinemaPosterCard(
                 scaleX = s
                 scaleY = s
             }
+            .videoReturnCard()
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -4205,6 +4260,7 @@ private fun TvWideResumeCard(
                 scaleX = s
                 scaleY = s
             }
+            .videoReturnCard()
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
@@ -4298,6 +4354,7 @@ private fun TvEpisodeBackdropCard(
                 scaleX = s
                 scaleY = s
             }
+            .videoReturnCard()
             .tvClickable(
                 onFocused = onFocused,
                 onFocusChange = { focused = it },

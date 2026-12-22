@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Looper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.job
 import org.json.JSONArray
 import org.json.JSONObject
@@ -234,13 +235,27 @@ class LanTvLibraryCastTest {
     }
 
     @Test
-    fun aLongQueueKeepsItsTrackAndFitsInOneRequest() {
-        val tracks = (0 until 400).map { LanTvTitle(title = "Song $it", watchLink = LINK, entryKey = "$it") }
-        val (items, index) = LanTvLoad.queueJson(tracks, 200)
-        assertEquals("200", items.getJSONObject(index).getString("entryKey"))
-        assertTrue("${items.length()} tracks", items.length() <= 100)
-        assertTrue("the next tracks come first", items.length() - index > 50)
-        assertTrue(items.toString().length < 60_000)
+    fun aLongQueueGoesWithItsTrackInOneRequest() = FakeTv(listOf("watchLink")).use { tv ->
+        val tracks = (0 until 400).map { i ->
+            val entry = film.copy(key = "song-$i", id = "track:$i", title = "Song $i")
+            TrackItem(entry = entry, title = "Song $i", artist = "Band", album = "Album", albumKey = "album", hue = 0, seed = 1L, trackNo = "$i")
+        }
+        @Suppress("UNCHECKED_CAST")
+        val music = privateField(model.music, "_state") as MutableStateFlow<MusicState>
+        music.value = MusicState(queue = tracks, order = tracks.indices.toList(), index = 200)
+        model.openCastSheetForMusic()
+        model.castToLanTv(tv.device("androidtv"))
+        pump { tv.loads.isNotEmpty() || model.chromecastError.value != null }
+
+        assertEquals(model.chromecastError.value, 1, tv.loads.size)
+        val load = tv.loads.single()
+        assertEquals("song-200", load.optString("entryKey"))
+        val queue = load.optJSONArray("queue") ?: JSONArray()
+        val index = load.optInt("queueIndex", -1)
+        assertEquals("song-200", queue.optJSONObject(index)?.optString("entryKey"))
+        assertTrue("${queue.length()} tracks", queue.length() <= 100)
+        assertTrue("the next tracks come first", queue.length() - index > 50)
+        assertTrue("the TV reads up to 64 KiB", load.toString().length < 60_000)
     }
 
     private fun pump(rounds: Int = 300, until: () -> Boolean) {

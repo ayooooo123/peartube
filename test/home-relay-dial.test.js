@@ -7,7 +7,8 @@
 //   6. with no Home relay URL set, nothing is read and nothing is dialed;
 //   7. only the URL decides that: the switch beside it says where saves go, and an empty URL closes the connection;
 //   8. what answers at the URL and is not the relay gets no token and is asked less and less often;
-//   9. a channel that the device follows syncs on this connection, also when it replaces the public one.
+//   9. an older relay costs at most 16 dials, and none after the URL is gone;
+//  10. a channel that the device follows syncs on this connection, also when it replaces the public one.
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -68,10 +69,11 @@ async function addFilm(node, meta = { id: ID, title: TITLE }) {
 
 // The relay's /v1/status. `status()` may return null, for a relay that takes the request and never answers.
 async function serveStatus(s, status) {
-  const seen = { count: 0, saves: 0 }
+  const seen = { count: 0, saves: 0, headers: [] }
   const server = createServer((req, res) => {
     if (req.url === '/v1/status') {
       seen.count++
+      seen.headers.push(req.headers)
       const body = status()
       if (body) res.end(JSON.stringify(body))
     } else if (req.url === '/v1/acquire') {
@@ -347,6 +349,77 @@ test('an empty URL closes the connection and ends the retries', { timeout: 60_00
   await sleep(2500)
   assert.equal(http.count, reads)
   assert.equal(node.status().lanPeers, 0)
+})
+
+// LAN discovery that notes each dial and answers it after `pause` ms, with the connection when `dials` is set.
+function spyLan({ dials = false, pause = 40 } = {}) {
+  const seen = []
+  const factory = (keyPair) => {
+    const own = lan(keyPair)
+    const dialOnce = own.dialOnce?.bind(own)
+    own.dialOnce = async (key, host, port, topics) => {
+      seen.push(key.toString('hex'))
+      const conn = dials ? await dialOnce(key, host, port, topics) : null
+      await sleep(pause)
+      return conn
+    }
+    return own
+  }
+  return { seen, factory }
+}
+
+// A device on a testnet where 20 keys announce the search topic, and an older relay's status, which names no key.
+async function deviceAmongAnnouncers(s) {
+  const testnet = await createTestnet(3)
+  s.defer(() => testnet.destroy())
+  for (let i = 0; i < 20; i++)
+    await testnet.nodes[0].announce(SEARCH_TOPIC, hypercoreCrypto.keyPair()).finished()
+  // One answer only: the second try waits for its status, so the dials seen are those of the first.
+  const status = { lan: { host: HOST, port: 4100 }, channel: '' }
+  const http = await serveStatus(s, () => (http.count === 1 ? status : null))
+  const { seen, factory } = spyLan()
+  const { external } = await openDevice(s, http.url, { bootstrap: testnet.bootstrap, lan: factory })
+  return { http, seen, external }
+}
+
+test('an older relay costs at most 16 dials', { timeout: 60_000 }, async (t) => {
+  const { http, seen } = await deviceAmongAnnouncers(scratch(t))
+  await until(() => http.count >= 2, 'the end of the first try')
+  assert.equal(new Set(seen).size, 16)
+  assert.equal(seen.length, 16)
+})
+
+test('an empty URL ends the dials to an older relay', { timeout: 60_000 }, async (t) => {
+  const { seen, external } = await deviceAmongAnnouncers(scratch(t))
+  await until(() => seen.length >= 2, 'the first dials')
+  await external.updateConfig({ homeRelay: { enabled: false, url: '' } })
+  const dialed = seen.length
+  await sleep(1000)
+  assert.equal(seen.length, dialed)
+})
+
+test('a dial that opens after the URL is gone is closed', { timeout: 60_000 }, async (t) => {
+  const s = scratch(t)
+  const relay = await openRelay(s)
+  const http = await serveStatus(s, () => statusOf(relay))
+  const { factory } = spyLan({ dials: true, pause: 500 })
+  const { node, external } = await openDevice(s, http.url, { lan: factory })
+  await until(() => node.status().lanPeers === 1, 'the open connection')
+  await external.updateConfig({ homeRelay: { enabled: false, url: '' } })
+  await until(() => node.status().lanPeers === 0, 'the connection to close', 5000)
+})
+
+test('a password in the URL is not sent', { timeout: 60_000 }, async (t) => {
+  const s = scratch(t)
+  const http = await serveStatus(s, () => ({ status: 'ok' }))
+  const url = http.url.replace('http://', 'http://alice:wonderland@')
+  const { external } = await openDevice(s, url)
+  await until(() => http.count >= 1, 'a request')
+  assert.deepEqual(
+    http.headers.filter((h) => /authorization|alice|wonderland/i.test(JSON.stringify(h))),
+    []
+  )
+  assert.equal(external.getConfig().homeRelay.url, url, 'the setting keeps it, for saves')
 })
 
 // Account Sync copies the URL to the user's other devices, and away from home another machine can have its address.

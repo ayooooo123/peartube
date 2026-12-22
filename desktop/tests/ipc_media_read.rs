@@ -130,20 +130,23 @@ fn a_failed_start_names_the_other_account() {
     std::fs::create_dir_all(&caches).expect("create Caches");
     std::fs::create_dir_all(node.parent().unwrap()).expect("create Application Support");
     std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
+
+    // A link in the new place is not used: main's path opens the account in Caches, and the link stays.
+    std::os::unix::fs::symlink("../no disk/node", &node).expect("link");
+    assert_eq!(launch(&home, None), format!("opened {channel}"));
+    assert!(node.is_symlink(), "the link is not moved");
+    std::fs::remove_file(&node).expect("remove the link");
     let before = files(&caches.join("node"));
 
     let states = [
         "no access",
-        "a link to a missing disk",
         "a damaged identity",
         "a damaged store",
         "a link to a missing identity.json",
         "a link to a missing vault.enc",
     ];
     for state in states {
-        if state == "a link to a missing disk" {
-            std::os::unix::fs::symlink("../no disk/node", &node).expect("link");
-        } else if let Some(file) = state.strip_prefix("a link to a missing ") {
+        if let Some(file) = state.strip_prefix("a link to a missing ") {
             std::fs::create_dir(&node).expect("create node/");
             std::os::unix::fs::symlink(format!("no disk/{file}"), node.join(file)).expect("link");
         } else if state == "a damaged store" {
@@ -173,6 +176,31 @@ fn a_failed_start_names_the_other_account() {
     }
     // What main opens in each of these states.
     assert_eq!(launch(&home, Some(&caches)), format!("opened {channel}"));
+
+    // No other account: the start still waits until the folder can be read.
+    std::fs::remove_dir_all(caches.join("node")).expect("remove the account");
+    std::fs::create_dir(&node).expect("create node/");
+    std::os::unix::fs::symlink("no disk/identity.json", node.join("identity.json")).expect("link");
+    assert_eq!(
+        launch(&home, None),
+        format!("PearTube can't open the account in {}. PearTube did not start.", node.display())
+    );
+    assert_eq!(files(&node).len(), 1, "nothing was written");
+    std::fs::remove_dir_all(&node).expect("remove");
+
+    // A new node/ that is a link into the old trackers/ is not used. Main's path opens Caches/node, and nothing is
+    // written through the link.
+    let tracker = caches.join("trackers/default");
+    std::fs::create_dir_all(tracker.join("corestore")).expect("create trackers");
+    std::fs::write(tracker.join("corestore/keep"), "keep").expect("write");
+    std::os::unix::fs::symlink("no disk/identity.json", tracker.join("identity.json")).expect("link");
+    let trackers_before = files(&tracker);
+    std::os::unix::fs::symlink("../Caches/trackers/default", &node).expect("link");
+    let said = launch(&home, None);
+    assert!(said.starts_with("opened "), "{said}");
+    assert!(files(&tracker) == trackers_before, "written through the link");
+    assert!(node.is_symlink(), "the link is not moved");
+    assert_eq!(launch(&home, Some(&caches)), said, "main opens the same folder");
 }
 
 fn entry(id: &str) -> Entry {

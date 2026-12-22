@@ -1174,11 +1174,15 @@ impl Worker {
     }
 
     /// A start in the account folder. If the engine cannot open that (its error then names the folder) and there is
-    /// another account, the error says where both are.
+    /// another account, the error says where both are. If nobody can tell whether there is an account, the engine
+    /// does not start: it takes a link to a missing identity.json or vault.enc for no account, and writes a new one.
     async fn start_engine(&self, params: Value) -> Result<Status, String> {
-        // The engine takes a link to a missing identity.json or vault.enc for no account, and would write a new one.
-        if engine_account() == AccountStorage::Unreadable && let Some(note) = other_account_note() {
-            return Err(note.to_string());
+        if engine_account() == AccountStorage::Unreadable {
+            let note = other_account_note().map_or_else(
+                || format!("PearTube can't open the account in {}. PearTube did not start.", node_storage_dir().display()),
+                str::to_string,
+            );
+            return Err(note);
         }
         self.call_as("start", params).await.map_err(|err| {
             let about_folder = err.contains(&*node_storage_dir().to_string_lossy());

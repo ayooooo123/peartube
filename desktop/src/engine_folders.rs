@@ -42,9 +42,13 @@ impl Kind {
     }
 
     /// The new place wins with an account, and also if nobody can tell whether it has one: then nothing opens, which is
-    /// better than an older account without a word. The user reads `Folders::other_account_note`.
+    /// better than an older account without a word. The user reads `Folders::other_account_note`. A link is not a
+    /// plain folder: it may point into Caches, so the old place is used, as on `main`.
     fn choose(&self, old_root: &Path, new_root: &Path) -> PathBuf {
         let new = new_root.join(self.name);
+        if new.is_symlink() {
+            return old_root.join(self.name);
+        }
         let stays = storage_with(&new, self.files) == AccountStorage::Absent && !self.left_in(old_root).is_empty();
         if stays { old_root.join(self.name) } else { new }
     }
@@ -90,15 +94,19 @@ impl Folders {
     }
 }
 
-/// Whether both paths lead to one folder: someone may have linked the new place to the old one.
-fn is_same(a: &Path, b: &Path) -> bool {
-    a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+/// Whether both paths lead to one folder, or `node` leads into `dir`: someone may have linked the new place to the
+/// old one, or into the old `trackers/`.
+fn resolves_into(node: &Path, dir: &Path) -> bool {
+    let (Ok(node), Ok(dir)) = (node.canonicalize(), dir.canonicalize()) else { return false };
+    node == dir || node.starts_with(dir)
 }
 
 pub fn choose(old_root: &Path, new_root: &Path) -> Folders {
     let (node, old) = (NODE.choose(old_root, new_root), old_root.join("node"));
-    let passed_over = !is_same(&node, &old) && account(&old) == AccountStorage::Present;
-    let other_account = passed_over.then(|| if is_free(&old) { old_root.join("trackers") } else { old });
+    let passed_over = account(&old) == AccountStorage::Present;
+    let other_account = passed_over
+        .then(|| if is_free(&old) { old_root.join("trackers") } else { old.clone() })
+        .filter(|other| !resolves_into(&node, other));
     Folders { node, cast: CAST.choose(old_root, new_root), other_account }
 }
 
@@ -132,7 +140,7 @@ pub fn prepare(
         let moved = kind.move_plain(old_root, new_root, &rename);
         let used = kind.choose(old_root, new_root);
         let mut left = kind.left_in(old_root);
-        left.retain(|dir| !is_same(dir, &used));
+        left.retain(|dir| !resolves_into(&used, dir));
         let note = match moved {
             Err(why) if used.starts_with(old_root) => format!(", which did not move to Application Support: {why}"),
             _ if !left.is_empty() => format!(", left as it is: {left:?}"),
@@ -423,9 +431,12 @@ mod tests {
                 roots
             });
             let name = format!("Caches: {old_node}, {old_trackers}; Support: {new_node}, {new_trackers}; {names}");
-            let refused = ["unreadable", "damaged", "link to a missing disk"].contains(&new_node);
-            let new_place = ["vault", "account"].contains(&new_node) || (none(old_node) && none(old_trackers));
-            let moves = ["vault", "account"].contains(&old_node) && none(new_node);
+            // A link in the new place is never used: it may point into Caches.
+            let new_is_link = new_node.starts_with("link");
+            let refused = !new_is_link && ["unreadable", "damaged"].contains(&new_node);
+            let new_place =
+                !new_is_link && (["vault", "account"].contains(&new_node) || (none(old_node) && none(old_trackers)));
+            let moves = !new_is_link && ["vault", "account"].contains(&old_node) && none(new_node);
             let accounts = moved.accounts();
             moved.launch();
             let node = moved.choose().node;
@@ -532,10 +543,28 @@ mod tests {
         std::fs::create_dir(roots.support()).unwrap();
         symlink("../Caches/node", roots.support().join("node")).unwrap();
         let log = roots.launch();
-        assert_eq!(log[0], format!("PearTube: using {}", roots.support().join("node").display()));
-        assert_eq!(roots.choose().node, roots.support().join("node"));
+        let old = roots.old().join("node");
+        assert!(log[0].starts_with(&format!("PearTube: using {}", old.display())), "{log:?}");
+        assert_eq!(roots.choose().node, old);
         assert_eq!(roots.choose().other_account_note(), None);
         assert_eq!(roots.files("Caches"), [NODE]);
+        assert!(roots.support().join("node").is_symlink(), "the link is not moved");
+    }
+
+    #[test]
+    fn a_link_into_the_old_trackers_is_left_to_main() {
+        const KEEP: &str = "trackers/default/corestore/keep";
+        let roots = Roots::new(&[KEEP], &[]);
+        symlink("no disk/identity.json", &roots.old().join("trackers/default/identity.json")).unwrap();
+        std::fs::create_dir_all(roots.support()).unwrap();
+        symlink("../Caches/trackers/default", roots.support().join("node")).unwrap();
+        let before = roots.files("Caches/trackers/default");
+        let log = roots.launch();
+        assert!(log[0].starts_with(&format!("PearTube: using {}", roots.old().join("node").display())), "{log:?}");
+        assert_eq!(roots.choose().node, roots.old().join("node"));
+        assert_eq!(roots.choose().other_account_note(), None);
+        assert_eq!(roots.files("Caches/trackers/default"), before);
+        assert!(roots.support().join("node").is_symlink(), "the link is not moved");
     }
 
     #[test]

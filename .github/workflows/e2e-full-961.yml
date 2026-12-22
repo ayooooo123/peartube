@@ -1,0 +1,49 @@
+# One-off run for ayooooo123/peartube#961 (the combined peartube-media pin): the whole of test/ui.e2e.js (the
+# ui-browser job of CI runs only its 'one library' test) and test/web-player.e2e.js (no workflow runs it). It runs
+# once on the #961 head and once on main as the baseline. This branch is not for merging.
+name: e2e full (one-off for 961)
+on:
+  push:
+    branches: [ci/ui-e2e-full-961]
+permissions:
+  contents: read
+jobs:
+  e2e:
+    name: e2e (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: pr961-head
+            ref: a3cef9dad6bedf3a5c38499492b1c823791d6c78
+          - name: main
+            ref: b69ceeec4297a341ca96da6de77a1b55fbb02835
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - id: chrome
+        uses: browser-actions/setup-chrome@v1
+      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: test/ui.e2e.js (both tests)
+        run: node --test test/ui.e2e.js
+        env:
+          PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+      - name: test/web-player.e2e.js
+        if: ${{ !cancelled() }}
+        run: node --test test/web-player.e2e.js
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: e2e-${{ matrix.name }}
+          path: desktop/target/e2e
+          if-no-files-found: ignore
+          retention-days: 7

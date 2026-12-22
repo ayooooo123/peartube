@@ -105,6 +105,7 @@ fun TvsDialog(model: AppModel) {
     val lanTvDevices by model.lanTvDevices.collectAsState()
     val lanTvSession by model.lanTvSession.collectAsState()
     val lanTvPreviews by model.lanTvPreviews.collectAsState()
+    val lanTvOrigin by model.lanTvOrigin.collectAsState()
     var scanner by remember { mutableStateOf(false) }
     var pairCode by remember { mutableStateOf("") }
     // A receiver whose Forget pill was tapped once; the second tap forgets it. Inline, so no dialog covers the list.
@@ -238,18 +239,23 @@ fun TvsDialog(model: AppModel) {
                 // Connected PearTube TV Remote Console (unified with active P2P cast session when on the same TV)
                 lanTvSession?.let { tvSession ->
                     val linkedCastMode = linkedCastBadge(session, lanMatchesCast, reconnecting)
+                    val ownLanCast = !lanMatchesCast && lanTvOrigin?.playsIn(tvSession) == true
                     item(key = "cast-active-tv-remote") {
                         TvRemoteConsoleCard(
                             session = tvSession,
                             modeBadge = linkedCastMode,
-                            showCastHandoffActions = lanMatchesCast,
+                            showCastHandoffActions = lanMatchesCast || ownLanCast,
                             onPlayOnPhone = {
-                                model.disconnectLanTv()
-                                model.switchCastToPhone()
+                                if (ownLanCast) {
+                                    model.returnLanTvToPhone()
+                                } else {
+                                    model.disconnectLanTv()
+                                    model.switchCastToPhone()
+                                }
                             },
                             onLeavePlaying = {
                                 model.disconnectLanTv()
-                                model.detachCasting()
+                                if (lanMatchesCast) model.detachCasting()
                             },
                             onCommand = { action, posMs, deltaMs, value, query, stream ->
                                 if (action == "stop" && lanMatchesCast) {

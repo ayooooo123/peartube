@@ -77,6 +77,11 @@ data class LanTvCastSession(
     val audioTrack: Int = -2,
     val subtitleTrack: Int = -2,
     val capabilities: Set<String> = emptySet(),
+    val entryKey: String = "",
+    /** The last load a phone sent this TV: `opening`, `loaded`, `failed` or `ended`. Empty on an older TV app. */
+    val loadId: String = "",
+    val loadState: String = "",
+    val loadError: String = "",
 ) {
     val active: Boolean
         get() = status != "idle" && status != "ended" && (playing || buffering || title.isNotBlank())
@@ -365,29 +370,20 @@ object LanTvCastClient {
         }
     }
 
+    /** Sends [title]; [queue] holds the tracks around it, with [title] at [queueIndex]. */
     suspend fun load(
         device: LanTvCastDevice,
-        streamUrl: String,
-        title: String,
-        artist: String = "",
-        album: String = "",
-        artUrl: String = "",
-        entryKey: String = "",
-        entryId: String = "",
-        mediaKind: String = "music",
-        startPositionMs: Long = 0L,
+        title: LanTvTitle,
+        loadId: String,
+        queue: List<LanTvTitle> = emptyList(),
+        queueIndex: Int = 0,
     ): Result<LanTvCastSession> = withContext(Dispatchers.IO) {
-        val reachableUrl = exposeLoopbackUrlForLan(streamUrl)
-        val body = JSONObject()
-            .put("streamUrl", reachableUrl)
-            .put("title", title)
-            .put("artist", artist)
-            .put("album", album)
-            .put("artUrl", artUrl)
-            .put("entryKey", entryKey)
-            .put("entryId", entryId)
-            .put("mediaKind", mediaKind)
-            .put("startPositionMs", startPositionMs.coerceAtLeast(0L))
+        val streamUrl = if (title.streamUrl.isEmpty()) "" else exposeLoopbackUrlForLan(title.streamUrl)
+        val body = title.copy(streamUrl = streamUrl).json().put("loadId", loadId)
+        if (queue.size > 1) {
+            val (items, index) = LanTvLoad.queueJson(queue, queueIndex)
+            body.put("queue", items).put("queueIndex", index)
+        }
         postJson(device, "/cast/load", body).map { parseSession(device, it.optJSONObject("state")) }
     }
 
@@ -636,6 +632,10 @@ object LanTvCastClient {
             audioTrack = st.optInt("audio", -2),
             subtitleTrack = st.optInt("subtitleTrack", -2),
             capabilities = capsSet,
+            entryKey = entry?.optString("key").orEmpty(),
+            loadId = st.optString("loadId"),
+            loadState = st.optString("loadState"),
+            loadError = st.optString("loadError"),
         )
     }
 }

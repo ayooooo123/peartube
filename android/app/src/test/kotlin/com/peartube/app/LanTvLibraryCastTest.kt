@@ -233,6 +233,16 @@ class LanTvLibraryCastTest {
         assertEquals(1_800_000L, model.watchHistory.value[film.key]?.positionMs)
     }
 
+    @Test
+    fun aLongQueueKeepsItsTrackAndFitsInOneRequest() {
+        val tracks = (0 until 400).map { LanTvTitle(title = "Song $it", watchLink = LINK, entryKey = "$it") }
+        val (items, index) = LanTvLoad.queueJson(tracks, 200)
+        assertEquals("200", items.getJSONObject(index).getString("entryKey"))
+        assertTrue("${items.length()} tracks", items.length() <= 100)
+        assertTrue("the next tracks come first", items.length() - index > 50)
+        assertTrue(items.toString().length < 60_000)
+    }
+
     private fun pump(rounds: Int = 300, until: () -> Boolean) {
         repeat(rounds) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))

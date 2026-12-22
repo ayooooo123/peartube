@@ -1059,6 +1059,7 @@ private fun TvAppRoot(
                 model.recoverFromPlaybackError(play, errMsg, play.startPositionMs)
             } else {
                 openError = errMsg
+                model.lanLoadFailed(play.castCommandSeq, errMsg)
                 // The cast ends here: tell the receiver, so it stops reading for this load.
                 val loadSeq = play.castCommandSeq
                 scope.launch {

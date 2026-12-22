@@ -62,6 +62,11 @@ struct LanTvCastSession: Equatable {
     var audioTrack: Int = -2
     var subtitleTrack: Int = -2
     var capabilities: [String] = []
+    var entryKey: String = ""
+    /// The last load a phone sent this TV: `opening`, `loaded`, `failed` or `ended`. Empty on an older TV app.
+    var loadId: String = ""
+    var loadState: String = ""
+    var loadError: String = ""
 
     var isActive: Bool {
         status != "idle" && status != "ended" && (playing || buffering || !title.isEmpty)
@@ -71,6 +76,133 @@ struct LanTvCastSession: Equatable {
 
     var supportsVolume: Bool {
         capabilities.contains("volume") || device.isAndroidTv
+    }
+}
+
+/// One title as a TV on this network gets it: an address that the TV can open, or a link for the TV's own node.
+struct LanTvTitle: Equatable {
+    var title: String
+    var streamUrl = ""
+    var watchLink = ""
+    var artist = ""
+    var album = ""
+    var artUrl = ""
+    var entryKey = ""
+    var entryId = ""
+    var mediaKind = "video"
+    var startPositionMs: Double = 0
+
+    var json: [String: Any] {
+        [
+            "streamUrl": streamUrl, "watchLink": watchLink, "title": title, "artist": artist, "album": album,
+            "artUrl": artUrl, "entryKey": entryKey, "entryId": entryId, "mediaKind": mediaKind,
+            "startPositionMs": Int64(max(0, startPositionMs))
+        ]
+    }
+}
+
+/// A cast that this phone started on a TV on its network, so Stop and "Play on phone" can go back to it.
+struct LanTvOrigin {
+    let deviceId: String
+    let loadId: String
+    let entry: MediaEntry
+    let isAudio: Bool
+
+    /// Whether `session` still plays this cast, and not something started since.
+    func plays(in session: LanTvCastSession?) -> Bool {
+        guard let session else { return false }
+        return session.device.id == deviceId && session.loadId == loadId && session.loadState == "loaded"
+    }
+}
+
+/// Rules for a load to a TV that is on this network and not paired. The same as LanTvLoad.kt on Android.
+enum LanTvLoad {
+    static let watchLinkCapability = "watchLink"
+    private static let maxQueue = 100
+    // The TV reads a request of up to 64 KiB, headers included.
+    private static let maxQueueBytes = 40_000
+
+    /// An address that a TV can open: not one inside this phone.
+    static func isReachable(_ url: String) -> Bool {
+        guard let parsed = URL(string: url), let host = parsed.host?.lowercased(),
+              ["http", "https"].contains(parsed.scheme?.lowercased() ?? "") else { return false }
+        return !["peartube.ipc", "localhost", "127.0.0.1", "::1"].contains(host)
+    }
+
+    static func watchLink(_ entry: MediaEntry) -> String {
+        let link = entry.magnetURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return link.hasPrefix("peartube://watch/") ? link : ""
+    }
+
+    /// A private title stays out of the plain HTTP that a load travels over; pairing sends it encrypted.
+    static func isPrivate(_ entry: MediaEntry) -> Bool { entry.isPrivate || entry.locked }
+
+    /// Why `tv` cannot play `title`, in words for the user, or nil when the load can go out.
+    static func problem(_ tv: LanTvCastSession, _ title: LanTvTitle, isPrivate: Bool) -> String? {
+        let name = tv.device.name
+        let pairs = tv.device.isAndroidTv
+        if isPrivate {
+            return pairs ? "This title is private. Pair \(name) to play it there."
+                : "This title is private, so it can’t play on \(name)."
+        }
+        if !title.streamUrl.isEmpty { return nil }
+        if title.watchLink.isEmpty { return "\(name) can’t open this stream. It plays only on this phone." }
+        if tv.capabilities.contains(watchLinkCapability) { return nil }
+        return pairs
+            ? "The PearTube app on \(name) is too old to open library titles from this list. Pair the TV to play this now, or update its app."
+            : "\(name) can’t play titles from your library. An Apple TV opens only direct streams from a phone."
+    }
+
+    /// `tracks` around `index` that fit in one request, with the new place of the track at `index`.
+    static func queue(_ tracks: [LanTvTitle], around index: Int) -> (items: [[String: Any]], index: Int) {
+        func bytes(_ i: Int) -> Int { (try? JSONSerialization.data(withJSONObject: tracks[i].json).count) ?? maxQueueBytes }
+        var first = index
+        var last = index
+        var size = bytes(index)
+        func take(_ i: Int) -> Bool {
+            guard tracks.indices.contains(i), last - first + 2 <= maxQueue, size + bytes(i) <= maxQueueBytes else { return false }
+            size += bytes(i)
+            return true
+        }
+        // The next tracks matter most; what room is left goes to the ones before.
+        while take(last + 1) { last += 1 }
+        while take(first - 1) { first -= 1 }
+        return (tracks[first...last].map(\.json), index - first)
+    }
+}
+
+/// Decides from the TV's state reads whether a load really plays. "Playing" alone is not enough: a TV says it as soon
+/// as its player opens, so the position must also move.
+struct LanTvStartWatch {
+    enum Outcome: Equatable {
+        case waiting
+        case playing
+        case failed(String)
+    }
+
+    let loadId: String
+    private var firstPosition: Double?
+
+    init(loadId: String) { self.loadId = loadId }
+
+    mutating func read(_ st: LanTvCastSession) -> Outcome {
+        // A TV with an older app names no load; its state is then about whatever it plays.
+        if !st.loadId.isEmpty {
+            if st.loadId != loadId { return .failed("Something else started on the TV") }
+            switch st.loadState {
+            case "failed": return .failed(st.loadError)
+            case "ended": return .failed("It stopped before it played")
+            case "opening": return .waiting
+            default: break
+            }
+        }
+        if st.status == "error" || st.error != nil { return .failed(st.error ?? "") }
+        guard st.playing, !st.buffering else { return .waiting }
+        guard let first = firstPosition else {
+            firstPosition = st.positionMs
+            return .waiting
+        }
+        return st.positionMs == first ? .waiting : .playing
     }
 }
 
@@ -201,44 +333,55 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
         self.session = nil
     }
 
-    func probeDevice(_ device: LanTvCastDevice) async {
-        guard let url = URL(string: "http://\(device.host):\(device.port)/cast/state") else { return }
+    /// What the TV says now, or nil when it does not answer.
+    func readState(_ device: LanTvCastDevice) async -> LanTvCastSession? {
+        guard let url = URL(string: "http://\(device.host):\(device.port)/cast/state") else { return nil }
         guard let (data, response) = try? await urlSession.data(from: url),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        let parsed = parseSession(device: device, state: json["state"] as? [String: Any])
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return parseSession(device: device, state: json["state"] as? [String: Any])
+    }
+
+    func probeDevice(_ device: LanTvCastDevice) async {
+        guard let parsed = await readState(device) else { return }
         self.previews[device.id] = parsed
         if self.session?.device.id == device.id {
             self.session = parsed
         }
     }
 
+    /// Sends `title`; `queue` holds the tracks around it, with `title` at `queueIndex`.
     func load(
         device: LanTvCastDevice,
-        streamUrl: String,
-        title: String,
-        artist: String = "",
-        album: String = "",
-        artUrl: String = "",
-        entryKey: String = "",
-        entryId: String = "",
-        mediaKind: String = "music",
-        startPositionMs: Double = 0
+        title: LanTvTitle,
+        loadId: String,
+        queue: [LanTvTitle] = [],
+        queueIndex: Int = 0
     ) async throws {
-        let body: [String: Any] = [
-            "streamUrl": streamUrl,
-            "title": title,
-            "artist": artist,
-            "album": album,
-            "artUrl": artUrl,
-            "entryKey": entryKey,
-            "entryId": entryId,
-            "mediaKind": mediaKind,
-            "startPositionMs": Int64(max(0, startPositionMs))
-        ]
-        let json = try await post(device: device, path: "/cast/load", body: body)
-        self.session = parseSession(device: device, state: json["state"] as? [String: Any])
+        var body = title.json
+        body["loadId"] = loadId
+        if queue.count > 1 {
+            let (items, index) = LanTvLoad.queue(queue, around: queueIndex)
+            body["queue"] = items
+            body["queueIndex"] = index
+        }
+        _ = try await post(device: device, path: "/cast/load", body: body)
+    }
+
+    /// The load of this phone plays on that TV: the remote now controls it.
+    func show(_ playing: LanTvCastSession) {
+        previews[playing.device.id] = playing
+        session = playing
+    }
+
+    /// Ends a load that this phone gave up on, on a TV that the remote may not be connected to.
+    func stop(_ device: LanTvCastDevice) async {
+        do {
+            _ = try await post(device: device, path: "/cast/command", body: ["action": "stop"])
+        } catch {
+            print("LAN TV stop failed: \(error.localizedDescription)")
+        }
     }
 
     func command(
@@ -279,7 +422,7 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
 
     private func post(device: LanTvCastDevice, path: String, body: [String: Any]) async throws -> [String: Any] {
         guard let url = URL(string: "http://\(device.host):\(device.port)\(path)") else {
-            throw NSError(domain: "LanTvCastClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid Apple TV address."])
+            throw NSError(domain: "LanTvCastClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(device.name) has no valid address."])
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -287,7 +430,7 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await urlSession.data(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw NSError(domain: "LanTvCastClient", code: 2, userInfo: [NSLocalizedDescriptionKey: "Apple TV did not accept the cast request."])
+            throw NSError(domain: "LanTvCastClient", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(device.name) did not accept the request."])
         }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -336,7 +479,11 @@ final class LanTvCastClient: NSObject, ObservableObject, NetServiceBrowserDelega
             tracks: tracks,
             audioTrack: (st["audio"] as? NSNumber)?.intValue ?? -2,
             subtitleTrack: (st["subtitleTrack"] as? NSNumber)?.intValue ?? -2,
-            capabilities: caps
+            capabilities: caps,
+            entryKey: (entry?["key"] as? String) ?? "",
+            loadId: (st["loadId"] as? String) ?? "",
+            loadState: (st["loadState"] as? String) ?? "",
+            loadError: (st["loadError"] as? String) ?? ""
         )
     }
 }

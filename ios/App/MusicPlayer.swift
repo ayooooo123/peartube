@@ -452,6 +452,13 @@ final class MusicController: ObservableObject {
         openAndPlay(track, at: 0)
     }
 
+    /// Moves to a track of the queue and `ms` in it without playing: the next play starts there.
+    func place(atOrderIndex orderIndex: Int, ms: Double) {
+        guard let track = engine.jump(toOrderIndex: orderIndex) else { return }
+        parkWithoutStarting(track)
+        seek(ms)
+    }
+
     func togglePlayPause() {
         guard let current = engine.currentTrack else { return }
         if engine.finished {

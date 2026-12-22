@@ -27,6 +27,28 @@ data class TvRemoteLoadRequest(
     val entryId: String = "",
     val mediaKind: String = "",
     val startPositionMs: Long = 0L,
+    /** A `peartube://watch/` link, which this TV opens on its own node. Empty for a load that plays [streamUrl]. */
+    val watchLink: String = "",
+    /** The phone's name for this load. /cast/state repeats it, so the phone knows which load the state is about. */
+    val loadId: String = "",
+    /** The tracks around this one, with this one at [queueIndex]. Empty for a single title. */
+    val queue: List<TvRemoteLoadRequest> = emptyList(),
+    val queueIndex: Int = 0,
+) {
+    /** The track [delta] places from this one, as a load of its own, or null at the end of the queue. */
+    fun neighbour(delta: Int): TvRemoteLoadRequest? = queue.getOrNull(queueIndex + delta)
+        ?.copy(loadId = loadId, queue = queue, queueIndex = queueIndex + delta, startPositionMs = 0L)
+}
+
+/** How far a load from a phone on this network is. `Handed`: a player of this TV took it. */
+enum class TvLanPhase { Opening, Handed, Ended, Failed }
+
+/** The last load that a phone on this network sent; [seq] is the cast load the players hold for it. */
+data class TvLanLoad(
+    val request: TvRemoteLoadRequest,
+    val seq: Long,
+    val phase: TvLanPhase = TvLanPhase.Opening,
+    val error: String = "",
 )
 
 data class TvRemoteCommand(
@@ -54,6 +76,7 @@ data class TvRemoteVideoSnapshot(
     val audioTrack: Int? = null,
     val subtitleTrack: Int? = null,
     val error: String? = null,
+    val castSeq: Long? = null,
 )
 
 interface TvRemoteVideoController {
@@ -102,10 +125,36 @@ object TvRemoteHttpCodec {
         return 0
     }
 
+    // Exactly one file of one channel. Every other PearTube link (follow a channel, an access pass, pairing) is
+    // refused: a load comes from any device on this network, and must change nothing here that stays.
+    private val WATCH_LINK = Regex("""peartube://watch/([0-9a-f]{64}):\d{1,15}:\d{1,15}:\d{1,15}:\d{1,15}(\?[^\s#]*)?""")
+    private const val MAX_WATCH_LINK = 4_096
+    private const val MAX_QUEUE = 100
+
+    /** The blob core that a watch link reads, or null when [link] is not a watch link. */
+    fun watchLinkBlobs(link: String): String? =
+        link.takeIf { it.length <= MAX_WATCH_LINK }?.let(WATCH_LINK::matchEntire)?.groupValues?.get(1)
+
+    // An address inside the phone's own app, which older phone apps send for a library title.
+    private fun isPhoneInternal(url: String): Boolean =
+        runCatching { java.net.URI(url).host }.getOrNull().equals("peartube.ipc", ignoreCase = true)
+
+    /** Null when [body] names nothing that this TV can open: no usable stream URL and no watch link. */
     fun decodeLoad(body: String): TvRemoteLoadRequest? {
         val obj = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        val streamUrl = obj.optString("streamUrl").trim()
-        if (streamUrl.isEmpty()) return null
+        val load = decodeTitle(obj) ?: return null
+        val items = obj.optJSONArray("queue") ?: return load
+        if (items.length() > MAX_QUEUE) return null
+        val queue = (0 until items.length()).map { i -> items.optJSONObject(i)?.let(::decodeTitle) ?: return null }
+        val index = obj.optInt("queueIndex", 0)
+        return if (index in queue.indices) load.copy(queue = queue, queueIndex = index) else load
+    }
+
+    private fun decodeTitle(obj: JSONObject): TvRemoteLoadRequest? {
+        val watchLink = obj.optString("watchLink").trim()
+        if (watchLink.isNotEmpty() && watchLinkBlobs(watchLink) == null) return null
+        val streamUrl = obj.optString("streamUrl").trim().takeUnless(::isPhoneInternal).orEmpty()
+        if (streamUrl.isEmpty() && watchLink.isEmpty()) return null
         val entry = obj.optJSONObject("entry")
         return TvRemoteLoadRequest(
             streamUrl = streamUrl,
@@ -117,7 +166,30 @@ object TvRemoteHttpCodec {
             entryId = obj.optString("entryId").ifBlank { entry?.optString("id").orEmpty() },
             mediaKind = obj.optString("mediaKind").ifBlank { entry?.optString("mediaKind").orEmpty() },
             startPositionMs = obj.optLong("startPositionMs", 0L).coerceAtLeast(0L),
+            watchLink = watchLink,
+            loadId = obj.optString("loadId").trim().take(64),
         )
+    }
+
+    /**
+     * Adds to [state] how far the phone's load [load] is: `opening`, `loaded` (the player state in [state] is about
+     * it), `failed` with `loadError`, or `ended`. [playing] is the cast load that [state] shows, and [held] is true
+     * while a player has the load but shows nothing of it yet.
+     */
+    fun putLanLoad(state: JSONObject, load: TvLanLoad, playing: Long?, held: Boolean): JSONObject {
+        val loadState = when (load.phase) {
+            TvLanPhase.Opening -> "opening"
+            TvLanPhase.Failed -> "failed"
+            TvLanPhase.Ended -> "ended"
+            TvLanPhase.Handed -> if (playing == load.seq) "loaded" else if (held) "opening" else "ended"
+        }
+        if (loadState == "loaded") {
+            // The phone's own key for the title, so it finds the track that a queue has reached.
+            state.optJSONObject("entry")?.put("key", load.request.entryKey)
+            state.put("hasNextTrack", load.request.neighbour(1) != null)
+                .put("hasPrevTrack", load.request.neighbour(-1) != null)
+        }
+        return state.put("loadId", load.request.loadId).put("loadState", loadState).put("loadError", load.error)
     }
 
     fun decodeCommand(body: String): TvRemoteCommand? {
@@ -191,6 +263,7 @@ object TvRemoteHttpCodec {
             put("search")
             put("media")
             put("tracks")
+            put("watchLink")
         }
 
         if (video != null) {
@@ -526,7 +599,7 @@ class TvRemoteServer(
             req.method == "POST" && req.path == "/cast/load" -> {
                 val load = TvRemoteHttpCodec.decodeLoad(req.body)
                 if (load == null) {
-                    TvRemoteHttpCodec.jsonHttpResponse(400, JSONObject().put("error", "streamUrl is required"))
+                    TvRemoteHttpCodec.jsonHttpResponse(400, JSONObject().put("error", "This TV can't open that address"))
                 } else {
                     runCatching { onLoad(load) }
                     val stateObj = runCatching { stateProvider() }.getOrElse { JSONObject().put("status", "loading") }

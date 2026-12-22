@@ -233,6 +233,11 @@ final class AppModel: ObservableObject {
     @Published var history: [String: WatchProgress] = [:]
     @Published var cast: [String: Any] = [:]
     let lanTvCast = LanTvCastClient()
+    /// The TV that opens a title for this phone now; the player here stays until that TV plays.
+    @Published private(set) var lanTvStarting: LanTvCastDevice?
+    @Published private(set) var lanTvOrigin: LanTvOrigin?
+    /// How long a TV may take to find a title on its own node and show it.
+    var lanTvStartTimeout: TimeInterval = 45
     @Published var castDismissCounter: Int = 0
     @Published var selectedReceiver: String?
     @Published var pendingCast: MediaEntry?
@@ -5622,40 +5627,155 @@ final class AppModel: ObservableObject {
         let target: MediaEntry? = pendingCast
             ?? player.entry
             ?? (music.currentTrack.map { musicCastEntry(for: $0) })
-        guard let target else { return }
+        guard let target, lanTvStarting == nil else { return }
         let isAudio = Self.isAudioCastEntry(target)
-        let rawStream = target.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawStream.isEmpty else {
-            self.error = "No direct stream URL is available to cast to \(device.name)."
+        let posMs = pendingCast != nil ? pendingCastPosition : (isAudio ? music.positionMs : player.state.positionMs)
+        lanTvStarting = device
+        defer { lanTvStarting = nil }
+        if let problem = await startOnLanTv(device, target, isAudio: isAudio, position: posMs) { self.error = problem }
+    }
+
+    /// Sends `target` to `device` and waits until it really plays there; only then does the player on this phone
+    /// close. Returns what went wrong, in words for the user, or nil.
+    private func startOnLanTv(_ device: LanTvCastDevice, _ target: MediaEntry, isAudio: Bool, position: Double) async -> String? {
+        // Read now, not from the last poll: the TV app may have been updated or replaced since.
+        guard let before = await lanTvCast.readState(device) else { return "Can’t reach \(device.name)." }
+        let title = lanTvTitle(target, isAudio: isAudio, position: position)
+        if let problem = LanTvLoad.problem(before, title, isPrivate: LanTvLoad.isPrivate(target)) { return problem }
+        if !title.watchLink.isEmpty, target.local || target.cachedBytes > 0, let worker {
+            // This phone holds the title: with its file open here, the TV can fetch it from this phone.
+            Task {
+                do { _ = try await worker.request("warm", ["key": target.key]) } catch {
+                    print("Cast could not open the title here: \(error.localizedDescription)")
+                }
+            }
+        }
+        let (queue, queueIndex) = lanTvQueue(around: title, isAudio: isAudio)
+        let loadId = UUID().uuidString
+        do {
+            try await lanTvCast.load(device: device, title: title, loadId: loadId, queue: queue, queueIndex: queueIndex)
+        } catch { return error.localizedDescription }
+        var watch = LanTvStartWatch(loadId: loadId)
+        let deadline = Date().addingTimeInterval(lanTvStartTimeout)
+        while Date() < deadline {
+            // A cancelled wait returns at once, so it must end here too.
+            do { try await Task.sleep(nanoseconds: 700_000_000) } catch { break }
+            guard let state = await lanTvCast.readState(device) else { continue }
+            switch watch.read(state) {
+            case .waiting: continue
+            case .failed(let reason):
+                let detail = reason.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                return "\(device.name) can’t play this." + (detail.isEmpty ? "" : " \(detail).")
+            case .playing:
+                lanTvPlays(LanTvOrigin(deviceId: device.id, loadId: loadId, entry: target, isAudio: isAudio), state)
+                return nil
+            }
+        }
+        // Still open there: it must not start later, with nobody waiting for it.
+        await lanTvCast.stop(device)
+        return "\(device.name) did not start playing in time."
+    }
+
+    private func lanTvPlays(_ origin: LanTvOrigin, _ state: LanTvCastSession) {
+        // This phone may have played on while the TV opened the title; the TV takes over from where it is now.
+        var here: Double?
+        if origin.isAudio {
+            if music.isPlaying, music.currentTrack?.entry.key == origin.entry.key { here = music.positionMs }
+            music.pause()
+        } else if player.entry != nil {
+            if player.entry?.key == origin.entry.key { here = player.state.positionMs }
+            recordProgress(force: true)
+            player.close(deactivateAudioSession: !music.isPlaying)
+        }
+        lanTvCast.show(state)
+        lanTvOrigin = origin
+        pendingCast = nil
+        showCast = false
+        castDismissCounter += 1
+        notice = "Playing on \(state.device.name)"
+        if let here, here - state.positionMs > 3_000 {
+            Task { await controlLanTv("seek", positionMs: here) }
+        }
+    }
+
+    private func lanTvTitle(_ target: MediaEntry, isAudio: Bool, position: Double) -> LanTvTitle {
+        let link = LanTvLoad.watchLink(target)
+        let stream = target.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let track = music.currentTrack.flatMap { $0.entry.key == target.key ? $0 : nil }
+        return LanTvTitle(
+            title: target.music?.title ?? target.title,
+            streamUrl: link.isEmpty && LanTvLoad.isReachable(stream) ? stream : "",
+            watchLink: link,
+            artist: target.music?.artist ?? "",
+            album: track?.albumTitle ?? "",
+            artUrl: track?.artURL ?? "",
+            entryKey: target.key,
+            entryId: isAudio ? Self.musicCastId(rawId: target.mediaID, key: target.key) : target.mediaID,
+            mediaKind: isAudio ? "music" : "video",
+            startPositionMs: position
+        )
+    }
+
+    /// The library tracks of this phone's queue around the track that `title` is, and its place among them. Tracks
+    /// from the internet stay out: this phone finds their address at play time, and it is not there to do so.
+    private func lanTvQueue(around title: LanTvTitle, isAudio: Bool) -> ([LanTvTitle], Int) {
+        guard isAudio, !title.watchLink.isEmpty, music.currentTrack?.entry.key == title.entryKey else { return ([], 0) }
+        var titles: [LanTvTitle] = []
+        var place = 0
+        for (i, slot) in music.order.enumerated() where music.queue.indices.contains(slot) {
+            if i == music.index {
+                place = titles.count
+                titles.append(title)
+                continue
+            }
+            let track = music.queue[slot]
+            let entry = entries.first { $0.key == track.entry.key } ?? track.entry
+            let link = LanTvLoad.watchLink(entry)
+            if link.isEmpty || LanTvLoad.isPrivate(entry) { continue }
+            titles.append(LanTvTitle(
+                title: track.title, watchLink: link, artist: track.artist, album: track.albumTitle, artUrl: track.artURL,
+                entryKey: entry.key, entryId: Self.musicCastId(rawId: entry.mediaID, key: entry.key), mediaKind: "music"
+            ))
+        }
+        return (titles, place)
+    }
+
+    /// Before a stop: this phone's place in the title, or in the music queue, moves to where the TV is.
+    private func keepLanTvPosition() {
+        guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
+        lanTvOrigin = nil
+        guard session.positionMs > 0 else { return }
+        if origin.isAudio {
+            guard !music.isPlaying else { return }
+            let key = session.entryKey.isEmpty ? origin.entry.key : session.entryKey
+            if music.currentTrack?.entry.key == key {
+                music.seek(session.positionMs)
+            } else if let place = music.order.firstIndex(where: { music.queue.indices.contains($0) && music.queue[$0].entry.key == key }) {
+                music.place(atOrderIndex: place, ms: session.positionMs)
+            }
             return
         }
-        let posMs = pendingCast != nil ? pendingCastPosition : (isAudio ? music.positionMs : player.state.positionMs)
-        let trackArt = music.currentTrack?.entry.key == target.key ? (music.currentTrack?.artURL ?? "") : ""
-        let trackAlbum = music.currentTrack?.entry.key == target.key ? (music.currentTrack?.albumTitle ?? "") : ""
-        do {
-            try await lanTvCast.load(
-                device: device,
-                streamUrl: rawStream,
-                title: target.music?.title ?? target.title,
-                artist: target.music?.artist ?? "",
-                album: trackAlbum,
-                artUrl: trackArt,
-                entryKey: target.key,
-                entryId: isAudio ? Self.musicCastId(rawId: target.mediaID, key: target.key) : target.mediaID,
-                mediaKind: isAudio ? "music" : "video",
-                startPositionMs: posMs
-            )
-            if isAudio {
-                music.pause()
-            } else {
-                player.close(deactivateAudioSession: !music.isPlaying)
-            }
-            pendingCast = nil
-            showCast = false
-            castDismissCounter += 1
-            notice = "Playing on \(device.name)"
-        } catch {
-            self.error = error.localizedDescription
+        let progress = WatchProgress(
+            positionMs: session.positionMs, durationMs: session.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000
+        )
+        history[origin.entry.key] = progress
+        scheduleWatchProgressSync(key: origin.entry.key, mediaID: origin.entry.mediaID, progress: progress, immediate: true)
+        guard !vault.configured else { return }
+        do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
+    }
+
+    /// Stops the cast that this phone started on the connected TV and plays on here from the TV's position.
+    func returnLanTvToPhone() async {
+        guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
+        await controlLanTv("stop")
+        disconnectLanTv()
+        showCast = false
+        castDismissCounter += 1
+        if origin.isAudio {
+            music.resume()
+        } else {
+            music.pauseForVideo()
+            player.open(origin.entry, at: session.positionMs, paused: false, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
         }
     }
 
@@ -5677,6 +5797,7 @@ final class AppModel: ObservableObject {
         volume: Double? = nil,
         muted: Bool? = nil
     ) async {
+        if action == "stop" { keepLanTvPosition() }
         do {
             try await lanTvCast.command(
                 action: action,

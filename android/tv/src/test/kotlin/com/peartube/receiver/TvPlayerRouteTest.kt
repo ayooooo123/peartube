@@ -9,12 +9,14 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.filterToOne
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -169,6 +171,23 @@ class TvPlayerRouteTest {
         press(KeyEvent.KEYCODE_BACK)
         mini.assertIsDisplayed()
         assertEquals("The menu touched the video", emptyList<String>(), ShadowPlayer.commands)
+    }
+
+    @Test
+    fun aWideRowSendsTheCornerBelowTheTopBarNotOverIt() {
+        play()
+        repeat(2) { press(KeyEvent.KEYCODE_BACK) }
+        tab(TvTab.Account).performSemanticsAction(SemanticsActions.RequestFocus)
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        val label = "Keep receiver available"
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
+        val row = rule.onNodeWithText(label).performSemanticsAction(SemanticsActions.RequestFocus)
+        settle()
+        val focused = row.assertIsFocused().fetchSemanticsNode().boundsInWindow
+        val picture = mini.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        val button = launcher.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        assertFalse("The picture $picture covers the focused row $focused", picture.overlaps(focused))
+        assertFalse("The picture $picture covers Now playing $button", picture.overlaps(button))
     }
 
     @Test

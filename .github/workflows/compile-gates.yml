@@ -188,7 +188,8 @@ jobs:
           echo "desktop gate: ${{ needs.desktop-build.result }}"
 
   # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
-  # worklet task, so this job needs neither Rust nor bare-kit.
+  # worklet task, so these tests need neither Rust nor bare-kit. The last steps run the host tests of the Rust
+  # player library (android/native); they need Rust, and no NDK.
   android-unit-build:
     needs: changes
     if: needs.changes.outputs.android == 'true'
@@ -215,6 +216,17 @@ jobs:
       - name: TV Kotlin unit tests
         working-directory: android
         run: ./gradlew --console=plain :tv:testDebugUnitTest
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native
+      # The library builds only for Android. The `observing` target compiles the one file that has no Android type
+      # (android/native/src/observing.rs) and runs its tests. The grep fails the step when no test ran.
+      - name: Host tests of the player library's sink wrapper
+        run: |
+          set -o pipefail
+          cargo test --locked --manifest-path android/native/Cargo.toml --test observing 2>&1 | tee /dev/stderr \
+            | grep -E '^test result: ok\. [1-9][0-9]* passed'
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

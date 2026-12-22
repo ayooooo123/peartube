@@ -1434,7 +1434,7 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         music = MusicMeta.from(json.optJSONObject("music")),
         playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
         seeders = json.optInt("seeders", 0),
-        swarmState = extCleanString(json, "swarmState").ifBlank { "discovering" },
+        swarmState = extCleanString(json, "swarmState").ifBlank { "idle" },
         healthOpen = json.optBoolean("open", false),
     )
 }

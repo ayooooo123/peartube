@@ -591,6 +591,7 @@ fun MusicPlayerFullScreen(
     lyricsByTrackKey: Map<String, String> = emptyMap(),
 ) {
     val state by model.musicState.collectAsState()
+    val libraryEntries by model.entries.collectAsState()
     val catalog by model.catalog.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val saveJobMap by model.streamingSaveJobs.collectAsState()
@@ -833,11 +834,14 @@ fun MusicPlayerFullScreen(
             val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
                 resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
             }
+            // The queue holds a copy of the entry from when the song was queued, so the library entry goes first.
+            val live = remember(track.entry.key, libraryEntries) { libraryEntries.firstOrNull { it.key == track.entry.key } }
+            val entry = live ?: track.entry
             val audioDetails = remember(
-                track.entry.key,
-                track.entry.size,
-                track.entry.local,
-                track.entry.streamUrl,
+                entry.key,
+                entry.size,
+                entry.local,
+                entry.streamUrl,
                 state.audioCodec,
                 state.audioOutput,
                 state.durationMs,
@@ -846,7 +850,7 @@ fun MusicPlayerFullScreen(
                 saveState,
             ) {
                 val base = describeTrackAudio(
-                    entry = track.entry,
+                    entry = entry,
                     codec = state.audioCodec,
                     audioOutput = state.audioOutput,
                     durationMs = state.durationMs,
@@ -1031,7 +1035,8 @@ fun MusicPlayerFullScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val ripeness = if (track.isExternalStream) null else musicRipeness(track.entry)
+                    // A saved song plays from this phone, so who else has it says nothing here.
+                    val ripeness = live?.takeUnless { track.isExternalStream || isSaved(it) }?.let(::musicRipeness)
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (track.artist.isNotBlank()) {
                             Text(
@@ -1113,8 +1118,8 @@ fun MusicPlayerFullScreen(
                     } else {
                         0f
                     }
-                    val bufferedFraction = remember(track.entry, playedFraction) {
-                        computeBufferedFraction(track.entry, playedFraction)
+                    val bufferedFraction = remember(entry, playedFraction) {
+                        computeBufferedFraction(entry, playedFraction)
                     }
                     SignalWeaveScrubber(
                         positionMs = shownPos,

@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
 import com.peartube.app.isPlayableMusicEntry
 import com.peartube.app.isSaved
+import com.peartube.app.lookupRuns
 
 /**
  * How ripe a title is: how many whole copies the swarm has to play from (design B · Ripeness).
@@ -38,16 +39,16 @@ sealed interface Ripeness {
     /** What TalkBack reads for the pear and its word. */
     val spoken: String
 
-    /** The swarm has not settled and this phone has no whole copy. A Rust engine always lands here. */
+    /** A lookup runs now and this phone has no whole copy. */
     data object Checking : Ripeness {
         override val word = "Checking"
         override val spoken = "Still checking who has a copy."
     }
 
-    /** This phone holds a whole copy; the swarm has not settled yet. */
-    data object HereChecking : Ripeness {
-        override val word = "Here · checking"
-        override val spoken = "On this phone. Still checking who else has a copy."
+    /** This phone holds a whole copy; what the swarm holds is not known. */
+    data object Here : Ripeness {
+        override val word = "Here"
+        override val spoken = "On this phone."
     }
 
     /** This phone holds a whole copy; the swarm settled and no other whole copy is connected now. */
@@ -81,11 +82,15 @@ private fun Entry.copiesSeen() = peers() + if (isSaved(this)) 1 else 0
 private fun settledRipeness(copies: Int) = if (copies == 0) Ripeness.NoneSeen else Ripeness.Ripe(copies)
 private fun hereRipeness(others: Int) = if (others == 0) Ripeness.HereNoneSeen else Ripeness.HereRipe(others)
 
-/** A saved title always reads in the Here family; Ripe and None seen are only for titles not on this phone. */
-fun ripenessOf(entry: Entry): Ripeness = when {
-    !entry.settled() -> if (isSaved(entry)) Ripeness.HereChecking else Ripeness.Checking
-    isSaved(entry) -> hereRipeness(entry.peers())
-    else -> settledRipeness(entry.peers())
+/**
+ * A saved title always reads in the Here family; Ripe and None seen are only for titles not on this phone.
+ * Null when nothing is known: the title is not here, its swarm has not settled and no lookup runs.
+ */
+fun ripenessOf(entry: Entry): Ripeness? = when {
+    isSaved(entry) -> if (entry.settled()) hereRipeness(entry.peers()) else Ripeness.Here
+    entry.settled() -> settledRipeness(entry.peers())
+    entry.lookupRuns() -> Ripeness.Checking
+    else -> null
 }
 
 // A yt: release can be a channel blob. Direct streams are identified by sourceKind, not release id.
@@ -94,7 +99,7 @@ internal fun isSwarmSong(entry: Entry): Boolean = isPlayableMusicEntry(entry) &&
 
 /**
  * An album as ripe as its weakest playable swarm song. A fully saved album takes its weakest Here state; otherwise
- * every song must settle before a count is shown.
+ * every song must settle before a count is shown, and it is checking only while a lookup of one of its songs runs.
  */
 fun ripenessOf(entries: List<Entry>): Ripeness? = weakestRipeness(entries.filter(::isSwarmSong))
 
@@ -103,9 +108,10 @@ internal fun weakestRipeness(files: List<Entry>): Ripeness? {
     if (files.isEmpty()) return null
     val settled = files.all { it.settled() }
     return when {
-        files.all(::isSaved) -> if (settled) hereRipeness(files.minOf { it.peers() }) else Ripeness.HereChecking
-        !settled -> Ripeness.Checking
-        else -> settledRipeness(files.minOf { it.copiesSeen() })
+        files.all(::isSaved) -> if (settled) hereRipeness(files.minOf { it.peers() }) else Ripeness.Here
+        settled -> settledRipeness(files.minOf { it.copiesSeen() })
+        files.any { it.lookupRuns() } -> Ripeness.Checking
+        else -> null
     }
 }
 
@@ -119,17 +125,17 @@ private val pearLeaf by lazy { PathParser().parsePathString("M12.2 4.6c.9-1.3 2.
 
 private fun pearColor(ripeness: Ripeness): Color = when (ripeness) {
     is Ripeness.Ripe -> Warn
-    Ripeness.HereNoneSeen, is Ripeness.HereRipe -> BrandHover
+    Ripeness.Here, Ripeness.HereNoneSeen, is Ripeness.HereRipe -> BrandHover
     Ripeness.NoneSeen -> Dim
-    Ripeness.Checking, Ripeness.HereChecking -> Ink
+    Ripeness.Checking -> Ink
 }
 
-/** The pear alone: filled when copies are seen, dashed while the swarm is still checking. */
+/** The pear alone: filled when a copy is here or seen, dashed while a lookup runs. */
 @Composable
 fun PearGlyph(ripeness: Ripeness, size: Dp = 14.dp, modifier: Modifier = Modifier) {
     val color = pearColor(ripeness)
-    val filled = ripeness is Ripeness.Ripe || ripeness is Ripeness.HereRipe || ripeness == Ripeness.HereNoneSeen
-    val checking = ripeness == Ripeness.Checking || ripeness == Ripeness.HereChecking
+    val checking = ripeness == Ripeness.Checking
+    val filled = !checking && ripeness != Ripeness.NoneSeen
     Canvas(modifier.size(size)) {
         val unit = this.size.minDimension / 24f
         scale(unit, unit, pivot = Offset.Zero) {

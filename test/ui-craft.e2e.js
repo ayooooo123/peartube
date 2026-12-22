@@ -249,6 +249,7 @@ async function withLibrary(
   const externalPlays = []
   const server = createServer((req, res) => {
     const path = req.url.split('?')[0]
+    if (path.startsWith('/gone/')) return req.socket.destroy()
     if (audio && path.startsWith('/audio/')) {
       res.setHeader('content-type', 'audio/flac')
       res.setHeader('accept-ranges', 'bytes')
@@ -1672,6 +1673,304 @@ for (const [origin, action] of [
   })
 }
 
+const SHUFFLE_ALL = '[data-testid="library.shuffleAll"]'
+const demoTrack = (name, i, extra) => ({
+  key: name,
+  title: 'Band - Album S01E0' + (i + 1),
+  music: { artist: 'Band', album: 'Album', title: name },
+  id: 'mb:album:s01e0' + (i + 1),
+  seriesKey: 'album',
+  season: 1,
+  episode: i + 1,
+  sha256: String(i).repeat(64),
+  size: 100,
+  cachedBytes: 0,
+  streamUrl: '/audio/' + name,
+  ...extra
+})
+
+for (const width of [390, 1440]) {
+  test(`Shuffle all plays the tracks that Listen lists, at ${width} px`, async () => {
+    const results = [
+      demoTrack('Ash', 0, { cachedBytes: 100 }),
+      demoTrack('Birch', 1),
+      demoTrack('Cedar', 2, { cachedBytes: 100 }),
+      demoTrack('Locked', 3, { locked: true }),
+      demoTrack('Unavailable', 4, { streamUrl: null }),
+      { key: 'film', title: 'Film', id: 'imdb:tt0000001', size: 100, streamUrl: '/video/film' }
+    ]
+    await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height: 900,
+        deviceScaleFactor: 1,
+        mobile: false
+      })
+      await send('Page.navigate', { url: base + '#listen' })
+      await waitFor(`document.querySelector('#albums .album-card')`, 'albums')
+      const row = () =>
+        evaluate(`(() => {
+          const b = document.querySelector('${SHUFFLE_ALL}')
+          if (!b || !b.offsetParent) return null
+          const { left, top, width, height } = b.getBoundingClientRect()
+          const count = $('musicCount')
+          return {
+            name: b.textContent,
+            disabled: b.disabled,
+            count: count.offsetParent ? count.textContent : '',
+            box: { left, top, width, height, list: $('albums').getBoundingClientRect().top }
+          }
+        })()`)
+      // Math.random is fixed for the tap, so the first track is known.
+      const tap = (random) =>
+        evaluate(`(() => {
+          const real = Math.random
+          Math.random = () => ${random}
+          document.querySelector('${SHUFFLE_ALL}').click()
+          Math.random = real
+          return { keys: queue.map(e => e.key), at: queueIndex, src: musicAudio().src, from: queueTitle }
+        })()`)
+      const filter = (words) =>
+        evaluate(
+          `$('trackFilter').value = '${words}'; $('trackFilter').dispatchEvent(new Event('input'))`
+        )
+
+      const { box, ...albums } = (await row()) || {}
+      assert.deepEqual(albums, { name: 'Shuffle all', disabled: false, count: '' })
+      const space = await evaluate(`$('listenRow').getBoundingClientRect().toJSON()`)
+      assert.equal(box.left, space.left)
+      if (width < 600) assert.deepEqual([box.width, box.height], [space.width, 48])
+      else {
+        assert.equal(box.height, 44)
+        assert.ok(box.width < 240, 'the button is as wide as its words')
+      }
+
+      const last = { at: 0, src: base + 'audio/Birch', from: 'Library' }
+      assert.deepEqual(await tap(0), { keys: ['Birch', 'Cedar', 'Ash'], ...last })
+      assert.deepEqual(await tap(0.99), {
+        keys: ['Ash', 'Birch', 'Cedar'],
+        ...last,
+        src: base + 'audio/Ash'
+      })
+
+      // A press from the keyboard shuffles, and the focus stays on the button for the next press.
+      await evaluate(`musicStop(); document.querySelector('${SHUFFLE_ALL}').focus()`)
+      for (const type of ['keyDown', 'keyUp'])
+        await send('Input.dispatchKeyEvent', {
+          type,
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          text: type === 'keyDown' ? '\r' : undefined
+        })
+      await waitFor(`queue.length === 3`, 'the queue from the keyboard')
+      await evaluate(`renderMusic(true)`)
+      assert.deepEqual(
+        await evaluate(
+          `[document.activeElement.dataset.testid, getComputedStyle(document.activeElement).outlineStyle]`
+        ),
+        ['library.shuffleAll', 'solid']
+      )
+
+      for (const view of ['artists', 'tracks']) {
+        await evaluate(`location.hash = '#listen/${view}'`)
+        await waitFor(`listenView() === '${view}' && tab === 'listen'`, view)
+        assert.deepEqual((await tap(0)).keys.sort(), ['Ash', 'Birch', 'Cedar'], view)
+      }
+      assert.deepEqual(
+        await evaluate(
+          `[...document.querySelectorAll('.tracks-thead .th-btn')].map(b => b.textContent)`
+        ),
+        ['#', 'Title', 'Artist', 'Album', 'Quality', 'Time']
+      )
+
+      await filter('birch')
+      const one = await row()
+      assert.deepEqual([one.disabled, one.count], [false, '1 track'])
+      assert.deepEqual(await tap(0), { keys: ['Birch'], ...last })
+      await filter('nothing')
+      const none = await row()
+      assert.deepEqual([none.disabled, none.count], [true, '0 tracks'])
+      assert.deepEqual(none.box, one.box, 'no layout shift with no match')
+      await filter('')
+      await evaluate(`$('listenSaved').click()`)
+      assert.equal((await row()).count, '2 tracks')
+      assert.deepEqual((await tap(0)).keys.sort(), ['Ash', 'Cedar'])
+
+      await evaluate(`musicStop(); $('listenSaved').click(); $('listenLiked').click()`)
+      await waitFor(`listenView() === 'liked'`, 'Liked')
+      assert.equal(await row(), null, 'Liked has its own actions')
+      assert.deepEqual(
+        await evaluate(`[...$('listenActs').querySelectorAll('button')].map(b => b.textContent)`),
+        ['Play', 'Shuffle']
+      )
+    })
+  })
+}
+
+test('Listen without music has no Shuffle all', async () => {
+  const film = { key: 'film', title: 'Film', id: 'imdb:tt0000001', size: 1, streamUrl: '/video/1' }
+  await withLibrary([film], async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#listen' })
+    await waitFor(`document.querySelector('#albums .empty')`, 'the empty note')
+    assert.deepEqual(
+      await evaluate(
+        `[...document.querySelectorAll('${SHUFFLE_ALL}')].map(b => b.offsetParent !== null)`
+      ),
+      [false]
+    )
+  })
+})
+
+// Each way to shuffle: the page it is on, and the press. Math.random is fixed, so the order is known.
+const shuffleButton = (box) =>
+  `[...document.querySelectorAll('${box} button')].find(b => b.textContent === 'Shuffle')`
+const SHUFFLES = {
+  'Shuffle all': ['#listen/tracks', `document.querySelector('${SHUFFLE_ALL}')`],
+  'Liked Songs': ['#listen/liked', shuffleButton('#listenActs')],
+  'the Home card': ['#home', shuffleButton('#homeHero')],
+  'an album': ['album', shuffleButton('#detailBody .page-acts')],
+  'an artist': ['#artist/Band', shuffleButton('#detailBody .page-acts')],
+  'the music bar': ['#listen/tracks', `$('npShuffle')`]
+}
+const endOfLoad = `npState === 'playing' || (npState === 'error' && npError !== 'Could not play this track')`
+
+for (const [name, [place, button]] of Object.entries(SHUFFLES)) {
+  test(`Shuffle from ${name} goes on past a track that does not play`, async () => {
+    const audio = makeFlacBytes({
+      artist: 'Band',
+      album: 'Album',
+      title: 'Tone',
+      trackNo: 1,
+      hz: 440,
+      secs: 30
+    })
+    const results = ['Ash', 'Birch', 'Cedar'].map((track, i) => demoTrack(track, i))
+    const bar = name === 'the music bar'
+    // The bar keeps the track that plays and swaps the other two, so its next track is Cedar.
+    results[bar ? 2 : 0].streamUrl = '/broken/track'
+    await withLibrary(
+      results,
+      async ({ send, evaluate, waitFor }, base) => {
+        await send('Page.navigate', { url: base + '#listen/tracks' })
+        await waitFor(`document.querySelectorAll('#albums [data-track]').length === 3`, 'tracks')
+        await evaluate(`(() => {
+          Math.random = () => 0.99
+          for (const b of document.querySelectorAll('#albums .heart-btn')) b.click()
+          for (const like of likedMap.values()) like.addedAt = 1
+          const album = '#album/' + encodeURIComponent(libraryTiles()[0].key)
+          location.hash = '${place}' === 'album' ? album : '${place}'
+        })()`)
+        if (bar) {
+          await evaluate(`startQueue(libraryTiles()[0].items.map(i => i.e), null, 'Album')`)
+          await waitFor(`npState === 'playing'`, 'the first track')
+        }
+        await waitFor(`${button}?.offsetParent`, 'the Shuffle button')
+        await evaluate(`${button}.click()`)
+        if (bar) await evaluate(`$('npNext').click()`)
+        assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key]`), [
+          'loading',
+          bar ? 'Cedar' : 'Ash'
+        ])
+        await waitFor(endOfLoad, 'the end of a load')
+        assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key]`), ['playing', 'Birch'])
+      },
+      { audio }
+    )
+  })
+}
+
+test('A shuffle still goes on past a broken track after a reload', async () => {
+  const audio = makeFlacBytes({
+    artist: 'Band',
+    album: 'Album',
+    title: 'Tone',
+    trackNo: 1,
+    hz: 440,
+    secs: 30
+  })
+  const results = ['Ash', 'Birch', 'Cedar'].map((name, i) => demoTrack(name, i))
+  await withLibrary(
+    results,
+    async ({ send, evaluate, waitFor }, base) => {
+      await send('Page.navigate', { url: base + '#listen' })
+      await waitFor(`document.querySelector('#albums .album-card')`, 'albums')
+      await evaluate(`Math.random = () => 0.99; document.querySelector('${SHUFFLE_ALL}').click()`)
+      await waitFor(`npState === 'playing'`, 'the first track')
+      results[1].streamUrl = '/broken/Birch'
+      const before = await evaluate('performance.timeOrigin')
+      await send('Page.reload')
+      await waitFor(`performance.timeOrigin !== ${before} && queue.length === 3`, 'the saved queue')
+      await evaluate(`$('npNext').click()`)
+      await waitFor(endOfLoad, 'the end of a load')
+      assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key]`), ['playing', 'Cedar'])
+    },
+    { audio }
+  )
+})
+
+test('A shuffle stays on its track when the relay is out of reach', async () => {
+  const results = ['Ash', 'Birch', 'Cedar'].map((name, i) => demoTrack(name, i))
+  results[0].streamUrl = '/gone/Ash'
+  await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
+    await send('Page.navigate', { url: base + '#listen' })
+    await waitFor(`document.querySelector('#albums .album-card')`, 'albums')
+    await evaluate(`Math.random = () => 0.99; document.querySelector('${SHUFFLE_ALL}').click()`)
+    await waitFor(endOfLoad, 'the end of a load')
+    assert.deepEqual(await evaluate(`[npState, queue[queueIndex].key, npError]`), [
+      'error',
+      'Ash',
+      'Could not reach the relay'
+    ])
+  })
+})
+
+test('A list in order waits on a broken track, and a shuffle where all are broken ends', async () => {
+  const audio = makeFlacBytes({
+    artist: 'Band',
+    album: 'Album',
+    title: 'Tone',
+    trackNo: 1,
+    hz: 440,
+    secs: 30
+  })
+  const results = ['Ash', 'Birch', 'Cedar'].map((name, i) => demoTrack(name, i))
+  results[0].streamUrl = '/broken/Ash'
+  await withLibrary(
+    results,
+    async ({ send, evaluate, waitFor }, base) => {
+      await send('Page.navigate', { url: base + '#listen/tracks' })
+      await waitFor(`document.querySelectorAll('#albums [data-track]').length === 3`, 'tracks')
+      const settle = () => waitFor(endOfLoad, 'the end of a load')
+      const state = () => evaluate(`[npState, queue[queueIndex].key]`)
+
+      await evaluate(`startQueue(libraryTiles()[0].items.map(i => i.e), null, 'Album')`)
+      await settle()
+      assert.deepEqual(await state(), ['error', 'Ash'], 'a list in order waits on its track')
+
+      const first = await evaluate(`(() => {
+        Math.random = () => 0.99
+        document.querySelector('${SHUFFLE_ALL}')?.click()
+        return [npState, queue[queueIndex].key, queueTitle]
+      })()`)
+      assert.deepEqual(first, ['loading', 'Ash', 'Library'])
+      await settle()
+      assert.deepEqual(await state(), ['playing', 'Birch'])
+
+      // Where no track plays, the shuffle ends, also with Repeat on.
+      await evaluate(`(() => {
+        for (const e of S.entries) e.streamUrl = '/broken/' + e.key
+        repeatList = true
+        document.querySelector('${SHUFFLE_ALL}').click()
+      })()`)
+      await settle()
+      await sleep(500)
+      assert.deepEqual(await state(), ['error', 'Cedar'])
+    },
+    { audio }
+  )
+})
+
 for (const liked of [false, true]) {
   test(`Saved here plays the held alternate in ${liked ? 'Liked' : 'Tracks'}`, async () => {
     const results = ['remote', 'held'].map((key, i) => ({
@@ -1697,8 +1996,9 @@ for (const liked of [false, true]) {
         await waitFor(`$('listenLiked').getAttribute('aria-pressed') === 'true'`, 'Liked')
       }
       await evaluate(`$('listenSaved').click()`)
+      const play = liked ? '#listenActs .primary' : SHUFFLE_ALL
       const url = await evaluate(
-        `(() => { $('listenActs').querySelector('.primary').click(); return musicAudio().src })()`
+        `(() => { document.querySelector('${play}')?.click(); return musicAudio().src })()`
       )
       assert.equal(url, base + 'audio/held')
     })
@@ -1735,7 +2035,7 @@ test('Saved here limits Watch details but not the same series opened from Find',
   })
 })
 
-test('Saved here filters Tracks, Liked and Play all within a partial album', async () => {
+test('Saved here filters Tracks, Liked and Shuffle all within a partial album', async () => {
   const results = ['Held', 'Remote'].map((name, i) => ({
     key: name,
     title: 'Band - Album S01E0' + (i + 1),
@@ -1764,7 +2064,7 @@ test('Saved here filters Tracks, Liked and Play all within a partial album', asy
     assert.equal(await evaluate(`${rows}.length`), 1, 'one saved track')
     assert.deepEqual(
       await evaluate(
-        `(() => { $('listenActs').querySelector('button').click(); return queue.map(e => e.key) })()`
+        `(() => { document.querySelector('${SHUFFLE_ALL}')?.click(); return queue.map(e => e.key) })()`
       ),
       ['Held']
     )

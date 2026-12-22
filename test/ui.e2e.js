@@ -1936,10 +1936,10 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
     })
     await check('roomContents', async () => {
       await open('#listen')
-      const listen = { count: await texts('#musicCount'), artistBands: await evaluate(`document.querySelectorAll('#albums .artist-head').length`), albums: await texts('#albums .album-name') }
+      const listen = { acts: await texts('#listenRow button, #listenRow .count'), artistBands: await evaluate(`document.querySelectorAll('#albums .artist-head').length`), albums: await texts('#albums .album-name') }
       await open('#watch')
       return same({ listen, watch: await texts('#entries .tile-title') }, {
-        listen: { count: ['1 album'], artistBands: 0, albums: ['First Light'] },
+        listen: { acts: ['Shuffle all'], artistBands: 0, albums: ['First Light'] },
         watch: ['Big Buck Bunny 2008', 'Night Ferry', 'Harbour Walk']
       })
     })
@@ -2235,15 +2235,15 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       await sleep(500)
     }
 
-    // Listen: one control with three views, the count, and a switch for what is saved here. Albums are one flat
-    // grid of square covers, each with the album and the artist under it.
+    // Listen: one control with three views, a switch for what is saved here, and Shuffle all under them. Albums are
+    // one flat grid of square covers, each with the album and the artist under it.
     await check('listenAlbums', async () => {
       await open('#listen')
       await shot('listen-albums-1440-dark')
       return same({
         views: await texts('#listenSeg button'),
         on: await texts('#listenSeg button[aria-pressed="true"]'),
-        count: await texts('#musicCount'),
+        acts: await texts('#listenRow button, #listenRow .count'),
         savedSwitch: (await names('#listenCtl')).filter(n => /saved/i.test(n)),
         albums: await evaluate(`[...document.querySelectorAll('#albums .album-card')].map(c => c.querySelector('.album-name').textContent + ' — ' + ((c.querySelector('.album-artist') || {}).textContent || 'no artist under the name'))`),
         artistBands: await evaluate(`document.querySelectorAll('#albums .artist-head').length`),
@@ -2256,7 +2256,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       }, {
         views: ['Albums', 'Artists', 'Tracks'],
         on: ['Albums'],
-        count: ['3 albums'],
+        acts: ['Shuffle all'],
         savedSwitch: ['Saved here'],
         albums: ['First Light — Test Band', 'Night Signal — Test Band', 'Tide Songs — Sea Choir'],
         artistBands: 0,
@@ -2271,7 +2271,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       const saw = {
         hash: at.hash,
         room: at.room,
-        count: await texts('#musicCount'),
+        acts: await texts('#listenRow button, #listenRow .count'),
         tiles: await texts('#albums .artist-card .album-text'),
         links: await evaluate(`[...document.querySelectorAll('#albums a[href^="#artist/"]')].map(a => a.getAttribute('href'))`)
       }
@@ -2281,7 +2281,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       return same(saw, {
         hash: '#listen/artists',
         room: 'Listen',
-        count: ['2 artists'],
+        acts: ['Shuffle all'],
         tiles: ['Sea Choir 1 album', 'Test Band 2 albums'],
         links: ['#artist/Sea%20Choir', '#artist/Test%20Band'],
         went: '#artist/Sea%20Choir'
@@ -2295,7 +2295,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       const rows = `[...document.querySelectorAll('#albums [data-track]')].filter(${VIS}).map(r => r.dataset.name)`
       const saw = {
         hash: (await place()).hash,
-        count: await texts('#musicCount'),
+        acts: await texts('#listenRow button, #listenRow .count'),
         rows: await evaluate(rows),
         field: await evaluate(`(() => {
           const f = $('trackFilter')
@@ -2306,13 +2306,15 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
       await type('#trackFilter', 'mist')
       await sleep(600)
       saw.filtered = await evaluate(rows)
+      saw.narrowed = await texts('#listenRow button, #listenRow .count')
       saw.asked = asked(from, '/v1/search/')
       return same(saw, {
         hash: '#listen/tracks',
-        count: ['8 tracks'],
+        acts: ['Shuffle all'],
         rows: ['Beacon', 'Dawn', 'Foam', 'Lantern', 'Mist', 'Quay', 'Señal', 'Tide'],
         field: { label: 'Filter tracks', example: 'blue in green' },
         filtered: ['Mist'],
+        narrowed: ['Shuffle all', '1 track'],
         asked: []
       })
     })

@@ -45,7 +45,9 @@ sealed interface LanTvStart {
 
 /** Rules for a load to a TV that is on this network and not paired. */
 object LanTvLoad {
-    const val WATCH_LINK = "watchLink"
+    // What a TV that plays library titles names in its state: Android TV opens the link on its own node, Apple TV
+    // looks for the key and the link on the relay that it is connected to.
+    private val LIBRARY_CAPABILITIES = setOf("watchLink", "entryKey")
     /** How long a TV may take to find a title on its own node and show it. */
     const val START_TIMEOUT_MS = 45_000L
     private const val WATCH_PREFIX = "peartube://watch/"
@@ -73,10 +75,9 @@ object LanTvLoad {
             private -> "This title is private, so it can’t play on $name."
             title.streamUrl.isNotEmpty() -> null
             title.watchLink.isEmpty() -> "$name can’t open this stream. It plays only on this phone."
-            WATCH_LINK in tv.capabilities -> null
-            pairs -> "The PearTube app on $name is too old to open library titles from this list. " +
-                "Pair the TV to play this now, or update its app."
-            else -> "$name can’t play titles from your library. An Apple TV opens only direct streams from a phone."
+            tv.capabilities.any { it in LIBRARY_CAPABILITIES } -> null
+            else -> "The PearTube app on $name is too old to open library titles from this list. " +
+                if (pairs) "Pair the TV to play this now, or update its app." else "Update it to play this."
         }
     }
 

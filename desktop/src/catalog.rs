@@ -163,6 +163,17 @@ pub struct TrackRow {
     pub saved: bool,
 }
 
+impl TrackRow {
+    /// Not behind a subscriber pass, has a source, and the engine did not find it without any peer that
+    /// holds it. Tracks on other peers count, also while the engine still looks for those peers.
+    pub fn is_playable(&self) -> bool {
+        let e = &self.entry;
+        !e.locked
+            && !(e.swarm_state == "settled" && e.playable == Some(false))
+            && (!e.stream_url.is_empty() || crate::media_source::is_p2p_entry(e))
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     pub albums: Vec<AlbumTile>,

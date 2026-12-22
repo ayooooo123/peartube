@@ -31,7 +31,7 @@ async function until(fn, label, ms = 15_000) {
   const end = Date.now() + ms
   for (;;) {
     if (await fn()) return
-    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`)
+    assert.ok(Date.now() < end, `timed out waiting for ${label}`)
     await sleep(50)
   }
 }
@@ -153,6 +153,7 @@ test(
   async (t) => {
     const relay = await openRelay(scratch(t))
     const { host, port } = relay.lanEndpoint()
+    assert.equal(typeof relayHelpers.lanStatus, 'function', 'the relay names its LAN endpoint')
     assert.deepEqual(relayHelpers.lanStatus(relay), { lan: { host, port }, peerKey: relay.peerKey })
     assert.deepEqual(relayHelpers.lanStatus(null), { lan: null, peerKey: null })
   }
@@ -188,6 +189,7 @@ test('a dial that opens at another address is closed', { timeout: 30_000 }, asyn
     return connect(key, { ...opts, nodes, relayAddresses: nodes })
   }
 
+  assert.equal(typeof device.dialOnce, 'function', 'LAN discovery dials one exact address')
   const dial = (peer) => device.dialOnce(peer.keyPair.publicKey, HOST, relay.port)
   assert.ok(!(await dial(other)), 'no connection to the other peer')
   assert.equal(device.connections.size, 0)

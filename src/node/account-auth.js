@@ -45,11 +45,11 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       initiateAuthOnConn(conn, true).catch(() => {})
   }
 
-  function serveAuthOnConn(conn) {
-    if (servedConns.has(conn) || conn.destroyed) return
-    servedConns.add(conn)
+  // The answering side. A channel this device opens needs it too: when both sides start auth at the same time, protomux
+  // joins the two opens into one channel, and each side asks the other on it.
+  function answering(conn) {
     let session = null // the store the served handshake began with
-    serveChannel(conn, {
+    return {
       spec: ACCOUNT_AUTH,
       label: 'AccountAuth',
       onClose() {
@@ -93,10 +93,16 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
           return { ok: attachReplicatedConn(conn, saved.accountStore) }
         }
       }
-    })
+    }
   }
 
-  async function initiateAuthOnConn(conn, force = false) {
+  function serveAuthOnConn(conn) {
+    if (servedConns.has(conn) || conn.destroyed) return
+    servedConns.add(conn)
+    serveChannel(conn, answering(conn))
+  }
+
+  async function initiateAuthOnConn(conn, force = false, again = false) {
     const rawAuthKey = authKeyForSession()
     const { accountStore } = getSession()
     if (
@@ -115,12 +121,12 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       return
     }
     let ctrl = null
+    let unanswered = false
     try {
       ctrl = await openChannel(
         conn,
         {
-          spec: ACCOUNT_AUTH,
-          label: 'AccountAuth',
+          ...answering(conn),
           refused: 'AccountAuth refused',
           duplicate: 'AccountAuth already open',
           timedOut: 'AccountAuth open timed out'
@@ -149,13 +155,17 @@ export function createAccountAuth(ctx, { getSession, authKeyForSession, notifyCh
       })
       const ack = await ctrl.call('confirm', { nonceA, nonceB: res.nonce, mac: macA }, 5_000)
       if (ack?.ok) attachReplicatedConn(conn, accountStore)
-      // ast-grep-ignore: js-no-empty-catch -- non-owner peers refuse or time out account auth
-    } catch {
+    } catch (err) {
+      // A peer that is not of this account refuses, or lets the call time out.
+      unanswered = err.code === 'UNKNOWN_OP'
     } finally {
       b4a.fill(authKey, 0)
       ctrl?.close()
       reauthIfStale(conn, accountStore)
     }
+    // A peer of an earlier version answers nothing on a channel that it opened, and does not try again. Its serving side
+    // answers the next one.
+    if (unanswered && !again) await initiateAuthOnConn(conn, true, true)
   }
 
   function onPeerConnection(conn) {

@@ -258,7 +258,7 @@ class DiscoverSearchAvatarRowTest {
             model.searchScope.value = SearchScope.Top
             activity.setContent { SearchScreen(model, catalog, {}, {}) }
             rule.waitForIdle()
-            rule.onNode(hasSetTextAction()).performTextReplacement("syn")
+            rule.onNode(hasSetTextAction()).performTextReplacement("@synthetic")
             rule.waitForIdle()
             rule.waitUntil(10_000) {
                 shadowOf(Looper.getMainLooper()).idle()
@@ -266,7 +266,10 @@ class DiscoverSearchAvatarRowTest {
             }
             rule.waitForIdle()
             val avatars = rule.onAllNodes(hasContentDescription("Synthetic PeerTube Channel")).fetchSemanticsNodes()
-            assertTrue("Search top result and creator row should both draw the proxy avatar", avatars.size >= 2)
+            assertTrue(
+                "Search top result and creator row should both draw the proxy avatar (found ${avatars.size})",
+                avatars.size >= 2,
+            )
             assertTrue(visible(hasText("Follow") and hasClickAction()))
             rule.onAllNodes(hasText("Follow") and hasClickAction()).onFirst().performClick()
             rule.waitUntil(10_000) {

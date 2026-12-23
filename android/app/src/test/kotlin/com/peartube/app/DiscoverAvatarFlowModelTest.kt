@@ -67,7 +67,7 @@ class DiscoverAvatarFlowModelTest {
     private val loopbackAvatar = "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123"
 
     @Test
-    fun searchSuggestionsUseRawCreatorAvatarWithoutLoopbackProxy() = withModel { model ->
+    fun searchSuggestionsKeepLoopbackProxyForDisplayAndProviderAvatarForFollow() = withModel { model ->
         val browseJson = JSONObject()
             .put("query", "synthetic")
             .put("sources", JSONArray().put("youtube"))
@@ -106,10 +106,33 @@ class DiscoverAvatarFlowModelTest {
             }
             assertTrue(model.searchExternalCreators.value.isNotEmpty())
             val suggestions = model.searchExternalCreators.value
-            assertEquals(externalAvatar, suggestions[0].avatarUrl)
-            assertEquals("", suggestions[1].avatarUrl)
+            assertEquals("${server.url}/v1/discover/thumb/0123456789abcdef0123", suggestions[0].avatarUrl)
+            assertEquals("${server.url}/v1/discover/thumb/0123456789abcdef0124", suggestions[1].avatarUrl)
+            assertEquals(externalAvatar, providerAvatarUrl(suggestions[0]))
+            assertEquals("", providerAvatarUrl(suggestions[1]))
+            assertEquals(externalAvatar, followAvatarUrl(suggestions[0]))
+            assertEquals("", followAvatarUrl(suggestions[1]))
             assertTrue(server.requests.any { it.path == "/v1/discover/browse" })
         }
+    }
+
+    @Test
+    fun bulkAccountMigrationCarriesExternalCreatorAvatar() = withModel { model ->
+        ShadowDiscoverAvatarEngineBridge.puts.clear()
+        val creator = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "youtube:$channelId")
+                .put("source", "youtube")
+                .put("name", "Synthetic Channel")
+                .put("url", channelUrl)
+                .put("channelId", channelId)
+                .put("avatarUrl", externalAvatar),
+        )
+        runBlocking { migrateLocalStateToAccountForTest(model, listOf(creator)) }
+        val accountKey = "discover:youtube:$channelId"
+        val write = ShadowDiscoverAvatarEngineBridge.puts.firstOrNull { it.first == accountKey }
+        assertNotNull("bulk migration pushes the creator record", write)
+        assertEquals(externalAvatar, write!!.second.optString("avatarUrl"))
     }
 
     @Test
@@ -255,6 +278,53 @@ class DiscoverAvatarFlowModelTest {
         }
         assertNotNull("AppModel.followDiscoverCreator should accept avatarUrl", method)
         method!!.invoke(model, input, name, source, channelId, handle, avatarUrl, null)
+    }
+
+    private fun providerAvatarUrl(suggestion: CreatorSuggestion): String? {
+        val getter = suggestion.javaClass.methods.firstOrNull { it.name == "getProviderAvatarUrl" }
+        assertNotNull("CreatorSuggestion should keep the provider avatar URL separately", getter)
+        return getter!!.invoke(suggestion) as String?
+    }
+
+    private fun followAvatarUrl(suggestion: CreatorSuggestion): String {
+        val getter = suggestion.javaClass.methods.firstOrNull { it.name == "getFollowAvatarUrl" }
+        assertNotNull("CreatorSuggestion should expose the provider avatar URL for Follow", getter)
+        return getter!!.invoke(suggestion) as String
+    }
+
+    private suspend fun migrateLocalStateToAccountForTest(model: AppModel, creators: List<DiscoverCreator>) {
+        val method = AppModel::class.java.declaredMethods.firstOrNull { candidate ->
+            candidate.name == "migrateLocalStateToAccount" &&
+                candidate.parameterTypes.size == 7 &&
+                candidate.parameterTypes[0] == List::class.java &&
+                candidate.parameterTypes[1] == Map::class.java &&
+                candidate.parameterTypes[2] == List::class.java &&
+                candidate.parameterTypes[3] == List::class.java &&
+                candidate.parameterTypes[4] == SoulseekPeerSettings::class.java
+        }
+        assertNotNull("AppModel.migrateLocalStateToAccount should push local creators", method)
+        method!!.isAccessible = true
+        suspendCoroutine<Any?> { continuation ->
+            val outcome = try {
+                method.invoke(
+                    model,
+                    emptyList<Any>(),
+                    emptyMap<String, Any>(),
+                    creators,
+                    emptyList<Any>(),
+                    SoulseekPeerSettings(),
+                    null,
+                    continuation,
+                )
+            } catch (t: InvocationTargetException) {
+                continuation.resumeWithException(t.targetException)
+                return@suspendCoroutine
+            } catch (t: Throwable) {
+                continuation.resumeWithException(t)
+                return@suspendCoroutine
+            }
+            if (outcome !== COROUTINE_SUSPENDED) continuation.resume(outcome)
+        }
     }
 
     private fun buildAccountSnapshot(model: AppModel): JSONObject {

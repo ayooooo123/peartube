@@ -221,6 +221,7 @@ class CreatorsRoomTest {
         rule.waitForIdle()
         assertTrue(visible(hasText("Synthetic video")))
         assertTrue(visible(hasContentDescription("Feed Card Author")))
+        assertTrue(visible(hasContentDescription("Synthetic Channel")))
     }
 
     @Test fun failedExternalFollowExplainsThisAttemptNotAnEarlierDiscoveryError() {

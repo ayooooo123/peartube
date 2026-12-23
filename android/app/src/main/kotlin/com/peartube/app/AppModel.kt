@@ -8485,18 +8485,28 @@ class AppModel(private val app: Application) {
                     limit = 16,
                 )
                 if (searchExternalVideosQuery != browseQuery) return@launch
+                val base = effectiveLoopbackApiUrl(status.value?.apiUrl).orEmpty()
                 res.onSuccess { parsed ->
                     _searchExternalVideos.value = parsed.items
                     _searchExternalCreators.value = parsed.creators.map { c ->
+                        val cleanAvatar = c.avatar.trim()
+                        val avatar = when {
+                            cleanAvatar.startsWith("//") -> "https:$cleanAvatar"
+                            cleanAvatar.startsWith("http://", ignoreCase = true) ||
+                                cleanAvatar.startsWith("https://", ignoreCase = true) -> cleanAvatar
+                            cleanAvatar.startsWith("/") && base.isNotEmpty() -> "$base$cleanAvatar"
+                            else -> ""
+                        }
                         CreatorSuggestion(
                             id = c.id.ifBlank { "${c.source}:${c.url.lowercase(Locale.ROOT)}" },
                             name = c.displayName,
                             handle = c.handle,
                             subscribers = c.subscriberText,
-                            avatarUrl = c.avatarUrl,
+                            avatarUrl = avatar,
                             url = c.url,
                             source = c.source.ifBlank { "youtube" },
                             verified = c.verified,
+                            providerAvatarUrl = c.avatarUrl,
                         )
                     }
                 }

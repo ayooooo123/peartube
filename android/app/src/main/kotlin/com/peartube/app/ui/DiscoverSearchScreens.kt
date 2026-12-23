@@ -4122,7 +4122,7 @@ fun SearchScreen(
                 name = suggestion.name,
                 source = suggestion.source,
                 handle = suggestion.handle.takeIf { it.isNotBlank() },
-                avatarUrl = suggestion.avatarUrl,
+                avatarUrl = suggestion.followAvatarUrl,
             )
         }
     }

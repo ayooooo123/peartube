@@ -194,7 +194,13 @@ export const page = `<!doctype html>
   main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 96px; }
   /* Until the library answers, the page shows only its note: the rooms reveal themselves in their final place,
      so nothing the reader can see moves when the data lands. */
-  .boot { max-width: 1440px; margin: 0 auto; color: var(--dim); font-size: 15px; }
+  .boot { max-width: 1440px; margin: 0 auto; min-height: 60vh; color: var(--dim); font-size: 15px; }
+  .boot-msg { margin: 24px 0 16px; }
+  .boot.err .boot-msg { color: var(--text); }
+  .boot-skel { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; }
+  .boot-skel > i { aspect-ratio: 2 / 3; border-radius: 10px; background: var(--raised); background-image: linear-gradient(90deg, transparent, var(--surface), transparent); background-size: 200% 100%; animation: srcSheen 1.4s linear infinite; }
+  .boot.err .boot-skel { display: none; }
+  @media (prefers-reduced-motion: reduce) { .boot-skel > i { animation: none; background-image: none; } }
   body:not(.loaded) [data-panel] { visibility: hidden; }
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
   h2 .count { color: var(--dim); font-weight: 500; font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -1497,7 +1503,12 @@ export const page = `<!doctype html>
 </header>
 <div id="offlineBar" role="status" hidden>Cannot reach the relay. The page shows the last library it saw.</div>
 <main>
-  <p class="boot" id="bootNote" hidden>Loading the library…</p>
+  <!-- Shown from the first byte: the library space reads as loading, never as a blank page, until /v1/entries lands. -->
+  <div class="boot" id="bootNote" role="status">
+    <p class="boot-msg" id="bootMsg">Loading the library…</p>
+    <button class="btn" id="bootRetry" type="button" hidden>Try again</button>
+    <div class="boot-skel" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
   <form id="authForm" class="card" hidden>
     <div class="field">
       <label for="tokenInput">Access token</label>
@@ -2508,9 +2519,15 @@ function paintBoot () {
   const b = $('bootNote')
   if (!b) return
   b.hidden = needsToken || !!S.loaded
-  if (!b.hidden) b.textContent = S.offline ? 'Cannot reach the relay. Check that it is running, then reload the page.' : 'Loading the library…'
+  const failed = !b.hidden && Boolean(S.loadError)
+  b.classList.toggle('err', failed)
+  $('bootMsg').textContent = !failed ? 'Loading the library…'
+    : S.offline && !S.loadError.status ? 'Cannot reach the relay. Check that it is running, then try again.'
+      : 'The library did not load: ' + S.loadError.message
+  $('bootRetry').hidden = !failed
   document.body.classList.toggle('loaded', !!S.loaded)
 }
+$('bootRetry').onclick = () => { S.loadError = null; paintBoot(); refresh() }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
 // One refresh at a time. A call while one runs gets one more pass after it, never a second set of requests in
 // parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
@@ -2558,9 +2575,13 @@ async function refreshNow () {
     }
     noticeJobs(!S.loaded)
     S.loaded = true
+    S.loadError = null
     restoreMusic()
   } catch (err) {
-    S.offline = !needsToken
+    // A relay that answered with an error is reachable: only a failed fetch means offline.
+    S.offline = !needsToken && !(err && err.status)
+    // Before the first library, the loading space turns into this error with a retry instead of loading forever.
+    S.loadError = err
   }
   paintBoot()
   if (pressing || playerBlocking()) { refreshQueued = true; return }

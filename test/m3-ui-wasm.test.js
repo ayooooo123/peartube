@@ -176,6 +176,7 @@ test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes
     noticeJobs: () => {},
     restoreMusic: () => {},
     recordNetSample: () => {},
+    renderNetPill: () => {},
     pollMirrors: () => {},
     srcActive: () => false,
     refreshSettingsView: () => {},

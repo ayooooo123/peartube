@@ -2512,13 +2512,28 @@ function paintBoot () {
   document.body.classList.toggle('loaded', !!S.loaded)
 }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
-async function refresh () {
+// One refresh at a time. A call while one runs gets one more pass after it, never a second set of requests in
+// parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
+let refreshing = null, refreshAgain = false
+function refresh () {
+  if (refreshing) { refreshAgain = true; return refreshing }
+  refreshing = (async () => {
+    try {
+      do { refreshAgain = false; await refreshNow() } while (refreshAgain)
+    } finally { refreshing = null }
+  })()
+  return refreshing
+}
+async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
+    const status = api('/v1/status')
+    // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
+    if (!S.loaded) status.then(st => { S.status = st; renderNetPill() }, () => {})
     const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
-      api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
+      status, api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
@@ -2564,6 +2579,8 @@ async function loadSettings () {
   try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
   try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
   try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch (err) { void err; S.vault = null }
+  // The page no longer re-reads everything every few seconds, so a pairing already under way shows from the start.
+  try { S.pair = S.settings ? await api('/v1/pair/status') : null } catch (err) { void err; S.pair = null }
   if (S.settings && !needsToken) loadExternalConfig()
   settingsLoaded = true
   if (tab === 'settings') renderSettings()
@@ -11753,6 +11770,10 @@ loadChromecast()
 const events = new EventSource('/v1/events')
 // Left open, each visit's stream keeps a connection to the relay; after six reloads the browser has none left.
 addEventListener('pagehide', () => events.close())
+// The stream tells this page when anything changes, but not what changed while it was down or the page was asleep.
+let eventsOpened = false
+events.onopen = () => { if (eventsOpened) soon(); eventsOpened = true }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') soon() })
 events.onmessage = ev => {
   let event = 'update'
   try { event = JSON.parse(ev.data).event } catch {}
@@ -11763,10 +11784,29 @@ events.onmessage = ev => {
     askGlobal().catch(() => {})
   }
 }
-setInterval(() => {
-  const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
-  if (busy || document.visibilityState === 'visible') refresh()
-}, 4000)
+// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing); /v1/events says when the
+// library, sources, jobs or settings change. While work runs, the whole state is read every tick.
+async function pollStatus () {
+  if (!S.loaded || refreshing) return
+  const was = S.offline
+  try {
+    S.status = await api('/v1/status')
+    S.offline = false
+    recordNetSample(S.status)
+  } catch (err) {
+    void err
+    S.offline = !needsToken
+  }
+  // Back from offline: what changed meanwhile came through no event this page heard.
+  if (was && !S.offline) return refresh()
+  if (!pressing && !playerBlocking()) render()
+}
+function refreshTick () {
+  const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
+  if (busy) return refresh()
+  if (document.visibilityState === 'visible') return pollStatus()
+}
+setInterval(refreshTick, 4000)
 setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
 setInterval(() => { if (!tvsOpen() && S.cast && S.cast.session) loadCast() }, 5000)
 setInterval(() => { if (tvsOpen() || (S.chromecast && S.chromecast.status && S.chromecast.status.active)) loadChromecast() }, 5000)

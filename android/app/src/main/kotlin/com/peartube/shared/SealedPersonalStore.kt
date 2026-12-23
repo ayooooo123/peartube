@@ -148,6 +148,15 @@ object SealedPersonalBlob {
  * offline restores after app updates or vault unlocks.
  */
 object DiscoverAccountKeyLogic {
+    /** The external avatar URL to sync or persist, or "" for local path/proxy values. */
+    fun normalizeAvatarUrl(raw: String): String {
+        val clean = raw.trim()
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        return if (normalized.startsWith("https://", ignoreCase = true) ||
+            normalized.startsWith("http://", ignoreCase = true)
+        ) normalized else ""
+    }
+
     fun resolveChannelId(source: String, id: String, channelId: String = ""): String {
         val explicit = channelId.trim()
         if (explicit.isNotEmpty()) return explicit
@@ -183,12 +192,14 @@ object DiscoverAccountKeyLogic {
         url: String,
         handle: String,
         channelId: String = "",
+        avatarUrl: String = "",
         followedAt: Long = 0L,
         nowMs: Long = System.currentTimeMillis(),
     ): JSONObject {
         val cleanSource = source.trim().lowercase(Locale.ROOT).ifBlank { "web" }
         val resolvedChannelId = resolveChannelId(cleanSource, id, channelId)
         val cleanId = id.trim().ifBlank { if (resolvedChannelId.isNotEmpty()) "$cleanSource:$resolvedChannelId" else url.trim() }
+        val cleanAvatarUrl = normalizeAvatarUrl(avatarUrl)
         return JSONObject()
             .put("source", cleanSource)
             .put("id", cleanId)
@@ -197,6 +208,7 @@ object DiscoverAccountKeyLogic {
             .put("handle", handle)
             .apply {
                 if (resolvedChannelId.isNotEmpty()) put("channelId", resolvedChannelId)
+                if (cleanAvatarUrl.isNotEmpty()) put("avatarUrl", cleanAvatarUrl)
             }
             .put("addedAt", if (followedAt > 0L) followedAt else nowMs)
     }

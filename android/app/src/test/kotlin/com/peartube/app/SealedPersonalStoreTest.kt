@@ -130,4 +130,31 @@ class SealedPersonalStoreTest {
         assertEquals("youtube", payload.getString("source"))
         assertEquals(1_765_000_000_000L, payload.getLong("addedAt"))
     }
+
+    @Test
+    fun discoverAccountPayloadPreservesExternalAvatarAndDropsLocalProxyPaths() {
+        val external = DiscoverAccountKeyLogic.buildAccountPayload(
+            source = "youtube",
+            id = "youtube:UCsyntheticChannel123456",
+            name = "Synthetic Channel",
+            url = "https://www.youtube.com/channel/UCsyntheticChannel123456",
+            handle = "",
+            channelId = "",
+            avatarUrl = "//img.example.test/synthetic-avatar.jpg",
+            followedAt = 1_765_000_000_000L,
+        )
+        assertEquals("https://img.example.test/synthetic-avatar.jpg", external.getString("avatarUrl"))
+
+        val proxied = DiscoverAccountKeyLogic.buildAccountPayload(
+            source = "youtube",
+            id = "youtube:UCsyntheticChannel123456",
+            name = "Synthetic Channel",
+            url = "https://www.youtube.com/channel/UCsyntheticChannel123456",
+            handle = "",
+            channelId = "",
+            avatarUrl = "/v1/discover/thumb/0123456789abcdef0123",
+            followedAt = 1_765_000_000_000L,
+        )
+        assertNull(proxied.opt("avatarUrl"))
+    }
 }

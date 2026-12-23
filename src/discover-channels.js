@@ -1,6 +1,7 @@
 // InnerTube YouTube search + channel browsing, plus native Rumble video playback
 // via Rumble's public oEmbed and embedJS endpoints (no HTML scraping or challenge bypass).
 import { acquireIdFor, asText, parseYoutubeFeedXml } from './discover-feeds.js'
+import { normalizeCreatorAvatarUrl } from './discover-store.js'
 import { BROWSER_UA } from './external/http-client.js'
 import { extractYoutubeVideoId, fetchYoutubeInnerTubePlayer } from './discover-platforms.js'
 
@@ -136,6 +137,7 @@ function parseYtChannelRenderer(c, registerThumb) {
     url: `https://www.youtube.com/channel/${cid}`,
     channelId: cid,
     avatar: rawAvatar && registerThumb ? registerThumb(rawAvatar) : '',
+    avatarUrl: normalizeCreatorAvatarUrl(rawAvatar),
     subscriberText,
     verified,
     followedAt: 0,

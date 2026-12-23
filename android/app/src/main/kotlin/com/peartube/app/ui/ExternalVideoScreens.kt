@@ -429,7 +429,7 @@ fun ExternalVideoWatchScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    LoopbackAvatar(apiUrl, creator.avatar, creator.displayName, platform, Modifier.size(42.dp))
+                                    CreatorAvatar(apiUrl, creator.avatar, creator.displayName, platform, Modifier.size(42.dp))
                                     Column {
                                         Text(creator.displayName, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -876,7 +876,7 @@ fun CreatorChannelScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                LoopbackAvatar(
+                                CreatorAvatar(
                                     apiUrl = apiUrl,
                                     path = profile.avatar,
                                     name = profile.displayName,

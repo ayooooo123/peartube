@@ -12,6 +12,35 @@ import org.junit.Test
 class DiscoverApiTest {
 
     @Test
+    fun parsesCreatorAvatarUrlForAccountSyncAndDisplayFallback() {
+        val external = "https://img.example.test/synthetic-avatar.jpg"
+        val withProxy = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "youtube:UCsyntheticChannel123456")
+                .put("source", "youtube")
+                .put("name", "Synthetic Channel")
+                .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456")
+                .put("channelId", "UCsyntheticChannel123456")
+                .put("avatar", "/v1/discover/thumb/0123456789abcdef0123")
+                .put("avatarUrl", external)
+                .put("followedAt", 1763500000000L),
+        )
+        assertEquals("/v1/discover/thumb/0123456789abcdef0123", withProxy.avatar)
+        assertEquals(external, withProxy.avatarUrl)
+
+        val directAvatar = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "rumble:c/synthetic")
+                .put("source", "rumble")
+                .put("name", "Synthetic Channel")
+                .put("url", "https://rumble.com/c/synthetic")
+                .put("avatar", "//img.example.test/synthetic-avatar.jpg"),
+        )
+        assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatar)
+        assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatarUrl)
+    }
+
+    @Test
     fun parsesDiscoverCreatorWithAvatarAndOptionalNulls() {
         val full = DiscoverCreator.from(
             JSONObject()

@@ -65,6 +65,12 @@ function loadEncryptedCreators(file, decryptAtRest) {
   }
 }
 
+export function normalizeCreatorAvatarUrl(raw) {
+  const clean = typeof raw === 'string' ? raw.trim() : ''
+  if (clean.startsWith('//')) return `https:${clean}`
+  return /^https?:\/\//i.test(clean) ? clean : ''
+}
+
 function savePlaintextCreators(file, creators) {
   writeJsonState(file, { version: 1, creators }, { mode: 0o600 })
 }
@@ -104,7 +110,7 @@ export function buildDirectCreatorRecord(payload, now) {
     name: (fallbackName || derivedChannelId).slice(0, 120),
     url: rawUrl,
     channelId: derivedChannelId,
-    avatarUrl: typeof payload.avatarUrl === 'string' ? payload.avatarUrl : '',
+    avatarUrl: normalizeCreatorAvatarUrl(payload.avatarUrl),
     followedAt:
       Number.isFinite(savedFollowedAt) && savedFollowedAt > 0 ? Math.floor(savedFollowedAt) : now()
   }

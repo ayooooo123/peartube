@@ -1,6 +1,7 @@
 package com.peartube.app
 
 import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.formatBytes
 import com.peartube.shared.mapLoopbackRouteToHrpc
@@ -882,6 +883,8 @@ data class DiscoverCreator(
     val verified: Boolean = false,
     val followedAt: Long = 0L,
     val followed: Boolean = false,
+    /** The external avatar URL, kept for account sync; [avatar] may be a local proxy path. */
+    val avatarUrl: String = "",
 ) {
     val displayName: String get() = name.ifBlank { handle }.ifBlank { id }
 
@@ -897,6 +900,11 @@ data class DiscoverCreator(
             } else {
                 followedAt > 0L
             }
+            val avatarRaw = optCleanString(json, "avatar")
+            val avatarUrl = DiscoverAccountKeyLogic.normalizeAvatarUrl(
+                optCleanString(json, "avatarUrl"),
+            ).ifBlank { DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw) }
+            val avatarDisplay = DiscoverAccountKeyLogic.normalizeAvatarUrl(avatarRaw).ifBlank { avatarRaw }
             return DiscoverCreator(
                 id = id,
                 source = source,
@@ -904,11 +912,12 @@ data class DiscoverCreator(
                 name = name,
                 url = optCleanString(json, "url"),
                 channelId = optCleanString(json, "channelId"),
-                avatar = optCleanString(json, "avatar").ifBlank { optCleanString(json, "avatarUrl") },
+                avatar = avatarDisplay.ifBlank { avatarUrl },
                 subscriberText = optCleanString(json, "subscriberText").ifBlank { optCleanString(json, "subscribers") },
                 verified = json.optBoolean("verified", false),
                 followedAt = followedAt,
                 followed = followed,
+                avatarUrl = avatarUrl,
             )
         }
     }
@@ -2185,12 +2194,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         name: String? = null,
         channelId: String? = null,
         handle: String? = null,
+        avatarUrl: String? = null,
     ): Result<DiscoverFollowResponse> {
         val payload = JSONObject().put("url", url.trim()).apply {
             source?.trim()?.takeIf { it.isNotEmpty() }?.let { put("source", it.lowercase(Locale.ROOT)) }
             name?.trim()?.takeIf { it.isNotEmpty() }?.let { put("name", it) }
             channelId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("channelId", it) }
             handle?.trim()?.takeIf { it.isNotEmpty() }?.let { put("handle", it) }
+            avatarUrl?.let { DiscoverAccountKeyLogic.normalizeAvatarUrl(it) }
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { put("avatarUrl", it) }
         }
         return requestJson(
             method = "POST",

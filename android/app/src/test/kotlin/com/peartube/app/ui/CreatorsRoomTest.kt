@@ -27,6 +27,7 @@ import com.peartube.app.LibraryCatalog
 import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.shared.RecentWatchEntry
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -186,7 +187,19 @@ class CreatorsRoomTest {
     @Test fun feedCardCreatorExternalAvatarRendersImage() {
         val external = "https://yt3.googleusercontent.com/synthetic-card-avatar"
         seedExternalAvatar(external)
-        val creator = syntheticCreator(external)
+        // Persisted creators may carry only the raw avatarUrl; the feed-card author must use it
+        // without borrowing the Following rail's differently named avatar.
+        val creator = DiscoverCreator.from(
+            JSONObject()
+                .put("id", "youtube:UCsyntheticChannel123456")
+                .put("source", "youtube")
+                .put("name", "Synthetic Channel")
+                .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456")
+                .put("channelId", "UCsyntheticChannel123456")
+                .put("avatarUrl", external)
+                .put("followedAt", 1L)
+                .put("followed", true),
+        )
         model.discoverCreators.value = listOf(creator)
         model.discoverFeed.value = DiscoverFeed(
             creators = listOf(creator),
@@ -198,7 +211,7 @@ class CreatorsRoomTest {
                     itemId = "synthetic-video",
                     title = "Synthetic video",
                     creatorId = creator.id,
-                    creatorName = creator.name,
+                    creatorName = "Feed Card Author",
                     creatorUrl = creator.url,
                     url = "https://www.youtube.com/watch?v=synthetic-video",
                 ),
@@ -207,7 +220,7 @@ class CreatorsRoomTest {
         activity.setContent { CreatorsFeed(model, catalog, {}) }
         rule.waitForIdle()
         assertTrue(visible(hasText("Synthetic video")))
-        assertTrue(visible(hasContentDescription("Synthetic Channel")))
+        assertTrue(visible(hasContentDescription("Feed Card Author")))
     }
 
     @Test fun failedExternalFollowExplainsThisAttemptNotAnEarlierDiscoveryError() {

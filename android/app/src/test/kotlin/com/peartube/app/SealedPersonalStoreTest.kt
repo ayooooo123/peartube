@@ -164,5 +164,17 @@ class SealedPersonalStoreTest {
 
         val proxied = buildSyntheticAvatarPayload("/v1/discover/thumb/0123456789abcdef0123")
         assertNull(proxied.opt("avatarUrl"))
+
+        for (loopback in listOf(
+            "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://127.5.5.5/v1/discover/thumb/0123456789abcdef0123",
+            "http://localhost:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://[::1]:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://peartube.ipc/v1/discover/thumb/0123456789abcdef0123",
+            "http://0.0.0.0/v1/discover/thumb/0123456789abcdef0123",
+        )) {
+            assertNull("loopback avatar must not enter the account payload: $loopback",
+                buildSyntheticAvatarPayload(loopback).opt("avatarUrl"))
+        }
     }
 }

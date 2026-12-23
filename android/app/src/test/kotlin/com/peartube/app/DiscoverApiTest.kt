@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -8,6 +9,17 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedInputStream
+import java.lang.reflect.InvocationTargetException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
 
 class DiscoverApiTest {
 
@@ -68,6 +80,25 @@ class DiscoverApiTest {
         )
         assertEquals("/v1/discover/thumb/0123456789abcdef0123", watchCreator.avatar)
         assertEquals(external, watchCreator.avatarUrl())
+
+        for (loopback in listOf(
+            "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://localhost:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://[::1]:8174/v1/discover/thumb/0123456789abcdef0123",
+            "http://[::ffff:127.0.0.1]/v1/discover/thumb/0123456789abcdef0123",
+            "http://peartube.ipc/v1/discover/thumb/0123456789abcdef0123",
+            "http://0.0.0.0/v1/discover/thumb/0123456789abcdef0123",
+        )) {
+            val rejected = DiscoverCreator.from(
+                JSONObject()
+                    .put("id", "youtube:UCsyntheticChannel123456")
+                    .put("source", "youtube")
+                    .put("name", "Synthetic Channel")
+                    .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456")
+                    .put("avatarUrl", loopback),
+            )
+            assertEquals("loopback avatar must be dropped: $loopback", "", rejected.avatarUrl())
+        }
     }
 
     @Test
@@ -317,5 +348,204 @@ class DiscoverApiTest {
             name = "Veritasium",
         )
         assertNull(missing)
+    }
+
+    @Test
+    fun loopbackApiFollowPreservesOnlyExternalAvatarUrls() = runBlocking {
+        StubLoopbackServer { request ->
+            if (request.path == "/v1/discover/creators") {
+                JSONObject()
+                    .put(
+                        "creator",
+                        JSONObject()
+                            .put("id", "youtube:UCsyntheticChannel123456")
+                            .put("source", "youtube")
+                            .put("name", "Synthetic Channel")
+                            .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456"),
+                    )
+                    .put(
+                        "creators",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("id", "youtube:UCsyntheticChannel123456")
+                                .put("source", "youtube")
+                                .put("name", "Synthetic Channel")
+                                .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456"),
+                        ),
+                    )
+                    .toString()
+            } else {
+                "{}"
+            }
+        }.use { server ->
+            val api = LoopbackApi { server.url }
+            followWithAvatar(api, "https://img.example.test/synthetic-follow.jpg")
+            followWithAvatar(api, "//img.example.test/protocol-relative.jpg")
+            followWithAvatar(api, "http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123")
+            followWithAvatar(api, "http://localhost:8174/v1/discover/thumb/0123456789abcdef0123")
+            followWithAvatar(api, "http://[::1]:8174/v1/discover/thumb/0123456789abcdef0123")
+            followWithAvatar(api, "http://peartube.ipc/v1/discover/thumb/0123456789abcdef0123")
+            followWithAvatar(api, "/v1/discover/thumb/0123456789abcdef0123")
+            val bodies = server.requests.map { it.body }
+            assertEquals(7, bodies.size)
+            assertTrue(server.requests.all { it.path == "/v1/discover/creators" && it.method == "POST" })
+            assertEquals("https://img.example.test/synthetic-follow.jpg", bodies[0].optString("avatarUrl"))
+            assertEquals("https://img.example.test/protocol-relative.jpg", bodies[1].optString("avatarUrl"))
+            for (index in 2..6) {
+                assertFalse("loopback or proxy avatar must not be sent", bodies[index].has("avatarUrl"))
+            }
+        }
+    }
+
+    private suspend fun followWithAvatar(api: LoopbackApi, avatarUrl: String): Any? {
+        val method = LoopbackApi::class.java.methods.firstOrNull { candidate ->
+            candidate.name.startsWith("followDiscoverCreator-") &&
+                candidate.parameterTypes.size == 7 &&
+                candidate.parameterTypes[5] == String::class.java &&
+                candidate.parameterTypes[6] == Continuation::class.java
+        }
+        assertNotNull("LoopbackApi.followDiscoverCreator should accept avatarUrl", method)
+        return suspendCoroutine<Any?> { continuation ->
+            val outcome = try {
+                method!!.invoke(
+                    api,
+                    "https://www.youtube.com/channel/UCsyntheticChannel123456",
+                    null,
+                    "Synthetic Channel",
+                    "UCsyntheticChannel123456",
+                    null,
+                    avatarUrl,
+                    continuation,
+                )
+            } catch (t: InvocationTargetException) {
+                continuation.resumeWithException(t.targetException)
+                return@suspendCoroutine
+            } catch (t: Throwable) {
+                continuation.resumeWithException(t)
+                return@suspendCoroutine
+            }
+            if (outcome !== COROUTINE_SUSPENDED) continuation.resume(outcome)
+        }
+    }
+}
+
+internal data class StubHttpRequest(val method: String, val path: String, val body: JSONObject)
+
+internal class StubLoopbackServer(
+    private val respond: (StubHttpRequest) -> String,
+) : AutoCloseable {
+    val requests = CopyOnWriteArrayList<StubHttpRequest>()
+    private val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val url: String = "http://127.0.0.1:${socket.localPort}"
+    private val running = AtomicBoolean(true)
+    private val thread = Thread({
+        while (running.get()) {
+            try {
+                socket.accept().use { client ->
+                    client.soTimeout = 5000
+                    val input = BufferedInputStream(client.getInputStream())
+                    val requestLine = readLine(input) ?: return@use
+                    var contentLength = 0
+                    var chunked = false
+                    while (true) {
+                        val line = readLine(input) ?: break
+                        if (line.isEmpty()) break
+                        val separator = line.indexOf(':')
+                        if (separator > 0) {
+                            val name = line.substring(0, separator).trim()
+                            val value = line.substring(separator + 1).trim()
+                            if (name.equals("content-length", ignoreCase = true)) {
+                                contentLength = value.toIntOrNull() ?: 0
+                            } else if (name.equals("transfer-encoding", ignoreCase = true) &&
+                                value.contains("chunked", ignoreCase = true)
+                            ) {
+                                chunked = true
+                            }
+                        }
+                    }
+                    val bytes = if (chunked) {
+                        readChunkedBody(input)
+                    } else {
+                        val fixed = ByteArray(contentLength)
+                        var read = 0
+                        while (read < contentLength) {
+                            val count = input.read(fixed, read, contentLength - read)
+                            if (count < 0) break
+                            read += count
+                        }
+                        if (read == fixed.size) fixed else fixed.copyOf(read)
+                    }
+                    val parts = requestLine.split(' ')
+                    val path = parts.getOrNull(1)?.substringBefore('?').orEmpty()
+                    val body = if (bytes.isNotEmpty()) {
+                        runCatching { JSONObject(String(bytes, Charsets.UTF_8)) }.getOrElse { JSONObject() }
+                    } else {
+                        JSONObject()
+                    }
+                    val request = StubHttpRequest(parts.getOrNull(0).orEmpty(), path, body)
+                    requests += request
+                    val payload = respond(request).toByteArray(Charsets.UTF_8)
+                    val out = client.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                            "Content-Length: ${payload.size}\r\nConnection: close\r\n\r\n")
+                            .toByteArray(Charsets.UTF_8),
+                    )
+                    out.write(payload)
+                    out.flush()
+                }
+            } catch (_: Throwable) {
+                if (!running.get()) return@Thread
+            }
+        }
+    }, "stub-loopback-http").apply {
+        isDaemon = true
+        start()
+    }
+
+    override fun close() {
+        running.set(false)
+        runCatching { socket.close() }
+        thread.join(3000)
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        while (true) {
+            val line = readLine(input) ?: break
+            val size = line.substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (size == 0) {
+                while (true) {
+                    val trailer = readLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            val chunk = ByteArray(size)
+            var read = 0
+            while (read < size) {
+                val count = input.read(chunk, read, size - read)
+                if (count < 0) break
+                read += count
+            }
+            out.write(chunk, 0, read)
+            readLine(input)
+        }
+        return out.toByteArray()
+    }
+
+    private fun readLine(input: BufferedInputStream): String? {
+        val line = StringBuilder()
+        var last = -1
+        while (true) {
+            val next = input.read()
+            if (next < 0) return if (line.isEmpty()) null else line.toString()
+            if (next == '\n'.code) {
+                if (last == '\r'.code && line.isNotEmpty()) line.setLength(line.length - 1)
+                return line.toString()
+            }
+            line.append(next.toChar())
+            last = next
+        }
     }
 }

@@ -43,11 +43,7 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
     return new Promise((resolve, reject) => {
       const answer = () =>
         resolve(
-          path === '/v1/entries'
-            ? { results: [{ id: 'a' }] }
-            : path === '/v1/jobs'
-              ? { jobs }
-              : {}
+          path === '/v1/entries' ? { results: [{ id: 'a' }] } : path === '/v1/jobs' ? { jobs } : {}
         )
       ;(path === hold ? held : pending).push({ answer, reject })
     })
@@ -74,7 +70,7 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
     'const updateVideoQueueControls = noop, recordNetSample = noop, renderNetPill = noop, renderPills = noop',
     'const noticeJobs = noop, restoreMusic = noop, render = noop, pollMirrors = noop',
     'const refreshSettingsView = noop, paintExternalSettings = noop, $ = (id) => dom[id] || null',
-    "document.body = dom.body",
+    'document.body = dom.body',
     block('paintBoot'),
     /\nlet refreshing = null, refreshAgain = false\n/.test(script)
       ? 'let refreshing = null, refreshAgain = false'
@@ -122,7 +118,11 @@ test('the idle tick reads only /v1/status; a running job keeps the whole state f
 test('the loading state shows before /v1/entries answers and gives way to the library', async () => {
   const boot = page.match(/<[a-z]+ class="boot" id="bootNote"[^>]*>/)
   assert.ok(boot, 'the page has the boot note')
-  assert.doesNotMatch(boot[0], /\bhidden\b/, 'the loading note shows from the first byte, before any script runs')
+  assert.doesNotMatch(
+    boot[0],
+    /\bhidden\b/,
+    'the loading note shows from the first byte, before any script runs'
+  )
 
   const h = harness({ loaded: false, hold: '/v1/entries' })
   h.paintBoot() // the page paints its boot state before the first refresh

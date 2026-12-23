@@ -892,7 +892,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             hidden_gop_bytes: 0,
             mse_gop: Vec::new(),
             mse_seq: 0,
-            mse_min_dts: 0,
+            mse_clock: MseClock::default(),
             mse_started: false,
             seek_target: None,
             audio_seek_target: None,
@@ -2454,6 +2454,21 @@ mod tests {
 
     /// Plays a Matroska file with these blocks through the ABI. Returns what the browser gets.
     fn browser_gets(units: &[HevcUnit], mode: i32) -> Vec<HevcUnit> {
+        let mut got = Vec::new();
+        play_through_abi(units, mode, |step, out| match step {
+            STEP_MSE_SEGMENT => got.extend(fmp4_samples(out)),
+            STEP_VIDEO_PACKET => got.push((
+                (pt_out_pts() * 1_000.0).round() as i64,
+                pt_out_w() != 0,
+                hevc_sample_nals(out),
+            )),
+            _ => {}
+        });
+        got
+    }
+
+    /// Plays a Matroska file with these blocks through the ABI and hands each output to `each`.
+    fn play_through_abi(units: &[HevcUnit], mode: i32, mut each: impl FnMut(i32, &[u8])) {
         let file = build_hevc_mkv(units);
         let len = file.len() as u64;
         pt_cache_clear_all();
@@ -2468,22 +2483,17 @@ mod tests {
         let ext = b"mkv";
         assert_eq!(unsafe { pt_open(ext.as_ptr(), ext.len()) }, 0);
         assert_eq!(pt_configure(0, -1, -1, mode), 0);
-        let mut got = Vec::new();
         let mut ended = false;
         for _ in 0..1_000 {
             let step = pt_step();
-            let out = || unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
             match step {
                 STEP_EOF => {
                     ended = true;
                     break;
                 }
-                STEP_MSE_SEGMENT => got.extend(fmp4_samples(out())),
-                STEP_VIDEO_PACKET => got.push((
-                    (pt_out_pts() * 1_000.0).round() as i64,
-                    pt_out_w() != 0,
-                    hevc_sample_nals(out()),
-                )),
+                STEP_MSE_SEGMENT | STEP_VIDEO_PACKET => {
+                    each(step, unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) })
+                }
                 STEP_MSE_INIT | STEP_YIELD | STEP_YIELD_BLOCK => {}
                 other => panic!("step {other}"),
             }
@@ -2492,7 +2502,60 @@ mod tests {
         pt_close();
         pt_cache_clear_all();
         ffi::test_host::clear();
-        got
+    }
+
+    /// Each sample of one fMP4 segment as (decode time, presentation time) in 90 kHz ticks.
+    fn fmp4_sample_times(seg: &[u8]) -> Vec<(i64, i64)> {
+        let u32_at = |at: usize| u32::from_be_bytes(seg[at..at + 4].try_into().unwrap());
+        let find = |name: &[u8]| seg.windows(4).position(|w| w == name).unwrap() + 4;
+        let tfdt = find(b"tfdt") + 4;
+        let mut dts = i64::from_be_bytes(seg[tfdt..tfdt + 8].try_into().unwrap());
+        let trun = find(b"trun") + 4;
+        let mut times = Vec::new();
+        for i in 0..u32_at(trun) as usize {
+            let at = trun + 8 + i * 16;
+            times.push((dts, dts + i64::from(u32_at(at + 12) as i32)));
+            dts += i64::from(u32_at(at));
+        }
+        times
+    }
+
+    /// A B-pyramid stream (decode order I, then P+4, B+2, b+1, b+3 per mini-GOP) at 24000/1001 fps
+    /// with millisecond Matroska times, as an H.264 Blu-ray remux carries it. Every picture must
+    /// decode no later than it shows: a browser handed a later decode time removes buffered
+    /// pictures as overlaps, splits the buffered range and freezes the picture at the gap.
+    #[test]
+    fn browser_decodes_every_reordered_picture_before_it_shows() {
+        let ms = |frame: i64| (frame * 1001 + 12) / 24;
+        let mut blocks: Vec<HevcUnit> = Vec::new();
+        for gop in 0..3i64 {
+            let first = gop * 21;
+            blocks.push((ms(first), true, vec![(32, 1), (33, 2), (34, 3), (19, gop as u8)]));
+            for mini in 0..5 {
+                let base = first + mini * 4;
+                for step in [4, 2, 1, 3] {
+                    blocks.push((ms(base + step), false, vec![(1, (base + step) as u8)]));
+                }
+            }
+        }
+        let mut samples = Vec::new();
+        play_through_abi(&blocks, MODE_MSE, |step, out| {
+            if step == STEP_MSE_SEGMENT {
+                samples.extend(fmp4_sample_times(out));
+            }
+        });
+        assert_eq!(samples.len(), blocks.len(), "every picture reaches the browser");
+        for pair in samples.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "decode times rise: {pair:?}");
+        }
+        for &(dts, pts) in &samples {
+            assert!(dts <= pts, "picture at {pts} decodes later, at {dts}");
+        }
+        let mut shown: Vec<i64> = samples.iter().map(|&(_, pts)| pts / 90).collect();
+        shown.sort_unstable();
+        let mut expected: Vec<i64> = blocks.iter().map(|b| b.0).collect();
+        expected.sort_unstable();
+        assert_eq!(shown, expected, "presentation times are unchanged");
     }
 
     /// At the end of each group the last picture has no RPU, and a block without a picture has it.

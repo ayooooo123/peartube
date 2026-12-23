@@ -545,6 +545,7 @@ test('switching to an audio track lite cannot decode goes back to the previous t
     "    } else if (m.type === 'subReady') {",
     {
       p,
+      player: p,
       $,
       seekTo: (t, o) => seeks.push({ t, o }),
       showStatus: (text, isErr) => statuses.push({ text, isErr }),
@@ -568,6 +569,7 @@ test('unsupported subtitles turn off without a seek', () => {
     "    } else if (m.type === 'subReady') {",
     {
       p,
+      player: p,
       $: () => sub,
       seekTo: (t, o) => seeks.push({ t, o }),
       showStatus: (text) => statuses.push(text),
@@ -586,18 +588,18 @@ test('recovery after a seek back resumes at the next keyframe after the error, n
   for (let i = 0; i < 28; i++) kfs.push(Number((i * 4.004).toFixed(3)))
   const r = bootMseErrorPath({ webCodecs: false, keyframes: kfs, at: 99 })
   r.video.onerror()
-  assert.equal(r.seeks.at(-1).t, 100.1)
+  assert.equal(r.seeks.at(-1)?.t, 100.1)
   // The user seeks back to 20 s; the next error lands at 20.5 s.
   r.setNow(20.5)
   r.video.onerror()
-  assert.equal(r.seeks.at(-1).t, 24.024, 'resumes at the keyframe after 20.5 s')
+  assert.equal(r.seeks.at(-1)?.t, 24.024, 'resumes at the keyframe after 20.5 s')
 
   // A short seek back keeps the try count but still resumes after the error, not past the old target.
   const near = bootMseErrorPath({ webCodecs: false, keyframes: kfs, at: 99 })
   near.video.onerror()
   near.setNow(80.5)
   near.video.onerror()
-  assert.equal(near.seeks.at(-1).t, 84.084, 'resumes at the keyframe after 80.5 s')
+  assert.equal(near.seeks.at(-1)?.t, 84.084, 'resumes at the keyframe after 80.5 s')
   assert.equal(near.p.mseRecoverTries, 2)
 })
 

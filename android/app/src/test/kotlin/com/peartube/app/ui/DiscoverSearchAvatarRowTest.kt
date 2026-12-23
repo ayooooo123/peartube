@@ -270,8 +270,9 @@ class DiscoverSearchAvatarRowTest {
                 "Search top result and creator row should both draw the proxy avatar (found ${avatars.size})",
                 avatars.size >= 2,
             )
-            assertTrue(visible(hasText("Follow") and hasClickAction()))
-            rule.onAllNodes(hasText("Follow") and hasClickAction()).onFirst().performClick()
+            val followButton = hasText("Follow", substring = true) and hasClickAction()
+            assertTrue(visible(followButton))
+            rule.onAllNodes(followButton).onFirst().performClick()
             rule.waitUntil(10_000) {
                 shadowOf(Looper.getMainLooper()).idle()
                 server.requests.any { it.path == "/v1/discover/creators" && it.method == "POST" }

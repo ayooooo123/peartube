@@ -5196,10 +5196,18 @@ fun SearchScreen(
                                     }
                                 }
                             } else if (rankedCatalogItems.isEmpty() && matchedFilms.isEmpty()) {
+                                val catalogMessage = when {
+                                    !catalogMatch -> null
+                                    catalogSearch.error != null -> catalogSearch.error
+                                    catalogSearch.note == "Clearnet metadata disabled" ->
+                                        "Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."
+                                    catalogSearch.note != null -> catalogSearch.note
+                                    else -> null
+                                }
                                 item(key = "movietv-empty") {
                                     Text(
-                                        text = "No movies or shows match \"$activeQuery\".",
-                                        color = Dim,
+                                        text = catalogMessage ?: "No movies or shows match \"$activeQuery\".",
+                                        color = if (catalogSearch.error != null && catalogMatch) Danger else Dim,
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                                     )

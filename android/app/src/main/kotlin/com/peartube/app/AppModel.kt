@@ -1049,6 +1049,7 @@ data class CatalogSearchState(
     val movies: List<CatalogBrowseItem> = emptyList(),
     val series: List<CatalogBrowseItem> = emptyList(),
     val error: String? = null,
+    val note: String? = null,
 ) {
     val totalCount: Int get() = movies.size + series.size
     val allItems: List<CatalogBrowseItem> get() = movies + series
@@ -11705,7 +11706,7 @@ class AppModel(private val app: Application) {
         }
         val previous = catalogSearch.value
         catalogSearch.value = if (previous.query == q) {
-            previous.copy(busy = true, error = null)
+            previous.copy(busy = true, error = null, note = null)
         } else {
             CatalogSearchState(query = q, busy = true)
         }
@@ -11717,10 +11718,22 @@ class AppModel(private val app: Application) {
                     val moviesRes = moviesDef.await()
                     val seriesRes = seriesDef.await()
                     if (seq != catalogSearchSeq) return@coroutineScope
-                    val movies = moviesRes.getOrNull()?.items.orEmpty()
-                    val series = seriesRes.getOrNull()?.items.orEmpty()
-                    val err = if (movies.isEmpty() && series.isEmpty()) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
+                    val movieResult = moviesRes.getOrNull()
+                    val seriesResult = seriesRes.getOrNull()
+                    val movies = movieResult?.items.orEmpty()
+                    val series = seriesResult?.items.orEmpty()
+                    val empty = movies.isEmpty() && series.isEmpty()
+                    val err = if (empty) {
+                        moviesRes.exceptionOrNull()?.message
+                            ?: seriesRes.exceptionOrNull()?.message
+                            ?: movieResult?.error?.takeIf { it.isNotBlank() }
+                            ?: seriesResult?.error?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                    val note = if (empty) {
+                        movieResult?.note?.takeIf { it.isNotBlank() }
+                            ?: seriesResult?.note?.takeIf { it.isNotBlank() }
                     } else {
                         null
                     }
@@ -11730,6 +11743,7 @@ class AppModel(private val app: Application) {
                         movies = movies,
                         series = series,
                         error = err,
+                        note = note,
                     )
                 }
             } catch (e: Exception) {
@@ -11738,6 +11752,7 @@ class AppModel(private val app: Application) {
                     catalogSearch.value = catalogSearch.value.copy(
                         busy = false,
                         error = e.message,
+                        note = null,
                     )
                 }
             }

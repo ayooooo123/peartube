@@ -73,6 +73,7 @@ import com.peartube.app.findIn
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
+import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
@@ -80,9 +81,11 @@ import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
 import com.peartube.app.recordWatchedDiscoverUrl
 import com.peartube.app.refreshExternalStream
+import com.peartube.app.shouldRetryRefreshedStreamUrl
 import com.peartube.app.resolveExternalCandidate
 import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
+import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import com.peartube.shared.DiscoverAccountKeyLogic
@@ -206,6 +209,7 @@ data class TvPlaybackRecoveryState(
     val active: Boolean = false,
     val statusText: String = "",
     val exhausted: Boolean = false,
+    val exhaustedMessage: String = "",
 )
 
 data class ActiveExternalPlayback(
@@ -5635,6 +5639,7 @@ class TvModel(
 
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
         val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
+        val isBadRequest = !manualRetry && isUpstreamBadRequestFailure(effectiveError)
         playbackRecoveryJob = scope.launch {
             try {
                 var exhausted = false
@@ -5658,23 +5663,48 @@ class TvModel(
                         is StreamRecoveryAction.RetryCurrent -> {
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = "Reconnecting stream (${action.attempt}/${action.maxAttempts})…",
+                                statusText = if (isBadRequest) {
+                                    "Refreshing stream link after HTTP 400…"
+                                } else {
+                                    "Reconnecting stream (${action.attempt}/${action.maxAttempts})…"
+                                },
                             )
                             if (!manualRetry && action.delayMs > 0L) {
                                 delay(action.delayMs)
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
                             var nextUrl = playback.streamUrl
+                            var refreshedUrl = ""
+                            var refreshedToken = ""
+                            var refreshSucceeded = false
                             if (ext != null && ext.token.isNotBlank()) {
                                 val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
-                                val refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedToken = refreshed?.token.orEmpty()
+                                refreshSucceeded = refreshed?.refreshed == true
                                 if (refreshedUrl.isNotBlank()) {
                                     nextUrl = refreshedUrl
                                 }
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
-                            val updatedExt = ext?.copy(retryAttempt = action.attempt)
+                            val updatedExt = ext?.let { current ->
+                                current.copy(
+                                    token = refreshedToken.ifBlank { current.token },
+                                    retryAttempt = action.attempt,
+                                )
+                            }
                             if (ext == null) localRetryAttempt = action.attempt
+                            if (
+                                isBadRequest && isExternal &&
+                                !shouldRetryRefreshedStreamUrl(playback.streamUrl, refreshedUrl, refreshSucceeded)
+                            ) {
+                                // Refreshing produced neither a new link nor an upstream refresh: never loop on the same rejected URL.
+                                currentExt = updatedExt
+                                if (updatedExt != null) {
+                                    _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = updatedExt)
+                                }
+                                continue
+                            }
                             _playbackRecovery.value = TvPlaybackRecoveryState()
                             val retriedPlayback = playback.copy(
                                 streamUrl = nextUrl,
@@ -5730,10 +5760,10 @@ class TvModel(
                             val nextCand = action.candidate
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = if (isBufferingStall) {
-                                    "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
-                                } else {
-                                    "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                statusText = when {
+                                    isBufferingStall -> "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    isBadRequest -> "Stream rejected (HTTP 400) — switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    else -> "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
                                 },
                             )
                             val updatedTried = ext.triedCandidateIds + nextCand.id
@@ -5749,10 +5779,10 @@ class TvModel(
                                 val providerLabel = DebridProviderType.labelFor(
                                     playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
                                 )
-                                _notice.value = if (isBufferingStall) {
-                                    "Switched to faster stream ($providerLabel)."
-                                } else {
-                                    "Switched to alternate stream ($providerLabel)."
+                                _notice.value = when {
+                                    isBufferingStall -> "Switched to faster stream ($providerLabel)."
+                                    isBadRequest -> "Stream rejected (HTTP 400); switched to alternate stream ($providerLabel)."
+                                    else -> "Switched to alternate stream ($providerLabel)."
                                 }
                                 launchExternalPlayResult(
                                     result = playResult,
@@ -5791,18 +5821,36 @@ class TvModel(
                     }
                 }
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        _notice.value = "No faster alternate source available; continuing current stream."
-                    }
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        _notice.value = "No faster alternate source available; continuing current stream."
-                    }
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             }
         }

@@ -31,20 +31,29 @@ function bootDom() {
       }
     }
   }
-  return { bootNote: el(), bootMsg: el(), bootRetry: el(), body: el() }
+  return { bootNote: el(), bootMsg: el(), bootRetry: el(), body: el(), offlineBar: el() }
 }
 
 function harness({ jobs = [], loaded = true, hold = '' } = {}) {
   const calls = []
   const pending = []
   const held = []
+  // While set, every /v1/* request fails with it: an Error with `status` is an HTTP answer, one without is a
+  // failed fetch.
+  let failure = null
   const api = (path) => {
     calls.push(path)
     return new Promise((resolve, reject) => {
       const answer = () =>
-        resolve(
-          path === '/v1/entries' ? { results: [{ id: 'a' }] } : path === '/v1/jobs' ? { jobs } : {}
-        )
+        failure
+          ? reject(failure)
+          : resolve(
+              path === '/v1/entries'
+                ? { results: [{ id: 'a' }] }
+                : path === '/v1/jobs'
+                  ? { jobs }
+                  : {}
+            )
       ;(path === hold ? held : pending).push({ answer, reject })
     })
   }
@@ -68,7 +77,8 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
     'const playerBlocking = () => false, plugin = () => ({}), srcActive = () => false',
     'const noop = () => {}',
     'const updateVideoQueueControls = noop, recordNetSample = noop, renderNetPill = noop, renderPills = noop',
-    'const noticeJobs = noop, restoreMusic = noop, render = noop, pollMirrors = noop',
+    'const noticeJobs = noop, restoreMusic = noop, pollMirrors = noop',
+    "const render = () => { if (typeof paintOfflineBar === 'function') paintOfflineBar() }",
     'const refreshSettingsView = noop, paintExternalSettings = noop, $ = (id) => dom[id] || null',
     'document.body = dom.body',
     block('paintBoot'),
@@ -77,13 +87,57 @@ function harness({ jobs = [], loaded = true, hold = '' } = {}) {
       : '',
     block('refresh'),
     block('refreshNow'),
+    block('noteRelayFailure'),
+    block('paintOfflineBar'),
     block('pollStatus'),
     block('refreshTick'),
     "return { refresh, paintBoot, tick: typeof refreshTick === 'function' ? refreshTick : null }"
   ].join('\n')
   const fns = new Function('api', 'S', 'dom', src)(api, S, dom)
-  return { ...fns, calls, flush, release, dom, S }
+  const failWith = (err) => {
+    failure = err
+  }
+  return { ...fns, calls, flush, release, failWith, dom, S }
 }
+
+const httpError = (status) => Object.assign(new Error('The relay answered ' + status), { status })
+
+test('a refresh the relay answers with an error is not reported as unreachable; a failed fetch is', async () => {
+  const h = harness()
+  h.failWith(httpError(503))
+  await Promise.all([h.refresh(), h.flush()])
+  assert.equal(h.S.offline, false, 'the relay answered, so it is reachable')
+  assert.equal(h.S.relayError && h.S.relayError.status, 503)
+
+  h.failWith(new TypeError('Failed to fetch'))
+  await Promise.all([h.refresh(), h.flush()])
+  assert.equal(h.S.offline, true, 'a fetch that never got an answer means offline')
+  assert.equal(h.S.relayError, null)
+})
+
+test('after the library loaded, a relay answering 5xx keeps a visible signal until a full read succeeds', async () => {
+  const h = harness()
+  h.failWith(httpError(503))
+  // Idle: the tick reads /v1/status only, and its 503 raises the signal.
+  h.tick()
+  await h.flush()
+  assert.equal(h.dom.offlineBar.hidden, false, 'the idle status read shows the error')
+  assert.match(h.dom.offlineBar.textContent, /answered with an error: The relay answered 503/)
+  // A full refresh that fails the same way keeps it, instead of clearing what the status read raised.
+  await Promise.all([h.refresh(), h.flush()])
+  assert.equal(h.dom.offlineBar.hidden, false, 'the failed full refresh keeps the signal')
+  assert.equal(h.S.entries.length, 0, 'the page keeps the library it had')
+
+  // The relay answers again: the next tick reads the whole state once and clears the signal.
+  h.failWith(null)
+  h.calls.length = 0
+  h.tick()
+  await h.flush()
+  await h.flush()
+  assert.ok(h.calls.includes('/v1/entries'), 'recovery re-reads the library')
+  assert.equal(h.dom.offlineBar.hidden, true)
+  assert.equal(h.S.relayError, null)
+})
 
 test('refresh() calls during a refresh coalesce into one more pass, not parallel request sets', async () => {
   const h = harness()

@@ -2560,7 +2560,7 @@ async function refreshNow () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
-    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false, relayError: null })
     if (videoQueue.length) updateVideoQueueControls()
     if (!first && typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
@@ -2578,8 +2578,7 @@ async function refreshNow () {
     S.loadError = null
     restoreMusic()
   } catch (err) {
-    // A relay that answered with an error is reachable: only a failed fetch means offline.
-    S.offline = !needsToken && !(err && err.status)
+    noteRelayFailure(err)
     // Before the first library, the loading space turns into this error with a retry instead of loading forever.
     S.loadError = err
   }
@@ -2588,6 +2587,22 @@ async function refreshNow () {
   render()
   if (S.jobs.some(srcActive)) pollMirrors()
   if (tab === 'settings') refreshSettingsView()
+}
+// One rule for every read of the relay: a failed fetch means it cannot be reached; an HTTP error means it answered
+// with an error. Either way the page keeps the last library it saw and says so; only a full refresh clears it.
+function noteRelayFailure (err) {
+  const answered = Boolean(err && err.status)
+  S.offline = !needsToken && !answered
+  S.relayError = !needsToken && answered ? err : null
+}
+function paintOfflineBar () {
+  const bar = $('offlineBar')
+  // Before the first library the boot note says what failed.
+  const relayError = S.loaded && S.relayError
+  bar.hidden = !S.offline && !relayError
+  bar.textContent = relayError
+    ? 'The relay answered with an error: ' + relayError.message + '. The page shows the last library it saw.'
+    : 'Cannot reach the relay. The page shows the last library it saw.'
 }
 let settingsShown = ''
 function refreshSettingsView () {
@@ -2629,7 +2644,7 @@ let refreshTimer = 0
 const soon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 250) }
 
 function render () {
-  $('offlineBar').hidden = !S.offline
+  paintOfflineBar()
   renderPills()
   renderNetPill()
   if (tab === 'home') renderHome()
@@ -11810,17 +11825,16 @@ events.onmessage = ev => {
 // library, sources, jobs or settings change. While work runs, the whole state is read every tick.
 async function pollStatus () {
   if (!S.loaded || refreshing) return
-  const was = S.offline
+  let answered = false
   try {
     S.status = await api('/v1/status')
-    S.offline = false
+    answered = true
     recordNetSample(S.status)
   } catch (err) {
-    void err
-    S.offline = !needsToken
+    noteRelayFailure(err)
   }
-  // Back from offline: what changed meanwhile came through no event this page heard.
-  if (was && !S.offline) return refresh()
+  // Answering again after a failure: only a full read clears it, and what changed meanwhile came through no event.
+  if (answered && (S.offline || S.relayError)) return refresh()
   if (!pressing && !playerBlocking()) render()
 }
 function refreshTick () {

@@ -6432,6 +6432,7 @@ class AppModel(private val app: Application) {
         if (backgroundedAtMs == 0L) {
             backgroundedAtMs = now
         }
+        music.persistNow(notifyRemote = false)
         if (settings.value.hasSources) {
             backgroundSyncUntil = now + backgroundSyncWindowMs
             scope.launch {

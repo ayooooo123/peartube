@@ -158,7 +158,6 @@ class CreatorsRoomTest {
         url = "https://www.youtube.com/channel/UCsyntheticChannel123456",
         channelId = "UCsyntheticChannel123456",
         avatar = avatar,
-        avatarUrl = avatar,
         followedAt = 1L,
         followed = true,
     )

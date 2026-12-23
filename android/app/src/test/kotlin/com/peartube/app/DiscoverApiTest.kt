@@ -11,6 +11,12 @@ import org.junit.Test
 
 class DiscoverApiTest {
 
+    private fun Any.avatarUrl(): String {
+        val getter = runCatching { javaClass.getMethod("getAvatarUrl") }.getOrNull()
+        assertTrue("expected avatarUrl on ${javaClass.simpleName}", getter != null)
+        return getter!!.invoke(this) as String
+    }
+
     @Test
     fun parsesCreatorAvatarUrlForAccountSyncAndDisplayFallback() {
         val external = "https://img.example.test/synthetic-avatar.jpg"
@@ -26,7 +32,7 @@ class DiscoverApiTest {
                 .put("followedAt", 1763500000000L),
         )
         assertEquals("/v1/discover/thumb/0123456789abcdef0123", withProxy.avatar)
-        assertEquals(external, withProxy.avatarUrl)
+        assertEquals(external, withProxy.avatarUrl())
 
         val directAvatar = DiscoverCreator.from(
             JSONObject()
@@ -37,7 +43,7 @@ class DiscoverApiTest {
                 .put("avatar", "//img.example.test/synthetic-avatar.jpg"),
         )
         assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatar)
-        assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatarUrl)
+        assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatarUrl())
 
         val profile = DiscoverChannelProfile.from(
             JSONObject()
@@ -49,7 +55,7 @@ class DiscoverApiTest {
                 .put("avatarUrl", external),
         )
         assertEquals("/v1/discover/thumb/0123456789abcdef0123", profile.avatar)
-        assertEquals(external, profile.avatarUrl)
+        assertEquals(external, profile.avatarUrl())
 
         val watchCreator = DiscoverWatchCreator.from(
             JSONObject()
@@ -61,7 +67,7 @@ class DiscoverApiTest {
                 .put("avatarUrl", external),
         )
         assertEquals("/v1/discover/thumb/0123456789abcdef0123", watchCreator.avatar)
-        assertEquals(external, watchCreator.avatarUrl)
+        assertEquals(external, watchCreator.avatarUrl())
     }
 
     @Test

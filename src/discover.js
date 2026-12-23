@@ -43,6 +43,11 @@ const THUMB_CACHE_MAX = 512
 const THUMB_TOKEN = /^[0-9a-f]{20}$/
 const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
 
+function extractYoutubeVideoAuthor(html) {
+  const match = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(html)
+  return match ? match[1] : ''
+}
+
 async function runPool(items, concurrency, fn) {
   const results = new Array(items.length)
   let next = 0
@@ -221,21 +226,17 @@ export function createDiscover({
             throw Object.assign(new Error(`YouTube answered ${res.status}`), { status: 502 })
         } else {
           const html = asText(res.body)
-          if (!channelId) {
-            channelId = extractYoutubeChannelId(html, isWatch)
-            if (!channelId)
-              throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
-                status: 400
-              })
-          }
+          const resolvedId = channelId || extractYoutubeChannelId(html, isWatch)
+          if (!resolvedId)
+            throw Object.assign(new Error('Could not find a YouTube channel ID for that link'), {
+              status: 400
+            })
+          channelId = resolvedId
           if (!isWatch) {
             name = metaContent(html, 'og:title') || name
             avatarUrl = normalizeCreatorAvatarUrl(metaContent(html, 'og:image')) || avatarUrl
           } else {
-            const authorMatch = /"videoDetails"\s*:\s*\{[^}]{0,1200}?"author"\s*:\s*"([^"]+)"/.exec(
-              html
-            )
-            if (authorMatch) name = authorMatch[1]
+            name = extractYoutubeVideoAuthor(html) || name
           }
         }
       } catch (err) {

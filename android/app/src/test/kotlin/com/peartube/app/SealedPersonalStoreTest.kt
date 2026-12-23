@@ -1,10 +1,12 @@
 package com.peartube.app
 
+import org.json.JSONObject
 import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.SealedPersonalBlob
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 import javax.crypto.KeyGenerator
@@ -131,30 +133,36 @@ class SealedPersonalStoreTest {
         assertEquals(1_765_000_000_000L, payload.getLong("addedAt"))
     }
 
+    private fun buildSyntheticAvatarPayload(avatarUrl: String): JSONObject {
+        val method = runCatching {
+            DiscoverAccountKeyLogic::class.java.getMethod(
+                "buildAccountPayload",
+                String::class.java, String::class.java, String::class.java,
+                String::class.java, String::class.java, String::class.java,
+                String::class.java, Long::class.javaPrimitiveType, Long::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+        assertNotNull("buildAccountPayload should accept an avatarUrl", method)
+        return method!!.invoke(
+            DiscoverAccountKeyLogic,
+            "youtube",
+            "youtube:UCsyntheticChannel123456",
+            "Synthetic Channel",
+            "https://www.youtube.com/channel/UCsyntheticChannel123456",
+            "",
+            "",
+            avatarUrl,
+            1_765_000_000_000L,
+            System.currentTimeMillis(),
+        ) as JSONObject
+    }
+
     @Test
     fun discoverAccountPayloadPreservesExternalAvatarAndDropsLocalProxyPaths() {
-        val external = DiscoverAccountKeyLogic.buildAccountPayload(
-            source = "youtube",
-            id = "youtube:UCsyntheticChannel123456",
-            name = "Synthetic Channel",
-            url = "https://www.youtube.com/channel/UCsyntheticChannel123456",
-            handle = "",
-            channelId = "",
-            avatarUrl = "//img.example.test/synthetic-avatar.jpg",
-            followedAt = 1_765_000_000_000L,
-        )
+        val external = buildSyntheticAvatarPayload("//img.example.test/synthetic-avatar.jpg")
         assertEquals("https://img.example.test/synthetic-avatar.jpg", external.getString("avatarUrl"))
 
-        val proxied = DiscoverAccountKeyLogic.buildAccountPayload(
-            source = "youtube",
-            id = "youtube:UCsyntheticChannel123456",
-            name = "Synthetic Channel",
-            url = "https://www.youtube.com/channel/UCsyntheticChannel123456",
-            handle = "",
-            channelId = "",
-            avatarUrl = "/v1/discover/thumb/0123456789abcdef0123",
-            followedAt = 1_765_000_000_000L,
-        )
+        val proxied = buildSyntheticAvatarPayload("/v1/discover/thumb/0123456789abcdef0123")
         assertNull(proxied.opt("avatarUrl"))
     }
 }

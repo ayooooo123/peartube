@@ -227,7 +227,7 @@ struct RelaySettingsScreen: View {
                     .padding(.vertical, 8)
                     .ptFieldChrome(fill: PTColor.bg)
                     .accessibilityIdentifier("settings.relay.allowedPeers")
-                Toggle("Ask public HiveRelays to keep copies", isOn: $draft.hiverelayDiscover)
+                Toggle("Ask public HiveRelays to keep copies of your channel", isOn: $draft.hiverelayDiscover)
                 ForEach(draft.hiverelays) { relay in
                     HStack {
                         Text(relay.label)
@@ -266,6 +266,8 @@ struct RelaySettingsScreen: View {
                 Stepper("HiveRelay upload cap: \(draft.hiverelayUploadMbps) Mbps", value: $draft.hiverelayUploadMbps, in: 0...1000, step: 10)
             } header: {
                 Text("Access & HiveRelay Backup")
+            } footer: {
+                Text("HiveRelays are run by others. Discovery, and every HiveRelay URL added here, sends them your channel and its videos. With Mirror & replicate channels on, also every video this relay holds in full.")
             }
 
             Section {

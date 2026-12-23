@@ -2219,6 +2219,8 @@ const sourceLabel = name => (SOURCES.find(s => s[0] === name) || [name, 'This so
 const YT_CODEC = 'AAC 128 kbps'
 const YT_LABEL = 'YouTube · ' + YT_CODEC
 const SC_LABEL = 'SoundCloud · 128 kbps'
+// What HiveRelay recruiting sends (seedableCores; with Keep copies on, includeCached adds every video held in full).
+const HIVE_CONSENT = 'Sends your channel and its videos to HiveRelays run by others. With Keep copies on, also every video this relay holds in full.'
 const isYt = e => String((e && e.id) || '').startsWith('yt:')
 const isSc = e => String((e && e.id) || '').startsWith('sc:')
 const setting = key => S.settings && S.settings.settings[key]
@@ -10037,6 +10039,7 @@ function renderSharing () {
   const relays = sval('hiverelays') || []
   const lines = []
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
+  if (S.settings) lines.push(h('div', { class: 'hint' }, HIVE_CONSENT))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
       stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
@@ -10430,7 +10433,7 @@ const GROUPS = [
     { key: 'replicateFreeGb', label: 'Keep this much disk free (GB)', hint: 'Replication stops when free space reaches this.', ph: '20' },
     { key: 'replicateMbps', label: 'Copy speed limit (Mbps)', hint: '0 removes the limit; applies immediately.', ph: '80' },
     { key: 'globalSearch', label: 'Answer searches from other nodes', hint: 'Offers checked media this relay holds to global search.' },
-    { key: 'hiverelayDiscover', label: 'Find HiveRelays automatically', hint: 'Asks public HiveRelays to keep copies of your channel and videos, and with Keep copies on, of what you follow.' },
+    { key: 'hiverelayDiscover', label: 'Find HiveRelays automatically', hint: HIVE_CONSENT },
     { key: 'hiverelays', label: 'HiveRelays', hint: 'HiveRelays you name, asked to keep the same copies.', ph: 'http://192.168.1.50:9100' },
     { key: 'hiverelayApiKey', label: 'HiveRelay access key', hint: 'One key for every HiveRelay listed above.', ph: 'hr_4f1c2a9b7d' },
     { key: 'hiverelayReplicas', label: 'Copies per video on HiveRelays', hint: 'How many HiveRelays hold each video.', ph: '3' },

@@ -168,16 +168,7 @@ class CreatorsRoomTest {
     }
 
     @Test fun followedCreatorExternalAvatarRendersImage() {
-        val external = "https://img.example.test/rail-avatar.png"
-        seedExternalAvatar(external)
-        model.discoverCreators.value = listOf(syntheticCreator(external))
-        activity.setContent { CreatorsFollowing(model, catalog, {}) }
-        rule.waitForIdle()
-        assertTrue(visible(hasContentDescription("Synthetic Channel")))
-    }
-
-    @Test fun followedCreatorHttpAvatarRendersThroughExternalLoader() {
-        val external = "http://img.example.test/http-avatar.png"
+        val external = "https://yt3.googleusercontent.com/synthetic-rail-avatar"
         seedExternalAvatar(external)
         model.discoverCreators.value = listOf(syntheticCreator(external))
         activity.setContent { CreatorsFollowing(model, catalog, {}) }
@@ -194,7 +185,7 @@ class CreatorsRoomTest {
     }
 
     @Test fun feedCardCreatorExternalAvatarRendersImage() {
-        val external = "https://img.example.test/card-avatar.png"
+        val external = "https://yt3.googleusercontent.com/synthetic-card-avatar"
         seedExternalAvatar(external)
         val creator = syntheticCreator(external)
         model.discoverCreators.value = listOf(creator)

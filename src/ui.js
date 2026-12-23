@@ -14710,6 +14710,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!vReady || !aReady) return
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.primed = true
+    p.trackRevert = null
     p.primedAt = performance.now()
     hideStatus()
     p.freeBasePerf = p.primedAt
@@ -15630,10 +15631,11 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       fallbackSw(atSecs)
       return
     }
-    if (p.mseRecoverTries > 0 && atSecs > p.mseRecoverAt + 30) p.mseRecoverTries = 0
+    if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
     if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
       p.useMse = false
       p.paused = true
+      p.playbackFailed = true
       $('pPlayBtn').textContent = 'Play'
       $('pMiniPlay').textContent = 'Play'
       teardownMse()
@@ -15643,8 +15645,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       $('pBadge').textContent = 'Can’t play this file'
       return
     }
+    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
+    const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
     p.mseRecoverTries++
-    const from = p.mseRecoverTries > 1 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
     const kf = p.mseKeyframes.find(k => k >= from - 0.001)
     const target = kf ?? from
     p.mseRecoverAt = target
@@ -15827,6 +15830,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         p.lastReadBlock = 1
         if (!p.workerPrefetch) pumpPrefetch(p)
       }
+      const fullPack = startNeedsFullPack(mf, p)
       const autoMatched = Boolean(
         m.autoStarted &&
         Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
@@ -15835,9 +15839,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         m.autoStarted.subStream === p.subStream &&
         Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
         Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
-      )
+      ) && !fullPack
       if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs })
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
       }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
@@ -16028,6 +16032,23 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       p.subStream = -1
       $('pSubSel').value = '-1'
       showStatus('These subtitles cannot play here')
+    } else if (m.type === 'trackNeedsFull') {
+      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
+      const back = p.trackRevert
+      p.trackRevert = null
+      if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
+        const audioChanged = back.audioStream !== p.audioStream
+        p.audioStream = back.audioStream
+        p.subStream = back.subStream
+        p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+        $('pAudioSel').value = String(p.audioStream)
+        $('pSubSel').value = String(p.subStream)
+        seekTo(currentMediaTime(), { forceFull: true })
+        showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
+      } else {
+        showStatus('Playback error: this video needs a codec the player did not load', true)
+        $('pBadge').textContent = 'Can’t play this file'
+      }
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
       p.subBackfillPending = Boolean(m.backfillPending)
@@ -16481,8 +16502,14 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   return p
 }
 
+// The worker checked the MSE type against a codec list; the page's exact isTypeSupported can still reject it. A lite
+// engine left with no hardware path for the video loads the full pack on its first start, before any frame.
+function startNeedsFullPack (mf, p) {
+  return Boolean(mf.tier === 'lite' && p.videoStream >= 0 && !p.useMse && !p.allowWebCodecs)
+}
+
 function togglePlay () {
-  if (!player) return
+  if (!player || player.playbackFailed) return
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -16521,7 +16548,8 @@ function togglePlay () {
 }
 
 function seekTo (targetSecs, opts = {}) {
-  if (!player) return
+  // After the MSE recovery bound the player stays stopped with its error showing; reopen the video to retry.
+  if (!player || player.playbackFailed) return
   ensureAudioRunning(player)
   if (player.ended) {
     cancelVideoAutoAdvance()
@@ -16538,6 +16566,8 @@ function seekTo (targetSecs, opts = {}) {
     showStatus('Seeking…')
     return
   }
+  // A user seek starts a fresh MSE recovery budget; recovery and engine restarts seek with forceFull.
+  if (!opts.forceFull) player.mseRecoverTries = 0
   if (!opts.forceFull && !opts.skipInBuffer && player.tryInstantInBufferSeek?.(clamped)) return
   const curTime = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   const snapKeyframe = opts.snapKeyframe ?? (!opts.forceFull && (player.duration || 0) >= 600 && Math.abs(clamped - curTime) >= 10)
@@ -16724,6 +16754,7 @@ if ($('pQualSel')) {
 }
 $('pAudioSel').onchange = () => {
   if (!player) return
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: player.subStream }
   player.audioStream = Number($('pAudioSel').value)
   player.useMseAudio = Boolean(player.useMse && player.mseAudioSupported && player.audioStream >= 0)
   seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
@@ -16731,6 +16762,7 @@ $('pAudioSel').onchange = () => {
 $('pSubSel').onchange = () => {
   if (!player) return
   player.subBackfillPending = false
+  const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
   for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0
@@ -16749,6 +16781,7 @@ $('pSubSel').onchange = () => {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
     return
   }
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: prevSub }
   seekTo(now, { forceFull: true })
 }
 $('pMuteBtn').onclick = () => {

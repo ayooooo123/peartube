@@ -4378,6 +4378,9 @@ function mergeMkvMetaFromPayload (payload) {
   mkvMeta = next
 }
 
+// Set once a start configures after open; the engine choice is final from then on.
+let startedSinceOpen = false
+
 function isMseTypeAllowed (mseType, autoStart) {
   if (!mseType || autoStart?.preferMse === false) return false
   const list = autoStart?.mseCodecs
@@ -4390,6 +4393,20 @@ function isMseTypeAllowed (mseType, autoStart) {
   })
 }
 
+// Which hardware paths the opened tracks have: MSE (the page's codec list, plus the exact type when the worker has
+// MediaSource) and WebCodecs. With MSE the WebCodecs probe runs in the background so MSE starts at once.
+async function probeVideoPaths (payload, autoStart) {
+  wcSetupHint = payload.webCodecs || null
+  wcSetupPromise = null
+  const workerMs = self.MediaSource || self.ManagedMediaSource
+  const mseAllowed = isMseTypeAllowed(payload.mseType, autoStart) &&
+    (typeof workerMs?.isTypeSupported !== 'function' || workerMs.isTypeSupported(payload.mseType))
+  if (!mseAllowed) return { mseAllowed, wcSupported: await setupWebCodecsIfPossible(wcSetupHint) }
+  if (!wcSetupHint || typeof self.VideoDecoder !== 'function') return { mseAllowed, wcSupported: false }
+  wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
+  return { mseAllowed, wcSupported: true }
+}
+
 // Lite has no software video decoders: a default video with neither an MSE nor a WebCodecs path, an undecodable
 // default audio track (`payload.needsFull`) or a container lite cannot open all need the full pack at open.
 function needsFullPackAtOpen (rc, payload, mseAllowed, wcSupported) {
@@ -4399,16 +4416,18 @@ function needsFullPackAtOpen (rc, payload, mseAllowed, wcSupported) {
 }
 
 // The engine is fixed at open, so a configure that needs the full pack mid-stream never upgrades. A requested
-// WebCodecs retry that could not open reports webCodecsError so the page returns to MSE; anything else is an error.
+// WebCodecs retry that could not open reports webCodecsError so the page returns to MSE; any other needsFull reports
+// trackNeedsFull so the page can go back to the tracks that played.
 function postConfigureError (rc, msg, fallback) {
   if (rc === ABI?.step?.needsFull && msg.allowWebCodecs && hasVideo && !useWebCodecs) {
     self.postMessage({ type: 'webCodecsError', seq: activeSeq })
     return
   }
-  const error = rc === ABI?.step?.needsFull
-    ? 'This track needs a codec the player did not load when the video opened'
-    : (readJson().error || fallback)
-  self.postMessage({ type: 'error', seq: activeSeq, error })
+  if (rc === ABI?.step?.needsFull) {
+    self.postMessage({ type: 'trackNeedsFull', seq: activeSeq })
+    return
+  }
+  self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || fallback })
 }
 
 function selectDefaultTracks (payload, autoStart, wcSupported) {
@@ -4476,12 +4495,26 @@ async function runStart (msg, isAutoStart = false) {
   }
   clockPlaying = false
   eof = false
+  if (msg.fullPack && wasmTier === 'lite' && !startedSinceOpen) {
+    // The page found no hardware path for this video before its first frame (its exact MSE type check is stricter
+    // than the codec list the worker had), so the load-time engine choice moves to the full pack here. Once a start
+    // has configured, the engine is fixed and fullPack is ignored.
+    self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+    await upgradeToFullWasm()
+    if (closed || seq < latestQueuedSeq) return
+    if (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) {
+      if (continuousStream.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.activeBlock >>> 0, 1)
+      if (continuousStream.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.midBlockIdx >>> 0, 1)
+    }
+  }
   const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
   const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
   if (rc < 0) {
     postConfigureError(rc, msg, 'Configure failed')
     return
   }
+  // The worker's own auto-start may precede the page's exact MSE check, so only a page start fixes the engine.
+  if (!isAutoStart) startedSinceOpen = true
   useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
   wasm.pt_set_audio_mse?.(useMseAudio ? 1 : 0)
   syncMediaBpsToRust()
@@ -4671,6 +4704,7 @@ async function handleCmd (msg) {
     useWebCodecs = false
     activeSeq = msg.seq || 1
     openGen++
+    startedSinceOpen = false
     resetBinaryCueCache()
     mkvMeta = null
     mediaDurationSec = 0
@@ -4694,28 +4728,18 @@ async function handleCmd (msg) {
     let { rc, payload } = openInActiveWasm(lastOpenExt)
     // The engine is chosen once, here, before the first frame: the lite pack has no software video decoders, so a
     // video with neither an MSE nor a WebCodecs path needs the full pack now. Playback never upgrades mid-stream.
-    wcSetupHint = rc >= 0 ? (payload.webCodecs || null) : null
-    const workerMs = self.MediaSource || self.ManagedMediaSource
-    const mseAllowed = rc >= 0 && isMseTypeAllowed(payload.mseType, msg.autoStart) &&
-      (typeof workerMs?.isTypeSupported !== 'function' || workerMs.isTypeSupported(payload.mseType))
-    let wcSupported = false
-    if (mseAllowed) {
-      // Do not block manifest on WebCodecs probing when MSE is available; run it in background so
-      // MSE starts immediately while WebCodecs fallback stays ready if MSE later yields.
-      if (wcSetupHint && typeof self.VideoDecoder === 'function') {
-        wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
-        wcSupported = true
-      }
-    } else if (rc >= 0) {
-      wcSupported = await setupWebCodecsIfPossible(wcSetupHint)
-      if (closed || activeSeq !== (msg.seq || 1)) return
-    }
-    if (wasmTier === 'lite' && needsFullPackAtOpen(rc, payload, mseAllowed, wcSupported)) {
+    let paths = rc >= 0 ? await probeVideoPaths(payload, msg.autoStart) : { mseAllowed: false, wcSupported: false }
+    if (closed || activeSeq !== (msg.seq || 1)) return
+    if (wasmTier === 'lite' && needsFullPackAtOpen(rc, payload, paths.mseAllowed, paths.wcSupported)) {
       self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
       payload = await upgradeToFullWasm()
       if (closed || activeSeq !== (msg.seq || 1)) return
       rc = 0
+      // A container lite could not open had no WebCodecs hint yet; probe the full engine's tracks.
+      paths = await probeVideoPaths(payload, msg.autoStart)
+      if (closed || activeSeq !== (msg.seq || 1)) return
     }
+    const wcSupported = paths.wcSupported
     if (rc < 0) {
       self.postMessage({ type: 'error', seq: msg.seq, error: payload.error || 'Failed to open media' })
       return

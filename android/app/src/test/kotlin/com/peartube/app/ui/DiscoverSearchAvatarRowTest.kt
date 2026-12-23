@@ -7,10 +7,12 @@ import androidx.activity.compose.setContent
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
@@ -251,9 +253,11 @@ class DiscoverSearchAvatarRowTest {
         SearchStubServer(browse, follow).use { server ->
             seedAvatar("${server.url}$proxyPath")
             model.status.value = Status.from(JSONObject().put("apiUrl", server.url))
-            model.query.value = "syn"
             model.searchScope.value = SearchScope.Top
             activity.setContent { SearchScreen(model, catalog, {}, {}) }
+            rule.waitForIdle()
+            rule.onNode(hasSetTextAction()).performTextReplacement("syn")
+            rule.waitForIdle()
             rule.waitUntil(10_000) { model.searchExternalCreators.value.isNotEmpty() }
             rule.waitForIdle()
             val avatars = rule.onAllNodes(hasContentDescription("Synthetic PeerTube Channel")).fetchSemanticsNodes()

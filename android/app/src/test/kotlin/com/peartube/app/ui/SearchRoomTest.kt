@@ -34,6 +34,7 @@ import com.peartube.app.MusicMeta
 import com.peartube.app.Room
 import com.peartube.app.SearchScope
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.Status
 import com.peartube.app.player.PlayerHost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +56,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h844dp-xhdpi",
@@ -140,33 +147,77 @@ class SearchRoomTest {
         assertEquals("@channel", model.query.value)
     }
 
+    private fun replyCatalog(client: Socket, reply: JSONObject) {
+        val input = client.getInputStream().buffered()
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next < 0) return
+            head.append(next.toChar())
+        }
+        val length = Regex("(?im)^content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+        repeat(length) { input.read() }
+        val request = head.toString().substringBefore(" HTTP/")
+        val catalog = request.startsWith("GET /v1/catalog/browse?")
+        val body = (if (catalog) reply else JSONObject().put("error", "not in this test")).toString().toByteArray()
+        val status = if (catalog) "200 OK" else "404 Not Found"
+        val header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        client.getOutputStream().apply {
+            write(header.toByteArray() + body)
+            flush()
+        }
+    }
+
+    private fun withCatalogReply(reply: JSONObject, block: () -> Unit) {
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val serving = thread(isDaemon = true) {
+            while (true) {
+                val client = try { server.accept() } catch (_: SocketException) { break }
+                thread(isDaemon = true) {
+                    try { client.use { replyCatalog(it, reply) } } catch (_: IOException) {}
+                }
+            }
+        }
+        val apiUrl = "http://127.0.0.1:${server.localPort}"
+        // The engine runs at this address already: skip the start-up loads that a new apiUrl runs.
+        model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
+        model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl))
+        try {
+            showSearch(Room.Watch)
+            block()
+        } finally {
+            server.close()
+            serving.join(3_000)
+        }
+    }
+
+    private fun awaitCatalog(query: String) {
+        rule.waitForIdle()
+        model.query.value = query
+        rule.waitForIdle()
+        rule.waitUntil(5_000) {
+            rule.waitForIdle()
+            val state = model.catalogSearch.value
+            state.query == query && !state.busy
+        }
+        rule.waitForIdle()
+    }
+
     @Test fun watchSearchShowsWhyCatalogSearchFailed() {
-        showSearch(Room.Watch)
-        rule.waitForIdle()
-        model.query.value = "weeds"
-        rule.waitForIdle()
-        rule.waitUntil { model.catalogSearch.value.query == "weeds" }
-        rule.waitForIdle()
-        model.catalogSearch.value = CatalogSearchState(query = "weeds", error = "Catalog answered 500")
-        rule.waitForIdle()
-        rule.onNode(hasText("Catalog answered 500")).assertIsDisplayed()
+        withCatalogReply(JSONObject().put("error", "Catalog answered 500")) {
+            awaitCatalog("garden")
+            rule.onNode(hasText("Catalog answered 500")).assertIsDisplayed()
+        }
     }
 
     @Test fun watchSearchExplainsWhenClearnetMetadataIsBlocked() {
-        showSearch(Room.Watch)
-        rule.waitForIdle()
-        model.query.value = "weeds"
-        rule.waitForIdle()
-        rule.waitUntil { model.catalogSearch.value.query == "weeds" }
-        rule.waitForIdle()
-        model.catalogSearch.value = CatalogSearchState(
-            query = "weeds",
-            note = "Clearnet metadata disabled",
-        )
-        rule.waitForIdle()
-        rule.onNode(
-            hasText("Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."),
-        ).assertIsDisplayed()
+        withCatalogReply(JSONObject().put("note", "Clearnet metadata disabled")) {
+            awaitCatalog("garden")
+            rule.onNode(
+                hasText("Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."),
+            ).assertIsDisplayed()
+        }
     }
 
     @Test fun aNewCatalogQueryDropsOldMoviesAndShowsButARefreshKeepsThem() {

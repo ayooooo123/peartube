@@ -15634,6 +15634,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
       p.useMse = false
       p.paused = true
+      $('pPlayBtn').textContent = 'Play'
+      $('pMiniPlay').textContent = 'Play'
       teardownMse()
       syncWorkerClock(atSecs, false)
       rampAndSuspendAudio(p)

@@ -10,16 +10,14 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import { page } from '../src/ui.js'
 
-function getMainScript() {
-  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1])
-  const main = scripts.find(
-    (s) => s.includes('function refresh ()') && s.includes('function openPlayer (')
-  )
+function getMainScript () {
+  const scripts = [...page.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1])
+  const main = scripts.find(s => s.includes('function refresh ()') && s.includes('function openPlayer ('))
   assert.ok(main, 'main inline script found in src/ui.js page')
   return main
 }
 
-function sliceBetween(src, startMarker, endMarker) {
+function sliceBetween (src, startMarker, endMarker) {
   const start = src.indexOf(startMarker)
   assert.ok(start >= 0, `marker not found: ${startMarker}`)
   const end = src.indexOf(endMarker, start)
@@ -27,7 +25,7 @@ function sliceBetween(src, startMarker, endMarker) {
   return src.slice(start, end)
 }
 
-function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
+function loadWorkerSandbox ({ putBlockReturn = -1, xhrFactory } = {}) {
   const workerSrc = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
   const posted = []
   let capturedImports = null
@@ -40,7 +38,7 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
   let lastJsonBytes = new Uint8Array(0)
   const exports = {
     memory: mem,
-    pt_alloc: (size) => {
+    pt_alloc: size => {
       const p = nextPtr
       nextPtr += Math.max(64, size)
       return p
@@ -54,8 +52,7 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
     pt_json_len: () => lastJsonBytes.length,
     pt_cache_clear_all: () => {},
     pt_cache_put_head: () => {},
-    pt_cache_put_block: (_idx, _ptr, _len) =>
-      typeof putBlockReturn === 'function' ? putBlockReturn(_idx) : putBlockReturn,
+    pt_cache_put_block: (_idx, _ptr, _len) => (typeof putBlockReturn === 'function' ? putBlockReturn(_idx) : putBlockReturn),
     pt_cache_set_partial: () => {},
     pt_cache_reset_stream: () => {},
     pt_cache_take_read_req: () => 0,
@@ -70,7 +67,7 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
 
   const selfObj = {
     performance: { timeOrigin: 0, now: () => Date.now() },
-    postMessage: (msg) => posted.push(msg && typeof msg === 'object' ? { ...msg } : msg),
+    postMessage: msg => posted.push(msg && typeof msg === 'object' ? { ...msg } : msg),
     onmessage: null
   }
   const ctx = vm.createContext({
@@ -95,7 +92,7 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
     Error,
     fetch: async () => ({
       status: 206,
-      headers: { get: (name) => (name === 'Content-Range' ? 'bytes 0-15/8388608' : null) },
+      headers: { get: name => (name === 'Content-Range' ? 'bytes 0-15/8388608' : null) },
       arrayBuffer: async () => new ArrayBuffer(16)
     }),
     WebAssembly: {
@@ -105,16 +102,11 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
         return { instance: { exports } }
       }
     },
-    XMLHttpRequest:
-      xhrFactory ||
-      function MockXhr() {
-        this.open = () => {}
-        this.setRequestHeader = () => {}
-        this.send = () => {
-          this.status = 404
-          this.response = new ArrayBuffer(0)
-        }
-      }
+    XMLHttpRequest: xhrFactory || function MockXhr () {
+      this.open = () => {}
+      this.setRequestHeader = () => {}
+      this.send = () => { this.status = 404; this.response = new ArrayBuffer(0) }
+    }
   })
   vm.runInContext(workerSrc, ctx)
   return {
@@ -123,7 +115,7 @@ function loadWorkerSandbox({ putBlockReturn = -1, xhrFactory } = {}) {
     getImports: () => capturedImports,
     exports,
     mem,
-    evalInWorker: (code) => vm.runInContext(code, ctx)
+    evalInWorker: code => vm.runInContext(code, ctx)
   }
 }
 
@@ -141,11 +133,7 @@ test('Bug 11: rendered page has zero duplicate ids and wires #tvsDlg to tvPairMs
   assert.ok(tvsDlg.includes('id="tvPairMsg"'), '#tvsDlg uses id="tvPairMsg"')
   assert.ok(!tvsDlg.includes('id="pairMsg"'), '#tvsDlg must not use id="pairMsg"')
 
-  const tvsScript = sliceBetween(
-    getMainScript(),
-    'function openTvs (opener)',
-    'function castControl (body)'
-  )
+  const tvsScript = sliceBetween(getMainScript(), 'function openTvs (opener)', 'function castControl (body)')
   assert.ok(tvsScript.includes("say('tvPairMsg', '')"), 'openTvs clears tvPairMsg')
   assert.ok(tvsScript.includes("}, 'tvPairMsg')"), 'pairForm.onsubmit passes tvPairMsg to act')
   assert.ok(!tvsScript.includes("'pairMsg'"), 'TV pairing script must not reference pairMsg')
@@ -154,11 +142,7 @@ test('Bug 11: rendered page has zero duplicate ids and wires #tvsDlg to tvPairMs
 test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes queued refresh', async () => {
   const script = getMainScript()
   const refreshSrc = sliceBetween(script, 'const playerBlocking', 'let settingsShown =')
-  const miniSrc = sliceBetween(
-    script,
-    'function setMiniPlayer (mini)',
-    'function closePlayer (opts = {})'
-  )
+  const miniSrc = sliceBetween(script, 'function setMiniPlayer (mini)', 'function closePlayer (opts = {})')
 
   const classes = new Set()
   const apiCalls = []
@@ -166,12 +150,9 @@ test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes
   const timers = []
   const modalEl = {
     classList: {
-      contains: (c) => classes.has(c),
-      toggle: (c, force) => {
-        if (force) classes.add(c)
-        else classes.delete(c)
-      },
-      remove: (c) => classes.delete(c)
+      contains: c => classes.has(c),
+      toggle: (c, force) => { if (force) classes.add(c); else classes.delete(c) },
+      remove: c => classes.delete(c)
     },
     setAttribute: () => {}
   }
@@ -182,8 +163,8 @@ test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes
     needsToken: false,
     tab: 'home',
     S: { loaded: false, settings: null, jobs: [], entries: [], status: {} },
-    $: (id) => (id === 'playerModal' ? modalEl : null),
-    api: async (path) => {
+    $: id => (id === 'playerModal' ? modalEl : null),
+    api: async path => {
       apiCalls.push(path)
       if (path === '/v1/entries') return { results: [] }
       if (path === '/v1/jobs') return { jobs: [] }
@@ -191,13 +172,10 @@ test('Bug 12: refresh() runs in mini-player mode and setMiniPlayer(true) flushes
       return {}
     },
     paintBoot: () => {},
-    render: () => {
-      renderCount++
-    },
+    render: () => { renderCount++ },
     noticeJobs: () => {},
     restoreMusic: () => {},
     recordNetSample: () => {},
-    renderNetPill: () => {},
     pollMirrors: () => {},
     srcActive: () => false,
     refreshSettingsView: () => {},
@@ -247,18 +225,11 @@ test('Bug 16a: player-worker emits manifest.limits and cacheEvict; src/ui.js cap
   let evictVal = -1
   const sb = loadWorkerSandbox({ putBlockReturn: () => evictVal })
   await sb.selfObj.onmessage({ data: { cmd: 'warmup', wasmUrl: 'http://127.0.0.1/w.wasm' } })
-  await sb.selfObj.onmessage({
-    data: {
-      cmd: 'open',
-      seq: 2,
-      streamUrl: 'http://127.0.0.1/blob',
-      wasmUrl: 'http://127.0.0.1/w.wasm'
-    }
-  })
+  await sb.selfObj.onmessage({ data: { cmd: 'open', seq: 2, streamUrl: 'http://127.0.0.1/blob', wasmUrl: 'http://127.0.0.1/w.wasm' } })
   // Wait for queued async cmdChain
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  await new Promise(resolve => setTimeout(resolve, 20))
 
-  const manifestMsg = sb.posted.find((m) => m.type === 'manifest')
+  const manifestMsg = sb.posted.find(m => m.type === 'manifest')
   assert.ok(manifestMsg, 'manifest message posted')
   assert.equal(manifestMsg.limits?.maxCacheBlocks, 48, 'manifest carries ABI.limits.maxCacheBlocks')
 
@@ -266,26 +237,15 @@ test('Bug 16a: player-worker emits manifest.limits and cacheEvict; src/ui.js cap
   sb.posted.length = 0
   evictVal = -1
   sb.evalInWorker('closed = false; activeSeq = 2; storeBlockInRust(5, new Uint8Array([1, 2, 3]))')
-  assert.equal(
-    sb.posted.some((m) => m.type === 'cacheEvict'),
-    false,
-    'no cacheEvict when pt_cache_put_block returns -1'
-  )
+  assert.equal(sb.posted.some(m => m.type === 'cacheEvict'), false, 'no cacheEvict when pt_cache_put_block returns -1')
 
   evictVal = 1
   sb.evalInWorker('storeBlockInRust(49, new Uint8Array([1, 2, 3]))')
-  assert.deepEqual(
-    sb.posted.find((m) => m.type === 'cacheEvict'),
-    { type: 'cacheEvict', seq: 2, block: 1 }
-  )
+  assert.deepEqual(sb.posted.find(m => m.type === 'cacheEvict'), { type: 'cacheEvict', seq: 2, block: 1 })
 
   // Verify src/ui.js prefetchDone cap (48) and cacheEvict deletion using the real pumpPrefetch code
   const script = getMainScript()
-  const pumpSrc = sliceBetween(
-    script,
-    'function pumpPrefetch (p)',
-    '  p.pumpPrefetch = pumpPrefetch'
-  )
+  const pumpSrc = sliceBetween(script, 'function pumpPrefetch (p)', '  p.pumpPrefetch = pumpPrefetch')
   const p = {
     seq: 1,
     worker: { postMessage: () => {} },
@@ -304,8 +264,7 @@ test('Bug 16a: player-worker emits manifest.limits and cacheEvict; src/ui.js cap
     streamBlockBytes: 2 * 1024 * 1024,
     maxCacheBlocks: 48,
     effectiveHidden: () => false,
-    fetch: () =>
-      Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) }),
+    fetch: () => Promise.resolve({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) }),
     AbortController,
     setTimeout,
     clearTimeout,
@@ -314,11 +273,7 @@ test('Bug 16a: player-worker emits manifest.limits and cacheEvict; src/ui.js cap
   })
   vm.runInContext(pumpSrc, uiCtx)
   uiCtx.pumpPrefetch(p)
-  assert.equal(
-    p.prefetchDone.size,
-    48,
-    'pumpPrefetch prunes prefetchDone down to maxCacheBlocks (48)'
-  )
+  assert.equal(p.prefetchDone.size, 48, 'pumpPrefetch prunes prefetchDone down to maxCacheBlocks (48)')
   assert.equal(p.prefetchDone.has(0), false, 'blocks < evictBefore are pruned first')
   assert.equal(p.prefetchDone.has(59), true, 'newest blocks remain cached')
 
@@ -329,57 +284,33 @@ test('Bug 16a: player-worker emits manifest.limits and cacheEvict; src/ui.js cap
   p.prefetchEvictBefore = 0
   p.prefetchEndBlock = 0
   uiCtx.pumpPrefetch(p)
-  assert.equal(
-    p.prefetchDone.size,
-    48,
-    'pumpPrefetch caps size at 48 even when all keys >= evictBefore'
-  )
+  assert.equal(p.prefetchDone.size, 48, 'pumpPrefetch caps size at 48 even when all keys >= evictBefore')
   assert.equal(p.prefetchDone.has(20), false, 'oldest Set keys are evicted after backward seek')
   assert.equal(p.prefetchDone.has(74), true, 'newest Set keys remain after backward seek')
 
   // Simulate cacheEvict handler from src/ui.js
-  assert.ok(
-    script.includes("else if (m.type === 'cacheEvict') {\n      p.prefetchDone.delete(m.block)"),
-    'src/ui.js deletes m.block on cacheEvict'
-  )
-  assert.ok(
-    script.includes('m.limits?.maxCacheBlocks > 0'),
-    'src/ui.js updates maxCacheBlocks from worker limits'
-  )
+  assert.ok(script.includes("else if (m.type === 'cacheEvict') {\n      p.prefetchDone.delete(m.block)"), 'src/ui.js deletes m.block on cacheEvict')
+  assert.ok(script.includes('m.limits?.maxCacheBlocks > 0'), 'src/ui.js updates maxCacheBlocks from worker limits')
 })
 
 test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonzero offset, and emits cacheEvict on non-full reads', async () => {
   const attempts = []
   let scenario = '404'
-  function MockXhr() {
+  function MockXhr () {
     this._throwTimeout = false
     Object.defineProperty(this, 'timeout', {
-      get() {
-        return this._t || 0
-      },
-      set(v) {
+      get () { return this._t || 0 },
+      set (v) {
         if (scenario === 'timeout-throws') throw new Error('unsupported')
         this._t = v
       }
     })
-    this.open = (_m, _u, asyncFlag) => {
-      this._async = asyncFlag
-    }
-    this.setRequestHeader = (k, v) => {
-      if (k === 'Range') this._range = v
-    }
+    this.open = (_m, _u, asyncFlag) => { this._async = asyncFlag }
+    this.setRequestHeader = (k, v) => { if (k === 'Range') this._range = v }
     this.send = () => {
       attempts.push({ timeout: this.timeout, range: this._range, async: this._async })
-      if (scenario === '404') {
-        this.status = 404
-        this.response = new ArrayBuffer(0)
-        return
-      }
-      if (scenario === '200-nonzero') {
-        this.status = 200
-        this.response = new Uint8Array([1, 2, 3, 4]).buffer
-        return
-      }
+      if (scenario === '404') { this.status = 404; this.response = new ArrayBuffer(0); return }
+      if (scenario === '200-nonzero') { this.status = 200; this.response = new Uint8Array([1, 2, 3, 4]).buffer; return }
       if (scenario === 'partial-hit' || scenario === 'timeout-throws') {
         this.status = 206
         this.response = new Uint8Array([9, 8, 7, 6]).buffer
@@ -388,15 +319,8 @@ test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonze
   }
 
   const sb = loadWorkerSandbox({ putBlockReturn: -1, xhrFactory: MockXhr })
-  await sb.selfObj.onmessage({
-    data: {
-      cmd: 'open',
-      seq: 7,
-      streamUrl: 'http://127.0.0.1/blob',
-      wasmUrl: 'http://127.0.0.1/w.wasm'
-    }
-  })
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  await sb.selfObj.onmessage({ data: { cmd: 'open', seq: 7, streamUrl: 'http://127.0.0.1/blob', wasmUrl: 'http://127.0.0.1/w.wasm' } })
+  await new Promise(resolve => setTimeout(resolve, 20))
   sb.evalInWorker('closed = false; activeSeq = 7; streamingMode = true; streamLen = 8388608')
   const hostReadAt = sb.getImports().env.host_read_at
 
@@ -407,10 +331,7 @@ test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonze
   assert.equal(hostReadAt(0n, 1024, 16), -1)
   assert.equal(attempts.length, 1, '404 stops after 1 attempt without retrying')
   assert.equal(attempts[0].timeout, 10000, 'streaming mode sets 10s XHR timeout')
-  assert.deepEqual(
-    sb.posted.find((m) => m.type === 'cacheEvict'),
-    { type: 'cacheEvict', seq: 7, block: 0 }
-  )
+  assert.deepEqual(sb.posted.find(m => m.type === 'cacheEvict'), { type: 'cacheEvict', seq: 7, block: 0 })
 
   // 2. HTTP 200 with fetchStart > 0 is rejected (not treated as range slice)
   attempts.length = 0
@@ -418,10 +339,7 @@ test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonze
   scenario = '200-nonzero'
   assert.equal(hostReadAt(BigInt(2 * 1024 * 1024 + 512 * 1024), 1024, 4), -1)
   assert.equal(attempts.length, 3, '200 on nonzero fetchStart is rejected')
-  assert.deepEqual(
-    sb.posted.find((m) => m.type === 'cacheEvict'),
-    { type: 'cacheEvict', seq: 7, block: 1 }
-  )
+  assert.deepEqual(sb.posted.find(m => m.type === 'cacheEvict'), { type: 'cacheEvict', seq: 7, block: 1 })
 
   // 3. Partial-window hit (bOff > 262144) succeeds AND clears prefetchDone via cacheEvict
   attempts.length = 0
@@ -429,10 +347,7 @@ test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonze
   scenario = 'partial-hit'
   assert.equal(hostReadAt(BigInt(512 * 1024), 1024, 4), 4)
   assert.deepEqual(Array.from(new Uint8Array(sb.mem.buffer, 1024, 4)), [9, 8, 7, 6])
-  assert.deepEqual(
-    sb.posted.find((m) => m.type === 'cacheEvict'),
-    { type: 'cacheEvict', seq: 7, block: 0 }
-  )
+  assert.deepEqual(sb.posted.find(m => m.type === 'cacheEvict'), { type: 'cacheEvict', seq: 7, block: 0 })
 
   // 4. Probe mode uses 15s timeout and tolerates xhr.timeout setter throwing
   attempts.length = 0
@@ -440,9 +355,5 @@ test('Bug 16b: readAtSync sets xhr.timeout, breaks on 4xx, rejects 200 for nonze
   scenario = 'timeout-throws'
   sb.evalInWorker('streamingMode = false')
   assert.equal(hostReadAt(0n, 1024, 4), 4)
-  assert.equal(
-    sb.posted.some((m) => m.type === 'cacheEvict'),
-    false,
-    'probe mode does not emit cacheEvict'
-  )
+  assert.equal(sb.posted.some(m => m.type === 'cacheEvict'), false, 'probe mode does not emit cacheEvict')
 })

@@ -2531,7 +2531,8 @@ async function refreshNow () {
     const asked = Date.now()
     const status = api('/v1/status')
     // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
-    if (!S.loaded) status.then(st => { S.status = st; renderNetPill() }, () => {})
+    const first = !S.loaded
+    if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
     const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
       status, api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
@@ -2544,7 +2545,7 @@ async function refreshNow () {
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
     if (videoQueue.length) updateVideoQueueControls()
-    if (typeof recordNetSample === 'function') recordNetSample(st)
+    if (!first && typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
     if (vlt) S.vault = vlt

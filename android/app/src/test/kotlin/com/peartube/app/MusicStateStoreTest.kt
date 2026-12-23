@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -23,6 +24,42 @@ import kotlin.random.Random
 @Config(sdk = [29], application = Application::class)
 class MusicStateStoreTest {
     @get:Rule val tmp = TemporaryFolder()
+
+    /**
+     * The persistence API, loaded by name: CI proof runs this file against the base revision too,
+     * where MusicStateStore and MusicQueue.reconcileWithEntries are missing, and only an assertion
+     * failure there proves the regression.
+     */
+    private object Api {
+        private val storeType = runCatching { Class.forName("com.peartube.app.MusicStateStore") }.getOrNull()
+        private val queueType = runCatching { Class.forName("com.peartube.app.MusicQueue") }.getOrNull()
+
+        fun save(file: File, state: MusicState) {
+            assertNotNull("the queue persists through an atomic store", storeType)
+            val store = storeType!!.getConstructor(File::class.java).newInstance(file)
+            storeType.getMethod("save", MusicState::class.java).invoke(store, state)
+        }
+
+        fun load(file: File): MusicState {
+            assertNotNull("the queue persists through an atomic store", storeType)
+            val store = storeType!!.getConstructor(File::class.java).newInstance(file)
+            return storeType.getMethod("load").invoke(store) as MusicState
+        }
+
+        fun reconcile(state: MusicState, entries: List<Entry>, nowMs: Long): MusicState {
+            assertNotNull("the queue drops library tracks that are gone", queueType)
+            val method = runCatching {
+                queueType!!.getMethod(
+                    "reconcileWithEntries",
+                    MusicState::class.java,
+                    List::class.java,
+                    Long::class.javaPrimitiveType,
+                )
+            }.getOrNull()
+            assertNotNull("the queue drops library tracks that are gone", method)
+            return method!!.invoke(MusicQueue, state, entries, nowMs) as MusicState
+        }
+    }
 
     private fun track(n: Int): TrackItem {
         val entry = Entry(
@@ -102,8 +139,8 @@ class MusicStateStoreTest {
         val saved = MusicQueue.toggleShuffle(playingState(), random = Random(7))
             .copy(updatedAt = 1234L)
 
-        MusicStateStore(file).save(saved)
-        val restored = MusicStateStore(file).load()
+        Api.save(file, saved)
+        val restored = Api.load(file)
 
         assertTrue(restored.hasQueue)
         assertEquals(saved.queue.map { it.key }, restored.queue.map { it.key })
@@ -122,25 +159,30 @@ class MusicStateStoreTest {
 
     @Test
     fun missingAndCorruptFilesFallBackToEmptyQueue() {
-        val missing = MusicStateStore(File(tmp.root, "missing.json")).load()
+        val missing = Api.load(File(tmp.root, "missing.json"))
         assertFalse(missing.hasQueue)
         assertEquals(-1, missing.index)
 
         val corruptFile = File(tmp.root, "corrupt.json").apply { writeText("{not valid json") }
-        val corrupt = MusicStateStore(corruptFile).load()
+        val corrupt = Api.load(corruptFile)
         assertFalse(corrupt.hasQueue)
         assertEquals(-1, corrupt.index)
         assertTrue(corrupt.queue.isEmpty())
+
+        val emptyFile = File(tmp.root, "empty.json").apply { writeText("") }
+        val empty = Api.load(emptyFile)
+        assertFalse(empty.hasQueue)
+        assertEquals(-1, empty.index)
+        assertTrue(empty.queue.isEmpty())
     }
 
     @Test
     fun explicitStopClearsThePersistedQueue() {
         val file = File(tmp.root, "music-state.json")
-        val store = MusicStateStore(file)
-        store.save(playingState())
+        Api.save(file, playingState())
 
-        store.save(MusicQueue.stop(playingState(), nowMs = 999L))
-        val restored = MusicStateStore(file).load()
+        Api.save(file, MusicQueue.stop(playingState(), nowMs = 999L))
+        val restored = Api.load(file)
 
         assertFalse(restored.hasQueue)
         assertTrue(restored.queue.isEmpty())
@@ -156,7 +198,7 @@ class MusicStateStoreTest {
         val base = playingState()
         val entries = listOf(track(1).entry, track(3).entry)
 
-        val currentDeleted = MusicQueue.reconcileWithEntries(base, entries, nowMs = 500L)
+        val currentDeleted = Api.reconcile(base, entries, nowMs = 500L)
         assertEquals(listOf("track-1", "track-3"), currentDeleted.queue.map { it.key })
         assertEquals(1, currentDeleted.index)
         assertEquals("track-3", currentDeleted.currentTrack?.key)
@@ -165,7 +207,7 @@ class MusicStateStoreTest {
         assertFalse(currentDeleted.playing)
         assertEquals(500L, currentDeleted.updatedAt)
 
-        val currentKept = MusicQueue.reconcileWithEntries(
+        val currentKept = Api.reconcile(
             base.copy(index = 0, positionMs = 12_000L, playing = true),
             entries,
             nowMs = 500L,
@@ -183,12 +225,12 @@ class MusicStateStoreTest {
             index = 0,
             sourceLabel = "Mixed",
         )
-        val mixed = MusicQueue.reconcileWithEntries(mixedQueue, listOf(track(1).entry), nowMs = 600L)
+        val mixed = Api.reconcile(mixedQueue, listOf(track(1).entry), nowMs = 600L)
         assertEquals(listOf("ext:ytm:abc12345678", "track-1"), mixed.queue.map { it.key })
         assertEquals(listOf(0, 1), mixed.order)
         assertEquals("ext:ytm:abc12345678", mixed.currentTrack?.key)
 
-        val allDeleted = MusicQueue.reconcileWithEntries(
+        val allDeleted = Api.reconcile(
             base.copy(queue = listOf(track(2)), order = listOf(0), index = 0, playing = true),
             entries,
             nowMs = 700L,
@@ -201,7 +243,7 @@ class MusicStateStoreTest {
 
     @Test
     fun controllerRefreshDropsDeletedLibraryTrackFromRestoredQueue() {
-        MusicStateStore(File(tmp.root, "music-state.json")).save(playingState())
+        File(tmp.root, "music-state.json").writeText(MusicQueue.toJson(playingState()).toString())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         try {
             val controller = MusicPlayerController(

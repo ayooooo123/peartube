@@ -373,7 +373,17 @@ internal fun CreatorAvatar(
     modifier: Modifier = Modifier,
 ) {
     val clean = path.trim()
-    if (clean.startsWith("https://", ignoreCase = true) || clean.startsWith("//")) {
+    val loopback = clean.startsWith("/") ||
+        clean.startsWith("http://127.0.0.1", ignoreCase = true) ||
+        clean.startsWith("http://localhost", ignoreCase = true) ||
+        clean.startsWith("http://[::1]", ignoreCase = true) ||
+        clean.startsWith("http://peartube.ipc/", ignoreCase = true)
+    val external = !loopback && (
+        clean.startsWith("https://", ignoreCase = true) ||
+            clean.startsWith("http://", ignoreCase = true) ||
+            clean.startsWith("//")
+        )
+    if (external) {
         ExternalAvatar(
             url = clean,
             name = name,

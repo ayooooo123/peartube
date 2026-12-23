@@ -247,6 +247,7 @@ export function createDiscoverYoutube({
         url: chanUrl,
         channelId: chanId,
         avatar: nextMeta.avatarUrl ? registerThumb(nextMeta.avatarUrl) : '',
+        avatarUrl: nextMeta.avatarUrl || '',
         subscriberText: nextMeta.subscriberText,
         followed: isFollowed('youtube', chanUrl, creatorId)
       },

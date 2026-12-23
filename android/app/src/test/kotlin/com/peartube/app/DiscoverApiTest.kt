@@ -38,6 +38,30 @@ class DiscoverApiTest {
         )
         assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatar)
         assertEquals("https://img.example.test/synthetic-avatar.jpg", directAvatar.avatarUrl)
+
+        val profile = DiscoverChannelProfile.from(
+            JSONObject()
+                .put("id", "youtube:UCsyntheticChannel123456")
+                .put("source", "youtube")
+                .put("name", "Synthetic Channel")
+                .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456")
+                .put("avatar", "/v1/discover/thumb/0123456789abcdef0123")
+                .put("avatarUrl", external),
+        )
+        assertEquals("/v1/discover/thumb/0123456789abcdef0123", profile.avatar)
+        assertEquals(external, profile.avatarUrl)
+
+        val watchCreator = DiscoverWatchCreator.from(
+            JSONObject()
+                .put("id", "youtube:UCsyntheticChannel123456")
+                .put("source", "youtube")
+                .put("name", "Synthetic Channel")
+                .put("url", "https://www.youtube.com/channel/UCsyntheticChannel123456")
+                .put("avatar", "/v1/discover/thumb/0123456789abcdef0123")
+                .put("avatarUrl", external),
+        )
+        assertEquals("/v1/discover/thumb/0123456789abcdef0123", watchCreator.avatar)
+        assertEquals(external, watchCreator.avatarUrl)
     }
 
     @Test

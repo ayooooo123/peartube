@@ -176,6 +176,15 @@ class CreatorsRoomTest {
         assertTrue(visible(hasContentDescription("Synthetic Channel")))
     }
 
+    @Test fun followedCreatorHttpAvatarRendersThroughExternalLoader() {
+        val external = "http://img.example.test/http-avatar.png"
+        seedExternalAvatar(external)
+        model.discoverCreators.value = listOf(syntheticCreator(external))
+        activity.setContent { CreatorsFollowing(model, catalog, {}) }
+        rule.waitForIdle()
+        assertTrue(visible(hasContentDescription("Synthetic Channel")))
+    }
+
     @Test fun followedCreatorMissingAvatarFallsBackToMonogram() {
         model.discoverCreators.value = listOf(syntheticCreator(""))
         activity.setContent { CreatorsFollowing(model, catalog, {}) }

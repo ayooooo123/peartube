@@ -26,6 +26,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 
@@ -663,6 +664,64 @@ object MusicQueue {
         if (!state.hasQueue) return state
         return state.copy(order = state.order.take(state.index + 1), updatedAt = nowMs)
     }
+    /**
+     * Removes library tracks that are no longer in [entries], keeping external streams and the
+     * relative order of the remaining queue. When the current track disappears, the next surviving
+     * track takes its place paused at 0; when nothing survives, the queue is cleared.
+     */
+    fun reconcileWithEntries(
+        state: MusicState,
+        entries: List<Entry>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): MusicState {
+        if (!state.hasQueue || entries.isEmpty()) return state
+        val availableKeys = entries.mapTo(HashSet()) { it.key }
+        val keepOld = state.queue.indices.filter { idx ->
+            val item = state.queue[idx]
+            item.isExternalStream || item.key in availableKeys
+        }
+        if (keepOld.size == state.queue.size) return state
+        if (keepOld.isEmpty()) {
+            return state.copy(
+                queue = emptyList(),
+                order = emptyList(),
+                index = -1,
+                sourceLabel = "",
+                pausedForVideo = false,
+                finished = true,
+                positionMs = 0L,
+                durationMs = null,
+                playing = false,
+                buffering = false,
+                error = null,
+                updatedAt = nowMs,
+            )
+        }
+        val oldToNew = HashMap<Int, Int>(keepOld.size)
+        keepOld.forEachIndexed { newIdx, oldIdx -> oldToNew[oldIdx] = newIdx }
+        val newQueue = keepOld.map { state.queue[it] }
+        val newOrder = state.order.mapNotNull { oldToNew[it] }.ifEmpty { newQueue.indices.toList() }
+        val oldCurrent = state.order.getOrNull(state.index)
+        val newCurrent = oldCurrent?.let { oldToNew[it] }
+        val newIndex = if (newCurrent != null) {
+            newOrder.indexOf(newCurrent).takeIf { it >= 0 } ?: 0
+        } else {
+            state.index.coerceIn(0, newOrder.lastIndex)
+        }
+        val keptCurrent = newCurrent != null
+        return state.copy(
+            queue = newQueue,
+            order = newOrder,
+            index = newIndex,
+            positionMs = if (keptCurrent) state.positionMs else 0L,
+            durationMs = if (keptCurrent) state.durationMs else null,
+            playing = if (keptCurrent) state.playing else false,
+            buffering = if (keptCurrent) state.buffering else false,
+            error = if (keptCurrent) state.error else null,
+            finished = if (keptCurrent) state.finished else false,
+            updatedAt = nowMs,
+        )
+    }
 
     /**
      * Returns up to [count] distinct upcoming tracks after the current position, wrapping around
@@ -933,10 +992,19 @@ internal class CoalescingStateWriter<T : Any>(
 ) {
     private val pending = AtomicReference<T?>(null)
     private val draining = AtomicBoolean(false)
+    private val flushEpoch = AtomicLong(0L)
+    private val writeLock = Any()
 
     fun submit(snapshot: T) {
         pending.set(snapshot)
         scheduleDrain()
+    }
+
+    /** Writes [snapshot] synchronously now and drops any older queued snapshot. */
+    fun flush(snapshot: T) {
+        pending.set(null)
+        flushEpoch.incrementAndGet()
+        synchronized(writeLock) { write(snapshot) }
     }
 
     private fun scheduleDrain() {
@@ -944,8 +1012,12 @@ internal class CoalescingStateWriter<T : Any>(
         scope.launch(Dispatchers.IO) {
             try {
                 while (true) {
+                    val epoch = flushEpoch.get()
                     val next = pending.getAndSet(null) ?: break
-                    write(next)
+                    synchronized(writeLock) {
+                        if (flushEpoch.get() != epoch) continue
+                        write(next)
+                    }
                 }
             } finally {
                 draining.set(false)
@@ -953,6 +1025,29 @@ internal class CoalescingStateWriter<T : Any>(
                     scheduleDrain()
                 }
             }
+        }
+    }
+}
+
+/** Atomic durable storage for the persisted music queue and playback position. */
+internal class MusicStateStore(file: File) {
+    private val atomicFile = AtomicFile(file)
+    private val directory = file.parentFile
+
+    fun load(): MusicState = runCatching {
+        val text = atomicFile.openRead().bufferedReader().use { it.readText() }
+        MusicQueue.fromJson(JSONObject(text))
+    }.getOrDefault(MusicState())
+
+    fun save(state: MusicState) {
+        var stream: FileOutputStream? = null
+        try {
+            directory?.mkdirs()
+            stream = atomicFile.startWrite()
+            stream.write(MusicQueue.toJson(state).toString().toByteArray(Charsets.UTF_8))
+            atomicFile.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(atomicFile::failWrite)
         }
     }
 }
@@ -975,8 +1070,8 @@ class MusicPlayerController(
     private val onTrackFeedback: (TrackItem, TrackFeedbackKind) -> Unit = { _, _ -> },
     private val audioCache: AudioStreamCache = AudioStreamCache(File(context.cacheDir, "music-queue-cache")),
 ) {
-    private val stateFile = AtomicFile(File(dataDir, "music-state.json"))
-    private val _state = MutableStateFlow(loadPersisted())
+    private val stateStore = MusicStateStore(File(dataDir, "music-state.json"))
+    private val _state = MutableStateFlow(stateStore.load())
     val state: StateFlow<MusicState> = _state.asStateFlow()
 
     private var handle: Long = 0L
@@ -1000,26 +1095,20 @@ class MusicPlayerController(
 
     private val stateWriter = CoalescingStateWriter<MusicState>(scope, ::writeAtomicState)
 
-    private fun loadPersisted(): MusicState = runCatching {
-        val text = stateFile.openRead().bufferedReader().use { it.readText() }
-        MusicQueue.fromJson(JSONObject(text))
-    }.getOrDefault(MusicState())
-
     private fun persist(snapshot: MusicState, notifyRemote: Boolean = true) {
         if (notifyRemote) onStatePersisted(snapshot)
         stateWriter.submit(snapshot)
     }
 
+    /** Writes the latest state synchronously; call when leaving the foreground. */
+    fun persistNow(notifyRemote: Boolean = true) {
+        val snapshot = _state.value
+        if (notifyRemote) onStatePersisted(snapshot)
+        stateWriter.flush(snapshot)
+    }
+
     private fun writeAtomicState(snapshot: MusicState) {
-        var stream: FileOutputStream? = null
-        try {
-            dataDir.mkdirs()
-            stream = stateFile.startWrite()
-            stream.write(MusicQueue.toJson(snapshot).toString().toByteArray(Charsets.UTF_8))
-            stateFile.finishWrite(stream)
-        } catch (_: Exception) {
-            stream?.let(stateFile::failWrite)
-        }
+        stateStore.save(snapshot)
     }
 
     /** Applies a newer music playback snapshot synced from another linked device without auto-playing. */
@@ -1200,7 +1289,9 @@ class MusicPlayerController(
         val cur = _state.value
         val dur = cur.durationMs
         val target = if (dur != null && dur > 0L) ms.coerceIn(0L, dur) else ms.coerceAtLeast(0L)
-        _state.value = cur.copy(positionMs = target, updatedAt = System.currentTimeMillis())
+        val next = cur.copy(positionMs = target, updatedAt = System.currentTimeMillis())
+        _state.value = next
+        persist(next, notifyRemote = false)
         val h = handle
         if (h != 0L) {
             runCatching { NativePlayer.seek(h, target) }
@@ -1445,7 +1536,7 @@ class MusicPlayerController(
             .filter { it.id.isNotBlank() && it.sha256.isNotBlank() }
             .associateBy { "${it.id}|${it.sha256}" }
         var changed = false
-        val updated = cur.queue.map { item ->
+        val updatedQueue = cur.queue.map { item ->
             if (item.isExternalStream) return@map item
             val fresh = byKey[item.key]
                 ?: if (item.entry.id.isNotBlank() && item.entry.sha256.isNotBlank()) {
@@ -1460,8 +1551,16 @@ class MusicPlayerController(
                 item
             }
         }
-        if (changed) {
-            _state.value = cur.copy(queue = updated)
+        val updated = if (changed) cur.copy(queue = updatedQueue) else cur
+        val reconciled = MusicQueue.reconcileWithEntries(updated, entries)
+        if (reconciled != cur) {
+            val currentRemoved = reconciled.currentTrack?.key != cur.currentTrack?.key
+            _state.value = reconciled
+            persist(reconciled, notifyRemote = false)
+            if (currentRemoved) {
+                closeHandle()
+                onPlaybackActiveChanged(false)
+            }
         }
     }
 

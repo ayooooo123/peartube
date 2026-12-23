@@ -4390,6 +4390,27 @@ function isMseTypeAllowed (mseType, autoStart) {
   })
 }
 
+// Lite has no software video decoders: a default video with neither an MSE nor a WebCodecs path, an undecodable
+// default audio track (`payload.needsFull`) or a container lite cannot open all need the full pack at open.
+function needsFullPackAtOpen (rc, payload, mseAllowed, wcSupported) {
+  if (rc === ABI?.step?.needsFull || payload?.needsFull === true) return true
+  if (rc < 0) return false
+  return typeof payload?.defaultVideo === 'number' && payload.defaultVideo >= 0 && !mseAllowed && !wcSupported
+}
+
+// The engine is fixed at open, so a configure that needs the full pack mid-stream never upgrades. A requested
+// WebCodecs retry that could not open reports webCodecsError so the page returns to MSE; anything else is an error.
+function postConfigureError (rc, msg, fallback) {
+  if (rc === ABI?.step?.needsFull && msg.allowWebCodecs && hasVideo && !useWebCodecs) {
+    self.postMessage({ type: 'webCodecsError', seq: activeSeq })
+    return
+  }
+  const error = rc === ABI?.step?.needsFull
+    ? 'This track needs a codec the player did not load when the video opened'
+    : (readJson().error || fallback)
+  self.postMessage({ type: 'error', seq: activeSeq, error })
+}
+
 function selectDefaultTracks (payload, autoStart, wcSupported) {
   const cfg = (autoStart && typeof autoStart === 'object') ? autoStart : {}
   const videoStream = typeof cfg.videoStream === 'number'
@@ -4456,20 +4477,9 @@ async function runStart (msg, isAutoStart = false) {
   clockPlaying = false
   eof = false
   const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
-  let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-  if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
-    self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
-    await upgradeToFullWasm()
-    if (closed || seq < latestQueuedSeq) return
-    wasm.pt_cache_reset_stream?.()
-    if (continuousStream && !continuousStream.done && !continuousStream.ctl.signal.aborted) {
-      if (continuousStream.activeBlock >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.activeBlock >>> 0, 1)
-      if (continuousStream.midBlockIdx >= 0) wasm?.pt_cache_set_inflight?.(continuousStream.midBlockIdx >>> 0, 1)
-    }
-    rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-  }
+  const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
   if (rc < 0) {
-    self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Configure failed' })
+    postConfigureError(rc, msg, 'Configure failed')
     return
   }
   useMseAudio = Boolean(useMse && msg.useMseAudio && msg.audioStream >= 0 && wasm?.pt_set_audio_mse)
@@ -4682,9 +4692,28 @@ async function handleCmd (msg) {
     if (closed || activeSeq !== (msg.seq || 1)) return
     self.postMessage({ type: 'stage', seq: activeSeq, status: 'Reading tracks…' })
     let { rc, payload } = openInActiveWasm(lastOpenExt)
-    if (wasmTier === 'lite' && (rc === ABI?.step?.needsFull || payload?.needsFull === true)) {
+    // The engine is chosen once, here, before the first frame: the lite pack has no software video decoders, so a
+    // video with neither an MSE nor a WebCodecs path needs the full pack now. Playback never upgrades mid-stream.
+    wcSetupHint = rc >= 0 ? (payload.webCodecs || null) : null
+    const workerMs = self.MediaSource || self.ManagedMediaSource
+    const mseAllowed = rc >= 0 && isMseTypeAllowed(payload.mseType, msg.autoStart) &&
+      (typeof workerMs?.isTypeSupported !== 'function' || workerMs.isTypeSupported(payload.mseType))
+    let wcSupported = false
+    if (mseAllowed) {
+      // Do not block manifest on WebCodecs probing when MSE is available; run it in background so
+      // MSE starts immediately while WebCodecs fallback stays ready if MSE later yields.
+      if (wcSetupHint && typeof self.VideoDecoder === 'function') {
+        wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
+        wcSupported = true
+      }
+    } else if (rc >= 0) {
+      wcSupported = await setupWebCodecsIfPossible(wcSetupHint)
+      if (closed || activeSeq !== (msg.seq || 1)) return
+    }
+    if (wasmTier === 'lite' && needsFullPackAtOpen(rc, payload, mseAllowed, wcSupported)) {
       self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
       payload = await upgradeToFullWasm()
+      if (closed || activeSeq !== (msg.seq || 1)) return
       rc = 0
     }
     if (rc < 0) {
@@ -4700,18 +4729,6 @@ async function handleCmd (msg) {
     }
     mergeMkvMetaFromPayload(payload)
     syncMediaBpsToRust()
-    wcSetupHint = payload.webCodecs || null
-    // Do not block manifest on WebCodecs probing when MSE is available; run it in background so
-    // MSE starts immediately while WebCodecs fallback stays ready if MSE later yields.
-    let wcSupported = false
-    if (payload.mseType) {
-      if (wcSetupHint && typeof self.VideoDecoder === 'function') {
-        wcSetupPromise = setupWebCodecsIfPossible(wcSetupHint)
-        wcSupported = true
-      }
-    } else {
-      wcSupported = await setupWebCodecsIfPossible(wcSetupHint)
-    }
     const autoSelection = msg.autoStart ? selectDefaultTracks(payload, msg.autoStart, wcSupported) : null
     const initNetBps = netEst.effectiveLinkBps()
     const initSrttMs = netEst.srttMs
@@ -4769,16 +4786,9 @@ async function handleCmd (msg) {
     const cfgKey = `${msg.videoStream}:${msg.audioStream}:${msg.subStream}:${modeInt}:${useMseAudio ? 1 : 0}`
     const sameCfg = cfgKey === lastConfiguredKey
     if (!sameCfg) {
-      let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-      if (rc === ABI?.step?.needsFull && wasmTier === 'lite') {
-        self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
-        await upgradeToFullWasm()
-        if (closed || seq < latestQueuedSeq) return
-        wasm.pt_cache_reset_stream?.()
-        rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
-      }
+      const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
       if (rc < 0) {
-        self.postMessage({ type: 'error', seq: activeSeq, error: readJson().error || 'Seek configure failed' })
+        postConfigureError(rc, msg, 'Seek configure failed')
         return
       }
       lastConfiguredKey = cfgKey

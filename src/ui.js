@@ -12444,6 +12444,10 @@ function showStatus (text, isErr = false, persistent = false) {
     }, 4500)
   }
 }
+// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
+function isResumeClearedStatus (text) {
+  return text === 'Buffering…' || text === 'Loading full codec pack…'
+}
 function hideStatus () {
   clearTimeout(pStatusTimer)
   pStatusTimer = 0
@@ -13502,6 +13506,7 @@ function pointerSeekTime (el, ev) {
 }
 
 const MAX_SUB_CUES = 16
+const MSE_RECOVER_MAX = 3
 const MAX_SUB_CANVAS_W = 1920
 const MAX_SUB_CANVAS_H = 1080
 
@@ -14051,6 +14056,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     mseQuotaBackpressure: false,
     mseLazyClear: true,
     mseReusedSb: false,
+    mseKeyframes: [],
+    mseRecoverTries: 0,
+    mseRecoverAt: 0,
     mseInitSentStream: -1,
     staleMseRange: null,
     pendingClearAll: false,
@@ -15226,7 +15234,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           }
         }
       } catch {
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
     }
     if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
@@ -15429,7 +15437,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
             return
           }
         }
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
       return
     }
@@ -15613,7 +15621,65 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  video.onerror = () => { if (player === p && p.useMse) fallbackSw(currentMediaTime()) }
+  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
+  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
+  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
+  function recoverMse (atSecs) {
+    if (player !== p || !p.useMse) return
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
+      fallbackSw(atSecs)
+      return
+    }
+    if (p.mseRecoverTries > 0 && atSecs > p.mseRecoverAt + 30) p.mseRecoverTries = 0
+    if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
+      p.useMse = false
+      p.paused = true
+      teardownMse()
+      syncWorkerClock(atSecs, false)
+      rampAndSuspendAudio(p)
+      showStatus('Playback error: this video keeps failing to decode in this browser', true)
+      $('pBadge').textContent = 'Can’t play this file'
+      return
+    }
+    p.mseRecoverTries++
+    const from = p.mseRecoverTries > 1 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
+    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
+    const target = kf ?? from
+    p.mseRecoverAt = target
+    teardownMse()
+    seekTo(target, { forceFull: true, snapKeyframe: true })
+  }
+  p.recoverMse = recoverMse
+
+  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
+  function noteMseKeyframe (pts) {
+    const kfs = p.mseKeyframes
+    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    if (Math.abs(pts - last) < 0.001) return
+    if (pts > last) kfs.push(pts)
+    else {
+      const at = kfs.findIndex(k => k >= pts)
+      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
+    }
+    if (kfs.length > 512) kfs.shift()
+  }
+
+  function teardownMse () {
+    p.sb = null
+    p.audioSb = null
+    p.ms = null
+    p.preOpenedMs = false
+    p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+  }
+
+  video.onerror = () => { if (player === p && p.useMse) recoverMse(currentMediaTime()) }
 
   function updateBadge () {
     if (!p.manifest) return
@@ -15801,6 +15867,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         stopDoviP5(p)
       }
       if (m.type === 'mseSeg') {
+        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
         if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
         if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
@@ -15955,9 +16022,10 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       p.subCues.push(cue)
       pruneExpiredSubCues(p, now)
     } else if (m.type === 'subNeedsFull') {
-      if (player === p) {
-        seekTo(currentMediaTime(), { forceFull: true })
-      }
+      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
+      p.subStream = -1
+      $('pSubSel').value = '-1'
+      showStatus('These subtitles cannot play here')
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
       p.subBackfillPending = Boolean(m.backfillPending)
@@ -16040,7 +16108,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function drawSwFrame (f) {
     p.lastDrawWall = performance.now()
-    if ($('pStatus').textContent === 'Buffering…') hideStatus()
+    if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
     if (f.hwFrame) {
       const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
@@ -16405,7 +16473,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     }, { signal: p.domAbort.signal })
     vid.addEventListener('playing', () => {
       if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
-      if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
+      if (player === p && !p.rebuffering && isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     }, { signal: p.domAbort.signal })
   }
   return p

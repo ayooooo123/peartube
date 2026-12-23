@@ -227,7 +227,7 @@ struct RelaySettingsScreen: View {
                     .padding(.vertical, 8)
                     .ptFieldChrome(fill: PTColor.bg)
                     .accessibilityIdentifier("settings.relay.allowedPeers")
-                Toggle("Discover HiveRelay backup peers", isOn: $draft.hiverelayDiscover)
+                Toggle("Ask public HiveRelays to keep copies", isOn: $draft.hiverelayDiscover)
                 ForEach(draft.hiverelays) { relay in
                     HStack {
                         Text(relay.label)

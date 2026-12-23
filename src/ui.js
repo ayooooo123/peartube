@@ -1818,7 +1818,7 @@ export const page = `<!doctype html>
       <div id="hiveStatus"></div>
       <form id="hiveForm" class="panel">
         <div class="field">
-          <label for="hiveInput">Ask a HiveRelay to seed</label>
+          <label for="hiveInput">Ask a HiveRelay to keep copies of your channel</label>
           <input id="hiveInput" type="url" spellcheck="false" placeholder="http://192.168.1.50:9100">
         </div>
         <div class="field">
@@ -10430,8 +10430,8 @@ const GROUPS = [
     { key: 'replicateFreeGb', label: 'Keep this much disk free (GB)', hint: 'Replication stops when free space reaches this.', ph: '20' },
     { key: 'replicateMbps', label: 'Copy speed limit (Mbps)', hint: '0 removes the limit; applies immediately.', ph: '80' },
     { key: 'globalSearch', label: 'Answer searches from other nodes', hint: 'Offers checked media this relay holds to global search.' },
-    { key: 'hiverelayDiscover', label: 'Find HiveRelays automatically', hint: 'Uses a public discovery topic to recruit seeders.' },
-    { key: 'hiverelays', label: 'HiveRelays', hint: 'Base URLs of seeding helpers that keep copies.', ph: 'http://192.168.1.50:9100' },
+    { key: 'hiverelayDiscover', label: 'Find HiveRelays automatically', hint: 'Asks public HiveRelays to keep copies of your channel and videos, and with Keep copies on, of what you follow.' },
+    { key: 'hiverelays', label: 'HiveRelays', hint: 'HiveRelays you name, asked to keep the same copies.', ph: 'http://192.168.1.50:9100' },
     { key: 'hiverelayApiKey', label: 'HiveRelay access key', hint: 'One key for every HiveRelay listed above.', ph: 'hr_4f1c2a9b7d' },
     { key: 'hiverelayReplicas', label: 'Copies per video on HiveRelays', hint: 'How many HiveRelays hold each video.', ph: '3' },
     { key: 'hiverelayUploadMbps', label: 'HiveRelay upload limit (Mbps)', hint: 'Caps seeding speed to helpers.', ph: '50' }

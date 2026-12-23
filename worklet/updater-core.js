@@ -1,7 +1,7 @@
 // Pear OTA updates for the Mac app. pear-runtime-updater follows the upgrade drive
-// and stages each newer app bundle under <dir>/pear-runtime/next; swapping it in is
-// part 2's work, not done yet. worklet/updater.js runs this in its own worklet; it is a
-// module of its own so that tests can run it under Node.
+// and stages each newer app bundle under <dir>/pear-runtime/next; the app swaps it in
+// when the user restarts (desktop/src/update.rs). worklet/updater.js runs this in its
+// own worklet; it is a module of its own so that tests can run it under Node.
 // https://github.com/holepunchto/pear-runtime-updater
 import { join } from 'node:path'
 import Corestore from 'corestore'

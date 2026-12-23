@@ -45,6 +45,12 @@ pub enum StateFileError {
         path: PathBuf,
         source: serde_json::Error,
     },
+    /// The new contents are in place, and every later load reads them, but the directory sync
+    /// after the rename failed: a crash of the system could still lose them.
+    Unsynced {
+        path: PathBuf,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for StateFileError {
@@ -77,6 +83,9 @@ impl fmt::Display for StateFileError {
             Self::Serialize { path, source } => {
                 write!(f, "failed to serialize state file {}: {source}", path.display())
             }
+            Self::Unsynced { path, source } => {
+                write!(f, "wrote state file {} but could not sync its folder: {source}", path.display())
+            }
         }
     }
 }
@@ -88,6 +97,7 @@ impl std::error::Error for StateFileError {
             Self::Blocked { .. } => None,
             Self::Corrupt { source, .. } => Some(source),
             Self::Serialize { source, .. } => Some(source),
+            Self::Unsynced { source, .. } => Some(source),
         }
     }
 }
@@ -283,7 +293,8 @@ fn assert_existing_target_readable(path: &Path) -> Result<(), StateFileError> {
 
 /// Durably writes a JSON state file via sibling temp file, `sync_all`, atomic rename, and
 /// parent directory sync. Refuses to overwrite a path blocked by a failed load or an existing
-/// unreadable file.
+/// unreadable file. A failed directory sync after the rename is `StateFileError::Unsynced`:
+/// the new contents are in place.
 pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), StateFileError> {
     if is_blocked(path) {
         return Err(StateFileError::Blocked {
@@ -313,6 +324,10 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
         })?;
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    #[cfg(test)]
+    let injected = tests::injected(path);
+    #[cfg(not(test))]
+    let injected = None::<()>;
 
     let write_res = (|| -> io::Result<()> {
         let mut file = OpenOptions::new()
@@ -322,18 +337,21 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, path)?;
-        sync_parent_dir(path)?;
-        Ok(())
+        #[cfg(test)]
+        if injected == Some(tests::Fail::Write) {
+            return Err(io::Error::other("a write that a test fails"));
+        }
+        fs::rename(&tmp_path, path)
     })();
 
     if let Err(source) = write_res {
         if let Err(cleanup_err) = fs::remove_file(&tmp_path)
             && cleanup_err.kind() != io::ErrorKind::NotFound
         {
+            // The error's kind only: the path and the error's words can name the user's folders.
             eprintln!(
-                "state_file: failed to clean up temp file {}: {cleanup_err}",
-                tmp_path.display()
+                "state_file: failed to clean up a temp file ({:?})",
+                cleanup_err.kind()
             );
         }
         return Err(StateFileError::Io {
@@ -341,12 +359,24 @@ pub fn save_json_state<T: Serialize>(path: &Path, value: &T) -> Result<(), State
             source,
         });
     }
-
-    Ok(())
+    #[cfg(test)]
+    let synced = match injected {
+        Some(tests::Fail::Sync) => Err(io::Error::other("a directory sync that a test fails")),
+        _ => sync_parent_dir(path),
+    };
+    #[cfg(not(test))]
+    let synced = {
+        let _ = injected;
+        sync_parent_dir(path)
+    };
+    synced.map_err(|source| StateFileError::Unsynced {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
 
@@ -354,6 +384,69 @@ mod tests {
     struct SampleState {
         name: String,
         count: u32,
+    }
+
+    /// What fails in a test's next save of a file ([`fail_next`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fail {
+        /// The write, before the rename: the file keeps its contents.
+        Write,
+        /// The directory sync, after the rename: the new contents are in place.
+        Sync,
+    }
+
+    thread_local! {
+        /// The file a save of which fails on this thread, how, and how many saves of it go
+        /// through first: [`fail_save`].
+        static FAIL: std::cell::RefCell<Option<(PathBuf, Fail, usize)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Fails the next save of `path` on this thread as `how` says, once.
+    pub(crate) fn fail_next(path: &Path, how: Fail) {
+        fail_save(path, 0, how);
+    }
+
+    /// Fails the save of `path` on this thread after `skip` others, as `how` says, once.
+    pub(crate) fn fail_save(path: &Path, skip: usize, how: Fail) {
+        FAIL.with(|fail| *fail.borrow_mut() = Some((path.to_path_buf(), how, skip)));
+    }
+
+    /// Fails no save on this thread.
+    pub(crate) fn fail_none() {
+        FAIL.with(|fail| *fail.borrow_mut() = None);
+    }
+
+    /// How this save of `path` fails, if a test asked.
+    pub(super) fn injected(path: &Path) -> Option<Fail> {
+        FAIL.with(|fail| {
+            let mut fail = fail.borrow_mut();
+            match fail.as_mut() {
+                Some((failing, _, skip)) if failing == path && *skip > 0 => {
+                    *skip -= 1;
+                    None
+                }
+                Some((failing, how, _)) if failing == path => {
+                    let how = *how;
+                    *fail = None;
+                    Some(how)
+                }
+                _ => None,
+            }
+        })
+    }
+
+    #[test]
+    fn a_write_whose_folder_does_not_sync_is_in_place_and_says_so() {
+        let dir = temp_dir("unsynced");
+        let path = dir.join("state.json");
+        save_json_state(&path, &SampleState { name: "before".into(), count: 1 }).expect("save");
+        fail_next(&path, Fail::Sync);
+        let after = SampleState { name: "after".into(), count: 2 };
+        let err = save_json_state(&path, &after).expect_err("the folder does not sync");
+        assert!(matches!(err, StateFileError::Unsynced { .. }), "{err:?}");
+        assert_eq!(load_json_state::<SampleState>(&path).expect("load"), Some(after));
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -364,6 +457,39 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    /// A save in a child process whose temp file's name a folder takes: the write fails, and
+    /// so does the cleanup. Run by [`a_failed_cleanup_says_so_without_the_temp_files_path`]
+    /// with `PEARTUBE_TEST_STATE_DIR`; a no-op otherwise.
+    #[test]
+    fn cleanup_of_a_test_save() {
+        let Some(dir) = std::env::var_os("PEARTUBE_TEST_STATE_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        // The next temp file this process writes: `<name>.tmp.<pid>.<seq>`.
+        let seq = TMP_COUNTER.load(Ordering::Relaxed);
+        let taken = dir.join(format!("state.json.tmp.{}.{seq}", std::process::id()));
+        fs::create_dir_all(taken.join("in-the-way")).expect("take the temp file's name");
+        let state = SampleState { name: "state".into(), count: 1 };
+        assert!(save_json_state(&dir.join("state.json"), &state).is_err());
+    }
+
+    #[test]
+    fn a_failed_cleanup_says_so_without_the_temp_files_path() {
+        let dir = temp_dir("private-sentinel-7c");
+        let test = std::env::current_exe().expect("this test binary");
+        let child = std::process::Command::new(test)
+            .args(["--exact", "state_file::tests::cleanup_of_a_test_save", "--nocapture"])
+            .env("PEARTUBE_TEST_STATE_DIR", &dir)
+            .output()
+            .expect("run the save");
+        assert!(child.status.success(), "{child:?}");
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(said.contains("state_file: failed to clean up a temp file"), "{said}");
+        assert!(!said.contains("private-sentinel"), "{said}");
+        fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 
     #[test]

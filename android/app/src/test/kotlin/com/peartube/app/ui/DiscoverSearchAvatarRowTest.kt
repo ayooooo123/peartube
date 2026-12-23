@@ -1,6 +1,7 @@
 package com.peartube.app.ui
 
 import android.app.Application
+import android.os.Looper
 import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.BufferedInputStream
@@ -258,13 +260,17 @@ class DiscoverSearchAvatarRowTest {
             rule.waitForIdle()
             rule.onNode(hasSetTextAction()).performTextReplacement("syn")
             rule.waitForIdle()
-            rule.waitUntil(10_000) { model.searchExternalCreators.value.isNotEmpty() }
+            rule.waitUntil(10_000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                model.searchExternalCreators.value.isNotEmpty()
+            }
             rule.waitForIdle()
             val avatars = rule.onAllNodes(hasContentDescription("Synthetic PeerTube Channel")).fetchSemanticsNodes()
             assertTrue("Search top result and creator row should both draw the proxy avatar", avatars.size >= 2)
             assertTrue(visible(hasText("Follow") and hasClickAction()))
             rule.onAllNodes(hasText("Follow") and hasClickAction()).onFirst().performClick()
             rule.waitUntil(10_000) {
+                shadowOf(Looper.getMainLooper()).idle()
                 server.requests.any { it.path == "/v1/discover/creators" && it.method == "POST" }
             }
             val followRequest = server.requests.first { it.path == "/v1/discover/creators" && it.method == "POST" }

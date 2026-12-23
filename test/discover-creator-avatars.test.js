@@ -480,11 +480,11 @@ test('channel response carries the raw avatar URL', async () => {
   assert.equal(result.creator.avatar, `thumb:${AVATAR_URL}`)
 })
 
-test('YouTube watch creator preserves the next metadata avatar URL', async (t) => {
+test('YouTube watch creator normalizes the next metadata avatar URL', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'peartube-creator-avatar-watch-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const videoId = 'SynthVid123'
-  const avatar = 'https://yt3.googleusercontent.com/synthetic-watch-avatar=s88'
+  let avatar = 'https://yt3.googleusercontent.com/synthetic-watch-avatar=s88'
   const fetchBytes = async (url) => {
     if (String(url).includes('/youtubei/v1/player')) {
       return {
@@ -551,4 +551,8 @@ test('YouTube watch creator preserves the next metadata avatar URL', async (t) =
   const discover = createDiscover({ storage: dir, fetchBytes, allowPrivateUrls: true })
   const watched = await discover.watch({ url: `https://www.youtube.com/watch?v=${videoId}` })
   assert.equal(watched.creator.avatarUrl, avatar)
+  avatar = 'http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123'
+  const loopback = await discover.watch({ url: `https://www.youtube.com/watch?v=${videoId}` })
+  assert.equal(loopback.creator.avatarUrl, '')
+  assert.equal(loopback.creator.avatar, '')
 })

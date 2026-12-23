@@ -119,6 +119,7 @@ test('after the library loaded, a relay answering 5xx keeps a visible signal unt
   const h = harness()
   h.failWith(httpError(503))
   // Idle: the tick reads /v1/status only, and its 503 raises the signal.
+  assert.equal(typeof h.tick, 'function', 'the 4 s tick is a named function')
   h.tick()
   await h.flush()
   assert.equal(h.dom.offlineBar.hidden, false, 'the idle status read shows the error')

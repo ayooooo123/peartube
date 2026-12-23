@@ -10,25 +10,24 @@ use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
-use oxideav_core::{Packet, RuntimeContext, VideoFrame};
+use observing::{ObservingBackend, PresentationTelemetry};
+use oxideav_core::RuntimeContext;
 use player::android::surface::{SurfaceBinding, SurfaceRegistry, SurfaceRetirement};
-use player::backend::{
-    AudioSink, Backend, Clock, FrameDecision, PictureReady, PreparedFrameId, ProducerId,
-    SubtitleSink, VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
-};
+use player::backend::Backend;
 use player::{
     AndroidBackend, AudioOutputMode, ByteSource, FrameRateMode, Player, PlayerOptions, State,
     TrackKind,
 };
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 #[cfg(any(feature = "engine-rust-static", test))]
 mod engine_jni;
+mod observing;
 
 /// The player's allocator. The software decoders allocate and free a lot each
 /// frame: on a Pixel 5a, 720p XviD took 23 ms a frame with Android's own
@@ -42,230 +41,6 @@ static CODECS: LazyLock<Arc<RuntimeContext>> = LazyLock::new(|| Arc::new(codecs:
 static BACKEND: LazyLock<Arc<AndroidBackend>> = LazyLock::new(AndroidBackend::new);
 
 // ---- Playback ----
-
-struct PresentationTelemetry {
-    requested_seek_gen: AtomicU64,
-    observed_seek_gen: AtomicU64,
-    presented_seek_gen: AtomicU64,
-    presented_frames: AtomicU64,
-    last_presented_pts_ms: AtomicU64,
-}
-
-impl PresentationTelemetry {
-    fn new() -> Self {
-        Self {
-            requested_seek_gen: AtomicU64::new(0),
-            observed_seek_gen: AtomicU64::new(0),
-            presented_seek_gen: AtomicU64::new(0),
-            presented_frames: AtomicU64::new(0),
-            last_presented_pts_ms: AtomicU64::new(u64::MAX),
-        }
-    }
-
-    fn bump_requested_seek_gen(&self) -> u64 {
-        let floor = self
-            .observed_seek_gen
-            .load(Ordering::Acquire)
-            .max(self.presented_seek_gen.load(Ordering::Acquire));
-        let mut cur = self.requested_seek_gen.load(Ordering::Acquire);
-        loop {
-            let next = cur.max(floor).saturating_add(1);
-            match self.requested_seek_gen.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn note_observed_seek_gen(&self, seek_gen: u64) {
-        self.observed_seek_gen.fetch_max(seek_gen, Ordering::AcqRel);
-    }
-
-    fn note_presented(&self, seek_gen: u64, pts: Duration) {
-        let pts_ms = pts.as_millis().min((u64::MAX - 1) as u128) as u64;
-        self.last_presented_pts_ms.store(pts_ms, Ordering::Release);
-        self.presented_seek_gen.fetch_max(seek_gen, Ordering::AcqRel);
-        self.presented_frames.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-struct ObservingVideoSink {
-    inner: Box<dyn VideoSink>,
-    telemetry: Arc<PresentationTelemetry>,
-}
-
-impl VideoSink for ObservingVideoSink {
-    fn output(&self) -> VideoOutput {
-        self.inner.output()
-    }
-
-    fn platform_decoder(&self) -> &'static str {
-        self.inner.platform_decoder()
-    }
-
-    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
-        self.inner.prefer_software_decoder(prefer)
-    }
-
-    fn poll_transition(&mut self, request: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
-        let seek_gen = request.seek_generation;
-        self.telemetry.note_observed_seek_gen(seek_gen);
-        let target = match &request.target {
-            VideoTarget::Compressed { params, ready, present_from } => {
-                let orig = ready.clone();
-                let telemetry = Arc::clone(&self.telemetry);
-                let control = Arc::clone(&request.control);
-                let producer = request.producer;
-                let wrapped = PictureReady::new(move |pts| {
-                    if !control.cancelled(producer, seek_gen) {
-                        telemetry.note_presented(seek_gen, pts);
-                    }
-                    orig.ready(pts);
-                });
-                VideoTarget::Compressed {
-                    params: Arc::clone(params),
-                    ready: wrapped,
-                    present_from: *present_from,
-                }
-            }
-            VideoTarget::Frames { params, ready, reset } => {
-                let orig = ready.clone();
-                let telemetry = Arc::clone(&self.telemetry);
-                let control = Arc::clone(&request.control);
-                let producer = request.producer;
-                let wrapped = PictureReady::new(move |pts| {
-                    if !control.cancelled(producer, seek_gen) {
-                        telemetry.note_presented(seek_gen, pts);
-                    }
-                    orig.ready(pts);
-                });
-                VideoTarget::Frames {
-                    params: Arc::clone(params),
-                    ready: wrapped,
-                    reset: *reset,
-                }
-            }
-            VideoTarget::Retired => VideoTarget::Retired,
-        };
-        let wrapped_req = VideoRequest {
-            producer: request.producer,
-            seek_generation: request.seek_generation,
-            output_revision: request.output_revision,
-            target,
-            deadline: request.deadline,
-            control: Arc::clone(&request.control),
-        };
-        self.inner.poll_transition(&wrapped_req)
-    }
-
-    fn push_packet(
-        &mut self,
-        producer: ProducerId,
-        packet: &mut Option<Packet>,
-        pts: Duration,
-        random_access: bool,
-    ) -> Result<(), VideoError> {
-        self.inner.push_packet(producer, packet, pts, random_access)
-    }
-
-    fn push_frame(
-        &mut self,
-        producer: ProducerId,
-        frame: &mut Option<VideoFrame>,
-        pts: Duration,
-    ) -> Result<(), VideoError> {
-        self.inner.push_frame(producer, frame, pts)
-    }
-
-    fn prepare_frame(
-        &mut self,
-        producer: ProducerId,
-        frame: &mut Option<VideoFrame>,
-        pts: Duration,
-    ) -> Result<PreparedFrameId, VideoError> {
-        self.inner.prepare_frame(producer, frame, pts)
-    }
-
-    fn decide_frame(
-        &mut self,
-        producer: ProducerId,
-        frame: PreparedFrameId,
-        decision: FrameDecision,
-    ) -> Result<(), VideoError> {
-        self.inner.decide_frame(producer, frame, decision)
-    }
-
-    fn present_from(&mut self, producer: ProducerId, start: Duration) -> Result<(), VideoError> {
-        self.inner.present_from(producer, start)
-    }
-
-    fn set_playing(&mut self, producer: ProducerId, playing: bool) -> Result<(), VideoError> {
-        self.inner.set_playing(producer, playing)
-    }
-
-    fn frame_lead(&self) -> Duration {
-        self.inner.frame_lead()
-    }
-
-    fn poll_finish(&mut self, producer: ProducerId) -> Poll<Result<(), VideoError>> {
-        self.inner.poll_finish(producer)
-    }
-}
-
-struct ObservingBackend {
-    inner: Arc<dyn Backend>,
-    telemetry: Arc<PresentationTelemetry>,
-}
-
-impl Backend for ObservingBackend {
-    fn audio(&self) -> Box<dyn AudioSink> {
-        self.inner.audio()
-    }
-
-    fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
-        Box::new(ObservingVideoSink {
-            inner: self.inner.video(clock),
-            telemetry: Arc::clone(&self.telemetry),
-        })
-    }
-
-    fn video_with_frame_rate(
-        &self,
-        clock: Arc<dyn Clock>,
-        mode: FrameRateMode,
-    ) -> Box<dyn VideoSink> {
-        Box::new(ObservingVideoSink {
-            inner: self.inner.video_with_frame_rate(clock, mode),
-            telemetry: Arc::clone(&self.telemetry),
-        })
-    }
-
-    fn subtitles(&self) -> Box<dyn SubtitleSink> {
-        self.inner.subtitles()
-    }
-
-    fn suspend(&self) {
-        self.inner.suspend();
-    }
-
-    fn resume(&self) {
-        self.inner.resume();
-    }
-
-    fn player_scope(&self) -> Option<Arc<dyn Backend>> {
-        self.inner.player_scope().map(|scoped| {
-            Arc::new(ObservingBackend {
-                inner: scoped,
-                telemetry: Arc::clone(&self.telemetry),
-            }) as Arc<dyn Backend>
-        })
-    }
-}
 
 struct PlayerHandle {
     player: Player,

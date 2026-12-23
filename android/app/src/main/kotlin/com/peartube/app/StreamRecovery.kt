@@ -3,6 +3,7 @@ package com.peartube.app
 import java.util.Locale
 
 const val MAX_STREAM_CONNECTION_RETRIES = 2
+const val MAX_UPSTREAM_REJECTION_RETRIES = 1
 const val MAX_STREAM_FALLBACK_CANDIDATES = 3
 const val BUFFERING_STALL_MIN_EPISODE_MS = 1_500L
 const val BUFFERING_STALL_WINDOW_MS = 60_000L
@@ -60,6 +61,60 @@ fun connectionRetryDelayMs(attemptIndex: Int): Long = when {
     attemptIndex <= 0 -> 1_200L
     attemptIndex == 1 -> 2_500L
     else -> 3_500L
+}
+
+private val HTTP_BAD_REQUEST_PATTERN = Regex(
+    """\b(?:http(?:/\d+(?:\.\d+)?)?|status)\s*[:=]?\s*400\b""",
+)
+
+/**
+ * True when the visible playback error is an upstream HTTP 400 rejection (e.g. a debrid CDN
+ * refusing a stale resolved link with `status 400 Bad Request`). Retrying the same link is
+ * pointless, so recovery refreshes the link at most once before moving to another source.
+ */
+fun isUpstreamBadRequestFailure(error: String?): Boolean {
+    val text = error?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (text.isEmpty()) return false
+    return HTTP_BAD_REQUEST_PATTERN.containsMatchIn(text)
+}
+
+/** True only when refreshing the resolved link produced a different, non-blank URL worth trying. */
+fun refreshedStreamUrlChanged(currentUrl: String?, refreshedUrl: String?): Boolean {
+    val fresh = refreshedUrl?.trim().orEmpty()
+    if (fresh.isEmpty()) return false
+    return fresh != currentUrl?.trim().orEmpty()
+}
+
+/**
+ * Decide whether the bounded HTTP 400 retry should use the refreshed result. A changed URL is
+ * always worth one try. A proxy-only provider keeps the same loopback stream URL even after the
+ * server rotates the upstream link, so a successful refresh also earns the single retry; when
+ * neither changed, skip retrying the rejected URL.
+ */
+fun shouldRetryRefreshedStreamUrl(
+    currentUrl: String?,
+    refreshedUrl: String?,
+    refreshSucceeded: Boolean,
+): Boolean = refreshedStreamUrlChanged(currentUrl, refreshedUrl) || refreshSucceeded
+
+fun streamRecoveryExhaustedMessage(
+    error: String?,
+    isExternal: Boolean,
+    fallbackAttempt: Int,
+    isBufferingStall: Boolean = false,
+): String {
+    if (isBufferingStall) return "No faster alternate source available; continuing current stream."
+    val reason = when {
+        isUpstreamBadRequestFailure(error) -> "provider rejected the request (HTTP 400)"
+        classifyPlaybackError(error) == PlaybackFailureKind.MediaFormat -> "unsupported or corrupt media format"
+        else -> "stream connection failed"
+    }
+    val alternates = fallbackAttempt.coerceAtLeast(0)
+    return when {
+        isExternal && alternates > 0 -> "All $alternates alternate source${if (alternates == 1) "" else "s"} failed ($reason)."
+        isExternal -> "Stream failed ($reason) and no alternate source was available."
+        else -> "Playback failed ($reason)."
+    }
 }
 
 private val CONNECTION_ERROR_HINTS = listOf(
@@ -316,6 +371,12 @@ fun nextStreamRecoveryAction(
     stalledSizeBytes: Long = 0L,
 ): StreamRecoveryAction {
     val kind = classifyPlaybackError(error)
+    val badRequest = isUpstreamBadRequestFailure(error)
+    val maxCurrentRetries = if (badRequest) {
+        minOf(maxConnectionRetries.coerceAtLeast(0), MAX_UPSTREAM_REJECTION_RETRIES)
+    } else {
+        maxConnectionRetries
+    }
     val preferAvoid = if (kind == PlaybackFailureKind.BufferingStall) stalledProvider else ""
     val preferSmaller = if (kind == PlaybackFailureKind.BufferingStall) stalledSizeBytes else 0L
     val nextCandidate = if (isExternal && fallbackAttempt < maxFallbackStreams) {
@@ -331,11 +392,11 @@ fun nextStreamRecoveryAction(
     val hasAlternateSource = nextCandidate != null || (isExternal && fallbackAttempt < maxFallbackStreams && !searchedForFallbacks && hasSearchTarget)
     val skipCurrentRetries = kind == PlaybackFailureKind.MediaFormat ||
         (kind == PlaybackFailureKind.BufferingStall && hasAlternateSource)
-    if (!skipCurrentRetries && retryAttempt < maxConnectionRetries) {
+    if (!skipCurrentRetries && retryAttempt < maxCurrentRetries) {
         return StreamRecoveryAction.RetryCurrent(
             attempt = retryAttempt + 1,
-            maxAttempts = maxConnectionRetries,
-            delayMs = connectionRetryDelayMs(retryAttempt),
+            maxAttempts = maxCurrentRetries,
+            delayMs = if (badRequest) 0L else connectionRetryDelayMs(retryAttempt),
         )
     }
     if (!isExternal || fallbackAttempt >= maxFallbackStreams) {

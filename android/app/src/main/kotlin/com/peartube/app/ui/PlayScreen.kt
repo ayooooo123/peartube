@@ -72,6 +72,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -108,6 +109,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -128,6 +130,7 @@ import com.peartube.shared.prettyCodec
 import com.peartube.shared.setImmersive
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -1157,10 +1160,12 @@ fun VideoSessionHost(
                 ExternalCaptionLine(captions, shown, raised = controls || !state.playing)
             }
             AnimatedVisibility(controls || !state.playing || !hasFirstFrame || panel != null, enter = fadeIn(), exit = fadeOut()) {
-                Box(Modifier.fillMaxSize().background(Scrim).windowInsetsPadding(WindowInsets.displayCutout)) {
+                ControlBands(Modifier.fillMaxSize().background(Scrim).windowInsetsPadding(WindowInsets.displayCutout), top = {
                     Row(
-                        Modifier.align(Alignment.TopStart).fillMaxWidth()
-                            .padding(horizontal = if (cinema) 20.dp else 8.dp, vertical = if (cinema) 14.dp else 6.dp),
+                        // The portrait picture is small: no padding under the buttons, and the same sides as the time row.
+                        Modifier.fillMaxWidth().padding(horizontal = if (cinema) 20.dp else 12.dp)
+                            .padding(top = if (cinema) 14.dp else 8.dp, bottom = if (cinema) 14.dp else 0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         when {
@@ -1181,10 +1186,10 @@ fun VideoSessionHost(
                         OverlayButton(CastIcon, "Play on a TV", ::cast)
                         OverlayButton(SettingsIcon, "Video settings", { openPanel(VideoPanel.Settings) })
                     }
+                }, transport = {
                     if (hasFirstFrame) {
                         Row(
-                            Modifier.align(Alignment.Center).offset(y = if (cinema) 0.dp else (-6).dp),
-                            horizontalArrangement = Arrangement.spacedBy(if (cinema) 48.dp else 26.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (cinema) 48.dp else 24.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             OverlayButton(ReplayIcon, "Back 10 seconds", { seekTo(shown - 10_000) }, iconSize = 30.dp, badge = "10")
@@ -1200,10 +1205,8 @@ fun VideoSessionHost(
                             OverlayButton(ReplayIcon, "Forward 10 seconds", { seekTo(shown + 10_000) }, iconSize = 30.dp, badge = "10", mirrored = true)
                         }
                     }
-                    Column(
-                        Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                            .padding(horizontal = if (cinema) 22.dp else 12.dp),
-                    ) {
+                }, bottom = {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = if (cinema) 22.dp else 12.dp)) {
                         if (cinema) {
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (subtitleOptions.isNotEmpty()) {
@@ -1246,8 +1249,10 @@ fun VideoSessionHost(
                                 Box(Modifier.weight(1f)) { timeline() }
                                 if (length > 0) Text(clock(length), color = Ink, fontSize = 12.sp)
                             } else {
-                                if (hasChapters) VideoChip(null, "Chapters") { openPanel(VideoPanel.Chapters) }
-                                Spacer(Modifier.weight(1f))
+                                // Chapters has the room that the clock and Full screen leave, however large the text is.
+                                Box(Modifier.weight(1f)) {
+                                    if (hasChapters) VideoChip(null, "Chapters") { openPanel(VideoPanel.Chapters) }
+                                }
                             }
                             if (!isTv) {
                                 OverlayButton(
@@ -1259,7 +1264,7 @@ fun VideoSessionHost(
                         }
                         if (!cinema) timeline()
                     }
-                }
+                })
             }
             if (busy || (!hasFirstFrame && error == null && !recovering)) {
                 val loadingLabel = if (!hasFirstFrame) {
@@ -2900,8 +2905,49 @@ private fun OverlayButton(
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, description, tint = if (filled) PearlInk else Color.White, modifier = Modifier.size(iconSize).graphicsLayer { if (mirrored) scaleX = -1f })
-        // The replay arrow's circle sits a little below the middle of its box.
-        badge?.let { Text(it, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp)) }
+        // The replay arrow's circle sits a little below the middle of its box. The number is part of the icon: it
+        // keeps its size when the phone's text is larger.
+        badge?.let {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 1f)) {
+                Text(it, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+    }
+}
+
+/**
+ * The rows of controls over the picture: a bar at its top, a bar at its bottom and the transport between them, so
+ * no row takes room from another one. The transport sits on the middle of the picture, and moves off it only to stay
+ * 16 dp clear of each bar. Where the picture has no room for that, as on a narrow phone in portrait, it sits midway
+ * between the bars.
+ */
+@Composable
+private fun ControlBands(
+    modifier: Modifier,
+    top: @Composable () -> Unit,
+    transport: @Composable () -> Unit,
+    bottom: @Composable () -> Unit,
+) {
+    Layout(listOf(top, transport, bottom), modifier) { (topBar, middle, bottomBar), constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val tops = topBar.map { it.measure(loose) }
+        val bottoms = bottomBar.map { it.measure(loose) }
+        val middles = middle.map { it.measure(loose) }
+        val width = constraints.maxWidth
+        val height = constraints.maxHeight
+        val gap = 16.dp.roundToPx()
+        layout(width, height) {
+            val topEdge = tops.maxOfOrNull { it.height } ?: 0
+            val bottomEdge = height - (bottoms.maxOfOrNull { it.height } ?: 0)
+            tops.forEach { it.place(0, 0) }
+            bottoms.forEach { it.place(0, height - it.height) }
+            middles.forEach {
+                val highest = topEdge + gap
+                val lowest = bottomEdge - gap - it.height
+                val y = if (highest <= lowest) ((height - it.height) / 2).coerceIn(highest, lowest) else (topEdge + bottomEdge - it.height) / 2
+                it.place((width - it.width) / 2, y)
+            }
+        }
     }
 }
 
@@ -3016,14 +3062,14 @@ private fun VideoPageDetails(
     }
     Column(
         Modifier.fillMaxSize().background(Bg).navigationBarsPadding().verticalScroll(rememberScrollState())
-            .padding(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(top = 16.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            entry.title, modifier = Modifier.padding(horizontal = 16.dp), color = Ink,
-            fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp,
-        )
-        if (metadata.isNotBlank()) Text(metadata, modifier = Modifier.padding(horizontal = 16.dp), color = Dim, fontSize = 13.sp)
+        // The title and its line read as one block, apart from the actions.
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(entry.title, color = Ink, fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp)
+            if (metadata.isNotBlank()) Text(metadata, color = Dim, fontSize = 13.sp)
+        }
         // Wrap, so no action hides past the screen edge.
         FlowRow(
             Modifier.padding(horizontal = 16.dp),
@@ -3088,7 +3134,7 @@ private fun VideoChip(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (icon != null) Icon(icon, null, tint = Ink, modifier = Modifier.size(17.dp))
-        Text(label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (value != null) Text(value, color = Dim, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 160.dp))
     }
 }

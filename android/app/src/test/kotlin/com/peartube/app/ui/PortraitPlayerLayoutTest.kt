@@ -33,6 +33,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -168,11 +169,23 @@ class PortraitPlayerLayoutTest {
     private fun icon(label: String) = rule.onNode(hasContentDescription(label)).fetchSemanticsNode().boundsInRoot
     private fun action(label: String) = rule.onNode(hasText(label) and hasClickAction()).fetchSemanticsNode().boundsInRoot
 
-    /** How the text [label] fails to fit its box (it ends in an ellipsis or is cut), or null when it shows whole. */
-    private fun cut(label: String): String? {
+    private fun textLayout(label: String): TextLayoutResult {
         val layouts = mutableListOf<TextLayoutResult>()
         rule.onNode(hasText(label), useUnmergedTree = true).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
-        val layout = layouts.single()
+        return layouts.single()
+    }
+
+    /** The laid-out size of each transport badge ("10" on the replay and forward buttons). */
+    private fun badgeSizes(): List<Pair<Int, Int>> =
+        rule.onAllNodes(hasText("10"), useUnmergedTree = true).fetchSemanticsNodes().map { node ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            node.config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+            layouts.single().size.let { it.width to it.height }
+        }
+
+    /** How the text [label] fails to fit its box (it ends in an ellipsis or is cut), or null when it shows whole. */
+    private fun cut(label: String): String? {
+        val layout = textLayout(label)
         val text = layout.multiParagraph
         // A one-line Text reports the width that it could take, not the width of its words: measure the lines.
         val widest = (0 until text.lineCount).maxOf(text::getLineWidth)
@@ -257,4 +270,42 @@ class PortraitPlayerLayoutTest {
 
     // The largest text of the system settings. The clock and Chapters take the row; Full screen keeps its place.
     @Test fun controlsKeepApartWithTheLargestText() = assertControlsKeepApart("w360-largest-text", fontScale = 2f)
+
+    // The number is part of the replay arrow, not a label: larger system text must not grow it out of its button.
+    @Test fun badgeKeepsItsSizeWithTheLargestText() {
+        show(1f)
+        val normal = badgeSizes()
+        show(2f)
+        val largest = badgeSizes()
+        assertEquals("both transport buttons show the 10 second badge", 2, normal.size)
+        assertEquals("the 10 second badge must keep its size at 2x text, got $largest at 2x and $normal at 1x", normal, largest)
+    }
+
+    // The narrow bottom row keeps the clock and Full screen whole, so Chapters must end in an ellipsis, not be cut.
+    @Test fun chaptersLabelEndsInAnEllipsisWithTheLargestText() {
+        show(2f)
+        val layout = textLayout("Chapters")
+        assertTrue(
+            "The Chapters label must be ellipsized at 2x text, not cut: a ${layout.size} box, past its last line: ${layout.multiParagraph.didExceedMaxLines}",
+            layout.isLineEllipsized(0),
+        )
+    }
+
+    // The title and metadata read as one block, closer to each other than to the actions below.
+    @Test fun titleAndMetadataSitCloserTogetherThanTheActionsBelow() {
+        show()
+        val picture = rule.onNode(hasContentDescription("Video, ", substring = true)).fetchSemanticsNode().boundsInRoot
+        val title = rule.onAllNodes(hasText(video.entry.title), useUnmergedTree = true).fetchSemanticsNodes()
+            .map { it.boundsInRoot }.single { it.top >= picture.bottom }
+        val metadata = rule.onNode(hasText("Sample channel · 1:15:08"), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val actionsTop = listOf("Save to PearTube", "Cast", "Share").map(::action).minOf { it.top }
+        val titleToMetadata = metadata.top - title.bottom
+        val metadataToActions = actionsTop - metadata.bottom
+        // The buttons' minimum touch target adds 2 dp above their clickable bounds, so the base's two equal 10 dp
+        // gaps measure 20 px and 24 px at xhdpi: an 8 dp separation passes the 4 dp inner gap and fails the base.
+        assertTrue(
+            "Title to metadata ($titleToMetadata px) must be at least 8 dp closer than metadata to actions ($metadataToActions px)",
+            metadataToActions - titleToMetadata >= 8.dp,
+        )
+    }
 }

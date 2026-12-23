@@ -251,7 +251,7 @@ class DiscoverSearchAvatarRowTest {
         SearchStubServer(browse, follow).use { server ->
             seedAvatar("${server.url}$proxyPath")
             model.status.value = Status.from(JSONObject().put("apiUrl", server.url))
-            model.query.value = "synthetic"
+            model.query.value = "syn"
             model.searchScope.value = SearchScope.Top
             activity.setContent { SearchScreen(model, catalog, {}, {}) }
             rule.waitUntil(10_000) { model.searchExternalCreators.value.isNotEmpty() }

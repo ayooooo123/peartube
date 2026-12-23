@@ -666,8 +666,10 @@ object MusicQueue {
     }
     /**
      * Removes library tracks that are no longer in [entries], keeping external streams and the
-     * relative order of the remaining queue. When the current track disappears, the next surviving
-     * track takes its place paused at 0; when nothing survives, the queue is cleared.
+     * relative order of the remaining queue. Only tracks from sources present in [entries] can be
+     * removed: a partial catalog list still holds the other sources' tracks. When the current
+     * track disappears, the next surviving track takes its place paused at 0; when nothing
+     * survives, the queue is cleared.
      */
     fun reconcileWithEntries(
         state: MusicState,
@@ -676,9 +678,12 @@ object MusicQueue {
     ): MusicState {
         if (!state.hasQueue || entries.isEmpty()) return state
         val availableKeys = entries.mapTo(HashSet()) { it.key }
+        val presentSources = entries.mapTo(HashSet()) { it.source }
         val keepOld = state.queue.indices.filter { idx ->
             val item = state.queue[idx]
-            item.isExternalStream || item.key in availableKeys
+            item.isExternalStream ||
+                item.key in availableKeys ||
+                item.entry.source !in presentSources
         }
         if (keepOld.size == state.queue.size) return state
         if (keepOld.isEmpty()) {
@@ -706,7 +711,9 @@ object MusicQueue {
         val newIndex = if (newCurrent != null) {
             newOrder.indexOf(newCurrent).takeIf { it >= 0 } ?: 0
         } else {
-            state.index.coerceIn(0, newOrder.lastIndex)
+            // The removed current leaves the next surviving track at the number of survivors before it.
+            state.order.take(state.index).count { oldToNew.containsKey(it) }
+                .coerceIn(0, newOrder.lastIndex)
         }
         val keptCurrent = newCurrent != null
         return state.copy(
@@ -1554,9 +1561,10 @@ class MusicPlayerController(
         val updated = if (changed) cur.copy(queue = updatedQueue) else cur
         val reconciled = MusicQueue.reconcileWithEntries(updated, entries)
         if (reconciled != cur) {
-            val currentRemoved = reconciled.currentTrack?.key != cur.currentTrack?.key
+            val currentRemoved = reconciled.currentTrack?.key != updated.currentTrack?.key
+            val queueChanged = reconciled != updated || updated.queue.map { it.key } != cur.queue.map { it.key }
             _state.value = reconciled
-            persist(reconciled, notifyRemote = false)
+            if (queueChanged) persist(reconciled, notifyRemote = false)
             if (currentRemoved) {
                 closeHandle()
                 onPlaybackActiveChanged(false)

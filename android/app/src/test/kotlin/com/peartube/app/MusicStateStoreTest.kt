@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.json.JSONObject
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -59,9 +60,20 @@ class MusicStateStoreTest {
             assertNotNull("the queue drops library tracks that are gone", method)
             return method!!.invoke(MusicQueue, state, entries, nowMs) as MusicState
         }
+
+        fun persistNow(controller: MusicPlayerController, notifyRemote: Boolean) {
+            val method = runCatching {
+                controller.javaClass.getMethod("persistNow", Boolean::class.javaPrimitiveType)
+            }.getOrNull()
+            assertNotNull("the controller flushes its latest state to disk", method)
+            method!!.invoke(controller, notifyRemote)
+        }
     }
 
-    private fun track(n: Int): TrackItem {
+    private fun persisted(file: File): MusicState =
+        MusicQueue.fromJson(JSONObject(file.readText(Charsets.UTF_8)))
+
+    private fun track(n: Int, source: String = ""): TrackItem {
         val entry = Entry(
             key = "track-$n",
             id = "mb:bt:s01e0$n",
@@ -69,6 +81,7 @@ class MusicStateStoreTest {
             size = 10_000_000L * n,
             sha256 = "sha-$n",
             local = true,
+            source = source,
             streamUrl = "http://127.0.0.1:8175/blob/$n",
             season = 1,
             episode = n,
@@ -242,8 +255,28 @@ class MusicStateStoreTest {
     }
 
     @Test
-    fun controllerRefreshDropsDeletedLibraryTrackFromRestoredQueue() {
-        File(tmp.root, "music-state.json").writeText(MusicQueue.toJson(playingState()).toString())
+    fun partialCatalogRefreshKeepsTracksFromAbsentSourcesUntilFullList() {
+        val tracks = listOf(
+            track(1, source = "source-a"),
+            track(2, source = "source-b"),
+            track(3, source = "source-a"),
+        )
+        val state = MusicQueue.playList(
+            state = MusicState(),
+            items = tracks,
+            startIndex = 1,
+            sourceLabel = "Mixed",
+            shuffleOn = false,
+            nowMs = 100L,
+        ).state.copy(
+            positionMs = 42_500L,
+            durationMs = 240_000L,
+            playing = true,
+            buffering = true,
+            updatedAt = 1234L,
+        )
+        val file = File(tmp.root, "music-state.json")
+        file.writeText(MusicQueue.toJson(state).toString())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         try {
             val controller = MusicPlayerController(
@@ -255,6 +288,180 @@ class MusicStateStoreTest {
                 onPlaybackActiveChanged = {},
             )
 
+            // Only source-b has synced: tracks from source-a must stay.
+            controller.refreshEntries(listOf(tracks[1].entry))
+            assertEquals(listOf("track-1", "track-2", "track-3"), controller.state.value.queue.map { it.key })
+
+            controller.refreshEntries(tracks.map { it.entry })
+            val restored = controller.state.value
+            assertEquals(listOf("track-1", "track-2", "track-3"), restored.queue.map { it.key })
+            assertEquals("track-2", restored.currentTrack?.key)
+            assertEquals(1, restored.index)
+            assertEquals(listOf("track-1", "track-2", "track-3"), persisted(file).queue.map { it.key })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun rekeyedCurrentTrackIsNotTreatedAsRemoved() {
+        val rekeyed = track(2).copy(entry = track(2).entry.copy(key = "track-2-new"))
+        File(tmp.root, "music-state.json").writeText(MusicQueue.toJson(playingState()).toString())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val activeChanges = mutableListOf<Boolean>()
+        try {
+            val controller = MusicPlayerController(
+                context = RuntimeEnvironment.getApplication(),
+                scope = scope,
+                dataDir = tmp.root,
+                resolveStreamUrl = { it },
+                onStartingMusic = {},
+                onPlaybackActiveChanged = { activeChanges += it },
+            )
+
+            controller.refreshEntries(listOf(track(1).entry, rekeyed.entry))
+
+            val cur = controller.state.value
+            assertEquals(listOf("track-1", "track-2-new"), cur.queue.map { it.key })
+            assertEquals(1, cur.index)
+            assertEquals("track-2-new", cur.currentTrack?.key)
+            assertTrue("the re-keyed current track keeps its playback", activeChanges.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun deletingCurrentAndEarlierTrackMovesToNextSurvivor() {
+        val state = MusicQueue.playList(
+            state = MusicState(),
+            items = (1..5).map { track(it) },
+            startIndex = 2,
+            sourceLabel = "Album",
+            shuffleOn = false,
+            nowMs = 100L,
+        ).state.copy(
+            positionMs = 30_000L,
+            durationMs = 240_000L,
+            playing = true,
+            buffering = true,
+            updatedAt = 1234L,
+        )
+        val entries = listOf(track(2).entry, track(4).entry, track(5).entry)
+
+        val reconciled = Api.reconcile(state, entries, nowMs = 500L)
+
+        assertEquals(listOf("track-2", "track-4", "track-5"), reconciled.queue.map { it.key })
+        assertEquals(1, reconciled.index)
+        assertEquals("track-4", reconciled.currentTrack?.key)
+        assertEquals(0L, reconciled.positionMs)
+        assertNull(reconciled.durationMs)
+        assertFalse(reconciled.playing)
+        assertFalse(reconciled.buffering)
+    }
+
+    @Test
+    fun seekToPersistsTheNewPosition() {
+        val file = File(tmp.root, "music-state.json")
+        file.writeText(MusicQueue.toJson(playingState()).toString())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val controller = MusicPlayerController(
+                context = RuntimeEnvironment.getApplication(),
+                scope = scope,
+                dataDir = tmp.root,
+                resolveStreamUrl = { it },
+                onStartingMusic = {},
+                onPlaybackActiveChanged = {},
+            )
+
+            controller.seekTo(100_000L)
+
+            assertEquals(100_000L, controller.state.value.positionMs)
+            assertTrue("seekTo schedules the new position to disk", awaitPersistedPosition(file, 100_000L))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun persistNowWritesControllerStateSynchronously() {
+        val seeded = playingState()
+        val file = File(tmp.root, "music-state.json")
+        file.writeText(MusicQueue.toJson(seeded).toString())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val controller = MusicPlayerController(
+                context = RuntimeEnvironment.getApplication(),
+                scope = scope,
+                dataDir = tmp.root,
+                resolveStreamUrl = { it },
+                onStartingMusic = {},
+                onPlaybackActiveChanged = {},
+            )
+            // The file moves on while the controller keeps the loaded state.
+            file.writeText(MusicQueue.toJson(seeded.copy(positionMs = 111L, updatedAt = 999L)).toString())
+
+            Api.persistNow(controller, notifyRemote = false)
+
+            val saved = persisted(file)
+            assertEquals(42_500L, saved.positionMs)
+            assertEquals(1234L, saved.updatedAt)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun stateWriterFlushWritesOnTheCallerThread() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val writes = mutableListOf<MusicState>()
+            val threads = mutableListOf<String>()
+            val writer = CoalescingStateWriter<MusicState>(scope) {
+                writes += it
+                threads += Thread.currentThread().name
+            }
+            val flush = runCatching {
+                writer.javaClass.getMethod("flush", Any::class.java)
+            }.getOrNull()
+            assertNotNull("the state writer can flush synchronously", flush)
+            val snapshot = playingState().copy(positionMs = 77_000L)
+
+            flush!!.invoke(writer, snapshot)
+
+            assertEquals(listOf(snapshot), writes)
+            assertEquals(listOf(Thread.currentThread().name), threads)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun awaitPersistedPosition(file: File, positionMs: Long): Boolean {
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (System.nanoTime() < deadline) {
+            val state = runCatching { persisted(file) }.getOrNull()
+            if (state?.positionMs == positionMs) return true
+            Thread.sleep(10)
+        }
+        return false
+    }
+
+    @Test
+    fun controllerRefreshDropsDeletedLibraryTrackFromRestoredQueue() {
+        File(tmp.root, "music-state.json").writeText(MusicQueue.toJson(playingState()).toString())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val activeChanges = mutableListOf<Boolean>()
+        try {
+            val controller = MusicPlayerController(
+                context = RuntimeEnvironment.getApplication(),
+                scope = scope,
+                dataDir = tmp.root,
+                resolveStreamUrl = { it },
+                onStartingMusic = {},
+                onPlaybackActiveChanged = { activeChanges += it },
+            )
+
             controller.refreshEntries(listOf(track(1).entry, track(3).entry))
 
             val cur = controller.state.value
@@ -263,6 +470,7 @@ class MusicStateStoreTest {
             assertEquals("track-3", cur.currentTrack?.key)
             assertEquals(0L, cur.positionMs)
             assertFalse(cur.playing)
+            assertEquals("the player reports inactive when the current track is gone", listOf(false), activeChanges)
         } finally {
             scope.cancel()
         }

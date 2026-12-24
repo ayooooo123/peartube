@@ -3,11 +3,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { createNode } from '../src/index.js'
+import { openStartStorage } from '../worklet/helpers.js'
 
 // Synthetic account seed: reclaim deletes only folders of the active account.
 const ACCOUNT = '44'.repeat(32)
@@ -21,12 +30,13 @@ async function oldFolder(t, id, files = {}) {
   const op = await old.put({ id, title: `Old ${id}` }, Readable.from([randomBytes(9000)]))
   await old.append(op)
   await old.claimWithSeed(ACCOUNT)
+  const channel = old.status().channel
   await old.close()
   for (const [name, body] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true })
     writeFileSync(join(dir, name), body)
   }
-  return { dir, op }
+  return { dir, op, channel }
 }
 
 async function activeNode(t) {
@@ -74,6 +84,40 @@ for (const [what, files] of Object.entries(saved)) {
     }
   })
 }
+
+test(
+  'an update from a build before #769 keeps every saved file',
+  { timeout: 60_000 },
+  async (t) => {
+    const song = 'staging/Artist - Album (2020)/01 - Song.flac'
+    const files = {
+      'pins.json': JSON.stringify([pin]),
+      'kept-copies.json': JSON.stringify([CORE]),
+      [song]: randomBytes(4000)
+    }
+    const { dir, channel } = await oldFolder(t, 'imdb:tt9400004', files)
+    const root = mkdtempSync(join(tmpdir(), 'peartube-reclaim-update-'))
+    const old = join(root, 'trackers', 'default')
+    mkdirSync(dirname(old))
+    renameSync(dir, old)
+    const storage = join(root, 'node')
+    // The settings of a real start name the channel as well as the seed.
+    const names = { tracker: channel, masterSeed: ACCOUNT }
+    openStartStorage(storage, names)
+    const node = await createNode({ storage, bootstrap: [], ...names })
+    t.after(async () => {
+      await node.close().catch(() => {})
+      rmSync(root, { recursive: true, force: true })
+    })
+    const res = await node.reclaimLegacyStorage({ legacyDirs: [old] })
+    assert.equal(res.removed, 0)
+    const [film] = await node.search('imdb:tt9400004')
+    assert.equal(film.local, true, 'the film is still saved here')
+    assert.deepEqual(readFileSync(join(storage, song)), files[song])
+    assert.deepEqual(JSON.parse(readFileSync(join(storage, 'kept-copies.json'), 'utf8')), [CORE])
+    assert.equal(JSON.parse(readFileSync(join(storage, 'pins.json'), 'utf8'))[0].key, pin.key)
+  }
+)
 
 test('reclaim keeps the only copy of a title that the library lists without its bytes', async (t) => {
   const { dir, op } = await oldFolder(t, 'imdb:tt9400002')

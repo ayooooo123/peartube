@@ -77,6 +77,7 @@ import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
 import com.peartube.app.StorageDirUsage
+import com.peartube.app.UnlistedFile
 import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
@@ -141,6 +142,44 @@ private fun mediaSize(bytes: Long): String = when {
     bytes >= 1_000_000L -> "%.1f MB".format(Locale.ROOT, bytes / 1_000_000.0)
     bytes >= 1_000L -> "${(bytes + 500) / 1_000} KB"
     else -> "${bytes.coerceAtLeast(0L)} B"
+}
+
+/** Read only: what each file is, and Play to find out more. Nothing here deletes. */
+@Composable
+private fun UnlistedFiles(files: List<UnlistedFile>, onPlay: (String) -> Unit) {
+    if (files.isEmpty()) return
+    Text("FILES NOT IN A LOADED CHANNEL", color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+    for (file in files) {
+        val link = file.link
+        val name = file.title ?: if (link == null) "Private file" else "Unknown file"
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(name, color = Ink, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(unlistedFileDetail(file), color = Dim, fontSize = 12.sp, style = TabularNumStyle)
+            }
+            if (link != null) {
+                TextButton(
+                    onClick = { onPlay(link) },
+                    modifier = Modifier.semantics { contentDescription = "Play $name, ${mediaSize(file.size)}" },
+                ) { Text("Play", color = Ink) }
+            }
+        }
+    }
+}
+
+private fun unlistedFileDetail(file: UnlistedFile): String {
+    val size = if (file.localBytes < file.size) {
+        "${mediaSize(file.localBytes)} of ${mediaSize(file.size)}"
+    } else {
+        mediaSize(file.size)
+    }
+    if (file.lastUsedAt <= 0L) return size
+    val day = java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM).format(java.util.Date(file.lastUsedAt))
+    return "$size · last used $day"
 }
 
 @Composable
@@ -1190,6 +1229,7 @@ fun SettingsScreen(model: AppModel) {
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.Monospace,
                                             )
+                                            UnlistedFiles(report.unlistedFiles, model::openUriOrKey)
                                             StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
                                             StorageFolders("APP DIRS", report.androidDirs)
                                         }

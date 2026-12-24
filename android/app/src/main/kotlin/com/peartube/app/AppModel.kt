@@ -5908,7 +5908,13 @@ class AppModel(private val app: Application) {
             filesDir = app.filesDir,
             cacheDir = app.cacheDir,
         )
-        StorageBreakdown.from(raw, androidDirs)
+        val unlisted = try {
+            worker.unlistedFiles()
+        } catch (e: com.peartube.shared.WorkerException) {
+            android.util.Log.w("PearTube", "unlistedFiles failed: ${e.message}")
+            emptyList() // The totals are still true without the names.
+        }
+        StorageBreakdown.from(raw, androidDirs).copy(unlistedFiles = unlisted)
     }
     val storageBreakdown = storageInspection.breakdown
     val storageBreakdownBusy = storageInspection.busy

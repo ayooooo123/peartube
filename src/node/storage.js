@@ -8,6 +8,7 @@ import { logger } from '#logger'
 import { openCorestore } from './corestore-open.js'
 import { LOCAL_DB_CF } from './local-db.js'
 import { inspectStorageBreakdown } from './storage-breakdown.js'
+import { listUnlistedFiles } from './unlisted-files.js'
 
 Hypercore.enable(Hypercore.SMALL_WANTS)
 
@@ -196,6 +197,10 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
     reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,
     usage,
     readCoreStats,
-    breakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts)
+    // The node's own methods of these names (src/index.js).
+    inspect: {
+      storageBreakdown: (opts = {}) => inspectStorageBreakdown(ctx, opts),
+      unlistedFiles: () => listUnlistedFiles(ctx)
+    }
   }
 }

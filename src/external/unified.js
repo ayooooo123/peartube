@@ -1,14 +1,13 @@
-// Unified PearTube + P2P magnet index + external indexer search & response helpers.
+// Request, merge and response helpers for the unified PearTube + P2P magnet index + external
+// indexer search (run by search-job.js).
 import b4a from 'b4a'
-import { checkDebridCache } from './debrid.js'
-import { parseCanonicalId } from './ids.js'
-import { searchIndexers } from './indexers.js'
-import { extractInfoHash, parseRelease, rankCandidates } from './release-parser.js'
+import { extractInfoHash, parseRelease } from './release-parser.js'
 
 const HEX40 = /^[0-9a-f]{40}$/
 const ZERO_HASH = '0'.repeat(40)
 const TRACKER_SCHEMES = new Set(['http:', 'https:', 'udp:'])
 const IMDB_QUERY = /^(?:imdb:)?(tt\d{5,10})(?::s(\d{1,2})e(\d{1,3})|:(\d{1,2}):(\d{1,3}))?$/i
+const QUERY_EPISODE = /\bS(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])/i
 const ACCENT_BASE =
   /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\u0370-\u03FF\u1F00-\u1FFF]/
 
@@ -48,7 +47,14 @@ export function normalizeSearchRequest(req = {}) {
   if (!out.id && !out.imdbId && IMDB_QUERY.test(queryText)) {
     out.id = queryText
   }
-  return { req: out, explicitType, queryText }
+  // A free-text `Show S01E02` asks for that episode of a series (clients may send only `query`).
+  const se = out.id || out.imdbId ? null : QUERY_EPISODE.exec(queryText)
+  if (se && (out.season === undefined || out.season === null || out.season === '')) {
+    out.season = Number(se[1])
+    out.episode = Number(se[2])
+    if (!explicitType) out.type = 'series'
+  }
+  return { req: out, explicitType: explicitType || (se ? 'series' : ''), queryText }
 }
 
 export function wordsForMagnet(q) {
@@ -104,7 +110,9 @@ function collectCleanTrackers(candidate) {
 
 export function buildPublishRecords(candidates, parsed, req = {}) {
   const records = []
-  const reqTitle = String(req.title || '').trim()
+  // The requested title names a release only for an IMDb lookup; a free-text search's words would
+  // label every hit (`weeds` on `Tumbleweeds`) in the shared index.
+  const reqTitle = parsed?.imdbId ? String(req.title || '').trim() : ''
   for (const c of candidates || []) {
     if (!c || c.kind !== 'magnet' || c.rejected) continue
     const infoHash = extractInfoHash(c.infoHash) || extractInfoHash(c.magnet)
@@ -282,7 +290,9 @@ export function formatSearchResponse({
   externalCount = 0,
   candidates = [],
   errors = [],
-  homeRelayConfigured = false
+  homeRelayConfigured = false,
+  pending = [],
+  version = 0
 }) {
   const warnings = (errors || [])
     .map((e) => (e?.error ? `${e.indexer || 'Indexer'}: ${e.error}` : String(e || '')))
@@ -304,7 +314,11 @@ export function formatSearchResponse({
     },
     errors,
     warnings,
-    homeRelayConfigured
+    homeRelayConfigured,
+    // Sources still answering; a `partial` search's caller asks again until `complete`.
+    pending,
+    complete: pending.length === 0,
+    version
   }
 }
 
@@ -337,133 +351,4 @@ export async function searchPearTube(node, parsed, queryText, background = false
     else if (Array.isArray(gRes)) global = gRes
   }
   return { library, global }
-}
-
-function withTimeout(promise, ms, fallback) {
-  let timer = null
-  return Promise.race([
-    Promise.resolve(promise),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve(fallback), ms)
-      timer.unref?.()
-    })
-  ]).finally(() => {
-    if (timer) clearTimeout(timer)
-  })
-}
-
-export async function executeUnifiedSearch({
-  rawReq = {},
-  includePearTube = true,
-  node,
-  cfg,
-  allowPrivateUrls = false,
-  getCachedCandidatesForId = null
-}) {
-  const { req, explicitType, queryText } = normalizeSearchRequest(rawReq)
-  const parsed = parseCanonicalId(req)
-  const priv = Boolean(node?.privateRouting)
-  const canAskExternal = !(priv && !cfg.allowExternalOverClearnet)
-  const canUseP2p =
-    !priv &&
-    !rawReq._skipP2pMagnets &&
-    cfg.shareMagnetIndex !== false &&
-    typeof node?.searchMagnets === 'function'
-  const hasIndexers = canAskExternal && cfg.indexers.some((i) => i.enabled)
-
-  const [pt, p2pHits, ixRes] = await Promise.all([
-    includePearTube
-      ? withTimeout(searchPearTube(node, parsed, queryText, rawReq._prewarm === true), 4_000, {
-          library: [],
-          global: []
-        })
-      : Promise.resolve({ library: [], global: [] }),
-    canUseP2p && hasMagnetQuery(parsed, queryText)
-      ? withTimeout(
-          node
-            .searchMagnets({
-              query: queryText,
-              title: req.title || '',
-              id: parsed.id || null,
-              imdbId: parsed.imdbId,
-              mediaType: explicitType || (parsed.season !== null ? 'series' : ''),
-              season: parsed.season ?? 0,
-              episode: parsed.episode ?? 0
-            })
-            .catch(() => []),
-          4_000,
-          []
-        )
-      : Promise.resolve([]),
-    hasIndexers
-      ? searchIndexers(
-          cfg.indexers,
-          {
-            imdbId: parsed.imdbId,
-            type: parsed.type,
-            title: req.title || '',
-            query: queryText,
-            year: req.year || null,
-            season: parsed.season,
-            episode: parsed.episode
-          },
-          { timeoutMs: 12_000, allowPrivate: allowPrivateUrls, allowLan: true }
-        )
-      : Promise.resolve({ candidates: [], errors: [] })
-  ])
-
-  let extCandidates = ixRes.candidates
-  if (
-    !extCandidates.length &&
-    ixRes.errors.length &&
-    parsed.id &&
-    typeof getCachedCandidatesForId === 'function'
-  ) {
-    const fallback = getCachedCandidatesForId(parsed.id)
-    if (fallback.length) extCandidates = fallback
-  }
-
-  const merged = mergeCandidateSources(p2pHits, extCandidates)
-  const withCache =
-    canAskExternal && merged.length
-      ? await checkDebridCache(cfg.debrid, merged, {
-          timeoutMs: 4_000,
-          allowPrivate: allowPrivateUrls
-        })
-      : merged
-  const ranked = rankCandidates(withCache, cfg.ranking)
-  const meta = { ...parsed, title: req.title || queryText, year: req.year || null }
-
-  if (!priv && cfg.shareMagnetIndex !== false && typeof node?.publishMagnets === 'function') {
-    const toPublish = buildPublishRecords(
-      ranked.filter((c) => c.sourceKind === 'external-indexer' && !c.rejected),
-      parsed,
-      req
-    )
-    if (toPublish.length) {
-      await withTimeout(
-        node.publishMagnets(toPublish, { strict: false }).catch((err) => {
-          void err
-        }),
-        2_000,
-        null
-      )
-    }
-  }
-
-  return {
-    ranked,
-    meta,
-    response: formatSearchResponse({
-      parsed,
-      query: queryText || parsed.id || '',
-      library: pt.library,
-      global: pt.global,
-      p2pCount: p2pHits.length,
-      externalCount: extCandidates.length,
-      candidates: ranked,
-      errors: ixRes.errors,
-      homeRelayConfigured: Boolean(cfg.homeRelay.enabled && cfg.homeRelay.url)
-    })
-  }
 }

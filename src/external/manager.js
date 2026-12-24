@@ -29,7 +29,8 @@ import { createHomeRelayLink, homeRelayAuth } from './home-relay.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
-import { executeUnifiedSearch, formatPlayResponse, normalizeSearchRequest } from './unified.js'
+import { createSearchJobs } from './search-job.js'
+import { formatPlayResponse, normalizeSearchRequest } from './unified.js'
 import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({
@@ -175,22 +176,10 @@ export function createExternalStreaming({
     return runExternalConnectionTest({ saved: store.get(), torrent, allowPrivateUrls, ...opts })
   }
 
-  async function runUnifiedSearch(rawReq = {}, includePearTube = true) {
-    const { ranked, meta, response } = await executeUnifiedSearch({
-      rawReq,
-      includePearTube,
-      node: getNode?.(),
-      cfg: store.get(),
-      allowPrivateUrls,
-      getCachedCandidatesForId: sessions.getCachedCandidatesForId
-    })
-    for (const c of ranked) sessions.rememberCandidate(c, meta)
-    return response
-  }
-
-  function searchStreams(req = {}) {
-    return runUnifiedSearch(req, true)
-  }
+  const searches = createSearchJobs({
+    sessions,
+    options: () => ({ node: getNode?.(), cfg: store.get(), allowPrivateUrls })
+  })
 
   async function resolveCandidateObject(candidate, meta, { avoidProvider = '' } = {}) {
     assertExternalAllowed()
@@ -320,7 +309,7 @@ export function createExternalStreaming({
     if (!parsed.id && !queryText) {
       throw Object.assign(new Error('Missing media id or query'), { status: 400 })
     }
-    const searchRes = await runUnifiedSearch(
+    const searchRes = await searches.run(
       { ...req, _skipP2pMagnets: Boolean(req.preferExternal) },
       false
     )
@@ -526,7 +515,7 @@ export function createExternalStreaming({
     recoverFromLegacyStorage,
     capabilities,
     testTarget,
-    searchStreams,
+    searchStreams: searches.search,
     resolveCandidate,
     refreshStream,
     resolvePlay,

@@ -750,21 +750,36 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             }
         }
         chapters_json.push(']');
-        let needs_full = if cfg!(feature = "full") {
-            false
+        let (needs_full, upgrade_pack) = if cfg!(feature = "full") {
+            (false, None)
         } else {
-            let video_needs_full = first_video.is_some() && mse_cfg.is_none() && webcodecs_hint.is_none();
+            let video = first_video.and_then(|vi| streams.iter().find(|s| s.index == vi));
+            let video_needs_full = video.is_some_and(|s| {
+                mse_cfg.is_none() && webcodecs_hint.is_none() && !can_decode(&s.params)
+            });
             let audio_needs_full = first_audio
                 .and_then(|ai| streams.iter().find(|s| s.index == ai))
                 .is_some_and(|s| !can_decode(&s.params));
-            video_needs_full || audio_needs_full
+            let full = video_needs_full || audio_needs_full;
+            let pack = full.then(|| {
+                match video.and_then(|s| super::video_pack_for_codec(s.params.codec_id.as_str())) {
+                    Some(pack) if !audio_needs_full => pack,
+                    _ => "full",
+                }
+            });
+            (full, pack)
         };
         let mut manifest = String::with_capacity(512 + tracks_json.len() + chapters_json.len());
         {
             use std::fmt::Write;
             let out_w = mse_cfg.as_ref().map_or(width, |c| c.width);
             let out_h = mse_cfg.as_ref().map_or(height, |c| c.height);
-            let _ = write!(manifest, r#"{{"tier":"{ENGINE_TIER}","needsFull":{needs_full},"container":"#);
+            let _ = write!(
+                manifest,
+                r#"{{"tier":"{ENGINE_TIER}","needsFull":{needs_full},"upgrade":"#,
+            );
+            push_json_opt_str(&mut manifest, upgrade_pack);
+            manifest.push_str(r#","container":"#);
             push_json_str(&mut manifest, &container);
             manifest.push_str(r#","duration":"#);
             push_json_f64(&mut manifest, duration_secs);

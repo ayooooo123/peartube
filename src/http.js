@@ -1184,6 +1184,14 @@ export function createApi(state) {
         url.pathname === '/web/peartube_web.wasm.gz' ||
         url.pathname === '/web/peartube_web_lite.wasm' ||
         url.pathname === '/web/peartube_web_lite.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h264.wasm' ||
+        url.pathname === '/web/peartube_web_h264.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h265.wasm' ||
+        url.pathname === '/web/peartube_web_h265.wasm.gz' ||
+        url.pathname === '/web/peartube_web_vp9.wasm' ||
+        url.pathname === '/web/peartube_web_vp9.wasm.gz' ||
+        url.pathname === '/web/peartube_web_av1.wasm' ||
+        url.pathname === '/web/peartube_web_av1.wasm.gz' ||
         url.pathname === '/web/player-worker.js')
     ) {
       const name = url.pathname.slice(5)

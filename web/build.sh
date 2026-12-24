@@ -1,6 +1,6 @@
 #!/bin/sh
-# Compiles peartube-media's WASM engine (full + instant-start lite tier) into
-# web/assets/peartube_web{,_lite}.wasm (+ .gz + .br).
+# Compiles peartube-media's WASM engine (full, instant-start lite tier and on-demand video
+# codec packs) into web/assets/peartube_web{,_lite,_h264,_h265,_vp9,_av1}.wasm (+ .gz + .br).
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 mkdir -p "$ROOT/web/assets"
@@ -92,7 +92,24 @@ run_cargo_wasm release-lite --no-default-features --features lite
 optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release-lite/peartube_web.wasm" "$ROOT/web/assets/peartube_web_lite.wasm" "-Oz" "--converge"
 compress_asset "$ROOT/web/assets/peartube_web_lite.wasm"
 
-# 2. Full engine (all 70+ peartube-media containers & software video/audio/subtitle decoders).
+# 2. On-demand video codec packs: lite + one common software video decoder family, loaded by the
+#    worker when a stream needs software video decode instead of the full engine. Packs reuse the
+#    lite profile; only the pack's own video decoder gets the full engine's opt-level, so software
+#    decode runs as fast as it does in the full engine.
+build_pack() {
+  PACK="$1"
+  FEATURE="$2"
+  shift 2
+  run_cargo_wasm release-lite --no-default-features --features "$FEATURE" "$@"
+  optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release-lite/peartube_web.wasm" "$ROOT/web/assets/peartube_web_${PACK}.wasm" "-Oz" "--converge"
+  compress_asset "$ROOT/web/assets/peartube_web_${PACK}.wasm"
+}
+build_pack h264 video-h264 --config 'profile.release-lite.package.oxideav-h264.opt-level=3'
+build_pack h265 video-h265 --config 'profile.release-lite.package.oxideav-h265.opt-level=3'
+build_pack vp9 video-vp9 --config 'profile.release-lite.package.oxideav-vp8.opt-level="s"' --config 'profile.release-lite.package.oxideav-vp9.opt-level="s"'
+build_pack av1 video-av1 --config 'profile.release-lite.package.oxideav-av1.opt-level="s"'
+
+# 3. Full engine (all 70+ peartube-media containers & software video/audio/subtitle decoders).
 # Keep hot software video decoders at O3 while cold crates + std stay LLVM minsize (`"z"`).
 run_cargo_wasm release
 optimize_wasm "$ROOT/web/target/wasm32-unknown-unknown/release/peartube_web.wasm" "$ROOT/web/assets/peartube_web.wasm" "-O3"
@@ -106,6 +123,6 @@ shasum -a 256 "$ROOT/web/Cargo.lock" | cut -d' ' -f1 > "$ROOT/web/assets/peartub
 digest() { (cd "$ROOT" && LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done) | shasum -a 256 | cut -d' ' -f1; }
 {
   printf '%s  inputs\n' "$( (cd "$ROOT" && find web/src web/.cargo -type f; printf '%s\n' web/Cargo.toml web/Cargo.lock web/build.sh) | digest)"
-  printf '%s  outputs\n' "$(for t in peartube_web peartube_web_lite; do for s in '' .br .gz; do echo "web/assets/$t.wasm$s"; done; done | digest)"
+  printf '%s  outputs\n' "$(for t in peartube_web peartube_web_lite peartube_web_h264 peartube_web_h265 peartube_web_vp9 peartube_web_av1; do for s in '' .br .gz; do echo "web/assets/$t.wasm$s"; done; done | digest)"
 } > "$ROOT/web/assets/peartube_web.inputs.sha256"
 ls -lh "$ROOT/web/assets"/peartube_web*.wasm*

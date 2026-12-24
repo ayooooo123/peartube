@@ -31,6 +31,6 @@ python3 sync-native.py check                         # check Rust port contract 
 python3 release-check.py                             # release pin & open-PR gate
 ```
 
-`sh web/build.sh` rebuilds the WebAssembly player (`web/assets/peartube_web.wasm` and `peartube_web_lite.wasm`, each with `.gz` and `.br` siblings). Run it and commit the outputs after changing `web/` sources or the pinned `peartube-media` revision: `test/player-pin-sync.test.js` compares only the Cargo manifests and lockfiles, not the built WASM.
+`sh web/build.sh` rebuilds the WebAssembly player (`web/assets/peartube_web.wasm`, `peartube_web_lite.wasm`, and the on-demand software video codec packs `peartube_web_h264.wasm`, `peartube_web_h265.wasm`, `peartube_web_vp9.wasm`, `peartube_web_av1.wasm`, each with `.gz` and `.br` siblings). Run it and commit the outputs after changing `web/` sources or the pinned `peartube-media` revision: `test/player-pin-sync.test.js` compares only the Cargo manifests and lockfiles, not the built WASM.
 
 Android release APKs are built and signed only on the release Mac (`android/release.sh` / `android/release-tv.sh` pass `-Ppeartube.signRelease` and verify the pinned release key).

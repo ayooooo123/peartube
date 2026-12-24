@@ -1,5 +1,6 @@
 package com.peartube.app.player
 
+import com.peartube.shared.openNetworkConnection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
@@ -113,7 +114,7 @@ sealed interface CaptionFetch {
 suspend fun fetchCaptions(url: String): CaptionFetch = withContext(Dispatchers.IO) {
     var conn: HttpURLConnection? = null
     try {
-        conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        conn = openNetworkConnection(URL(url)).apply {
             connectTimeout = 8_000
             readTimeout = 20_000
         }

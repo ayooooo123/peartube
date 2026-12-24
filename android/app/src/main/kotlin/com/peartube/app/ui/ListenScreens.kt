@@ -47,7 +47,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,7 +70,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
-import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.libraryArtistKey
 import com.peartube.app.Entry
@@ -115,7 +113,6 @@ import com.peartube.app.ListenTab
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
 import com.peartube.shared.formatBytes
-import kotlinx.coroutines.launch
 
 /** Heading over suggestions in a library grid, so the user never takes them for music they hold. */
 @Composable
@@ -1266,26 +1263,11 @@ fun AlbumDetailScreen(
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
     val haptics = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
     var moreMenu by remember { mutableStateOf(false) }
     var showProvenance by remember(album.key) { mutableStateOf(false) }
-    var probedMedia by remember(album.key) { mutableStateOf<EntryMediaInfo?>(null) }
-    var probingSources by remember(album.key) { mutableStateOf(false) }
-    var probeError by remember(album.key) { mutableStateOf<String?>(null) }
 
     val primaryEntry = remember(album) { album.items.firstOrNull()?.entry }
-    val primarySaved = primaryEntry?.let { isSaved(it) } == true
-    var mediaDeferred by remember(album.key, primarySaved) { mutableStateOf(!primarySaved) }
-
-    // Law 5: ONLY read local file headers automatically when already saved on device; never probe remote files.
-    LaunchedEffect(album.key, primaryEntry?.key, primarySaved) {
-        if (primaryEntry != null && primarySaved && probedMedia == null) {
-            model.loopbackApi.entryInfo(primaryEntry.key, read = false).onSuccess { res ->
-                if (res.media != null) probedMedia = res.media
-                mediaDeferred = res.mediaDeferred && res.media == null
-            }
-        }
-    }
+    val probe = rememberProvenanceProbe(model.loopbackApi, album.key, primaryEntry)
 
     val playableItems = remember(album) { album.items.filter { isPlayableMusicEntry(it.entry) } }
     val trackItems = remember(album, playableItems) { playableItems.map { TrackRow(album, it).toTrackItem() } }
@@ -1294,12 +1276,12 @@ fun AlbumDetailScreen(
     val albumCanDownload = albumEntries.any { !it.local && !it.pinned }
     val albumHasPins = albumEntries.any { it.pinned }
     val moreByArtist = remember(catalog, album) { catalog.albumsByArtist(album.artist, excludeKey = album.key) }
-    val provenance = remember(album, status, probedMedia, mediaDeferred) {
+    val provenance = remember(album, status, probe.media, probe.deferred) {
         buildAlbumProvenance(
             album = album,
             status = status,
-            mediaInfo = probedMedia,
-            mediaDeferred = mediaDeferred,
+            mediaInfo = probe.media,
+            mediaDeferred = probe.deferred,
         )
     }
     val activeKey = musicState.currentTrack?.key
@@ -1376,7 +1358,7 @@ fun AlbumDetailScreen(
                         }
 
                         Text(
-                            text = albumMetaLine(album, probedMedia?.durationSec),
+                            text = albumMetaLine(album, probe.media?.durationSec),
                             color = Dim,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
@@ -1723,33 +1705,9 @@ fun AlbumDetailScreen(
             ProvenanceBottomSheet(
                 title = albumTitle,
                 summary = provenance,
-                checking = probingSources,
-                checkError = probeError,
-                onCheckSources = if (primaryEntry != null) {
-                    {
-                        if (!probingSources) {
-                            probingSources = true
-                            probeError = null
-                            scope.launch {
-                                val res = model.loopbackApi.entryInfo(primaryEntry.key, read = true)
-                                probingSources = false
-                                res.onSuccess { info ->
-                                    if (info.media != null) {
-                                        probedMedia = info.media
-                                        mediaDeferred = false
-                                    } else {
-                                        mediaDeferred = info.mediaDeferred
-                                        probeError = "Peers did not return file header yet. Try again shortly."
-                                    }
-                                }.onFailure { err ->
-                                    probeError = err.message ?: "Could not check file sources right now."
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    null
-                },
+                checking = probe.checking,
+                checkError = probe.error,
+                onCheckSources = primaryEntry?.let { entry -> { probe.check(entry) } },
                 onDismiss = { showProvenance = false },
             )
         }

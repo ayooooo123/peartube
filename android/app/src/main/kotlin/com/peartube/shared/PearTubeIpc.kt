@@ -15,7 +15,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -280,6 +283,30 @@ object ActiveEngineBridge {
     fun current(): EngineBridge? = ref.get()
 }
 
+private const val VIRTUAL_IPC_HOST = "peartube.ipc"
+
+/** True when [url] names the in-process engine's virtual origin, which no socket can reach. */
+fun isVirtualIpcUrl(url: String): Boolean =
+    runCatching { URL(url.trim()).host }.getOrNull().equals(VIRTUAL_IPC_HOST, ignoreCase = true)
+
+/** An HTTP request was about to go to the virtual origin. The message can be shown to the user. */
+class VirtualIpcUrlException : IOException("This can only be opened inside PearTube.")
+
+/** For a client that opens the URL itself (the native player): returns [url], or throws for a virtual one. */
+fun requireNetworkUrl(url: String): String {
+    if (isVirtualIpcUrl(url)) throw VirtualIpcUrlException()
+    return url
+}
+
+/**
+ * The only place that opens an HTTP connection. A virtual URL belongs to the engine bridge, so it
+ * throws [VirtualIpcUrlException] before any I/O.
+ */
+fun openNetworkConnection(url: URL): HttpURLConnection {
+    if (url.host.equals(VIRTUAL_IPC_HOST, ignoreCase = true)) throw VirtualIpcUrlException()
+    return url.openConnection() as HttpURLConnection
+}
+
 /** Classifies whether an entry should open directly over HRPC `ByteSource` instead of HTTP. */
 fun isP2PMediaTarget(
     key: String,
@@ -422,6 +449,7 @@ fun mapLoopbackRouteToHrpc(
         "POST" to "/v1/external/play" -> return "external.play" to payload
         "POST" to "/v1/external/prewarm" -> return "external.prewarm" to payload
         "POST" to "/v1/external/save" -> return "external.save" to payload
+        "GET" to "/v1/entries/info" -> return "entries.info" to parseQueryParams(queryStr)
         "GET" to "/v1/catalog/browse" -> return "catalog.browse" to parseQueryParams(queryStr)
         "GET" to "/v1/meta/sources" -> return "meta.sources.list" to JSONObject()
         "POST" to "/v1/meta/sources" -> return "meta.sources.add" to payload

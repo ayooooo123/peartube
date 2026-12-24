@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.ArtGetReq
 import com.peartube.shared.engineArtReq
+import com.peartube.shared.openNetworkConnection
 import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1401,7 +1402,7 @@ object ExternalImageCache {
                 registeredClearnetAttempt = null
                 conn?.let { runCatching { it.disconnect() } }
                 val opened = (connectionFactoryForTesting?.invoke(currentUrl)
-                    ?: (URL(currentUrl).openConnection() as HttpURLConnection)).apply {
+                    ?: openNetworkConnection(URL(currentUrl))).apply {
                     requestMethod = "GET"
                     connectTimeout = 5_000
                     readTimeout = 8_000

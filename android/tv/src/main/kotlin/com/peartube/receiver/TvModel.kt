@@ -66,6 +66,7 @@ import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
+import com.peartube.shared.requireNetworkUrl
 import com.peartube.app.browseCatalog
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
@@ -6498,7 +6499,7 @@ class TvModel(
                         )
                     } else {
                         val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
-                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                        NativePlayer.openWithOptions(requireNetworkUrl(resolvedUrl), null, "auto", "off", false)
                     }
                 }.getOrDefault(0L)
             }
@@ -6647,7 +6648,7 @@ class TvModel(
                         )
                     } else {
                         val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
-                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                        NativePlayer.openWithOptions(requireNetworkUrl(resolvedUrl), null, "auto", "off", false)
                     }
                 }.getOrDefault(0L)
             }

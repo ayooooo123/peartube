@@ -70,7 +70,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -127,7 +126,6 @@ import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
 import com.peartube.app.DownloadProgress
 import com.peartube.app.Entry
-import com.peartube.app.EntryMediaInfo
 import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryCatalog
@@ -171,7 +169,6 @@ import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 
@@ -3739,10 +3736,6 @@ fun TitleDetailScreen(
     var primaryMenuOpen by remember { mutableStateOf(false) }
     var synopsisExpanded by remember(tile.key) { mutableStateOf(false) }
     var showProvenance by remember(tile.key) { mutableStateOf(false) }
-    var probedMedia by remember(tile.key) { mutableStateOf<EntryMediaInfo?>(null) }
-    var probingSources by remember(tile.key) { mutableStateOf(false) }
-    var probeError by remember(tile.key) { mutableStateOf<String?>(null) }
-    val provenanceScope = rememberCoroutineScope()
 
     val primaryEntry = remember(tile, episodes, history) {
         if (tile.kind == LibraryKind.Series && episodes.isNotEmpty()) {
@@ -3754,26 +3747,15 @@ fun TitleDetailScreen(
             tile.items.firstOrNull()?.entry
         }
     }
-    val primarySaved = primaryEntry?.let { isSaved(it) } == true
-    var mediaDeferred by remember(tile.key, primaryEntry?.key, primarySaved) { mutableStateOf(!primarySaved) }
+    val probe = rememberProvenanceProbe(model.loopbackApi, tile.key, primaryEntry)
 
-    // Law 5: read local headers only when already saved on device; zero background remote probes.
-    LaunchedEffect(tile.key, primaryEntry?.key, primarySaved) {
-        if (primaryEntry != null && primarySaved && probedMedia == null) {
-            model.loopbackApi.entryInfo(primaryEntry.key, read = false).onSuccess { res ->
-                if (res.media != null) probedMedia = res.media
-                mediaDeferred = res.mediaDeferred && res.media == null
-            }
-        }
-    }
-
-    val videoProvenance = remember(tile, primaryEntry, status, probedMedia, mediaDeferred) {
+    val videoProvenance = remember(tile, primaryEntry, status, probe.media, probe.deferred) {
         buildVideoProvenance(
             tile = tile,
             primaryEntry = primaryEntry,
             status = status,
-            mediaInfo = probedMedia,
-            mediaDeferred = mediaDeferred,
+            mediaInfo = probe.media,
+            mediaDeferred = probe.deferred,
         )
     }
     val primaryResume = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial } }
@@ -4597,33 +4579,9 @@ fun TitleDetailScreen(
             ProvenanceBottomSheet(
                 title = tile.title,
                 summary = videoProvenance,
-                checking = probingSources,
-                checkError = probeError,
-                onCheckSources = if (primaryEntry != null) {
-                    {
-                        if (!probingSources) {
-                            probingSources = true
-                            probeError = null
-                            provenanceScope.launch {
-                                val res = model.loopbackApi.entryInfo(primaryEntry.key, read = true)
-                                probingSources = false
-                                res.onSuccess { info ->
-                                    if (info.media != null) {
-                                        probedMedia = info.media
-                                        mediaDeferred = false
-                                    } else {
-                                        mediaDeferred = info.mediaDeferred
-                                        probeError = "Peers did not return file header yet. Try again shortly."
-                                    }
-                                }.onFailure { err ->
-                                    probeError = err.message ?: "Could not check file sources right now."
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    null
-                },
+                checking = probe.checking,
+                checkError = probe.error,
+                onCheckSources = primaryEntry?.let { entry -> { probe.check(entry) } },
                 onDismiss = { showProvenance = false },
             )
         }

@@ -1,0 +1,18 @@
+id: kt-no-raw-open-connection
+language: kotlin
+severity: error
+message: Open HTTP connections with openNetworkConnection(url), not URL.openConnection().
+note: |
+  `http://peartube.ipc` is a virtual origin that only the engine bridge answers. A raw connection to it fails
+  with a cleartext or host error. openNetworkConnection (PearTubeIpc.kt) stops such a URL before any I/O.
+files:
+  - android/**/src/main/**/*.kt
+rule:
+  pattern: $X.openConnection($$$ARGS)
+  not:
+    inside:
+      kind: function_declaration
+      stopBy: end
+      has:
+        kind: simple_identifier
+        regex: ^openNetworkConnection$

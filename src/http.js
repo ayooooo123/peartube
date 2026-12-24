@@ -6,6 +6,7 @@ import b4a from 'b4a'
 import { page } from './ui.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
+import { entryInfoOf } from './entry-info.js'
 import {
   handleArtRequest,
   handleLegacyArtRequest,
@@ -326,9 +327,7 @@ export async function reconcileRelaySourcesWithAccount(
 
 export function createApi(state) {
   const sse = new Set()
-  // What each stream holds (container, duration, tracks), read once from its header. A header that could not be
-  // read is tried again after 10 minutes: it may not have been reachable yet. At most 512 streams; the oldest goes.
-  const mediaInfos = new Map()
+  const entryInfo = entryInfoOf(state)
   const downloadFormats = new Map()
   const globalSearches = new Map() // client address -> { key, at } of its newest global search
   // The blob server binds the interface the node gave it (loopback on a relay), so the /v1/blob proxy dials that.
@@ -360,34 +359,20 @@ export function createApi(state) {
     const port = state.node?.blobServer?.port
     if (!port) return Promise.resolve(null)
     const search = new URL(streamUrl).search
-    const known = mediaInfos.get(search)
-    if (known && (known.info || Date.now() - known.at < 600000)) return known.promise
-    const record = { at: Date.now(), info: undefined }
-    record.promise = mediaInfo((start, end) => readStream(blobHost(), port, search, start, end))
-      .catch(() => null)
-      .then((info) => {
-        record.info = info
-        return info
-      })
-    if (mediaInfos.size >= 512) mediaInfos.delete(mediaInfos.keys().next().value)
-    mediaInfos.set(search, record)
-    return record.promise
-  }
-  async function isHeldOrOpen(n, entry, streamUrl) {
-    if (mediaInfos.get(new URL(streamUrl).search)?.info) return true
-    if (n.entryHealth(entry).open) return true
-    return (await n.heldBytes(entry)) >= entry.size
+    return entryInfo.media(search, () =>
+      mediaInfo((start, end) => readStream(blobHost(), port, search, start, end))
+    )
   }
   async function canProbeEntry(n, entry) {
     if (!entry?.streamUrl || entry.locked) return false
-    if (mediaInfos.get(new URL(entry.streamUrl).search)?.info) return true
+    if (entryInfo.wasRead(new URL(entry.streamUrl).search)) return true
     if (entry.local || (Number(entry.size) > 0 && Number(entry.cachedBytes) >= Number(entry.size)))
       return true
     if (typeof n?.findEntry !== 'function' || typeof n?.entryHealth !== 'function' || !entry.key)
       return false
     const raw = await n.findEntry(entry.key).catch(() => null)
     if (!raw?.blobs || !raw.blob) return false
-    return isHeldOrOpen(n, raw, entry.streamUrl)
+    return entryInfo.isHeldOrOpen(n, raw, entry.streamUrl)
   }
   async function resolutionOf(entry) {
     if (!(await canProbeEntry(state.node, entry))) return null
@@ -813,40 +798,13 @@ export function createApi(state) {
           : []
       }
     }
-    // What a file holds (container, duration, tracks) and how well it streams here now. Privacy rules:
-    // - The header is read only when this node holds the whole file, already has its core open (it is playing or
-    //   being served), or read it before. Otherwise reading it would open the core, which tells every connected peer
-    //   and the DHT that this node wants the title, so `mediaDeferred` says so and `read=1` does it on purpose.
-    // - Live numbers (`health`) and `read=1` only for the relay's owner: the token when one is set, else a LAN
-    //   address, and never a request from another site's page. They are counts, never peer keys.
-    // A header still on its way over the network after 3 s leaves `media` out; the next call finds it.
+    // What a file holds and how well it streams here now; src/entry-info.js has the privacy rules. The owner is the
+    // token when one is set, else a LAN address, and never a request from another site's page.
     if (req.method === 'GET' && path === '/v1/entries/info') {
-      const n = requireNode(node)
-      const key = url.searchParams.get('key') || ''
-      const entry = key ? await n.findEntry(key) : null
-      if (!entry?.blobs || !entry.blob)
-        throw Object.assign(new Error('No such entry'), { status: 404 })
-      const trusted = isOwner(req)
-      const streamUrl = n.streamUrl(entry)
-      const readable =
-        (await isHeldOrOpen(n, entry, streamUrl)) ||
-        (trusted && url.searchParams.get('read') === '1')
-      let media
-      if (readable) {
-        let timer
-        media = await Promise.race([
-          mediaOf(streamUrl),
-          new Promise((resolve) => {
-            timer = setTimeout(resolve, 3000)
-          })
-        ])
-        clearTimeout(timer)
-      }
-      return {
-        media,
-        mediaDeferred: !readable,
-        ...(trusted ? { health: n.entryHealth(entry) } : {})
-      }
+      return entryInfo.info(requireNode(node), url.searchParams.get('key') || '', {
+        owner: isOwner(req),
+        read: url.searchParams.get('read') === '1'
+      })
     }
     // One entry by `key`, every track of an album by `seriesKey`, or a list of `ids`, in one request (owner only:
     // every write is). Each file matched loses every announce this relay's channel holds for it, so a second copy of

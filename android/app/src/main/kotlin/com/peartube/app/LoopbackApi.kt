@@ -1,9 +1,12 @@
 package com.peartube.app
 
+import android.util.Log
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.formatBytes
+import com.peartube.shared.isVirtualIpcUrl
 import com.peartube.shared.mapLoopbackRouteToHrpc
+import com.peartube.shared.openNetworkConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -2622,17 +2625,15 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         readTimeoutMs: Int = 15_000,
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val cleanPath = path.substringBefore('?').let { if (it.startsWith("/")) it else "/$it" }
         if (bridge != null) {
-            val cleanPath = path.substringBefore('?').let { if (it.startsWith("/")) it else "/$it" }
             if (method.equals("POST", ignoreCase = true) && cleanPath == "/v1/search/sources") {
                 val stream = try {
                     bridge.controlStream("search.sources", body ?: JSONObject())
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    return@withContext Result.failure(
-                        LoopbackApiException(e.message ?: "Source search failed."),
-                    )
+                    return@withContext Result.failure(engineFailure("search.sources", e, "Source search failed."))
                 }
                 try {
                     var doneObj: JSONObject? = null
@@ -2653,41 +2654,40 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     throw e
                 } catch (e: Exception) {
                     stream.cancel()
-                    return@withContext Result.failure(
-                        LoopbackApiException(e.message ?: "Source search failed."),
-                    )
+                    return@withContext Result.failure(engineFailure("search.sources", e, "Source search failed."))
                 }
             }
             val mapped = mapLoopbackRouteToHrpc(method, path, body)
-            if (mapped != null) {
-                return@withContext try {
-                    val raw = if (shouldEnforceHrpcReadTimeout(mapped.first)) {
-                        val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
-                        withTimeoutOrNull(timeoutMs) {
-                            bridge.controlCallRaw(mapped.first, mapped.second)
-                        } ?: return@withContext Result.failure(
-                            LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
-                        )
-                    } else {
+            if (mapped == null) {
+                logFailure("No engine command for $method $cleanPath")
+                return@withContext Result.failure(LoopbackApiException(NOT_AVAILABLE_MESSAGE))
+            }
+            return@withContext try {
+                val raw = if (shouldEnforceHrpcReadTimeout(mapped.first)) {
+                    val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
+                    withTimeoutOrNull(timeoutMs) {
                         bridge.controlCallRaw(mapped.first, mapped.second)
-                    }
-                    val trimmed = raw.trim()
-                    val parsed = when {
-                        trimmed.isEmpty() || trimmed == "null" -> JSONObject()
-                        trimmed.startsWith("[") -> JSONObject().put("items", JSONArray(trimmed))
-                        else -> JSONObject(trimmed)
-                    }
-                    Result.success(parsed)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-                    Result.failure(LoopbackApiException(msg))
+                    } ?: return@withContext Result.failure(
+                        LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
+                    )
+                } else {
+                    bridge.controlCallRaw(mapped.first, mapped.second)
                 }
+                val trimmed = raw.trim()
+                val parsed = when {
+                    trimmed.isEmpty() || trimmed == "null" -> JSONObject()
+                    trimmed.startsWith("[") -> JSONObject().put("items", JSONArray(trimmed))
+                    else -> JSONObject(trimmed)
+                }
+                Result.success(parsed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(engineFailure(mapped.first, e, UNREACHABLE_MESSAGE))
             }
         }
         val base = baseUrlProvider()?.trim()?.trimEnd('/')
-        if (base.isNullOrEmpty()) {
+        if (base.isNullOrEmpty() || isVirtualIpcUrl(base)) {
             return@withContext Result.failure(
                 LoopbackApiException("The local peer engine is still starting. Wait a moment and try again."),
             )
@@ -2695,7 +2695,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         var conn: HttpURLConnection? = null
         try {
             val target = URL("$base$path")
-            conn = (target.openConnection() as HttpURLConnection).apply {
+            conn = openNetworkConnection(target).apply {
                 requestMethod = method
                 connectTimeout = 8_000
                 readTimeout = readTimeoutMs
@@ -2739,13 +2739,36 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             }
             Result.success(parsed)
         } catch (e: Exception) {
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-            Result.failure(LoopbackApiException(msg))
+            logFailure("$method $cleanPath failed", e)
+            Result.failure(LoopbackApiException(UNREACHABLE_MESSAGE))
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 }
+
+private const val NOT_AVAILABLE_MESSAGE = "This isn't available in this version of PearTube."
+private const val UNREACHABLE_MESSAGE = "Could not reach the local peer engine."
+
+/** Both engines answer `Unknown [control|streaming|...] method <name>` for a command they do not have. */
+private val UNKNOWN_COMMAND_RE = Regex("\\bunknown\\s+(?:\\w+\\s+)?(?:method|command)\\b", RegexOption.IGNORE_CASE)
+
+/** The user-facing failure for [error] from engine command [command]: the engine's own text, or a plain message. */
+private fun engineFailure(command: String, error: Exception, fallback: String): LoopbackApiException {
+    val text = error.message.orEmpty()
+    val message = when {
+        UNKNOWN_COMMAND_RE.containsMatchIn(text) -> NOT_AVAILABLE_MESSAGE
+        // A parse error quotes the reply, which is not text for a user.
+        error is JSONException || text.isBlank() -> fallback
+        else -> return LoopbackApiException(text)
+    }
+    logFailure("Engine command $command failed", error)
+    return LoopbackApiException(message)
+}
+
+/** `android.util.Log` throws in plain JVM tests, and a lost log line must not replace the failure. */
+private fun logFailure(message: String, error: Exception? = null): Int =
+    runCatching { Log.w("PearTube", message, error) }.getOrDefault(0)
 
 private fun optCleanString(json: JSONObject, key: String): String {
     if (!json.has(key) || json.isNull(key)) return ""

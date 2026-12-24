@@ -1,14 +1,18 @@
-import { lstatSync, readdirSync } from 'node:fs'
+import b4a from 'b4a'
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
 import { HEX64, str } from '../protocol.js'
+import { ALBUM_PIN, MIRRORED_LIST } from '../providers/staging.js'
 import { readJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
+// discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
+const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
 
 function isValidOptionalFounded(val) {
   if (val === undefined || val === '') return true
@@ -114,6 +118,56 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
+}
+
+// Whether this store holds every byte of one of `entries`: a listed title can have its bytes on another device only.
+export async function holdsOneWhole(ctx, entries) {
+  for (const { blobs, blob } of entries) {
+    const core = ctx.storage.store.get({ key: b4a.from(blobs, 'hex'), active: false })
+    try {
+      await core.ready()
+      if (await hasWholeBlob(core, blob)) return true
+    } finally {
+      await core.close().catch(() => {})
+    }
+  }
+  return false
+}
+
+// Files the user saved that the migrator does not copy: downloads kept from other channels, and staged files.
+// True as well when that cannot be read, so the folder stays.
+export function holdsSavedFiles(dir) {
+  try {
+    for (const list of ['pins.json', 'kept-copies.json']) {
+      const path = join(dir, list)
+      if (existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).length !== 0) return true
+    }
+    const staging = join(dir, 'staging')
+    return (
+      existsSync(staging) &&
+      readdirSync(staging, { recursive: true, withFileTypes: true }).some(
+        (f) => !f.isDirectory() && f.name !== ALBUM_PIN && f.name !== MIRRORED_LIST
+      )
+    )
+  } catch (err) {
+    logger.warn('legacy folder kept, its saved files are unreadable:', err?.message || err)
+    return true
+  }
+}
+
+// True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
+export async function discoverFollowsMoved(dir, importDiscoverFollows) {
+  try {
+    const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
+    if (found.length === 0) return true
+    // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
+    if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
+    if (typeof importDiscoverFollows !== 'function') return false
+    return (await importDiscoverFollows(dir)) === true
+  } catch (err) {
+    logger.warn('legacy discover follows check failed:', err?.message || err)
+    return false
+  }
 }
 
 export function streamCoreRange(core, blob, isClosing) {

@@ -246,46 +246,72 @@ enum SearchRanking {
         return bonus
     }
 
-    /// Orders Movies & TV results by title match strength before any cap:
-    /// exact > starts with > phrase > all words > partial; matching query year up,
-    /// other year down; fewer extra title words win; leading articles ignored.
-    /// Popularity and source order only break ties within a match tier.
-    static func rankCatalogItems(query: String, items: [CatalogItem]) -> [CatalogItem] {
-        var qTokens = stripArticle(normalize(query)).split(separator: " ").map(String.init)
-        var qYear: Int?
-        if qTokens.count > 1, let last = qTokens.last, last.count == 4,
-           let y = Int(last), (1880...2100).contains(y) {
-            qYear = y
-            qTokens.removeLast()
+    private static func isYearWord(_ w: String) -> Bool {
+        w.count == 4 && (w.hasPrefix("19") || w.hasPrefix("20")) && w.allSatisfy(\.isASCII) && Int(w) != nil
+    }
+
+    /// Drops a leading "the"/"an" from a phrase of more than one word.
+    private static func bareWords(_ ws: [String]) -> [String] {
+        ws.count > 1 && (ws[0] == "the" || ws[0] == "an") ? Array(ws.dropFirst()) : ws
+    }
+
+    /// Title rank for catalog search, following #1043's JS `rankTitle` tiers:
+    /// exact > starts with > phrase > all words > partial (×1000). Year words (1900-2099) in any
+    /// position are left out of the comparison; a title whose year is a query year gets +100, one with
+    /// only other years -100. Fewer extra words win (-1 each, max 99). Leading "the"/"an" is ignored
+    /// only in phrases of more than one word. Unlike JS, `item.year` counts as a title year.
+    static func catalogTitleRank(query: String, item: CatalogItem) -> Int {
+        let ws = normalize(query).split(separator: " ").map(String.init)
+        guard !ws.isEmpty else { return 0 }
+        let onlyYears = ws.allSatisfy(isYearWord)
+        let core = onlyYears ? ws : ws.filter { !isYearWord($0) }
+        let all = normalize(item.title).split(separator: " ").map(String.init)
+        let t = bareWords(onlyYears ? all : all.filter { !isYearWord($0) })
+        let q = bareWords(core)
+        func startsAt(_ i: Int) -> Bool {
+            i + q.count <= t.count && Array(t[i..<(i + q.count)]) == q
         }
-        guard !qTokens.isEmpty, items.count > 1 else { return items }
-        let qPhrase = qTokens.joined(separator: " ")
-        let scored = items.enumerated().map { idx, item -> (CatalogItem, Double, Int) in
-            var tTokens = stripArticle(normalize(item.title)).split(separator: " ").map(String.init)
-            if let y = item.year, tTokens.count > 1, tTokens.last == String(y) { tTokens.removeLast() }
-            let tPhrase = tTokens.joined(separator: " ")
-            let tier: Double
-            if tPhrase == qPhrase {
-                tier = 5
-            } else if tPhrase.hasPrefix(qPhrase + " ") {
-                tier = 4
-            } else if (" " + tPhrase + " ").contains(" " + qPhrase + " ") {
-                tier = 3
-            } else if qTokens.allSatisfy({ tTokens.contains($0) }) {
-                tier = 2
-            } else if qTokens.contains(where: { q in tTokens.contains { $0.hasPrefix(q) } }) {
-                tier = 1
-            } else {
-                tier = 0
+        let level: Int
+        if t.count == q.count && startsAt(0) {
+            level = 5
+        } else if startsAt(0) {
+            level = 4
+        } else if t.indices.dropFirst().contains(where: startsAt) {
+            level = 3
+        } else if q.allSatisfy(t.contains) {
+            level = 2
+        } else {
+            level = 1
+        }
+        var year = 0
+        let asked = onlyYears ? [] : ws.filter(isYearWord)
+        if !asked.isEmpty {
+            var has = all.filter(isYearWord)
+            if let y = item.year { has.append(String(y)) }
+            if has.contains(where: asked.contains) {
+                year = 1
+            } else if !has.isEmpty {
+                year = -1
             }
-            var score = tier * 1000
-            if let qYear, let y = item.year { score += y == qYear ? 500 : -500 }
-            score -= Double(max(0, tTokens.count - qTokens.count)) * 20
-            score += catalogPopularityBonus(item: item, inLibrary: item.inLibrary)
-            return (item, score, idx)
         }
-        return scored
-            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2 }
+        return level * 1000 + year * 100 - min(99, max(0, t.count - q.count))
+    }
+
+    /// Orders Movies & TV results by `catalogTitleRank` before any cap. Equal ranks fall back to
+    /// `catalogPopularityBonus`, then input order (JS keeps input order only), so a series is not
+    /// pushed under movies just because movie results arrive first.
+    static func rankCatalogItems(query: String, items: [CatalogItem]) -> [CatalogItem] {
+        guard items.count > 1 else { return items }
+        return items.enumerated()
+            .map { idx, item in
+                (item, catalogTitleRank(query: query, item: item),
+                 catalogPopularityBonus(item: item, inLibrary: item.inLibrary), idx)
+            }
+            .sorted { a, b in
+                if a.1 != b.1 { return a.1 > b.1 }
+                if a.2 != b.2 { return a.2 > b.2 }
+                return a.3 < b.3
+            }
             .map(\.0)
     }
 

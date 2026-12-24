@@ -4540,6 +4540,7 @@ final class AppModel: ObservableObject {
     func revokeLinkedWriter(_ writerKey: String) async {
         do {
             _ = try await worker?.request("revokeWriter", ["writer": writerKey, "purgeEntries": false])
+            notice = "Removed. If someone else has this device, they may still get back in."
             await refresh()
         } catch { self.error = error.localizedDescription }
     }

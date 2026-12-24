@@ -16,6 +16,7 @@ import {
   foldPrefix3,
   foldText
 } from '../meta-wire.js'
+import { fold, matches, rankTitle, words } from '../search-query.js'
 import { applied } from './channel.js'
 
 export const pad5 = (n) => String(n).padStart(5, '0')
@@ -274,13 +275,23 @@ export async function seedMetaSource(ctx, src, globalSeedFull) {
   }
 }
 
-export function matchBucketHit(hit, qFold, qWords) {
-  const hay = foldText(`${hit.title} ${hit.subtitle}`)
-  if (!qWords.every((w) => hay.includes(w))) return -1
-  const titleFold = foldText(hit.title)
-  if (titleFold === qFold) return hit.score + 20_000
-  if (titleFold.startsWith(qFold)) return hit.score + 10_000
-  return hit.score
+// The index buckets (`idx/<kind>/<prefix>`) that can hold a title answering `query`. The mirror files a title under
+// its squashed 3-letter prefix and under the prefix of every title and subtitle word of 3 or more letters, keeping
+// each bucket's 48 best-scored titles, so a crowded prefix like "the" drops most of its titles. Each significant
+// query word's own bucket is read instead (a leading the/a/an is skipped); a query with no such word reads its
+// squashed prefix, which is where a short title like "Up" sits.
+const LEADING_ARTICLES = new Set(['the', 'a', 'an'])
+const MAX_LOOKUP_BUCKETS = 4
+export function bucketPrefixes(query) {
+  const ws = foldText(query).split(' ').filter(Boolean)
+  const sig = ws.length > 1 && LEADING_ARTICLES.has(ws[0]) ? ws.slice(1) : ws
+  const out = new Set()
+  for (const w of sig) if (w.length >= 3) out.add(foldPrefix3(w))
+  if (!out.size) {
+    const pfx = foldPrefix3(query)
+    if (pfx) out.add(pfx)
+  }
+  return [...out].slice(0, MAX_LOOKUP_BUCKETS)
 }
 
 export async function buildAndPublishSnapshot(
@@ -413,35 +424,75 @@ export async function querySnapshotList(ctx, sources, { kind, slug, timeoutMs })
   return null
 }
 
-export async function querySnapshotSearch(ctx, sources, { kind, query, limit = 20, timeoutMs }) {
-  const pfx = foldPrefix3(query)
-  if (!pfx) return []
-  const qFold = foldText(query)
-  const qWords = qFold.split(' ').filter(Boolean)
+// One source's bucket hits for `prefixes` × `kinds` that answer query words `ws`, each with its kind and source.
+async function searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs }) {
+  const snapBee = await openSnapshotBee(ctx, src, timeoutMs)
+  if (!snapBee) return []
+  const reads = []
+  for (const curKind of kinds) {
+    for (const pfx of prefixes) {
+      reads.push(
+        snapBee
+          .get(b4a.from(`idx/${curKind}/${pfx}`), { timeout: timeoutMs })
+          .then((node) => (node ? { kind: curKind, bucket: decodeIndexBucket(node.value) } : null))
+          .catch(() => null)
+      )
+    }
+  }
+  const out = []
+  for (const got of await Promise.all(reads)) {
+    if (!got) continue
+    for (const hit of got.bucket.hits) {
+      if (matches(fold(`${hit.title} ${hit.subtitle} ${hit.year || ''}`), ws))
+        out.push({ ...hit, kind: got.kind, source: src.key })
+    }
+  }
+  return out
+}
+
+// Sources are read at once, each for at most `timeoutMs`. Once one has answered with hits, the rest get `graceMs`
+// more, so a slow or unreachable source never holds back the titles a fast one already has. Hits rank by
+// rankTitle() (exact title first; the title's year counts) before the limit cuts, then by the mirror's score.
+export async function querySnapshotSearch(
+  ctx,
+  sources,
+  { kind, query, limit = 20, timeoutMs, graceMs = 100 }
+) {
+  const prefixes = bucketPrefixes(query)
+  if (!prefixes.length) return []
+  let ws = words(query)
+  if (!ws.length) ws = foldText(query).split(' ').filter(Boolean)
   const lim = Math.max(1, Math.min(200, Number(limit) || 20))
   const kNorm = typeof kind === 'string' && kind.trim() ? kind.trim().toLowerCase() : ''
   const kinds = kNorm ? [kNorm] : META_KINDS
   const byId = new Map()
-  for (const src of sources.values()) {
-    const snapBee = await openSnapshotBee(ctx, src, timeoutMs)
-    if (!snapBee) continue
-    for (const curKind of kinds) {
-      const node = await snapBee
-        .get(b4a.from(`idx/${curKind}/${pfx}`), { timeout: timeoutMs })
-        .catch(() => null)
-      if (!node) continue
-      const bucket = decodeIndexBucket(node.value)
-      for (const hit of bucket.hits) {
-        const rank = matchBucketHit(hit, qFold, qWords)
-        if (rank < 0) continue
-        const prev = byId.get(hit.id)
-        if (!prev || rank > prev._rank)
-          byId.set(hit.id, { ...hit, kind: curKind, source: src.key, _rank: rank })
-      }
+  await new Promise((resolve) => {
+    let left = sources.size
+    let grace = null
+    const done = () => {
+      clearTimeout(grace)
+      resolve()
     }
-  }
+    if (!left) return done()
+    for (const src of sources.values()) {
+      withTimeout(searchSourceBuckets(ctx, src, { kinds, prefixes, ws, timeoutMs }), timeoutMs)
+        .catch(() => [])
+        .then((hits) => {
+          for (const hit of hits) {
+            if (byId.has(hit.id)) continue
+            const yearTitle = hit.year ? `${hit.title} ${hit.year}` : hit.title
+            byId.set(hit.id, { hit, rank: rankTitle(yearTitle, ws) })
+          }
+          if (--left === 0) return done()
+          if (hits.length && !grace) grace = setTimeout(done, graceMs)
+        })
+    }
+  })
   return [...byId.values()]
-    .sort((a, b) => b._rank - a._rank || b.score - a.score || a.title.localeCompare(b.title))
+    .sort(
+      (a, b) =>
+        b.rank - a.rank || b.hit.score - a.hit.score || a.hit.title.localeCompare(b.hit.title)
+    )
     .slice(0, lim)
-    .map(({ _rank, ...rest }) => rest)
+    .map((r) => r.hit)
 }

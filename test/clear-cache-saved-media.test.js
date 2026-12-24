@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -136,6 +144,7 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
     await phone.close()
     phone = null
+    assert.ok(existsSync(join(storage, LIST)), 'the list is written again')
     assert.deepEqual(
       JSON.parse(readFileSync(join(storage, LIST), 'utf8')).sort(),
       [copied.blobs, unlisted.blobs].sort()

@@ -410,4 +410,85 @@ final class CatalogShelfLogicTests: XCTestCase {
         )
         XCTAssertEqual(limited.map(\.imdbId), ["tt15239678", "tt0816692"])
     }
+
+    func testCatalogSearchRanksExactSeriesAheadOfEarlierMovies() {
+        let movies = [
+            makeItem(imdbId: "tt1", title: "In the Weeds", year: 2000),
+            makeItem(imdbId: "tt2", title: "And the Weeds Grow Taller (2021)", year: 2021),
+            makeItem(imdbId: "tt3", title: "Weeds of War: Episode 2", year: 2019),
+        ]
+        let series = [makeItem(imdbId: "tt0439100", type: "series", title: "Weeds", year: 2005)]
+        let ranked = SearchRanking.rankCatalogItems(query: "weeds", items: movies + series)
+        XCTAssertEqual(ranked.first?.imdbId, "tt0439100")
+        XCTAssertEqual(ranked.map(\.imdbId), ["tt0439100", "tt3", "tt1", "tt2"])
+    }
+
+    func testCatalogSearchIgnoresLeadingArticleAndPrefersFewerExtraWords() {
+        let items = [
+            makeItem(imdbId: "m1", title: "The Office Christmas Party", year: 2016),
+            makeItem(imdbId: "m2", title: "Office Space", year: 1999),
+            makeItem(imdbId: "m3", title: "An Office Romance", year: 1977),
+            makeItem(imdbId: "s1", type: "series", title: "The Office", year: 2005),
+        ]
+        let ranked = SearchRanking.rankCatalogItems(query: "the office", items: items)
+        XCTAssertEqual(ranked.first?.imdbId, "s1")
+        XCTAssertEqual(ranked[1].imdbId, "m2")
+    }
+
+    func testCatalogSearchQueryYearIsOptionalAndBreaksTies() {
+        let items = [
+            makeItem(imdbId: "d84", title: "Dune", year: 1984),
+            makeItem(imdbId: "d21", title: "Dune", year: 2021),
+            makeItem(imdbId: "dx", title: "Dune Drifter", year: 2020),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune 2021", items: items).first?.imdbId, "d21")
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "Dune (1984)", items: items).first?.imdbId, "d84")
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune", items: items).last?.imdbId, "dx")
+        XCTAssertEqual(
+            SearchRanking.rankCatalogItems(query: "2021 dune", items: items).map(\.imdbId),
+            SearchRanking.rankCatalogItems(query: "dune 2021", items: items).map(\.imdbId)
+        )
+        XCTAssertEqual(
+            items.map { SearchRanking.catalogTitleRank(query: "2021 dune", item: $0) },
+            items.map { SearchRanking.catalogTitleRank(query: "dune 2021", item: $0) }
+        )
+    }
+
+    func testCatalogSearchIgnoresTitleYearWordsWithoutMetadata() {
+        let items = [
+            makeItem(imdbId: "msh", title: "Dune Messiah", year: nil),
+            makeItem(imdbId: "d21", title: "Dune (2021)", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune", items: items).first?.imdbId, "d21")
+    }
+
+    func testCatalogSearchStripsOnlyTheOrAnFromMultiWordPhrases() {
+        let quiet = [
+            makeItem(imdbId: "qp", title: "Quiet Place", year: nil),
+            makeItem(imdbId: "aqp", title: "A Quiet Place", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "a quiet place", items: quiet).first?.imdbId, "aqp")
+        let bare = [
+            makeItem(imdbId: "thing", title: "The Thing", year: nil),
+            makeItem(imdbId: "the", title: "The", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "the", items: bare).first?.imdbId, "the")
+        // #1043 src/search-query.js:59 at 6710417be: bare() strips only when the phrase has more than one word,
+        // so a one-word "the" query stays "the": "The Thing" -> ["thing"] is a partial match (1000), "The" exact (5000).
+        XCTAssertEqual(SearchRanking.catalogTitleRank(query: "the", item: bare[0]), 1000)
+        XCTAssertEqual(SearchRanking.catalogTitleRank(query: "the", item: bare[1]), 5000)
+        let office = [
+            makeItem(imdbId: "os", title: "Office Space", year: nil),
+            makeItem(imdbId: "an", title: "An Office", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "office", items: office).first?.imdbId, "an")
+    }
+
+    func testCatalogSearchSplitsOnUnicodePunctuation() {
+        let items = [
+            makeItem(imdbId: "x", title: "Spider Island", year: 2010),
+            makeItem(imdbId: "y", title: "Spider\u{2010}Man", year: 2002),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "spider-man", items: items).first?.imdbId, "y")
+    }
 }

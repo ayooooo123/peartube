@@ -215,9 +215,7 @@ export function createCatalog(ctx) {
       const owned = ctx.blobs.ownedBlobs.get(entry.blobs)
       let cached = 0
       let usage
-      // An owned core that ends before the file does (a cut-short write) does not hold it.
-      const whole = owned && owned.length >= entry.blob.blockOffset + entry.blob.blockLength
-      if (whole) {
+      if (owned) {
         cached = entry.size
       } else {
         const core = ctx.blobs.blobCores.get(entry.blobs)
@@ -241,7 +239,7 @@ export function createCatalog(ctx) {
         // On this device for good: owned, or a pinned/kept copy that is whole. A whole stream in the volunteer
         // cache is not: the next eviction pass may take it.
         local:
-          Boolean(whole) ||
+          Boolean(owned) ||
           ((ctx.blobs.slotSet.has(entry.blobs) || ctx.blobs.isHeldBlob(entry.blobs)) &&
             cached >= entry.size),
         pinned: ctx.blobs.isPinnedKey(key),

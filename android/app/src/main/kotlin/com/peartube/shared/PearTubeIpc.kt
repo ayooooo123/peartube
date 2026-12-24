@@ -557,8 +557,6 @@ class IpcByteSource(
     private val bridge: EngineBridge,
     private val entryKey: String,
     private val purpose: String = "play",
-    private val openTimeoutMs: Long = MEDIA_OPEN_TIMEOUT_MS,
-    private val readTimeoutMs: Long = MEDIA_READ_CHUNK_TIMEOUT_MS,
 ) : ByteSourceCallback {
     /**
      * Why the last read failed; [reason] is the engine's own text, blank when it did not answer in time.
@@ -597,7 +595,7 @@ class IpcByteSource(
             if (cancelled.get()) return null
             handle?.let { return it }
             val opened = runBlocking {
-                withTimeout(openTimeoutMs) {
+                withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
                     bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
                 }
             }
@@ -656,7 +654,7 @@ class IpcByteSource(
                 // Drain all currently buffered bytes from the off-heap direct ring (up to len),
                 // or wake on the very first chunk after a seek/startup so ReadAheadSource feeds
                 // the demuxer immediately instead of waiting for a full 512 KiB block.
-                val n = withTimeout(readTimeoutMs) {
+                val n = withTimeout(MEDIA_READ_CHUNK_TIMEOUT_MS) {
                     curStream?.readInto(dest, len) ?: 0
                 }
                 if (cancelled.get()) {

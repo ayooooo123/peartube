@@ -70,6 +70,7 @@ class SongFailureShownTest {
     private lateinit var model: AppModel
     private val transportScope = CoroutineScope(Dispatchers.IO)
     private var bridge: EngineBridge? = null
+    private val opensAtStart = Player.opens.get()
 
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -101,7 +102,11 @@ class SongFailureShownTest {
         }
     }
 
-    /** An engine that refuses each media open with [reason], or opens it when null. No other request gets an answer. */
+    /** Media reads the fake engine leaves unanswered before it sends bytes; a refused open never reaches a read. */
+    @Volatile private var silentReads = Long.MAX_VALUE
+    private val reads = AtomicLong()
+
+    /** An engine that refuses each media open with [reason], or opens it when null. */
     private fun engine(reason: String?) = object : EngineTransport {
         val client = CompletableDeferred<(ByteArray) -> Unit>()
         override val supportsBinaryRpc: Boolean = true
@@ -109,8 +114,18 @@ class SongFailureShownTest {
             val dec = CompactDecoder(data, 4, data.size)
             if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
             val id = dec.uint()
-            if (dec.uint() != PearTubeIpcCommands.MEDIA_OPEN) return
-            val enc = CompactEncoder(128)
+            val command = dec.uint()
+            val enc = CompactEncoder(256)
+            if (command == PearTubeIpcCommands.MEDIA_READ) {
+                if (reads.incrementAndGet() <= silentReads) return
+                enc.uint(BareRpcWire.TYPE_STREAM)
+                enc.uint(id)
+                enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+                enc.buffer(ByteArray(100))
+                client.await()(BareRpcWire.frame(enc.toByteArray()))
+                return
+            }
+            if (command != PearTubeIpcCommands.MEDIA_OPEN) return
             enc.uint(BareRpcWire.TYPE_RESPONSE)
             enc.uint(id)
             enc.bool(reason != null)
@@ -143,12 +158,16 @@ class SongFailureShownTest {
         Player.retries = false
     }
 
+    /** Moves the app's clock by the real time that passed: the wait limit under test reads the app's clock. */
     private fun await(what: String, seconds: Long = 10, done: () -> Boolean) {
-        val end = System.nanoTime() + seconds * 1_000_000_000L
+        var last = System.nanoTime()
+        val end = last + seconds * 1_000_000_000L
         while (!done()) {
-            if (System.nanoTime() > end) fail("timed out: $what")
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
             Thread.sleep(20)
+            val now = System.nanoTime()
+            if (now > end) fail("timed out: $what; error is: ${model.musicState.value.error}")
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofNanos(now - last))
+            last = now
         }
         rule.waitForIdle()
     }
@@ -159,7 +178,7 @@ class SongFailureShownTest {
     }
 
     /** Plays the one song of a library whose engine answers a media open as [engine] does. */
-    private fun playOneSong(refusal: String?) {
+    private fun playOneSong(refusal: String?, cachedBytes: Long = 0L, pinned: Boolean = false) {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
@@ -170,7 +189,8 @@ class SongFailureShownTest {
         }
         val song = Entry(
             key = "A-1", id = "A-1", title = "Artist A · Album A", size = 1_000_000L, sha256 = "sha-A-1",
-            local = false, streamUrl = "", sourceKind = "channel", season = 1, episode = 1,
+            local = false, cachedBytes = cachedBytes, pinned = pinned,
+            streamUrl = "", sourceKind = "channel", season = 1, episode = 1,
             music = MusicMeta(title = "Song A1", artist = "Artist A"),
         )
         model.entries.value = listOf(song)
@@ -204,5 +224,29 @@ class SongFailureShownTest {
         assertFalse(model.musicState.value.buffering)
         assertBarShows("Not on this phone, and no device that has it answered")
         assertPlayOpensItAgain()
+    }
+
+    @Test fun aSongThatIsPartlyHereSaysSo() {
+        playOneSong(refusal = null, cachedBytes = 400_000L)
+        await("the error shows", seconds = 30) { model.musicState.value.error != null }
+        assertBarShows("Only partly on this phone, and no device that has the rest answered")
+    }
+
+    @Test fun aSongThatIsStillDownloadingSaysSo() {
+        playOneSong(refusal = null, cachedBytes = 400_000L, pinned = true)
+        await("the error shows", seconds = 30) { model.musicState.value.error != null }
+        assertBarShows("Still downloading, and no device that has it answered")
+    }
+
+    /** One silent read lasts 20 s; the bytes then arrive, so the 30 s limit must not stop the song. */
+    @Test fun aSongWhoseBytesArriveLateIsNotStopped() {
+        silentReads = 1
+        Player.retries = true
+        playOneSong(refusal = null)
+        await("the bytes arrive", seconds = 30) { reads.get() >= 2 }
+        val end = System.nanoTime() + 15_000_000_000L
+        await("15 s more pass", seconds = 20) { System.nanoTime() > end }
+        assertEquals(null, model.musicState.value.error)
+        assertEquals(1L, Player.opens.get() - opensAtStart)
     }
 }

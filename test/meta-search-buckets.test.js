@@ -19,17 +19,13 @@ const hit = (title, score, year = 2000) => ({
 function fakeSource(key, buckets, delayMs = 0) {
   const coreKey = key.repeat(64).slice(0, 64)
   const later = (v) =>
-    delayMs
-      ? new Promise((resolve) => setTimeout(() => resolve(v), delayMs).unref())
-      : Promise.resolve(v)
+    delayMs ? new Promise((resolve) => setTimeout(() => resolve(v), delayMs)) : Promise.resolve(v)
   const snapBee = {
     core: { length: 1 },
     get: (k) => {
       const [, kind, prefix] = b4a.toString(k).split('/')
       const hits = buckets[`${kind}/${prefix}`]
-      return later(
-        hits ? { value: encodeIndexBucket({ kind, prefix, hits, updatedAt: 1 }) } : null
-      )
+      return later(hits ? { value: encodeIndexBucket({ kind, prefix, hits, updatedAt: 1 }) } : null)
     }
   }
   const snapshot = encodeSearchSnapshot({ coreKey, generation: 1, updatedAt: 1, titleCount: 1 })
@@ -37,7 +33,9 @@ function fakeSource(key, buckets, delayMs = 0) {
     key: key.repeat(64).slice(0, 64),
     bee: {
       update: async () => {},
-      view: { get: async (k) => (b4a.toString(k) === 'meta/searchSnapshot' ? { value: snapshot } : null) }
+      view: {
+        get: async (k) => (b4a.toString(k) === 'meta/searchSnapshot' ? { value: snapshot } : null)
+      }
     },
     snapCache: { coreKey, bee: snapBee }
   }
@@ -75,7 +73,10 @@ const library = {
 }
 
 test('meta search: exact title first even when the "the" bucket is full', async () => {
-  assert.ok(!library['series/the'].includes(office), 'fixture: The Office fell out of the capped "the" bucket')
+  assert.ok(
+    !library['series/the'].includes(office),
+    'fixture: The Office fell out of the capped "the" bucket'
+  )
   const src = fakeSource('a', library)
   for (const q of ['the office', 'The Office', 'office']) {
     const got = await search([src], 'series', q)

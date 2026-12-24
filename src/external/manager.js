@@ -398,6 +398,36 @@ export function createExternalStreaming({
       active = sessions.getActiveToken(tok)
     }
 
+    // A Discover video has no stream token: the home relay saves its page URL itself.
+    const pageUrl = !tok && !req.candidateId && req.target === 'relay' && typeof req.url === 'string'
+      ? req.url.trim()
+      : ''
+    if (pageUrl) {
+      if (!/^https?:\/\//i.test(pageUrl)) throw Object.assign(new Error('Invalid page url'), { status: 400 })
+      if (!cfg.homeRelay.enabled || !cfg.homeRelay.url) {
+        throw Object.assign(new Error('Home relay is not enabled or configured'), { status: 400 })
+      }
+      const mediaId = str(req.id, ID) ? req.id : ''
+      const title = fallbackTitle || pageUrl
+      const base = cfg.homeRelay.url.replace(/\/+$/, '')
+      const body = { title, source: { url: pageUrl, page: true, audio: false }, private: Boolean(req.private) }
+      if (mediaId) body.id = mediaId
+      const res = await httpJson(`${base}/v1/acquire`, {
+        method: 'POST',
+        headers: homeRelayAuth(cfg.homeRelay.apiToken),
+        body,
+        timeoutMs: 15_000,
+        allowPrivate: allowPrivateUrls,
+        allowLan: true
+      })
+      if (res.status < 200 || res.status >= 300) {
+        throw Object.assign(
+          new Error(res.data?.error || `Home relay refused acquire (HTTP ${res.status})`),
+          { status: 502 }
+        )
+      }
+      return { target: 'relay', job: res.data, id: res.data?.id || mediaId, title }
+    }
     if (!active)
       throw Object.assign(new Error('No stream token or candidateId provided'), { status: 400 })
     if (!meta.id && str(active.meta?.id, ID)) meta = active.meta

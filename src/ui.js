@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { rankKit } from './search-rank.js'
 
 const ASSET_VER = (() => {
   try {
@@ -5065,6 +5066,9 @@ function renderAdd () {
 // (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
 // address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
+// library-rank:begin  src/search-rank.js, so the library ranks as global search does
+const { rankedFirst, catalogRanked } = (${rankKit})()
+// library-rank:end
 const LINK_WORDS = /^(https?|peartube|magnet):[^ ]+$/i
 const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
@@ -5094,11 +5098,12 @@ function findIn (words) {
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
-function findGroup (title, n, body) {
+function findGroup (title, { shown, total }, body) {
+  const more = total > shown.length
   return h('section', { class: 'find-group' },
-    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, n > FIND_SHOWN ? FIND_SHOWN + ' of ' + n : String(n))),
+    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, more ? shown.length + ' of ' + total : String(total))),
     body,
-    n > FIND_SHOWN ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
+    more ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
 }
 function findTrack ({ t, e }) {
   return h('button', { class: 'find-track', 'data-find-track': e.key, onclick: () => openDetail(t.key) },
@@ -5118,14 +5123,16 @@ function renderFind (force) {
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  const albums = tiles.filter(t => t.kind === 'album' && has(t.title))
-  const tracks = tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e })))
-  const films = tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title))
-  const clips = tiles.filter(t => t.kind === 'video' && has(t.title))
+  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
+  const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
+  const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
+  const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
+  const films = top(tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title)), t => t.title)
+  const clips = top(tiles.filter(t => t.kind === 'video' && has(t.title)), t => t.title)
   const link = LINK_WORDS.test(words)
-  const shown = [...albums.slice(0, FIND_SHOWN), ...films.slice(0, FIND_SHOWN), ...clips.slice(0, FIND_SHOWN)]
-  const signature = [words, S.offline, S.loaded, needsToken, albums.length, tracks.length, films.length, clips.length,
-    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.slice(0, FIND_SHOWN).map(r => r.e.key)].join('|')
+  const shown = [...albums.shown, ...films.shown, ...clips.shown]
+  const signature = [words, S.offline, S.loaded, needsToken, albums.total, tracks.total, films.total, clips.total,
+    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.shown.map(r => r.e.key)].join('|')
   if (!force && signature === findSignature) return
   findSignature = signature
   const parts = [h('h2', null, 'In your library')]
@@ -5135,11 +5142,11 @@ function renderFind (force) {
       $('addInput').focus()
     }) }, 'Add to library')))
   }
-  if (albums.length) parts.push(findGroup('Albums', albums.length, h('div', { class: 'album-grid' }, albums.slice(0, FIND_SHOWN).map(albumCard))))
-  if (tracks.length) parts.push(findGroup('Tracks', tracks.length, h('div', { class: 'find-tracks' }, tracks.slice(0, FIND_SHOWN).map(findTrack))))
-  if (films.length) parts.push(findGroup('Movies and series', films.length, h('div', { class: 'grid' }, films.slice(0, FIND_SHOWN).map(videoTile))))
-  if (clips.length) parts.push(findGroup('Clips', clips.length, h('div', { class: 'grid wide-grid' }, clips.slice(0, FIND_SHOWN).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
-  if (!link && !albums.length && !tracks.length && !films.length && !clips.length) {
+  if (albums.total) parts.push(findGroup('Albums', albums, h('div', { class: 'album-grid' }, albums.shown.map(albumCard))))
+  if (tracks.total) parts.push(findGroup('Tracks', tracks, h('div', { class: 'find-tracks' }, tracks.shown.map(findTrack))))
+  if (films.total) parts.push(findGroup('Movies and series', films, h('div', { class: 'grid' }, films.shown.map(videoTile))))
+  if (clips.total) parts.push(findGroup('Clips', clips, h('div', { class: 'grid wide-grid' }, clips.shown.map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
+  if (!link && !albums.total && !tracks.total && !films.total && !clips.total) {
     parts.push(h('div', { class: 'empty' }, S.offline ? 'Cannot reach the relay.' : !S.loaded && !needsToken ? 'Loading the library…' : 'Nothing in your library matches “' + words + '”.'))
   }
   box.replaceChildren(...parts)
@@ -11442,7 +11449,7 @@ async function searchExternalCatalog (words) {
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
-    const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
+    const items = catalogRanked(m.items || [], s.items || [], words, 12)
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
       items.unshift(detail)
     }

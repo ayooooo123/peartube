@@ -16,10 +16,26 @@ const hit = (title, score, year = 2000) => ({
 })
 
 // A source whose snapshot holds `buckets` ({ '<kind>/<prefix>': hits }); each read takes `delayMs`.
+// `release()` answers every delayed read at once, so no timer outlives the test.
 function fakeSource(key, buckets, delayMs = 0) {
   const coreKey = key.repeat(64).slice(0, 64)
-  const later = (v) =>
-    delayMs ? new Promise((resolve) => setTimeout(() => resolve(v), delayMs)) : Promise.resolve(v)
+  const pending = new Set()
+  const later = (v) => {
+    if (!delayMs) return Promise.resolve(v)
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        pending.delete(done)
+        resolve(v)
+      }
+      const timer = setTimeout(done, delayMs)
+      pending.add(done)
+    })
+  }
+  const release = () => {
+    delayMs = 0
+    for (const done of pending) done()
+  }
   const snapBee = {
     core: { length: 1 },
     get: (k) => {
@@ -37,7 +53,8 @@ function fakeSource(key, buckets, delayMs = 0) {
         get: async (k) => (b4a.toString(k) === 'meta/searchSnapshot' ? { value: snapshot } : null)
       }
     },
-    snapCache: { coreKey, bee: snapBee }
+    snapCache: { coreKey, bee: snapBee },
+    release
   }
 }
 
@@ -95,8 +112,9 @@ test('meta search: weeds finds Weeds first, with or without its year', async () 
   }
 })
 
-test('meta search: a slow source does not hold back the first results', async () => {
+test('meta search: a slow source does not hold back the first results', async (t) => {
   const slow = fakeSource('b', { 'series/wee': [hit('Weeds Slow Copy', 1)] }, 2000)
+  t.after(slow.release)
   const fast = fakeSource('a', library)
   const t0 = performance.now()
   const got = await search([slow, fast], 'series', 'weeds')

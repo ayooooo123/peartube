@@ -257,12 +257,17 @@ private class TvKeyPressState {
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tvClickable(
     enabled: Boolean = true,
+    // Busy: the control's action runs. The control keeps the focus and drops presses. A disabled clickable cannot hold
+    // the focus, so a focused control that turned disabled would drop it, and the remote's keys would reach no control.
+    busy: Boolean = false,
     onFocused: (() -> Unit)? = null,
     onFocusChange: (Boolean) -> Unit = {},
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ): Modifier = composed {
     val press = remember { TvKeyPressState() }
+    val click = if (busy) ({}) else onClick
+    val longClick = if (busy && onLongClick != null) ({}) else onLongClick
     val base = this
         .onFocusChanged { state ->
             val focused = state.isFocused || state.hasFocus
@@ -272,20 +277,20 @@ fun Modifier.tvClickable(
         .onPreviewKeyEvent { ev ->
             if (!enabled) return@onPreviewKeyEvent false
             val code = ev.nativeKeyEvent.keyCode
-            if (onLongClick != null && code == KeyEvent.KEYCODE_MENU) {
+            if (longClick != null && code == KeyEvent.KEYCODE_MENU) {
                 if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.repeatCount == 0) {
-                    onLongClick()
+                    longClick()
                 }
                 return@onPreviewKeyEvent true
             }
             if (!isTvSelectKeyCode(code)) {
                 return@onPreviewKeyEvent false
             }
-            if (onLongClick == null) {
+            if (longClick == null) {
                 when (ev.type) {
                     KeyEventType.KeyDown -> {
                         if (ev.nativeKeyEvent.repeatCount == 0) {
-                            onClick()
+                            click()
                         }
                         true
                     }
@@ -305,7 +310,7 @@ fun Modifier.tvClickable(
                                 )
                         ) {
                             press.longPressFired = true
-                            onLongClick()
+                            longClick()
                         }
                         true
                     }
@@ -316,9 +321,9 @@ fun Modifier.tvClickable(
                         press.longPressFired = false
                         if (!wasLong) {
                             if (heldMs >= 500L) {
-                                onLongClick()
+                                longClick()
                             } else {
-                                onClick()
+                                click()
                             }
                         }
                         true
@@ -327,14 +332,14 @@ fun Modifier.tvClickable(
                 }
             }
         }
-    if (onLongClick != null) {
+    if (longClick != null) {
         base.combinedClickable(
             enabled = enabled,
-            onClick = onClick,
-            onLongClick = onLongClick,
+            onClick = click,
+            onLongClick = longClick,
         )
     } else {
-        base.clickable(enabled = enabled, onClick = onClick)
+        base.clickable(enabled = enabled, onClick = click)
     }
 }
 
@@ -377,7 +382,8 @@ fun TvFocusButton(
             .background(bg)
             .border(TvStrokeFocus, border, CircleShape)
             .tvClickable(
-                enabled = enabled && !busy,
+                enabled = enabled,
+                busy = busy,
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
                 onClick = onClick,

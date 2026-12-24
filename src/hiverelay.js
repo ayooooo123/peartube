@@ -24,6 +24,9 @@ const BOUND_STEP_BYTES = 8 * 1024 * 1024
 const MAX_SEED_CORES = 64
 const P2P_PAGE_SIZE = 16
 const P2P_PAGE_INTERVAL_MS = 750
+// A relay that denied a core is not offered it again for a day. `queued-for-review` waits on the relay's operator, an
+// accept may follow on its own; an accept mode or a full disk rarely changes sooner. An accept clears the denial.
+const DENY_RETRY_MS = 24 * 60 * 60 * 1000
 // What this side reads of a HiveRelay message; a longer one, or one that does not decode, is dropped. An unseed
 // request's fields allow no more than 137 bytes: two keys, a signature and one varint of at most 9 bytes.
 const MAX_SEED_MESSAGE = 64 * 1024
@@ -373,8 +376,11 @@ export function createHiverelaySeeder({
   const acceptedP2P = new Map() // relayPubkeyHex -> { region, availableStorageBytes, acceptedAt, cores: Set<coreKey> }
   const deniedP2P = new Map() // `${relayPubkeyHex}|${coreKey}` -> { pubkey, core, reasonCode, detail, at }
   const httpPinned = new Map() // `${url}|${coreKey}` -> { boundBytes, length, at }
+  // Relays whose `/seed-core` answered 401 or 403: the key is wrong, so it is not sent again until a forced run. A new
+  // key takes a restart, which builds a new seeder.
+  const httpRefused = new Set()
   const urlPubkeys = new Map() // url -> relayPubkeyHex
-  let currentSeedRequests = []
+  let currentSeedRequests = [] // { coreKey, req }
   let p2pCursor = 0
   let lastP2PPageAt = 0
   let beaconBlobs = null
@@ -398,6 +404,18 @@ export function createHiverelaySeeder({
       if (!epochHandles.has(hex))
         epochHandles.set(hex, node.swarm.join(t, { server: false, client: true }))
     }
+  }
+
+  // Sends the offers this relay has not denied lately; returns how many went out.
+  function sendOffers(remoteHex, sendMsg, offers) {
+    let sent = 0
+    const now = Date.now()
+    for (const { coreKey, req } of offers) {
+      const denial = deniedP2P.get(`${remoteHex}|${coreKey}`)
+      if (denial && now - denial.at < DENY_RETRY_MS) continue
+      if (sendMsg.send(req)) sent++
+    }
+    return sent
   }
 
   function attachConnection(conn) {
@@ -434,13 +452,7 @@ export function createHiverelaySeeder({
         traffic.markBulk(conn)
         if (currentSeedRequests.length && sendMsg) {
           peerRec.lastSentAt = Date.now()
-          for (const req of currentSeedRequests.slice(0, P2P_PAGE_SIZE)) {
-            try {
-              sendMsg.send(req)
-            } catch (err) {
-              void err
-            }
-          }
+          sendOffers(remoteHex, sendMsg, currentSeedRequests.slice(0, P2P_PAGE_SIZE))
         }
         onchange?.()
       },
@@ -655,6 +667,11 @@ export function createHiverelaySeeder({
     for (const target of targets) {
       if (closed) break
       await ensureRelayConnected(target.url)
+      if (force) httpRefused.delete(target.url)
+      if (httpRefused.has(target.url)) {
+        needP2PFallback = true
+        continue
+      }
       let unauthorized = false
       for (const core of cores) {
         const pinKey = `${target.url}|${core.key}`
@@ -676,6 +693,8 @@ export function createHiverelaySeeder({
           httpPinnedCount++
         } else if (res.status === 401 || res.status === 403) {
           unauthorized = true
+          httpRefused.add(target.url)
+          onchange?.()
           break
         } else {
           httpErrors.push({
@@ -727,7 +746,7 @@ export function createHiverelaySeeder({
         entry.session.destroy().catch(() => {})
         entry.session = null
       }
-      const reqs = []
+      const offers = []
       for (const core of page) {
         const drive = await ensureCoreBeacon(core)
         if (!drive.session)
@@ -749,9 +768,9 @@ export function createHiverelaySeeder({
           durability: 0
         }
         req.publisherSignature = signSeedRequest(req, publisherKeyPair)
-        reqs.push(req)
+        offers.push({ coreKey: core.key, req })
       }
-      currentSeedRequests = reqs
+      currentSeedRequests = offers
 
       if (seedChannels.size === 0 && dhtDiscover) {
         const waitEnd = Date.now() + 3000
@@ -760,19 +779,14 @@ export function createHiverelaySeeder({
         }
       }
       lastP2PPageAt = Date.now()
-      for (const peer of seedChannels.values()) {
+      for (const [remoteHex, peer] of seedChannels) {
         if (peer.channel.opened && peer.sendMsg) {
           const peerDelta = Date.now() - (peer.lastSentAt || 0)
           if (peer.lastSentAt > 0 && peerDelta < P2P_PAGE_INTERVAL_MS) {
             await new Promise((resolve) => setTimeout(resolve, P2P_PAGE_INTERVAL_MS - peerDelta))
           }
           peer.lastSentAt = Date.now()
-          for (const req of reqs) {
-            try {
-              peer.sendMsg.send(req)
-              p2pBroadcasts++
-            } catch {}
-          }
+          p2pBroadcasts += sendOffers(remoteHex, peer.sendMsg, offers)
         }
       }
     }
@@ -823,7 +837,8 @@ export function createHiverelaySeeder({
       configuredRelays: targets.map((t) => ({
         url: ((u) => u.protocol + '//' + u.host + u.pathname.replace(/\/+$/, ''))(new URL(t.url)),
         hasApiKey: Boolean(t.apiKey),
-        pubkey: urlPubkeys.get(t.url) || null
+        pubkey: urlPubkeys.get(t.url) || null,
+        refused: httpRefused.has(t.url)
       })),
       ...traffic.info(),
       p2pAcceptedRelays: [...acceptedP2P.entries()].map(([pubkey, { cores: _c, ...v }]) => ({

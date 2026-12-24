@@ -27,6 +27,36 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** Hosts vault prompts on [activity]. VaultKeychain owns every prompt on it and starts one only after the last settled. */
+internal class ActivityVaultPromptHost(
+    private val activity: FragmentActivity,
+    private val handler: Handler,
+    private val authenticate: () -> Unit,
+    private val cancelPrompt: () -> Unit,
+) : VaultPromptHost {
+    override fun canShowPrompt(): Boolean =
+        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !activity.supportFragmentManager.isStateSaved
+
+    override fun isPromptHidden(): Boolean =
+        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.hasWindowFocus()
+
+    override fun show() {
+        // A prompt dismissed while stopped removes its fragment in a pending transaction; flush it so
+        // authenticate() gets a fresh fragment instead of one about to be removed.
+        activity.supportFragmentManager.executePendingTransactions()
+        // An earlier session the library never saw end would make authenticate() return silently.
+        clearOrphanedBiometricSession(activity)
+        authenticate()
+    }
+
+    override fun cancel() = cancelPrompt()
+
+    override fun postDelayed(delayMs: Long, action: () -> Unit) {
+        handler.postDelayed(action, delayMs)
+    }
+}
+
 /**
  * Hardware-backed AndroidKeyStore AES-256-GCM bridge for PearTube's 32-byte Vault Master Key (VMK).
  *
@@ -201,32 +231,12 @@ class VaultKeychain(private val context: Context) {
             observer = null
         }
         lateinit var prompt: BiometricPrompt
-        val handler = Handler(Looper.getMainLooper())
-        val host = object : VaultPromptHost {
-            override fun canShowPrompt(): Boolean =
-                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                    !activity.supportFragmentManager.isStateSaved
-
-            override fun isPromptHidden(): Boolean =
-                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.hasWindowFocus()
-
-            override fun show() {
-                // A prompt dismissed while stopped removes its fragment in a pending transaction; flush it so
-                // authenticate() gets a fresh fragment instead of one about to be removed.
-                activity.supportFragmentManager.executePendingTransactions()
-                // VaultKeychain owns every prompt on this activity and starts one only after the last settled.
-                clearOrphanedBiometricSession(activity)
-                prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
-            }
-
-            override fun cancel() {
-                prompt.cancelAuthentication()
-            }
-
-            override fun postDelayed(delayMs: Long, action: () -> Unit) {
-                handler.postDelayed(action, delayMs)
-            }
-        }
+        val host = ActivityVaultPromptHost(
+            activity = activity,
+            handler = Handler(Looper.getMainLooper()),
+            authenticate = { prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher)) },
+            cancelPrompt = { prompt.cancelAuthentication() },
+        )
         val attempt = VaultPromptAttempt(
             host = host,
             finish = {

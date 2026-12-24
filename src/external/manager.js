@@ -400,13 +400,10 @@ export function createExternalStreaming({
     }
 
     // A Discover video has no stream token: the home relay saves its page URL itself.
+    // The relay refuses a URL that is not http(s).
     const pageUrl =
-      !tok && !req.candidateId && req.target === 'relay' && typeof req.url === 'string'
-        ? req.url.trim()
-        : ''
+      !tok && !req.candidateId && req.target === 'relay' ? String(req.url || '').trim() : ''
     if (pageUrl) {
-      if (!/^https?:\/\//i.test(pageUrl))
-        throw Object.assign(new Error('Invalid page url'), { status: 400 })
       return relayAcquire(cfg, {
         id: str(req.id, ID) ? req.id : undefined,
         title: fallbackTitle || pageUrl,

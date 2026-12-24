@@ -8,7 +8,9 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.Entry
@@ -43,6 +45,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 // An engine that names the HTTP API in its status and answers the library search with `entries`.
@@ -152,6 +155,8 @@ private val WATCH_LIBRARY = listOf(
     "tt9000005" to "The Care Bears Movie",
     "tt9000006" to "The Italian Job",
     "tt9000007" to "The Lord of the Rings: The Return of the King",
+    // A weaker library match for "the waltons": the exact catalog title must still come first.
+    "tt9000008" to "The Waltons Homecoming",
 )
 
 // Made-up catalog answers, as a public catalog would give them for each query.
@@ -171,6 +176,7 @@ private val WATCH_CATALOG: Map<String, List<JSONObject>> = mapOf(
 private val WALTONS_LIBRARY = listOf("tt9100001" to "The Waltons")
 
 private const val CATALOG_SEARCHING = "Searching movies & TV…"
+private const val CATALOG_NO_ANSWER = "Movies and shows search got no answer. Check the connection and retry."
 private const val CATALOG_OFF = "Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."
 
 // The TV search screen with a library and a catalog that answers like the engine's catalog search would. The same
@@ -260,10 +266,11 @@ class TvWatchSearchTest {
     @Test
     fun searchRanksLibraryAndCatalogTitlesByRelevance() {
         val allLibrary = WATCH_LIBRARY.map { it.second }
+        val notWaltons = allLibrary - "The Waltons Homecoming"
         // query to (titles one of which must come first, library titles that must not show)
         val cases = listOf(
-            Triple("the waltons", setOf("The Waltons"), allLibrary),
-            Triple("the waltns", setOf("The Waltons"), allLibrary),
+            Triple("the waltons", setOf("The Waltons"), notWaltons),
+            Triple("the waltns", setOf("The Waltons"), notWaltons),
             Triple("weeds", setOf("Weeds"), allLibrary),
             Triple("the office", setOf("The Office"), allLibrary),
             Triple("the bear", setOf("The Bear"), listOf("Transformers: Dark of the Moon", "The Godfather", "The Matrix")),
@@ -305,6 +312,68 @@ class TvWatchSearchTest {
             search(model, "waltons")
             assertTrue("the library copy shows", shown("The Waltons"))
             assertTrue("metadata being off shows beside the library match", shown(CATALOG_OFF))
+        }
+    }
+
+    @Test
+    fun searchShowsMoviesAtOnceWhileSeriesNeverAnswers() {
+        val never = CountDownLatch(1)
+        val answer = { type: String, _: String ->
+            if (type == "series") never.await(30, TimeUnit.SECONDS)
+            val items = if (type == "series") emptyList() else listOf(catalogItem("tt9100020", "Waltons Mountain", 1990))
+            JSONObject().put("items", JSONArray(items))
+        }
+        try {
+            withSearchScreen(emptyList(), answer) { model, _ ->
+                model.updateSearchQuery("waltons mountain")
+                // Well inside any limit: the movie answer must not wait for the series answer.
+                val started = System.nanoTime()
+                pump { model.catalogSearch.value.movies.isNotEmpty() || System.nanoTime() - started > 4_000_000_000L }
+                rule.waitForIdle()
+                assertTrue("movies must show while series has not answered", shown("Waltons Mountain"))
+            }
+        } finally {
+            never.countDown()
+        }
+    }
+
+    @Test
+    fun searchStopsWaitingForASilentCatalogAndOffersRetry() {
+        val never = CountDownLatch(1)
+        val asked = AtomicInteger()
+        val answer = { _: String, _: String ->
+            asked.incrementAndGet()
+            never.await(30, TimeUnit.SECONDS)
+            JSONObject().put("items", JSONArray())
+        }
+        try {
+            withSearchScreen(WALTONS_LIBRARY, answer) { model, activity ->
+                // Where the model has a limit, shorten it; a model without one keeps searching.
+                TvModel::class.java.declaredFields.firstOrNull { it.name == "catalogSearchLimitMs" }
+                    ?.apply { isAccessible = true }?.setLong(model, 1_500)
+                model.updateSearchQuery("waltons")
+                val started = System.nanoTime()
+                pump {
+                    model.catalogSearch.value.let { it.query == "waltons" && !it.busy } ||
+                        System.nanoTime() - started > 6_000_000_000L
+                }
+                rule.waitForIdle()
+                assertTrue(
+                    "a catalog that never answers must not keep the search running",
+                    model.catalogSearch.value.let { it.query == "waltons" && !it.busy },
+                )
+                assertTrue("the library copy shows", shown("The Waltons"))
+                assertTrue("no endless spinner", !shown(CATALOG_SEARCHING))
+                shot(activity, "catalog-no-answer-with-library-hit")
+                assertTrue("the no-answer message shows", shown(CATALOG_NO_ANSWER))
+                val before = asked.get()
+                rule.onNode(hasText("Retry") and hasClickAction(), useUnmergedTree = false).performClick()
+                val asking = System.nanoTime()
+                pump { asked.get() > before || System.nanoTime() - asking > 3_000_000_000L }
+                assertTrue("Retry asks the catalog again", asked.get() > before)
+            }
+        } finally {
+            never.countDown()
         }
     }
 

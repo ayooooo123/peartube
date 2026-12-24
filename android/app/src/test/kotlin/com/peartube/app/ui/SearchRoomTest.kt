@@ -244,6 +244,8 @@ class SearchRoomTest {
         "tt9000005" to "The Care Bears Movie",
         "tt9000006" to "The Italian Job",
         "tt9000007" to "The Lord of the Rings: The Return of the King",
+        // A weaker library match for "the waltons": the exact catalog title must still come first.
+        "tt9000008" to "The Waltons Homecoming",
     )
 
     private fun watchEntries(films: List<Pair<String, String>>) = films.map { (imdb, title) -> entry("imdb:$imdb", title) }
@@ -295,8 +297,8 @@ class SearchRoomTest {
     @Test fun watchSearchRanksLibraryAndCatalogTitlesByRelevance() {
         // query to (titles one of which must show highest, library titles that must not show)
         val cases = listOf(
-            Triple("the waltons", setOf("The Waltons"), watchLibrary.map { it.second }),
-            Triple("the waltns", setOf("The Waltons"), watchLibrary.map { it.second }),
+            Triple("the waltons", setOf("The Waltons"), watchLibrary.map { it.second } - "The Waltons Homecoming"),
+            Triple("the waltns", setOf("The Waltons"), watchLibrary.map { it.second } - "The Waltons Homecoming"),
             Triple("weeds", setOf("Weeds"), watchLibrary.map { it.second }),
             Triple("the office", setOf("The Office"), watchLibrary.map { it.second }),
             Triple("the bear", setOf("The Bear"), listOf("Transformers: Dark of the Moon", "The Godfather", "The Matrix")),
@@ -388,6 +390,75 @@ class SearchRoomTest {
             }
             val elapsedMs = (System.nanoTime() - started) / 1_000_000
             println("watch-search timing: first catalog title after $elapsedMs ms (catalog latency $latencyMs ms)")
+        }
+    }
+
+    /** Shortens the catalog search limit where the model has one; on a model without a limit, nothing changes. */
+    private fun shortenCatalogLimit(ms: Long) {
+        model.javaClass.declaredFields.firstOrNull { it.name == "catalogSearchLimitMs" }
+            ?.apply { isAccessible = true }?.setLong(model, ms)
+    }
+
+    @Test fun watchSearchShowsMoviesAtOnceWhileSeriesNeverAnswers() {
+        val never = CountDownLatch(1)
+        val answer = { type: String, _: String ->
+            if (type == "series") never.await(30, TimeUnit.SECONDS)
+            val items = if (type == "series") emptyList() else listOf(catalogItem("tt9100020", "Waltons Mountain", 1990))
+            JSONObject().put("items", JSONArray(items))
+        }
+        try {
+            withCatalogApi(emptyList(), answer) {
+                rule.waitForIdle()
+                model.query.value = "waltons mountain"
+                // Well inside any limit: the movie answer must not wait for the series answer.
+                val moviesShown = runCatching {
+                    rule.waitUntil(4_000) {
+                        rule.waitForIdle()
+                        model.catalogSearch.value.movies.isNotEmpty()
+                    }
+                }.isSuccess
+                assertTrue("movies must show while series has not answered", moviesShown)
+                rule.waitForIdle()
+                rule.onAllNodes(hasText("Waltons Mountain"), useUnmergedTree = true).onFirst().assertExists()
+            }
+        } finally {
+            never.countDown()
+        }
+    }
+
+    @Test fun watchSearchStopsWaitingForASilentCatalogAndOffersRetry() {
+        val never = CountDownLatch(1)
+        val asked = java.util.concurrent.atomic.AtomicInteger()
+        val answer = { _: String, _: String ->
+            asked.incrementAndGet()
+            never.await(30, TimeUnit.SECONDS)
+            JSONObject().put("items", JSONArray())
+        }
+        try {
+            withCatalogApi(watchEntries(waltonsLibrary), answer) {
+                shortenCatalogLimit(1_500)
+                rule.waitForIdle()
+                model.query.value = "waltons"
+                val gaveUp = runCatching {
+                    rule.waitUntil(6_000) {
+                        rule.waitForIdle()
+                        model.catalogSearch.value.let { it.query == "waltons" && !it.busy }
+                    }
+                }.isSuccess
+                assertTrue("a catalog that never answers must not keep the search running", gaveUp)
+                rule.waitForIdle()
+                rule.onAllNodes(hasText("The Waltons"), useUnmergedTree = true).onFirst().assertExists()
+                rule.onNode(hasText("Searching movies & TV…")).assertDoesNotExist()
+                shot("catalog-no-answer-with-library-hit")
+                rule.onNode(hasText("Movies and shows search got no answer. Check the connection and retry."))
+                    .assertIsDisplayed()
+                val before = asked.get()
+                rule.onNode(hasText("Retry") and hasClickAction()).performClick()
+                val retried = runCatching { rule.waitUntil(3_000) { asked.get() > before } }.isSuccess
+                assertTrue("Retry asks the catalog again", retried)
+            }
+        } finally {
+            never.countDown()
         }
     }
 

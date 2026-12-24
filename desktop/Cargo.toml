@@ -50,8 +50,8 @@ bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "ee980b
 compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "53981da46a8772926738f22b4c2b4ba32892c4d9", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "53981da46a8772926738f22b4c2b4ba32892c4d9" }
 oxideav-core = "*"
 
 [dev-dependencies]
@@ -184,7 +184,7 @@ oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aa
 oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
-oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }
+oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "d3142bfcde858706cdd95cbc8f67c389685903b3" }
 oxideav-avi = { git = "https://github.com/ayooooo123/oxideav-avi", rev = "9037cab908b256f8d9015c718f4fdbca3451fee3" }
 oxideav-basic = { git = "https://github.com/ayooooo123/oxideav-basic", rev = "7d583cae7b851487863551a397026ad4a0005d00" }
 oxideav-cinepak = { git = "https://github.com/ayooooo123/oxideav-cinepak", rev = "976fac21a94261f8e726cf71fbe223f5dc007c0c" }

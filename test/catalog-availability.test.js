@@ -25,7 +25,12 @@ export function makeAvailabilityCtx(specs) {
   const cachedByHex = new Map()
   for (const s of specs) {
     const hex = s.entry.blobs
-    if (s.owned) ownedBlobs.set(hex, {})
+    const { blockOffset, blockLength, byteOffset, byteLength } = s.entry.blob
+    if (s.owned)
+      ownedBlobs.set(hex, {
+        length: blockOffset + blockLength,
+        byteLength: byteOffset + byteLength
+      })
     if (!s.owned && s.cached > 0) cachedBlobs.set(hex, { blocks: 1, length: 1 })
     health.set(hex, {
       open: s.open,

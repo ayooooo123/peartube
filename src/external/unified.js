@@ -249,6 +249,9 @@ function withDeadline(promise, ms) {
   ]).finally(() => clearTimeout(timer))
 }
 
+// How long past its own HTTP timeout an indexer may take before the search stops waiting for it.
+const INDEXER_GRACE_MS = 250
+
 function hashKey(c) {
   return (extractInfoHash(c.infoHash) || extractInfoHash(c.magnet) || '').toLowerCase()
 }
@@ -256,7 +259,8 @@ function hashKey(c) {
 // Starts every source at once (PearTube, P2P magnet index, each indexer on its own deadline) and
 // a debrid cache check for each source's hashes as soon as that source answers. `snapshot()` ranks
 // what has arrived; `waitFor(version, ms)` resolves on the next change; `done` once every source
-// and cache check has settled. No source waits for another.
+// and cache check has settled, at most max(peerMs, indexerMs + 250) after the start: a cache check
+// gets only the time left in that budget. No source waits for another.
 export function startUnifiedSearch({
   rawReq = {},
   includePearTube = true,
@@ -267,6 +271,7 @@ export function startUnifiedSearch({
   timeouts = SEARCH_TIMEOUTS
 }) {
   const { peerMs, indexerMs, cacheMs } = { ...SEARCH_TIMEOUTS, ...timeouts }
+  const endsAt = Date.now() + Math.max(peerMs, indexerMs + INDEXER_GRACE_MS)
   const { req, explicitType, queryText } = normalizeSearchRequest(rawReq)
   const parsed = parseCanonicalId(req)
   const priv = Boolean(node?.privateRouting)
@@ -333,10 +338,15 @@ export function startUnifiedSearch({
       checked.add(h)
       fresh.push({ ...r, infoHash: h })
     }
-    if (!fresh.length) return
+    const ms = Math.min(cacheMs, endsAt - Date.now())
+    if (!fresh.length || ms <= 0) return
     track(
       'Debrid cache',
-      checkDebridCache(cfg.debrid, fresh, { timeoutMs: cacheMs, allowPrivate: allowPrivateUrls }),
+      withTimeout(
+        checkDebridCache(cfg.debrid, fresh, { timeoutMs: ms, allowPrivate: allowPrivateUrls }),
+        ms,
+        []
+      ),
       (out) => {
         for (const c of out) {
           if (c.cached && c.cachedProviders) cachedBy.set(c.infoHash, c.cachedProviders)
@@ -383,7 +393,7 @@ export function startUnifiedSearch({
     for (const ix of activeIndexers(cfg.indexers)) {
       track(
         ix.name,
-        withDeadline(searchIndexer(ix, ixReq, opts, match), indexerMs + 250),
+        withDeadline(searchIndexer(ix, ixReq, opts, match), indexerMs + INDEXER_GRACE_MS),
         (rows) => {
           extRows.push(...rows)
           checkCache(rows)

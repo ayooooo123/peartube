@@ -4,12 +4,13 @@ import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createKeptCopies } from '../src/node/kept-copies.js'
 
+const { createKeptCopies } = await import('../src/node/kept-copies.js').catch(() => ({}))
 const A = 'a'.repeat(64)
 const B = 'b'.repeat(64)
 
 function folder(t) {
+  assert.ok(createKeptCopies, 'the engine has a crash-safe list of saved copies')
   const dir = mkdtempSync(join(tmpdir(), 'peartube-kept-list-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return { dir, file: join(dir, 'kept-copies.json'), backup: join(dir, 'kept-copies.json.bak') }

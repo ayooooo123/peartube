@@ -44,7 +44,7 @@ use crate::api::{
     DiscoverChannelResult, DiscoverCreator, DiscoverFeed, DiscoverFollowRequest, DiscoverItem,
     DiscoverWatchResult, MusicDiscoverResult,
     PluginInfo, RumbleCandidate, SoulseekCandidate, SoulseekShelf,
-    SoundcloudCandidate, SourceSearchResult, SuggestedSong, VideoChapter, VisitedShelf, YoutubeCandidate,
+    SearchSlot, SoundcloudCandidate, SourceSearchResult, SuggestedSong, VideoChapter, VisitedShelf, YoutubeCandidate,
     album_cover_key, detect_direct_video_url, extract_shared_url,
     fetch_art_bytes,
     fetch_music_discover_with_policy, imdb_backdrop_url, imdb_logo_url, imdb_poster_url, is_allowed_image_url,
@@ -275,6 +275,10 @@ pub struct SourceSearchState {
     pub result: Option<SourceSearchResult>,
     pub error: Option<SharedString>,
     pub plugins: Vec<PluginInfo>,
+    /// Source ids still searching; rows of the others already show.
+    pub pending: Vec<String>,
+    /// The search running now; a new search stops it.
+    pub slot: SearchSlot,
 }
 
 impl Default for SourceSearchState {
@@ -287,6 +291,8 @@ impl Default for SourceSearchState {
             result: None,
             error: None,
             plugins: Vec::new(),
+            pending: Vec::new(),
+            slot: SearchSlot::default(),
         }
     }
 }
@@ -3855,26 +3861,45 @@ impl PearTube {
         self.source_search.query = query.clone();
         self.source_search.busy = true;
         self.source_search.error = None;
+        self.source_search.pending = sources.clone();
+        let (seq, stop) = self.source_search.slot.begin();
         cx.notify();
 
         let req_query = query.clone();
+        let (progress_tx, mut progress_rx) = futures_channel::mpsc::unbounded::<(SourceSearchResult, Vec<String>)>();
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || {
+            let search = run_blocking(move || {
                 let plugins = if need_plugins {
                     client.list_plugins().ok()
                 } else {
                     None
                 };
-                let search = client.search_sources(&req_query, &sources);
+                let search = client.search_sources(&req_query, &sources, stop, |rows, pending| {
+                    let _ = progress_tx.unbounded_send((rows, pending));
+                });
                 (plugins, search)
-            })
-            .await;
+            });
+            // Each source's rows show as it answers; the channel closes when the search returns.
+            let shown = async {
+                while let Some((rows, pending)) = progress_rx.next().await {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.source_search.slot.is_current(seq) {
+                            return;
+                        }
+                        this.source_search.result = Some(rows);
+                        this.source_search.pending = pending;
+                        cx.notify();
+                    });
+                }
+            };
+            let (res, ()) = futures_util::future::join(search, shown).await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.source_search.query != query {
+                if !this.source_search.slot.is_current(seq) {
                     return;
                 }
                 this.source_search.busy = false;
+                this.source_search.pending.clear();
                 match res {
                     Ok((plugins, Ok(result))) => {
                         if let Some(p) = plugins {

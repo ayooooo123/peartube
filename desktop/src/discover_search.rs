@@ -4221,6 +4221,14 @@ impl PearTube {
             Some(err.to_string())
         } else if still_busy && !any_hits {
             Some("Asking your sources…".into())
+        } else if asked && s.busy && !s.pending.is_empty() {
+            let names: Vec<&str> = ALL_SOURCES
+                .iter()
+                .filter(|(id, _)| s.pending.iter().any(|p| p == id))
+                .map(|(_, label)| *label)
+                .collect();
+            let count = if s.pending.len() == 1 { "1 source".to_string() } else { format!("{} sources", s.pending.len()) };
+            Some(format!("Still searching {count}: {}…", names.join(", ")))
         } else if !still_busy && !any_hits && source_errors.is_empty() {
             Some("No matches found on the selected sources.".into())
         } else {

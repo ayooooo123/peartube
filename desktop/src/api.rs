@@ -490,12 +490,35 @@ impl ApiClient {
         serde_json::from_value(arr).map_err(|e| format!("Parse plugins list: {e}"))
     }
 
-    pub fn search_sources(&self, query: &str, sources: &[String]) -> Result<SourceSearchResult, String> {
+    /// Searches `sources` for `query`. Over the worker's HRPC `on_progress` gets the rows so far and the sources still
+    /// searching each time one source answers, so the fast ones show while a slow one (Soulseek: 15-25 s) searches;
+    /// the result is the `done` summary. Over HTTP only the summary comes back. `stop` (see [`SearchSlot`]) ends the
+    /// HRPC stream early, so a replaced search does not keep its thread until its slowest source answers.
+    pub fn search_sources<P>(
+        &self,
+        query: &str,
+        sources: &[String],
+        stop: oneshot::Receiver<()>,
+        on_progress: P,
+    ) -> Result<SourceSearchResult, String>
+    where
+        P: FnMut(SourceSearchResult, Vec<String>),
+    {
         let payload = json!({
             "query": query,
             "sources": sources,
             "stream": false,
         });
+        if self.use_ipc
+            && let Ok(w) = crate::worker::worker()
+        {
+            return stream_source_search(
+                query,
+                sources,
+                |on_frame| w.control_stream_blocking("search.sources", payload, stop, on_frame),
+                on_progress,
+            );
+        }
         let val = self.post("/v1/search/sources", &payload, LONG_TIMEOUT)?;
         SourceSearchResult::from_value(val)
     }
@@ -1045,22 +1068,6 @@ fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Opti
 
 fn try_dispatch_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<Result<Value, String>> {
     let w = crate::worker::worker().ok()?;
-    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
-    if method == "POST" && path == "/v1/search/sources" {
-        let params = body.cloned().unwrap_or_else(|| json!({}));
-        let mut done_summary: Option<Value> = None;
-        let res = w.control_stream_blocking("search.sources", params, |frame| {
-            if frame.get("event").and_then(Value::as_str) == Some("done")
-                && let Some(data) = frame.get("data")
-            {
-                done_summary = Some(data.clone());
-            }
-        });
-        return Some(match res {
-            Ok(()) => done_summary.ok_or_else(|| "Source search ended without summary".to_owned()),
-            Err(e) => Err(e),
-        });
-    }
     let (rpc_method, params) = map_route_to_hrpc(method, raw_path, body)?;
     Some(w.control_call_blocking(rpc_method, params))
 }
@@ -2103,6 +2110,138 @@ impl SourceSearchResult {
         }
 
         Ok(out)
+    }
+}
+
+/// Folds the frames of one `search.sources` stream (src/peer-commands.js) into the list shown: a `source` frame per
+/// source as it answers, fastest first, then `done` with every row. Rows keep the summary's order (the sources in the
+/// order asked, each source's rows in its own ranking), so the list grows in place and the last source leaves it equal
+/// to `done`. `done` replaces the merged rows, so no row shows twice. Each source answers or fails under the engine's
+/// own deadline (src/mirror.js searchSources), so a slow source holds back only its own rows.
+pub struct SourceSearchStream {
+    query: String,
+    asked: Vec<String>,
+    parts: HashMap<String, Value>,
+    done: Option<SourceSearchResult>,
+}
+
+impl SourceSearchStream {
+    pub fn new(query: &str, sources: &[String]) -> Self {
+        let mut asked: Vec<String> = Vec::with_capacity(sources.len());
+        for s in sources {
+            if !asked.contains(s) {
+                asked.push(s.clone());
+            }
+        }
+        SourceSearchStream {
+            query: query.to_owned(),
+            asked,
+            parts: HashMap::new(),
+            done: None,
+        }
+    }
+
+    /// The sources asked that have not answered yet.
+    pub fn pending(&self) -> Vec<String> {
+        if self.done.is_some() {
+            return Vec::new();
+        }
+        self.asked.iter().filter(|s| !self.parts.contains_key(*s)).cloned().collect()
+    }
+
+    /// The rows so far after `frame`, or `None` when the frame changes nothing.
+    pub fn apply(&mut self, frame: &Value) -> Option<SourceSearchResult> {
+        let data = frame.get("data")?;
+        match frame.get("event").and_then(Value::as_str)? {
+            "source" => {
+                let source = data.get("source").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+                self.parts.insert(source.to_owned(), data.clone());
+                SourceSearchResult::from_value(self.merged()).ok()
+            }
+            "done" => {
+                let result = SourceSearchResult::from_value(data.clone()).ok()?;
+                self.done = Some(result.clone());
+                Some(result)
+            }
+            _ => None,
+        }
+    }
+
+    fn merged(&self) -> Value {
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        let mut truncated = serde_json::Map::new();
+        let extra = self.parts.keys().filter(|k| !self.asked.contains(k));
+        for source in self.asked.iter().chain(extra) {
+            let Some(part) = self.parts.get(source) else {
+                continue;
+            };
+            if let Some(rows) = part.get("results").and_then(Value::as_array) {
+                results.extend(rows.iter().cloned());
+            }
+            if let Some(err) = part.get("error").filter(|e| e.is_object()) {
+                errors.push(err.clone());
+            }
+            if let Some(t) = part.get("truncated").and_then(Value::as_bool) {
+                truncated.insert(source.clone(), Value::Bool(t));
+            }
+        }
+        json!({
+            "query": self.query,
+            "sources": self.asked,
+            "results": results,
+            "errors": errors,
+            "truncated": truncated,
+        })
+    }
+}
+
+/// Runs one streamed source search: `read_frames` hands each `search.sources` frame to the callback it gets, and stops
+/// reading once that returns false. `on_progress` gets the rows so far and the sources still searching each time a
+/// frame changes them; the result is the `done` summary. Reading stops at `done`, so no later frame reaches the list.
+pub fn stream_source_search<R, P>(
+    query: &str,
+    sources: &[String],
+    read_frames: R,
+    mut on_progress: P,
+) -> Result<SourceSearchResult, String>
+where
+    R: FnOnce(&mut dyn FnMut(Value) -> bool) -> Result<(), String>,
+    P: FnMut(SourceSearchResult, Vec<String>),
+{
+    let mut run = SourceSearchStream::new(query, sources);
+    read_frames(&mut |frame: Value| {
+        if run.done.is_some() {
+            return false;
+        }
+        if let Some(rows) = run.apply(&frame) {
+            on_progress(rows, run.pending());
+        }
+        run.done.is_none()
+    })?;
+    run.done.ok_or_else(|| "Source search ended without summary".to_owned())
+}
+
+/// One source search at a time: [`SearchSlot::begin`] stops the search before it (its stop receiver fires) and
+/// numbers the new one, so the caller writes only the current search's answer.
+#[derive(Debug, Default)]
+pub struct SearchSlot {
+    stop: Option<oneshot::Sender<()>>,
+    seq: u64,
+}
+
+impl SearchSlot {
+    /// Stops the previous search; returns the new search's number and the signal that stops it.
+    pub fn begin(&mut self) -> (u64, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        // Dropping the previous sender fires its receiver.
+        self.stop = Some(tx);
+        self.seq += 1;
+        (self.seq, rx)
+    }
+
+    pub fn is_current(&self, seq: u64) -> bool {
+        self.seq == seq
     }
 }
 
@@ -5867,6 +6006,163 @@ impl PreviewPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// YouTube answers in 50 ms, Soulseek holds its answer for 20 s (released once the first rows were checked): the
+    /// YouTube rows must reach the caller within a second, and the list at the end must be the `done` summary's.
+    #[test]
+    fn source_search_shows_the_first_source_within_a_second_and_ends_equal_to_done() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let yt = json!([
+            { "source": "youtube", "videoId": "weeds000001", "title": "Weeds" },
+            { "source": "youtube", "videoId": "weeds000002", "title": "Weeds S01E01" },
+        ]);
+        let slsk = json!([
+            { "source": "soulseek", "username": "peer1", "filename": "Music\\Weeds OST (2005)\\01 - Little Boxes.flac", "size": 1000 },
+        ]);
+        let done = json!({
+            "query": "weeds",
+            "sources": ["soulseek", "youtube"],
+            "results": [slsk[0].clone(), yt[0].clone(), yt[1].clone()],
+            "bySource": { "soulseek": 1, "youtube": 2 },
+            "truncated": { "soulseek": false, "youtube": false },
+            "errors": [],
+        });
+        let expected = SourceSearchResult::from_value(done.clone()).unwrap();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (shown_tx, shown_rx) = mpsc::channel::<(SourceSearchResult, Vec<String>)>();
+        let sources = vec!["soulseek".to_string(), "youtube".to_string()];
+        let start = Instant::now();
+        let search = std::thread::spawn(move || {
+            stream_source_search(
+                "weeds",
+                &sources,
+                move |on_frame: &mut dyn FnMut(Value) -> bool| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    on_frame(json!({ "event": "source", "data": { "source": "youtube", "results": yt, "truncated": false } }));
+                    let _ = gate_rx.recv_timeout(Duration::from_secs(20));
+                    on_frame(json!({ "event": "source", "data": { "source": "soulseek", "results": slsk, "truncated": false } }));
+                    on_frame(json!({ "event": "done", "data": done }));
+                    Ok(())
+                },
+                move |rows, pending| {
+                    let _ = shown_tx.send((rows, pending));
+                },
+            )
+        });
+
+        let (first, pending) = shown_rx.recv_timeout(Duration::from_secs(1)).expect("rows within a second");
+        let first_ms = start.elapsed().as_millis();
+        println!("source search: first rows in {first_ms} ms");
+        assert!(first_ms < 1000, "first rows took {first_ms} ms");
+        let titles: Vec<&str> = first.youtube.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Weeds", "Weeds S01E01"]);
+        assert!(first.soulseek.is_empty(), "Soulseek has not answered yet");
+        assert_eq!(pending, ["soulseek"]);
+
+        gate_tx.send(()).unwrap();
+        let result = search.join().unwrap().unwrap();
+        assert_eq!(result, expected, "the result is the done summary");
+        let (merged, pending) = shown_rx.recv().unwrap();
+        assert_eq!(merged, expected, "the rows merged from every source are the summary's");
+        assert!(pending.is_empty());
+        let (last, _) = shown_rx.recv().unwrap();
+        assert_eq!(last, expected, "done adds no row twice");
+    }
+
+    /// A source the engine gave up on (its per-source deadline) stops the wait with its error; a stream cut before
+    /// `done` is an error, not a result.
+    #[test]
+    fn source_search_past_deadline_and_cut_stream() {
+        let mut run = SourceSearchStream::new("weeds", &["soulseek".to_string(), "youtube".to_string()]);
+        let yt = json!({ "event": "source", "data": { "source": "youtube", "results": [{ "source": "youtube", "videoId": "weeds000001", "title": "Weeds" }] } });
+        assert_eq!(run.apply(&yt).unwrap().youtube.len(), 1);
+        assert_eq!(run.pending(), ["soulseek"]);
+        let late = json!({ "event": "source", "data": { "source": "soulseek", "results": [], "error": { "source": "soulseek", "status": 504, "message": "No answer in 30 s" } } });
+        let rows = run.apply(&late).unwrap();
+        assert!(run.pending().is_empty());
+        assert_eq!(rows.errors.get("soulseek").map(String::as_str), Some("No answer in 30 s"));
+        assert_eq!(rows.youtube.len(), 1);
+
+        let cut = stream_source_search(
+            "weeds",
+            &["youtube".to_string()],
+            |on_frame: &mut dyn FnMut(Value) -> bool| {
+                on_frame(yt.clone());
+                Ok(())
+            },
+            |_, _| {},
+        );
+        assert_eq!(cut, Err("Source search ended without summary".to_owned()));
+    }
+
+    /// A `source` frame that arrives after `done` never reaches the list: the last rows shown are the summary.
+    #[test]
+    fn a_source_frame_after_done_does_not_reach_the_list() {
+        let yt = json!({ "event": "source", "data": { "source": "youtube", "results": [{ "source": "youtube", "videoId": "weeds000001", "title": "Weeds" }] } });
+        let done = json!({ "event": "done", "data": {
+            "query": "weeds",
+            "sources": ["soulseek", "youtube"],
+            "results": [{ "source": "youtube", "videoId": "weeds000001", "title": "Weeds" }],
+            "errors": [],
+        } });
+        let late = json!({ "event": "source", "data": { "source": "soulseek", "results": [
+            { "source": "soulseek", "username": "peer1", "filename": "Weeds\\01 - Little Boxes.flac", "size": 1000 },
+        ] } });
+        let mut shown: Vec<SourceSearchResult> = Vec::new();
+        let result = stream_source_search(
+            "weeds",
+            &["soulseek".to_string(), "youtube".to_string()],
+            |on_frame| {
+                let _ = on_frame(yt.clone());
+                let _ = on_frame(done.clone());
+                let _ = on_frame(late.clone());
+                Ok(())
+            },
+            |rows, _| shown.push(rows),
+        )
+        .unwrap();
+        assert_eq!(shown.last(), Some(&result), "the last rows shown are the done summary");
+        assert!(shown.iter().all(|r| r.soulseek.is_empty()), "a frame after done never shows");
+    }
+
+    /// Starting a second search stops the first one's stream at once: the stream is closed (which tells the engine to
+    /// stop) and no later frame reaches the first search.
+    #[test]
+    fn a_second_search_stops_the_first_stream() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut slot = SearchSlot::default();
+        let (first, stop) = slot.begin();
+        let (frames_tx, frames_rx) = futures_channel::mpsc::unbounded::<Result<Vec<u8>, String>>();
+        let frame = |source: &str| -> Result<Vec<u8>, String> {
+            Ok(serde_json::to_vec(&json!({ "event": "source", "data": { "source": source, "results": [] } })).unwrap())
+        };
+        frames_tx.unbounded_send(frame("youtube")).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<Value>();
+        let (end_tx, end_rx) = mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let res = rt.block_on(crate::worker::pump_frames(frames_rx, stop, &mut |v| {
+                let _ = seen_tx.send(v);
+                true
+            }));
+            let _ = end_tx.send(res);
+        });
+        seen_rx.recv_timeout(Duration::from_secs(1)).expect("the first frame is read");
+
+        let (second, _stop_second) = slot.begin();
+        let res = end_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first stream stops when the second search begins");
+        assert_eq!(res, Err(crate::worker::SEARCH_STOPPED.to_owned()));
+        assert!(frames_tx.is_closed(), "the first stream is closed");
+        assert!(frames_tx.unbounded_send(frame("soulseek")).is_err());
+        assert!(seen_rx.try_recv().is_err(), "no frame after the stop");
+        assert!(!slot.is_current(first) && slot.is_current(second));
+    }
+
 
     #[test]
     fn extract_shared_url_handles_all_supported_forms() {

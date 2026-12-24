@@ -276,6 +276,8 @@ final class AppModel: ObservableObject {
     @Published var sourceSearchQuery = ""
     @Published var sourceSearchResponse: SourceSearchResponse?
     @Published var sourceSearchBusy = false
+    /// Sources still searching; rows of the others already show.
+    @Published var sourceSearchPending: Set<MediaSourceKind> = []
     @Published var sourceSearchError: String?
     @Published var saveStates: [String: InlineSaveState] = [:]
     @Published var visitedShelves: [VisitedShelf] = []
@@ -2293,8 +2295,14 @@ final class AppModel: ObservableObject {
             return
         }
         sourceSearchBusy = true
+        sourceSearchPending = Set(selected)
         sourceSearchResponse = SourceSearchResponse(query: q, sources: selected.map(\.rawValue))
-        defer { if sourceSearchQuery == q { sourceSearchBusy = false } }
+        defer {
+            if sourceSearchQuery == q {
+                sourceSearchBusy = false
+                sourceSearchPending = []
+            }
+        }
         do {
             let api = try await ensureLoopback()
             await withTaskGroup(of: (MediaSourceKind, SourceSearchResponse?, String?).self) { group in
@@ -2308,21 +2316,12 @@ final class AppModel: ObservableObject {
                         }
                     }
                 }
+                // One search per source, so each source's rows show as it answers, fastest first.
                 for await (source, part, errMessage) in group {
                     guard sourceSearchQuery == q else { continue }
-                    var merged = sourceSearchResponse ?? SourceSearchResponse(query: q, sources: selected.map(\.rawValue))
-                    if let part {
-                        let items = part.results(for: source)
-                        if !items.isEmpty {
-                            merged.grouped[source.rawValue] = items
-                        }
-                        if let srcErr = part.errors[source.rawValue], !srcErr.isEmpty {
-                            merged.errors[source.rawValue] = srcErr
-                        }
-                    } else if let errMessage, !errMessage.isEmpty {
-                        merged.errors[source.rawValue] = errMessage
-                    }
-                    sourceSearchResponse = merged
+                    let base = sourceSearchResponse ?? SourceSearchResponse(query: q, sources: selected.map(\.rawValue))
+                    sourceSearchResponse = base.merging(part, from: source, error: errMessage)
+                    sourceSearchPending.remove(source)
                 }
             }
         } catch {

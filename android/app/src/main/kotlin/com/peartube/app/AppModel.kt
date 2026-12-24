@@ -942,7 +942,18 @@ data class SourceSearchState(
     val result: SourceSearchResult = SourceSearchResult(),
     val busy: Boolean = false,
     val error: String? = null,
+    /** Source ids still searching; rows of the others already show. */
+    val pending: Set<String> = emptySet(),
 )
+
+/** The status line while sources search: how many are still out and which, once some answered. */
+fun SourceSearchState.searchingLabel(): String {
+    val left = requestedSources.filter { it.id in pending }
+    if (left.isEmpty()) return "Searching sources…"
+    val count = if (left.size == 1) "1 source" else "${left.size} sources"
+    val names = left.joinToString(", ") { it.label }
+    return if (left.size == requestedSources.size) "Searching $count: $names…" else "Still searching $count: $names…"
+}
 
 data class ShelfBrowserState(
     val peer: String = "",
@@ -8405,6 +8416,7 @@ class AppModel(private val app: Application) {
         }
         recordRecentSearch(q)
         searchExternalVideoSources(q)
+        sourceSearchJob?.cancel()
         if (sources.isEmpty()) {
             sourceSearch.value = SourceSearchState(
                 query = q,
@@ -8413,24 +8425,34 @@ class AppModel(private val app: Application) {
             )
             return
         }
-        sourceSearchJob?.cancel()
         val prev = sourceSearch.value
+        val ids = sources.map { it.id }
         sourceSearch.value = SourceSearchState(
             query = q,
             requestedSources = sources,
             result = if (prev.query == q) prev.result else SourceSearchResult(),
             busy = true,
             error = null,
+            pending = ids.toSet(),
         )
         sourceSearchJob = scope.launch {
-            val res = loopbackApi.searchSources(q, sources.map { it.id })
-            if (sourceSearch.value.query != q) return@launch
+            val res = loopbackApi.searchSources(q, ids) { rows, pending ->
+                // Each source's rows show as it answers. On the main thread, where a new search cancels this one, so
+                // a replaced search writes nothing: withContext throws once the job is cancelled.
+                withContext(Dispatchers.Main) {
+                    sourceSearch.value = sourceSearch.value.copy(result = rows, pending = pending)
+                }
+            }
             sourceSearch.value = res.fold(
                 onSuccess = { parsed ->
-                    sourceSearch.value.copy(result = parsed, busy = false, error = null)
+                    sourceSearch.value.copy(result = parsed, busy = false, error = null, pending = emptySet())
                 },
                 onFailure = { err ->
-                    sourceSearch.value.copy(busy = false, error = err.message ?: "Source search failed.")
+                    sourceSearch.value.copy(
+                        busy = false,
+                        error = err.message ?: "Source search failed.",
+                        pending = emptySet(),
+                    )
                 },
             )
         }

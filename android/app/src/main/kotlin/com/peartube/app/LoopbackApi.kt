@@ -1962,17 +1962,53 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(PluginInfo::from) }
     }
 
-    suspend fun searchSources(query: String, sources: List<String>): Result<SourceSearchResult> {
+    /**
+     * Searches [sources] for [query]. Over the engine's HRPC bridge [onProgress] gets the rows so far and the sources
+     * still searching each time one source answers, so the fast ones show while a slow one (Soulseek: 15-25 s)
+     * searches; the result is the `done` summary. Over HTTP only the summary comes back.
+     */
+    suspend fun searchSources(
+        query: String,
+        sources: List<String>,
+        onProgress: suspend (rows: SourceSearchResult, pending: Set<String>) -> Unit = { _, _ -> },
+    ): Result<SourceSearchResult> {
         val payload = JSONObject()
             .put("query", query)
             .put("sources", JSONArray(sources))
             .put("stream", false)
-        return requestJson(
-            method = "POST",
-            path = "/v1/search/sources",
-            body = payload,
-            readTimeoutMs = 45_000,
-        ).mapCatching { SourceSearchResult.from(it) }
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+            ?: return requestJson(
+                method = "POST",
+                path = "/v1/search/sources",
+                body = payload,
+                readTimeoutMs = 45_000,
+            ).mapCatching { SourceSearchResult.from(it) }
+        return withContext(Dispatchers.IO) {
+            val stream = try {
+                bridge.controlStream("search.sources", payload)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@withContext Result.failure(LoopbackApiException(e.message ?: "Source search failed."))
+            }
+            val run = SourceSearchStream(query, sources)
+            try {
+                while (true) {
+                    val chunk = stream.next() ?: break
+                    val frame = runCatching { JSONObject(String(chunk, Charsets.UTF_8)) }.getOrNull() ?: continue
+                    val rows = run.apply(frame) ?: continue
+                    onProgress(rows, run.pending)
+                    run.done?.let { return@withContext Result.success(it) }
+                }
+                Result.failure(LoopbackApiException("Source search ended without summary."))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(LoopbackApiException(e.message ?: "Source search failed."))
+            } finally {
+                stream.cancel()
+            }
+        }
     }
 
     suspend fun searchSoulseek(
@@ -2623,41 +2659,6 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
         if (bridge != null) {
-            val cleanPath = path.substringBefore('?').let { if (it.startsWith("/")) it else "/$it" }
-            if (method.equals("POST", ignoreCase = true) && cleanPath == "/v1/search/sources") {
-                val stream = try {
-                    bridge.controlStream("search.sources", body ?: JSONObject())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    return@withContext Result.failure(
-                        LoopbackApiException(e.message ?: "Source search failed."),
-                    )
-                }
-                try {
-                    var doneObj: JSONObject? = null
-                    while (true) {
-                        val chunk = stream.next() ?: break
-                        val frame = runCatching { JSONObject(String(chunk, Charsets.UTF_8)) }.getOrNull()
-                        if (frame?.optString("event") == "done") {
-                            doneObj = frame.optJSONObject("data")
-                        }
-                    }
-                    return@withContext if (doneObj != null) {
-                        Result.success(doneObj)
-                    } else {
-                        Result.failure(LoopbackApiException("Source search ended without summary."))
-                    }
-                } catch (e: CancellationException) {
-                    stream.cancel()
-                    throw e
-                } catch (e: Exception) {
-                    stream.cancel()
-                    return@withContext Result.failure(
-                        LoopbackApiException(e.message ?: "Source search failed."),
-                    )
-                }
-            }
             val mapped = mapLoopbackRouteToHrpc(method, path, body)
             if (mapped != null) {
                 return@withContext try {

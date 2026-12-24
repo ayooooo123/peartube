@@ -7581,13 +7581,18 @@ class AppModel(private val app: Application) {
                 }
             },
             onFailure = { failure ->
-                // The system took the prompt away (activity stopped, or not resumed yet): prompt again once the
-                // lock screen is resumed. Any other outcome waits for the user to tap Unlock.
-                manualVaultLocked = !failure.retryOnResume
-                promptedForCurrentLock = true
-                vaultBusy.value = false
-                vaultError.value = failure.message
-                if (failure.retryOnResume) autoUnlockRequested.value = true
+                val next = VaultLockUi(
+                    busy = vaultBusy.value,
+                    error = vaultError.value,
+                    manualLock = manualVaultLocked,
+                    promptedForCurrentLock = promptedForCurrentLock,
+                    autoUnlockRequested = autoUnlockRequested.value,
+                ).afterPromptFailure(failure)
+                manualVaultLocked = next.manualLock
+                promptedForCurrentLock = next.promptedForCurrentLock
+                vaultBusy.value = next.busy
+                vaultError.value = next.error
+                autoUnlockRequested.value = next.autoUnlockRequested
             },
         )
     }

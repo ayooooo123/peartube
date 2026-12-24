@@ -4577,7 +4577,17 @@ async function runStart (msg, isAutoStart = false) {
     refreshContinuousInflight()
   }
   const modeInt = useMse ? ABI.mode.mse : (useWebCodecs ? ABI.mode.webcodecs : ABI.mode.software)
-  const rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+  let rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+  if (rc === ABI?.step?.needsFull && wasmCodecPack && !startedSinceOpen) {
+    // A codec pack chosen at load time that cannot configure the selected tracks moves to the full engine before
+    // the first frame; the engine is still fixed once a page start has configured.
+    self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
+    await upgradeToFullWasm()
+    if (closed || seq < latestQueuedSeq) return
+    wasm.pt_cache_reset_stream?.()
+    refreshContinuousInflight()
+    rc = wasm.pt_configure(msg.videoStream, msg.audioStream, msg.subStream, modeInt)
+  }
   if (rc < 0) {
     postConfigureError(rc, msg, 'Configure failed')
     return
@@ -4801,7 +4811,11 @@ async function handleCmd (msg) {
     let paths = rc >= 0 ? await probeVideoPaths(payload, msg.autoStart) : { mseAllowed: false, wcSupported: false }
     if (closed || activeSeq !== (msg.seq || 1) || myOpenGen !== openGen) return
     for (let hop = 0; hop < 2; hop++) {
-      if (!((wasmTier === 'lite' || wasmCodecPack) && needsFullPackAtOpen(rc, payload, paths.mseAllowed, paths.wcSupported))) break
+      // A codec pack already decodes its video codec in software; only its own needsFull moves on to the full engine.
+      const needsMore = wasmTier === 'lite'
+        ? needsFullPackAtOpen(rc, payload, paths.mseAllowed, paths.wcSupported)
+        : Boolean(wasmCodecPack) && (rc === ABI?.step?.needsFull || payload?.needsFull === true)
+      if (!needsMore) break
       self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
       payload = await upgradeToFullWasm(upgradePackFor(payload, payload?.defaultVideo))
       // A close or newer open queues behind this one but bumps openGen on arrival.

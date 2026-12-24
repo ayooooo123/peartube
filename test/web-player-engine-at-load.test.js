@@ -363,7 +363,7 @@ test('the first frame after a full-pack load clears the "Loading full codec pack
   assert.equal(status.style.display, 'none', 'stage text hides once frames resume')
 })
 
-test('a page that rejects the exact MSE type loads the full pack on its first start, before any frame', async () => {
+test('a page that rejects the exact MSE type loads the codec pack on its first start, before any frame', async () => {
   const w = bootWorker({
     manifest: { ...H264_MANIFEST, mseType: 'video/mp4; codecs="avc1.6e0033"' },
     liteConfigure: (_v, _a, _s, mode) => (mode === 2 ? 0 : NEEDS_FULL),
@@ -390,8 +390,11 @@ test('a page that rejects the exact MSE type loads the full pack on its first st
     allowWebCodecs: false,
     fullPack: true
   })
-  assert.ok(fullFetched(w.wasmFetches), 'the first start loads the full pack')
-  assert.equal(w.fullConfigures[0]?.[3], 0, 'the full engine configures software decode')
+  assert.ok(
+    w.wasmFetches.some((u) => u.endsWith('/peartube_web_h264.wasm')),
+    'the first start loads the H.264 codec pack'
+  )
+  assert.equal(w.fullConfigures[0]?.[3], 0, 'the codec pack configures software decode')
   assert.ok(fullPackStage(w.posted), 'posts the full-pack stage')
 
   const { startNeedsFullPack } = new Function(

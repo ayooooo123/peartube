@@ -1,7 +1,6 @@
 package com.peartube.app
 
 import android.content.Context
-import android.os.SystemClock
 import android.util.AtomicFile
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
@@ -1080,7 +1079,10 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
             stream = target.startWrite()
             stream.write(bytes)
             target.finishWrite(stream)
-            (if (vaulted) plainFile else sealedFile).delete()
+            stream = null
+            // finishWrite only logs a failed rename, so the older file goes once the new one reads back whole.
+            val older = if (vaulted) plainFile else sealedFile
+            if (older.baseFile.exists() && target.readFully().contentEquals(bytes)) older.delete()
         } catch (_: Exception) {
             stream?.let(target::failWrite)
         }
@@ -1126,7 +1128,6 @@ class MusicPlayerController(
 
     /** After a lock (or a locked start) a list may still be loading: see [keptWhileLoading]. */
     private var provingAfterLock = vaultLocked()
-    private var firstListAfterLockAt: Long? = null
     private val seenAfterLock = HashSet<String>()
 
     /** Library tracks that failed one after the other while shuffling; [skipFailedTrack] stops at the limit. */
@@ -1551,7 +1552,6 @@ class MusicPlayerController(
      */
     fun onVaultLock() {
         provingAfterLock = true
-        firstListAfterLockAt = null
         seenAfterLock.clear()
         if (_state.value.currentTrack?.needsVault == true) parkForVault()
     }
@@ -1576,20 +1576,27 @@ class MusicPlayerController(
     }
 
     /**
-     * Queued songs that a list after an unlock lacks but may still bring. A song that was listed since the unlock and
-     * then disappears was deleted; one that was not listed yet counts as deleted only after [LIST_AFTER_LOCK_MS].
+     * Queued songs that a list after an unlock lacks but may still bring. The engine does not say when its list is
+     * complete, and time proves nothing. So a song counts as deleted only when a list since the unlock had it or the
+     * user removed it; any other stays queued, and Play tells why it cannot open.
      */
     private fun keptWhileLoading(queue: List<TrackItem>, entries: List<Entry>): List<Entry> {
         if (!provingAfterLock) return emptyList()
-        val now = SystemClock.elapsedRealtime()
-        val firstListAt = firstListAfterLockAt ?: now.also { firstListAfterLockAt = it }
-        if (now - firstListAt >= LIST_AFTER_LOCK_MS) {
-            provingAfterLock = false
-            seenAfterLock.clear()
-            return emptyList()
-        }
         entries.mapTo(seenAfterLock) { it.key }
         return queue.filter { !it.isExternalStream && it.key !in seenAfterLock }.map { it.entry }
+    }
+
+    /** The reason to show when [track] does not open: [failure], unless no list since the unlock had the song. */
+    private fun openFailure(track: TrackItem, failure: String): String =
+        if (provingAfterLock && !track.isExternalStream && track.key !in seenAfterLock) {
+            "This song is not in your library right now. It may still be loading, or it was removed."
+        } else {
+            failure
+        }
+
+    /** The user removed [key] from the library: the next list without it drops it from the queue. */
+    fun onEntryRemoved(key: String) {
+        seenAfterLock += key
     }
 
     fun stopMusic() {
@@ -1936,7 +1943,7 @@ class MusicPlayerController(
                     _state.value = _state.value.copy(
                         playing = false,
                         buffering = false,
-                        error = "Track stream is not available yet.",
+                        error = openFailure(track, "Track stream is not available yet."),
                     )
                     onPlaybackActiveChanged(false)
                     return@launch
@@ -1983,7 +1990,7 @@ class MusicPlayerController(
                         _state.value = _state.value.copy(
                             playing = false,
                             buffering = false,
-                            error = failure ?: "The player did not start.",
+                            error = openFailure(track, failure ?: "The player did not start."),
                         )
                         onPlaybackActiveChanged(false)
                         return@withContext
@@ -2318,7 +2325,8 @@ class MusicPlayerController(
                         durationMs = ps.durationMs ?: cur.durationMs,
                         playing = ps.playing,
                         buffering = ps.buffering && ps.error == null,
-                        error = ps.error?.let(LocalStreamProxy::playbackError),
+                        error = ps.error?.let(LocalStreamProxy::playbackError)
+                            ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason },
                         audioCodec = activeAudioCodec ?: cur.audioCodec,
                         audioOutput = activeAudioOutput ?: cur.audioOutput,
                     )
@@ -2352,8 +2360,6 @@ class MusicPlayerController(
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
 
-        /** How long after an unlock a queued song may be missing from the lists before it counts as deleted. */
-        private const val LIST_AFTER_LOCK_MS = 10_000L
         private const val MAX_SOURCE_FAILOVERS = 3
         private const val MAX_SHUFFLE_SKIPS = 5
     }

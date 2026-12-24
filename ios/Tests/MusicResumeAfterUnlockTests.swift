@@ -4,7 +4,7 @@ import XCTest
 /// The saved queue comes back after a vault unlock, although the first list still shows every song as locked.
 @MainActor
 final class MusicResumeAfterUnlockTests: XCTestCase {
-    private func catalog(_ tracks: [Int], locked: Bool = false) -> LibraryCatalog {
+    private func catalog(_ tracks: [Int], locked: Bool = false, isPrivate: Bool = false) -> LibraryCatalog {
         LibraryCatalog.build(entries: tracks.map { track in
             MediaEntry(
                 key: "t\(track)",
@@ -12,6 +12,7 @@ final class MusicResumeAfterUnlockTests: XCTestCase {
                 title: "Demo Artist · Demo Album",
                 size: 1_000,
                 local: true,
+                isPrivate: isPrivate,
                 locked: locked,
                 streamURL: locked ? "" : "/missing/t\(track)",
                 seasonNumber: 1,
@@ -67,6 +68,39 @@ final class MusicResumeAfterUnlockTests: XCTestCase {
         XCTAssertEqual(playOrder(music), ["t3", "t2"])
         XCTAssertEqual(music.currentTrack?.entry.key, "t2")
         XCTAssertEqual(music.positionMs, 42_000)
+    }
+
+    func testALockParksAPrivateSongAndTheNextPlayOpensItAnew() {
+        let music = MusicController()
+        var stored: PersistedMusicState?
+        music.onSaveState = { stored = $0 }
+        music.loadPersisted(saved)
+        music.restoreIfNeeded(catalog: catalog([1, 2, 3], isPrivate: true))
+        music.resume()
+        XCTAssertTrue(music.isPlaying)
+
+        music.onVaultLock()
+        XCTAssertNil(music.audioPlayer.entry, "the player closes before the engine cuts the bytes")
+        XCTAssertNil(music.errorMessage)
+        assertRestored(music)
+        XCTAssertEqual(stored?.positionMs, 42_000)
+        XCTAssertEqual(stored?.queueKeys.count, 3)
+
+        music.togglePlayPause()
+        XCTAssertEqual(music.audioPlayer.entry?.key, "t2")
+        XCTAssertEqual(music.positionMs, 42_000)
+        music.stop()
+    }
+
+    func testALockLeavesAPublicSongPlaying() {
+        let music = MusicController()
+        music.loadPersisted(saved)
+        music.restoreIfNeeded(catalog: catalog([1, 2, 3]))
+        music.resume()
+        music.onVaultLock()
+        XCTAssertTrue(music.isPlaying)
+        XCTAssertEqual(music.audioPlayer.entry?.key, "t2")
+        music.stop()
     }
 
     func testAStoppedQueueDoesNotComeBack() {

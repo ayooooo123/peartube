@@ -3,6 +3,7 @@ package com.peartube.app
 import android.app.Application
 import android.os.Looper
 import com.peartube.app.player.NativePlayer
+import com.peartube.shared.SealedPersonalBlob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
@@ -193,6 +194,8 @@ class MusicResumeAfterUnlockTest {
         val model = start()
         setLocked(model, false)
         show(model, listOf(1, 2, 3).map { entry(it, private = private) })
+        // Autoplay would ask YouTube for more songs over the real network and add them to the queue.
+        if (model.musicState.value.autoplay) model.music.toggleAutoplay()
         model.music.playTrackList(listOf(1, 2, 3).map { item(it, private) }, startIndex = 1, sourceLabel = "Hidden Album", shuffleOn = shuffle)
         until("song 2 opens") { model.musicState.value.durationMs == 240_000L }
         model.music.seekTo(42_000L)
@@ -201,6 +204,7 @@ class MusicResumeAfterUnlockTest {
     }
 
     private fun assertResumable(model: AppModel, order: List<String>) {
+        assertFalse("autoplay stays off", model.musicState.value.autoplay)
         val opened = Player.opens.get()
         settle()
         val state = model.musicState.value
@@ -269,18 +273,101 @@ class MusicResumeAfterUnlockTest {
     }
 
     @Test
-    fun aDeletedSongIsStillDropped() {
+    fun aListThatCompletesAfterAMinuteKeepsEverything() {
         val model = playing()
         screenOff(model)
         setLocked(model, false)
-        // Song 3 was deleted meanwhile; song 1 is deleted after the unlock.
+        show(model, list(1))
+        settle(61_000L)
+        show(model, list(1))
+        assertEquals(listOf("track-1", "track-2", "track-3"), playOrder(model))
+        show(model, list(1, 2, 3))
+        assertResumable(model, listOf("track-1", "track-2", "track-3"))
+    }
+
+    @Test
+    fun twoLocksInARowKeepTheQueue() {
+        val model = playing()
+        repeat(2) {
+            screenOff(model)
+            show(model, list(1, 2, 3, locked = true))
+            setLocked(model, false)
+            show(model, list(3))
+            settle()
+        }
+        show(model, list(1, 2, 3))
+        assertResumable(model, listOf("track-1", "track-2", "track-3"))
+    }
+
+    @Test
+    fun aDeletedSongIsStillDropped() {
+        val model = playing()
+        screenOff(model)
+        // Song 3 is removed during the lock; song 1 goes after the unlock.
+        model.music.onEntryRemoved("track-3")
+        setLocked(model, false)
         show(model, list(1, 2))
+        assertEquals("a removed song leaves the queue", listOf("track-1", "track-2"), playOrder(model))
+        show(model, list(2))
+        assertEquals("a song that was listed and then disappears goes at once", listOf("track-2"), playOrder(model))
+    }
+
+    @Test
+    fun aSongTheLibraryNeverListsStaysAndSaysWhyItDoesNotPlay() {
+        val model = playing()
+        screenOff(model)
+        setLocked(model, false)
+        show(model, list(1, 3))
+        settle(61_000L)
+        assertEquals("track-2", model.musicState.value.currentTrack?.key)
+        model.music.play()
         settle()
-        show(model, list(2))
-        assertFalse("a song that was listed and then disappears goes at once", "track-1" in playOrder(model))
-        settle(12_000L)
-        show(model, list(2))
-        assertEquals("a song that never comes back goes too", listOf("track-2"), playOrder(model))
+        Player.cutAll()
+        until("Play shows a reason") { model.musicState.value.error != null }
+        assertTrue(model.musicState.value.error, "not in your library right now" in model.musicState.value.error!!)
+        assertEquals("the song stays queued", listOf("track-1", "track-2", "track-3"), playOrder(model))
+    }
+
+    /** An older build saved the queue as plain music-state.json only. */
+    private fun olderBuildState(): Pair<File, String> {
+        val before = playing()
+        before.onBackground()
+        settle()
+        shutDown(before)
+        val saved = app.filesDir.walkTopDown().first { it.name == "music-state.sealed" }
+        val text = SealedPersonalBlob.openString(saved.readBytes(), SealedPersonalBlob.keystoreKey())!!
+        assertTrue(saved.delete())
+        return File(saved.parentFile, "music-state.json").apply { writeText(text) } to text
+    }
+
+    @Test
+    fun anUpdateSealsThePlainQueueAndResumes() {
+        val (plain, _) = olderBuildState()
+        val model = start()
+        assertFalse("the plain file goes once the sealed one is written", plain.exists())
+        show(model, list(1, 2, 3, locked = true))
+        settle()
+        setLocked(model, false)
+        show(model, list(1, 2, 3))
+        assertResumable(model, listOf("track-1", "track-2", "track-3"))
+    }
+
+    @Test
+    fun aFailedSealKeepsThePlainQueue() {
+        val (plain, text) = olderBuildState()
+        // A folder that is not empty cannot be replaced, so the write of the sealed file fails.
+        val blocker = File(plain.parentFile, "music-state.sealed/keep")
+        blocker.parentFile!!.mkdirs()
+        blocker.writeText("x")
+        val first = start()
+        assertEquals("the only copy stays", text, plain.readText())
+        shutDown(first)
+
+        blocker.parentFile!!.deleteRecursively()
+        val model = start()
+        setLocked(model, false)
+        show(model, list(1, 2, 3))
+        assertResumable(model, listOf("track-1", "track-2", "track-3"))
     }
 
     @Test

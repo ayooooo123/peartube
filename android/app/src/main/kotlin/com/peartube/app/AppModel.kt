@@ -7038,7 +7038,7 @@ class AppModel(private val app: Application) {
     fun removeChannelEntry(key: String) {
         scope.launch {
             runCatching { worker.removeEntry(key) }
-                .onSuccess { notice.value = "Removed from channel"; refresh() }
+                .onSuccess { music.onEntryRemoved(key); notice.value = "Removed from channel"; refresh() }
                 .onFailure { error.value = it.message }
         }
     }

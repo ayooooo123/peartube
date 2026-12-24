@@ -3996,7 +3996,7 @@ final class AppModel: ObservableObject {
                     combined.append(item)
                 }
             }
-            catalogSearchItems = Array(combined.prefix(24))
+            catalogSearchItems = Array(SearchRanking.rankCatalogItems(query: q, items: combined).prefix(24))
         } catch {
             if catalogSearchQuery == q {
                 catalogSearchItems = []

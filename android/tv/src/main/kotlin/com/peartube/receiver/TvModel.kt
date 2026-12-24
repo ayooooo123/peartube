@@ -68,6 +68,8 @@ import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
 import com.peartube.app.CATALOG_SEARCH_LIMIT_MS
+import com.peartube.app.CATALOG_SEARCH_READ_TIMEOUT_MS
+import com.peartube.app.CatalogSearchRequests
 import com.peartube.app.searchCatalogProgressively
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
@@ -2602,6 +2604,11 @@ class TvModel(
 
     /** How long each half of a catalog search may take; tests shorten it. */
     internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private val _catalogSearch = MutableStateFlow(TvCatalogSearchState())
     val catalogSearch: StateFlow<TvCatalogSearchState> = _catalogSearch.asStateFlow()
 
@@ -4401,6 +4408,7 @@ class TvModel(
         val q = rawQuery.trim()
         searchJob?.cancel()
         if (q.length < 2) {
+            catalogSearchRequests.clear()
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
@@ -4487,17 +4495,17 @@ class TvModel(
         try {
             coroutineScope {
                 // Movies and series show as each answers; neither waits for the other past the limit.
-                val catalogJob = launch {
-                    loopbackApi.searchCatalogProgressively(q, catalogSearchLimitMs) { outcome, done ->
+                launch {
+                    searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
                         val shown = _catalogSearch.value
                         _catalogSearch.value = shown.copy(
                             query = q,
-                            busy = !done,
+                            busy = outcome.searching,
                             movies = if (outcome.moviesPending) shown.movies else outcome.movies,
                             series = if (outcome.seriesPending) shown.series else outcome.series,
                             homeRelayConfigured = shown.homeRelayConfigured ||
                                 _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-                            catalogError = outcome.error.takeIf { done },
+                            catalogError = outcome.error.takeUnless { outcome.searching },
                             note = outcome.note,
                         )
                     }
@@ -4537,15 +4545,14 @@ class TvModel(
                 val extRes = extDef?.await()
                 extVideosJob.join()
                 globalJob.join()
-                catalogJob.join()
 
                 val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
 
                 // The catalog's failure stays in catalogError, shown with the movie and show results; the banner
-                // carries the streams search failure only.
+                // carries the streams search failure only. The catalog half owns `busy` and may still be listening
+                // past its limit: the streams results do not wait for it.
                 _catalogSearch.value = _catalogSearch.value.copy(
                     query = q,
-                    busy = false,
                     externalCandidates = extCandidates,
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured

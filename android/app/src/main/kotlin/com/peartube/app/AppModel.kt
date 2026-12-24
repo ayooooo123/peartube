@@ -1537,6 +1537,11 @@ class AppModel(private val app: Application) {
     private var catalogSearchSeq: Long = 0L
     /** How long each half of a catalog search may take; tests shorten it. */
     internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private var catalogRefreshBurstJob: Job? = null
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
@@ -11716,6 +11721,7 @@ class AppModel(private val app: Application) {
         catalogSearchJob?.cancel()
         val seq = ++catalogSearchSeq
         if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
+            catalogSearchRequests.clear()
             catalogSearch.value = CatalogSearchState()
             return
         }
@@ -11728,16 +11734,16 @@ class AppModel(private val app: Application) {
         catalogSearchJob = scope.launch {
             try {
                 // Movies and series show as each answers; neither waits for the other past the limit.
-                loopbackApi.searchCatalogProgressively(q, catalogSearchLimitMs) { outcome, done ->
+                searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
                     if (seq != catalogSearchSeq) return@searchCatalogProgressively
                     // A refresh keeps the titles of the half that has not answered yet.
                     val shown = catalogSearch.value
                     catalogSearch.value = CatalogSearchState(
                         query = q,
-                        busy = !done,
+                        busy = outcome.searching,
                         movies = if (outcome.moviesPending) shown.movies else outcome.movies,
                         series = if (outcome.seriesPending) shown.series else outcome.series,
-                        error = outcome.error.takeIf { done },
+                        error = outcome.error.takeUnless { outcome.searching },
                         note = outcome.note,
                     )
                 }

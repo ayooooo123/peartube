@@ -1876,7 +1876,8 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
          * bounds the same route. Giving up on one changes nothing in the engine. Saves, acquisitions, playback,
          * settings writes, pairing and job changes stay unbounded: an abandoned call there would hide work still
          * running. Lookups the app polls while the engine starts (settings, job list, pair status) stay unbounded
-         * too, so a slow start reads as slow rather than as a failure.
+         * too, so a slow start reads as slow rather than as a failure. `catalog.browse` carries the Movies & TV
+         * search, which keeps listening past its on-screen limit, so it is never cut off either.
          */
         private val HRPC_BOUNDED_READ_METHODS = setOf(
             "meta.search",
@@ -1885,7 +1886,6 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             "meta.card",
             "meta.detail",
             "meta.sources.list",
-            "catalog.browse",
             "catalog.title",
             "catalog.similar",
             "external.config.get",

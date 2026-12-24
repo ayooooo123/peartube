@@ -448,6 +448,10 @@ final class CatalogShelfLogicTests: XCTestCase {
             SearchRanking.rankCatalogItems(query: "2021 dune", items: items).map(\.imdbId),
             SearchRanking.rankCatalogItems(query: "dune 2021", items: items).map(\.imdbId)
         )
+        XCTAssertEqual(
+            items.map { SearchRanking.catalogTitleRank(query: "2021 dune", item: $0) },
+            items.map { SearchRanking.catalogTitleRank(query: "dune 2021", item: $0) }
+        )
     }
 
     func testCatalogSearchIgnoresTitleYearWordsWithoutMetadata() {

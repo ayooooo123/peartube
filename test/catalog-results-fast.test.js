@@ -69,7 +69,10 @@ test('catalog results arrive within 1 s of the catalog answer while the library 
     new Promise((resolve) => setTimeout(() => resolve(null), 3_000))
   ])
   assert.ok(cached, 'a cached search must not wait for the library listing')
-  assert.ok(performance.now() - startCached < 1_000, 'cached results return within 1 s')
+  assert.ok(
+    performance.now() - startCached < 100,
+    'a repeat search while the first listing is stuck returns at once'
+  )
   assert.equal(cached.items[0].title, 'The Waltons')
   assert.equal(listings, 1, 'searches share the one listing that is still running')
 

@@ -7071,11 +7071,11 @@ class AppModel(private val app: Application) {
                 runCatching { worker.revokeWriter(writerKey) }
                     .onSuccess {
                         runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
-                        notice.value = "Device revoked"
+                        notice.value = "Removed. If someone else has this device, they may still get back in."
                         refresh()
                     }
                     .onFailure {
-                        val msg = it.message ?: "Could not revoke device"
+                        val msg = it.message ?: "Could not remove device"
                         linkedDeviceError.value = msg
                         error.value = msg
                     }

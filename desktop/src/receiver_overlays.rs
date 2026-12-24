@@ -580,7 +580,7 @@ impl TvReceiverApp {
                                     .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key))),
                             )
                             .when(can_revoke && !w.self_device, |row| {
-                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Revoke").on_click(cx.listener(move |this, _, _, cx| {
+                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
                                     this.revoke_writer(wkey.clone(), cx);
                                 })))
                             })

@@ -5919,7 +5919,12 @@ impl PearTube {
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
                 match w.revoke_writer(&writer_key, false).await {
-                    Ok(()) => refresh(&this, cx).await,
+                    Ok(()) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.show_notice("Removed. If someone else has this device, they may still get back in.".into(), cx)
+                        });
+                        refresh(&this, cx).await;
+                    }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| this.fail(err, cx));
                     }

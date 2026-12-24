@@ -2,6 +2,11 @@ package com.peartube.app
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -944,6 +949,86 @@ data class CatalogBrowseResult(
             )
         }
     }
+}
+
+/** What one catalog search found, movies and series asked together: the titles, or why there are none. */
+data class CatalogSearchOutcome(
+    val movies: List<CatalogBrowseItem>,
+    val series: List<CatalogBrowseItem>,
+    val error: String?,
+    val note: String?,
+    /** A half still waiting for its answer; its list is empty only because nothing came yet. */
+    val moviesPending: Boolean = false,
+    val seriesPending: Boolean = false,
+)
+
+/** How long a catalog search half may take before the search says it got no answer, with a Retry. */
+const val CATALOG_SEARCH_LIMIT_MS = 15_000L
+
+/** The catalog search failure shown when a half got no answer within its limit. */
+const val CATALOG_SEARCH_NO_ANSWER = "Movies and shows search got no answer. Check the connection and retry."
+
+/**
+ * Asks the catalog for movies and for series matching [query] at once and calls [publish] after each answer, so
+ * the half that answers first shows without waiting for the other; `done` is true on the second call. A half
+ * without an answer after [limitMs] fails with [CATALOG_SEARCH_NO_ANSWER]. The request runs outside this
+ * coroutine's wait so a blocked socket read cannot hold the search past the limit; it is cancelled on return.
+ */
+suspend fun LoopbackApi.searchCatalogProgressively(
+    query: String,
+    limitMs: Long = CATALOG_SEARCH_LIMIT_MS,
+    publish: (outcome: CatalogSearchOutcome, done: Boolean) -> Unit,
+) = coroutineScope {
+    val answers = Channel<Pair<Boolean, Result<CatalogBrowseResult>>>(2)
+    val requests = Job()
+    try {
+        for (isSeries in listOf(false, true)) {
+            launch {
+                val request = async(Dispatchers.IO + requests) {
+                    browseCatalog(type = if (isSeries) "series" else "movie", list = "top", query = query)
+                }
+                val answer = withTimeoutOrNull(limitMs) { request.await() }
+                    ?: Result.failure(LoopbackApiException(CATALOG_SEARCH_NO_ANSWER))
+                answers.send(isSeries to answer)
+            }
+        }
+        var movies: Result<CatalogBrowseResult>? = null
+        var series: Result<CatalogBrowseResult>? = null
+        repeat(2) { n ->
+            val (isSeries, answer) = answers.receive()
+            if (isSeries) series = answer else movies = answer
+            publish(catalogSearchOutcome(movies, series), n == 1)
+        }
+    } finally {
+        requests.cancel()
+    }
+}
+
+/**
+ * Reads the movie and series answers of one catalog search, either still pending (null); an error or note counts
+ * only when no answer so far found anything.
+ */
+fun catalogSearchOutcome(
+    movies: Result<CatalogBrowseResult>?,
+    series: Result<CatalogBrowseResult>?,
+): CatalogSearchOutcome {
+    val movieResult = movies?.getOrNull()
+    val seriesResult = series?.getOrNull()
+    val movieItems = movieResult?.items.orEmpty()
+    val seriesItems = seriesResult?.items.orEmpty()
+    val empty = movieItems.isEmpty() && seriesItems.isEmpty()
+    return CatalogSearchOutcome(
+        movies = movieItems,
+        series = seriesItems,
+        error = if (!empty) null else movies?.exceptionOrNull()?.message
+            ?: series?.exceptionOrNull()?.message
+            ?: movieResult?.error?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.error?.takeIf { it.isNotBlank() },
+        note = if (!empty) null else movieResult?.note?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.note?.takeIf { it.isNotBlank() },
+        moviesPending = movies == null,
+        seriesPending = series == null,
+    )
 }
 
 data class CatalogEpisode(

@@ -1871,10 +1871,36 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
-        private val HRPC_BOUNDED_META_METHODS = setOf("meta.search", "meta.list", "meta.segments")
+        /**
+         * Read-only lookups whose `readTimeoutMs` also bounds the in-process HRPC call, as the HTTP read timeout
+         * bounds the same route. Giving up on one changes nothing in the engine. Saves, acquisitions, playback,
+         * settings writes, pairing and job changes stay unbounded: an abandoned call there would hide work still
+         * running. Lookups the app polls while the engine starts (settings, job list, pair status) stay unbounded
+         * too, so a slow start reads as slow rather than as a failure.
+         */
+        private val HRPC_BOUNDED_READ_METHODS = setOf(
+            "meta.search",
+            "meta.list",
+            "meta.segments",
+            "meta.card",
+            "meta.detail",
+            "meta.sources.list",
+            "catalog.browse",
+            "catalog.title",
+            "catalog.similar",
+            "external.config.get",
+            "external.search",
+            "discover.feed",
+            "discover.browse",
+            "discover.channel",
+            "discover.creators.list",
+            "plugins.list",
+            "chromecast.devices",
+            "chromecast.status",
+        )
 
         internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
-            hrpcMethod in HRPC_BOUNDED_META_METHODS
+            hrpcMethod in HRPC_BOUNDED_READ_METHODS
 
         internal fun buildAcquirePayload(
             id: String,

@@ -111,6 +111,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.morphBackdropAlpha
 import com.peartube.app.BottomCompanion
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.MainActivity
@@ -237,7 +238,13 @@ fun App(model: AppModel, player: PlayerHost) {
     val videoFullscreen = activeVideo != null && videoMode == VideoDisplayMode.Fullscreen
     val videoPip = activeVideo != null && videoMode == VideoDisplayMode.Pip
     val videoMini = activeVideo != null && videoMode == VideoDisplayMode.Mini
-    val showBrowsing = !vaultLockedGate && !videoFullscreen && !videoPip
+    // One per video session, like the session's host below. While the picture travels between the
+    // mini player and the full page, the browsing UI stays on screen behind both.
+    val videoMorph = remember(activeVideo?.playbackId, activeVideo?.entry?.key) { VideoMorphState(videoMode) }
+    val videoInFlight by remember(videoMorph, activeVideo != null, videoMode) {
+        derivedStateOf { activeVideo != null && videoMorph.inFlight(videoMode) }
+    }
+    val showBrowsing = !vaultLockedGate && !videoPip && (!videoFullscreen || videoInFlight)
 
     var displayedNotice by remember { mutableStateOf("") }
     LaunchedEffect(notice) {
@@ -253,12 +260,6 @@ fun App(model: AppModel, player: PlayerHost) {
             model.error.value = null
         }
     }
-    LaunchedEffect(videoMode) {
-        if (videoMode != VideoDisplayMode.Mini) {
-            miniCutoutProvider = null
-        }
-    }
-
     val showCinemaDetailOverlay = cinemaDetailItem != null && screen !is Screen.Play && screen != Screen.Settings
     BackHandler(
         enabled = !vaultLockedGate && !videoFullscreen && !videoPip && !showMusicPlayer &&
@@ -283,12 +284,16 @@ fun App(model: AppModel, player: PlayerHost) {
         }
     }
 
-    val browsingModifier = if (videoMini) {
+    val browsingModifier = if (videoMini || videoInFlight) {
         Modifier
             .fillMaxSize()
             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
             .drawWithContent {
                 drawContent()
+                // The full page covers the browsing UI as the picture nears it.
+                if (videoMorph.inFlight(videoMode)) {
+                    drawRect(Bg, alpha = morphBackdropAlpha(videoMorph.fraction(videoMode)))
+                }
                 val cutout = miniCutoutProvider?.invoke()
                 if (cutout != null && cutout.width > 0f && cutout.height > 0f) {
                     drawRoundRect(
@@ -813,6 +818,7 @@ fun App(model: AppModel, player: PlayerHost) {
                     soundOnlyInBar = screen == Screen.Main && companion is BottomCompanion.SoundOnlyVideo,
                     onMiniCutoutProviderChanged = { provider -> miniCutoutProvider = provider },
                     vaultLocked = vaultLockedGate,
+                    morph = videoMorph,
                 )
             }
         }

@@ -6,11 +6,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Insets
 import android.graphics.Rect
+import android.provider.Settings
 import android.view.DisplayCutout
+import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -37,6 +42,7 @@ import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -77,20 +83,27 @@ class VideoPageTest {
             var position = 5_000L
             var background = false
             var waitingForPeers = false
+            var opens = 0
+            var closes = 0
+            var seeks = 0
 
             @JvmStatic @Implementation fun __staticinitialize__() {}
             // The proof also exercises the old five-argument call.
             @JvmStatic @JvmOverloads @Implementation
             fun openWithOptions(url: String, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, isBitTorrent: Boolean = false): Long {
                 waitingForPeers = isBitTorrent
+                opens++
                 return 1L
             }
-            @JvmStatic @Implementation fun close(handle: Long) {}
+            @JvmStatic @Implementation fun close(handle: Long) { closes++ }
             @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
             @JvmStatic @Implementation fun setBackgroundAudio(handle: Long, enabled: Boolean) { background = enabled }
             @JvmStatic @Implementation fun selectAudio(handle: Long, stream: Int) { audio = stream }
             @JvmStatic @Implementation fun selectSubtitle(handle: Long, stream: Int) { subtitle = stream }
-            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) { position = ms }
+            @JvmStatic @Implementation fun seek(handle: Long, ms: Long) {
+                seeks++
+                position = ms
+            }
             // Leave aspect unknown: Robolectric's SurfaceHolder has no decoded frame for PixelCopy.
             @JvmStatic @Implementation fun state(handle: Long) = if (position == 0L) {
                 """{"positionMs":0,"playing":false,"buffering":true,"ended":false,"tracks":[]}"""
@@ -124,6 +137,9 @@ class VideoPageTest {
         Player.subtitle = -1
         Player.position = if (buffering) 0L else 5_000L
         Player.background = false
+        Player.opens = 0
+        Player.closes = 0
+        Player.seeks = 0
         model.activeVideo.value = current
         model.videoMode.value = VideoDisplayMode.Fullscreen
         if (library.isNotEmpty()) {
@@ -317,6 +333,132 @@ class VideoPageTest {
         rule.onNode(hasContentDescription("Make small. Keeps playing")).performClick()
         rule.onNode(hasContentDescription("Close video")).performClick()
         assertEquals(VideoDisplayMode.Closed, model.videoMode.value)
+    }
+
+    private fun surfaces(): List<SurfaceView> {
+        val found = mutableListOf<SurfaceView>()
+        fun walk(view: View) {
+            if (view is SurfaceView) found += view
+            if (view is ViewGroup) for (i in 0 until view.childCount) walk(view.getChildAt(i))
+        }
+        rule.runOnUiThread { walk(activity.findViewById(android.R.id.content)) }
+        return found
+    }
+
+    /** Where PlayerHost holds the picture: left, top, width and height in the content view. */
+    private fun pictureBox(): List<Int> {
+        val box = surfaces().first().parent as View
+        return rule.runOnUiThread<List<Int>> {
+            listOf(box.translationX.toInt(), box.translationY.toInt(), box.layoutParams.width, box.layoutParams.height)
+        }
+    }
+
+    /** The picture's box on each of the next [frames] frames. */
+    private fun pictureBoxes(frames: Int): List<List<Int>> = List(frames) {
+        rule.mainClock.advanceTimeByFrame()
+        pictureBox()
+    }
+
+    private fun List<Int>.isBetween(full: List<Int>, mini: List<Int>) =
+        this[1] > full[1] && this[1] < mini[1] && this[2] < full[2] && this[2] > mini[2]
+
+    @Test fun expandAndCollapseKeepOneSurfaceAndOnePlayback() {
+        show(ActiveVideo(film), listOf(film))
+        val before = surfaces()
+        back()
+        assertEquals(VideoDisplayMode.Mini, model.videoMode.value)
+        icon("Expand video").performClick()
+        rule.waitForIdle()
+        assertEquals(VideoDisplayMode.Fullscreen, model.videoMode.value)
+        icon("Make small. Keeps playing").performClick()
+        rule.waitForIdle()
+        assertEquals(VideoDisplayMode.Mini, model.videoMode.value)
+        val after = surfaces()
+        assertEquals("The player's views must not be made again", before.size, after.size)
+        before.zip(after).forEach { (was, now) -> assertSame("The same surface view must stay attached", was, now) }
+        assertTrue(after.all { it.isAttachedToWindow })
+        assertEquals("The player must open once", 1, Player.opens)
+        assertEquals("The player must stay open", 0, Player.closes)
+        assertEquals("Nothing may seek", 0, Player.seeks)
+        assertEquals(5_000L, model.videoPositionMs.value)
+    }
+
+    @Test fun backCarriesThePictureToTheMiniPlayerAndExpandCarriesItBack() {
+        show(ActiveVideo(film), listOf(film))
+        val full = pictureBox()
+        rule.mainClock.autoAdvance = false
+        rule.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+        val down = pictureBoxes(90)
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        assertEquals(VideoDisplayMode.Mini, model.videoMode.value)
+        val mini = pictureBox()
+        assertTrue("The mini player is smaller and lower than the page's picture, got $mini after $full", mini[2] < full[2] && mini[1] > full[1])
+        assertTrue(
+            "The picture must travel from the page to the mini player, got ${down.distinct()}",
+            down.count { it.isBetween(full, mini) } >= 5,
+        )
+        // The box's edges sit on even pixels, so its width may differ by one step from frame to frame.
+        assertTrue("The picture must only shrink on the way down, got ${down.distinct()}", down.zipWithNext().all { (a, b) -> b[2] <= a[2] + 2 })
+        assertEquals("The picture must come to rest in the mini player", mini, down.last())
+
+        rule.mainClock.autoAdvance = false
+        icon("Expand video").performClick()
+        val up = pictureBoxes(90)
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        assertEquals(VideoDisplayMode.Fullscreen, model.videoMode.value)
+        assertTrue("The picture must travel back to the page, got ${up.distinct()}", up.count { it.isBetween(full, mini) } >= 5)
+        assertEquals("The picture must come to rest on the page", full, pictureBox())
+        assertEquals(1, Player.opens)
+        assertEquals(0, Player.closes)
+    }
+
+    @Test fun aDragDownHoldsThePictureUntilTheReleaseDecides() {
+        show(ActiveVideo(film), listOf(film))
+        val full = pictureBox()
+        val picture = rule.onNode(hasContentDescription("Video, ", substring = true))
+        // A slow 150 dp: more than a slip, less than the share of the way that makes the player small.
+        picture.performTouchInput {
+            down(Offset(width * 0.12f, height * 0.5f))
+            repeat(30) { moveBy(Offset(0f, 10f)) }
+        }
+        rule.waitForIdle()
+        assertEquals("The finger still holds the picture", VideoDisplayMode.Fullscreen, model.videoMode.value)
+        val held = pictureBox()
+        assertTrue("The picture must follow the finger down, got $held from $full", held[1] > full[1] && held[2] < full[2])
+        picture.performTouchInput { up() }
+        rule.waitForIdle()
+        assertEquals("A short slow drag returns to the page", VideoDisplayMode.Fullscreen, model.videoMode.value)
+        assertEquals(full, pictureBox())
+
+        picture.performTouchInput {
+            down(Offset(width * 0.12f, height * 0.5f))
+            repeat(60) { moveBy(Offset(0f, 10f)) }
+        }
+        rule.waitForIdle()
+        assertEquals("Nothing settles under the finger", VideoDisplayMode.Fullscreen, model.videoMode.value)
+        picture.performTouchInput { up() }
+        rule.waitForIdle()
+        assertEquals("A long drag makes the player small", VideoDisplayMode.Mini, model.videoMode.value)
+        assertTrue(pictureBox()[2] < held[2])
+        assertEquals(1, Player.opens)
+        assertEquals(0, Player.closes)
+        assertEquals(0, Player.seeks)
+    }
+
+    @Test fun removeAnimationsSwitchesWithoutTheTravel() {
+        Settings.Global.putFloat(activity.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
+        show(ActiveVideo(film), listOf(film))
+        val full = pictureBox()
+        rule.mainClock.autoAdvance = false
+        rule.runOnUiThread { activity.onBackPressedDispatcher.onBackPressed() }
+        val down = pictureBoxes(30)
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        assertEquals(VideoDisplayMode.Mini, model.videoMode.value)
+        val mini = pictureBox()
+        assertTrue("With animations removed the picture must not travel, got ${down.distinct()}", down.none { it.isBetween(full, mini) })
     }
 
     @Test fun portraitActionsShowWholeOnANarrowPhone() {

@@ -750,21 +750,36 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             }
         }
         chapters_json.push(']');
-        let needs_full = if cfg!(feature = "full") {
-            false
+        let (needs_full, upgrade_pack) = if cfg!(feature = "full") {
+            (false, None)
         } else {
-            let video_needs_full = first_video.is_some() && mse_cfg.is_none() && webcodecs_hint.is_none();
+            let video = first_video.and_then(|vi| streams.iter().find(|s| s.index == vi));
+            let video_needs_full = video.is_some_and(|s| {
+                mse_cfg.is_none() && webcodecs_hint.is_none() && !can_decode(&s.params)
+            });
             let audio_needs_full = first_audio
                 .and_then(|ai| streams.iter().find(|s| s.index == ai))
                 .is_some_and(|s| !can_decode(&s.params));
-            video_needs_full || audio_needs_full
+            let full = video_needs_full || audio_needs_full;
+            let pack = full.then(|| {
+                match video.and_then(|s| super::video_pack_for_codec(s.params.codec_id.as_str())) {
+                    Some(pack) if !audio_needs_full => pack,
+                    _ => "full",
+                }
+            });
+            (full, pack)
         };
         let mut manifest = String::with_capacity(512 + tracks_json.len() + chapters_json.len());
         {
             use std::fmt::Write;
             let out_w = mse_cfg.as_ref().map_or(width, |c| c.width);
             let out_h = mse_cfg.as_ref().map_or(height, |c| c.height);
-            let _ = write!(manifest, r#"{{"tier":"{ENGINE_TIER}","needsFull":{needs_full},"container":"#);
+            let _ = write!(
+                manifest,
+                r#"{{"tier":"{ENGINE_TIER}","needsFull":{needs_full},"upgrade":"#,
+            );
+            push_json_opt_str(&mut manifest, upgrade_pack);
+            manifest.push_str(r#","container":"#);
             push_json_str(&mut manifest, &container);
             manifest.push_str(r#","duration":"#);
             push_json_f64(&mut manifest, duration_secs);
@@ -880,6 +895,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             video_next_pts: 0.0,
             video_seeded: false,
             drop_until_keyframe: false,
+            resume_floor_pts: None,
             client_clock: 0.0,
             video_hidden: false,
             replaying_hidden_gop: false,
@@ -891,7 +907,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             hidden_gop_bytes: 0,
             mse_gop: Vec::new(),
             mse_seq: 0,
-            mse_min_dts: 0,
+            mse_clock: MseClock::default(),
             mse_started: false,
             seek_target: None,
             audio_seek_target: None,
@@ -2453,6 +2469,21 @@ mod tests {
 
     /// Plays a Matroska file with these blocks through the ABI. Returns what the browser gets.
     fn browser_gets(units: &[HevcUnit], mode: i32) -> Vec<HevcUnit> {
+        let mut got = Vec::new();
+        play_through_abi(units, mode, |step, out| match step {
+            STEP_MSE_SEGMENT => got.extend(fmp4_samples(out)),
+            STEP_VIDEO_PACKET => got.push((
+                (pt_out_pts() * 1_000.0).round() as i64,
+                pt_out_w() != 0,
+                hevc_sample_nals(out),
+            )),
+            _ => {}
+        });
+        got
+    }
+
+    /// Plays a Matroska file with these blocks through the ABI and hands each output to `each`.
+    fn play_through_abi(units: &[HevcUnit], mode: i32, mut each: impl FnMut(i32, &[u8])) {
         let file = build_hevc_mkv(units);
         let len = file.len() as u64;
         pt_cache_clear_all();
@@ -2467,22 +2498,17 @@ mod tests {
         let ext = b"mkv";
         assert_eq!(unsafe { pt_open(ext.as_ptr(), ext.len()) }, 0);
         assert_eq!(pt_configure(0, -1, -1, mode), 0);
-        let mut got = Vec::new();
         let mut ended = false;
         for _ in 0..1_000 {
             let step = pt_step();
-            let out = || unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) };
             match step {
                 STEP_EOF => {
                     ended = true;
                     break;
                 }
-                STEP_MSE_SEGMENT => got.extend(fmp4_samples(out())),
-                STEP_VIDEO_PACKET => got.push((
-                    (pt_out_pts() * 1_000.0).round() as i64,
-                    pt_out_w() != 0,
-                    hevc_sample_nals(out()),
-                )),
+                STEP_MSE_SEGMENT | STEP_VIDEO_PACKET => {
+                    each(step, unsafe { std::slice::from_raw_parts(pt_out_ptr(), pt_out_len()) })
+                }
                 STEP_MSE_INIT | STEP_YIELD | STEP_YIELD_BLOCK => {}
                 other => panic!("step {other}"),
             }
@@ -2491,7 +2517,201 @@ mod tests {
         pt_close();
         pt_cache_clear_all();
         ffi::test_host::clear();
-        got
+    }
+
+    /// Each sample of one fMP4 segment as (decode time, presentation time) in 90 kHz ticks.
+    fn fmp4_sample_times(seg: &[u8]) -> Vec<(i64, i64)> {
+        let u32_at = |at: usize| u32::from_be_bytes(seg[at..at + 4].try_into().unwrap());
+        let find = |name: &[u8]| seg.windows(4).position(|w| w == name).unwrap() + 4;
+        let tfdt = find(b"tfdt") + 4;
+        let mut dts = i64::from_be_bytes(seg[tfdt..tfdt + 8].try_into().unwrap());
+        let trun = find(b"trun") + 4;
+        let mut times = Vec::new();
+        for i in 0..u32_at(trun) as usize {
+            let at = trun + 8 + i * 16;
+            times.push((dts, dts + i64::from(u32_at(at + 12) as i32)));
+            dts += i64::from(u32_at(at));
+        }
+        times
+    }
+
+    /// A B-pyramid stream (decode order I, then P+4, B+2, b+1, b+3 per mini-GOP) at 24000/1001 fps
+    /// with millisecond Matroska times, as an H.264 Blu-ray remux carries it. Every picture must
+    /// decode no later than it shows: a browser handed a later decode time removes buffered
+    /// pictures as overlaps, splits the buffered range and freezes the picture at the gap.
+    #[test]
+    fn browser_decodes_every_reordered_picture_before_it_shows() {
+        let ms = |frame: i64| (frame * 1001 + 12) / 24;
+        let mut blocks: Vec<HevcUnit> = Vec::new();
+        for gop in 0..3i64 {
+            let first = gop * 21;
+            blocks.push((ms(first), true, vec![(32, 1), (33, 2), (34, 3), (19, gop as u8)]));
+            for mini in 0..5 {
+                let base = first + mini * 4;
+                for step in [4, 2, 1, 3] {
+                    blocks.push((ms(base + step), false, vec![(1, (base + step) as u8)]));
+                }
+            }
+        }
+        let mut samples = Vec::new();
+        play_through_abi(&blocks, MODE_MSE, |step, out| {
+            if step == STEP_MSE_SEGMENT {
+                samples.extend(fmp4_sample_times(out));
+            }
+        });
+        assert_eq!(samples.len(), blocks.len(), "every picture reaches the browser");
+        for pair in samples.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "decode times rise: {pair:?}");
+        }
+        for &(dts, pts) in &samples {
+            assert!(dts <= pts, "picture at {pts} decodes later, at {dts}");
+        }
+        let mut shown: Vec<i64> = samples.iter().map(|&(_, pts)| pts / 90).collect();
+        shown.sort_unstable();
+        let mut expected: Vec<i64> = blocks.iter().map(|b| b.0).collect();
+        expected.sort_unstable();
+        assert_eq!(shown, expected, "presentation times are unchanged");
+    }
+
+    /// One fMP4 segment as its base decode time and each sample's (decode time, presentation
+    /// time, duration) in 90 kHz ticks.
+    fn fmp4_segment_clock(seg: &[u8]) -> (i64, Vec<(i64, i64, i64)>) {
+        let u32_at = |at: usize| u32::from_be_bytes(seg[at..at + 4].try_into().unwrap());
+        let find = |name: &[u8]| seg.windows(4).position(|w| w == name).unwrap() + 4;
+        let tfdt = find(b"tfdt") + 4;
+        let base = i64::from_be_bytes(seg[tfdt..tfdt + 8].try_into().unwrap());
+        let trun = find(b"trun") + 4;
+        let mut dts = base;
+        let mut samples = Vec::new();
+        for i in 0..u32_at(trun) as usize {
+            let at = trun + 8 + i * 16;
+            let dur = i64::from(u32_at(at));
+            samples.push((dts, dts + i64::from(u32_at(at + 12) as i32), dur));
+            dts += dur;
+        }
+        (base, samples)
+    }
+
+    /// Plays `blocks` (millisecond times, the first a keyframe at 0) through the ABI in MSE mode
+    /// and checks the decode clock a browser needs to keep every picture buffered: the stream
+    /// starts decoding at 0, no segment leaves a decode gap after the previous one wider than the
+    /// millisecond rounding of the block times (a browser treats a wide gap as a discontinuity
+    /// and drops pictures up to the next keyframe), decode times rise, no picture decodes after
+    /// it shows, and every presentation time is the block's own.
+    fn assert_browser_decode_clock(blocks: &[HevcUnit]) {
+        let mut segs = Vec::new();
+        play_through_abi(blocks, MODE_MSE, |step, out| {
+            if step == STEP_MSE_SEGMENT {
+                segs.push(fmp4_segment_clock(out));
+            }
+        });
+        assert!(segs.len() > 2, "the stream spans several segments, got {}", segs.len());
+        assert_eq!(segs[0].0, 0, "the stream starts decoding at 0");
+        for (k, pair) in segs.windows(2).enumerate() {
+            let (base, samples) = &pair[0];
+            let end = base + samples.iter().map(|s| s.2).sum::<i64>();
+            assert!(pair[1].0 < end + 90, "segment {} starts decoding at {}, after segment {k} ends at {end}", k + 1, pair[1].0);
+        }
+        let samples: Vec<(i64, i64, i64)> = segs.iter().flat_map(|s| s.1.iter().copied()).collect();
+        assert_eq!(samples.len(), blocks.len(), "every picture reaches the browser");
+        for pair in samples.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "decode times rise: {pair:?}");
+        }
+        for (k, (_, seg)) in segs.iter().enumerate() {
+            for &(dts, pts, _) in seg {
+                assert!(dts <= pts, "segment {k}: picture at {pts} decodes later, at {dts}");
+            }
+        }
+        let mut shown: Vec<i64> = samples.iter().map(|s| s.1).collect();
+        shown.sort_unstable();
+        let mut expected: Vec<i64> = blocks.iter().map(|b| b.0 * 90).collect();
+        expected.sort_unstable();
+        assert_eq!(shown, expected, "presentation times are exactly the blocks' times");
+    }
+
+    /// Matroska millisecond time of frame `frame` at 24000/1001 fps.
+    fn ms_24p(frame: i64) -> i64 {
+        (frame * 1001 + 12) / 24
+    }
+
+    fn keyframe_24p(frame: i64) -> HevcUnit {
+        (ms_24p(frame), true, vec![(32, 1), (33, 2), (34, 3), (19, frame as u8)])
+    }
+
+    fn picture_24p(frame: i64) -> HevcUnit {
+        (ms_24p(frame), false, vec![(1, frame as u8)])
+    }
+
+    /// The Blu-ray B-pyramid (I, then P+4, B+2, b+1, b+3 per mini-GOP) keeps an exact, gap-free
+    /// decode clock across every segment.
+    #[test]
+    fn browser_decode_clock_holds_across_b_pyramid_segments() {
+        let mut blocks = Vec::new();
+        for gop in 0..3i64 {
+            let first = gop * 21;
+            blocks.push(keyframe_24p(first));
+            for mini in 0..5 {
+                for step in [4, 2, 1, 3] {
+                    blocks.push(picture_24p(first + mini * 4 + step));
+                }
+            }
+        }
+        assert_browser_decode_clock(&blocks);
+    }
+
+    /// An adaptive encoder starts without reordering (I P P P), then reorders one picture (P B),
+    /// then switches to a B-pyramid, then back to I P P P. The lead decode times need grows twice
+    /// after the first segment and then is no longer needed; no picture may decode after it shows.
+    #[test]
+    fn browser_decode_clock_holds_when_reordering_grows_mid_stream() {
+        let mut blocks = vec![keyframe_24p(0)];
+        let mut f = 0i64;
+        for _ in 0..40 {
+            f += 1;
+            blocks.push(picture_24p(f));
+        }
+        for _ in 0..20 {
+            blocks.push(picture_24p(f + 2));
+            blocks.push(picture_24p(f + 1));
+            f += 2;
+        }
+        for _ in 0..20 {
+            for step in [4, 2, 1, 3] {
+                blocks.push(picture_24p(f + step));
+            }
+            f += 4;
+        }
+        for _ in 0..20 {
+            f += 1;
+            blocks.push(picture_24p(f));
+        }
+        assert_browser_decode_clock(&blocks);
+    }
+
+    /// Segments built one after another, without lookahead: an I P P P segment, then a P B
+    /// segment whose B shows at the first presentation time after the first segment. The second
+    /// segment starts decoding after the first segment's last picture and no later than the first
+    /// segment ends, and its B decodes no later than it shows.
+    #[test]
+    fn fmp4_segment_after_lead_growth_decodes_its_b_picture_in_time() {
+        let pkt = |pts_90k: i64, sync: bool| crate::GopPacket { pts_90k, sync, data_4byte: vec![0, 0, 0, 1, 0x65] };
+        let mut clock = crate::MseClock::default();
+        let first: Vec<_> = (0..4).map(|i| pkt(i * 3750, i == 0)).collect();
+        let (seg1, ..) = crate::build_fmp4_segment(1, &first, &[], 3750, &mut clock).unwrap();
+        let (base1, samples1) = fmp4_segment_clock(&seg1);
+        assert_eq!(base1, 0);
+        assert_eq!(samples1.iter().map(|s| s.1).collect::<Vec<_>>(), [0, 3750, 7500, 11250]);
+        let end1 = base1 + samples1.iter().map(|s| s.2).sum::<i64>();
+        let second = [pkt(5 * 3750, false), pkt(4 * 3750, false)];
+        let (seg2, start2, end2) = crate::build_fmp4_segment(2, &second, &[], 3750, &mut clock).unwrap();
+        let (base2, samples2) = fmp4_segment_clock(&seg2);
+        assert!(base2 > samples1[3].0 && base2 <= end1, "the second segment starts decoding at {base2}, within ({}, {end1}]", samples1[3].0);
+        assert_eq!(samples2.iter().map(|s| s.1).collect::<Vec<_>>(), [5 * 3750, 4 * 3750]);
+        for &(dts, pts, _) in samples1.iter().chain(&samples2) {
+            assert!(dts <= pts, "picture at {pts} decodes later, at {dts}");
+        }
+        assert!(samples1[3].0 < samples2[0].0 && samples2[0].0 < samples2[1].0, "decode times rise");
+        assert_eq!((start2, end2), (4.0 * 3750.0 / 90_000.0, 6.0 * 3750.0 / 90_000.0));
     }
 
     /// At the end of each group the last picture has no RPU, and a block without a picture has it.

@@ -34,6 +34,28 @@ internal fun evaluateForegroundVaultLock(
     return ForegroundVaultLockDecision(shouldLock = false)
 }
 
+/** The lock screen state an unlock prompt drives. */
+internal data class VaultLockUi(
+    val busy: Boolean,
+    val error: String?,
+    val manualLock: Boolean,
+    val promptedForCurrentLock: Boolean,
+    val autoUnlockRequested: Boolean,
+)
+
+/**
+ * A prompt that ended without the key always leaves the Unlock button enabled with the reason shown.
+ * When the system took the prompt away (activity stopped, or not resumed yet), the lock screen prompts
+ * again once resumed; any other outcome waits for the user to tap Unlock.
+ */
+internal fun VaultLockUi.afterPromptFailure(failure: VaultPromptFailure): VaultLockUi = copy(
+    busy = false,
+    error = failure.message,
+    manualLock = !failure.retryOnResume,
+    promptedForCurrentLock = true,
+    autoUnlockRequested = autoUnlockRequested || failure.retryOnResume,
+)
+
 internal fun shouldLockVaultOnForeground(
     vaultConfigured: Boolean,
     vaultCurrentlyLocked: Boolean,

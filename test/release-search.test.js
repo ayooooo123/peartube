@@ -2,7 +2,8 @@
 // doubled, and a slow indexer does not hold back the others. Provider answers are recorded
 // fixtures served from a local HTTP server.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,11 +13,75 @@ import { parseRelease, rankCandidates } from '../src/external/release-parser.js'
 import { executeUnifiedSearch } from '../src/external/unified.js'
 
 // A Prowlarr answer for the text search `weeds`: newest first, 70 unrelated releases whose names
-// contain "weed" (`Tumbleweeds`, `Weed Wars`, high seeders, 2160p) ahead of 7 Weeds (2005) releases.
-const WEEDS_XML = readFileSync(
-  new URL('./fixtures/release-search/weeds-torznab.xml', import.meta.url),
-  'utf8'
-)
+// contain "weed" (`Tumbleweeds`, `Weed Wars`, high seeders, 2160p) ahead of 7 Weeds (2005) releases
+// (names as listed by public indexers). Kept in this file so the test also runs on older trees.
+const NOISE_NAMES = [
+  'Tumbleweeds.2016',
+  'Weed.Wars',
+  'Killer.Weed',
+  'The.Weed.Lady',
+  'Weed.Country',
+  'Weeds.and.Wildflowers',
+  'Seaweed.Secrets',
+  'Tumbleweed.Tales',
+  'Weed.Nation',
+  'Weedmaps.Live',
+  'Duckweed',
+  'Weed.the.People'
+]
+const NOISE_TAGS = [
+  (y) => `${y}.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-EPSiLON`,
+  (y, e) => `S02E${e}.1080p.WEB-DL.DDP5.1.H.264-NTb`,
+  (y, e) => `S03E${e}.2160p.WEB-DL.DV.HDR.DDP5.1.Atmos-FLUX`,
+  (y) => `${y}.1080p.BluRay.x264.DTS-HD.MA.5.1-FGT`,
+  (y, e) => `S02E${e}.720p.HDTV.x264-KILLERS`,
+  (y, e) => `S03E${e}.2160p.AMZN.WEB-DL.DDP5.1.HDR.H.265-SMURF`
+]
+const WEEDS_ROWS = [
+  ['Weeds.S01E01.You.Cant.Miss.the.Bear.720p.HDTV.x264-ORENJI', 610e6, 6],
+  ['Weeds.S01.1080p.BluRay.x265-RARBG', 5100e6, 29],
+  [
+    'Weeds (2005) Season 1-8 S01-S08 (1080p BluRay x265 HEVC 10bit AAC 7.1 Silence) REPACK [QxR]',
+    90e9,
+    46
+  ],
+  ['Weeds 2005 Complete Seasons 1 to 8 1080p BluRay x265-RARBG', 60e9, 29],
+  ['Weeds.S01E02.Free.Goat.720p.HDTV.x264-ORENJI', 600e6, 4],
+  ['Weeds.S03E05.Release.the.Hounds.720p.HDTV.x264-ORENJI', 620e6, 9],
+  ['Weeds.S01.1080p.BluRay.REMUX.AVC.TrueHD.5.1-NOGRP', 66e9, 3]
+]
+function weedsTorznabXml() {
+  const rows = Array.from({ length: 70 }, (_, i) => {
+    const tag = NOISE_TAGS[i % 6]([2015, 2018, 2021][Math.floor(i / 3) % 3], `0${(i % 9) + 1}`)
+    return [`${NOISE_NAMES[i % 12]}.${tag}`, 4e9 + i * 1e8, 200 + ((37 * i) % 900)]
+  }).concat(WEEDS_ROWS)
+  const items = rows.map(([title, size, seeders], i) => {
+    const hash = createHash('sha1').update(title).digest('hex')
+    const day = String((i % 28) + 1).padStart(2, '0')
+    return [
+      '    <item>',
+      `      <title>${title}</title>`,
+      `      <guid>fixture-${i}</guid>`,
+      `      <pubDate>Mon, ${day} Dec 2026 00:00:00 +0000</pubDate>`,
+      `      <size>${size}</size>`,
+      `      <link>magnet:?xt=urn:btih:${hash}&amp;dn=${encodeURIComponent(title)}</link>`,
+      `      <torznab:attr name="seeders" value="${seeders}"/>`,
+      `      <torznab:attr name="infohash" value="${hash}"/>`,
+      '    </item>'
+    ].join('\n')
+  })
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">',
+    '  <channel>',
+    '    <title>Prowlarr</title>',
+    ...items,
+    '  </channel>',
+    '</rss>',
+    ''
+  ].join('\n')
+}
+const WEEDS_XML = weedsTorznabXml()
 const isWeeds = (title) => /^weeds\b(?![ .]and\b)/i.test(title)
 
 async function torznabServer(t, { delayMs = 0, body = WEEDS_XML } = {}) {

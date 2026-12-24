@@ -44,6 +44,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -61,6 +62,10 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URLDecoder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 @RunWith(RobolectricTestRunner::class)
@@ -147,7 +152,7 @@ class SearchRoomTest {
         assertEquals("@channel", model.query.value)
     }
 
-    private fun replyCatalog(client: Socket, reply: JSONObject) {
+    private fun replyCatalog(client: Socket, answer: (type: String, query: String) -> JSONObject) {
         val input = client.getInputStream().buffered()
         val head = StringBuilder()
         while (!head.endsWith("\r\n\r\n")) {
@@ -159,7 +164,11 @@ class SearchRoomTest {
         repeat(length) { input.read() }
         val request = head.toString().substringBefore(" HTTP/")
         val catalog = request.startsWith("GET /v1/catalog/browse?")
-        val body = (if (catalog) reply else JSONObject().put("error", "not in this test")).toString().toByteArray()
+        val params = request.substringAfter('?', "").split('&').associate {
+            URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
+        }
+        val reply = if (catalog) answer(params["type"].orEmpty(), params["q"].orEmpty()) else null
+        val body = (reply ?: JSONObject().put("error", "not in this test")).toString().toByteArray()
         val status = if (catalog) "200 OK" else "404 Not Found"
         val header = "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\n" +
             "Connection: close\r\n\r\n"
@@ -169,13 +178,19 @@ class SearchRoomTest {
         }
     }
 
-    private fun withCatalogReply(reply: JSONObject, block: () -> Unit) {
+    private fun withCatalogReply(reply: JSONObject, block: () -> Unit) = withCatalogApi(emptyList(), { _, _ -> reply }, block)
+
+    private fun withCatalogApi(
+        entries: List<Entry>,
+        answer: (type: String, query: String) -> JSONObject,
+        block: () -> Unit,
+    ) {
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val serving = thread(isDaemon = true) {
             while (true) {
                 val client = try { server.accept() } catch (_: SocketException) { break }
                 thread(isDaemon = true) {
-                    try { client.use { replyCatalog(it, reply) } } catch (_: IOException) {}
+                    try { client.use { replyCatalog(it, answer) } } catch (_: IOException) {}
                 }
             }
         }
@@ -184,7 +199,7 @@ class SearchRoomTest {
         model.javaClass.getDeclaredField("lastLoadedApiUrl").apply { isAccessible = true }.set(model, apiUrl)
         model.status.value = Status.from(JSONObject().put("apiUrl", apiUrl))
         try {
-            showSearch(Room.Watch)
+            showSearch(Room.Watch, entries)
             block()
         } finally {
             server.close()
@@ -217,6 +232,162 @@ class SearchRoomTest {
             rule.onNode(
                 hasText("Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."),
             ).assertIsDisplayed()
+        }
+    }
+
+    // Made-up library films. Several hold "the", which alone must not match a query with a meaningful word.
+    private val watchLibrary = listOf(
+        "tt9000001" to "Transformers: Dark of the Moon",
+        "tt9000002" to "The Godfather",
+        "tt9000003" to "The Matrix",
+        "tt9000004" to "Back to the Future",
+        "tt9000005" to "The Care Bears Movie",
+        "tt9000006" to "The Italian Job",
+        "tt9000007" to "The Lord of the Rings: The Return of the King",
+    )
+
+    private fun watchEntries(films: List<Pair<String, String>>) = films.map { (imdb, title) -> entry("imdb:$imdb", title) }
+
+    private fun catalogItem(imdb: String, title: String, year: Int, type: String = "movie", rating: String = "7.5") =
+        JSONObject().put("imdbId", imdb).put("id", "imdb:$imdb").put("type", type).put("title", title)
+            .put("year", year).put("rating", rating)
+
+    // Made-up catalog answers, as a public catalog would give them for each query.
+    private val watchCatalog: Map<String, List<JSONObject>> = mapOf(
+        "the waltons" to listOf(catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9")),
+        "the waltns" to listOf(catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9")),
+        "weeds" to listOf(catalogItem("tt9100002", "Weeds", 2005, "series", "7.9")),
+        "the office" to listOf(catalogItem("tt9100003", "The Office", 2005, "series", "9.0")),
+        "the bear" to listOf(catalogItem("tt9100005", "The Bear", 2022, "series", "8.5")),
+        "it" to listOf(catalogItem("tt9100006", "It", 2017, "movie", "7.3")),
+        "lord of the rings" to listOf(
+            catalogItem("tt9100010", "The Lord of the Rings: The Fellowship of the Ring", 2001, "movie", "8.9"),
+            catalogItem("tt9000007", "The Lord of the Rings: The Return of the King", 2003, "movie", "9.0"),
+        ),
+    )
+
+    private fun answerWatchCatalog(type: String, query: String): JSONObject {
+        val items = watchCatalog[query].orEmpty().filter { it.getString("type") == type }
+        return JSONObject().put("items", JSONArray(items))
+    }
+
+    /** The title shown highest in the Watch list among [titles], or null when none shows. */
+    private fun topmost(titles: Collection<String>): String? = titles.mapNotNull { title ->
+        rule.onAllNodes(hasText(title), useUnmergedTree = true).fetchSemanticsNodes()
+            .minOfOrNull { it.boundsInRoot.top }?.let { title to it }
+    }.minByOrNull { it.second }?.first
+
+    private fun shown(title: String) =
+        rule.onAllNodes(hasText(title), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+
+    private fun shot(name: String) {
+        val dir = System.getenv("PEARTUBE_WATCH_SEARCH_SHOTS") ?: return
+        rule.waitForIdle()
+        val window = activity.window.decorView
+        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle { window.draw(Canvas(image)) }
+        File(dir).apply { mkdirs() }.resolve("phone-$name.png").outputStream().use {
+            assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it))
+        }
+        image.recycle()
+    }
+
+    @Test fun watchSearchRanksLibraryAndCatalogTitlesByRelevance() {
+        // query to (titles one of which must show highest, library titles that must not show)
+        val cases = listOf(
+            Triple("the waltons", setOf("The Waltons"), watchLibrary.map { it.second }),
+            Triple("the waltns", setOf("The Waltons"), watchLibrary.map { it.second }),
+            Triple("weeds", setOf("Weeds"), watchLibrary.map { it.second }),
+            Triple("the office", setOf("The Office"), watchLibrary.map { it.second }),
+            Triple("the bear", setOf("The Bear"), listOf("Transformers: Dark of the Moon", "The Godfather", "The Matrix")),
+            Triple("it", setOf("It"), listOf("Transformers: Dark of the Moon", "The Godfather")),
+            Triple(
+                "lord of the rings",
+                setOf("The Lord of the Rings: The Return of the King", "The Lord of the Rings: The Fellowship of the Ring"),
+                listOf("The Matrix", "Transformers: Dark of the Moon"),
+            ),
+        )
+        val failures = mutableListOf<String>()
+        withCatalogApi(watchEntries(watchLibrary), ::answerWatchCatalog) {
+            for ((query, first, absent) in cases) {
+                awaitCatalog(query)
+                val candidates = watchLibrary.map { it.second } + watchCatalog[query].orEmpty().map { it.getString("title") }
+                val top = topmost(candidates)
+                if (top == null || top !in first) failures += "\"$query\": $top shows first, not one of $first"
+                absent.filter(::shown).forEach { failures += "\"$query\" shows unrelated library title $it" }
+                if (query == "the waltons") shot("the-waltons")
+            }
+            // Fellowship and Return of the King both show for a meaningful multi-word query.
+            awaitCatalog("lord of the rings")
+            if (!shown("The Lord of the Rings: The Fellowship of the Ring")) failures += "lord of the rings: Fellowship missing"
+        }
+        assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    private val waltonsLibrary = listOf("tt9100001" to "The Waltons")
+
+    @Test fun watchSearchShowsCatalogFailureBesideALibraryMatch() {
+        withCatalogApi(watchEntries(waltonsLibrary), { _, _ -> JSONObject().put("error", "Catalog answered 500") }) {
+            awaitCatalog("waltons")
+            rule.onAllNodes(hasText("The Waltons"), useUnmergedTree = true).onFirst().assertExists()
+            shot("catalog-failed-with-library-hit")
+            rule.onNode(hasText("Catalog answered 500")).assertIsDisplayed()
+        }
+    }
+
+    @Test fun watchSearchShowsMetadataOffBesideALibraryMatch() {
+        withCatalogApi(watchEntries(waltonsLibrary), { _, _ -> JSONObject().put("note", "Clearnet metadata disabled") }) {
+            awaitCatalog("waltons")
+            rule.onAllNodes(hasText("The Waltons"), useUnmergedTree = true).onFirst().assertExists()
+            rule.onNode(
+                hasText("Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."),
+            ).assertIsDisplayed()
+        }
+    }
+
+    @Test fun watchSearchShowsCatalogLoadingBesideALibraryMatchThenTheCatalogTitles() {
+        val gate = CountDownLatch(1)
+        // A cold public catalog search round trip (about 100 to 220 ms measured); overridable for timing runs.
+        val latencyMs = System.getenv("PEARTUBE_WATCH_CATALOG_LATENCY_MS")?.toLongOrNull() ?: 220L
+        val gated = AtomicBoolean(true)
+        val answer = { type: String, _: String ->
+            if (gated.get()) gate.await(10, TimeUnit.SECONDS) else Thread.sleep(latencyMs)
+            val items = if (type != "series") emptyList() else listOf(
+                catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9"),
+                catalogItem("tt9100013", "The Waltons Homecoming", 1971, "series", "7.4"),
+            )
+            JSONObject().put("items", JSONArray(items))
+        }
+        withCatalogApi(watchEntries(waltonsLibrary), answer) {
+            rule.waitForIdle()
+            model.query.value = "waltons"
+            rule.waitUntil(5_000) {
+                rule.waitForIdle()
+                model.catalogSearch.value.let { it.query == "waltons" && it.busy }
+            }
+            rule.waitForIdle()
+            rule.onAllNodes(hasText("The Waltons"), useUnmergedTree = true).onFirst().assertExists()
+            shot("catalog-loading-with-library-hit")
+            try {
+                rule.onNode(hasText("Searching movies & TV…")).assertIsDisplayed()
+            } finally {
+                gate.countDown()
+            }
+            awaitCatalog("waltons")
+            result("The Waltons Homecoming")
+            rule.onNode(hasText("Searching movies & TV…")).assertDoesNotExist()
+
+            // Time from typing a new query to its first catalog title on screen, with the catalog answering
+            // after latencyMs. Harness wall time on the test machine, not a device measurement.
+            gated.set(false)
+            val started = System.nanoTime()
+            model.query.value = "the waltons"
+            rule.waitUntil(10_000) {
+                rule.waitForIdle()
+                model.catalogSearch.value.let { it.query == "the waltons" && !it.busy } && shown("The Waltons Homecoming")
+            }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            println("watch-search timing: first catalog title after $elapsedMs ms (catalog latency $latencyMs ms)")
         }
     }
 

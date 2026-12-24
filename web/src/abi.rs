@@ -880,6 +880,7 @@ pub unsafe extern "C" fn pt_open(ext_ptr: *const u8, ext_len: usize) -> i32 {
             video_next_pts: 0.0,
             video_seeded: false,
             drop_until_keyframe: false,
+            resume_floor_pts: None,
             client_clock: 0.0,
             video_hidden: false,
             replaying_hidden_gop: false,

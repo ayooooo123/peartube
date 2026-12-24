@@ -6070,7 +6070,8 @@ class TvModel(
         val currentPlay = _activePlayback.value ?: return
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
-        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
+        val discoverToRelay = activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && target == "relay"
+        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && !discoverToRelay) {
             // The player shows the state of the video page, and saveExternalVideo starts no second save while that
             // state is not Unsaved. An audio copy does not stop the tap.
             saveExternalVideo(
@@ -6088,7 +6089,8 @@ class TvModel(
                 val resolvedTarget = target ?: if (activeExt.homeRelayConfigured && !isLocalTorrent) "relay" else "local"
                 val res = loopbackApi.saveExternalStream(
                     token = activeExt.token,
-                    id = activeExt.id,
+                    url = activeExt.discoverUrl.takeIf { discoverToRelay },
+                    id = activeExt.discoverWatch?.acquireId?.takeIf { discoverToRelay && it.isNotBlank() } ?: activeExt.id,
                     title = activeExt.title,
                     year = activeExt.year,
                     target = resolvedTarget,

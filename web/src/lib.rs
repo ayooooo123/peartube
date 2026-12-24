@@ -29,7 +29,7 @@ use oxideav_core::{
     MediaType, Packet, PixelFormat, ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo,
     SubtitleCue, TimeBase, TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
 };
-#[cfg(feature = "full")]
+#[cfg(feature = "software")]
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
 
 pub(crate) fn push_json_str(out: &mut String, s: &str) {
@@ -81,7 +81,19 @@ pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
 
 pub const MAX_HIDDEN_GOPS: usize = 512;
 pub const MAX_GOP_PKTS: usize = 1024;
-pub(crate) const ENGINE_TIER: &str = if cfg!(feature = "full") { "full" } else { "lite" };
+pub(crate) const ENGINE_TIER: &str =
+    if cfg!(any(feature = "full", feature = "software")) { "full" } else { "lite" };
+
+/// The on-demand video codec pack that decodes `codec_id`, if one is built for it.
+pub(crate) fn video_pack_for_codec(codec_id: &str) -> Option<&'static str> {
+    match codec_id {
+        "h264" => Some("h264"),
+        "h265" | "hevc" => Some("h265"),
+        "vp9" | "vp8" => Some("vp9"),
+        "av1" => Some("av1"),
+        _ => None,
+    }
+}
 
 const PROBE_PAGE_SIZE: usize = 64 * 1024;
 const STREAM_PAGE_SIZE: usize = 256 * 1024;
@@ -183,6 +195,19 @@ fn build_core_context() -> RuntimeContext {
     ctx.codecs.register(CodecInfo::new(CodecId::new("wmv3")).tags([
         CodecTag::fourcc(b"WMV3"),
     ]));
+    // On-demand video codec packs register one decoder family into the lite core registry;
+    // the full engine registers every codec through `codecs::context()`.
+    #[cfg(feature = "video-h264")]
+    oxideav_h264::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-h265")]
+    oxideav_h265::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-vp9")]
+    {
+        oxideav_vp8::__oxideav_entry(&mut ctx);
+        oxideav_vp9::__oxideav_entry(&mut ctx);
+    }
+    #[cfg(feature = "video-av1")]
+    oxideav_av1::__oxideav_entry(&mut ctx);
     ctx
 }
 
@@ -1119,13 +1144,11 @@ impl MseVideoConfig {
         seq: u32,
         gop: &[GopPacket],
         lookahead: &[GopPacket],
-        min_dts_90k: &mut i64,
+        clock: &mut MseClock,
         out: Vec<u8>,
     ) -> Option<(Vec<u8>, f64, f64)> {
         match self.container {
-            MseContainer::Fmp4 => {
-                build_fmp4_segment_into(seq, gop, lookahead, self.frame_ticks_90k, min_dts_90k, out)
-            }
+            MseContainer::Fmp4 => build_fmp4_segment_into(seq, gop, lookahead, self.frame_ticks_90k, clock, out),
             MseContainer::WebM(_) => build_webm_clusters(gop, lookahead, self.frame_ticks_90k),
         }
     }
@@ -1236,7 +1259,7 @@ impl ResolvedVideoColor {
         Some(s)
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "software")]
     fn pixfmt_color_space(self) -> ColorSpace {
         match (self.matrix_id, self.full_range) {
             (2, true) => ColorSpace::Bt2020Full,
@@ -1485,6 +1508,64 @@ fn to_fmp4_sample_bytes(mut data: Vec<u8>, framing: NalFraming, kind: VideoCodec
             }
             out
         }
+    }
+}
+
+/// What software decode does with one compressed video packet (see `sw_video_pace`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwVideoPace {
+    Decode,
+    /// Skip this packet alone: no other picture references it.
+    DropDisposable,
+    /// Too far behind the clock: skip everything up to the next keyframe.
+    SkipToKeyframe,
+}
+
+/// Degradation order for a software decoder slower than real time. Disposable
+/// non-reference pictures go first, as soon as a picture is 90 ms late, so reference
+/// pictures keep their decode budget. Only past 1.5 s of lag (`gop_skip_ok`) does the
+/// rest of the GOP go, resuming clean at the next keyframe. A reference picture is never
+/// dropped alone: every later picture of its GOP would decode against a missing frame.
+/// Disposable pictures before the seek target or before `resume_floor` (open-GOP leading
+/// pictures after a skip, whose references are gone) are dropped too.
+/// `disposable` parses the packet only when a drop is on the table.
+fn sw_video_pace(
+    clock: f64,
+    pts: f64,
+    keyframe: bool,
+    gop_skip_ok: bool,
+    seek_target: Option<f64>,
+    resume_floor: Option<f64>,
+    disposable: impl FnOnce() -> bool,
+) -> SwVideoPace {
+    if keyframe {
+        return SwVideoPace::Decode;
+    }
+    if gop_skip_ok && clock > 0.5 && pts + 1.50 < clock {
+        return SwVideoPace::SkipToKeyframe;
+    }
+    let droppable_window = (clock > 0.25 && pts + 0.090 < clock)
+        || seek_target.is_some_and(|t| pts + 0.040 < t)
+        || resume_floor.is_some_and(|f| pts + 0.001 < f);
+    if droppable_window && disposable() {
+        SwVideoPace::DropDisposable
+    } else {
+        SwVideoPace::Decode
+    }
+}
+
+/// Output gate after a skip resumed at the keyframe shown at `floor`: a decoded picture
+/// shown before it is a leading picture that may reference frames the skip discarded,
+/// so it is never shown. The first picture at or after the floor clears it (output is
+/// in presentation order).
+fn shown_after_resume(floor: &mut Option<f64>, pts: f64) -> bool {
+    match *floor {
+        Some(f) if pts + 0.001 < f => false,
+        Some(_) => {
+            *floor = None;
+            true
+        }
+        None => true,
     }
 }
 
@@ -3074,6 +3155,30 @@ struct GopPacket {
     data_4byte: Vec<u8>,
 }
 
+/// Where the next fMP4 video segment starts, in 90 kHz ticks.
+///
+/// A picture must be decoded before it is shown, so every sample's decode time stays at or
+/// below its presentation time. A browser handed a sample with a later decode time (a negative
+/// composition offset) removes buffered pictures around it as overlaps, which splits the
+/// buffered range and freezes the picture at the gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MseClock {
+    /// The lowest presentation time the next segment may start at.
+    pts: i64,
+    /// The lowest decode time the next sample may take: one tick after the last one.
+    dts: i64,
+    /// How far decode times run behind the presentation-ordered slots; it only grows, so decode
+    /// times never step back.
+    lead: i64,
+}
+
+impl MseClock {
+    /// The clock of a stream whose first keyframe shows at `pts_90k`.
+    fn starting_at(pts_90k: i64) -> Self {
+        Self { pts: pts_90k, dts: 0, lead: 0 }
+    }
+}
+
 /// The first HEVC `NAL_UNSPEC62` (Dolby Vision RPU) in a 4-byte length-prefixed sample.
 fn find_hevc_rpu_nal(sample: &[u8]) -> Option<&[u8]> {
     let mut pos = 0usize;
@@ -3162,16 +3267,16 @@ fn effective_mse_min_emit(mse_seq: u32, min_emit: usize, gop: &[GopPacket]) -> u
 }
 
 /// Returns `true` when `gop[..k]` forms a gap-free contiguous PTS sequence starting at
-/// `min_dts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
+/// `next_pts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
 /// cuts without waiting for extra trailing lookahead frames.
-fn is_contiguous_pts_prefix(gop: &[GopPacket], min_dts_90k: i64, frame_ticks_90k: i64) -> bool {
+fn is_contiguous_pts_prefix(gop: &[GopPacket], next_pts_90k: i64, frame_ticks_90k: i64) -> bool {
     if gop.len() < 2 || frame_ticks_90k <= 0 {
         return false;
     }
     let mut pts: Vec<i64> = gop.iter().map(|p| p.pts_90k.max(0)).collect();
     pts.sort_unstable();
     let max_step = (frame_ticks_90k * 5) / 4 + 2;
-    if (pts[0] - min_dts_90k.max(0)).abs() > max_step {
+    if (pts[0] - next_pts_90k.max(0)).abs() > max_step {
         return false;
     }
     pts.windows(2).all(|w| {
@@ -3216,9 +3321,9 @@ fn build_fmp4_segment(
     gop: &[GopPacket],
     lookahead: &[GopPacket],
     frame_90k: i64,
-    min_dts_90k: &mut i64,
+    clock: &mut MseClock,
 ) -> Option<(Vec<u8>, f64, f64)> {
-    build_fmp4_segment_into(seq, gop, lookahead, frame_90k, min_dts_90k, Vec::new())
+    build_fmp4_segment_into(seq, gop, lookahead, frame_90k, clock, Vec::new())
 }
 
 fn build_fmp4_segment_into(
@@ -3226,7 +3331,7 @@ fn build_fmp4_segment_into(
     gop: &[GopPacket],
     lookahead: &[GopPacket],
     frame_90k: i64,
-    min_dts_90k: &mut i64,
+    clock: &mut MseClock,
     mut out: Vec<u8>,
 ) -> Option<(Vec<u8>, f64, f64)> {
     if gop.is_empty() {
@@ -3238,24 +3343,48 @@ fn build_fmp4_segment_into(
         .map(|p| p.pts_90k.max(0))
         .collect();
     sorted_pts.sort_unstable();
-    let mut dts = Vec::with_capacity(gop.len());
-    let mut prev = *min_dts_90k - 1;
-    for &p in &sorted_pts[..gop.len()] {
+    // Slot `i` is the `i`-th lowest presentation time, kept strictly rising: the decode clock
+    // of a stream without reordering.
+    let mut slots = Vec::with_capacity(sorted_pts.len());
+    let mut prev = clock.pts - 1;
+    for &p in &sorted_pts {
         let cur = p.max(prev + 1).max(0);
-        dts.push(cur);
+        slots.push(cur);
         prev = cur;
     }
-    let last_dts = *dts.last().unwrap_or(&0);
-    let end_dts = sorted_pts
+    let last_slot = slots[gop.len() - 1];
+    let end_slot = sorted_pts
         .get(gop.len())
         .copied()
-        .filter(|&n| n > last_dts)
-        .unwrap_or_else(|| last_dts + frame_90k.max(1));
-    *min_dts_90k = end_dts;
+        .filter(|&n| n > last_slot)
+        .unwrap_or_else(|| last_slot + frame_90k.max(1));
+    // A reordered picture shows before its slot; run decode times behind the slots by the
+    // largest such lead so far, so no picture shows before it decodes.
+    let lead = gop
+        .iter()
+        .zip(&slots)
+        .map(|(p, &slot)| slot - p.pts_90k.max(0))
+        .fold(clock.lead, i64::max);
+    // Where the lead does not fit above the previous decode time (at the very start of a stream,
+    // or when it grew in this segment) those few samples get one-tick decode steps until it is
+    // reached.
+    let mut floor = clock.dts;
+    let dts: Vec<i64> = slots[..gop.len()]
+        .iter()
+        .map(|&slot| {
+            let d = (slot - lead).max(floor);
+            floor = d + 1;
+            d
+        })
+        .collect();
+    let end_dts = (end_slot - lead).max(floor);
+    // The next segment may start decoding before `end_dts`: the lead can still grow, and
+    // `end_slot` is a guess when no lookahead shows the next picture.
+    *clock = MseClock { pts: end_slot, dts: floor, lead };
 
     let base_decode_time = dts[0] as u64;
     let start_secs = (sorted_pts[0] as f64) / (VIDEO_TIMESCALE as f64);
-    let end_secs = (end_dts as f64) / (VIDEO_TIMESCALE as f64);
+    let end_secs = (end_slot as f64) / (VIDEO_TIMESCALE as f64);
     let moof_body_size = 16 + 64 + gop.len() * 16;
     let moof_size = 8 + moof_body_size;
     let payload_bytes: usize = gop.iter().map(|p| p.data_4byte.len()).sum();
@@ -3854,6 +3983,9 @@ struct WebSession {
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
+    /// Presentation time of the keyframe a skip resumed at: pictures shown before it are
+    /// open-GOP leading pictures whose references the skip discarded (see `sw_video_pace`).
+    resume_floor_pts: Option<f64>,
     client_clock: f64,
     video_hidden: bool,
     replaying_hidden_gop: bool,
@@ -3865,7 +3997,7 @@ struct WebSession {
     hidden_gop_bytes: usize,
     mse_gop: Vec<GopPacket>,
     mse_seq: u32,
-    mse_min_dts: i64,
+    mse_clock: MseClock,
     mse_started: bool,
     seek_target: Option<f64>,
     audio_seek_target: Option<f64>,
@@ -4112,6 +4244,7 @@ impl WebSession {
         self.video_next_pts = self.seek_target.unwrap_or(0.0);
         self.video_seeded = false;
         self.drop_until_keyframe = false;
+        self.resume_floor_pts = None;
         self.client_clock = self.seek_target.unwrap_or(0.0);
         self.replaying_hidden_gop = false;
         self.hidden_skipped_video = false;
@@ -4123,7 +4256,7 @@ impl WebSession {
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
         self.mse_seq = 0;
-        self.mse_min_dts = 0;
+        self.mse_clock = MseClock::default();
         self.mse_started = false;
     }
 
@@ -5127,7 +5260,7 @@ impl WebSession {
             self.recycle_buf(packed);
         }
 
-        #[cfg(feature = "full")]
+        #[cfg(feature = "software")]
         {
             let info = FrameInfo::new(fmt, w, h);
             let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
@@ -5144,7 +5277,7 @@ impl WebSession {
                 }
             }
         }
-        #[cfg(not(feature = "full"))]
+        #[cfg(not(feature = "software"))]
         {
             let _ = (vf, pts, fmt, frame_color);
         }
@@ -5169,7 +5302,7 @@ impl WebSession {
                     return;
                 }
                 self.mse_started = true;
-                self.mse_min_dts = pts_90k;
+                self.mse_clock = MseClock::starting_at(pts_90k);
             }
             let data_4byte = to_fmp4_sample_bytes(pkt.data, framing, kind);
             if !data_4byte.is_empty() {
@@ -5188,7 +5321,7 @@ impl WebSession {
             let frame_ticks_90k = self.mse_cfg.as_ref().map_or(0, |c| c.frame_ticks_90k);
             let early_contig_cut = (self.mse_seq <= 3
                 && self.mse_gop.len() >= min_emit.max(2)
-                && is_contiguous_pts_prefix(&self.mse_gop, self.mse_min_dts, frame_ticks_90k))
+                && is_contiguous_pts_prefix(&self.mse_gop, self.mse_clock.pts, frame_ticks_90k))
             .then_some(self.mse_gop.len());
             if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead).or(early_contig_cut) {
                 let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
@@ -5210,7 +5343,7 @@ impl WebSession {
                         self.mse_seq,
                         &chunk,
                         &self.mse_gop,
-                        &mut self.mse_min_dts,
+                        &mut self.mse_clock,
                         seg_buf,
                     )
                 {
@@ -5271,32 +5404,41 @@ impl WebSession {
             .filter(|_| tb.is_valid())
             .map(|t| tb.seconds_of(t).max(0.0));
 
-        // Pre-decode recovery: skip whole GOPs on >1.5s starvation, or skip disposable non-reference H.264 B-frames before decoding.
+        // Pre-decode recovery when software decode falls behind the clock: drop disposable
+        // non-reference pictures first, and skip the rest of the GOP only past 1.5 s of lag.
         if self.drop_until_keyframe {
             if !pkt.flags.keyframe {
                 return;
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
+            self.resume_floor_pts = pkt_pts_secs;
             if let Some(dec) = self.video_dec.as_mut() {
                 let _ = dec.flush();
             }
         } else if let Some(est) = pkt_pts_secs {
             // AVI picture times rely on uninterrupted decode; dropping a GOP labels later pictures with earlier times.
-            if self.container != "avi" && !self.replaying_hidden_gop && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe {
-                self.drop_until_keyframe = true;
-                return;
-            }
-            let drop_b = (self.client_clock > 0.25 && est + 0.090 < self.client_clock)
-                || self.seek_target.is_some_and(|t| est + 0.040 < t);
-            if drop_b
-                && !pkt.flags.keyframe
-                && ((vm.codec_kind == VideoCodecKind::H264
-                    && is_droppable_h264_nonref(&pkt.data, vm.h264_framing))
-                    || (vm.codec_kind == VideoCodecKind::Hevc
-                        && is_droppable_hevc_nonref(&pkt.data, vm.h264_framing)))
-            {
-                return;
+            let gop_skip_ok = self.container != "avi" && !self.replaying_hidden_gop;
+            let pace = sw_video_pace(
+                self.client_clock,
+                est,
+                pkt.flags.keyframe,
+                gop_skip_ok,
+                self.seek_target,
+                self.resume_floor_pts,
+                || match vm.codec_kind {
+                    VideoCodecKind::H264 => is_droppable_h264_nonref(&pkt.data, vm.h264_framing),
+                    VideoCodecKind::Hevc => is_droppable_hevc_nonref(&pkt.data, vm.h264_framing),
+                    _ => false,
+                },
+            );
+            match pace {
+                SwVideoPace::Decode => {}
+                SwVideoPace::DropDisposable => return,
+                SwVideoPace::SkipToKeyframe => {
+                    self.drop_until_keyframe = true;
+                    return;
+                }
             }
         }
 
@@ -5339,6 +5481,9 @@ impl WebSession {
                         .unwrap_or(self.video_next_pts)
                 };
                 self.video_next_pts = pts_secs + vm.frame_dur;
+                if !shown_after_resume(&mut self.resume_floor_pts, pts_secs) {
+                    continue;
+                }
                 if first_frame.is_none() {
                     first_frame = Some((vf, pts_secs, w, h, fmt));
                 } else {
@@ -5629,7 +5774,7 @@ impl WebSession {
                     self.out_queue.push_back(OutItem::DoviP5Params(bytes));
                 }
                 if let Some((seg, start, end)) =
-                    cfg.media_segment_into(self.mse_seq, &gop, &[], &mut self.mse_min_dts, seg_buf)
+                    cfg.media_segment_into(self.mse_seq, &gop, &[], &mut self.mse_clock, seg_buf)
                 {
                     self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
@@ -6173,11 +6318,11 @@ mod tests {
         let ippp: Vec<GopPacket> = (0..4).map(|i| mk(i, i == 0)).collect();
         let cut0 = find_mse_cut(&ippp, min0, la0).expect("4 I-P frames must emit 2-frame Seg 0");
         assert_eq!(cut0, 2);
-        let mut min_dts = 0i64;
-        let (_seg0, s0, e0) = build_fmp4_segment(1, &ippp[..cut0], &ippp[cut0..], 3750, &mut min_dts).unwrap();
+        let mut clock = MseClock::default();
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &ippp[..cut0], &ippp[cut0..], 3750, &mut clock).unwrap();
         assert!((s0 - 0.0).abs() < 1e-6);
         assert!((e0 - (2.0 * 3750.0 / 90_000.0)).abs() < 1e-6, "exact 2-frame duration");
-        assert_eq!(min_dts, 2 * 3750);
+        assert_eq!(clock.pts, 2 * 3750);
 
         // 2. Blu-ray HEVC B-pyramid (`sps_reorder = 2`: 0, 3, 1, 2, 6, 4, 5):
         //    must NOT cut inside the first mini-GOP; cuts cleanly at k=4 with exact end_dts = 4*3750.
@@ -6194,10 +6339,10 @@ mod tests {
             }
         }
         assert_eq!(cut_at, Some((6, 4)), "I-B-B-P cuts at k=4 after 6 frames (vs 8 previously)");
-        let mut min_dts2 = 0i64;
-        let (_seg0, s0, e0) = build_fmp4_segment(1, &gop[..4], &gop[4..], 3750, &mut min_dts2).unwrap();
+        let mut clock2 = MseClock::default();
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &gop[..4], &gop[4..], 3750, &mut clock2).unwrap();
         assert_eq!(s0, 0.0);
-        assert_eq!(min_dts2, 4 * 3750, "exact next mini-GOP PTS 4");
+        assert_eq!(clock2.pts, 4 * 3750, "exact next mini-GOP PTS 4");
         assert!((e0 - (4.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
 
         // 3. 4-frame B-pyramid (`sps_reorder = 3`: 0, 4, 2, 1, 3, 8, 6, 5, 7):
@@ -6215,9 +6360,9 @@ mod tests {
             }
         }
         assert_eq!(cut3, Some((8, 5)));
-        let mut min_dts3 = 0i64;
-        let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut min_dts3).unwrap();
-        assert_eq!(min_dts3, 5 * 3750, "exact next mini-GOP PTS 5");
+        let mut clock3 = MseClock::default();
+        let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut clock3).unwrap();
+        assert_eq!(clock3.pts, 5 * 3750, "exact next mini-GOP PTS 5");
         assert!((end3 - (5.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
     }
 
@@ -6257,9 +6402,8 @@ mod tests {
             sync: true,
             data_4byte: vec![0xAB; 4_500_000],
         };
-        let mut min_dts = 0i64;
-        let (seg, _s, _e) =
-            build_fmp4_segment_into(1, &[pkt], &[], 3750, &mut min_dts, seed).unwrap();
+        let mut clock = MseClock::default();
+        let (seg, _s, _e) = build_fmp4_segment_into(1, &[pkt], &[], 3750, &mut clock, seed).unwrap();
         assert_eq!(seg.capacity(), seg.len(), "reserve_exact must avoid 2x capacity overshoot");
         assert!(seg.capacity() < 5_000_000, "capacity must stay tight around 4.5 MiB, got {}", seg.capacity());
     }
@@ -6389,6 +6533,48 @@ mod tests {
         WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_812, false, 70 * 1024 * 1024), Some(tb), 19.0, true);
         assert_eq!(gops.len(), 2, "oversized hidden non-keyframe must not clear valid active GOPs");
         assert_eq!(gops[0][0].pts, Some(19_180));
+    }
+
+    #[test]
+    fn slow_software_decode_drops_disposable_pictures_before_skipping_the_gop() {
+        use SwVideoPace::*;
+        let pace = |pts: f64, keyframe: bool, disposable: bool, gop_skip_ok: bool| {
+            sw_video_pace(10.0, pts, keyframe, gop_skip_ok, None, None, || disposable)
+        };
+        // 200 ms late: the disposable B picture goes, the reference picture is still decoded.
+        assert_eq!(pace(9.80, false, true, true), DropDisposable);
+        assert_eq!(pace(9.80, false, false, true), Decode);
+        // On time: nothing is dropped.
+        assert_eq!(pace(10.05, false, true, true), Decode);
+        // 1.6 s late: the rest of the GOP goes, and decode resumes at the keyframe.
+        assert_eq!(pace(8.40, false, false, true), SkipToKeyframe);
+        assert_eq!(pace(8.40, true, false, true), Decode);
+        // Containers whose times need uninterrupted decode (AVI) never skip a GOP.
+        assert_eq!(pace(8.40, false, false, false), Decode);
+        assert_eq!(pace(8.40, false, true, false), DropDisposable);
+    }
+
+    #[test]
+    fn leading_pictures_after_a_gop_skip_are_never_shown() {
+        use SwVideoPace::*;
+        // The skip resumed at an open-GOP keyframe shown at 20.0 s; the decoder is ahead of
+        // the 19.9 s clock, so nothing is late.
+        let mut floor = Some(20.0);
+        let pace = |pts: f64, disposable: bool, floor: Option<f64>| {
+            sw_video_pace(19.9, pts, false, true, None, floor, || disposable)
+        };
+        // A disposable leading picture references the discarded GOP: it is not decoded.
+        assert_eq!(pace(19.958, true, floor), DropDisposable);
+        // A reference leading picture must still be decoded (later pictures may list it) ...
+        assert_eq!(pace(19.917, false, floor), Decode);
+        // ... but it is never shown.
+        assert!(!shown_after_resume(&mut floor, 19.917));
+        assert_eq!(floor, Some(20.0));
+        // The keyframe and the pictures after it show normally and clear the gate.
+        assert!(shown_after_resume(&mut floor, 20.0));
+        assert_eq!(floor, None);
+        assert!(shown_after_resume(&mut floor, 20.042));
+        assert_eq!(pace(20.042, true, floor), Decode);
     }
 }
 

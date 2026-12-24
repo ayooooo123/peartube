@@ -6,7 +6,14 @@ const ASSET_VER = (() => {
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of ['../web/assets/peartube_web.wasm', '../web/assets/peartube_web_lite.wasm']) {
+    for (const rel of [
+    '../web/assets/peartube_web.wasm',
+    '../web/assets/peartube_web_lite.wasm',
+    '../web/assets/peartube_web_h264.wasm',
+    '../web/assets/peartube_web_h265.wasm',
+    '../web/assets/peartube_web_vp9.wasm',
+    '../web/assets/peartube_web_av1.wasm'
+  ]) {
       try {
         const b = readFileSync(new URL(rel, import.meta.url))
         h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
@@ -10039,7 +10046,7 @@ function renderSharing () {
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
-      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
+      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
       stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
       stat(String(hr.bulkPeers || 0), 'relays copying from you')))
     if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
@@ -10051,7 +10058,9 @@ function renderSharing () {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
     lines.push(h('div', { class: 'listedit', style: 'margin-top:10px' }, relays.map(r => h('div', { class: 'entry' }, h('span', null, r.label, ' ',
-      h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, later && !running.has(r.label) ? 'Not applied yet' : running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
+      later && !running.has(r.label) ? h('span', { class: 'tag' }, 'Not applied yet')
+        : running.get(r.label)?.refused ? h('span', { class: 'tag warn' }, 'Key refused')
+          : h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
       h('button', { class: 'btn quiet', 'data-fk': 'hive-' + r.ref, onclick: e => act(e.currentTarget, () => saveSettings({ hiverelays: relays.filter(x => x !== r).map(x => x.ref) })) }, 'Remove')))))
   }
   redrawKeepingFocus($('hiveStatus'), lines)
@@ -10917,43 +10926,58 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       } }, 'Play')))
 }
 
+// Release search that shows each source's results as it answers: onUpdate(r) for every merged
+// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
+async function streamExternalSearch (body, onUpdate, isCurrent) {
+  let r = await api('/v1/external/search', { body: { ...body, partial: true } })
+  for (;;) {
+    if (!isCurrent()) return null
+    onUpdate(r)
+    if (!r || !r.searchId || r.complete !== false) return r
+    r = await api('/v1/external/search', { body: { ...body, partial: true, searchId: r.searchId, version: r.version } })
+  }
+}
+
+let extSourcesSeq = 0
 async function openExternalSources (item, trigger) {
   const dlg = $('extSourcesDlg')
   if (!dlg) return
+  const seq = ++extSourcesSeq
   $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
   say('extSourcesMsg', 'Searching PearTube and configured indexers…')
   $('extSourcesList').replaceChildren()
   openOverlay(dlg, trigger)
+  const body = {
+    id: item.id,
+    imdbId: item.imdbId,
+    type: item.type || 'movie',
+    title: item.title,
+    year: item.year || null,
+    season: item.season ?? null,
+    episode: item.episode ?? null
+  }
   try {
-    const r = await api('/v1/external/search', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
+    await streamExternalSearch(body, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
       }
-    })
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    if (!rows.length) {
-      let emptyMsg = 'No sources found. Configure indexers in Settings.'
-      if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-      else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
-      say('extSourcesMsg', emptyMsg)
-      return
-    }
-    say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.')
-    $('extSourcesList').replaceChildren(...rows)
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        let emptyMsg = 'No sources found. Configure indexers in Settings.'
+        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
+        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+        say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
+        return
+      }
+      say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.' + more)
+      $('extSourcesList').replaceChildren(...rows)
+    }, () => seq === extSourcesSeq && dlg.open)
   } catch (err) {
-    say('extSourcesMsg', err.message, true)
+    if (seq === extSourcesSeq) say('extSourcesMsg', err.message, true)
   }
 }
 
@@ -11371,22 +11395,24 @@ async function searchUnifiedStreams (words) {
   say('extUnifiedMsg', 'Searching streams and magnets…')
   list.replaceChildren()
   try {
-    const r = await api('/v1/external/search', { body: parsed })
-    if (seq !== unifiedSearchSeq) return
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-    }
-    if (!rows.length) {
-      wrap.hidden = true
-      list.replaceChildren()
-      return
-    }
-    say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.')
-    list.replaceChildren(...rows.slice(0, 24))
+    await streamExternalSearch(parsed, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
+      }
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        if (more) return say('extUnifiedMsg', 'Searching…' + more)
+        wrap.hidden = true
+        list.replaceChildren()
+        return
+      }
+      say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
+      list.replaceChildren(...rows.slice(0, 24))
+    }, () => seq === unifiedSearchSeq)
   } catch (err) {
     if (seq !== unifiedSearchSeq) return
     say('extUnifiedMsg', err.message, true)

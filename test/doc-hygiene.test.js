@@ -172,7 +172,17 @@ test('iOS project manifest and Bonjour bridge stay aligned on bundle ID and core
 })
 
 test('precompressed WASM demo siblings exist, beat raw sizes, and DEPLOY.md references executable function', () => {
-  for (const base of ['web/assets/peartube_web_lite.wasm', 'web/assets/peartube_web.wasm']) {
+  for (const base of [
+    'web/assets/peartube_web_lite.wasm',
+    'web/assets/peartube_web.wasm',
+    'web/assets/peartube_web_h264.wasm',
+    'web/assets/peartube_web_h265.wasm',
+    'web/assets/peartube_web_vp9.wasm',
+    'web/assets/peartube_web_av1.wasm'
+  ]) {
+    for (const file of [base, `${base}.gz`, `${base}.br`]) {
+      assert.ok(existsSync(join(ROOT, file)), `${file} must be committed: run sh web/build.sh`)
+    }
     const rawSize = statSync(join(ROOT, base)).size
     const gzSize = statSync(join(ROOT, `${base}.gz`)).size
     const brSize = statSync(join(ROOT, `${base}.br`)).size

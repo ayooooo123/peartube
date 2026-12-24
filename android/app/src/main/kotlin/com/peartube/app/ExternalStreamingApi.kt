@@ -1244,6 +1244,7 @@ suspend fun LoopbackApi.refreshExternalStream(token: String): Result<ExternalRef
 suspend fun LoopbackApi.saveExternalStream(
     token: String? = null,
     candidateId: String? = null,
+    url: String? = null,
     id: String = "",
     title: String = "",
     year: Int? = null,
@@ -1253,6 +1254,7 @@ suspend fun LoopbackApi.saveExternalStream(
     val payload = JSONObject().apply {
         token?.trim()?.takeIf { it.isNotEmpty() }?.let { put("token", it) }
         candidateId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("candidateId", it) }
+        url?.trim()?.takeIf { it.isNotEmpty() }?.let { put("url", it) }
         if (id.isNotBlank()) put("id", id.trim())
         if (title.isNotBlank()) put("title", title.trim())
         if (year != null && year > 0) put("year", year)

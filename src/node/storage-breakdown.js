@@ -142,7 +142,8 @@ export function collectKnownSystemDiscs(ctx) {
   return discs
 }
 
-function collectActiveCatalogBlobs(ctx) {
+// `watches`: count the files of opened watch links too.
+export function collectActiveCatalogBlobs(ctx, { watches = true } = {}) {
   const active = new Set()
   for (const item of ctx.channel?.primaryCache?.entries || []) {
     if (item?.entry?.blobs) active.add(item.entry.blobs)
@@ -152,6 +153,7 @@ function collectActiveCatalogBlobs(ctx) {
       if (item?.entry?.blobs) active.add(item.entry.blobs)
     }
   }
+  if (!watches) return active
   for (const item of ctx.catalog?.ephemeralWatches?.values?.() || []) {
     if (item?.entry?.blobs) active.add(item.entry.blobs)
   }
@@ -331,7 +333,8 @@ async function probeCoreLocalBytes(ctx, rec) {
   }
 }
 
-async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets, labelState) {
+// One record for each core on disk: its kind, size and local bytes. Reads only, and wakes no core.
+export async function scanCores(ctx, knownSystemDiscs, activeCatalogBlobs) {
   const rawCores = []
   for await (const { discoveryKey, core } of ctx.storage.coreStorage.createCoreStream()) {
     rawCores.push({
@@ -395,7 +398,11 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
     if (ctx.life.closing) break
     await Promise.all(needCountProbe.slice(i, i + 16).map((rec) => probeCoreLocalBytes(ctx, rec)))
   }
+  return records
+}
 
+async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buckets, labelState) {
+  const records = await scanCores(ctx, knownSystemDiscs, activeCatalogBlobs)
   let unavailableCount = 0
   for (const rec of records) {
     const localBytes = rec.localBytes || 0
@@ -420,7 +427,7 @@ async function inspectCoreBuckets(ctx, knownSystemDiscs, activeCatalogBlobs, buc
       scopes: sanitizeScopeTypes(rec.scopes)
     })
   }
-  return { totalCores: rawCores.length, unavailableCount }
+  return { totalCores: records.length, unavailableCount }
 }
 
 export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir = null } = {}) {

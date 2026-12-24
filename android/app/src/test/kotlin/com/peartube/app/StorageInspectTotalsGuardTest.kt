@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -35,6 +36,9 @@ class ShadowTotalsGuardEngineBridge {
     @Implementation
     @Suppress("UNUSED_PARAMETER")
     fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
+        if (method == "unlistedFiles") {
+            return files ?: throw WorkerException("not in this test: $method")
+        }
         if (method != "storageBreakdown") throw WorkerException("not in this test: $method")
         reads.incrementAndGet()
         return JSONObject().put(
@@ -47,6 +51,7 @@ class ShadowTotalsGuardEngineBridge {
         const val DISK_BYTES = 900L
         const val LIVE_BYTES = 400L
         val reads = AtomicInteger()
+        @Volatile var files: JSONArray? = null
     }
 }
 
@@ -59,7 +64,36 @@ class ShadowTotalsGuardEngineBridge {
     instrumentedPackages = ["com.peartube.shared"],
 )
 class StorageInspectTotalsGuardTest {
-    @Before fun resetEngine() = ShadowTotalsGuardEngineBridge.reads.set(0)
+    @Before fun resetEngine() {
+        ShadowTotalsGuardEngineBridge.reads.set(0)
+        ShadowTotalsGuardEngineBridge.files = null
+    }
+
+    @Test
+    fun inspectNamesUnlistedFilesAndKeepsTheirLinksOutOfTheSharedReport() {
+        val link = "peartube://watch/" + "a".repeat(64) + ":0:3:0:1700?id=x"
+        ShadowTotalsGuardEngineBridge.files = JSONArray()
+            .put(JSONObject().put("title", JSONObject.NULL).put("size", 1700L).put("localBytes", 1700L)
+                .put("lastUsedAt", 5L).put("link", link))
+            .put(JSONObject().put("title", "Saved").put("size", 900L).put("localBytes", 300L)
+                .put("lastUsedAt", 0L).put("link", JSONObject.NULL))
+        val model = AppModel(RuntimeEnvironment.getApplication())
+        try {
+            model.inspectStorageBreakdown()
+            assertNotNull(
+                "the inspection ended",
+                runBlocking { withTimeoutOrNull(10_000) { model.storageBreakdownBusy.first { !it } } },
+            )
+            val shown = model.storageBreakdown.value!!
+            assertEquals(
+                listOf(UnlistedFile(null, 1700L, 1700L, 5L, link), UnlistedFile("Saved", 900L, 300L, 0L, null)),
+                shown.unlistedFiles,
+            )
+            assertTrue("the report that Copy shares has no file key", "a".repeat(64) !in shown.rawJson)
+        } finally {
+            shutDown(model)
+        }
+    }
 
     @Test
     fun inspectShowsTheTotalsThatTheEngineReports() {

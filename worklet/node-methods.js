@@ -236,6 +236,7 @@ export function createNodeMethods({
     },
     pins: async () => (await current()).pins(),
     storageBreakdown: async () => (await current()).storageBreakdown(getStorageContext?.() || {}),
+    unlistedFiles: async () => (await current()).unlistedFiles(),
     setCacheMax: async ({ maxBytes = 0 } = {}) => {
       const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)
       getPeerApi()

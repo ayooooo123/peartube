@@ -7580,11 +7580,14 @@ class AppModel(private val app: Application) {
                     }
                 }
             },
-            onError = { msg ->
-                manualVaultLocked = true
+            onFailure = { failure ->
+                // The system took the prompt away (activity stopped, or not resumed yet): prompt again once the
+                // lock screen is resumed. Any other outcome waits for the user to tap Unlock.
+                manualVaultLocked = !failure.retryOnResume
                 promptedForCurrentLock = true
                 vaultBusy.value = false
-                vaultError.value = msg
+                vaultError.value = failure.message
+                if (failure.retryOnResume) autoUnlockRequested.value = true
             },
         )
     }
@@ -7603,10 +7606,14 @@ class AppModel(private val app: Application) {
         pendingVaultLock = false
         scope.launch {
             try {
-                // Flush sealed personal state and watched marks before the vault locks.
-                flushVaultPersonalState()
-                flushVaultFurthest()
-                updateVaultStatus(worker.vaultLock())
+                // A late lock still lands through the engine's vault event; this bound only frees the UI.
+                val locked = withTimeoutOrNull(15_000L) {
+                    // Flush sealed personal state and watched marks before the vault locks.
+                    flushVaultPersonalState()
+                    flushVaultFurthest()
+                    worker.vaultLock()
+                } ?: throw IllegalStateException("Locking the vault timed out. Try again.")
+                updateVaultStatus(locked)
                 notice.value = "Vault locked"
                 refresh()
             } catch (e: Exception) {

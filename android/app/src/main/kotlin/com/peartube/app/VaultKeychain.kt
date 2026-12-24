@@ -2,6 +2,8 @@ package com.peartube.app
 
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -9,16 +11,17 @@ import android.system.Os
 import android.system.OsConstants
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
+import androidx.biometric.clearOrphanedBiometricSession
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
 import java.util.Arrays
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -77,50 +80,34 @@ class VaultKeychain(private val context: Context) {
             return
         }
 
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
-            activity,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    try {
-                        val authedCipher = result.cryptoObject?.cipher
-                            ?: throw IOException("Hardware cipher unavailable after authentication.")
-                        val iv = authedCipher.iv
-                            ?: throw IOException("Hardware cipher did not supply a GCM IV.")
-                        if (iv.size != GCM_IV_BYTES) {
-                            throw IOException("Unexpected GCM IV length: ${iv.size}")
-                        }
-                        val ciphertext = authedCipher.doFinal(plainVmk)
-                        val blob = ByteArray(iv.size + ciphertext.size)
-                        System.arraycopy(iv, 0, blob, 0, iv.size)
-                        System.arraycopy(ciphertext, 0, blob, iv.size, ciphertext.size)
-                        writeAtomic0600(keyFile, blob)
-                        onSuccess()
-                    } catch (e: Exception) {
-                        onError(e.message ?: "Could not protect vault key.")
-                    } finally {
-                        zeroize(plainVmk)
-                    }
+        runPrompt(
+            activity = activity,
+            cipher = cipher,
+            promptInfo = buildPromptInfo(
+                title = "Protect PearTube Vault",
+                subtitle = "Confirm with biometrics or device lock to store your vault key.",
+            ),
+            finish = { authedCipher ->
+                val iv = authedCipher.iv
+                    ?: throw IOException("Hardware cipher did not supply a GCM IV.")
+                if (iv.size != GCM_IV_BYTES) {
+                    throw IOException("Unexpected GCM IV length: ${iv.size}")
                 }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    zeroize(plainVmk)
-                    onError(errString.toString().ifBlank { "Authentication cancelled." })
-                }
+                val ciphertext = authedCipher.doFinal(plainVmk)
+                val blob = ByteArray(iv.size + ciphertext.size)
+                System.arraycopy(iv, 0, blob, 0, iv.size)
+                System.arraycopy(ciphertext, 0, blob, iv.size, ciphertext.size)
+                writeAtomic0600(keyFile, blob)
+            },
+            onSuccess = {
+                zeroize(plainVmk)
+                onSuccess()
+            },
+            onFailure = { failure ->
+                zeroize(plainVmk)
+                onError(failure.message)
             },
         )
-
-        val promptInfo = buildPromptInfo(
-            title = "Protect PearTube Vault",
-            subtitle = "Confirm with biometrics or device lock to store your vault key.",
-        )
-        try {
-            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
-        } catch (e: Exception) {
-            zeroize(plainVmk)
-            onError(e.message ?: "Could not show biometric prompt.")
-        }
     }
 
     /**
@@ -128,11 +115,12 @@ class VaultKeychain(private val context: Context) {
      * `noBackupFilesDir/vault-key.bin`. Callers MUST call [zeroize] on the returned byte array
      * immediately after use.
      */
-    fun authenticateAndUnwrap(
+    internal fun authenticateAndUnwrap(
         activity: FragmentActivity,
         onSuccess: (ByteArray) -> Unit,
-        onError: (String) -> Unit,
+        onFailure: (VaultPromptFailure) -> Unit,
     ) {
+        val onError = { msg: String -> onFailure(VaultPromptFailure(msg, retryOnResume = false)) }
         val blob = try {
             val file = keyFile
             if (!file.isFile) {
@@ -169,81 +157,112 @@ class VaultKeychain(private val context: Context) {
             return
         }
 
-        val settled = AtomicBoolean(false)
-        var lifecycleObserver: DefaultLifecycleObserver? = null
-        fun detachObserver() {
-            lifecycleObserver?.let { obs ->
-                runCatching { activity.lifecycle.removeObserver(obs) }
-                lifecycleObserver = null
-            }
-        }
-        fun finishSuccess(plain: ByteArray) {
-            if (!settled.compareAndSet(false, true)) {
-                zeroize(plain)
-                return
-            }
-            detachObserver()
-            onSuccess(plain)
-        }
-        fun finishError(msg: String) {
-            if (!settled.compareAndSet(false, true)) return
-            detachObserver()
-            onError(msg)
-        }
-
         if (activity.isFinishing || activity.isDestroyed) {
-            finishError("Activity is unavailable for biometric unlock.")
+            onError("Activity is unavailable for biometric unlock.")
             return
         }
 
-        val executor = ContextCompat.getMainExecutor(activity)
-        val prompt = BiometricPrompt(
+        runPrompt(
+            activity = activity,
+            cipher = cipher,
+            promptInfo = buildPromptInfo(
+                title = "Unlock PearTube Vault",
+                subtitle = "Confirm with biometrics or device lock to unlock your account keys.",
+            ),
+            finish = { authedCipher ->
+                val plain = authedCipher.doFinal(ciphertext)
+                if (plain.size != VMK_BYTES) {
+                    zeroize(plain)
+                    throw IOException("Unwrapped vault key has invalid length.")
+                }
+                plain
+            },
+            onSuccess = onSuccess,
+            onFailure = onFailure,
+        )
+    }
+
+    /**
+     * Shows one CryptoObject prompt bound to [activity] and settles it exactly once through
+     * [VaultPromptAttempt]. [finish] runs on the authenticated cipher.
+     */
+    private fun <T> runPrompt(
+        activity: FragmentActivity,
+        cipher: Cipher,
+        promptInfo: BiometricPrompt.PromptInfo,
+        finish: (Cipher) -> T,
+        onSuccess: (T) -> Unit,
+        onFailure: (VaultPromptFailure) -> Unit,
+    ) {
+        var authedCipher: Cipher? = null
+        var observer: DefaultLifecycleObserver? = null
+        fun detach() {
+            observer?.let { runCatching { activity.lifecycle.removeObserver(it) } }
+            observer = null
+        }
+        lateinit var prompt: BiometricPrompt
+        val handler = Handler(Looper.getMainLooper())
+        val host = object : VaultPromptHost {
+            override fun canShowPrompt(): Boolean =
+                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    !activity.supportFragmentManager.isStateSaved
+
+            override fun isPromptHidden(): Boolean =
+                activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && activity.hasWindowFocus()
+
+            override fun show() {
+                // A prompt dismissed while stopped removes its fragment in a pending transaction; flush it so
+                // authenticate() gets a fresh fragment instead of one about to be removed.
+                activity.supportFragmentManager.executePendingTransactions()
+                // VaultKeychain owns every prompt on this activity and starts one only after the last settled.
+                clearOrphanedBiometricSession(activity)
+                prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+            }
+
+            override fun cancel() {
+                prompt.cancelAuthentication()
+            }
+
+            override fun postDelayed(delayMs: Long, action: () -> Unit) {
+                handler.postDelayed(action, delayMs)
+            }
+        }
+        val attempt = VaultPromptAttempt(
+            host = host,
+            finish = {
+                finish(authedCipher ?: throw IOException("Hardware cipher unavailable after authentication."))
+            },
+            onSuccess = { value: T ->
+                detach()
+                onSuccess(value)
+            },
+            onFailure = { failure ->
+                detach()
+                onFailure(failure)
+            },
+        )
+        prompt = BiometricPrompt(
             activity,
-            executor,
+            ContextCompat.getMainExecutor(activity),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    var unwrapped: ByteArray? = null
-                    try {
-                        val authedCipher = result.cryptoObject?.cipher
-                            ?: throw IOException("Hardware cipher unavailable after authentication.")
-                        val plain = authedCipher.doFinal(ciphertext)
-                        unwrapped = plain
-                        if (plain.size != VMK_BYTES) {
-                            zeroize(plain)
-                            finishError("Unwrapped vault key has invalid length.")
-                            return
-                        }
-                        unwrapped = null
-                        finishSuccess(plain)
-                    } catch (e: Exception) {
-                        unwrapped?.let(::zeroize)
-                        finishError(e.message ?: "Could not decrypt vault key.")
-                    }
+                    authedCipher = result.cryptoObject?.cipher
+                    attempt.succeeded()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    finishError(errString.toString().ifBlank { "Authentication cancelled." })
+                    attempt.failed(
+                        VaultPromptFailure(errString.toString().ifBlank { "Authentication cancelled." }, retryOnResume = false),
+                    )
                 }
             },
         )
-
-        val observer = object : DefaultLifecycleObserver {
-            override fun onDestroy(owner: LifecycleOwner) {
-                finishError("Authentication interrupted. Tap Unlock to try again.")
-            }
+        val obs = object : DefaultLifecycleObserver {
+            override fun onStop(owner: LifecycleOwner) = attempt.stopped()
         }
-        lifecycleObserver = observer
-        activity.lifecycle.addObserver(observer)
-
-        val promptInfo = buildPromptInfo(
-            title = "Unlock PearTube Vault",
-            subtitle = "Confirm with biometrics or device lock to unlock your account keys.",
-        )
-        try {
-            prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
-        } catch (e: Exception) {
-            finishError(e.message ?: "Could not show biometric prompt.")
-        }
+        observer = obs
+        activity.lifecycle.addObserver(obs)
+        attempt.start()
     }
 
     fun clearStoredKey() {

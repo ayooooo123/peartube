@@ -142,7 +142,7 @@ export function collectKnownSystemDiscs(ctx) {
   return discs
 }
 
-export function collectActiveCatalogBlobs(ctx) {
+function collectActiveCatalogBlobs(ctx) {
   const active = new Set()
   for (const item of ctx.channel?.primaryCache?.entries || []) {
     if (item?.entry?.blobs) active.add(item.entry.blobs)

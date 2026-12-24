@@ -906,6 +906,77 @@ test('player-worker: a codec pack that fails to load (HTTP 404) falls back to th
   )
 })
 
+test('player-worker: a close during the codec pack fallback stops the stale open from posting a manifest', async () => {
+  const tracks = [{ stream: 0, kind: 'video', codec: 'h264', language: null }]
+  const opened =
+    (tier, extra = {}) =>
+    (writeJson) => {
+      writeJson({
+        tier,
+        needsFull: false,
+        container: 'mp4',
+        duration: 10,
+        tracks,
+        defaultVideo: 0,
+        defaultAudio: -1,
+        ...extra
+      })
+      return 0
+    }
+  const liteEngine = makeMockEngine({
+    tier: 'lite',
+    onOpen: opened('lite', { needsFull: true, upgrade: 'h264' })
+  })
+  const fullEngine = makeMockEngine({ tier: 'full', onOpen: opened('full') })
+  let releasePack
+  const packGate = new Promise((resolve) => {
+    releasePack = resolve
+  })
+  const { selfObj, posted } = createWorkerHarness({
+    fetchImpl: async (url) => {
+      if (url.startsWith('/stream/')) {
+        return {
+          ok: true,
+          status: 206,
+          headers: { get: (n) => (n === 'Content-Range' ? 'bytes 0-15/1024' : null) },
+          arrayBuffer: async () => new Uint8Array(16).buffer
+        }
+      }
+      if (url.includes('peartube_web_h264.wasm')) {
+        await packGate
+        return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }
+      }
+      const tag = url.includes('peartube_web_lite.wasm') ? 1 : 3
+      return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([tag]).buffer }
+    },
+    instantiateImpl: async (bytes) => ({
+      instance: { exports: new Uint8Array(bytes)[0] === 1 ? liteEngine : fullEngine }
+    })
+  })
+  selfObj.onmessage({
+    data: {
+      cmd: 'open',
+      seq: 1,
+      streamUrl: '/stream/video.mp4',
+      ext: 'mp4',
+      wasmUrl: '/web/peartube_web.wasm?v=test'
+    }
+  })
+  await tick(40)
+  assert.ok(
+    posted.some((m) => m.type === 'stage' && m.status === 'Loading full codec pack…'),
+    'the open is waiting on the h264 pack'
+  )
+  selfObj.onmessage({ data: { cmd: 'close' } })
+  releasePack()
+  await tick(80)
+  assert.equal(
+    posted.find((m) => m.type === 'manifest'),
+    undefined,
+    'a closed open must not post its manifest after the pack fallback'
+  )
+})
+
 test('player-worker: a codec pack that cannot configure the selected track upgrades to the full engine', async () => {
   // The pack opens the file but returns needsFull on configure with no upgrade hint, so the
   // worker maps the track to the same h264 pack; it must go to the full engine instead.

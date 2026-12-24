@@ -454,11 +454,53 @@ class SearchRoomTest {
                     .assertIsDisplayed()
                 val before = asked.get()
                 rule.onNode(hasText("Retry") and hasClickAction()).performClick()
-                val retried = runCatching { rule.waitUntil(3_000) { asked.get() > before } }.isSuccess
-                assertTrue("Retry asks the catalog again", retried)
+                // The first requests are still open: Retry listens to them again instead of asking twice.
+                val duplicated = runCatching { rule.waitUntil(2_000) { asked.get() > before } }.isSuccess
+                assertTrue("Retry while the catalog request is in flight sends no duplicate", !duplicated)
             }
         } finally {
             never.countDown()
+        }
+    }
+
+    @Test fun watchSearchShowsACatalogAnswerThatArrivesAfterTheLimit() {
+        val late = CountDownLatch(1)
+        val asked = java.util.concurrent.atomic.AtomicInteger()
+        val answer = { type: String, _: String ->
+            asked.incrementAndGet()
+            late.await(30, TimeUnit.SECONDS)
+            val items = if (type == "series") listOf(catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9")) else emptyList()
+            JSONObject().put("items", JSONArray(items))
+        }
+        val noAnswer = "Movies and shows search got no answer. Check the connection and retry."
+        try {
+            withCatalogApi(emptyList(), answer) {
+                shortenCatalogLimit(1_000)
+                rule.waitForIdle()
+                model.query.value = "the waltons"
+                val limitShown = runCatching {
+                    rule.waitUntil(5_000) {
+                        rule.waitForIdle()
+                        rule.onAllNodes(hasText(noAnswer)).fetchSemanticsNodes().isNotEmpty()
+                    }
+                }.isSuccess
+                assertTrue("past the limit the search says it got no answer", limitShown)
+                val sent = asked.get()
+                late.countDown()
+                // The search kept listening: the late answer shows and the message goes.
+                val lateShown = runCatching {
+                    rule.waitUntil(5_000) {
+                        rule.waitForIdle()
+                        model.catalogSearch.value.series.isNotEmpty() &&
+                            rule.onAllNodes(hasText(noAnswer)).fetchSemanticsNodes().isEmpty()
+                    }
+                }.isSuccess
+                assertTrue("an answer that arrives after the limit still shows", lateShown)
+                rule.onAllNodes(hasText("The Waltons"), useUnmergedTree = true).onFirst().assertExists()
+                assertEquals("the late answer came from the first requests", sent, asked.get())
+            }
+        } finally {
+            late.countDown()
         }
     }
 

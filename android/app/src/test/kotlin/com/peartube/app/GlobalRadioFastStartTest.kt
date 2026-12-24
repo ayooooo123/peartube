@@ -257,10 +257,11 @@ class GlobalRadioFastStartTest {
     }
 
     @Test
-    fun loopbackApiEnforcesReadTimeoutOnReadOnlyRoutesOnlyOverBinaryHrpc() = runBlocking {
+    fun loopbackApiEnforcesReadTimeoutOnMetaRoutesOnlyOverBinaryHrpc() = runBlocking {
         assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("meta.search"))
         assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("meta.list"))
-        assertTrue(LoopbackApi.shouldEnforceHrpcReadTimeout("catalog.browse"))
+        // A catalog search keeps listening past its on-screen limit, so its request is never cut off.
+        assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("catalog.browse"))
         assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("acquire"))
         assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("external.play"))
         assertFalse(LoopbackApi.shouldEnforceHrpcReadTimeout("external.resolve"))

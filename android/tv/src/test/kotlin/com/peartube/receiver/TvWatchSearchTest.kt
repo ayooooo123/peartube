@@ -27,6 +27,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -370,12 +371,52 @@ class TvWatchSearchTest {
                 assertTrue("the no-answer message shows", shown(CATALOG_NO_ANSWER))
                 val before = asked.get()
                 rule.onNode(hasText("Retry") and hasClickAction(), useUnmergedTree = false).performClick()
+                // The first requests are still open: Retry listens to them again instead of asking twice.
                 val asking = System.nanoTime()
-                pump { asked.get() > before || System.nanoTime() - asking > 3_000_000_000L }
-                assertTrue("Retry asks the catalog again", asked.get() > before)
+                pump { asked.get() > before || System.nanoTime() - asking > 2_000_000_000L }
+                assertEquals("Retry while the catalog request is in flight sends no duplicate", before, asked.get())
             }
         } finally {
             never.countDown()
+        }
+    }
+
+    @Test
+    fun searchShowsACatalogAnswerThatArrivesAfterTheLimit() {
+        val late = CountDownLatch(1)
+        val asked = AtomicInteger()
+        val answer = { type: String, _: String ->
+            asked.incrementAndGet()
+            late.await(30, TimeUnit.SECONDS)
+            val items = if (type != "series") emptyList() else listOf(
+                catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9"),
+            )
+            JSONObject().put("items", JSONArray(items))
+        }
+        try {
+            withSearchScreen(emptyList(), answer) { model, _ ->
+                TvModel::class.java.declaredFields.firstOrNull { it.name == "catalogSearchLimitMs" }
+                    ?.apply { isAccessible = true }?.setLong(model, 1_000)
+                model.updateSearchQuery("the waltons")
+                val started = System.nanoTime()
+                pump { shown(CATALOG_NO_ANSWER) || System.nanoTime() - started > 5_000_000_000L }
+                assertTrue("past the limit the search says it got no answer", shown(CATALOG_NO_ANSWER))
+                val sent = asked.get()
+                late.countDown()
+                // The search kept listening: the late answer shows and the message goes.
+                val released = System.nanoTime()
+                pump {
+                    (model.catalogSearch.value.series.isNotEmpty() && !shown(CATALOG_NO_ANSWER)) ||
+                        System.nanoTime() - released > 5_000_000_000L
+                }
+                assertTrue(
+                    "an answer that arrives after the limit still shows",
+                    model.catalogSearch.value.series.isNotEmpty() && !shown(CATALOG_NO_ANSWER) && shown("The Waltons"),
+                )
+                assertEquals("the late answer came from the first requests", sent, asked.get())
+            }
+        } finally {
+            late.countDown()
         }
     }
 

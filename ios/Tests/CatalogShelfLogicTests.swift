@@ -473,6 +473,10 @@ final class CatalogShelfLogicTests: XCTestCase {
             makeItem(imdbId: "the", title: "The", year: nil),
         ]
         XCTAssertEqual(SearchRanking.rankCatalogItems(query: "the", items: bare).first?.imdbId, "the")
+        // #1043 src/search-query.js:59 at 6710417be: bare() strips only when the phrase has more than one word,
+        // so a one-word "the" query stays "the": "The Thing" -> ["thing"] is a partial match (1000), "The" exact (5000).
+        XCTAssertEqual(SearchRanking.catalogTitleRank(query: "the", item: bare[0]), 1000)
+        XCTAssertEqual(SearchRanking.catalogTitleRank(query: "the", item: bare[1]), 5000)
         let office = [
             makeItem(imdbId: "os", title: "Office Space", year: nil),
             makeItem(imdbId: "an", title: "An Office", year: nil),

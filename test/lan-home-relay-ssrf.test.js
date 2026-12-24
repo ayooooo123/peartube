@@ -9,7 +9,7 @@ import { runExternalConnectionTest } from '../src/external/embedded-torrent.js'
 import { httpFetch, httpJson, openUpstreamStream } from '../src/external/http-client.js'
 import { searchIndexers, testIndexer } from '../src/external/indexers.js'
 import { createExternalStreaming } from '../src/external/manager.js'
-import { executeUnifiedSearch } from '../src/external/search-job.js'
+import { executeUnifiedSearch } from '../src/external/unified.js'
 import { checkUrlHost, guardedLookup } from '../src/ssrf.js'
 
 function findLocalLanIpv4() {

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { parseRelease, rankCandidates } from '../src/external/release-parser.js'
-import { executeUnifiedSearch } from '../src/external/search-job.js'
+import { executeUnifiedSearch } from '../src/external/unified.js'
 
 // A Prowlarr answer for the text search `weeds`: newest first, 70 unrelated releases whose names
 // contain "weed" (`Tumbleweeds`, `Weed Wars`, high seeders, 2160p) ahead of 7 Weeds (2005) releases.

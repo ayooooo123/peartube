@@ -30,7 +30,7 @@ import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
 import { createSearchJobs } from './search-job.js'
-import { formatPlayResponse, normalizeSearchRequest } from './unified.js'
+import { formatPlayResponse, normalizeSearchRequest } from './search-request.js'
 import { resolveUsenetCandidate } from './usenet.js'
 
 export function createExternalStreaming({

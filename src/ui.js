@@ -10039,7 +10039,7 @@ function renderSharing () {
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
-      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
+      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
       stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
       stat(String(hr.bulkPeers || 0), 'relays copying from you')))
     if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
@@ -10051,7 +10051,9 @@ function renderSharing () {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
     lines.push(h('div', { class: 'listedit', style: 'margin-top:10px' }, relays.map(r => h('div', { class: 'entry' }, h('span', null, r.label, ' ',
-      h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, later && !running.has(r.label) ? 'Not applied yet' : running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
+      later && !running.has(r.label) ? h('span', { class: 'tag' }, 'Not applied yet')
+        : running.get(r.label)?.refused ? h('span', { class: 'tag warn' }, 'Key refused')
+          : h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
       h('button', { class: 'btn quiet', 'data-fk': 'hive-' + r.ref, onclick: e => act(e.currentTarget, () => saveSettings({ hiverelays: relays.filter(x => x !== r).map(x => x.ref) })) }, 'Remove')))))
   }
   redrawKeepingFocus($('hiveStatus'), lines)

@@ -1488,6 +1488,64 @@ fn to_fmp4_sample_bytes(mut data: Vec<u8>, framing: NalFraming, kind: VideoCodec
     }
 }
 
+/// What software decode does with one compressed video packet (see `sw_video_pace`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwVideoPace {
+    Decode,
+    /// Skip this packet alone: no other picture references it.
+    DropDisposable,
+    /// Too far behind the clock: skip everything up to the next keyframe.
+    SkipToKeyframe,
+}
+
+/// Degradation order for a software decoder slower than real time. Disposable
+/// non-reference pictures go first, as soon as a picture is 90 ms late, so reference
+/// pictures keep their decode budget. Only past 1.5 s of lag (`gop_skip_ok`) does the
+/// rest of the GOP go, resuming clean at the next keyframe. A reference picture is never
+/// dropped alone: every later picture of its GOP would decode against a missing frame.
+/// Disposable pictures before the seek target or before `resume_floor` (open-GOP leading
+/// pictures after a skip, whose references are gone) are dropped too.
+/// `disposable` parses the packet only when a drop is on the table.
+fn sw_video_pace(
+    clock: f64,
+    pts: f64,
+    keyframe: bool,
+    gop_skip_ok: bool,
+    seek_target: Option<f64>,
+    resume_floor: Option<f64>,
+    disposable: impl FnOnce() -> bool,
+) -> SwVideoPace {
+    if keyframe {
+        return SwVideoPace::Decode;
+    }
+    if gop_skip_ok && clock > 0.5 && pts + 1.50 < clock {
+        return SwVideoPace::SkipToKeyframe;
+    }
+    let droppable_window = (clock > 0.25 && pts + 0.090 < clock)
+        || seek_target.is_some_and(|t| pts + 0.040 < t)
+        || resume_floor.is_some_and(|f| pts + 0.001 < f);
+    if droppable_window && disposable() {
+        SwVideoPace::DropDisposable
+    } else {
+        SwVideoPace::Decode
+    }
+}
+
+/// Output gate after a skip resumed at the keyframe shown at `floor`: a decoded picture
+/// shown before it is a leading picture that may reference frames the skip discarded,
+/// so it is never shown. The first picture at or after the floor clears it (output is
+/// in presentation order).
+fn shown_after_resume(floor: &mut Option<f64>, pts: f64) -> bool {
+    match *floor {
+        Some(f) if pts + 0.001 < f => false,
+        Some(_) => {
+            *floor = None;
+            true
+        }
+        None => true,
+    }
+}
+
 // True when every VCL NAL in an H.264 packet has nal_ref_idc == 0 (disposable non-reference B-frame).
 fn is_droppable_h264_nonref(data: &[u8], framing: NalFraming) -> bool {
     let mut saw_vcl = false;
@@ -3854,6 +3912,9 @@ struct WebSession {
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
+    /// Presentation time of the keyframe a skip resumed at: pictures shown before it are
+    /// open-GOP leading pictures whose references the skip discarded (see `sw_video_pace`).
+    resume_floor_pts: Option<f64>,
     client_clock: f64,
     video_hidden: bool,
     replaying_hidden_gop: bool,
@@ -4112,6 +4173,7 @@ impl WebSession {
         self.video_next_pts = self.seek_target.unwrap_or(0.0);
         self.video_seeded = false;
         self.drop_until_keyframe = false;
+        self.resume_floor_pts = None;
         self.client_clock = self.seek_target.unwrap_or(0.0);
         self.replaying_hidden_gop = false;
         self.hidden_skipped_video = false;
@@ -5271,32 +5333,41 @@ impl WebSession {
             .filter(|_| tb.is_valid())
             .map(|t| tb.seconds_of(t).max(0.0));
 
-        // Pre-decode recovery: skip whole GOPs on >1.5s starvation, or skip disposable non-reference H.264 B-frames before decoding.
+        // Pre-decode recovery when software decode falls behind the clock: drop disposable
+        // non-reference pictures first, and skip the rest of the GOP only past 1.5 s of lag.
         if self.drop_until_keyframe {
             if !pkt.flags.keyframe {
                 return;
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
+            self.resume_floor_pts = pkt_pts_secs;
             if let Some(dec) = self.video_dec.as_mut() {
                 let _ = dec.flush();
             }
         } else if let Some(est) = pkt_pts_secs {
             // AVI picture times rely on uninterrupted decode; dropping a GOP labels later pictures with earlier times.
-            if self.container != "avi" && !self.replaying_hidden_gop && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe {
-                self.drop_until_keyframe = true;
-                return;
-            }
-            let drop_b = (self.client_clock > 0.25 && est + 0.090 < self.client_clock)
-                || self.seek_target.is_some_and(|t| est + 0.040 < t);
-            if drop_b
-                && !pkt.flags.keyframe
-                && ((vm.codec_kind == VideoCodecKind::H264
-                    && is_droppable_h264_nonref(&pkt.data, vm.h264_framing))
-                    || (vm.codec_kind == VideoCodecKind::Hevc
-                        && is_droppable_hevc_nonref(&pkt.data, vm.h264_framing)))
-            {
-                return;
+            let gop_skip_ok = self.container != "avi" && !self.replaying_hidden_gop;
+            let pace = sw_video_pace(
+                self.client_clock,
+                est,
+                pkt.flags.keyframe,
+                gop_skip_ok,
+                self.seek_target,
+                self.resume_floor_pts,
+                || match vm.codec_kind {
+                    VideoCodecKind::H264 => is_droppable_h264_nonref(&pkt.data, vm.h264_framing),
+                    VideoCodecKind::Hevc => is_droppable_hevc_nonref(&pkt.data, vm.h264_framing),
+                    _ => false,
+                },
+            );
+            match pace {
+                SwVideoPace::Decode => {}
+                SwVideoPace::DropDisposable => return,
+                SwVideoPace::SkipToKeyframe => {
+                    self.drop_until_keyframe = true;
+                    return;
+                }
             }
         }
 
@@ -5339,6 +5410,9 @@ impl WebSession {
                         .unwrap_or(self.video_next_pts)
                 };
                 self.video_next_pts = pts_secs + vm.frame_dur;
+                if !shown_after_resume(&mut self.resume_floor_pts, pts_secs) {
+                    continue;
+                }
                 if first_frame.is_none() {
                     first_frame = Some((vf, pts_secs, w, h, fmt));
                 } else {
@@ -6389,6 +6463,48 @@ mod tests {
         WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_812, false, 70 * 1024 * 1024), Some(tb), 19.0, true);
         assert_eq!(gops.len(), 2, "oversized hidden non-keyframe must not clear valid active GOPs");
         assert_eq!(gops[0][0].pts, Some(19_180));
+    }
+
+    #[test]
+    fn slow_software_decode_drops_disposable_pictures_before_skipping_the_gop() {
+        use SwVideoPace::*;
+        let pace = |pts: f64, keyframe: bool, disposable: bool, gop_skip_ok: bool| {
+            sw_video_pace(10.0, pts, keyframe, gop_skip_ok, None, None, || disposable)
+        };
+        // 200 ms late: the disposable B picture goes, the reference picture is still decoded.
+        assert_eq!(pace(9.80, false, true, true), DropDisposable);
+        assert_eq!(pace(9.80, false, false, true), Decode);
+        // On time: nothing is dropped.
+        assert_eq!(pace(10.05, false, true, true), Decode);
+        // 1.6 s late: the rest of the GOP goes, and decode resumes at the keyframe.
+        assert_eq!(pace(8.40, false, false, true), SkipToKeyframe);
+        assert_eq!(pace(8.40, true, false, true), Decode);
+        // Containers whose times need uninterrupted decode (AVI) never skip a GOP.
+        assert_eq!(pace(8.40, false, false, false), Decode);
+        assert_eq!(pace(8.40, false, true, false), DropDisposable);
+    }
+
+    #[test]
+    fn leading_pictures_after_a_gop_skip_are_never_shown() {
+        use SwVideoPace::*;
+        // The skip resumed at an open-GOP keyframe shown at 20.0 s; the decoder is ahead of
+        // the 19.9 s clock, so nothing is late.
+        let mut floor = Some(20.0);
+        let pace = |pts: f64, disposable: bool, floor: Option<f64>| {
+            sw_video_pace(19.9, pts, false, true, None, floor, || disposable)
+        };
+        // A disposable leading picture references the discarded GOP: it is not decoded.
+        assert_eq!(pace(19.958, true, floor), DropDisposable);
+        // A reference leading picture must still be decoded (later pictures may list it) ...
+        assert_eq!(pace(19.917, false, floor), Decode);
+        // ... but it is never shown.
+        assert!(!shown_after_resume(&mut floor, 19.917));
+        assert_eq!(floor, Some(20.0));
+        // The keyframe and the pictures after it show normally and clear the gate.
+        assert!(shown_after_resume(&mut floor, 20.0));
+        assert_eq!(floor, None);
+        assert!(shown_after_resume(&mut floor, 20.042));
+        assert_eq!(pace(20.042, true, floor), Decode);
     }
 }
 

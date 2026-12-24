@@ -379,7 +379,7 @@ private fun TvHudButton(
             .background(bg)
             .border(if (focused) TvStrokeFocus else TvStrokeHairline, borderCol, CircleShape)
             .tvClickable(
-                enabled = !busy,
+                busy = busy,
                 onFocused = onInteraction,
                 onFocusChange = { focused = it },
                 onClick = {

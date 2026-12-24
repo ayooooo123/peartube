@@ -400,11 +400,13 @@ export function createExternalStreaming({
     }
 
     // A Discover video has no stream token: the home relay saves its page URL itself.
-    const pageUrl = !tok && !req.candidateId && req.target === 'relay' && typeof req.url === 'string'
-      ? req.url.trim()
-      : ''
+    const pageUrl =
+      !tok && !req.candidateId && req.target === 'relay' && typeof req.url === 'string'
+        ? req.url.trim()
+        : ''
     if (pageUrl) {
-      if (!/^https?:\/\//i.test(pageUrl)) throw Object.assign(new Error('Invalid page url'), { status: 400 })
+      if (!/^https?:\/\//i.test(pageUrl))
+        throw Object.assign(new Error('Invalid page url'), { status: 400 })
       return relayAcquire(cfg, {
         id: str(req.id, ID) ? req.id : undefined,
         title: fallbackTitle || pageUrl,
@@ -440,7 +442,12 @@ export function createExternalStreaming({
     const title = formatAcquireTitle({ title: fallbackTitle, year: req.year || meta.year }, meta)
 
     if (target === 'relay') {
-      return relayAcquire(cfg, { id: mediaId, title, source: { url: upstreamUrl }, private: Boolean(req.private) })
+      return relayAcquire(cfg, {
+        id: mediaId,
+        title,
+        source: { url: upstreamUrl },
+        private: Boolean(req.private)
+      })
     }
 
     const acquirer = getAcquirer?.()

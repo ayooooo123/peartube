@@ -291,3 +291,39 @@ test('the answer does not wait for sharing results to the P2P index', async (t) 
   assert.ok(ranked.length > 0)
   assert.ok(ms < 1_000, `search took ${ms} ms`)
 })
+
+// A server that accepts every request and never answers (a hung indexer or debrid API).
+async function hungServer(t) {
+  const srv = createServer(() => {})
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    srv.closeAllConnections?.()
+    srv.close()
+  })
+  return `http://127.0.0.1:${srv.address().port}`
+}
+
+test('a debrid cache check never extends the search past the indexer deadline', async (t) => {
+  // An indexer that answers just inside its deadline, one that never answers, and a debrid API
+  // that never answers: the full answer still comes by the indexer deadline (600 + 250 ms).
+  const late = await torznabServer(t, { delayMs: 550 })
+  const hung = await hungServer(t)
+  const cfg = {
+    ...cfgWith([
+      { name: 'Late', url: late.url },
+      { name: 'Hung', url: `${hung}/api` }
+    ]),
+    debrid: [{ type: 'torbox', name: 'TB', apiKey: 'k', baseUrl: hung, enabled: true }]
+  }
+  const started = Date.now()
+  const { ranked, response } = await search({ query: 'weeds' }, cfg, {
+    timeouts: { peerMs: 400, indexerMs: 600, cacheMs: 1_000 }
+  })
+  const ms = Date.now() - started
+  assert.ok(ms < 1_150, `full answer took ${ms} ms`)
+  assert.ok(isWeeds(ranked[0]?.title || ''), 'the late indexer’s rows are in the answer')
+  assert.deepEqual(
+    response.errors.map((e) => e.indexer),
+    ['Hung']
+  )
+})

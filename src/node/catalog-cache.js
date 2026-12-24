@@ -48,6 +48,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
 
   let savedCatalog = {}
   let savedPrimary = null
+  let savedPrimaryHead = null // `key:length:fork:count` of the written primary view; null = unknown
   const encryptedCatalog = new Map()
   let encryptedPrimary = null
   let legacyEncEnvelope = null
@@ -55,7 +56,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
 
   const dirtyChannels = new Set()
   const deletedChannels = new Set()
-  let dirtyPrimary = false
+  let dirtyPrimary = false // or the head signature of the listing that dirtied it
   let forceReencryptAll = false
   let catalogSaveTimer = null
   const pendingLockFlushes = new Set()
@@ -341,6 +342,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
         const encoded = serializeRecord(primary, useVault)
         if (!encoded) return []
         savedPrimary = primary
+        savedPrimaryHead = typeof dirtyPrimary === 'string' ? dirtyPrimary : null
         if (encoded.env) {
           encryptedPrimary = encoded.env
           plaintextCfKeys.delete(PRIMARY_KEY)
@@ -417,10 +419,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
       clearTimeout(catalogSaveTimer)
       catalogSaveTimer = null
     }
-    if (!ctx.localDb) {
-      flushLegacyFiles()
-      return
-    }
+    if (!ctx.localDb) return flushLegacyFiles()
     if (forceAll) forceReencryptAll = true
     const acquired = await flushLock.lock()
     if (!acquired) return
@@ -428,15 +427,17 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
       const ops = collectBatchOps()
       if (ops.length > 0) await ctx.localDb.batch(ops)
     } catch (err) {
+      savedPrimaryHead = null // the snapshot may not have landed: the next listing writes it again
       logger.debug('catalog-cache local-db flush failed:', err?.message || err)
     } finally {
       flushLock.unlock()
     }
   }
 
-  function scheduleSave(target) {
+  function scheduleSave(target, primaryHead = null) {
     if (target === 'primary') {
-      dirtyPrimary = true
+      if (!dirtyPrimary && primaryHead && primaryHead === savedPrimaryHead) return
+      dirtyPrimary = primaryHead || true
     } else if (typeof target === 'string' && target.length > 0) {
       deletedChannels.delete(target)
       dirtyChannels.add(target)

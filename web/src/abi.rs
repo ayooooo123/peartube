@@ -2558,6 +2558,147 @@ mod tests {
         assert_eq!(shown, expected, "presentation times are unchanged");
     }
 
+    /// One fMP4 segment as its base decode time and each sample's (decode time, presentation
+    /// time, duration) in 90 kHz ticks.
+    fn fmp4_segment_clock(seg: &[u8]) -> (i64, Vec<(i64, i64, i64)>) {
+        let u32_at = |at: usize| u32::from_be_bytes(seg[at..at + 4].try_into().unwrap());
+        let find = |name: &[u8]| seg.windows(4).position(|w| w == name).unwrap() + 4;
+        let tfdt = find(b"tfdt") + 4;
+        let base = i64::from_be_bytes(seg[tfdt..tfdt + 8].try_into().unwrap());
+        let trun = find(b"trun") + 4;
+        let mut dts = base;
+        let mut samples = Vec::new();
+        for i in 0..u32_at(trun) as usize {
+            let at = trun + 8 + i * 16;
+            let dur = i64::from(u32_at(at));
+            samples.push((dts, dts + i64::from(u32_at(at + 12) as i32), dur));
+            dts += dur;
+        }
+        (base, samples)
+    }
+
+    /// Plays `blocks` (millisecond times, the first a keyframe at 0) through the ABI in MSE mode
+    /// and checks the decode clock a browser needs to keep every picture buffered: the stream
+    /// starts decoding at 0, no segment leaves a decode gap after the previous one wider than the
+    /// millisecond rounding of the block times (a browser treats a wide gap as a discontinuity
+    /// and drops pictures up to the next keyframe), decode times rise, no picture decodes after
+    /// it shows, and every presentation time is the block's own.
+    fn assert_browser_decode_clock(blocks: &[HevcUnit]) {
+        let mut segs = Vec::new();
+        play_through_abi(blocks, MODE_MSE, |step, out| {
+            if step == STEP_MSE_SEGMENT {
+                segs.push(fmp4_segment_clock(out));
+            }
+        });
+        assert!(segs.len() > 2, "the stream spans several segments, got {}", segs.len());
+        assert_eq!(segs[0].0, 0, "the stream starts decoding at 0");
+        for (k, pair) in segs.windows(2).enumerate() {
+            let (base, samples) = &pair[0];
+            let end = base + samples.iter().map(|s| s.2).sum::<i64>();
+            assert!(pair[1].0 < end + 90, "segment {} starts decoding at {}, after segment {k} ends at {end}", k + 1, pair[1].0);
+        }
+        let samples: Vec<(i64, i64, i64)> = segs.iter().flat_map(|s| s.1.iter().copied()).collect();
+        assert_eq!(samples.len(), blocks.len(), "every picture reaches the browser");
+        for pair in samples.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "decode times rise: {pair:?}");
+        }
+        for (k, (_, seg)) in segs.iter().enumerate() {
+            for &(dts, pts, _) in seg {
+                assert!(dts <= pts, "segment {k}: picture at {pts} decodes later, at {dts}");
+            }
+        }
+        let mut shown: Vec<i64> = samples.iter().map(|s| s.1).collect();
+        shown.sort_unstable();
+        let mut expected: Vec<i64> = blocks.iter().map(|b| b.0 * 90).collect();
+        expected.sort_unstable();
+        assert_eq!(shown, expected, "presentation times are exactly the blocks' times");
+    }
+
+    /// Matroska millisecond time of frame `frame` at 24000/1001 fps.
+    fn ms_24p(frame: i64) -> i64 {
+        (frame * 1001 + 12) / 24
+    }
+
+    fn keyframe_24p(frame: i64) -> HevcUnit {
+        (ms_24p(frame), true, vec![(32, 1), (33, 2), (34, 3), (19, frame as u8)])
+    }
+
+    fn picture_24p(frame: i64) -> HevcUnit {
+        (ms_24p(frame), false, vec![(1, frame as u8)])
+    }
+
+    /// The Blu-ray B-pyramid (I, then P+4, B+2, b+1, b+3 per mini-GOP) keeps an exact, gap-free
+    /// decode clock across every segment.
+    #[test]
+    fn browser_decode_clock_holds_across_b_pyramid_segments() {
+        let mut blocks = Vec::new();
+        for gop in 0..3i64 {
+            let first = gop * 21;
+            blocks.push(keyframe_24p(first));
+            for mini in 0..5 {
+                for step in [4, 2, 1, 3] {
+                    blocks.push(picture_24p(first + mini * 4 + step));
+                }
+            }
+        }
+        assert_browser_decode_clock(&blocks);
+    }
+
+    /// An adaptive encoder starts without reordering (I P P P), then reorders one picture (P B),
+    /// then switches to a B-pyramid, then back to I P P P. The lead decode times need grows twice
+    /// after the first segment and then is no longer needed; no picture may decode after it shows.
+    #[test]
+    fn browser_decode_clock_holds_when_reordering_grows_mid_stream() {
+        let mut blocks = vec![keyframe_24p(0)];
+        let mut f = 0i64;
+        for _ in 0..40 {
+            f += 1;
+            blocks.push(picture_24p(f));
+        }
+        for _ in 0..20 {
+            blocks.push(picture_24p(f + 2));
+            blocks.push(picture_24p(f + 1));
+            f += 2;
+        }
+        for _ in 0..20 {
+            for step in [4, 2, 1, 3] {
+                blocks.push(picture_24p(f + step));
+            }
+            f += 4;
+        }
+        for _ in 0..20 {
+            f += 1;
+            blocks.push(picture_24p(f));
+        }
+        assert_browser_decode_clock(&blocks);
+    }
+
+    /// Segments built one after another, without lookahead: an I P P P segment, then a P B
+    /// segment whose B shows at the first presentation time after the first segment. The second
+    /// segment starts decoding after the first segment's last picture and no later than the first
+    /// segment ends, and its B decodes no later than it shows.
+    #[test]
+    fn fmp4_segment_after_lead_growth_decodes_its_b_picture_in_time() {
+        let pkt = |pts_90k: i64, sync: bool| crate::GopPacket { pts_90k, sync, data_4byte: vec![0, 0, 0, 1, 0x65] };
+        let mut clock = crate::MseClock::default();
+        let first: Vec<_> = (0..4).map(|i| pkt(i * 3750, i == 0)).collect();
+        let (seg1, ..) = crate::build_fmp4_segment(1, &first, &[], 3750, &mut clock).unwrap();
+        let (base1, samples1) = fmp4_segment_clock(&seg1);
+        assert_eq!(base1, 0);
+        assert_eq!(samples1.iter().map(|s| s.1).collect::<Vec<_>>(), [0, 3750, 7500, 11250]);
+        let end1 = base1 + samples1.iter().map(|s| s.2).sum::<i64>();
+        let second = [pkt(5 * 3750, false), pkt(4 * 3750, false)];
+        let (seg2, start2, end2) = crate::build_fmp4_segment(2, &second, &[], 3750, &mut clock).unwrap();
+        let (base2, samples2) = fmp4_segment_clock(&seg2);
+        assert!(base2 > samples1[3].0 && base2 <= end1, "the second segment starts decoding at {base2}, within ({}, {end1}]", samples1[3].0);
+        assert_eq!(samples2.iter().map(|s| s.1).collect::<Vec<_>>(), [5 * 3750, 4 * 3750]);
+        for &(dts, pts, _) in samples1.iter().chain(&samples2) {
+            assert!(dts <= pts, "picture at {pts} decodes later, at {dts}");
+        }
+        assert!(samples1[3].0 < samples2[0].0 && samples2[0].0 < samples2[1].0, "decode times rise");
+        assert_eq!((start2, end2), (4.0 * 3750.0 / 90_000.0, 6.0 * 3750.0 / 90_000.0));
+    }
+
     /// At the end of each group the last picture has no RPU, and a block without a picture has it.
     /// The NAL types and times come from a device log; the payloads are synthetic.
     #[test]

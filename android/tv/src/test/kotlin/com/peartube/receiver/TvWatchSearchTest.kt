@@ -8,6 +8,7 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performClick
@@ -237,9 +238,10 @@ class TvWatchSearchTest {
         rule.waitForIdle()
     }
 
+    // Unclipped: a card scrolled past the screen edge keeps its place instead of collapsing to an empty box at 0,0.
     private fun bounds(title: String): Rect? =
         rule.onAllNodes(hasText(title), useUnmergedTree = true).fetchSemanticsNodes()
-            .map { it.boundsInRoot }.minByOrNull { it.top }
+            .map { Rect(it.positionInRoot, it.size.toSize()) }.minByOrNull { it.top }
 
     // Reading order on the TV screen: rows from the top, then cards from the left.
     private fun first(titles: Collection<String>): String? = titles.mapNotNull { t -> bounds(t)?.let { t to it } }

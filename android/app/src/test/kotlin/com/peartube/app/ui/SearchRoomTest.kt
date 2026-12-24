@@ -276,7 +276,7 @@ class SearchRoomTest {
     /** The title shown highest in the Watch list among [titles], or null when none shows. */
     private fun topmost(titles: Collection<String>): String? = titles.mapNotNull { title ->
         rule.onAllNodes(hasText(title), useUnmergedTree = true).fetchSemanticsNodes()
-            .minOfOrNull { it.boundsInRoot.top }?.let { title to it }
+            .minOfOrNull { it.positionInRoot.y }?.let { title to it }
     }.minByOrNull { it.second }?.first
 
     private fun shown(title: String) =

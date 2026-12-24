@@ -29,6 +29,41 @@ use crate::ipc_schema::peartube_ipc::{
 };
 use crate::settings::{Settings, SourceSpec};
 
+/// Hands each JSON frame of `frames` to `on_frame` until the stream ends, `on_frame` returns false, or `stop` fires
+/// (its sender sends or is dropped). Returning drops `frames`, so a stream from the engine is closed at once rather
+/// than read to its end.
+pub async fn pump_frames<S, B, E>(
+    frames: S,
+    mut stop: oneshot::Receiver<()>,
+    on_frame: &mut dyn FnMut(Value) -> bool,
+) -> Result<(), String>
+where
+    S: futures_util::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+    use futures_util::future::{Either, select};
+    let mut frames = std::pin::pin!(frames);
+    loop {
+        match select(frames.next(), &mut stop).await {
+            Either::Left((None, _)) => return Ok(()),
+            Either::Left((Some(chunk), _)) => {
+                let bytes = chunk.map_err(|e| e.to_string())?;
+                if let Ok(val) = serde_json::from_slice::<Value>(bytes.as_ref())
+                    && !on_frame(val)
+                {
+                    return Ok(());
+                }
+            }
+            Either::Right(_) => return Err(SEARCH_STOPPED.to_owned()),
+        }
+    }
+}
+
+/// The error of a stream stopped because a newer request replaced it.
+pub const SEARCH_STOPPED: &str = "Replaced by a newer search";
+
 // worklet/worker.js packed by build.rs with bare-pack.
 #[cfg(not(feature = "engine-rust"))]
 static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/worker.bundle"));
@@ -1506,25 +1541,24 @@ impl Worker {
         })
     }
 
-    /// Blocking HRPC `controlStream` (e.g. `search.sources`), invoking `on_frame` per JSON frame.
-    pub fn control_stream_blocking<F>(&self, method: &str, params: Value, mut on_frame: F) -> Result<(), String>
-    where
-        F: FnMut(Value),
-    {
+    /// Blocking HRPC `controlStream` (e.g. `search.sources`), invoking `on_frame` per JSON frame. Stops as
+    /// [`pump_frames`] does; stopping early drops the stream, which tells the engine to stop too.
+    pub fn control_stream_blocking(
+        &self,
+        method: &str,
+        params: Value,
+        stop: oneshot::Receiver<()>,
+        on_frame: &mut dyn FnMut(Value) -> bool,
+    ) -> Result<(), String> {
         let hrpc = self.hrpc.clone();
         let req = ControlReq {
             method: method.to_owned(),
             params_json: params.to_string(),
         };
         self.rt.block_on(async move {
-            let mut stream = hrpc.control_stream(&req).await.map_err(|e| e.to_string())?;
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| e.to_string())?;
-                if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                    on_frame(val);
-                }
-            }
-            Ok(())
+            let stream = hrpc.control_stream(&req).await.map_err(|e| e.to_string())?;
+            let frames = futures_util::stream::unfold(stream, |mut s| async move { s.next().await.map(|c| (c, s)) });
+            pump_frames(frames, stop, on_frame).await
         })
     }
 

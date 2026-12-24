@@ -492,8 +492,15 @@ impl ApiClient {
 
     /// Searches `sources` for `query`. Over the worker's HRPC `on_progress` gets the rows so far and the sources still
     /// searching each time one source answers, so the fast ones show while a slow one (Soulseek: 15-25 s) searches;
-    /// the result is the `done` summary. Over HTTP only the summary comes back.
-    pub fn search_sources<P>(&self, query: &str, sources: &[String], on_progress: P) -> Result<SourceSearchResult, String>
+    /// the result is the `done` summary. Over HTTP only the summary comes back. `stop` (see [`SearchSlot`]) ends the
+    /// HRPC stream early, so a replaced search does not keep its thread until its slowest source answers.
+    pub fn search_sources<P>(
+        &self,
+        query: &str,
+        sources: &[String],
+        stop: oneshot::Receiver<()>,
+        on_progress: P,
+    ) -> Result<SourceSearchResult, String>
     where
         P: FnMut(SourceSearchResult, Vec<String>),
     {
@@ -508,7 +515,7 @@ impl ApiClient {
             return stream_source_search(
                 query,
                 sources,
-                |on_frame| w.control_stream_blocking("search.sources", payload, on_frame),
+                |on_frame| w.control_stream_blocking("search.sources", payload, stop, on_frame),
                 on_progress,
             );
         }
@@ -2189,9 +2196,9 @@ impl SourceSearchStream {
     }
 }
 
-/// Runs one streamed source search: `read_frames` hands each `search.sources` frame to the callback it gets.
-/// `on_progress` gets the rows so far and the sources still searching each time a frame changes them; the result is
-/// the `done` summary.
+/// Runs one streamed source search: `read_frames` hands each `search.sources` frame to the callback it gets, and stops
+/// reading once that returns false. `on_progress` gets the rows so far and the sources still searching each time a
+/// frame changes them; the result is the `done` summary. Reading stops at `done`, so no later frame reaches the list.
 pub fn stream_source_search<R, P>(
     query: &str,
     sources: &[String],
@@ -2199,16 +2206,43 @@ pub fn stream_source_search<R, P>(
     mut on_progress: P,
 ) -> Result<SourceSearchResult, String>
 where
-    R: FnOnce(&mut dyn FnMut(Value)) -> Result<(), String>,
+    R: FnOnce(&mut dyn FnMut(Value) -> bool) -> Result<(), String>,
     P: FnMut(SourceSearchResult, Vec<String>),
 {
     let mut run = SourceSearchStream::new(query, sources);
     read_frames(&mut |frame: Value| {
+        if run.done.is_some() {
+            return false;
+        }
         if let Some(rows) = run.apply(&frame) {
             on_progress(rows, run.pending());
         }
+        run.done.is_none()
     })?;
     run.done.ok_or_else(|| "Source search ended without summary".to_owned())
+}
+
+/// One source search at a time: [`SearchSlot::begin`] stops the search before it (its stop receiver fires) and
+/// numbers the new one, so the caller writes only the current search's answer.
+#[derive(Debug, Default)]
+pub struct SearchSlot {
+    stop: Option<oneshot::Sender<()>>,
+    seq: u64,
+}
+
+impl SearchSlot {
+    /// Stops the previous search; returns the new search's number and the signal that stops it.
+    pub fn begin(&mut self) -> (u64, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        // Dropping the previous sender fires its receiver.
+        self.stop = Some(tx);
+        self.seq += 1;
+        (self.seq, rx)
+    }
+
+    pub fn is_current(&self, seq: u64) -> bool {
+        self.seq == seq
+    }
 }
 
 fn push_source_item(out: &mut SourceSearchResult, src: &str, item: Value) {
@@ -6003,7 +6037,7 @@ mod tests {
             stream_source_search(
                 "weeds",
                 &sources,
-                move |on_frame: &mut dyn FnMut(Value)| {
+                move |on_frame: &mut dyn FnMut(Value) -> bool| {
                     std::thread::sleep(Duration::from_millis(50));
                     on_frame(json!({ "event": "source", "data": { "source": "youtube", "results": yt, "truncated": false } }));
                     let _ = gate_rx.recv_timeout(Duration::from_secs(20));
@@ -6053,7 +6087,7 @@ mod tests {
         let cut = stream_source_search(
             "weeds",
             &["youtube".to_string()],
-            |on_frame: &mut dyn FnMut(Value)| {
+            |on_frame: &mut dyn FnMut(Value) -> bool| {
                 on_frame(yt.clone());
                 Ok(())
             },
@@ -6090,6 +6124,43 @@ mod tests {
         .unwrap();
         assert_eq!(shown.last(), Some(&result), "the last rows shown are the done summary");
         assert!(shown.iter().all(|r| r.soulseek.is_empty()), "a frame after done never shows");
+    }
+
+    /// Starting a second search stops the first one's stream at once: the stream is closed (which tells the engine to
+    /// stop) and no later frame reaches the first search.
+    #[test]
+    fn a_second_search_stops_the_first_stream() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut slot = SearchSlot::default();
+        let (first, stop) = slot.begin();
+        let (frames_tx, frames_rx) = futures_channel::mpsc::unbounded::<Result<Vec<u8>, String>>();
+        let frame = |source: &str| -> Result<Vec<u8>, String> {
+            Ok(serde_json::to_vec(&json!({ "event": "source", "data": { "source": source, "results": [] } })).unwrap())
+        };
+        frames_tx.unbounded_send(frame("youtube")).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel::<Value>();
+        let (end_tx, end_rx) = mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let res = rt.block_on(crate::worker::pump_frames(frames_rx, stop, &mut |v| {
+                let _ = seen_tx.send(v);
+                true
+            }));
+            let _ = end_tx.send(res);
+        });
+        seen_rx.recv_timeout(Duration::from_secs(1)).expect("the first frame is read");
+
+        let (second, _stop_second) = slot.begin();
+        let res = end_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the first stream stops when the second search begins");
+        assert_eq!(res, Err(crate::worker::SEARCH_STOPPED.to_owned()));
+        assert!(frames_tx.is_closed(), "the first stream is closed");
+        assert!(frames_tx.unbounded_send(frame("soulseek")).is_err());
+        assert!(seen_rx.try_recv().is_err(), "no frame after the stop");
+        assert!(!slot.is_current(first) && slot.is_current(second));
     }
 
 

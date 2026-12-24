@@ -44,7 +44,7 @@ use crate::api::{
     DiscoverChannelResult, DiscoverCreator, DiscoverFeed, DiscoverFollowRequest, DiscoverItem,
     DiscoverWatchResult, MusicDiscoverResult,
     PluginInfo, RumbleCandidate, SoulseekCandidate, SoulseekShelf,
-    SoundcloudCandidate, SourceSearchResult, SuggestedSong, VideoChapter, VisitedShelf, YoutubeCandidate,
+    SearchSlot, SoundcloudCandidate, SourceSearchResult, SuggestedSong, VideoChapter, VisitedShelf, YoutubeCandidate,
     album_cover_key, detect_direct_video_url, extract_shared_url,
     fetch_art_bytes,
     fetch_music_discover_with_policy, imdb_backdrop_url, imdb_logo_url, imdb_poster_url, is_allowed_image_url,
@@ -277,6 +277,8 @@ pub struct SourceSearchState {
     pub plugins: Vec<PluginInfo>,
     /// Source ids still searching; rows of the others already show.
     pub pending: Vec<String>,
+    /// The search running now; a new search stops it.
+    pub slot: SearchSlot,
 }
 
 impl Default for SourceSearchState {
@@ -290,6 +292,7 @@ impl Default for SourceSearchState {
             error: None,
             plugins: Vec::new(),
             pending: Vec::new(),
+            slot: SearchSlot::default(),
         }
     }
 }
@@ -3859,6 +3862,7 @@ impl PearTube {
         self.source_search.busy = true;
         self.source_search.error = None;
         self.source_search.pending = sources.clone();
+        let (seq, stop) = self.source_search.slot.begin();
         cx.notify();
 
         let req_query = query.clone();
@@ -3870,7 +3874,7 @@ impl PearTube {
                 } else {
                     None
                 };
-                let search = client.search_sources(&req_query, &sources, |rows, pending| {
+                let search = client.search_sources(&req_query, &sources, stop, |rows, pending| {
                     let _ = progress_tx.unbounded_send((rows, pending));
                 });
                 (plugins, search)
@@ -3879,7 +3883,7 @@ impl PearTube {
             let shown = async {
                 while let Some((rows, pending)) = progress_rx.next().await {
                     let _ = this.update(cx, |this, cx| {
-                        if this.source_search.query != query {
+                        if !this.source_search.slot.is_current(seq) {
                             return;
                         }
                         this.source_search.result = Some(rows);
@@ -3891,7 +3895,7 @@ impl PearTube {
             let (res, ()) = futures_util::future::join(search, shown).await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.source_search.query != query {
+                if !this.source_search.slot.is_current(seq) {
                     return;
                 }
                 this.source_search.busy = false;

@@ -1970,7 +1970,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     suspend fun searchSources(
         query: String,
         sources: List<String>,
-        onProgress: (rows: SourceSearchResult, pending: Set<String>) -> Unit = { _, _ -> },
+        onProgress: suspend (rows: SourceSearchResult, pending: Set<String>) -> Unit = { _, _ -> },
     ): Result<SourceSearchResult> {
         val payload = JSONObject()
             .put("query", query)

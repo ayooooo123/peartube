@@ -58,7 +58,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -8405,6 +8404,7 @@ class AppModel(private val app: Application) {
         }
         recordRecentSearch(q)
         searchExternalVideoSources(q)
+        sourceSearchJob?.cancel()
         if (sources.isEmpty()) {
             sourceSearch.value = SourceSearchState(
                 query = q,
@@ -8413,7 +8413,6 @@ class AppModel(private val app: Application) {
             )
             return
         }
-        sourceSearchJob?.cancel()
         val prev = sourceSearch.value
         val ids = sources.map { it.id }
         sourceSearch.value = SourceSearchState(
@@ -8426,12 +8425,12 @@ class AppModel(private val app: Application) {
         )
         sourceSearchJob = scope.launch {
             val res = loopbackApi.searchSources(q, ids) { rows, pending ->
-                // Each source's rows show as it answers; a search replaced meanwhile writes nothing.
-                if (isActive && sourceSearch.value.query == q) {
+                // Each source's rows show as it answers. On the main thread, where a new search cancels this one, so
+                // a replaced search writes nothing: withContext throws once the job is cancelled.
+                withContext(Dispatchers.Main) {
                     sourceSearch.value = sourceSearch.value.copy(result = rows, pending = pending)
                 }
             }
-            if (sourceSearch.value.query != q) return@launch
             sourceSearch.value = res.fold(
                 onSuccess = { parsed ->
                     sourceSearch.value.copy(result = parsed, busy = false, error = null, pending = emptySet())

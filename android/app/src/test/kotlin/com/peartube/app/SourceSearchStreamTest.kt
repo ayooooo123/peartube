@@ -144,6 +144,36 @@ class SourceSearchStreamTest {
         }
     }
 
+    /** A search replaced by one that asks no source writes nothing more: its late rows never cover the new state. */
+    @Test
+    fun aReplacedSearchWritesNoLateRows() {
+        val slowGate = CompletableDeferred<Unit>()
+        val engine = FakeEngine { emit ->
+            emit(JSONObject().put("event", "source").put("data", part("youtube", youtubeRows)))
+            withTimeoutOrNull(20_000) { slowGate.await() }
+            emit(JSONObject().put("event", "source").put("data", part("soulseek", soulseekRows)))
+            emit(JSONObject().put("event", "done").put("data", done))
+        }
+        val model = AppModel(RuntimeEnvironment.getApplication())
+        try {
+            ActiveEngineBridge.set(engine.bridge)
+            model.searchSources("weeds", linkedSetOf(SearchSource.Soulseek, SearchSource.YouTube))
+            awaitMain("the first search shows its YouTube rows", 1_000) {
+                model.sourceSearch.value.result.youtube.isNotEmpty()
+            }
+            model.searchSources("lost", emptySet())
+            val replaced = model.sourceSearch.value
+            assertEquals("lost", replaced.query)
+            slowGate.complete(Unit)
+            runMain(500)
+            assertEquals("the replaced search's rows never land", replaced, model.sourceSearch.value)
+        } finally {
+            ActiveEngineBridge.clearIf(engine.bridge)
+            engine.close()
+            shutDown(model)
+        }
+    }
+
     /** An engine over HRPC: `search.sources` streams what [script] emits, any other call answers `{}`. */
     private class FakeEngine(private val script: suspend (emit: suspend (JSONObject) -> Unit) -> Unit) {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -226,6 +256,15 @@ class SourceSearchStreamTest {
             enc.uint(id)
             enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_END)
             return BareRpcWire.frame(enc.toByteArray())
+        }
+    }
+
+    // Runs the main looper for `ms`, so any work posted to Main meanwhile runs.
+    private fun runMain(ms: Long) {
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms)
+        while (System.nanoTime() < end) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
         }
     }
 

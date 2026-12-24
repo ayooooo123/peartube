@@ -6062,6 +6062,36 @@ mod tests {
         assert_eq!(cut, Err("Source search ended without summary".to_owned()));
     }
 
+    /// A `source` frame that arrives after `done` never reaches the list: the last rows shown are the summary.
+    #[test]
+    fn a_source_frame_after_done_does_not_reach_the_list() {
+        let yt = json!({ "event": "source", "data": { "source": "youtube", "results": [{ "source": "youtube", "videoId": "weeds000001", "title": "Weeds" }] } });
+        let done = json!({ "event": "done", "data": {
+            "query": "weeds",
+            "sources": ["soulseek", "youtube"],
+            "results": [{ "source": "youtube", "videoId": "weeds000001", "title": "Weeds" }],
+            "errors": [],
+        } });
+        let late = json!({ "event": "source", "data": { "source": "soulseek", "results": [
+            { "source": "soulseek", "username": "peer1", "filename": "Weeds\\01 - Little Boxes.flac", "size": 1000 },
+        ] } });
+        let mut shown: Vec<SourceSearchResult> = Vec::new();
+        let result = stream_source_search(
+            "weeds",
+            &["soulseek".to_string(), "youtube".to_string()],
+            |on_frame| {
+                let _ = on_frame(yt.clone());
+                let _ = on_frame(done.clone());
+                let _ = on_frame(late.clone());
+                Ok(())
+            },
+            |rows, _| shown.push(rows),
+        )
+        .unwrap();
+        assert_eq!(shown.last(), Some(&result), "the last rows shown are the done summary");
+        assert!(shown.iter().all(|r| r.soulseek.is_empty()), "a frame after done never shows");
+    }
+
 
     #[test]
     fn extract_shared_url_handles_all_supported_forms() {

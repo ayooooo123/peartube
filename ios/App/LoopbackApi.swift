@@ -748,6 +748,23 @@ struct SourceSearchResponse: Decodable {
         grouped[source.rawValue] ?? []
     }
 
+    /// This answer with `source`'s own answer merged in as it lands: its rows replace any earlier ones for it, and its
+    /// error (the engine's per-source deadline included) is kept, so merging every source leaves each one's rows once.
+    func merging(_ part: SourceSearchResponse?, from source: MediaSourceKind, error: String?) -> SourceSearchResponse {
+        var merged = self
+        let key = source.rawValue
+        merged.grouped[key] = nil
+        merged.errors[key] = nil
+        if let part {
+            let items = part.results(for: source)
+            if !items.isEmpty { merged.grouped[key] = items }
+            if let srcErr = part.errors[key], !srcErr.isEmpty { merged.errors[key] = srcErr }
+        } else if let error, !error.isEmpty {
+            merged.errors[key] = error
+        }
+        return merged
+    }
+
     private struct ErrorItem: Decodable {
         var source: String?
         var message: String?

@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -942,6 +943,8 @@ data class SourceSearchState(
     val result: SourceSearchResult = SourceSearchResult(),
     val busy: Boolean = false,
     val error: String? = null,
+    /** Source ids still searching; rows of the others already show. */
+    val pending: Set<String> = emptySet(),
 )
 
 data class ShelfBrowserState(
@@ -8403,22 +8406,33 @@ class AppModel(private val app: Application) {
         }
         sourceSearchJob?.cancel()
         val prev = sourceSearch.value
+        val ids = sources.map { it.id }
         sourceSearch.value = SourceSearchState(
             query = q,
             requestedSources = sources,
             result = if (prev.query == q) prev.result else SourceSearchResult(),
             busy = true,
             error = null,
+            pending = ids.toSet(),
         )
         sourceSearchJob = scope.launch {
-            val res = loopbackApi.searchSources(q, sources.map { it.id })
+            val res = loopbackApi.searchSources(q, ids) { rows, pending ->
+                // Each source's rows show as it answers; a search replaced meanwhile writes nothing.
+                if (isActive && sourceSearch.value.query == q) {
+                    sourceSearch.value = sourceSearch.value.copy(result = rows, pending = pending)
+                }
+            }
             if (sourceSearch.value.query != q) return@launch
             sourceSearch.value = res.fold(
                 onSuccess = { parsed ->
-                    sourceSearch.value.copy(result = parsed, busy = false, error = null)
+                    sourceSearch.value.copy(result = parsed, busy = false, error = null, pending = emptySet())
                 },
                 onFailure = { err ->
-                    sourceSearch.value.copy(busy = false, error = err.message ?: "Source search failed.")
+                    sourceSearch.value.copy(
+                        busy = false,
+                        error = err.message ?: "Source search failed.",
+                        pending = emptySet(),
+                    )
                 },
             )
         }

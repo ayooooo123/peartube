@@ -1811,6 +1811,17 @@ struct SearchScreen: View {
                     .padding(.vertical, 8)
             }
 
+            let stillOut = kinds.filter { model.sourceSearchPending.contains($0) }
+            if model.sourceSearchQuery == trimmedQuery, !items.isEmpty, !stillOut.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().tint(PTColor.brand)
+                    Text("Still searching \(plural(stillOut.count, "source", "sources")): \(stillOut.map(\.label).joined(separator: ", "))…")
+                        .font(.subheadline)
+                        .foregroundStyle(PTColor.dim)
+                }
+                .padding(.vertical, 4)
+            }
+
             quietSourceNoticesFooter
         }
     }

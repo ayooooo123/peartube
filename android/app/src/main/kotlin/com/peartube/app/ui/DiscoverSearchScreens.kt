@@ -149,6 +149,7 @@ import com.peartube.app.effectiveLoopbackApiUrl
 import com.peartube.app.plural
 import com.peartube.app.resolveDiscoverThumbCandidates
 import com.peartube.app.resolveLoopbackThumbUrl
+import com.peartube.app.searchingLabel
 import com.peartube.app.sleeveHash
 import com.peartube.app.smartParseYouTubeCandidate
 import com.peartube.app.tileFactsLine
@@ -5874,7 +5875,7 @@ fun SearchScreen(
                                                 strokeWidth = 2.dp,
                                                 modifier = Modifier.size(16.dp),
                                             )
-                                            Text("Searching sources…", color = Dim, fontSize = 13.sp)
+                                            Text(sourceSearch.searchingLabel(), color = Dim, fontSize = 13.sp)
                                         }
                                         sourceSearch.error != null -> Text(
                                             sourceSearch.error ?: "",

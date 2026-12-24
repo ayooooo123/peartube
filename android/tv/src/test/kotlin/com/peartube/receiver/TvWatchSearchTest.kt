@@ -78,8 +78,12 @@ private class WatchSearchEngine(private val apiUrl: String, private val entries:
     override fun resume() {}
 }
 
-// The engine's HTTP API: `answer` gives the catalog search reply for a type and query; every other path is a 404.
-private class CatalogApi(private val answer: (type: String, query: String) -> JSONObject) : AutoCloseable {
+// The engine's HTTP API: `answer` gives the catalog search reply for a type and query, `other` the reply for any
+// other path; a path `other` has no reply for is a 404.
+private class CatalogApi(
+    private val answer: (type: String, query: String) -> JSONObject,
+    private val other: (path: String) -> JSONObject? = { null },
+) : AutoCloseable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     private val pool = Executors.newCachedThreadPool()
     val url = "http://127.0.0.1:${server.localPort}"
@@ -107,9 +111,9 @@ private class CatalogApi(private val answer: (type: String, query: String) -> JS
         val params = target.substringAfter('?', "").split('&').associate { pair ->
             URLDecoder.decode(pair.substringBefore('='), "UTF-8") to URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
         }
-        val body = (if (catalog) answer(params["type"].orEmpty(), params["q"].orEmpty()) else JSONObject())
-            .toString().toByteArray(Charsets.UTF_8)
-        val head = "HTTP/1.1 ${if (catalog) "200 OK" else "404 Not Found"}\r\nContent-Type: application/json\r\n" +
+        val reply = if (catalog) answer(params["type"].orEmpty(), params["q"].orEmpty()) else other(target.substringBefore('?'))
+        val body = (reply ?: JSONObject()).toString().toByteArray(Charsets.UTF_8)
+        val head = "HTTP/1.1 ${if (reply != null) "200 OK" else "404 Not Found"}\r\nContent-Type: application/json\r\n" +
             "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n"
         it.getOutputStream().apply { write(head.toByteArray(Charsets.US_ASCII)); write(body); flush() }
     }
@@ -204,12 +208,13 @@ class TvWatchSearchTest {
     private fun withSearchScreen(
         library: List<Pair<String, String>>,
         answer: (type: String, query: String) -> JSONObject,
+        other: (path: String) -> JSONObject? = { null },
         block: (TvModel, ComponentActivity) -> Unit,
     ) {
         // A saved channel makes the TV start as a linked TV, past the first-run screens.
         Settings(tracker = "a".repeat(64)).save(File(ctx.noBackupFilesDir, "cast"))
         val entries = JSONArray(library.map { (imdb, title) -> libraryEntry(imdb, title) })
-        CatalogApi(answer).use { api ->
+        CatalogApi(answer, other).use { api ->
             val engine = WatchSearchEngine(api.url, entries)
             val model = TvModel(ctx, workerWith(ctx, engine))
             // An update makes the TV read the engine's status, which names the API.
@@ -378,6 +383,86 @@ class TvWatchSearchTest {
             }
         } finally {
             never.countDown()
+        }
+    }
+
+    @Test
+    fun searchAllShowsStreamsWhileTheCatalogIsSilentAndKeepsItsLateAnswer() {
+        val catalogGate = CountDownLatch(1)
+        val streamsGate = CountDownLatch(1)
+        val answer = { type: String, _: String ->
+            catalogGate.await(30, TimeUnit.SECONDS)
+            val items = if (type != "series") emptyList() else listOf(
+                catalogItem("tt9100001", "The Waltons", 1972, "series", "7.9"),
+            )
+            JSONObject().put("items", JSONArray(items))
+        }
+        val other = { path: String ->
+            when (path) {
+                "/v1/discover/browse" -> JSONObject().put(
+                    "items",
+                    JSONArray().put(
+                        JSONObject().put("source", "youtube").put("itemId", "wal7ons0001")
+                            .put("title", "Waltons Mountain tour").put("url", "https://www.youtube.com/watch?v=wal7ons0001"),
+                    ),
+                )
+                "/v1/external/search" -> {
+                    // Held back so the search's last write comes after the catalog's late answer.
+                    streamsGate.await(30, TimeUnit.SECONDS)
+                    JSONObject().put(
+                        "candidates",
+                        JSONArray().put(JSONObject().put("id", "cand-1").put("title", "The Waltons S01 1080p")),
+                    )
+                }
+                else -> null
+            }
+        }
+        try {
+            withSearchScreen(WALTONS_LIBRARY, answer, other) { model, _ ->
+                TvModel::class.java.declaredFields.firstOrNull { it.name == "catalogSearchLimitMs" }
+                    ?.apply { isAccessible = true }?.setLong(model, 1_500)
+                model.submitSearch("waltons")
+                val started = System.nanoTime()
+                pump {
+                    (model.searchExternalVideos.value.isNotEmpty() && !model.catalogSearch.value.busy) ||
+                        System.nanoTime() - started > 6_000_000_000L
+                }
+                rule.waitForIdle()
+                assertTrue("the catalog is still silent", catalogGate.count == 1L)
+                assertTrue(
+                    "stream videos are published while the catalog is silent",
+                    model.searchExternalVideos.value.map { it.title } == listOf("Waltons Mountain tour"),
+                )
+                assertTrue("the running state clears", !model.catalogSearch.value.busy && !shown(CATALOG_SEARCHING))
+                assertTrue("the library copy shows", shown("The Waltons"))
+                assertTrue("the no-answer message shows", shown(CATALOG_NO_ANSWER))
+
+                // The catalog answers late: its titles replace the message.
+                catalogGate.countDown()
+                val released = System.nanoTime()
+                pump {
+                    model.catalogSearch.value.series.isNotEmpty() || System.nanoTime() - released > 5_000_000_000L
+                }
+                assertEquals(listOf("The Waltons"), model.catalogSearch.value.series.map { it.title })
+
+                // The streams answer last; the search's final write must keep the catalog's late answer.
+                streamsGate.countDown()
+                val finished = System.nanoTime()
+                pump {
+                    model.catalogSearch.value.externalCandidates.isNotEmpty() ||
+                        System.nanoTime() - finished > 5_000_000_000L
+                }
+                rule.waitForIdle()
+                val state = model.catalogSearch.value
+                assertEquals(listOf("The Waltons S01 1080p"), state.externalCandidates.map { it.title })
+                assertTrue("the streams search finished", !state.externalBusy)
+                assertEquals("the late catalog answer survives the final write", listOf("The Waltons"), state.series.map { it.title })
+                assertTrue("the running state stays clear", !state.busy)
+                assertTrue("the no-answer message is gone", !shown(CATALOG_NO_ANSWER))
+            }
+        } finally {
+            catalogGate.countDown()
+            streamsGate.countDown()
         }
     }
 

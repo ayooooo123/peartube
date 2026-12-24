@@ -6,7 +6,14 @@ const ASSET_VER = (() => {
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of ['../web/assets/peartube_web.wasm', '../web/assets/peartube_web_lite.wasm']) {
+    for (const rel of [
+    '../web/assets/peartube_web.wasm',
+    '../web/assets/peartube_web_lite.wasm',
+    '../web/assets/peartube_web_h264.wasm',
+    '../web/assets/peartube_web_h265.wasm',
+    '../web/assets/peartube_web_vp9.wasm',
+    '../web/assets/peartube_web_av1.wasm'
+  ]) {
       try {
         const b = readFileSync(new URL(rel, import.meta.url))
         h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0

@@ -13,7 +13,10 @@ crate-type = ["cdylib"]
 [features]
 default = ["full"]
 # Full browser engine: all 70+ peartube-media containers, software video/audio/subtitle decoders.
-full = ["lite", "dep:codecs", "dep:oxideav-pixfmt"]
+full = ["lite", "software", "dep:codecs", "dep:oxideav-pixfmt"]
+# Software video output path (YUV/RGBA frame emission + colour conversion); enabled by `full`
+# and the on-demand video codec packs below.
+software = []
 # Instant-start browser core: primary streaming containers (MKV/WebM, MP4/M4V, MPEG-TS),
 # cinema/music audio decoders (AAC, AC-3/E-AC-3, TrueHD, DTS, Opus, MP3, FLAC, LPCM),
 # text & bitmap subtitles, and fMP4/WebM remuxer. Exotic containers or software video
@@ -33,6 +36,13 @@ lite = [
     "dep:subs-text",
     "dep:subs-bitmap",
 ]
+# On-demand software video codec packs: `lite` plus one common decoder family, so a
+# software-decode upgrade downloads ~3 MB instead of the ~9 MB full engine. The full
+# engine still handles legacy codecs and exotic containers.
+video-h264 = ["lite", "software", "dep:oxideav-pixfmt"]
+video-h265 = ["lite", "software", "dep:oxideav-pixfmt"]
+video-vp9 = ["lite", "software", "dep:oxideav-pixfmt", "dep:oxideav-vp8", "dep:oxideav-vp9"]
+video-av1 = ["lite", "software", "dep:oxideav-pixfmt", "dep:oxideav-av1"]
 
 [dependencies]
 talc = { version = "4.4", default-features = false, features = ["lock_api"] }
@@ -51,6 +61,9 @@ oxideav-ac3 = { version = "*", optional = true }
 oxideav-opus = { version = "*", optional = true }
 oxideav-mp3 = { version = "*", optional = true }
 oxideav-flac = { version = "*", optional = true }
+oxideav-vp8 = { version = "*", optional = true }
+oxideav-vp9 = { version = "*", optional = true }
+oxideav-av1 = { version = "*", default-features = false, features = ["decoder", "registry"], optional = true }
 codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "35288eb6f726d285eed2b8c50131e61aa14f0c4e", optional = true }
 audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "35288eb6f726d285eed2b8c50131e61aa14f0c4e" }
 hevc-packets = { git = "https://github.com/ayooooo123/peartube-media", rev = "35288eb6f726d285eed2b8c50131e61aa14f0c4e" }

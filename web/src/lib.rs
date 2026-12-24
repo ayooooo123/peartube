@@ -29,7 +29,7 @@ use oxideav_core::{
     MediaType, Packet, PixelFormat, ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo,
     SubtitleCue, TimeBase, TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
 };
-#[cfg(feature = "full")]
+#[cfg(feature = "software")]
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
 
 pub(crate) fn push_json_str(out: &mut String, s: &str) {
@@ -81,7 +81,19 @@ pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
 
 pub const MAX_HIDDEN_GOPS: usize = 512;
 pub const MAX_GOP_PKTS: usize = 1024;
-pub(crate) const ENGINE_TIER: &str = if cfg!(feature = "full") { "full" } else { "lite" };
+pub(crate) const ENGINE_TIER: &str =
+    if cfg!(any(feature = "full", feature = "software")) { "full" } else { "lite" };
+
+/// The on-demand video codec pack that decodes `codec_id`, if one is built for it.
+pub(crate) fn video_pack_for_codec(codec_id: &str) -> Option<&'static str> {
+    match codec_id {
+        "h264" => Some("h264"),
+        "h265" | "hevc" => Some("h265"),
+        "vp9" | "vp8" => Some("vp9"),
+        "av1" => Some("av1"),
+        _ => None,
+    }
+}
 
 const PROBE_PAGE_SIZE: usize = 64 * 1024;
 const STREAM_PAGE_SIZE: usize = 256 * 1024;
@@ -183,6 +195,19 @@ fn build_core_context() -> RuntimeContext {
     ctx.codecs.register(CodecInfo::new(CodecId::new("wmv3")).tags([
         CodecTag::fourcc(b"WMV3"),
     ]));
+    // On-demand video codec packs register one decoder family into the lite core registry;
+    // the full engine registers every codec through `codecs::context()`.
+    #[cfg(feature = "video-h264")]
+    oxideav_h264::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-h265")]
+    oxideav_h265::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-vp9")]
+    {
+        oxideav_vp8::__oxideav_entry(&mut ctx);
+        oxideav_vp9::__oxideav_entry(&mut ctx);
+    }
+    #[cfg(feature = "video-av1")]
+    oxideav_av1::__oxideav_entry(&mut ctx);
     ctx
 }
 
@@ -1234,7 +1259,7 @@ impl ResolvedVideoColor {
         Some(s)
     }
 
-    #[cfg(feature = "full")]
+    #[cfg(feature = "software")]
     fn pixfmt_color_space(self) -> ColorSpace {
         match (self.matrix_id, self.full_range) {
             (2, true) => ColorSpace::Bt2020Full,
@@ -5235,7 +5260,7 @@ impl WebSession {
             self.recycle_buf(packed);
         }
 
-        #[cfg(feature = "full")]
+        #[cfg(feature = "software")]
         {
             let info = FrameInfo::new(fmt, w, h);
             let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
@@ -5252,7 +5277,7 @@ impl WebSession {
                 }
             }
         }
-        #[cfg(not(feature = "full"))]
+        #[cfg(not(feature = "software"))]
         {
             let _ = (vf, pts, fmt, frame_color);
         }

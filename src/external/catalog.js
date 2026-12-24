@@ -9,6 +9,11 @@ const CATALOG_TTL_MS = 10 * 60_000
 const CATALOG_PAGE_SIZE = 60
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
+// Library badges come from the last listing of the node's library, refreshed in the background
+// once it is this old. A listing walks every followed channel, and an unreachable one holds it up.
+const LIBRARY_INDEX_TTL_MS = 5_000
+// With no listing yet, results wait this long for the first one, then go out without badges.
+const LIBRARY_INDEX_GRACE_MS = 250
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
@@ -128,6 +133,8 @@ export function createCatalogService({
   const catalogCache = new Map()
   const detailCache = new Map()
   const artWritebackSeen = new Set()
+  let libraryIndexCache = null
+  let libraryListing = null
   const similarEngine = createSimilarEngine({
     getCinemetaUrl,
     getTmdbApiKey,
@@ -227,10 +234,42 @@ export function createCatalogService({
     }
   }
 
+  // One listing at a time per node; the index it builds serves every search after it.
+  function refreshLibraryIndex(node) {
+    if (libraryListing?.node === node) return libraryListing.done
+    const run = { node, done: null }
+    run.done = Promise.resolve()
+      .then(() => node.search(null))
+      .catch(() => [])
+      .then((entries) => {
+        const idx = libraryIndex(entries)
+        if (libraryListing === run) libraryListing = null
+        if (getNode?.() === node) libraryIndexCache = { node, at: Date.now(), idx }
+        return idx
+      })
+    libraryListing = run
+    return run.done
+  }
+
+  // Badges never hold results up: the last index answers at once (a stale one starts a refresh),
+  // and without one the results wait at most LIBRARY_INDEX_GRACE_MS for the first listing.
+  async function currentLibraryIndex(node) {
+    if (!node) return new Map()
+    if (libraryIndexCache?.node === node) {
+      if (Date.now() - libraryIndexCache.at >= LIBRARY_INDEX_TTL_MS) refreshLibraryIndex(node)
+      return libraryIndexCache.idx
+    }
+    let timer
+    const grace = new Promise((resolve) => {
+      timer = setTimeout(resolve, LIBRARY_INDEX_GRACE_MS, null)
+    })
+    const idx = await Promise.race([refreshLibraryIndex(node), grace])
+    clearTimeout(timer)
+    return idx || new Map()
+  }
+
   async function annotate(items) {
-    const node = getNode?.()
-    const entries = node ? await node.search(null).catch(() => []) : []
-    const idx = libraryIndex(entries)
+    const idx = await currentLibraryIndex(getNode?.())
     return items.map((item) => {
       const hit = idx.get(item.imdbId)
       return {

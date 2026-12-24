@@ -14,11 +14,14 @@ import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
+import Hypercore from 'hypercore'
 import { createNode } from '../src/index.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 
 // Cleanup frees what streaming left behind. It never deletes media this device published or saved, also when the
 // list of saved copies (kept-copies.json) is damaged or gone.
+// A file is a saved one only when this device's channel or a save in jobs.json names it: a film streamed to its end
+// is whole too, and must not stay on the disk for ever.
 const BYTES = 3 * BLOB_BLOCK_SIZE
 const LIST = 'kept-copies.json'
 
@@ -54,7 +57,7 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
   })
 
   publisher = await createNode({ storage: folder(), bootstrap: testnet.bootstrap })
-  for (const n of [1, 2, 3]) {
+  for (const n of [1, 2, 3, 5, 6]) {
     await publisher.publish(
       { id: `imdb:tt000000${n}`, title: `Sample ${n}` },
       Readable.from([randomBytes(BYTES)])
@@ -78,6 +81,8 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
   const streamed = await fetchWhole('imdb:tt0000001')
   const copied = await fetchWhole('imdb:tt0000002')
   const unlisted = await fetchWhole('imdb:tt0000003')
+  const unfinished = await fetchWhole('imdb:tt0000005')
+  const removed = await fetchWhole('imdb:tt0000006')
 
   // A save that found the file on another device keeps that copy (src/acquire-copy.js), then lists it as its own.
   await phone.keepCopy(copied.blobs)
@@ -88,7 +93,20 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
   )
   const published = await phone.findEntry((await find('imdb:tt0000004')).key)
 
-  // The publisher no longer lists the third file, so nothing says why the phone holds it.
+  await phone.keepCopy(removed.blobs)
+  await phone.append(removed)
+  await phone.remove((await phone.search('imdb:tt0000006')).find((e) => e.local !== false).key)
+
+  // One save was cut off before its entry was written. The other one's entry was removed from the library again.
+  writeFileSync(
+    join(original, 'jobs.json'),
+    JSON.stringify([
+      { jobId: 'a', status: 'announcing', existing: unfinished, announce: null },
+      { jobId: 'b', status: 'done', announcedVerified: true, existing: removed, announce: removed }
+    ])
+  )
+
+  // The publisher no longer lists the third file: a film from a channel the user left looks the same.
   const [gone] = await publisher.search('imdb:tt0000003')
   await publisher.remove(gone.key)
   await until(async () => (await phone.search('imdb:tt0000003')).length === 0, 'the removal')
@@ -112,6 +130,45 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
       return node.enforceCacheCeiling()
     }
   }
+  // The own channel cannot be read whole in these. What the phone saved must be known all the same.
+  const OTHER = 'c'.repeat(64)
+  const states = {
+    'a locked vault': async (storage) => {
+      const node = await createNode({ storage, bootstrap: [], worklet: true, sources })
+      node.setupVault({ passphrase: 'correct horse battery', iterations: 10_000 })
+      await node.close()
+      return {}
+    },
+    'a new channel that has not loaded': () => ({ tracker: OTHER, join: true }),
+    'an account move that was cut off': async (storage) => {
+      const opts = { tracker: OTHER, join: true }
+      const node = await createNode({ storage, bootstrap: [], worklet: true, sources, ...opts })
+      const move = node.migrateLocalLibrary().catch(() => {})
+      await node.close()
+      await move
+      return opts
+    }
+  }
+  for (const [state, enter] of Object.entries(states)) {
+    for (const [what, run] of Object.entries(clean)) {
+      await t.test(`${what} with a missing list and ${state}`, async () => {
+        const storage = folder()
+        cpSync(original, storage, { recursive: true })
+        const opts = await enter(storage)
+        for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+        phone = await createNode({ storage, bootstrap: [], worklet: true, sources, ...opts })
+        assert.equal(phone.vaultStatus().locked, state === 'a locked vault')
+        await run(phone)
+        const left = {}
+        for (const [name, op] of Object.entries({ streamed, copied, unfinished, published })) {
+          left[name] = await heldBlocks(phone, op.blobs)
+        }
+        await phone.close()
+        phone = null
+        assert.deepEqual(left, { streamed: 0, copied: 3, unfinished: 3, published: 3 })
+      })
+    }
+  }
   for (const [how, damage] of Object.entries(lose)) {
     for (const [what, run] of Object.entries(clean)) {
       await t.test(`${what} with ${how}`, async () => {
@@ -122,18 +179,25 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
         phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
         await run(phone)
         const left = {}
-        for (const [name, op] of Object.entries({ streamed, copied, unlisted, published })) {
+        const files = { streamed, copied, unlisted, unfinished, removed, published }
+        for (const [name, op] of Object.entries(files)) {
           left[name] = await heldBlocks(phone, op.blobs)
         }
         await phone.close()
         phone = null
-        assert.deepEqual(left, { streamed: 0, copied: 3, unlisted: 3, published: 3 })
+        assert.deepEqual(left, {
+          streamed: 0,
+          copied: 3,
+          unlisted: 0,
+          unfinished: 3,
+          removed: 0,
+          published: 3
+        })
         assert.ok(JSON.parse(readFileSync(join(storage, LIST), 'utf8')).includes(copied.blobs))
       })
     }
   }
 
-  // Else every film streamed until the first eviction would look like a saved one.
   await t.test('the first cleanup pass makes a missing list, also under the limit', async () => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })
@@ -147,23 +211,42 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     assert.ok(existsSync(join(storage, LIST)), 'the list is written again')
     assert.deepEqual(
       JSON.parse(readFileSync(join(storage, LIST), 'utf8')).sort(),
-      [copied.blobs, unlisted.blobs].sort()
+      [copied.blobs, unfinished.blobs].sort()
     )
   })
 
-  await t.test('a list that cannot be read or replaced stops both cleanups', async () => {
+  await t.test('a list that cannot be written does not stop cleanup or lose a save', async () => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })
     rmSync(join(storage, LIST), { force: true })
     mkdirSync(join(storage, LIST))
     phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
-    await assert.rejects(phone.clearCache(null), /deleted nothing/)
-    const [entry] = await phone.search('imdb:tt0000001')
-    await assert.rejects(phone.clearCache(entry.key), /deleted nothing/)
     phone.setCacheMaxBytes(1)
-    assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
-    for (const op of [streamed, copied, unlisted, published]) {
+    await phone.enforceCacheCeiling()
+    await phone.clearCache(null)
+    assert.equal(await heldBlocks(phone, streamed.blobs), 0)
+    for (const op of [copied, unfinished, published]) {
       assert.equal(await heldBlocks(phone, op.blobs), 3)
     }
+    await phone.close()
+    phone = null
+  })
+
+  await t.test('a log this device cannot read stops both cleanups and says so', async (t) => {
+    const storage = folder()
+    cpSync(original, storage, { recursive: true })
+    for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+    phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+    const read = Hypercore.prototype.getUserData
+    t.mock.method(Hypercore.prototype, 'getUserData', function (name) {
+      if (name === 'referrer') return Promise.reject(new Error('damaged'))
+      return read.call(this, name)
+    })
+    await assert.rejects(phone.clearCache(null), /deleted nothing/)
+    phone.setCacheMaxBytes(1)
+    assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
+    t.mock.restoreAll()
+    assert.equal(await heldBlocks(phone, copied.blobs), 3)
+    assert.equal(await heldBlocks(phone, streamed.blobs), 3)
   })
 })

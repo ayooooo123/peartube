@@ -13,8 +13,8 @@ import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
-import { createKeptCopies, KEPT_UNKNOWN } from './kept-copies.js'
-import { collectActiveCatalogBlobs, collectKnownSystemDiscs } from './storage-breakdown.js'
+import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
+import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
   BLOB_BLOCK_SIZE,
@@ -449,13 +449,7 @@ export async function createBlobs(ctx) {
   // the file again): never cleared as cache. Private, beside settings.json.
   const kept = createKeptCopies(storage)
   // A store that this start created holds no files yet, so its empty list is complete.
-  if (ctx.storage.isNew && kept.isLost()) {
-    try {
-      kept.settle([])
-    } catch (err) {
-      logger.warn('blobs kept-copies create failed:', err?.message || err)
-    }
-  }
+  if (ctx.storage.isNew && kept.isLost()) kept.settle([])
   function commitKeptChange(hex, on) {
     try {
       kept.set(hex, on)
@@ -466,7 +460,7 @@ export async function createBlobs(ctx) {
     if (on && kept.isLost()) settleKept()
   }
 
-  // Copies that unfinished saves took or were about to list. A finished save is in the channel (`hydrateOwned`).
+  // Copies that unfinished saves took or were about to list.
   function jobCopies() {
     let jobs
     try {
@@ -481,35 +475,16 @@ export async function createBlobs(ctx) {
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
   }
 
-  // Whole files that no loaded channel lists have no known reason to be here, so they may be saved ones. A file in
-  // this channel that another writer listed may be one too: a device that paired again has a new writer key.
-  async function unexplainedCopies(ownListed) {
-    await ctx.catalog.search('')
-    await hydrateCachedLru()
-    await adoptOrphanCores({ force: true })
-    const listed = collectActiveCatalogBlobs(ctx)
-    const found = []
-    for (const hex of new Set([...blobCores.keys(), ...cachedBlobs.keys(), ...lastUsedAt.keys()])) {
-      if (isOwnedBlob(hex) || (listed.has(hex) && !ownListed.has(hex))) continue
-      const open = blobCores.get(hex)
-      const length = open?.opened ? open.length : cachedBlobs.get(hex)?.length
-      const blocks = open?.opened ? await open.count(0, length) : cachedBlobs.get(hex)?.blocks
-      // A core whose blocks could not be counted is not known to be a part, so it stays too.
-      if (length === undefined || (length > 0 && blocks >= length)) found.push(hex)
-    }
-    return found
-  }
-
-  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared.
+  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared. Only a save keeps a
+  // copy (src/acquire-copy.js): it is in jobs.json before that, and in this device's own channel log after it. That a
+  // file is whole proves nothing: a film streamed to its end is whole too.
   let settlingKept = null
   function settleKept() {
     if (!kept.isLost()) return Promise.resolve(true)
     settlingKept ||= (async () => {
-      const own = await hydrateOwned()
-      if (!own.complete) return false
-      const unexplained = await unexplainedCopies(own.listed)
+      const listed = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
-      kept.settle([...own.copies, ...jobCopies(), ...unexplained])
+      kept.settle([...listed, ...jobCopies()])
       return true
     })()
       .catch((err) => {
@@ -994,9 +969,6 @@ export async function createBlobs(ctx) {
     const channel = ctx.channel.channel
     const primaryKey = ctx.channel.primaryKey
     const writer = b4a.toString(channel.local.key, 'hex')
-    const listed = new Set()
-    const copies = []
-    let complete = true
     try {
       for await (const n of channel.view.createReadStream({ timeout: 5_000 })) {
         const k = b4a.toString(n.key)
@@ -1010,13 +982,11 @@ export async function createBlobs(ctx) {
         if (!op || op.type !== 'announce') continue
         ctx.replication.registerKey(op.blobs, `channel:${primaryKey}`)
         if (op.wrappedKey) resolveVideoKey(op, primaryKey)
-        listed.add(op.blobs)
         if (k.split('/')[1] === writer && !slotSet.has(op.blobs)) candidates.add(op.blobs)
       }
     } catch (err) {
       // Sparse worklet landings can miss view blocks when relays are offline; never block boot.
       if (err?.code !== 'REQUEST_TIMEOUT' && err?.code !== 'BLOCK_NOT_AVAILABLE') throw err
-      complete = false
     }
     await ctx.channel.syncWriterCores()
     const keys = [...candidates].filter((hex) => !ownedBlobs.has(hex))
@@ -1028,8 +998,6 @@ export async function createBlobs(ctx) {
             await c.ready()
             if (c.writable && c.length > 0) {
               registerOwned(hex, { length: c.length, byteLength: c.byteLength })
-            } else if (!c.writable) {
-              copies.push(hex)
             }
           } finally {
             await c.close().catch(() => {})
@@ -1037,7 +1005,6 @@ export async function createBlobs(ctx) {
         })
       )
     }
-    return { complete, listed, copies }
   }
   await hydrateOwned()
 

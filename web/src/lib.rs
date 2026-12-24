@@ -3140,7 +3140,7 @@ struct GopPacket {
 struct MseClock {
     /// The lowest presentation time the next segment may start at.
     pts: i64,
-    /// The decode time of the next sample.
+    /// The lowest decode time the next sample may take: one tick after the last one.
     dts: i64,
     /// How far decode times run behind the presentation-ordered slots; it only grows, so decode
     /// times never step back.
@@ -3334,15 +3334,15 @@ fn build_fmp4_segment_into(
         .filter(|&n| n > last_slot)
         .unwrap_or_else(|| last_slot + frame_90k.max(1));
     // A reordered picture shows before its slot; run decode times behind the slots by the
-    // largest such lead in this segment and its lookahead, so no picture shows before it decodes.
+    // largest such lead so far, so no picture shows before it decodes.
     let lead = gop
         .iter()
-        .chain(lookahead.iter())
         .zip(&slots)
         .map(|(p, &slot)| slot - p.pts_90k.max(0))
         .fold(clock.lead, i64::max);
-    // At the very start of a stream the lead does not fit below zero; those few samples get
-    // one-tick decode steps until the lead is reached.
+    // Where the lead does not fit above the previous decode time (at the very start of a stream,
+    // or when it grew in this segment) those few samples get one-tick decode steps until it is
+    // reached.
     let mut floor = clock.dts;
     let dts: Vec<i64> = slots[..gop.len()]
         .iter()
@@ -3353,7 +3353,9 @@ fn build_fmp4_segment_into(
         })
         .collect();
     let end_dts = (end_slot - lead).max(floor);
-    *clock = MseClock { pts: end_slot, dts: end_dts, lead };
+    // The next segment may start decoding before `end_dts`: the lead can still grow, and
+    // `end_slot` is a guess when no lookahead shows the next picture.
+    *clock = MseClock { pts: end_slot, dts: floor, lead };
 
     let base_decode_time = dts[0] as u64;
     let start_secs = (sorted_pts[0] as f64) / (VIDEO_TIMESCALE as f64);

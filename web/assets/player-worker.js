@@ -3780,7 +3780,14 @@ async function upgradeToFullWasm (targetPack = '') {
   }
   // Load and compile the target WASM module *before* closing the previous instance so concurrent
   // clock/block messages never touch a half-closed module.
-  const fullExp = await loadFullWasm(lastWasmFullUrl, targetPack)
+  let fullExp
+  try {
+    fullExp = await loadFullWasm(lastWasmFullUrl, targetPack)
+  } catch (err) {
+    // A codec pack that fails to load (missing asset, network) falls back to the full engine.
+    if (!targetPack) throw err
+    fullExp = await loadFullWasm(lastWasmFullUrl)
+  }
   if (prevWasm && prevWasm !== fullExp) {
     try { prevWasm.pt_close() } catch (err) { void err }
     prevWasm.pt_cache_clear_all?.()

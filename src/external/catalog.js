@@ -236,8 +236,8 @@ export function createCatalogService({
 
   // One listing at a time per node; the index it builds serves every search after it.
   function refreshLibraryIndex(node) {
-    if (libraryListing?.node === node) return libraryListing.done
-    const run = { node, done: null }
+    if (libraryListing?.node === node) return libraryListing
+    const run = { node, startedAt: Date.now(), done: null }
     run.done = Promise.resolve()
       .then(() => node.search(null))
       .catch(() => [])
@@ -248,22 +248,26 @@ export function createCatalogService({
         return idx
       })
     libraryListing = run
-    return run.done
+    return run
   }
 
   // Badges never hold results up: the last index answers at once (a stale one starts a refresh),
-  // and without one the results wait at most LIBRARY_INDEX_GRACE_MS for the first listing.
+  // and without one the results wait for the first listing until LIBRARY_INDEX_GRACE_MS after it
+  // started. A listing that is stuck past that answers every later search at once, without badges.
   async function currentLibraryIndex(node) {
     if (!node) return new Map()
     if (libraryIndexCache?.node === node) {
       if (Date.now() - libraryIndexCache.at >= LIBRARY_INDEX_TTL_MS) refreshLibraryIndex(node)
       return libraryIndexCache.idx
     }
+    const run = refreshLibraryIndex(node)
+    const left = LIBRARY_INDEX_GRACE_MS - (Date.now() - run.startedAt)
+    if (left <= 0) return new Map()
     let timer
     const grace = new Promise((resolve) => {
-      timer = setTimeout(resolve, LIBRARY_INDEX_GRACE_MS, null)
+      timer = setTimeout(resolve, left, null)
     })
-    const idx = await Promise.race([refreshLibraryIndex(node), grace])
+    const idx = await Promise.race([run.done, grace])
     clearTimeout(timer)
     return idx || new Map()
   }

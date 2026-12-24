@@ -304,13 +304,13 @@ export async function createChannel(ctx) {
       if (err?.code !== 'REQUEST_TIMEOUT') throw err
       return
     }
-    const { entriesList, discoveredList } = scan
+    const { entriesList, discoveredList, head } = scan
     // Replace, never merge: the primary is fully applied before every scan, so an announce that is
     // gone is really gone. Merging kept deleted titles alive for findEntry forever.
     ctx.sources.indexChannelRecords(primaryCache, entriesList, discoveredList)
     if (entriesList.length > 0 || discoveredList.length > 0) {
       channelHasEntries = true
-      ctx.sources.scheduleCatalogSave?.('primary')
+      ctx.sources.scheduleCatalogSave?.('primary', head)
     }
   }
 

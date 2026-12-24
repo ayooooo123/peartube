@@ -507,7 +507,17 @@ export async function createSources(ctx) {
     flushCatalogCache,
     scheduleCatalogSave,
     indexChannelRecords,
-    scanChannelView: (view, viaKey) => scanChannelView(view, viaKey, registerKey, ctx.backoff),
+    // `head` (`key:length:fork:count`, or null) is read before the walk, so a view that moves
+    // mid-scan reads as a newer head on the next scan.
+    scanChannelView: async (view, viaKey) => {
+      const info = viewHeadInfo(view)
+      const scan = await scanChannelView(view, viaKey, registerKey, ctx.backoff)
+      const count = scan.entriesList.length
+      return {
+        ...scan,
+        head: info?.key ? `${info.key}:${info.length}:${info.fork}:${count}` : null
+      }
+    },
     refreshSourceCache,
     wakeSource,
     addSource,

@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import com.peartube.app.Entry
+import com.peartube.app.songFailureText
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -782,6 +784,73 @@ class PearTubeIpcTest {
             dest.get(got2)
             assertArrayEquals(secondChunk, got2)
             assertEquals("Sequential read must reuse continuous stream", listOf(500_000L), mediaReadOffsets.toList())
+        } finally {
+            source.release()
+            stopSignal.complete(Unit)
+            reader.join()
+        }
+    }
+
+    /** A song that no reachable device holds: the open works and the read gets no bytes. */
+    @Test
+    fun ipcByteSourceKeepsWhyAReadFailedUntilAReadWorks() = runBlocking {
+        val stopSignal = CompletableDeferred<Unit>()
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
+        var holderOnline = false
+        val transport = object : EngineTransport {
+            override val supportsBinaryRpc: Boolean = true
+
+            override suspend fun sendBytes(data: ByteArray) {
+                val dec = CompactDecoder(data, 4, data.size)
+                if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                val id = dec.uint()
+                val enc = CompactEncoder(256)
+                when (dec.uint()) {
+                    PearTubeIpcCommands.MEDIA_OPEN -> {
+                        enc.uint(BareRpcWire.TYPE_RESPONSE)
+                        enc.uint(id)
+                        enc.bool(false)
+                        enc.uint(0L)
+                        enc.buffer(MediaOpenRes(7L, 1_000L, true, "audio/flac", "flac", "a.flac").encode())
+                    }
+                    PearTubeIpcCommands.MEDIA_READ -> {
+                        if (!holderOnline) return
+                        enc.uint(BareRpcWire.TYPE_STREAM)
+                        enc.uint(id)
+                        enc.uint(BareRpcWire.STREAM_RESPONSE or BareRpcWire.STREAM_DATA)
+                        enc.buffer(ByteArray(100))
+                    }
+                    else -> return
+                }
+                client.await()(BareRpcWire.frame(enc.toByteArray()))
+            }
+
+            override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                client.complete(onBytes)
+                stopSignal.await()
+            }
+        }
+        val bridge = EngineBridge(transport = transport, onEvent = { _, _ -> })
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+        val source = IpcByteSource(bridge, "album:test:s01e01", readTimeoutMs = 200L)
+        try {
+            val dest = ByteBuffer.allocateDirect(1_000)
+            assertEquals(-1, source.readAt(0L, dest, 1_000))
+            val failure = source.failure!!
+            assertTrue(failure.timedOut)
+            val song = Entry(key = "a", id = "a", title = "a", size = 1_000L, sha256 = "", local = false, streamUrl = "")
+            fun text(entry: Entry) = songFailureText(failure, entry)
+            assertEquals("Not on this phone, and no device that has it answered", text(song))
+            assertEquals("Only partly on this phone, and no device that has the rest answered", text(song.copy(cachedBytes = 999L)))
+            assertEquals("Still downloading, and no device that has it answered", text(song.copy(cachedBytes = 999L, pinned = true)))
+            assertEquals("This phone has the song but could not read it in time", text(song.copy(cachedBytes = 1_000L)))
+
+            assertEquals(-1, source.readAt(0L, dest, 1_000))
+            assertEquals("a second failure keeps the first one's start", failure.sinceNanos, source.failure!!.sinceNanos)
+
+            holderOnline = true
+            assertEquals(100, source.readAt(0L, dest, 1_000))
+            assertNull(source.failure)
         } finally {
             source.release()
             stopSignal.complete(Unit)

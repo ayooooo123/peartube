@@ -469,7 +469,9 @@ fun MiniPlayerDock(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val failed = state.error
                     val secondLine = when {
+                        failed != null -> failed
                         state.pausedForVideo -> "Paused for a video"
                         track.isExternalStream && saveState == StreamSaveState.Saved -> {
                             if (track.artist.isNotBlank()) "✓ Saved in library · ${track.artist}" else "✓ Saved in library"
@@ -490,6 +492,7 @@ fun MiniPlayerDock(
                         Text(
                             text = secondLine,
                             color = when {
+                                failed != null -> Danger
                                 state.pausedForVideo -> Warn
                                 track.isExternalStream && saveState == StreamSaveState.Saved -> Accent
                                 track.isExternalStream -> BrandHover

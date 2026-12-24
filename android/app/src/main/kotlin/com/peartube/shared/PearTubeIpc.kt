@@ -550,12 +550,31 @@ private fun decodeUrlPart(raw: String): String =
  * `readAt` runs synchronously on `peartube-media`'s background read-ahead thread,
  * streams 60 KiB chunks directly into the Rust-owned `DirectByteBuffer`, and aborts
  * immediately with `bare-rpc` `CANCEL = 4` + `STREAM_DESTROY` when [cancel] runs.
+ *
+ * The native player learns only that a read failed; [failure] keeps the reason for the screen.
  */
 class IpcByteSource(
     private val bridge: EngineBridge,
     private val entryKey: String,
     private val purpose: String = "play",
+    private val openTimeoutMs: Long = MEDIA_OPEN_TIMEOUT_MS,
+    private val readTimeoutMs: Long = MEDIA_READ_CHUNK_TIMEOUT_MS,
 ) : ByteSourceCallback {
+    /**
+     * Why the last read failed; [reason] is the engine's own text, blank when it did not answer in time.
+     * [sinceNanos] is when the first read of this run of failures began.
+     */
+    data class Failure(val timedOut: Boolean, val reason: String, val sinceNanos: Long) {
+        fun waitedMs(): Long = (System.nanoTime() - sinceNanos) / 1_000_000L
+    }
+
+    /** Null until a read fails, and again after a later read succeeds. */
+    @Volatile var failure: Failure? = null
+        private set
+
+    private fun failed(startedNanos: Long, timedOut: Boolean, reason: String = "") {
+        failure = Failure(timedOut, reason, failure?.sinceNanos ?: startedNanos)
+    }
     private val lock = Any()
     private val cancelled = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
@@ -578,7 +597,7 @@ class IpcByteSource(
             if (cancelled.get()) return null
             handle?.let { return it }
             val opened = runBlocking {
-                withTimeout(MEDIA_OPEN_TIMEOUT_MS) {
+                withTimeout(openTimeoutMs) {
                     bridge.mediaOpen(MediaOpenReq(kind = "p2p", key = entryKey, purpose = purpose))
                 }
             }
@@ -595,14 +614,17 @@ class IpcByteSource(
     override fun readAt(offset: Long, dest: ByteBuffer, len: Int): Int {
         if (len <= 0) return 0
         if (cancelled.get()) return -2
+        val started = System.nanoTime()
         val h = try {
             ensureHandle()
         } catch (e: TimeoutCancellationException) {
+            failed(started, timedOut = true)
             if (!cancelled.get()) runCatching { Log.e("PearTube", "IpcByteSource.mediaOpen($entryKey) timed out", e) }
             return if (cancelled.get()) -2 else -1
         } catch (_: CancellationException) {
             return -2
         } catch (e: Exception) {
+            failed(started, timedOut = false, reason = e.message.orEmpty())
             if (!cancelled.get()) runCatching { Log.e("PearTube", "IpcByteSource.mediaOpen($entryKey) failed: ${e.message}", e) }
             return -1
         } ?: return if (cancelled.get()) -2 else -1
@@ -634,7 +656,7 @@ class IpcByteSource(
                 // Drain all currently buffered bytes from the off-heap direct ring (up to len),
                 // or wake on the very first chunk after a seek/startup so ReadAheadSource feeds
                 // the demuxer immediately instead of waiting for a full 512 KiB block.
-                val n = withTimeout(MEDIA_READ_CHUNK_TIMEOUT_MS) {
+                val n = withTimeout(readTimeoutMs) {
                     curStream?.readInto(dest, len) ?: 0
                 }
                 if (cancelled.get()) {
@@ -650,10 +672,12 @@ class IpcByteSource(
                     return@runBlocking 0
                 }
                 streamPos += n.toLong()
+                failure = null
                 n
             }
         } catch (e: TimeoutCancellationException) {
             synchronized(lock) { resetStreamLocked() }
+            failed(started, timedOut = true)
             if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) timed out", e) }
             }
@@ -663,12 +687,14 @@ class IpcByteSource(
             return -2
         } catch (e: BareRpcRemoteException) {
             synchronized(lock) { resetStreamLocked() }
+            failed(started, timedOut = false, reason = e.message)
             if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) remote error: ${e.message}", e) }
             }
             return if (cancelled.get()) -2 else -1
         } catch (e: Exception) {
             synchronized(lock) { resetStreamLocked() }
+            failed(started, timedOut = false, reason = e.message.orEmpty())
             if (!cancelled.get()) {
                 runCatching { Log.e("PearTube", "IpcByteSource.readAt($entryKey, off=$offset) failed: ${e.message}", e) }
             }

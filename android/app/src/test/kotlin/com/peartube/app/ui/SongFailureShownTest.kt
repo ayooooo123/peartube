@@ -1,0 +1,208 @@
+package com.peartube.app.ui
+
+import android.app.Application
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.printToString
+import com.peartube.app.AppModel
+import com.peartube.app.Entry
+import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.ListenTab
+import com.peartube.app.MusicMeta
+import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.player.ByteSourceCallback
+import com.peartube.app.player.NativePlayer
+import com.peartube.app.player.PlayerHost
+import com.peartube.app.toTrackItem
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.BareRpcWire
+import com.peartube.shared.CompactDecoder
+import com.peartube.shared.CompactEncoder
+import com.peartube.shared.EngineBridge
+import com.peartube.shared.EngineTransport
+import com.peartube.shared.MediaOpenRes
+import com.peartube.shared.PearTubeIpcCommands
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import java.io.File
+import java.nio.ByteBuffer
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+/**
+ * A library song whose bytes the engine cannot supply: the mini player says why, and Play tries again.
+ * The native player is shadowed as it behaves: it retries a failing read and shows only "buffering", and after a
+ * minute it ends for good with its own fixed text. Without [Player.retries] it ends at once, to keep that test short.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], application = Application::class, qualifiers = "w390dp-h800dp-xhdpi",
+    shadows = [ShadowNoEngineBridge::class, SongFailureShownTest.Player::class],
+    instrumentedPackages = ["com.peartube.shared", "com.peartube.app.player.NativePlayer"])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class SongFailureShownTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private lateinit var model: AppModel
+    private val transportScope = CoroutineScope(Dispatchers.IO)
+    private var bridge: EngineBridge? = null
+
+    @Implements(value = NativePlayer::class, isInAndroidSdk = false)
+    @Suppress("UNUSED_PARAMETER")
+    class Player {
+        companion object {
+            val opens = AtomicLong()
+            @Volatile var retries = false
+            private val closed = ConcurrentHashMap.newKeySet<Long>()
+
+            @JvmStatic @Implementation fun __staticinitialize__() {}
+            @JvmStatic @Implementation
+            fun openWithSource(size: Long, hint: String?, font: String?, audioMode: String?, frameMode: String?, fel: Boolean, source: ByteSourceCallback): Long {
+                val handle = opens.incrementAndGet()
+                fun read() = source.readAt(0L, ByteBuffer.allocateDirect(64 * 1024), 64 * 1024)
+                if (retries) {
+                    thread(isDaemon = true) { while (handle !in closed && read() < 0) Thread.sleep(50) }
+                } else {
+                    read()
+                }
+                return handle
+            }
+            @JvmStatic @Implementation fun close(handle: Long) { closed += handle }
+            @JvmStatic @Implementation fun play(handle: Long) {}
+            @JvmStatic @Implementation fun pause(handle: Long) {}
+            @JvmStatic @Implementation fun setDisplayVsync(time: Long, period: Long) {}
+            @JvmStatic @Implementation fun state(handle: Long): String =
+                if (retries) """{"positionMs":0,"playing":true,"buffering":true,"ended":false,"tracks":[]}"""
+                else """{"positionMs":0,"playing":false,"buffering":false,"ended":false,"error":"IPC media read failed","tracks":[]}"""
+        }
+    }
+
+    /** An engine that refuses each media open with [reason], or opens it when null. No other request gets an answer. */
+    private fun engine(reason: String?) = object : EngineTransport {
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
+        override val supportsBinaryRpc: Boolean = true
+        override suspend fun sendBytes(data: ByteArray) {
+            val dec = CompactDecoder(data, 4, data.size)
+            if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+            val id = dec.uint()
+            if (dec.uint() != PearTubeIpcCommands.MEDIA_OPEN) return
+            val enc = CompactEncoder(128)
+            enc.uint(BareRpcWire.TYPE_RESPONSE)
+            enc.uint(id)
+            enc.bool(reason != null)
+            enc.uint(0L)
+            if (reason != null) {
+                enc.utf8(reason)
+                enc.utf8("")
+                enc.int(0L)
+            } else {
+                enc.buffer(MediaOpenRes(7L, 1_000_000L, true, "audio/flac", "flac", "a.flac").encode())
+            }
+            client.await()(BareRpcWire.frame(enc.toByteArray()))
+        }
+        override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+            client.complete(onBytes)
+            CompletableDeferred<Unit>().await()
+        }
+    }
+
+    @After fun dispose() {
+        bridge?.let(ActiveEngineBridge::clearIf)
+        transportScope.cancel()
+        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
+        model.onCleared()
+        (model.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("scope") as CoroutineScope).cancel()
+        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
+        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        ExternalDiscoveryApi.clearnetRequestHook = null
+        Player.retries = false
+    }
+
+    private fun await(what: String, seconds: Long = 10, done: () -> Boolean) {
+        val end = System.nanoTime() + seconds * 1_000_000_000L
+        while (!done()) {
+            if (System.nanoTime() > end) fail("timed out: $what")
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+            Thread.sleep(20)
+        }
+        rule.waitForIdle()
+    }
+
+    private fun assertBarShows(text: String) {
+        val shown = rule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
+        if (!shown) fail("no \"$text\"; error is: ${model.musicState.value.error}\n${rule.onAllNodes(isRoot()).printToString()}")
+    }
+
+    /** Plays the one song of a library whose engine answers a media open as [engine] does. */
+    private fun playOneSong(refusal: String?) {
+        ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
+        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        model = AppModel(activity.application)
+        bridge = EngineBridge(transport = engine(refusal), onEvent = { _, _ -> }).also { b ->
+            transportScope.launch { b.read() }
+            ActiveEngineBridge.set(b)
+        }
+        val song = Entry(
+            key = "A-1", id = "A-1", title = "Artist A · Album A", size = 1_000_000L, sha256 = "sha-A-1",
+            local = false, streamUrl = "", sourceKind = "channel", season = 1, episode = 1,
+            music = MusicMeta(title = "Song A1", artist = "Artist A"),
+        )
+        model.entries.value = listOf(song)
+        val host = PlayerHost(activity)
+        activity.setContent { App(model, host) }
+        model.openMusicLibrary(ListenTab.Tracks)
+        await("the library lists the song") { model.catalog.value.allTracks.isNotEmpty() }
+        model.music.playTrackList(model.catalog.value.allTracks.map { it.toTrackItem() }, 0, "Library")
+    }
+
+    private fun assertPlayOpensItAgain() {
+        val before = Player.opens.get()
+        model.music.play()
+        await("Play opens the song again") { Player.opens.get() == before + 1 }
+        assertEquals("A-1", model.musicState.value.currentTrack?.key)
+    }
+
+    @Test fun theBarSaysWhyASongFailedAndPlayOpensItAgain() {
+        playOneSong(refusal = "Media blob unavailable or locked")
+        await("the error shows") { model.musicState.value.error != null }
+        assertBarShows("Media blob unavailable or locked")
+        assertPlayOpensItAgain()
+    }
+
+    @Test fun aSongNobodyCanSupplyStopsLoadingWithin40SecondsAndPlayOpensItAgain() {
+        Player.retries = true
+        playOneSong(refusal = null)
+        await("the song starts to load") { model.musicState.value.buffering }
+        await("the song stops loading", seconds = 40) { model.musicState.value.error != null }
+        assertFalse(model.musicState.value.playing)
+        assertFalse(model.musicState.value.buffering)
+        assertBarShows("Not on this phone, and no device that has it answered")
+        assertPlayOpensItAgain()
+    }
+}

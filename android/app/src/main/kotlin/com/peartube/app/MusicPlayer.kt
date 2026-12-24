@@ -1098,6 +1098,16 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
     }
 }
 
+/** Why the library song [entry] stopped, in words for the screen. */
+internal fun songFailureText(failure: IpcByteSource.Failure, entry: Entry): String = when {
+    !failure.timedOut -> "Could not read this song: ${failure.reason.ifBlank { "unknown error" }}"
+    entry.local || (entry.size > 0L && entry.cachedBytes >= entry.size) ->
+        "This phone has the song but could not read it in time"
+    isDownloading(entry) -> "Still downloading, and no device that has it answered"
+    entry.cachedBytes > 0L -> "Only partly on this phone, and no device that has the rest answered"
+    else -> "Not on this phone, and no device that has it answered"
+}
+
 /**
  * Manages AAudio-only playback via NativePlayer.openWithOptions (no video Surface needed),
  * 250 ms polling, auto-advance, lookahead prefetching of the next 3 tracks, and AtomicFile
@@ -1124,6 +1134,9 @@ class MusicPlayerController(
 
     private var handle: Long = 0L
     private var openedKey: String? = null
+
+    /** Where the open library track's bytes come from, and its catalog entry; null for a URL or no track. */
+    private var openedSource: Pair<IpcByteSource, Entry>? = null
     private var openJob: Job? = null
     private var pollJob: Job? = null
     private var autoplayJob: Job? = null
@@ -1257,6 +1270,8 @@ class MusicPlayerController(
         val resumed = cur.copy(pausedForVideo = false, finished = false, playing = true, error = null, updatedAt = System.currentTimeMillis())
         _state.value = resumed
         persist(resumed)
+        // A player that failed never reads again, so Play after an error opens the track anew.
+        if (cur.error != null) closeHandle()
         val h = handle
         if (h != 0L && openedKey == track.key) {
             runCatching { NativePlayer.play(h) }
@@ -1964,11 +1979,11 @@ class MusicPlayerController(
                         LocalStreamProxy.resolvePlayerUrl(rawUrl, activeTrack.streamUserAgent)
                     }
                 }
-                val ipcBridge = if (useIpcSource) bridge else null
+                val ipcSource = if (useIpcSource) bridge?.let { IpcByteSource(it, resolved.key) } else null
                 var failure: String? = null
                 val opened = withContext(Dispatchers.IO + NonCancellable) {
                     try {
-                        if (ipcBridge != null) {
+                        if (ipcSource != null) {
                             NativePlayer.openWithSource(
                                 resolved.size.takeIf { it > 0L } ?: -1L,
                                 null,
@@ -1976,7 +1991,7 @@ class MusicPlayerController(
                                 "auto",
                                 "off",
                                 false,
-                                IpcByteSource(ipcBridge, resolved.key),
+                                ipcSource,
                             )
                         } else {
                             NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
@@ -2006,6 +2021,7 @@ class MusicPlayerController(
                     }
                     handle = opened
                     openedKey = track.key
+                    openedSource = ipcSource?.let { it to resolved }
                     ensurePolling(opened, isUserSelectedTrack)
                     schedulePrefetchUpcoming()
                 }
@@ -2324,7 +2340,11 @@ class MusicPlayerController(
                         }
                         break
                     }
-                    if (ps.error == null) {
+                    // The player itself retries a failing read for up to a minute and shows only "buffering" meanwhile.
+                    val readFailure = openedSource?.first?.failure
+                    val gaveUp = ps.error == null && ps.playing && ps.buffering &&
+                        readFailure != null && readFailure.waitedMs() >= SONG_WAIT_MS
+                    if (ps.error == null && !gaveUp) {
                         if (ps.positionMs > 0L) failedInARow = 0
                     } else if (cur.error == null && skipFailedTrack(isUserSelectedTrack)) {
                         break
@@ -2332,14 +2352,27 @@ class MusicPlayerController(
                     val updated = cur.copy(
                         positionMs = ps.positionMs,
                         durationMs = ps.durationMs ?: cur.durationMs,
-                        playing = ps.playing,
-                        buffering = ps.buffering && ps.error == null,
-                        error = ps.error?.let(LocalStreamProxy::playbackError)
-                            ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason },
+                        playing = ps.playing && !gaveUp,
+                        buffering = ps.buffering && ps.error == null && !gaveUp,
+                        // A read that gave up names why from the song and its own entry; a player error keeps the
+                        // screen's own text for the track that failed.
+                        error = when {
+                            ps.error != null ->
+                                ps.error?.let(LocalStreamProxy::playbackError)
+                                    ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason }
+                            gaveUp ->
+                                openedSource?.let { (_, entry) -> readFailure?.let { songFailureText(it, entry) } }
+                            else -> null
+                        },
                         audioCodec = activeAudioCodec ?: cur.audioCodec,
                         audioOutput = activeAudioOutput ?: cur.audioOutput,
                     )
                     _state.value = updated
+                    if (gaveUp) {
+                        closeHandle()
+                        onPlaybackActiveChanged(false)
+                        break
+                    }
                     if (++persistCounter % 20 == 0) persist(updated)
                     if (!ps.playing && !ps.buffering) {
                         // Stay attached while paused so togglePlayPause is instant, just poll slower.
@@ -2358,6 +2391,7 @@ class MusicPlayerController(
         val h = handle
         handle = 0L
         openedKey = null
+        openedSource = null
         if (h != 0L) {
             scope.launch(Dispatchers.IO) {
                 runCatching { NativePlayer.close(h) }
@@ -2366,6 +2400,8 @@ class MusicPlayerController(
     }
 
     companion object {
+        /** How long a library song may load while its reads fail before the player stops and says why. */
+        private const val SONG_WAIT_MS = 30_000L
         private const val PREFETCH_LOOKAHEAD = 1
         private const val PREFETCH_DELAY_MS = 4_000L
 

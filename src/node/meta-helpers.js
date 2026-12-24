@@ -16,7 +16,7 @@ import {
   foldPrefix3,
   foldText
 } from '../meta-wire.js'
-import { fold, matches, rankTitle, words } from '../search-query.js'
+import { fold, matches, rankTitle, words } from '../search-rank.js'
 import { applied } from './channel.js'
 
 export const pad5 = (n) => String(n).padStart(5, '0')

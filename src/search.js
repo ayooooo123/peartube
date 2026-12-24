@@ -12,8 +12,8 @@ import { SEARCH } from '../spec/protocols.js'
 import { openChannel, serveChannel } from './control-channel.js'
 import { describeEntry, formatWatchUri } from './protocol.js'
 import { diversityBucketForAddress } from './private-overlay.js'
-import { MAX_URI, checkHit, fold, holdersIn, newRun, validId, words } from './search-query.js'
-import { answerOrder, rankTitle } from './search-query.js'
+import { MAX_URI, answerOrder, checkHit, holdersIn, newRun, validId } from './search-query.js'
+import { fold, rankTitle, words } from './search-rank.js'
 
 export const SEARCH_TOPIC = hypercoreCrypto.hash(b4a.from('peartube/search/v2/0'))
 const MAX_HITS = 20
@@ -228,7 +228,7 @@ export function createGlobalSearch({
 
   // ---- asking (any node) ----
 
-  // The id asked for first, then the title that answers the words best (src/search-query.js rankTitle), then the
+  // The id asked for first, then the title that answers the words best (src/search-rank.js rankTitle), then the
   // most relays.
   function rows(run, limit) {
     const out = [...run.rows.values()].sort(

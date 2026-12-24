@@ -4729,7 +4729,7 @@ async function handleCmd (msg) {
     wcSetupHint = null
     useWebCodecs = false
     activeSeq = msg.seq || 1
-    openGen++
+    const myOpenGen = ++openGen
     resetBinaryCueCache()
     mkvMeta = null
     mediaDurationSec = 0
@@ -4755,6 +4755,8 @@ async function handleCmd (msg) {
       if (!((wasmTier === 'lite' || wasmCodecPack) && (rc === ABI?.step?.needsFull || payload?.needsFull === true))) break
       self.postMessage({ type: 'stage', seq: activeSeq, status: 'Loading full codec pack…' })
       payload = await upgradeToFullWasm(upgradePackFor(payload, payload?.defaultVideo))
+      // A close or newer open queues behind this one but bumps openGen on arrival.
+      if (closed || activeSeq !== (msg.seq || 1) || myOpenGen !== openGen) return
       rc = 0
     }
     if (rc < 0) {

@@ -246,6 +246,49 @@ enum SearchRanking {
         return bonus
     }
 
+    /// Orders Movies & TV results by title match strength before any cap:
+    /// exact > starts with > phrase > all words > partial; matching query year up,
+    /// other year down; fewer extra title words win; leading articles ignored.
+    /// Popularity and source order only break ties within a match tier.
+    static func rankCatalogItems(query: String, items: [CatalogItem]) -> [CatalogItem] {
+        var qTokens = stripArticle(normalize(query)).split(separator: " ").map(String.init)
+        var qYear: Int?
+        if qTokens.count > 1, let last = qTokens.last, last.count == 4,
+           let y = Int(last), (1880...2100).contains(y) {
+            qYear = y
+            qTokens.removeLast()
+        }
+        guard !qTokens.isEmpty, items.count > 1 else { return items }
+        let qPhrase = qTokens.joined(separator: " ")
+        let scored = items.enumerated().map { idx, item -> (CatalogItem, Double, Int) in
+            var tTokens = stripArticle(normalize(item.title)).split(separator: " ").map(String.init)
+            if let y = item.year, tTokens.count > 1, tTokens.last == String(y) { tTokens.removeLast() }
+            let tPhrase = tTokens.joined(separator: " ")
+            let tier: Double
+            if tPhrase == qPhrase {
+                tier = 5
+            } else if tPhrase.hasPrefix(qPhrase + " ") {
+                tier = 4
+            } else if (" " + tPhrase + " ").contains(" " + qPhrase + " ") {
+                tier = 3
+            } else if qTokens.allSatisfy({ tTokens.contains($0) }) {
+                tier = 2
+            } else if qTokens.contains(where: { q in tTokens.contains { $0.hasPrefix(q) } }) {
+                tier = 1
+            } else {
+                tier = 0
+            }
+            var score = tier * 1000
+            if let qYear, let y = item.year { score += y == qYear ? 500 : -500 }
+            score -= Double(max(0, tTokens.count - qTokens.count)) * 20
+            score += catalogPopularityBonus(item: item, inLibrary: item.inLibrary)
+            return (item, score, idx)
+        }
+        return scored
+            .sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.2 < $1.2 }
+            .map(\.0)
+    }
+
     static func catalogPopularityBonus(item: CatalogItem, inLibrary: Bool) -> Double {
         var bonus = inLibrary ? 12.0 : 0.0
         if let rating = Double(item.rating), rating > 0 {

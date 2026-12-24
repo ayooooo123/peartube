@@ -78,8 +78,9 @@ test('a full disk refuses the save and leaves the old list', (t) => {
 
   rmSync(file)
   const lost = createKeptCopies(dir, { write: full })
-  assert.throws(() => lost.settle([B]), /no space/)
-  assert.equal(lost.isLost(), true, 'a list that could not be written is still lost')
+  lost.settle([B])
+  assert.ok(!lost.isLost() && lost.has(B), 'cleanup knows the saves and can free the full disk')
+  assert.equal(createKeptCopies(dir).isLost(), true, 'the next start puts the list together again')
 })
 
 test('a process killed while it writes leaves a readable list', async (t) => {

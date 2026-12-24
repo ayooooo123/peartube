@@ -339,12 +339,15 @@ export function createPeerCommands(getState, opts = {}) {
         },
         signal
       )
+      // The summary carries every row too: the apps' bridges (LoopbackApi.kt, LoopbackApi.swift, desktop api.rs)
+      // build their answer from `done` alone.
       if (!signal?.aborted) {
         onEvent({
           event: 'done',
           data: {
             query: all.query,
             sources: all.sources,
+            results: all.results,
             bySource: all.bySource,
             truncated: all.truncated,
             errors: all.errors

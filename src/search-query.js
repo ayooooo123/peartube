@@ -1,34 +1,11 @@
 // What global search (src/search.js) reads from a query and a hit, and the relays that answered each file.
 import b4a from 'b4a'
 import { ID, parseUri } from './protocol.js'
+import { byRelevance, matches } from './search-rank.js'
 
 export const MAX_URI = 2048 // UTF-8 bytes
-const MAX_QUERY = 120
-const MAX_WORDS = 8
 const HOLDERS_PER_FILE = 4
 
-// A query and a title fold the same way: case, width and the accents of Latin and Greek letters go; a mark stays
-// where its script uses it as a letter (Cyrillic й and ё, Indic, Arabic). Turkish has two i's; both fold to i,
-// and a Greek final sigma folds to σ. No Unicode property escapes: the apps' worklet runs QuickJS.
-const ACCENT_BASE =
-  /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\u0370-\u03FF\u1F00-\u1FFF]/
-export function fold(s) {
-  return String(s || '')
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/(.)[\u0300-\u036F]+/g, (all, base) => (ACCENT_BASE.test(base) ? base : all))
-    .replace(/ı/g, 'i')
-    .replace(/ς/g, 'σ')
-}
-// A query as words: folded, split at spaces and ASCII punctuation, at most 8 words of 2 or more characters. No
-// RegExp is built from it.
-export function words(q) {
-  return fold(q)
-    .slice(0, MAX_QUERY)
-    .split(/[\s!-/:-@[-`{-~]+/)
-    .filter((w) => w.length >= 2)
-    .slice(0, MAX_WORDS)
-}
 export const validId = (mid) =>
   typeof mid === 'string' && mid.length <= 80 && ID.test(mid.toLowerCase())
     ? mid.toLowerCase()
@@ -49,6 +26,17 @@ export function checkHit(hit) {
   if (!(entry.blob.byteLength > 0) || entry.blob.blockLength > 2 ** 20 || /^0+$/.test(entry.sha256))
     return null
   return entry
+}
+
+// The files a relay offers (`{ entry, text }`, text folded) that answer words `ws` and/or id `mid`, best match first,
+// so the relay's limit cuts noise, never the title asked for.
+export function answerOrder(offered, ws, mid) {
+  const found = []
+  for (const { entry, text } of offered) {
+    if (mid && entry.id !== mid && !entry.id.startsWith(mid + ':')) continue
+    if (!ws.length || matches(text, ws)) found.push(entry)
+  }
+  return byRelevance(found, ws, (e) => e.title)
 }
 
 // An empty search run replacing `old`; `before` lets a cast of an old row still shown find its relays.

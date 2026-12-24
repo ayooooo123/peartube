@@ -389,3 +389,29 @@ test('a film that failed over between two copies owns the bytes held of both', a
     'the listed copy and the copy it failed over from'
   )
 })
+
+test('catalog availability: an owned copy cut short of the file is not local', async () => {
+  const id = 'imdb:tt0068646'
+  const { ctx } = makeAvailabilityCtx([
+    {
+      id,
+      owned: true,
+      cached: 0,
+      open: false,
+      wholePeers: 0,
+      entry: {
+        type: 'announce',
+        id,
+        title: 'Cut short',
+        size: SIZE,
+        sha256: hexFor(0x300001),
+        blobs: hexFor(0x300002),
+        blob: { blockOffset: 0, blockLength: 55, byteOffset: 0, byteLength: SIZE }
+      }
+    }
+  ])
+  ctx.blobs.ownedBlobs.set(hexFor(0x300002), { length: 54, byteLength: SIZE - 1 })
+  const [cut] = await createCatalog(ctx).search()
+  assert.equal(cut.local, false)
+  assert.ok(cut.cachedBytes < SIZE)
+})

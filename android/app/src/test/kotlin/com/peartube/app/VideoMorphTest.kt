@@ -2,6 +2,7 @@ package com.peartube.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -11,17 +12,32 @@ class VideoMorphTest {
     private val fling = 1_700f
     private val minFlingDrag = 48f
 
+    // Reached by name, so a tree without the motion fails each test by assertion.
+    private fun call(name: String, vararg args: Any?): Any? {
+        val method = runCatching { Class.forName("com.peartube.app.VideoMorphKt") }.getOrNull()
+            ?.methods?.firstOrNull { it.name == name }
+        assertNotNull("The motion between the mini player and the full page must define $name", method)
+        return method!!.invoke(null, *args)
+    }
+
+    private fun rect(fraction: Float) = call("morphVideoRect", mini, full, fraction) as PixelRect
+    private fun collapses(dragPx: Float, travelPx: Float, velocityY: Float) =
+        call("shouldCollapseOnRelease", dragPx, travelPx, velocityY, fling, minFlingDrag) as Boolean
+    private fun travel(mini: PixelRect?, full: PixelRect?) = call("morphDragTravelPx", mini, full, 320f, 500f) as Float
+    private fun miniChrome(fraction: Float) = call("morphMiniChromeAlpha", fraction) as Float
+    private fun fullChrome(fraction: Float) = call("morphFullChromeAlpha", fraction) as Float
+    private fun backdrop(fraction: Float) = call("morphBackdropAlpha", fraction) as Float
+
     @Test
     fun thePictureRestsExactlyInEachBoxAndStaysBetweenThemOnTheWay() {
-        assertEquals(mini, morphVideoRect(mini, full, 0f))
-        assertEquals(full, morphVideoRect(mini, full, 1f))
-        assertEquals(mini, morphVideoRect(mini, full, -0.2f))
-        assertEquals(full, morphVideoRect(mini, full, 1.2f))
-        val half = morphVideoRect(mini, full, 0.5f)
-        assertEquals(PixelRect(165, 648, 773, 991), half)
+        assertEquals(mini, rect(0f))
+        assertEquals(full, rect(1f))
+        assertEquals(mini, rect(-0.2f))
+        assertEquals(full, rect(1.2f))
+        assertEquals(PixelRect(165, 648, 773, 991), rect(0.5f))
         var last = mini
         for (step in 1..20) {
-            val box = morphVideoRect(mini, full, step / 20f)
+            val box = rect(step / 20f)
             assertTrue("The picture only grows on the way up, got $box after $last", box.width >= last.width && box.top <= last.top)
             last = box
         }
@@ -29,47 +45,44 @@ class VideoMorphTest {
 
     @Test
     fun aSlowReleaseDecidesByItsShareOfTheWay() {
-        val travel = 1_000f
-        assertFalse(shouldCollapseOnRelease(0f, travel, 0f, fling, minFlingDrag))
-        assertFalse(shouldCollapseOnRelease(349f, travel, 0f, fling, minFlingDrag))
-        assertTrue(shouldCollapseOnRelease(350f, travel, 0f, fling, minFlingDrag))
-        assertTrue(shouldCollapseOnRelease(900f, travel, 600f, fling, minFlingDrag))
+        assertFalse(collapses(0f, 1_000f, 0f))
+        assertFalse(collapses(349f, 1_000f, 0f))
+        assertTrue(collapses(350f, 1_000f, 0f))
+        assertTrue(collapses(900f, 1_000f, 600f))
         // A slow release that drifts up does not undo a long drag.
-        assertTrue(shouldCollapseOnRelease(600f, travel, -400f, fling, minFlingDrag))
+        assertTrue(collapses(600f, 1_000f, -400f))
     }
 
     @Test
     fun aFastReleaseDecidesByItsDirection() {
-        val travel = 1_000f
-        assertTrue(shouldCollapseOnRelease(60f, travel, 2_400f, fling, minFlingDrag))
+        assertTrue(collapses(60f, 1_000f, 2_400f))
         // A tap that slips is not a fling.
-        assertFalse(shouldCollapseOnRelease(40f, travel, 2_400f, fling, minFlingDrag))
+        assertFalse(collapses(40f, 1_000f, 2_400f))
         // A flick back up keeps the full page, however far the picture came down.
-        assertFalse(shouldCollapseOnRelease(800f, travel, -2_400f, fling, minFlingDrag))
-        assertFalse(shouldCollapseOnRelease(100f, 0f, 2_400f, fling, minFlingDrag))
+        assertFalse(collapses(800f, 1_000f, -2_400f))
+        assertFalse(collapses(100f, 0f, 2_400f))
     }
 
     @Test
     fun aFullDragCoversTheDistanceBetweenTheTwoPictures() {
-        assertEquals(1_007f, morphDragTravelPx(mini, full, minTravelPx = 320f, fallbackPx = 500f), 0.01f)
-        assertEquals(500f, morphDragTravelPx(null, full, minTravelPx = 320f, fallbackPx = 500f), 0.01f)
-        assertEquals(320f, morphDragTravelPx(full, full, minTravelPx = 320f, fallbackPx = 500f), 0.01f)
+        assertEquals(1_007f, travel(mini, full), 0.01f)
+        assertEquals(500f, travel(null, full), 0.01f)
+        assertEquals(320f, travel(full, full), 0.01f)
     }
 
     @Test
     fun eachPagesControlsFadeAtItsOwnEndOfTheTravel() {
-        assertEquals(1f, morphMiniChromeAlpha(0f), 0f)
-        assertEquals(0f, morphMiniChromeAlpha(VideoMorph.MINI_CHROME_END), 0f)
-        assertEquals(0f, morphFullChromeAlpha(VideoMorph.FULL_CHROME_START), 0f)
-        assertEquals(1f, morphFullChromeAlpha(1f), 0f)
-        assertEquals(0f, morphBackdropAlpha(0f), 0f)
-        assertEquals(1f, morphBackdropAlpha(VideoMorph.BACKDROP_END), 0f)
+        assertEquals(1f, miniChrome(0f), 0f)
+        assertEquals(0f, miniChrome(0.2f), 0f)
+        assertEquals(0f, fullChrome(0.55f), 0f)
+        assertEquals(1f, fullChrome(1f), 0f)
+        assertEquals(0f, backdrop(0f), 0f)
+        assertEquals(1f, backdrop(0.7f), 0f)
         // The page behind is covered before the full page's controls show over it.
         for (step in 0..20) {
             val f = step / 20f
-            if (morphFullChromeAlpha(f) > 0.5f) assertEquals(1f, morphBackdropAlpha(f), 0f)
-            if (morphMiniChromeAlpha(f) > 0f) assertEquals(0f, morphFullChromeAlpha(f), 0f)
+            if (fullChrome(f) > 0.5f) assertEquals(1f, backdrop(f), 0f)
+            if (miniChrome(f) > 0f) assertEquals(0f, fullChrome(f), 0f)
         }
     }
-
 }

@@ -52,12 +52,3 @@ class SourceSearchStream(private val query: String, sources: List<String>) {
             .put("errors", errors)
     }
 }
-
-/** The status line while sources search: how many are still out and which, once some answered. */
-fun SourceSearchState.searchingLabel(): String {
-    val left = requestedSources.filter { it.id in pending }
-    if (left.isEmpty()) return "Searching sources…"
-    val count = if (left.size == 1) "1 source" else "${left.size} sources"
-    val names = left.joinToString(", ") { it.label }
-    return if (left.size == requestedSources.size) "Searching $count: $names…" else "Still searching $count: $names…"
-}

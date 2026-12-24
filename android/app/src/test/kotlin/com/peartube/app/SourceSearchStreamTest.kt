@@ -95,15 +95,12 @@ class SourceSearchStreamTest {
             assertEquals(listOf("Weeds", "Weeds S01E01"), early.result.youtube.map { it.title })
             assertTrue("Soulseek has not answered yet", early.result.soulseek.isEmpty())
             assertTrue("still searching while Soulseek is out", early.busy)
-            assertEquals(setOf("soulseek"), early.pending)
-            assertEquals("Still searching 1 source: Soulseek…", early.searchingLabel())
 
             slowGate.complete(Unit)
             awaitMain("the search ends", 5_000) { !model.sourceSearch.value.busy }
             val end = model.sourceSearch.value
             assertNull(end.error)
             assertEquals("the list at the end is the done summary", SourceSearchResult.from(done), end.result)
-            assertEquals(emptySet<String>(), end.pending)
         } finally {
             ActiveEngineBridge.clearIf(engine.bridge)
             engine.close()
@@ -114,24 +111,37 @@ class SourceSearchStreamTest {
     /** A source the engine gave up on (its per-source deadline) ends its wait with an error; done adds no row twice. */
     @Test
     fun aSourcePastItsDeadlineStopsWaitingAndDoneAddsNoRowTwice() {
-        val run = SourceSearchStream("weeds", listOf("soulseek", "youtube"))
-        assertEquals(setOf("soulseek", "youtube"), run.pending)
-        val first = run.apply(JSONObject().put("event", "source").put("data", part("youtube", youtubeRows)))!!
-        assertEquals(2, first.youtube.size)
-        assertEquals(setOf("soulseek"), run.pending)
         val timeout = JSONObject().put("source", "soulseek").put("status", 504).put("message", "No answer in 30 s")
-        val failed = run.apply(
-            JSONObject().put("event", "source").put("data", part("soulseek", JSONArray()).put("error", timeout)),
-        )!!
-        assertEquals(emptySet<String>(), run.pending)
-        assertEquals("No answer in 30 s", failed.errors["soulseek"])
-        assertEquals(2, failed.youtube.size)
         val summary = JSONObject(done.toString())
             .put("results", youtubeRows)
+            .put("bySource", JSONObject().put("soulseek", 0).put("youtube", 2))
             .put("errors", JSONArray().put(timeout))
-        val last = run.apply(JSONObject().put("event", "done").put("data", summary))!!
-        assertEquals("the rows merged from the frames are the summary's", failed, last)
-        assertEquals(SourceSearchResult.from(summary), run.done)
+        val doneGate = CompletableDeferred<Unit>()
+        val engine = FakeEngine { emit ->
+            emit(JSONObject().put("event", "source").put("data", part("youtube", youtubeRows)))
+            emit(JSONObject().put("event", "source").put("data", part("soulseek", JSONArray()).put("error", timeout)))
+            withTimeoutOrNull(20_000) { doneGate.await() }
+            emit(JSONObject().put("event", "done").put("data", summary))
+        }
+        val model = AppModel(RuntimeEnvironment.getApplication())
+        try {
+            ActiveEngineBridge.set(engine.bridge)
+            model.searchSources("weeds", linkedSetOf(SearchSource.Soulseek, SearchSource.YouTube))
+            awaitMain("Soulseek's deadline error shows before the summary", 1_000) {
+                model.sourceSearch.value.result.errors["soulseek"] == "No answer in 30 s"
+            }
+            assertEquals(2, model.sourceSearch.value.result.youtube.size)
+
+            doneGate.complete(Unit)
+            awaitMain("the search ends", 5_000) { !model.sourceSearch.value.busy }
+            val end = model.sourceSearch.value
+            assertEquals("done adds no row twice", 2, end.result.youtube.size)
+            assertEquals(SourceSearchResult.from(summary), end.result)
+        } finally {
+            ActiveEngineBridge.clearIf(engine.bridge)
+            engine.close()
+            shutDown(model)
+        }
     }
 
     /** An engine over HRPC: `search.sources` streams what [script] emits, any other call answers `{}`. */

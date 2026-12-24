@@ -164,6 +164,24 @@ jobs:
             desktop/target/e2e/ui-design-result.json
             desktop/target/e2e/ui-audit/design
           if-no-files-found: ignore
+  # The browser engine: web/'s Rust unit tests, and the committed web/assets/peartube_web.wasm driven over its C ABI
+  # on ffmpeg-made files (test/web-player.e2e.js). npm test runs neither; both broke on main unseen.
+  web-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo test --locked --manifest-path web/Cargo.toml --lib
+      - run: node --test test/web-player.e2e.js
+
 
   # Keeps the Rust engine in step with the app: a PR that changes a contract file fails unless native.lock pairs it
   # with its peartube-native port (a matching jsRef, or a `pending` port whose JS_REF has these files); each push to

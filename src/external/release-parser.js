@@ -149,7 +149,9 @@ function detectChannels(raw) {
 }
 
 function detectSeasonEpisode(raw) {
-  const se = /\bS(\d{1,2})E(\d{1,3})\b/i.exec(raw) || /\b(\d{1,2})x(\d{1,3})\b/i.exec(raw)
+  // `S01E01`, `S01 E01`, multi-episode `S01E01E02` / `S01E01-E02` (first episode), `1x01`.
+  const se =
+    /\bS(\d{1,2})[ ._-]?E(\d{1,3})(?![0-9])/i.exec(raw) || /\b(\d{1,2})x(\d{1,3})\b/i.exec(raw)
   if (se) return { season: Number(se[1]), episode: Number(se[2]) }
   const sOnly = /\b(?:Season\s*|S)(\d{1,2})\b/i.exec(raw)
   return { season: sOnly ? Number(sOnly[1]) : null, episode: null }
@@ -172,8 +174,7 @@ export function parseRelease(title, extra = '') {
   const audio = detectAudio(text)
   const channels = detectChannels(text)
   const { season, episode } = detectSeasonEpisode(text)
-  const yearMatch = /\b(19\d\d|20\d\d)\b/.exec(text)
-  const year = yearMatch ? Number(yearMatch[1]) : null
+  const year = splitReleaseTitle(title || extra).year
   const isSample = /\bsample\b/i.test(text)
   const is3d = /\b(?:3d|hsbs|sbs|hou)\b/i.test(text)
   const isCam = source === 'CAM'
@@ -195,6 +196,148 @@ export function parseRelease(title, extra = '') {
     isCam,
     badges
   }
+}
+
+// ---- Query relevance -------------------------------------------------------------------------
+// A release name is `<title> [year] <SxxEyy | Season N | quality tags…> -GROUP`. Relevance compares
+// the title part, as words, with the words the user searched for, so an exact title ranks above
+// releases that only contain a searched word (`weeds` vs `Tumbleweeds`, `Weed Wars`) whatever
+// their seeders or quality.
+
+const RELEASE_TAGS = new Set(
+  (
+    '2160p 1440p 1080p 1080i 720p 576p 480p 360p 4k uhd fhd sdr hdr hdr10 hdr10plus dovi hlg ' +
+    'bluray bdrip brrip bdremux remux webdl webrip hdtv pdtv sdtv dvdrip dvdscr hdrip tvrip ' +
+    'x264 x265 h264 h265 hevc av1 xvid divx 10bit 8bit aac ac3 eac3 ddp ddp5 dts truehd atmos ' +
+    'flac proper repack rerip complete multi internal extended unrated remastered amzn dsnp hmax ' +
+    'atvp hdcam hdts telesync mkv mp4 avi'
+  ).split(' ')
+)
+const ACCENT_MARKS = /[\u0300-\u036f]/g
+const LEADING_GROUPS = /^\s*(?:[[(【][^\])】]*[\])】]\s*)+/
+const SE_TOKEN = /^(?:s\d{1,2}(?:e\d{1,3})*|\d{1,2}x\d{1,3}|e\d{1,3})$/
+const YEAR_TOKEN = /^(?:19|20)\d\d$/
+
+export function releaseWords(text) {
+  return String(text || '')
+    .replace(LEADING_GROUPS, ' ')
+    .normalize('NFKD')
+    .replace(ACCENT_MARKS, '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/&/g, ' and ')
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+}
+
+// `{ title: words before year/episode/quality tags, year }`; a year in first place is the title
+// (`2012`, `1917`), and of several years before the tags the last is the release year
+// (`Blade.Runner.2049.2017` → title `blade runner 2049`, year 2017).
+export function splitReleaseTitle(text) {
+  const words = releaseWords(text)
+  let cut = words.length
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]
+    if (
+      SE_TOKEN.test(w) ||
+      RELEASE_TAGS.has(w) ||
+      (w === 'season' && /^\d/.test(words[i + 1] || ''))
+    ) {
+      cut = i
+      break
+    }
+  }
+  let yearAt = -1
+  for (let i = 1; i < cut; i++) if (YEAR_TOKEN.test(words[i])) yearAt = i
+  if (yearAt > 0) return { title: words.slice(0, yearAt), year: Number(words[yearAt]) }
+  return { title: words.slice(0, cut), year: null }
+}
+
+function intOrNull(v) {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
+
+// What a search asks for. `query` is free text; with `byId` (an IMDb lookup, every result is the
+// title already) only the episode is compared.
+export function buildMatchSpec({
+  query = '',
+  year = null,
+  season = null,
+  episode = null,
+  byId = false
+} = {}) {
+  const se = detectSeasonEpisode(String(query || ''))
+  const split = byId ? { title: [], year: null } : splitReleaseTitle(query)
+  let s = intOrNull(season)
+  let e = intOrNull(episode)
+  if (s === null && e === null && !byId) {
+    s = se.season
+    e = se.episode
+  }
+  return {
+    title: split.title,
+    year: byId ? null : intOrNull(year) || split.year,
+    // The query's year may be part of the title (`Blade Runner 2049`).
+    titleWithYear: split.year ? [...split.title, String(split.year)] : null,
+    season: s,
+    episode: s === null ? null : e
+  }
+}
+
+function titleTier(rel, spec) {
+  let tier
+  let yearAsked = spec.year
+  if (!spec.title.length || sameWords(rel.title, spec.title)) tier = 3
+  else if (spec.titleWithYear && sameWords(rel.title, spec.titleWithYear)) {
+    tier = 3
+    yearAsked = null
+  } else {
+    const words = new Set(rel.title)
+    let hits = 0
+    for (const w of spec.title) if (words.has(w)) hits++
+    if (hits === spec.title.length) tier = 2
+    else tier = hits > 0 ? 1 : 0
+  }
+  if (yearAsked && rel.year && rel.year !== yearAsked) tier = Math.max(0, tier - 1)
+  return tier
+}
+
+function sameWords(a, b) {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+// Relevance of a release to a search, 0..15: title tier (exact 3, every word 2, some word 1,
+// none 0; one tier lower when its year contradicts the search) × 4 + episode fit (same episode 3,
+// pack of that season 2, unknown 1, other season or episode 0; 1 when no episode was asked).
+export function matchRelevance(candidate, spec) {
+  if (!spec) return 0
+  const name =
+    String(candidate.releaseName || candidate.title || '').split('\n')[0] ||
+    candidate.filename ||
+    ''
+  let tier = 3
+  if (spec.title.length) {
+    // `Дурман / Косяки / Weeds / Сезон: 1 …` names one title in several languages: best alias wins.
+    tier = 0
+    for (const alias of name.split(/\s+\/\s+/))
+      tier = Math.max(tier, titleTier(splitReleaseTitle(alias), spec))
+  } else if (spec.year) {
+    tier = titleTier(splitReleaseTitle(name), spec)
+  }
+  let fit = 1
+  if (spec.season !== null) {
+    const { season, episode } = detectSeasonEpisode(`${name} ${candidate.filename || ''}`)
+    if (season === null) fit = 1
+    else if (season !== spec.season) fit = 0
+    else if (spec.episode === null) fit = episode === null ? 3 : 2
+    else if (episode === spec.episode) fit = 3
+    else fit = episode === null ? 2 : 0
+  }
+  return tier * 4 + fit
 }
 
 function containsAnyTerm(haystack, terms) {
@@ -294,7 +437,9 @@ export function scoreCandidate(candidate, rankingInput = {}) {
   return { score, rejected: Boolean(rejectedReason), rejectedReason, breakdown, parsed }
 }
 
-export function rankCandidates(candidates, ranking = {}) {
+// Order: playable before rejected, then relevance to `match` (see matchRelevance), then quality
+// score, seeders, title.
+export function rankCandidates(candidates, ranking = {}, match = null) {
   const scored = candidates.map((c) => {
     const s = scoreCandidate(c, ranking)
     return {
@@ -302,6 +447,7 @@ export function rankCandidates(candidates, ranking = {}) {
       parsed: s.parsed,
       badges: s.parsed.badges,
       score: s.score,
+      relevance: matchRelevance(c, match),
       rejected: s.rejected,
       rejectedReason: s.rejectedReason,
       scoreBreakdown: s.breakdown
@@ -309,6 +455,7 @@ export function rankCandidates(candidates, ranking = {}) {
   })
   scored.sort((a, b) => {
     if (a.rejected !== b.rejected) return a.rejected ? 1 : -1
+    if (b.relevance !== a.relevance) return b.relevance - a.relevance
     if (b.score !== a.score) return b.score - a.score
     const sDiff = (Number(b.seeders) || 0) - (Number(a.seeders) || 0)
     if (sDiff !== 0) return sDiff

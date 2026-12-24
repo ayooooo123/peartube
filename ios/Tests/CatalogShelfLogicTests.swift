@@ -444,6 +444,36 @@ final class CatalogShelfLogicTests: XCTestCase {
         XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune 2021", items: items).first?.imdbId, "d21")
         XCTAssertEqual(SearchRanking.rankCatalogItems(query: "Dune (1984)", items: items).first?.imdbId, "d84")
         XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune", items: items).last?.imdbId, "dx")
+        XCTAssertEqual(
+            SearchRanking.rankCatalogItems(query: "2021 dune", items: items).map(\.imdbId),
+            SearchRanking.rankCatalogItems(query: "dune 2021", items: items).map(\.imdbId)
+        )
+    }
+
+    func testCatalogSearchIgnoresTitleYearWordsWithoutMetadata() {
+        let items = [
+            makeItem(imdbId: "msh", title: "Dune Messiah", year: nil),
+            makeItem(imdbId: "d21", title: "Dune (2021)", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "dune", items: items).first?.imdbId, "d21")
+    }
+
+    func testCatalogSearchStripsOnlyTheOrAnFromMultiWordPhrases() {
+        let quiet = [
+            makeItem(imdbId: "qp", title: "Quiet Place", year: nil),
+            makeItem(imdbId: "aqp", title: "A Quiet Place", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "a quiet place", items: quiet).first?.imdbId, "aqp")
+        let bare = [
+            makeItem(imdbId: "thing", title: "The Thing", year: nil),
+            makeItem(imdbId: "the", title: "The", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "the", items: bare).first?.imdbId, "the")
+        let office = [
+            makeItem(imdbId: "os", title: "Office Space", year: nil),
+            makeItem(imdbId: "an", title: "An Office", year: nil),
+        ]
+        XCTAssertEqual(SearchRanking.rankCatalogItems(query: "office", items: office).first?.imdbId, "an")
     }
 
     func testCatalogSearchSplitsOnUnicodePunctuation() {

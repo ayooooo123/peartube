@@ -39,6 +39,7 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'discover.enc',
   'cache-lru.json',
   'kept-copies.json',
+  'kept-copies.json.bak',
   'pins.json',
   'identity.json',
   'storage-format.json',
@@ -141,7 +142,7 @@ export function collectKnownSystemDiscs(ctx) {
   return discs
 }
 
-function collectActiveCatalogBlobs(ctx) {
+export function collectActiveCatalogBlobs(ctx) {
   const active = new Set()
   for (const item of ctx.channel?.primaryCache?.entries || []) {
     if (item?.entry?.blobs) active.add(item.entry.blobs)

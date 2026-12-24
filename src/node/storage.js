@@ -1,6 +1,7 @@
 import b4a from 'b4a'
 import Hypercore from 'hypercore'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
+import { existsSync } from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
 import { logger } from '#logger'
@@ -46,6 +47,7 @@ function countBitfieldPageBits(page, pageIndex, totalLength) {
 export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
   const csDir = join(storage, 'corestore')
+  const isNew = !existsSync(csDir)
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'
@@ -188,6 +190,7 @@ export async function createStorage(ctx, { open = openCorestore } = {}) {
   return {
     coreStorage,
     store,
+    isNew,
     isMobileWorklet,
     flushWal,
     reclaimBlobGarbage: copiesBlobGarbage ? reclaimBlobGarbage : null,

@@ -1252,7 +1252,7 @@ test(
       assert.equal(syncThrew, false, 'keepCopy returns a rejected Promise instead of throwing sync')
       await assert.rejects(
         () => p,
-        /EISDIR|illegal operation/i,
+        /Refusing to overwrite directory/,
         'failed keepCopy persistence rejects'
       )
       const reportAfterFail = await viewer.storageBreakdown()

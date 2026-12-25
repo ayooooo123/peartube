@@ -29,7 +29,7 @@ const folder = (label) => {
   return dir
 }
 
-async function until (fn, label) {
+async function until(fn, label) {
   const end = Date.now() + 30_000
   for (;;) {
     const value = await fn()
@@ -39,14 +39,14 @@ async function until (fn, label) {
   }
 }
 
-async function blocks (node, blobs) {
+async function blocks(node, blobs) {
   const core = await node.blobCore(blobs)
   await core.ready()
   return core.count(0, core.length)
 }
 
 // One storage holding a saved copy (listed by this device and kept) and a film that was only streamed whole.
-async function buildFixture () {
+async function buildFixture() {
   const testnet = await createTestnet(3)
   const original = folder('fixture')
   let publisher = null
@@ -60,7 +60,12 @@ async function buildFixture () {
       )
     }
     const sources = [{ key: publisher.status().channel, kind: 'channel', alias: 'Probe' }]
-    phone = await createNode({ storage: original, bootstrap: testnet.bootstrap, worklet: true, sources })
+    phone = await createNode({
+      storage: original,
+      bootstrap: testnet.bootstrap,
+      worklet: true,
+      sources
+    })
     const fetchWhole = async (id) => {
       const hit = await until(async () => (await phone.search(id))[0], id)
       const op = await phone.findEntry(hit.key)
@@ -75,7 +80,8 @@ async function buildFixture () {
     // Control: streamed to its end, never saved. Cleanup must still reclaim it.
     const streamed = await fetchWhole('imdb:tt9000002')
     const keptList = JSON.parse(readFileSync(join(original, LIST), 'utf8'))
-    if (!keptList.includes(saved.blobs)) throw new Error('fixture: the saved copy is not in the list')
+    if (!keptList.includes(saved.blobs))
+      throw new Error('fixture: the saved copy is not in the list')
     // Counted here, on the fixture itself: opening the core in a case copy would make the ceiling skip it.
     const streamedBlocks = await blocks(phone, streamed.blobs)
     return {
@@ -99,11 +105,11 @@ const CASES = {
     rmSync(join(dir, LIST), { force: true })
     writeFileSync(join(dir, BACKUP), JSON.stringify([hex]))
   },
-  'both copies missing': (dir, hex) => {
+  'both copies missing': (dir, _hex) => {
     rmSync(join(dir, LIST), { force: true })
     rmSync(join(dir, BACKUP), { force: true })
   },
-  'stale backup': (dir, hex) => {
+  'stale backup': (dir, _hex) => {
     rmSync(join(dir, LIST), { force: true })
     writeFileSync(join(dir, BACKUP), JSON.stringify([]))
   },
@@ -128,7 +134,7 @@ const PATHS = {
 }
 
 // A copy of the fixture whose own channel log has lost its blocks: the list can no longer be put together from it.
-async function sparseLog (fixture) {
+async function sparseLog(fixture) {
   const storage = folder('sparse')
   cpSync(fixture.original, storage, { recursive: true })
   const node = await createNode({ storage, bootstrap: [], worklet: true, sources: fixture.sources })
@@ -145,7 +151,7 @@ async function sparseLog (fixture) {
 }
 
 // Runs one cleanup path on a fresh copy of the fixture with one damage applied.
-async function measure ({ original, saved, streamed, streamedBlocks, sources }, damage, path) {
+async function measure({ original, saved, streamed, streamedBlocks, sources }, damage, path) {
   const storage = folder('case')
   cpSync(original, storage, { recursive: true })
   damage(storage, saved)
@@ -157,7 +163,12 @@ async function measure ({ original, saved, streamed, streamedBlocks, sources }, 
     } catch (err) {
       error = err?.message || String(err)
     }
-    return { saved: await blocks(node, saved), controlBefore: streamedBlocks, control: await blocks(node, streamed), error }
+    return {
+      saved: await blocks(node, saved),
+      controlBefore: streamedBlocks,
+      control: await blocks(node, streamed),
+      error
+    }
   } finally {
     await node.close().catch(() => {})
   }

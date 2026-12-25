@@ -10515,7 +10515,12 @@ class AppModel(private val app: Application) {
             ).toJson()
         }
         if (networkPrefs != null) items[NETWORK_PREFS_KEY] = networkPrefs.toJson()
-        return moveToAccount(items, records = worker::accountRecords) { key, value -> worker.accountPut(key, value) }
+        return moveToAccount(
+            items,
+            accountKey = { worker.accountSyncStatus().accountKey },
+            records = worker::accountRecords,
+            put = worker::accountPut,
+        )
     }
 
     private fun pushAccountPut(key: String, value: JSONObject) {

@@ -15,39 +15,58 @@ fun sourceAccountKey(channel: String) = "source:${channel.lowercase(Locale.ROOT)
 fun shelfAccountKey(peer: String) = "shelf:$peer"
 
 /**
- * Writes [items] (account key to value) to the account, except those it already holds. Returns the keys that a read
- * after the writes found there: only their local copies may go. [records] reads the account's records by key.
+ * Writes [items] (account key to value) to the account, except those it already holds and those that would replace a
+ * value of another device that may be newer. Returns the keys that a read after the writes found there: only their
+ * local copies may go. [records] reads the account's records by key. [accountKey] names the open account: when it
+ * changes during the move, the reads belong to two accounts and nothing counts as moved.
  */
 suspend fun moveToAccount(
     items: Map<String, JSONObject>,
+    accountKey: suspend () -> String,
     records: suspend () -> JSONObject,
-    put: suspend (key: String, value: JSONObject) -> Unit,
+    put: suspend (key: String, value: JSONObject) -> JSONObject,
 ): Set<String> {
     if (items.isEmpty()) return emptySet()
-    val before = runCatching { records() }.getOrNull()
-    val held = items.filter { (key, value) -> before?.optJSONObject(key)?.optJSONObject("value")?.covers(value) == true }.keys
-    for ((key, value) in items) if (key !in held) runCatching { put(key, value) }
+    val account = runCatching { accountKey() }.getOrNull()
+    val before = runCatching { records() }.getOrNull() ?: return emptySet()
+    val held = HashSet<String>()
+    val accepted = HashSet<String>()
+    for ((key, value) in items) {
+        val old = before.optJSONObject(key)?.optJSONObject("value")
+        when {
+            old?.covers(value) == true -> held += key
+            old?.mayBeNewerThan(value) == true -> {}
+            else -> runCatching { put(key, value) }.onSuccess { if (!it.optBoolean("queued")) accepted += key }
+        }
+    }
     val after = runCatching { records() }.getOrNull() ?: return emptySet()
+    if (account.isNullOrBlank() || runCatching { accountKey() }.getOrNull() != account) return emptySet()
     return items.keys.filterTo(HashSet()) { key ->
         val now = after.optJSONObject(key) ?: return@filterTo false
-        // The account cleans values, so a new revision shows that a write landed, not an equal value. Without the
-        // first read a revision shows nothing, and the value must match.
-        val old = before?.optJSONObject(key)
-        when {
-            key in held -> true
-            now.optJSONObject("value")?.covers(items.getValue(key)) == true -> true
-            before == null -> false
-            else -> old == null || old.optLong("rev") != now.optLong("rev")
-        }
+        val old = before.optJSONObject(key)
+        key in held ||
+            now.optJSONObject("value")?.covers(items.getValue(key)) == true ||
+            // The account cleans values, so an accepted write may read back different: a new revision shows it landed.
+            // After a refused or queued write, a new revision is the work of another device.
+            (key in accepted && (old == null || old.optLong("rev") != now.optLong("rev")))
     }
 }
 
+/** The field with the time of this value, or null when it has no time of its own. */
+private fun JSONObject.timeField() = listOf("updatedAt", "visitedAt").firstOrNull { optLong(it) > 0L }
+
 /** True when this account value is as new as [local], or equal where [local] has no time of its own. */
 private fun JSONObject.covers(local: JSONObject): Boolean {
-    val time = listOf("updatedAt", "visitedAt").firstOrNull { local.optLong(it) > 0L }
-    if (time != null) return optLong(time) >= local.optLong(time)
-    return local.keys().asSequence().all { it == "addedAt" || optString(it) == local.optString(it) }
+    val time = local.timeField() ?: return local.keys().asSequence().all { it == "addedAt" || optString(it) == local.optString(it) }
+    return optLong(time) >= local.optLong(time)
 }
+
+/**
+ * True when [local] has no time to compare and would replace something set in this account value. The sync from the
+ * account then brings this value to the phone, and the next move finds both equal.
+ */
+private fun JSONObject.mayBeNewerThan(local: JSONObject): Boolean = local.timeField() == null &&
+    local.keys().asSequence().any { it != "addedAt" && optString(it) !in listOf("", "[]", "false", local.optString(it)) }
 
 /**
  * The settings file while a vault is set up. The account holds the sources and the network settings, but each stays in

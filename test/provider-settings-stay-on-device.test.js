@@ -2,7 +2,8 @@
 // another person, so no way of linking may put them into its records. Every key here is made up.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
@@ -11,6 +12,7 @@ import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { decryptAccountValue } from '../src/account-apply.js'
+import { accountMergePlan, groupAccountRecords } from '../src/account-sync.js'
 import { deriveIdentityFromSeed, mnemonicToMasterSeed } from '../src/mnemonic.js'
 
 const PHRASE_OWNER =
@@ -31,6 +33,9 @@ const SETTINGS = {
   homeRelay: { enabled: true, url: 'https://relay.example', apiToken: `${FAKE}-relay` },
   tmdbApiKey: `${FAKE}-tmdb`
 }
+// What an app sends when a person saves the Soulseek login.
+const LOGIN = { username: 'made-up-user', password: `${FAKE}-soulseek`, updatedAt: 5 }
+const DEVICE_ONLY = ['external:config', 'soulseek:config']
 const MARK = 'imdb:tt0000042'
 const progress = (updatedAt) => ({
   key: MARK,
@@ -63,7 +68,12 @@ async function waitFor(fn, label) {
 
 async function open(t, storage, opts, wrap = (node) => node) {
   const node = await createNode({ storage, ...opts })
-  const api = await openPeerApi({ node: wrap(node), storage, listen: false })
+  const api = await openPeerApi({
+    node: wrap(node),
+    storage,
+    listen: false,
+    allowPrivateUrls: true
+  })
   let closing = null
   const close = () => (closing ??= api.close().then(() => node.close()))
   t.after(close)
@@ -108,6 +118,7 @@ async function saveThenReadOwner({ owner, ownerDir }, device, deviceDir) {
   await device.node.connectPeer(owner.node.peerKey)
   const view = await device.external.updateConfig({ shareMagnetIndex: false })
   assert.equal(view.shareMagnetIndex, false, 'the save succeeds')
+  await device.node.accountPut('soulseek:config', LOGIN)
   await device.node.accountPut(`watch:${MARK}`, progress(Date.now()))
   await waitFor(
     async () => (await owner.node.accountState()).watchHistory[MARK],
@@ -123,7 +134,7 @@ async function saveThenReadOwner({ owner, ownerDir }, device, deviceDir) {
   )
   assert.equal(JSON.stringify(records).includes(FAKE), false, 'no key is in any record')
   assert.deepEqual(
-    records.filter(({ k }) => k === 'external:config'),
+    records.filter(({ k }) => DEVICE_ONLY.includes(k)),
     []
   )
   const saved = savedFile(deviceDir)
@@ -189,6 +200,50 @@ test('account switch: the keys of this device stay out of the second account', a
   await saveThenReadOwner(net, second, dir)
 })
 
+test('a removed device does not get the relay token and debrid key that are saved after its removal', async (t) => {
+  const net = await network(t)
+  const { bootstrap, ownerDir } = net
+  const dir = folder()
+  const removedOpts = { mnemonic: PHRASE_OWNER, join: true, bootstrap }
+  let removed = await open(t, dir, removedOpts)
+  await removed.node.connectPeer(net.owner.node.peerKey)
+  await removed.node.accountPut(`watch:${MARK}`, progress(Date.now()))
+  await waitFor(
+    async () => (await net.owner.node.accountState()).watchHistory[MARK],
+    'control: the device is linked and may write'
+  )
+  await net.owner.node.revokeWriter(removed.node.status().writer)
+  await net.owner.external.updateConfig(SETTINGS)
+  await net.owner.node.accountPut('soulseek:config', LOGIN)
+  assert.ok(savedFile(ownerDir).includes(`${FAKE}-relay`), 'the owner saved the new token')
+
+  const holdsNoKey = async (label) => {
+    // The leak took less than a second.
+    const end = Date.now() + 4_000
+    do {
+      const seen = JSON.stringify([
+        removed.external.getConfig(),
+        await removed.node.accountState(),
+        existsSync(join(dir, 'external-providers.json')) ? savedFile(dir) : ''
+      ])
+      assert.equal(seen.includes(FAKE), false, label)
+      assert.equal(removed.external.getConfig().debrid.length, 0, label)
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    } while (Date.now() < end)
+  }
+  await holdsNoKey('the removed device holds no key after the save')
+
+  await removed.close()
+  await net.owner.close()
+  const owner = await open(t, ownerDir, { mnemonic: PHRASE_OWNER, bootstrap })
+  assert.equal(owner.external.getConfig().debrid[0].hasApiKey, true, 'the owner keeps its key')
+  removed = await open(t, dir, removedOpts)
+  await removed.node.connectPeer(owner.node.peerKey)
+  await holdsNoKey('the removed device holds no key after a restart of both')
+  await removed.close()
+  assert.equal(JSON.stringify(await accountLog(dir, PHRASE_OWNER)).includes(FAKE), false)
+})
+
 test('provider settings that an older build queued are dropped, and the rest of the queue is sent', async (t) => {
   const dir = folder()
   const { node, close } = await open(t, dir, { mnemonic: PHRASE_OWNER, join: false })
@@ -197,6 +252,7 @@ test('provider settings that an older build queued are dropped, and the rest of 
   node.lockVault()
   node.sealPending({ type: 'del', key: 'external:config' })
   node.sealPending({ type: 'put', key: 'external:config', value: { ...SETTINGS, updatedAt: 5 } })
+  node.sealPending({ type: 'put', key: 'soulseek:config', value: LOGIN })
   node.sealPending({ type: 'put', key: `watch:${MARK}`, value: progress(5) })
   assert.ok(node.vaultStatus().pendingCount >= 2, 'both keys wait in the queue')
 
@@ -204,15 +260,59 @@ test('provider settings that an older build queued are dropped, and the rest of 
   await waitFor(() => node.vaultStatus().pendingCount === 0, 'the queue is empty')
   const state = await node.accountState()
   assert.equal(state.watchHistory[MARK]?.positionMs, 42_000, 'the row after them is sent')
-  assert.equal(state.raw['external:config'], undefined)
+  for (const key of DEVICE_ONLY) assert.equal(state.raw[key], undefined)
 
-  // The generic account write of the app and HTTP APIs skips the same key, and reports no failure.
-  const skipped = await node.accountPut('external:config', SETTINGS)
-  assert.deepEqual([skipped.ok, skipped.skipped], [true, true])
-  await node.accountDelete('external:config')
+  // The generic account write of the app and HTTP APIs skips the same keys, and reports no failure.
+  for (const key of DEVICE_ONLY) {
+    const skipped = await node.accountPut(key, key === 'soulseek:config' ? LOGIN : SETTINGS)
+    assert.deepEqual([skipped.ok, skipped.skipped], [true, true])
+    await node.accountDelete(key)
+  }
   await close()
   const records = await accountLog(dir, PHRASE_OWNER)
   assert.deepEqual([...new Set(records.map(({ k }) => k))], [`watch:${MARK}`])
+})
+
+test('records with keys that an older device wrote are not handed to the apps', () => {
+  const state = groupAccountRecords({
+    'external:config': { value: { ...SETTINGS, updatedAt: 5 }, ts: 5 },
+    'soulseek:config': { value: LOGIN, ts: 5 },
+    [`watch:${MARK}`]: { value: progress(5), ts: 5 }
+  })
+  assert.equal(state.watchHistory[MARK].positionMs, 42_000, 'control: the watch record is read')
+  assert.equal(JSON.stringify(state).includes(FAKE), false)
+  assert.equal(accountMergePlan({}, state).soulseek.apply, null)
+})
+
+test('a save to the home relay works with the saved token, and asks for it where it is missing', async (t) => {
+  const token = `${FAKE}-relay`
+  const relay = createServer((req, res) => {
+    const known = req.headers.authorization === `Bearer ${token}`
+    res.writeHead(known ? 200 : 401, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(known ? { jobId: 'made-up-job' } : { error: 'Unauthorized' }))
+  })
+  await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => relay.close(resolve)))
+  const url = `http://127.0.0.1:${relay.address().port}`
+  const save = (device) =>
+    device.external.saveToPearTube({ target: 'relay', url: 'https://video.example/made-up' })
+  const opts = { mnemonic: PHRASE_OWNER, join: false }
+
+  const dir = folder()
+  const first = await open(t, dir, opts)
+  await first.external.updateConfig({ homeRelay: { enabled: true, url, apiToken: token } })
+  assert.equal((await save(first)).job.jobId, 'made-up-job')
+  await first.close()
+  const again = await open(t, dir, opts)
+  assert.equal((await save(again)).job.jobId, 'made-up-job', 'also after a restart')
+
+  const other = await open(t, folder(), opts)
+  await other.external.updateConfig({ homeRelay: { enabled: true, url } })
+  await assert.rejects(save(other), {
+    message: 'Enter the token of your home relay on this device.'
+  })
+  await other.external.updateConfig({ homeRelay: { enabled: true, url, apiToken: token } })
+  assert.equal((await save(other)).job.jobId, 'made-up-job', 'it is asked for once')
 })
 
 test('a provider record in the account changes nothing here, also an empty one', async (t) => {

@@ -209,6 +209,70 @@ test('the refusal says to try again only while the rebuild can still help', (t) 
   assert.equal(createKeptCopies(dir).refusal(), lost, 'also after a restart')
 })
 
+// The first look for the names failed, for example because a log could not be read at that moment.
+const MARKER = 'kept-copies.lost'
+const saveBeforeRebuild = (dir, options) => createKeptCopies(dir, options).set(A, true)
+
+test('a save before the first rebuild leaves a list that a later rebuild completes', (t) => {
+  const { dir, file, backup } = folder(t)
+  saveBeforeRebuild(dir)
+  assert.equal(read(join(dir, MARKER)), 'first-update')
+  for (const start of ['first', 'second']) {
+    const again = createKeptCopies(dir)
+    assert.ok(
+      again.isLost() && again.needsRebuild(),
+      `${start} start: open until the names are found`
+    )
+    assert.ok(again.has(A), `${start} start: the save is named`)
+  }
+  const kept = createKeptCopies(dir)
+  kept.settle([B])
+  assert.equal(kept.isLost(), false)
+  for (const path of [file, backup]) assert.deepEqual(read(path).sort(), [A, B])
+  assert.equal(existsSync(join(dir, MARKER)), false)
+  assert.equal(createKeptCopies(dir).isLost(), false, 'also after a restart')
+  rmSync(file)
+  assert.equal(createKeptCopies(dir).needsRebuild(), true)
+  createKeptCopies(dir).settle([])
+  assert.equal(createKeptCopies(dir).isLost(), true, 'a second copy without the marker stays lost')
+})
+
+test('a kill at any write of a first update never makes a lost list and loses no save', (t) => {
+  for (let step = 0; step < 5; step++) {
+    const { dir } = folder(t)
+    let count = 0
+    const write = (...args) => (count++ >= step ? full() : writeJsonState(...args))
+    const kept = createKeptCopies(dir, { write })
+    let saved = true
+    try {
+      kept.set(A, true)
+    } catch {
+      saved = false
+    }
+    kept.settle([B])
+    const again = createKeptCopies(dir)
+    if (saved) assert.ok(again.has(A), `write ${step}: the save is named`)
+    if (again.needsRebuild()) again.settle([B])
+    assert.equal(again.isLost(), false, `write ${step}`)
+    assert.deepEqual(names(again), saved ? [A, B] : [B], `write ${step}`)
+    assert.equal(createKeptCopies(dir).isLost(), false, `write ${step}: after a restart`)
+  }
+})
+
+for (const damaged of ['kept-copies.json', 'kept-copies.json.bak', MARKER]) {
+  test(`${damaged} damaged before the first rebuild: the list stays lost`, (t) => {
+    const { dir } = folder(t)
+    saveBeforeRebuild(dir)
+    writeFileSync(join(dir, damaged), `["${A}","${B.slice(0, 20)}`)
+    for (const start of ['first', 'second']) {
+      const kept = createKeptCopies(dir)
+      kept.settle([B])
+      assert.equal(kept.isLost(), true, `${start} start`)
+      assert.deepEqual(names(kept), [A, B], `${start} start`)
+    }
+  })
+}
+
 test('a list that appears while the list is lost gives its names', (t) => {
   for (const content of [`["${B}"`, JSON.stringify([B])]) {
     const { dir, file } = folder(t)

@@ -239,6 +239,45 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     }
   )
 
+  await t.test('one failed read of the log does not keep cleanup off after a save', async (t) => {
+    const unread = (t) => {
+      const read = Hypercore.prototype.getUserData
+      t.mock.method(Hypercore.prototype, 'getUserData', function (name) {
+        if (name === 'referrer') return Promise.reject(new Error('damaged'))
+        return read.call(this, name)
+      })
+    }
+    for (const good of ['the same run', 'the next start', 'the third start']) {
+      const storage = folder()
+      cpSync(original, storage, { recursive: true })
+      for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+      const start = () => createNode({ storage, bootstrap: [], worklet: true, sources })
+      phone = await start()
+      unread(t)
+      await phone.keepCopy(streamed.blobs, true)
+      if (good !== 'the same run') {
+        t.mock.restoreAll()
+        await phone.close()
+        phone = await start()
+      }
+      if (good === 'the third start') {
+        unread(t)
+        await assert.rejects(phone.clearCache(null), /Try again in a minute/)
+        for (const op of [streamed, copied, unfinished, published])
+          assert.equal(await heldBlocks(phone, op.blobs), 3, 'nothing goes while the log is unread')
+        t.mock.restoreAll()
+        await phone.close()
+        phone = await start()
+      }
+      t.mock.restoreAll()
+      assert.ok((await phone.clearCache(null)).clearedBytes > 0, `${good}: streamed media goes`)
+      for (const op of [streamed, copied, unfinished, published])
+        assert.equal(await heldBlocks(phone, op.blobs), 3, `${good}: ${op.title}`)
+      await phone.close()
+      phone = null
+    }
+  })
+
   await t.test('a log this device cannot read stops both cleanups and says so', async (t) => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })

@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain::{self, OwnerCheck};
 use peartube::media_source::{DownloadSource, download_source};
+use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::recovery_words::window_can_return;
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
@@ -32,9 +33,9 @@ use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
-    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource, STORE_DIR,
-    Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
-    VaultStatus, worker,
+    AccountStorage, AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR,
+    DiscoveredSource, STORE_DIR, Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft,
+    Status, VaultStatus, node_storage_dir, vault_storage, worker,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
+    SavedSongRecord, canonical_song_id, load_song_lists, record_recent,
     restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
@@ -340,6 +341,10 @@ pub struct PearTube {
     /// The window is out of screen capture because it showed the recovery words.
     window_uncaptured: bool,
     pub vault_error: Option<SharedString>,
+    /// A vault setup failed and nobody could tell whether it saved a vault. The next answer of the engine ends this.
+    pub vault_unknown: bool,
+    /// The next sync pass says that the vault is on, and whether plain records are left.
+    vault_notice_due: bool,
     pub account_sync: AccountSyncStatus,
     pub pair_status: PairStatus,
     pub pair_busy: bool,
@@ -359,6 +364,14 @@ pub struct PearTube {
     last_music_account_sync: Option<Instant>,
     applied_access_keys: HashSet<String>,
     account_syncing: bool,
+    /// The newest Clear History, as the engine gives it for this Mac. A new watch entry gets a later time.
+    watch_cleared_at: u64,
+    /// Whether the plain history files were read into memory. Without a vault they are saved whole, so never before that.
+    history_loaded: bool,
+    /// Plain records that the account took in this run. One that it stores in another form is not sent again.
+    sealed_keys: HashSet<String>,
+    /// Counts the switches to another account.
+    account_links: u64,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
     pub catalog: Catalog,
@@ -584,33 +597,93 @@ fn normalize_loaded_watch_history(
     out
 }
 
-fn load_watch_history() -> HashMap<String, WatchProgress> {
-    let raw: HashMap<String, WatchProgress> = std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    normalize_loaded_watch_history(raw)
+fn load_watch_history(dir: &Path) -> HashMap<String, WatchProgress> {
+    normalize_loaded_watch_history(personal_files::load_file(&dir.join("watch-history.json")).unwrap_or_default())
 }
 
-fn save_watch_history(map: &HashMap<String, WatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
+fn save_watch_history(dir: &Path, map: &HashMap<String, WatchProgress>) {
+    let _ = personal_files::save_file(&dir.join("watch-history.json"), map);
+}
+
+/// Applies the merge plan that was made for `sent`, the watch rows of the snapshot. A row that was watched here since
+/// then stays. Returns whether anything changed.
+fn apply_watch_plan(history: &mut HashMap<String, WatchProgress>, plan: AccountWatchHistoryPlan, sent: &Value) -> bool {
+    let mut changed = false;
+    for item in plan.put {
+        if item.entry_key.is_empty() || item.duration_ms == 0 {
+            continue;
+        }
+        let updated_at = normalize_ts_ms(item.updated_at);
+        if history.get(&item.entry_key).is_some_and(|cur| normalize_ts_ms(cur.updated_at) > updated_at) {
+            continue;
+        }
+        let prev = history
+            .get(&item.entry_key)
+            .or_else(|| (!item.id.is_empty()).then(|| history.get(&item.id)).flatten())
+            .cloned();
+        if !item.id.is_empty() && item.id != item.entry_key {
+            history.remove(&item.id);
+        }
+        history.insert(
+            item.entry_key.clone(),
+            WatchProgress {
+                entry_key: item.entry_key,
+                id: item.id,
+                position_ms: item.position_ms,
+                duration_ms: item.duration_ms,
+                updated_at,
+                title: prev.as_ref().and_then(|p| p.title.clone()),
+                media_type: prev.as_ref().and_then(|p| p.media_type.clone()),
+                genres: prev.as_ref().map(|p| p.genres.clone()).unwrap_or_default(),
+                year: prev.as_ref().and_then(|p| p.year),
+            },
+        );
+        changed = true;
+    }
+    for key in plan.remove {
+        if history.get(&key).is_some_and(|p| personal_files::unchanged(sent, &key, p.updated_at)) {
+            history.remove(&key);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Adds what the plain files hold to what is in memory. The newer watch entry of a title stays.
+fn add_saved_history(dir: &Path, watch: &mut HashMap<String, WatchProgress>, shelves: &mut Vec<VisitedShelf>) {
+    for (key, progress) in load_watch_history(dir) {
+        if watch.get(&key).is_none_or(|cur| cur.updated_at < progress.updated_at) {
+            watch.insert(key, progress);
+        }
+    }
+    for shelf in load_visited_shelves(dir) {
+        if !shelves.iter().any(|s| s.peer.eq_ignore_ascii_case(&shelf.peer)) {
+            shelves.push(shelf);
+        }
     }
 }
 
-fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
+/// Whether the engine folder, or a folder of an older version, holds a vault.
+fn vault_on_disk(tracker: &str) -> AccountStorage {
     let trackers = DATA_DIR.join("trackers");
-    let mut folders: Vec<&str> = Vec::new();
-    if !settings.tracker.is_empty() {
-        folders.push(settings.tracker.as_str());
-    }
-    folders.extend(["linked", "default", "local", "desktop"]);
-    folders.into_iter().any(|f| trackers.join(f).join("vault.enc").exists())
+    let older = [tracker, "linked", "default", "local", "desktop"].into_iter().filter(|name| !name.is_empty());
+    let found: Vec<AccountStorage> = std::iter::once(node_storage_dir())
+        .chain(older.map(|name| trackers.join(name)))
+        .map(|dir| vault_storage(&dir))
+        .collect();
+    [AccountStorage::Present, AccountStorage::Unreadable]
+        .into_iter()
+        .find(|kind| found.contains(kind))
+        .unwrap_or(AccountStorage::Absent)
+}
+
+/// The engine's word on the vault, and the vault file on disk.
+async fn vault_evidence(tracker: &str) -> (Result<VaultStatus, String>, AccountStorage) {
+    let status = match worker() {
+        Ok(w) => w.vault_status().await,
+        Err(err) => Err(err),
+    };
+    (status, vault_on_disk(tracker))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -910,17 +983,14 @@ impl PearTube {
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
-        let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
-            (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
+        let initial_vault_locked =
+            settings.is_onboarded() && vault_on_disk(&settings.tracker) == AccountStorage::Present;
+        let (watch_history, visited_shelves) = if initial_vault_locked {
+            (HashMap::new(), Vec::new())
         } else {
-            (
-                load_watch_history(),
-                load_visited_shelves(),
-                load_liked_songs(),
-                load_recent_songs(),
-            )
+            (load_watch_history(&DATA_DIR), load_visited_shelves(&DATA_DIR))
         };
+        let (liked_songs, recent_songs) = load_song_lists(&DATA_DIR);
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };
@@ -962,6 +1032,8 @@ impl PearTube {
             vault_busy: false,
             window_uncaptured: false,
             vault_error: None,
+            vault_unknown: false,
+            vault_notice_due: false,
             account_sync: AccountSyncStatus::default(),
             pair_status: PairStatus::default(),
             pair_busy: false,
@@ -981,6 +1053,10 @@ impl PearTube {
             last_music_account_sync: None,
             applied_access_keys: HashSet::new(),
             account_syncing: false,
+            watch_cleared_at: 0,
+            history_loaded: !initial_vault_locked,
+            sealed_keys: HashSet::new(),
+            account_links: 0,
             last_synced_slsk_sig: String::new(),
             entries: Vec::new(),
             catalog: Catalog::default(),
@@ -2449,7 +2525,7 @@ impl PearTube {
             }
         }
         if changed && !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            save_watch_history(&DATA_DIR, &self.watch_history);
         }
         changed
     }
@@ -2635,7 +2711,7 @@ impl PearTube {
             .unwrap_or(lk_genres);
         let year = prev.as_ref().and_then(|p| p.year).or(lk_year);
 
-        let now_ms = now_epoch_ms();
+        let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
         if !id.is_empty() && store_key != id {
             self.watch_history.remove(&id);
         }
@@ -2654,7 +2730,7 @@ impl PearTube {
             },
         );
         if !self.vault.configured {
-            save_watch_history(&self.watch_history);
+            save_watch_history(&DATA_DIR, &self.watch_history);
         }
 
         let sync_due = force_sync
@@ -4143,8 +4219,10 @@ impl PearTube {
     pub fn remove_visited_shelf(&mut self, peer: String, cx: &mut Context<Self>) {
         self.visited_shelves
             .retain(|s| !s.peer.eq_ignore_ascii_case(&peer));
-        if !self.vault.configured {
-            save_visited_shelves(&self.visited_shelves);
+        if self.vault.configured {
+            personal_files::remove_shelf(&DATA_DIR, &peer);
+        } else {
+            save_visited_shelves(&DATA_DIR, &self.visited_shelves);
         }
         self.push_account_delete(format!("shelf:{peer}"), cx);
         cx.notify();
@@ -6005,16 +6083,20 @@ impl PearTube {
         .detach();
     }
 
-    fn purge_plaintext_personal_files(&mut self) {
-        let _ = std::fs::remove_file(DATA_DIR.join("watch-history.json"));
-        let _ = std::fs::remove_file(DATA_DIR.join("visited-shelves.json"));
-        let _ = self.settings.save_for_vault(true);
+    fn set_vault(&mut self, vault: VaultStatus) {
+        self.vault = vault;
+        self.vault_unknown = false;
+        if !self.vault.configured && !self.history_loaded {
+            add_saved_history(&DATA_DIR, &mut self.watch_history, &mut self.visited_shelves);
+            self.history_loaded = true;
+        }
     }
 
     fn clear_personal_memory_on_lock(&mut self) {
         self.hide_recovery_words();
         self.watch_history.clear();
         self.visited_shelves.clear();
+        self.history_loaded = false;
         self.synced_album_art.clear();
         self.discover_creators.clear();
         self.discover_feed = None;
@@ -6047,7 +6129,27 @@ impl PearTube {
             self.settings.bootstrap.clone(),
         );
 
+        let tracker = self.settings.tracker.clone();
+
         cx.spawn_in(window, async move |this, cx| {
+            // A new key replaces the old one, and an old vault opens only with the old key.
+            let (status, on_disk) = vault_evidence(&tracker).await;
+            if !keychain::no_vault_saved(&status, on_disk) {
+                let _ = this.update(cx, |this, cx| {
+                    this.vault_busy = false;
+                    let saved = on_disk == AccountStorage::Present || status.as_ref().is_ok_and(|s| s.configured);
+                    this.vault_error = Some(if saved {
+                        "This Mac already has a saved vault, so nothing was changed.".into()
+                    } else {
+                        "PearTube cannot tell if this Mac has a saved vault, so nothing was changed. Quit PearTube and open it again.".into()
+                    });
+                    if let Ok(status) = status {
+                        this.set_vault(status);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
             let key_res = run_blocking(|| {
                 let mut vmk_hex = keychain::generate_vmk_hex()?;
                 if let Err(err) = keychain::save_key(vmk_hex.as_bytes()) {
@@ -6080,8 +6182,8 @@ impl PearTube {
                         }))
                         .await;
                     if res.is_ok() {
-                        // Migrate existing personal state into the encrypted Private Account Autobee
-                        // before purging plaintext local JSON caches.
+                        // Migrate existing personal state into the encrypted Private Account Autobee.
+                        // `sync_from_account` reads it back before it touches the plain files.
                         let now_ms = now_epoch_ms();
                         for src in &snapshot_sources {
                             let k = src.key.to_ascii_lowercase();
@@ -6177,8 +6279,17 @@ impl PearTube {
             };
             keychain::zeroize_string(&mut vmk_hex);
 
+            // Setup saves the vault first and can fail after that, and then this key is the one that opens it.
+            let mut saved_vault = None;
+            let mut unknown = false;
             if setup_res.is_err() {
-                let _ = run_blocking(keychain::delete_key).await;
+                let (status, on_disk) = vault_evidence(&tracker).await;
+                if keychain::no_vault_saved(&status, on_disk) {
+                    let _ = run_blocking(keychain::delete_key).await;
+                } else {
+                    saved_vault = status.ok().filter(|status| status.configured);
+                    unknown = saved_vault.is_none();
+                }
             }
 
             let succeeded = setup_res.is_ok();
@@ -6188,16 +6299,21 @@ impl PearTube {
                     Ok(mut res) => {
                         keychain::zeroize_string(&mut res.vmk_hex);
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = res.status;
+                        this.set_vault(res.status);
                         this.vault_error = None;
                         this.discover_thumbs_failed.clear();
                         if !this.settings.mnemonic.is_empty() {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
-                        this.purge_plaintext_personal_files();
-                        this.show_notice("Vault is on. Unlock it with Touch ID or your Mac password.".into(), cx);
+                        let _ = this.settings.save_for_vault(true);
+                        this.vault_notice_due = true;
+                        this.sync_from_account(cx);
                     }
                     Err(err) => {
+                        if let Some(status) = saved_vault {
+                            this.set_vault(status);
+                        }
+                        this.vault_unknown = unknown;
                         this.vault_error = Some(err.into());
                         cx.notify();
                     }
@@ -6264,7 +6380,7 @@ impl PearTube {
                 match unlock_res {
                     Ok(res) => {
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = res.status;
+                        this.set_vault(res.status);
                         this.vault_error = None;
                         this.discover_thumbs_failed.clear();
                         let pending = res.pending.len();
@@ -6308,10 +6424,9 @@ impl PearTube {
                 match lock_res {
                     Ok(st) => {
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = st;
+                        this.set_vault(st);
                         this.vault_error = None;
                         this.clear_personal_memory_on_lock();
-                        this.purge_plaintext_personal_files();
                         this.show_notice("Vault locked — keys cleared from memory.".into(), cx);
                     }
                     Err(err) => {
@@ -6937,6 +7052,9 @@ impl PearTube {
         self.pair_busy = true;
         self.pair_error = None;
         self.settings_link_open = false;
+        self.account_links += 1;
+        self.sealed_keys.clear();
+        personal_files::forget_all_held();
 
         let old_channel = self
             .status
@@ -7160,6 +7278,10 @@ impl PearTube {
         if !self.settings.is_onboarded() {
             return;
         }
+        // Another device can have removed this channel from the account since the note was made.
+        if logical_key.starts_with("meta:") && personal_files::forget_held(&logical_key) {
+            let _ = self.settings.save_for_vault(self.vault.configured);
+        }
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             if let Ok(res) = w.account_put(&logical_key, value).await
@@ -7179,6 +7301,7 @@ impl PearTube {
         if !self.settings.is_onboarded() {
             return;
         }
+        personal_files::forget_held(&logical_key);
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
             if let Ok(res) = w.account_delete(&logical_key).await
@@ -7301,30 +7424,86 @@ impl PearTube {
         }
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
+        let seal = self.vault.configured && !locked;
+        if seal {
+            self.load_unsealed_history();
+        }
+        let links = self.account_links;
         let local_snapshot = self.build_account_local_snapshot();
+        let sent = local_snapshot.clone();
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else {
                 let _ = this.update(cx, |this, _| this.account_syncing = false);
                 return;
             };
             let status = w.account_sync_status().await.ok();
-            let plan = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
-                w.account_merge_plan(local_snapshot).await.ok()
-            } else {
-                None
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.account_syncing = false;
+            let open = !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror);
+            // Read before the plan, so that the plan knows of every record that is missing here because it was removed.
+            let state = if open && seal { w.account_state().await.ok() } else { None };
+            let plan = if open { w.account_merge_plan(local_snapshot).await.ok() } else { None };
+            let mut copy = state
+                .zip(plan.as_ref())
+                .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
+            let Ok((records, mut held_changed)) = this.update(cx, |this, cx| {
+                if this.account_links != links {
+                    copy = None;
+                }
+                let held_changed = copy.as_ref().is_some_and(personal_files::note_held);
                 if let Some(st) = status {
                     this.account_sync = st;
                 }
-                if let Some(merge_plan) = plan {
-                    this.apply_account_merge_plan(merge_plan, cx);
+                if let Some(merge_plan) = plan.clone() {
+                    this.apply_account_merge_plan(merge_plan, &sent["watchHistory"], cx);
                 }
                 cx.notify();
+                let mut records = HashMap::new();
+                if let Some(copy) = &copy {
+                    let plain = personal_files::strip_for_vault(&this.settings);
+                    records = personal_files::unsealed(&DATA_DIR, &plain, copy);
+                    records.retain(|key, _| !this.sealed_keys.contains(key));
+                }
+                (records, held_changed)
+            }) else {
+                return;
+            };
+            if !records.is_empty() {
+                seal_records(&this, records, cx).await;
+                copy = w
+                    .account_state()
+                    .await
+                    .ok()
+                    .zip(plan.as_ref())
+                    .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.account_syncing = false;
+                if this.account_links == links
+                    && let Some(copy) = &copy
+                {
+                    held_changed |= personal_files::note_held(copy);
+                    personal_files::remove_sealed(&DATA_DIR, copy);
+                }
+                if held_changed {
+                    let _ = this.settings.save_for_vault(this.vault.configured);
+                }
+                if std::mem::take(&mut this.vault_notice_due) {
+                    let left = personal_files::plain_left(&DATA_DIR, &personal_files::strip_for_vault(&this.settings));
+                    let text = if left {
+                        "Vault is on. Some history stays on this Mac until your account has it."
+                    } else {
+                        "Vault is on. Unlock it with Touch ID or your Mac password."
+                    };
+                    this.show_notice(text.into(), cx);
+                }
             });
         })
         .detach();
+    }
+
+    /// Shows what the plain files still hold, so that the merge plan covers it.
+    fn load_unsealed_history(&mut self) {
+        add_saved_history(&DATA_DIR, &mut self.watch_history, &mut self.visited_shelves);
+        self.history_loaded = true;
     }
 
     fn build_account_local_snapshot(&self) -> Value {
@@ -7408,10 +7587,14 @@ impl PearTube {
         })
     }
 
-    fn apply_account_merge_plan(&mut self, plan: AccountMergePlan, cx: &mut Context<Self>) {
+    fn apply_account_merge_plan(&mut self, plan: AccountMergePlan, sent_watch: &Value, cx: &mut Context<Self>) {
+        self.watch_cleared_at = plan.watch_cleared_at;
+        personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
         let mut settings_changed = self.apply_account_sources_plan(plan.sources, cx);
         settings_changed |= self.apply_account_meta_sources(&plan.meta_sources, cx);
-        self.apply_account_watch_plan(plan.watch_history);
+        if apply_watch_plan(&mut self.watch_history, plan.watch_history, sent_watch) && !self.vault.configured {
+            save_watch_history(&DATA_DIR, &self.watch_history);
+        }
         self.apply_account_music_plan(plan.music_state);
         self.apply_account_discover_plan(plan.discover_creators, cx);
         self.apply_account_access_keys_plan(plan.access_keys, cx);
@@ -7555,46 +7738,6 @@ impl PearTube {
             .detach();
         }
         changed
-    }
-
-    fn apply_account_watch_plan(&mut self, plan: AccountWatchHistoryPlan) {
-        let mut changed = false;
-        for item in plan.put {
-            if item.entry_key.is_empty() || item.duration_ms == 0 {
-                continue;
-            }
-            let prev = self
-                .watch_history
-                .get(&item.entry_key)
-                .or_else(|| (!item.id.is_empty()).then(|| self.watch_history.get(&item.id)).flatten())
-                .cloned();
-            if !item.id.is_empty() && item.id != item.entry_key {
-                self.watch_history.remove(&item.id);
-            }
-            self.watch_history.insert(
-                item.entry_key.clone(),
-                WatchProgress {
-                    entry_key: item.entry_key,
-                    id: item.id,
-                    position_ms: item.position_ms,
-                    duration_ms: item.duration_ms,
-                    updated_at: normalize_ts_ms(item.updated_at),
-                    title: prev.as_ref().and_then(|p| p.title.clone()),
-                    media_type: prev.as_ref().and_then(|p| p.media_type.clone()),
-                    genres: prev.as_ref().map(|p| p.genres.clone()).unwrap_or_default(),
-                    year: prev.as_ref().and_then(|p| p.year),
-                },
-            );
-            changed = true;
-        }
-        for key in plan.remove {
-            if self.watch_history.remove(&key).is_some() {
-                changed = true;
-            }
-        }
-        if changed {
-            save_watch_history(&self.watch_history);
-        }
     }
 
     fn apply_account_music_plan(&mut self, plan: AccountMusicMergePlan) {
@@ -7767,7 +7910,9 @@ impl PearTube {
                 }
             })
             .collect();
-        save_visited_shelves(&self.visited_shelves);
+        if !self.vault.configured {
+            save_visited_shelves(&DATA_DIR, &self.visited_shelves);
+        }
     }
 
     fn apply_account_network_plan(&mut self, plan: AccountNetworkPrefsPlan) -> (bool, bool) {
@@ -9890,31 +10035,11 @@ impl Drop for PearTube {
     }
 }
 
-fn normalize_meta_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let key = if let Some(rest) = trimmed.strip_prefix("peartube://meta/") {
-        rest.split(['?', '#', '/']).next().unwrap_or("")
-    } else if let Some(rest) = trimmed.strip_prefix("meta:") {
-        rest
-    } else {
-        trimmed.as_str()
-    };
-    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| key.to_string())
-}
-
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn normalize_ts_ms(ts: u64) -> u64 {
-    if (1_000_000_000..100_000_000_000).contains(&ts) {
-        ts.saturating_mul(1000)
-    } else {
-        ts
-    }
 }
 
 fn local_device_name() -> String {
@@ -10002,10 +10127,9 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
                     let _ = this.update(cx, |this, cx| {
                         let now_locked = st.configured && st.locked;
                         this.vault_epoch = this.vault_epoch.wrapping_add(1);
-                        this.vault = st;
+                        this.set_vault(st);
                         if now_locked {
                             this.clear_personal_memory_on_lock();
-                            this.purge_plaintext_personal_files();
                         }
                         cx.notify();
                     });
@@ -10065,6 +10189,41 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
                 let _ = this.update(cx, |this, cx| this.apply_status(status, cx));
             }
         }
+    }
+}
+
+/// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.
+async fn seal_records(this: &WeakEntity<PearTube>, records: HashMap<String, Value>, cx: &mut AsyncApp) {
+    let Ok(w) = worker() else { return };
+    let mut refused = 0;
+    for (key, value) in records {
+        let Ok((locked, newer)) = this.read_with(cx, |this, _| {
+            // Playback in this run writes its own, newer record.
+            let newer = key
+                .strip_prefix("watch:")
+                .and_then(|entry_key| this.watch_history.get(entry_key))
+                .is_some_and(|progress| Some(progress.updated_at) > value["updatedAt"].as_u64());
+            (this.vault.locked, newer)
+        }) else {
+            return;
+        };
+        if locked {
+            return;
+        }
+        if newer {
+            continue;
+        }
+        if w.account_put(&key, value).await.is_ok() {
+            let _ = this.update(cx, |this, _| this.sealed_keys.insert(key));
+            continue;
+        }
+        refused += 1;
+        if refused == 5 {
+            break;
+        }
+    }
+    if refused > 0 {
+        eprintln!("peartube: the account refused {refused} records, so they stay in their plain files");
     }
 }
 
@@ -10257,7 +10416,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
             if vs.configured && vs.locked {
                 this.hide_recovery_words();
             }
-            this.vault = vs;
+            this.set_vault(vs);
         }
         if let Ok(acc) = result.4 {
             this.account_sync = acc;
@@ -10918,10 +11077,75 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Entry, PearTube, WatchProgress, normalize_loaded_watch_history, normalize_ts_ms,
-        watch_progress_for,
+        AccountWatchHistoryPlan, Entry, PearTube, VisitedShelf, WatchProgress, add_saved_history, apply_watch_plan,
+        load_visited_shelves, load_watch_history, normalize_loaded_watch_history, normalize_ts_ms, save_visited_shelves,
+        save_watch_history, watch_progress_for,
     };
     use crate::external_api::ExternalCandidate;
+    use crate::test_files::{TestDir, check_failed_loads};
+
+    const V050_WATCH: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+    const V050_SHELVES: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/visited-shelves.json");
+
+    #[test]
+    fn a_history_file_that_fails_to_load_is_kept() {
+        check_failed_loads("watch-history.json", V050_WATCH, |dir| save_watch_history(dir, &load_watch_history(dir)));
+    }
+
+    #[test]
+    fn a_clear_removes_what_the_engine_names_and_nothing_watched_since() {
+        let dir = TestDir::with("watch-history.json", V050_WATCH);
+        let mut watch = load_watch_history(&dir.0);
+        let mut keys: Vec<String> = watch.keys().cloned().collect();
+        keys.sort();
+        let [clip, film] = &keys[..] else { panic!("two rows") };
+        let sent: serde_json::Value = watch
+            .iter()
+            .map(|(key, p)| (key.clone(), serde_json::json!({ "updatedAt": p.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        // Watched again while the plan was made, and a new title. The clear came from a clock one day ahead.
+        let now = 1_770_000_000_000;
+        watch.get_mut(film).expect("film").updated_at = now;
+        let new = WatchProgress { entry_key: "new".into(), duration_ms: 9_000, updated_at: now, ..Default::default() };
+        watch.insert("new".into(), new);
+        let plan = AccountWatchHistoryPlan { remove: vec![clip.clone(), film.clone()], ..Default::default() };
+
+        assert!(apply_watch_plan(&mut watch, plan, &sent));
+        save_watch_history(&dir.0, &watch);
+
+        for (place, rows) in [("screen", &watch), ("file", &load_watch_history(&dir.0))] {
+            let mut left: Vec<&str> = rows.keys().map(String::as_str).collect();
+            left.sort();
+            assert_eq!(left, [film.as_str(), "new"], "{place}");
+        }
+    }
+
+    #[test]
+    fn a_late_load_joins_the_v050_files_with_what_was_added_before_it() {
+        let dir = TestDir::with("watch-history.json", V050_WATCH);
+        std::fs::write(dir.0.join("visited-shelves.json"), V050_SHELVES).expect("write shelves");
+        let new = |updated_at| WatchProgress { duration_ms: 9_000, position_ms: 4_000, updated_at, ..Default::default() };
+        let film = format!("{}/old-film", "ab".repeat(32));
+        let clip = format!("{}/old-clip", "ab".repeat(32));
+        let mut watch = HashMap::from([
+            ("new".to_string(), new(1_770_000_000_000)),
+            (film.clone(), new(1_770_000_000_000)),
+            (clip.clone(), new(1_750_000_000_000)),
+        ]);
+        let mut shelves = vec![VisitedShelf { peer: "beta".into(), ..Default::default() }];
+
+        add_saved_history(&dir.0, &mut watch, &mut shelves);
+        save_watch_history(&dir.0, &watch);
+        save_visited_shelves(&dir.0, &shelves);
+
+        let watch = load_watch_history(&dir.0);
+        assert_eq!(watch.len(), 3);
+        assert_eq!(watch[&film].position_ms, 4_000, "the newer entry stays");
+        assert_eq!(watch[&clip].position_ms, 7_000, "the newer entry in the file wins");
+        let peers: Vec<String> = load_visited_shelves(&dir.0).into_iter().map(|s| s.peer).collect();
+        assert_eq!(peers, ["beta", "alpha"]);
+    }
 
     #[test]
     fn build_unified_candidate_meta_normalizes_imdb_ids() {

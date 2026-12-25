@@ -238,7 +238,10 @@ impl PearTube {
                         .when(!first_run || self.vault.configured, |this| {
                             let vault = &self.vault;
                             let busy = self.vault_busy;
-                            let status_text = if !vault.configured {
+                            let unknown = self.vault_unknown && !vault.configured;
+                            let status_text = if unknown {
+                                "PearTube cannot tell if your vault was saved. Quit PearTube and open it again.".to_string()
+                            } else if !vault.configured {
                                 "Not enabled — account keys are stored unencrypted on this Mac.".to_string()
                             } else if vault.locked {
                                 if vault.pending_count > 0 {
@@ -280,7 +283,7 @@ impl PearTube {
                                     .child(
                                         h_flex()
                                             .gap_2()
-                                            .when(!vault.configured, |t| {
+                                            .when(!vault.configured && !unknown, |t| {
                                                 t.child(
                                                     Button::new("vault-enable-keychain")
                                                         .small()

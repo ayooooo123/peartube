@@ -493,6 +493,8 @@ pub struct AccountMergePlan {
     pub visited_shelves: AccountVisitedShelvesPlan,
     pub network_prefs: AccountNetworkPrefsPlan,
     pub album_art: HashMap<String, Value>,
+    /// The newest Clear History in this Mac's own time, 0 when there is none.
+    pub watch_cleared_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1799,6 +1801,11 @@ pub(crate) const ACCOUNT_FILES: &[&str] = &["identity.json", "vault.enc"];
 
 pub fn account_storage(dir: &Path) -> AccountStorage {
     storage_with(dir, ACCOUNT_FILES)
+}
+
+/// Whether an engine folder holds a saved vault.
+pub fn vault_storage(dir: &Path) -> AccountStorage {
+    storage_with(dir, &["vault.enc"])
 }
 
 /// Whether `dir` holds one of `files`.

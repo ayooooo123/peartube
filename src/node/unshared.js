@@ -24,9 +24,11 @@ export async function createUnshared(ctx) {
   let dirty = false
   let running = null
 
-  async function listed(snap) {
+  // Reads the whole live view, so callers ask only when a file of this device may have gone. A view that is newer than
+  // the compared snapshot is right too: the next pass compares up to it.
+  async function listed() {
     const ops = new Map() // blobsHex -> an announce that lists it
-    for await (const node of snap.createReadStream({ timeout: VIEW_READ_TIMEOUT_MS })) {
+    for await (const node of view.createReadStream({ timeout: VIEW_READ_TIMEOUT_MS })) {
       const op = announcedBy(node)
       if (op) ops.set(op.blobs, op)
     }
@@ -42,7 +44,6 @@ export async function createUnshared(ctx) {
   }
 
   async function stop(hex) {
-    if (unshared.has(hex) || !(await writtenHere(hex))) return
     unshared.add(hex)
     ctx.replication.stopCore(hex)
     ctx.net?.leaveContent(hex)
@@ -79,8 +80,9 @@ export async function createUnshared(ctx) {
     }
     for (const op of came.values()) await share(op)
     for (const hex of came.keys()) gone.delete(hex)
+    for (const hex of gone) if (unshared.has(hex) || !(await writtenHere(hex))) gone.delete(hex)
     if (gone.size > 0) {
-      const still = await listed(next)
+      const still = await listed()
       for (const hex of gone) if (!still.has(hex)) await stop(hex)
     }
     seen = next
@@ -116,7 +118,7 @@ export async function createUnshared(ctx) {
   }
   if (unshared.size > 0) {
     // A crash between an entry's landing and its share() leaves a listed video marked.
-    const now = await listed(seen).catch(() => new Map())
+    const now = await listed().catch(() => new Map())
     for (const hex of [...unshared]) if (now.has(hex)) await share(now.get(hex))
   }
 

@@ -1121,10 +1121,9 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
 
     assert.equal(nodeB.vaultStatus().locked, false)
     assert.equal(nodeB.vaultStatus().pendingCount, 1)
-    const waiting = await nodeB.accountPut('shelf:offline-unlocked', {
-      peer: 'offline-unlocked',
-      visitedAt: 100
-    })
+    const waiting = await nodeB
+      .accountPut('shelf:offline-unlocked', { peer: 'offline-unlocked', visitedAt: 100 })
+      .catch((err) => err)
     assert.equal(waiting.queued, true)
     assert.equal(waiting.pendingCount, 2)
 

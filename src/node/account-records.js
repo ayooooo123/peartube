@@ -44,14 +44,16 @@ export async function readRecord(bee, idVault, accountKey, key) {
   return { key: canon.key, value: canon.value, rev: rec.rev, ts: rec.ts, writer: rec.writer }
 }
 
-// The version and the entry time of the record that holds `slotKey` now, deletes included.
+// The version, the entry time and the value of the record that holds `slotKey` now, deletes included.
 export async function readVersion(bee, idVault, accountKey, key, slotKey) {
   const node = await bee.view.get(b4a.from(`a/${slotKey}`), { timeout: VIEW_READ_TIMEOUT_MS })
   const found = node && openRecord(node, slotKey, idVault, accountKey)
   if (!found) return { rev: 0, at: 0 }
   const { rec, opened } = found
-  const at = opened ? entryTime(key, { value: opened.v, deleted: opened.d, ts: rec.ts }) : 0
-  return { rev: Number(rec.rev) || 0, at }
+  const rev = Number(rec.rev) || 0
+  if (!opened) return { rev, at: 0 }
+  const entry = { value: opened.v, deleted: Boolean(opened.d) }
+  return { rev, at: entryTime(key, { ...entry, ts: rec.ts }), ...entry }
 }
 
 // Whether the account is known to have removed this device. A view that is not here yet says nothing.

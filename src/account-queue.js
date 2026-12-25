@@ -26,6 +26,15 @@ export function stampTime({ at, deleted = false }, floor, now) {
   return floor >= at && floor >= now && at >= now - FRESH_MS ? floor + 1 : at
 }
 
+// Whether a write replaces the entry the account holds: the newest entry counts. An edit can keep its time (a new name
+// for a channel followed long ago), so at the same time another value is written. A delete stays, and so does a clear.
+export function replacesEntry({ key, value, deleted, at }, held) {
+  if (at !== held.at) return at > held.at
+  if (deleted || held.deleted || watchClearTime(key)) return false
+  const known = canonicalizeAccountWrite(key, held.value, held.at).value
+  return JSON.stringify(value) !== JSON.stringify(known)
+}
+
 export function withEntryTime(key, value, at) {
   return isPlainObj(value) && !watchClearTime(key) ? { ...value, [timeField(key)]: at } : value
 }
@@ -101,14 +110,10 @@ export function planWaiting(items, accountClear, now) {
 export function overlayWaiting({ decrypted, tombstones }, rows) {
   const records = new Map(decrypted)
   const deletes = new Map(tombstones)
-  for (const { key, value, deleted, at } of rows) {
-    const rec = records.get(key)
-    const tomb = deletes.get(key)
-    const known = Math.max(
-      rec ? entryTime(key, rec) : 0,
-      tomb ? entryTime(key, { deleted: true, ts: tomb.ts }) : 0
-    )
-    if (known >= at) continue
+  for (const row of rows) {
+    const { key, value, deleted, at } = row
+    const held = records.get(key) || { ...deletes.get(key), deleted: true }
+    if (!replacesEntry(row, { ...held, at: entryTime(key, held) })) continue
     records.delete(key)
     deletes.delete(key)
     if (deleted) deletes.set(key, { rev: 0, ts: at, writer: '' })

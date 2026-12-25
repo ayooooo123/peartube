@@ -151,6 +151,27 @@
       "remove": []
     },
     {
+      "name": "at the same time a waiting row with another value shows, and a delete stays",
+      "account": { "watch:edited": { "value": { "positionMs": 100, "updatedAt": 1000000000002 }, "ts": 1000000000002 } },
+      "deleted": { "watch:deleted": 1000000000002 },
+      "rows": [
+        { "key": "watch:edited", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } },
+        { "key": "watch:deleted", "at": 1000000000002, "deleted": false, "value": { "positionMs": 200, "updatedAt": 1000000000002 } }
+      ],
+      "local": {},
+      "put": { "edited": 200 },
+      "remove": []
+    },
+    {
+      "name": "at the same time a waiting delete does not remove an entry",
+      "account": { "watch:film": { "value": { "positionMs": 100, "updatedAt": 1000000000002 }, "ts": 1000000000002 } },
+      "deleted": {},
+      "rows": [{ "key": "watch:film", "at": 1000000000002, "deleted": true }],
+      "local": {},
+      "put": { "film": 100 },
+      "remove": []
+    },
+    {
       "name": "a waiting delete removes the entry",
       "account": { "watch:film": { "value": { "positionMs": 100, "updatedAt": 1000000000001 }, "ts": 1000000000001 } },
       "deleted": {},

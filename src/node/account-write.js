@@ -2,7 +2,13 @@
 // the waiting rows later. `session` gives the open account of the moment.
 import b4a from 'b4a'
 import { deriveAccountSlotKey, encryptAccountValue } from '../account-apply.js'
-import { entryTime, newestPerKey, stampTime, withEntryTime } from '../account-queue.js'
+import {
+  entryTime,
+  newestPerKey,
+  replacesEntry,
+  stampTime,
+  withEntryTime
+} from '../account-queue.js'
 import { canonicalizeAccountKey, canonicalizeAccountWrite } from '../account-sync.js'
 import { normalizeWatchClear, watchClearOf, watchClearTime } from '../account-watch.js'
 import { createAccountFlush, readWaiting } from './account-flush.js'
@@ -59,8 +65,11 @@ export function createAccountWriter(
     return deleted ? { key, slotKey, rev, ts: at, deleted } : { key, value, slotKey, rev, ts: at }
   }
 
-  // Sends one waiting row with its own time. The row may leave the queue only when the account holds it, or an entry
-  // of the same time or newer.
+  // The account holds this value already, or a newer entry: nothing is written.
+  const notNewer = (key) => ({ key, skipped: true, ok: true, changed: false, reason: 'newer' })
+
+  // Sends one waiting row with its own time. The row may leave the queue only when the account holds it, or a newer
+  // entry.
   async function replay(row) {
     const { bee, accountKey } = session
     const { idVault } = ctx.identity
@@ -68,7 +77,7 @@ export function createAccountWriter(
     const current = await version()
     if (session.bee !== bee || ctx.identity.idVault !== idVault)
       throw new Error('Account changed during the write')
-    if (current.at >= row.at) return { key: row.key, skipped: true, ok: true, reason: 'newer' }
+    if (!replacesEntry(row, current)) return notNewer(row.key)
     const res = await appendRow(row, current.rev + 1)
     await applied(bee)
     if ((await version()).at < row.at) throw new Error('Account did not take the write')
@@ -215,8 +224,8 @@ export function createAccountWriter(
     if (!waits) {
       row = stamped(asked, current.at)
       if (!row) return cleared
+      if (!replacesEntry(row, current)) return notNewer(key)
       if (clears) {
-        if (current.at >= row.at) return { key, skipped: true, ok: true, changed: false }
         row = await withSeen(row)
         ensureOpen()
       }

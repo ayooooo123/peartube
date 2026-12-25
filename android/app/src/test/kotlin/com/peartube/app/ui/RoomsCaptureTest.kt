@@ -272,6 +272,22 @@ class RoomsCaptureTest {
         capture("media-storage-folders")
     }
 
+    @Test fun olderFilesCountInTheSavedTotalAndHaveTheirOwnRow() {
+        newActivity()
+        val model = newModel()
+        model.settingsWorkspaceName.value = "Media"
+        val status = Status.from(JSONObject().put("blobBytes", 2_000_000_000L).put("olderFilesBytes", 1_200_000_000L))
+        model.status.value = status
+        activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("3.2 GB").assertExists()
+        rule.onNodeWithText("Older PearTube files, kept safe · 1.2 GB").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("From an earlier version. PearTube does not delete them.").assertIsDisplayed()
+        capture("media-older-files")
+        model.status.value = status.copy(olderFilesBytes = 0L)
+        rule.onNodeWithText("2.0 GB").assertExists()
+        rule.onNodeWithText("Older PearTube files", substring = true).assertDoesNotExist()
+    }
+
     @Test @Config(qualifiers = "w320dp-h800dp-xhdpi")
     fun longFolderNamesLeaveRoomForTheFullSize() {
         newActivity()

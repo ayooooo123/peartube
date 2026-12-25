@@ -24,6 +24,7 @@ import com.peartube.shared.BecauseYouWatchedLogic
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.CatalogShelfSpec
+import com.peartube.shared.clearCacheText
 import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
@@ -7098,7 +7099,8 @@ class AppModel(private val app: Application) {
                                 var extra = 0L
                                 val vaultLocked = vaultStatus.value.configured && vaultStatus.value.locked
                                 if (!vaultLocked) {
-                                    extra += reclaimLegacyStorageNow()
+                                    // An old store folder is not cache: its bytes never count as freed here.
+                                    reclaimLegacyStorageNow()
                                 }
                                 extra += runCatching { music.clearAudioCache() }.getOrDefault(0L)
                                 extra += runCatching { ExternalImageCache.clearDiskCache() }.getOrDefault(0L)
@@ -7113,11 +7115,7 @@ class AppModel(private val app: Application) {
                     },
                     followUp = { (cleared, reclaimed) ->
                         refresh()
-                        notice.value = when {
-                            reclaimed > 0L -> "Freed ${formatBytes(reclaimed)} on device"
-                            cleared > 0L -> "Cleared ${formatBytes(cleared)} from cache"
-                            else -> "Storage cache compacted"
-                        }
+                        notice.value = clearCacheText(cleared, reclaimed)
                     },
                 )
             } catch (e: Exception) {

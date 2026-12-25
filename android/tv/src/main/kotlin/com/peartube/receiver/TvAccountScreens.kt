@@ -45,6 +45,8 @@ import com.peartube.app.LoopbackApi
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.VaultStatus
 import com.peartube.shared.BuildProvenance
+import com.peartube.shared.OLDER_FILES_LABEL
+import com.peartube.shared.OLDER_FILES_NOTE
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.delay
@@ -314,6 +316,7 @@ fun TvAccountScreen(model: TvModel) {
                             TvFocusButton("Clear Cache", accent = TvWarn, onClick = model::clearCache)
                         }
                     }
+                    TvOlderFilesRow(status?.olderFilesBytes ?: 0L)
                     TvFocusButton("Apply Network & Storage Settings", primary = true, onClick = {
                         model.updateNetworkSettings(
                             lanDiscovery = lanDiscovery,
@@ -586,6 +589,15 @@ fun TvVaultUnlockOverlay(model: TvModel) {
                 else model.setupPassphraseVault(passphrase)
             },
         )
+    }
+}
+
+@Composable
+internal fun TvOlderFilesRow(bytes: Long) {
+    if (bytes <= 0L) return
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("$OLDER_FILES_LABEL · ${formatBytes(bytes)}", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Text(OLDER_FILES_NOTE, color = TvDim, fontSize = 15.sp)
     }
 }
 

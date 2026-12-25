@@ -80,6 +80,8 @@ import com.peartube.app.StorageDirUsage
 import com.peartube.app.appBuildProvenance
 import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
+import com.peartube.shared.OLDER_FILES_LABEL
+import com.peartube.shared.OLDER_FILES_NOTE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -900,7 +902,9 @@ fun SettingsScreen(model: AppModel) {
                                     val ownedBytes = (status?.blobBytes ?: 0L).coerceAtLeast(0L)
                                     // The engine reports the union of pinned and kept copies, excluding owned media.
                                     val heldBytes = (status?.pinnedBytes ?: 0L).coerceAtLeast(0L)
-                                    val savedBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
+                                    val olderBytes = (status?.olderFilesBytes ?: 0L).coerceAtLeast(0L)
+                                    val mediaBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
+                                    val savedBytes = mediaBytes + olderBytes.coerceAtMost(Long.MAX_VALUE - mediaBytes)
                                     val progress = if (cacheMaxGb > 0) {
                                         (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
                                     } else {
@@ -943,6 +947,18 @@ fun SettingsScreen(model: AppModel) {
                                         color = Dim,
                                         fontSize = 12.sp,
                                     )
+                                    if (olderBytes > 0L) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "$OLDER_FILES_LABEL · ${mediaSize(olderBytes)}",
+                                                color = Ink,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                style = TabularNumStyle,
+                                            )
+                                            Text(text = OLDER_FILES_NOTE, color = Dim, fontSize = 12.sp, lineHeight = 16.sp)
+                                        }
+                                    }
                                     if (pinnedItems.isNotEmpty()) {
                                         val shownPins = pinnedItems.sortedByDescending { it.at }.take(30)
                                         Column(

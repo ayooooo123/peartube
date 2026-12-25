@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::settings::Settings;
 use peartube::soundfont;
-use peartube::worker::worker;
+use peartube::worker::{OLDER_FILES_NOTE, older_files_text, worker};
 use serde_json::json;
 
 use crate::api::{MetaSourceInfo, run_blocking};
@@ -493,7 +493,17 @@ impl PearTube {
                                     "Currently unlimited: cached blocks are only freed when you do it by hand.".to_string()
                                 } else {
                                     format!("At most {} GB of cached blocks; the least recently watched are freed first.", form.cache_max_gb)
-                                })),
+                                }))
+                                .when_some(
+                                    self.status.as_ref().and_then(|s| older_files_text(s.older_files_bytes, format_bytes)),
+                                    |this, text| {
+                                        this.child(
+                                            v_flex()
+                                                .child(div().text_sm().child(text))
+                                                .child(div().text_xs().text_color(rgb(DIM)).child(OLDER_FILES_NOTE)),
+                                        )
+                                    },
+                                ),
                         ))
                         .child(
                             v_flex()

@@ -92,6 +92,7 @@ import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
+import com.peartube.shared.clearCacheText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -7737,8 +7738,8 @@ class TvModel(
 
     fun clearCache() {
         scope.launch {
-            runCatching { worker.clearCache() }.onSuccess { (cleared, _) ->
-                _notice.value = if (cleared > 0L) "Cache cleared" else "Cache is already empty"
+            runCatching { worker.clearCache() }.onSuccess { (cleared, reclaimed) ->
+                _notice.value = clearCacheText(cleared, reclaimed)
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not clear cache."

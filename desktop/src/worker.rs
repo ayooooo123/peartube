@@ -105,6 +105,9 @@ pub struct Status {
     pub blob_bytes: u64,
     #[serde(default)]
     pub cached_bytes: u64,
+    /// Store folders that an older version left on this device.
+    #[serde(default)]
+    pub older_files_bytes: u64,
     #[serde(default)]
     pub cache_max_bytes: u64,
     pub peers: u64,
@@ -133,6 +136,39 @@ pub struct Status {
     pub discovered_sources: Vec<DiscoveredSource>,
     #[serde(default)]
     pub reciprocity: Reciprocity,
+}
+
+pub const OLDER_FILES_NOTE: &str = "From an earlier version. PearTube does not delete them.";
+
+/// The storage row of the store folders that an older version left here. `None` when there are none.
+pub fn older_files_text(bytes: u64, format_bytes: fn(u64) -> String) -> Option<String> {
+    (bytes > 0).then(|| format!("Older PearTube files, kept safe · {}", format_bytes(bytes)))
+}
+
+/// What Clear Cache did: cached bytes dropped, and bytes the disk got back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CacheCleared {
+    pub cleared_bytes: u64,
+    pub reclaimed_bytes: u64,
+}
+
+impl CacheCleared {
+    pub fn text(self, format_bytes: fn(u64) -> String) -> String {
+        match self {
+            Self {
+                reclaimed_bytes: 1..,
+                ..
+            } => format!(
+                "Cleared the cache. Freed {}.",
+                format_bytes(self.reclaimed_bytes)
+            ),
+            Self {
+                cleared_bytes: 1.., ..
+            } => "Cleared the cache. No space was freed yet.".to_string(),
+            _ => "Nothing to clear. No space was freed.".to_string(),
+        }
+    }
 }
 
 /// Track metadata carried on music entries (`music: { title, artist }`).
@@ -1354,8 +1390,8 @@ impl Worker {
     pub async fn rotate_epoch(&self) -> Result<Value, String> {
         self.call("rotateEpoch", json!({})).await
     }
-    pub async fn clear_cache(&self, key: Option<&str>) -> Result<(), String> {
-        self.call("clearCache", json!({ "key": key })).await.map(drop)
+    pub async fn clear_cache(&self, key: Option<&str>) -> Result<CacheCleared, String> {
+        self.call_as("clearCache", json!({ "key": key })).await
     }
     pub async fn cast_status(&self) -> Result<CastStatus, String> {
         self.call_as("castStatus", json!({})).await
@@ -1756,6 +1792,21 @@ fn app_dir(in_home: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_files_have_a_row_only_when_there_are_some() {
+        let fmt = |n: u64| format!("{n} B");
+        assert_eq!(older_files_text(0, fmt), None);
+        assert_eq!(older_files_text(40, fmt).as_deref(), Some("Older PearTube files, kept safe · 40 B"));
+    }
+
+    #[test]
+    fn clear_cache_names_only_the_bytes_the_disk_got_back() {
+        let text = |reply: Value| serde_json::from_value::<CacheCleared>(reply).expect("a reply").text(|n| format!("{n} B"));
+        assert_eq!(text(json!({ "clearedBytes": 9, "reclaimedBytes": 7 })), "Cleared the cache. Freed 7 B.");
+        assert_eq!(text(json!({ "clearedBytes": 9, "reclaimedBytes": 0 })), "Cleared the cache. No space was freed yet.");
+        assert_eq!(text(json!({ "clearedBytes": 0, "reclaimedBytes": 0 })), "Nothing to clear. No space was freed.");
+    }
 
     #[test]
     fn each_receiver_start_names_its_own_folder() {

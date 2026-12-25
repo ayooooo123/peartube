@@ -3,10 +3,13 @@ package com.peartube.app
 import android.app.Application
 import android.os.Looper
 import com.peartube.app.player.NativePlayer
+import com.peartube.shared.EngineBridge
 import com.peartube.shared.SealedPersonalBlob
+import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.Continuation
 
 /**
  * Music that played before the vault locked is there after the unlock: same song, queue and position, paused, and
@@ -46,10 +50,19 @@ import javax.crypto.spec.SecretKeySpec
 @Config(
     sdk = [29],
     application = Application::class,
-    shadows = [ShadowNoEngineBridge::class, MusicResumeAfterUnlockTest.Player::class],
+    shadows = [MusicResumeAfterUnlockTest.Engine::class, MusicResumeAfterUnlockTest.Player::class],
     instrumentedPackages = ["com.peartube.shared", "com.peartube.app.player.NativePlayer"],
 )
 class MusicResumeAfterUnlockTest {
+    /** An engine that can only remove an entry: every other call fails at once. */
+    @Implements(value = EngineBridge::class, isInAndroidSdk = false)
+    class Engine {
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? =
+            if (method == "remove") true else throw WorkerException("not in this test: $method")
+    }
+
     /** Plays each opened URL. [cutAll] is what a vault lock does to a private stream: the read fails for good. */
     @Implements(value = NativePlayer::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")
@@ -304,7 +317,8 @@ class MusicResumeAfterUnlockTest {
         val model = playing()
         screenOff(model)
         // Song 3 is removed during the lock; song 1 goes after the unlock.
-        model.music.onEntryRemoved("track-3")
+        model.removeChannelEntry("track-3")
+        until("the engine removed song 3") { model.notice.value == "Removed from channel" }
         setLocked(model, false)
         show(model, list(1, 2))
         assertEquals("a removed song leaves the queue", listOf("track-1", "track-2"), playOrder(model))
@@ -334,7 +348,8 @@ class MusicResumeAfterUnlockTest {
         before.onBackground()
         settle()
         shutDown(before)
-        val saved = app.filesDir.walkTopDown().first { it.name == "music-state.sealed" }
+        val saved = app.filesDir.walkTopDown().firstOrNull { it.name == "music-state.sealed" }
+            ?: throw AssertionError("the queue of an app with a vault is sealed on disk")
         val text = SealedPersonalBlob.openString(saved.readBytes(), SealedPersonalBlob.keystoreKey())!!
         assertTrue(saved.delete())
         return File(saved.parentFile, "music-state.json").apply { writeText(text) } to text

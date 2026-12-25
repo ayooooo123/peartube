@@ -1910,6 +1910,8 @@ interface TvFirstRunAccountActionsHost {
     ): Pair<Status, String?>
     suspend fun migrateLocalLibrary()
     suspend fun accountPut(key: String, value: JSONObject)
+    /** The channels that the account holds. */
+    suspend fun accountChannels(): Set<String> = emptySet()
     suspend fun openChannelUri(uri: String)
     fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?)
     fun onSettingsUpdated(next: Settings)
@@ -2028,24 +2030,30 @@ class TvFirstRunAccountActions(
                     throw IllegalStateException("Vault is locked")
                 }
                 val ownChannel = host.currentStatus()?.channel.orEmpty()
-                val now = System.currentTimeMillis()
+                // The name here may be older than the one in the account.
+                val known = host.accountChannels()
                 for (src in preLinkSourcesSnapshot) {
                     val key = src.key.trim().lowercase(Locale.ROOT)
                     if (key.isEmpty() || key == ownChannel.lowercase(Locale.ROOT)) continue
-                    host.accountPut(
-                        "source:$key",
-                        JSONObject()
-                            .put("key", key)
-                            .put("kind", src.kind.ifBlank { "channel" })
-                            .put("alias", src.alias)
-                            .put("addedAt", now),
-                    )
+                    if (key !in known) {
+                        // 1 is "time unknown": it only fills a gap, and any real time in the account wins. Never show it.
+                        host.accountPut(
+                            "source:$key",
+                            JSONObject()
+                                .put("key", key)
+                                .put("kind", src.kind.ifBlank { "channel" })
+                                .put("alias", src.alias)
+                                .put("addedAt", 1L),
+                        )
+                    }
                     val querySuffix = if (src.alias.isNotBlank()) {
                         "?name=${URLEncoder.encode(src.alias, "UTF-8")}"
                     } else ""
                     runCatching { host.openChannelUri("peartube://channel/$key$querySuffix") }
                 }
                 for ((key, prog) in preLinkWatchSnapshot) {
+                    // Without a time the account would date it now, and it would replace a newer position.
+                    if (prog.updatedAt <= 0L) continue
                     host.accountPut("watch:$key", prog.accountJson().put("key", key))
                 }
                 if (preLinkStandaloneItemCount > 0 || preLinkWasStandalone) {

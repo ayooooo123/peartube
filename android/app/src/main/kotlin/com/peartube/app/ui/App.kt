@@ -996,13 +996,18 @@ fun App(model: AppModel, player: PlayerHost) {
         val migration = pendingMigration
         if (migration != null) {
             val activity = context.findFragmentActivity() ?: MainActivity.currentActivity()
-            LocalMigrationDialog(
-                migration = migration,
-                busy = pairBusy,
-                onImport = { model.resolveLocalMigration(importLocalItems = true, activity = activity) },
-                onReplace = { model.resolveLocalMigration(importLocalItems = false, activity = activity) },
-                onCancel = model::dismissLocalMigration,
-            )
+            val answer = { import: Boolean -> model.resolveLocalMigration(importLocalItems = import, activity = activity) }
+            if (migration.localEntryCount == 0) {
+                AddLocalItemsDialog(onYes = { answer(true) }, onNotNow = { answer(false) })
+            } else {
+                LocalMigrationDialog(
+                    migration = migration,
+                    busy = pairBusy,
+                    onImport = { answer(true) },
+                    onReplace = { answer(false) },
+                    onCancel = model::dismissLocalMigration,
+                )
+            }
         }
     }
 }

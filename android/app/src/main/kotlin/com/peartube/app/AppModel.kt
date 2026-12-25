@@ -1294,6 +1294,9 @@ class AppModel(private val app: Application) {
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */
     val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
+    private val linkAnswer = LinkAnswer(File(dataDir, "link-answer"))
+    /** True while history and follows from before the link stay on this phone only. */
+    val localItemsWaiting: StateFlow<Boolean> = linkAnswer.waiting
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -8742,17 +8745,19 @@ class AppModel(private val app: Application) {
 
     private fun persistVisitedShelves(updated: List<VisitedShelf>) {
         if (vaultStatus.value.configured) return
-        scope.launch(Dispatchers.IO) {
-            var stream: java.io.FileOutputStream? = null
-            try {
-                dataDir.mkdirs()
-                stream = visitedShelvesFile.startWrite()
-                val arr = JSONArray().apply { updated.forEach { put(it.toJson()) } }
-                stream.write(arr.toString().toByteArray(Charsets.UTF_8))
-                visitedShelvesFile.finishWrite(stream)
-            } catch (_: Exception) {
-                stream?.let(visitedShelvesFile::failWrite)
-            }
+        scope.launch(Dispatchers.IO) { writeVisitedShelves(updated) }
+    }
+
+    private fun writeVisitedShelves(updated: List<VisitedShelf>) {
+        var stream: java.io.FileOutputStream? = null
+        try {
+            dataDir.mkdirs()
+            stream = visitedShelvesFile.startWrite()
+            val arr = JSONArray().apply { updated.forEach { put(it.toJson()) } }
+            stream.write(arr.toString().toByteArray(Charsets.UTF_8))
+            visitedShelvesFile.finishWrite(stream)
+        } catch (_: Exception) {
+            stream?.let(visitedShelvesFile::failWrite)
         }
     }
 
@@ -8793,17 +8798,22 @@ class AppModel(private val app: Application) {
                         saved
                     }
                     if (cleanUser.isNotBlank()) {
+                        // Without a new password, keep the one that the account has for this name.
+                        val accountPassword = effectivePassword ?: runCatching {
+                            worker.accountRecords().optJSONObject(SOULSEEK_KEY)?.optJSONObject("value")
+                                ?.takeIf { it.optString("username") == cleanUser }?.optString("password")
+                        }.getOrNull()
                         pushAccountPut(
-                            "soulseek:config",
+                            SOULSEEK_KEY,
                             AccountSoulseekConfig(
                                 username = cleanUser,
-                                password = effectivePassword.orEmpty(),
+                                password = accountPassword.orEmpty(),
                                 server = "",
                                 sharePublicMusic = sharePublicMusic,
                             ).toJson(),
                         )
                     } else {
-                        pushAccountDelete("soulseek:config")
+                        pushAccountDelete(SOULSEEK_KEY)
                     }
                     refreshPlugins()
                 },
@@ -10292,7 +10302,8 @@ class AppModel(private val app: Application) {
                 val res = worker.pairJoin(
                     uriOrCode = trimmed,
                     deviceName = deviceName,
-                    applyNow = localOwn.isEmpty(),
+                    // applyLinkedAccount does it, after it saved the person's answer.
+                    applyNow = false,
                 )
                 if (!res.paired || !res.hasSecret) {
                     pairError.value = "Pairing did not complete."
@@ -10315,13 +10326,23 @@ class AppModel(private val app: Application) {
                     showLinkDeviceSheet.value = false
                     return@launch
                 }
+                if (hasLocalItems()) {
+                    pendingLocalMigration.value = PendingLocalMigration(
+                        masterSeed = seed,
+                        mnemonic = legacyPhrase,
+                        channelKey = res.channelKey,
+                        deviceName = deviceName,
+                    )
+                    showLinkDeviceSheet.value = false
+                    return@launch
+                }
                 applyLinkedAccount(
                     masterSeed = seed,
                     mnemonic = legacyPhrase,
                     channelKey = res.channelKey,
                     deviceName = deviceName,
                     importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
+                    migrateLocalPersonalState = false,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10357,6 +10378,11 @@ class AppModel(private val app: Application) {
             showLinkDeviceSheet.value = false
             return
         }
+        if (hasLocalItems()) {
+            pendingLocalMigration.value = PendingLocalMigration(mnemonic = cleaned, deviceName = deviceName)
+            showLinkDeviceSheet.value = false
+            return
+        }
         pairBusy.value = true
         pairError.value = null
         scope.launch {
@@ -10367,7 +10393,7 @@ class AppModel(private val app: Application) {
                     channelKey = "",
                     deviceName = deviceName,
                     importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
+                    migrateLocalPersonalState = false,
                     activity = activity,
                 )
             } catch (e: Exception) {
@@ -10406,6 +10432,34 @@ class AppModel(private val app: Application) {
         pendingLocalMigration.value = null
     }
 
+    /** The person said "Not now" at the link, and now wants the history and follows of this phone in the account. */
+    fun addLocalItemsToAccount() {
+        val vault = vaultStatus.value
+        if (vault.locked) return
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { linkAnswer.allow() } }.onFailure {
+                error.value = "Could not add the history and follows. Try again."
+                return@launch
+            }
+            if (vault.configured) {
+                migrateAndScrubPlaintextPersonalFiles()
+            } else {
+                migrateLocalStateToAccount(
+                    settings.value.sources,
+                    watchHistory.value,
+                    discoverCreators.value,
+                    visitedShelves.value,
+                    soulseekSettings.value,
+                )
+            }
+            notice.value = "Adding your history and follows to the account"
+        }
+    }
+
+    /** Whether there is something to ask about. What is not loaded yet counts as "not asked", so it stays here. */
+    private fun hasLocalItems(): Boolean = settings.value.sources.isNotEmpty() || watchHistory.value.isNotEmpty() ||
+        discoverCreators.value.isNotEmpty() || visitedShelves.value.isNotEmpty()
+
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = status.value?.channel.orEmpty()
         return entries.value.filter { entry ->
@@ -10422,6 +10476,8 @@ class AppModel(private val app: Application) {
         migrateLocalPersonalState: Boolean,
         activity: FragmentActivity?,
     ) {
+        val localQueue = music.state.value.queue
+        withContext(Dispatchers.IO) { linkAnswer.save(migrateLocalPersonalState, localQueue) }
         val localSourcesSnapshot = settings.value.sources
         val localWatchSnapshot = watchHistory.value
         val localCreatorsSnapshot = discoverCreators.value
@@ -10433,11 +10489,7 @@ class AppModel(private val app: Application) {
         }.getOrNull()
         var resolvedChannel = channelKey.ifBlank { initialClaim?.channel.orEmpty() }
         val baseSettings = settings.value
-        var updatedSources = if (migrateLocalPersonalState) {
-            baseSettings.sources.filterNot { it.key == resolvedChannel || it.key == importLocalChannelKey }
-        } else {
-            emptyList()
-        }
+        val updatedSources = baseSettings.sources.filterNot { it.key == resolvedChannel || it.key == importLocalChannelKey }
 
         // Never store `mnemonic` in Settings or settings.json — pass masterSeed/mnemonic transiently to worker only.
         var nextSettings = baseSettings.copy(
@@ -10467,7 +10519,9 @@ class AppModel(private val app: Application) {
                 runCatching { worker.claimDevice(mnemonic = mnemonic, alias = deviceName) }
             }
         }
-        saveSettingsToDisk(nextSettings)
+        // Whole, also with a vault: only the account before the link held them. The move below takes out what this one holds.
+        nextSettings.withoutMnemonic().save(dataDir)
+        if (localShelvesSnapshot.isNotEmpty()) withContext(Dispatchers.IO) { writeVisitedShelves(localShelvesSnapshot) }
         settings.value = nextSettings
         markOnboardingCompleted()
 
@@ -10504,17 +10558,21 @@ class AppModel(private val app: Application) {
         soulseek: SoulseekPeerSettings,
         networkPrefs: AccountNetworkPrefs? = null,
     ): Set<String> {
-        val now = System.currentTimeMillis()
         val items = LinkedHashMap<String, JSONObject>()
+        // Without a time the account would date an entry now, and it would replace a newer one that is still on its way.
+        val hold = HashSet<String>()
+        // After a link these may be another person's; only a save in Settings sends them.
+        if (linkAnswer.linked) hold += listOf(SOULSEEK_KEY, NETWORK_PREFS_KEY)
         for (src in sources) {
             if (src.key.isBlank()) continue
             items[sourceAccountKey(src.key)] = JSONObject()
                 .put("key", src.key.lowercase(Locale.ROOT))
                 .put("kind", src.kind.ifBlank { "channel" })
                 .put("alias", src.alias)
-                .put("addedAt", now)
+                .put("addedAt", UNKNOWN_TIME)
         }
         for ((key, prog) in watch) {
+            if (prog.updatedAt <= 0L) hold += "watch:$key"
             items["watch:$key"] = JSONObject()
                 .put("key", prog.entryKey)
                 .put("id", prog.id)
@@ -10526,6 +10584,7 @@ class AppModel(private val app: Application) {
             if (creator.id.isBlank() || creator.source.isBlank()) continue
             val accountKey = DiscoverAccountKeyLogic.canonicalKey(creator.source, creator.id, creator.channelId)
             if (accountKey.isBlank()) continue
+            if (creator.followedAt <= 0L) hold += accountKey
             items[accountKey] = DiscoverAccountKeyLogic.buildAccountPayload(
                 source = creator.source,
                 id = creator.id,
@@ -10534,11 +10593,11 @@ class AppModel(private val app: Application) {
                 handle = creator.handle,
                 channelId = creator.channelId,
                 followedAt = creator.followedAt,
-                nowMs = now,
             )
         }
         for (shelf in shelves) {
             if (shelf.peer.isBlank()) continue
+            if (shelf.visitedAt <= 0L) hold += shelfAccountKey(shelf.peer)
             items[shelfAccountKey(shelf.peer)] = JSONObject()
                 .put("peer", shelf.peer)
                 .put("label", shelf.peer)
@@ -10546,16 +10605,17 @@ class AppModel(private val app: Application) {
                 .put("visitedAt", shelf.visitedAt)
         }
         if (soulseek.username.isNotBlank()) {
-            items["soulseek:config"] = AccountSoulseekConfig(
-                username = soulseek.username,
-                password = "",
-                server = "",
-                sharePublicMusic = soulseek.sharePublicMusic,
-            ).toJson()
+            // No password or server: the phone does not know them, and empty ones would hide those of the account.
+            items[SOULSEEK_KEY] = JSONObject()
+                .put("username", soulseek.username)
+                .put("sharePublicMusic", soulseek.sharePublicMusic)
+                .put("updatedAt", UNKNOWN_TIME)
         }
-        if (networkPrefs != null) items[NETWORK_PREFS_KEY] = networkPrefs.toJson()
+        if (networkPrefs != null) items[NETWORK_PREFS_KEY] = networkPrefs.copy(updatedAt = UNKNOWN_TIME).toJson()
+        if (!linkAnswer.sendsLocalItems) hold += items.keys
         return moveToAccount(
             items,
+            hold,
             accountKey = { worker.accountSyncStatus().accountKey },
             records = worker::accountRecords,
             put = worker::accountPut,
@@ -10665,6 +10725,7 @@ class AppModel(private val app: Application) {
     private fun syncMusicStateToAccount(snapshot: MusicState) {
         if (applyingRemoteSync) return
         if (!snapshot.hasQueue && !snapshot.finished) return
+        if (linkAnswer.holds(snapshot.queue)) return
         val currentTrackKey = snapshot.currentTrack?.key.orEmpty()
         if (currentTrackKey.isBlank() && !snapshot.finished) return
         val now = System.currentTimeMillis()

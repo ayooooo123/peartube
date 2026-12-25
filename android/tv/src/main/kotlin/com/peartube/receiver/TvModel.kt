@@ -2355,6 +2355,8 @@ class TvModel(
                 override suspend fun accountPut(key: String, value: JSONObject) {
                     worker.accountPut(key, value)
                 }
+                override suspend fun accountChannels(): Set<String> =
+                    worker.accountState().sources.mapTo(HashSet()) { it.key.lowercase(Locale.ROOT) }
                 override suspend fun openChannelUri(uri: String) {
                     worker.openUri(uri)
                 }

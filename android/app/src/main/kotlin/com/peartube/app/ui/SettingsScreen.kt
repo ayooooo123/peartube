@@ -680,6 +680,14 @@ fun SettingsScreen(model: AppModel) {
                                         onClick = { model.openLinkDeviceSheet() },
                                         modifier = Modifier.fillMaxWidth(),
                                     )
+                                    val localItemsWaiting by model.localItemsWaiting.collectAsState()
+                                    if (localItemsWaiting) {
+                                        QuietActionButton(
+                                            text = "Add history and follows from before the link",
+                                            onClick = { model.addLocalItemsToAccount() },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
                                 }
 
                                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {

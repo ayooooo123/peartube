@@ -11,6 +11,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use peartube::recovery_words::{WordsCard, state_text};
 use peartube::settings::Settings;
 use peartube::soundfont;
 use peartube::worker::worker;
@@ -57,6 +58,8 @@ pub struct SettingsForm {
     relay_notice: Option<SharedString>,
     relay_error: Option<SharedString>,
     error: Option<SharedString>,
+    /// Closing Settings drops the form, and the words with it.
+    pub(crate) recovery_words: WordsCard,
 }
 
 fn meta_info_from_saved(raw: &str) -> MetaSourceInfo {
@@ -143,6 +146,7 @@ impl SettingsForm {
             relay_notice: None,
             relay_error: None,
             error: None,
+            recovery_words: WordsCard::default(),
         }
     }
 }
@@ -268,7 +272,7 @@ impl PearTube {
                             };
                             this.child(card_section(
                                 "Vault & Keychain Lock",
-                                "Encrypts your derived master account key in vault.enc with Touch ID / macOS Keychain, moves personal state into encrypted Account Sync, and clears keys from RAM on lock or quit. Recovery phrases are shown once at setup and never stored.",
+                                "Encrypts the account key that PearTube uses now. Touch ID or your Mac password unlocks it. Locking or quitting clears the key from memory.",
                                 v_flex()
                                     .gap_3()
                                     .when_some(self.vault_error.clone(), |t, err| t.child(inline_error(err)))
@@ -320,7 +324,8 @@ impl PearTube {
                                                         })),
                                                 )
                                             }),
-                                    ),
+                                    )
+                                    .children(self.render_recovery_words(&form.recovery_words, cx)),
                             ))
                         })
                         .when(!first_run, |this| {
@@ -660,6 +665,65 @@ impl PearTube {
         self.bank.error = soundfont::clear().err().map(Into::into);
         self.bank.selected = soundfont::path().is_some();
         cx.notify();
+    }
+
+    /// The recovery words part of the vault card. `None` until the identity is loaded.
+    fn render_recovery_words(&self, card: &WordsCard, cx: &mut Context<Self>) -> Option<Div> {
+        let backup = self.identity.as_ref().map(|identity| identity.words_backup);
+        let (text, can_show) = state_text(backup, self.vault.configured && self.vault.locked)?;
+        let words: Vec<SharedString> =
+            card.words().filter(|_| can_show).into_iter().flat_map(|words| words.iter()).map(|word| word.to_owned().into()).collect();
+        Some(
+            v_flex()
+                .gap_3()
+                .child(div().text_xs().text_color(rgb(DIM)).child(text))
+                .when_some(card.message(), |t, message| t.child(inline_error(message.into())))
+                .when(words.is_empty() && can_show, |t| {
+                    t.child(
+                        h_flex().child(
+                            Button::new("recovery-words-show")
+                                .small()
+                                .disabled(card.busy())
+                                .label("Show the 12 words")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_recovery_words(window, cx);
+                                })),
+                        ),
+                    )
+                })
+                .when(!words.is_empty(), |t| {
+                    t.children(words.chunks(3).enumerate().map(|(row, chunk)| {
+                        h_flex().gap_2().children(chunk.iter().enumerate().map(|(col, word)| {
+                            h_flex()
+                                .flex_1()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(rgb(CARD_ELEVATED))
+                                .child(div().text_xs().text_color(rgb(DIM)).child(format!("{}.", row * 3 + col + 1)))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(INK))
+                                        .child(word.clone()),
+                                )
+                        }))
+                    }))
+                    .child(
+                        h_flex().child(
+                            Button::new("recovery-words-hide")
+                                .small()
+                                .label("Hide")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.hide_recovery_words();
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                }),
+        )
     }
 
     pub fn load_soulseek_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -20,6 +20,8 @@ pub mod mini_drag;
 pub mod playback;
 pub mod playback_continuity;
 #[forbid(unsafe_code)]
+pub mod recovery_words;
+#[forbid(unsafe_code)]
 pub mod refresh_pace;
 pub mod search_rank;
 pub mod settings;

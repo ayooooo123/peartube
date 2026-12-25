@@ -7,15 +7,41 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The policy of every owner check. macOS asks for the login password when Touch ID is missing,
+// not enrolled or locked out.
+int pt_owner_policy(void) {
+    return LAPolicyDeviceOwnerAuthentication;
+}
+
+// What an LAError code means: 1 for a cancel, 2 when this Mac has no password set, else -1.
+// No Touch ID error maps to 2.
+int pt_owner_result(long la_error) {
+    switch (la_error) {
+        case LAErrorUserCancel:
+        case LAErrorSystemCancel:
+        case LAErrorAppCancel:
+            return 1;
+        case LAErrorPasscodeNotSet:
+            return 2;
+        default:
+            return -1;
+    }
+}
+
+static int pt_owner_error_result(NSError *error) {
+    return [error.domain isEqualToString:LAErrorDomain] ? pt_owner_result(error.code) : -1;
+}
+
 // Prompts the macOS owner with Touch ID, Apple Watch, or their macOS login password via
 // LocalAuthentication.framework. Works on ad-hoc signed app bundles without requiring a
 // provisioned keychain-access-groups entitlement.
-// Returns: 0 on success, 1 if user/system cancelled, -1 on error/unavailable.
+// Returns: 0 on success, 1 if user/system cancelled, 2 if this Mac has no password set,
+// -1 on any other error.
 int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t err_cap) {
     @autoreleasepool {
         LAContext *ctx = [[LAContext alloc] init];
         NSError *canErr = nil;
-        LAPolicy policy = LAPolicyDeviceOwnerAuthentication;
+        LAPolicy policy = pt_owner_policy();
         if (![ctx canEvaluatePolicy:policy error:&canErr]) {
             if (err_buf && err_cap > 0) {
                 const char *msg = canErr.localizedDescription.UTF8String;
@@ -23,7 +49,7 @@ int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t 
                 strncpy(err_buf, msg, err_cap - 1);
                 err_buf[err_cap - 1] = '\0';
             }
-            return -1;
+            return pt_owner_error_result(canErr);
         }
 
         NSString *reason = (reason_utf8 && reason_utf8[0] != '\0')
@@ -37,13 +63,10 @@ int pt_authenticate_device_owner(const char *reason_utf8, char *err_buf, size_t 
         __block int result = -1;
         __block NSString *errMsg = nil;
         [ctx evaluatePolicy:policy localizedReason:reason reply:^(BOOL success, NSError * _Nullable error) {
-            if (success) {
-                result = 0;
-            } else if (error && (error.code == LAErrorUserCancel || error.code == LAErrorSystemCancel || error.code == LAErrorAppCancel)) {
-                result = 1;
+            result = success ? 0 : pt_owner_error_result(error);
+            if (result == 1) {
                 errMsg = error.localizedDescription ?: @"Touch ID or macOS password unlock was cancelled.";
-            } else {
-                result = -1;
+            } else if (result != 0) {
                 errMsg = error.localizedDescription ?: @"Authentication failed.";
             }
             dispatch_semaphore_signal(sem);
@@ -348,6 +371,44 @@ void pt_configure_pip_window(int bound_to_app, int defer_for_fullscreen) {
 // Physically binds the PiP NSWindow to the main PearTube NSWindow as an AppKit child window.
 void pt_bind_pip_window_to_app(void) {
     pt_configure_pip_window(1, 0);
+}
+
+static __weak NSWindow *g_uncaptured_win = nil;
+static NSWindowSharingType g_uncaptured_prev = NSWindowSharingReadOnly;
+
+static void pt_return_to_capture(void) {
+    NSWindow *win = g_uncaptured_win;
+    if (win) win.sharingType = g_uncaptured_prev;
+    g_uncaptured_win = nil;
+}
+
+static int pt_hide_from_capture(NSWindow *win) {
+    if (!win) return 0;
+    if (g_uncaptured_win != win) {
+        pt_return_to_capture();
+        g_uncaptured_prev = win.sharingType;
+        g_uncaptured_win = win;
+    }
+    win.sharingType = NSWindowSharingNone;
+    return win.sharingType == NSWindowSharingNone;
+}
+
+// Takes the main window out of screen capture. Returns 0 when it is not the key window.
+int pt_hide_main_window_from_capture(void) {
+    if (![NSThread isMainThread]) return 0;
+    @autoreleasepool {
+        NSWindow *mainWin = nil;
+        pt_find_windows(&mainWin, NULL);
+        return mainWin.isKeyWindow ? pt_hide_from_capture(mainWin) : 0;
+    }
+}
+
+// Gives that window its earlier sharing type back.
+void pt_return_window_to_capture(void) {
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        pt_return_to_capture();
+    }
 }
 
 // Detaches any child PiP windows cleanly before closing or unbinding back to system floating PiP.

@@ -4595,7 +4595,7 @@ final class AppModel: ObservableObject {
             settings.mnemonic = ""
             vaultMigrationCompleted = false
             await migrateLocalStateToAccountStoreIfNeeded()
-            notice = "Vault encrypted and protected with \(VaultKeychain.biometryLabel)"
+            notice = "Vault is on. Unlock it with \(VaultKeychain.biometryLabel)."
             await refresh()
         } catch {
             vaultError = error.localizedDescription
@@ -4769,6 +4769,12 @@ final class AppModel: ObservableObject {
 
     func cancelNewChannelPhrase() {
         onboardingPhrase = nil
+    }
+
+    /// Not kept in the model: the caller is the only holder of the words.
+    func recoveryWords() async throws -> [String] {
+        guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+        return try await worker.recoveryWords().words
     }
 
     func confirmNewChannelPhraseAndStart() async {

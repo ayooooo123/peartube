@@ -27,6 +27,7 @@ use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
     MediaOpenRes, MediaReadReq, OkRes,
 };
+use crate::recovery_words::{RecoveryWords, WordsBackup};
 use crate::settings::{Settings, SourceSpec};
 
 // worklet/worker.js packed by build.rs with bare-pack.
@@ -219,6 +220,8 @@ pub struct IdentityInfo {
     #[serde(default)]
     pub mnemonic_set: bool,
     #[serde(default)]
+    pub words_backup: WordsBackup,
+    #[serde(default)]
     pub vault_configured: bool,
     #[serde(default)]
     pub vault_locked: bool,
@@ -230,6 +233,13 @@ pub struct IdentityInfo {
     pub epoch: u64,
     #[serde(default)]
     pub access_uri: String,
+}
+
+impl IdentityInfo {
+    /// Another account opens another store, so its channel or this device's own key in it differs.
+    pub fn same_account(&self, other: &Self) -> bool {
+        self.channel == other.channel && self.writer == other.writer
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -1271,6 +1281,10 @@ impl Worker {
     pub async fn identity(&self, reveal_mnemonic: bool) -> Result<IdentityInfo, String> {
         self.call_as("identity", json!({ "revealMnemonic": reveal_mnemonic })).await
     }
+    /// The 12 words of the open account. Ask the owner first. Never print the error: it can quote the reply.
+    pub async fn recovery_words(&self) -> Result<RecoveryWords, String> {
+        self.call_as("recoveryWords", json!({})).await
+    }
     pub async fn vault_status(&self) -> Result<VaultStatus, String> {
         self.call_as("vaultStatus", json!({})).await
     }
@@ -1828,6 +1842,18 @@ mod tests {
         assert!(wrong_shape.starts_with("Unexpected reply from the P2P worker:"), "{wrong_shape}");
         let missing_field = decode_reply::<Vec<Entry>>(r#"[{"key":"k"}]"#).unwrap_err();
         assert!(missing_field.starts_with("Unexpected reply from the P2P worker:"), "{missing_field}");
+    }
+
+    #[test]
+    fn identity_reads_the_words_backup_and_an_older_engine_leaves_it_unchecked() {
+        let read = |json: &str| decode_reply::<IdentityInfo>(json).expect("identity reply");
+        let open = read(r#"{"channel":"a","writer":"w","wordsBackup":"needed"}"#);
+        assert_eq!(open.words_backup, WordsBackup::Needed);
+        assert_eq!(read(r#"{"channel":"a","writer":"w"}"#).words_backup, WordsBackup::NotChecked);
+
+        assert!(open.same_account(&read(r#"{"channel":"a","writer":"w","wordsBackup":"confirmed"}"#)));
+        assert!(!open.same_account(&read(r#"{"channel":"b","writer":"w"}"#)));
+        assert!(!open.same_account(&read(r#"{"channel":"a","writer":"x"}"#)));
     }
 
     #[test]

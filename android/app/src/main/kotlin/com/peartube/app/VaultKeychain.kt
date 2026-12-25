@@ -1,6 +1,8 @@
 package com.peartube.app
 
+import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +11,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.system.Os
 import android.system.OsConstants
+import android.view.View
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.biometric.clearOrphanedBiometricSession
@@ -26,6 +29,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /** Hosts vault prompts on [activity]. VaultKeychain owns every prompt on it and starts one only after the last settled. */
 internal class ActivityVaultPromptHost(
@@ -273,6 +278,78 @@ class VaultKeychain(private val context: Context) {
         observer = obs
         activity.lifecycle.addObserver(obs)
         attempt.start()
+    }
+
+    /**
+     * Asks for biometrics or the device lock, each time, before the recovery words are shown; no key is behind this
+     * prompt. [view] is in the window that asks, which can be a sheet over [activity]. Android 10 asks for the device
+     * lock only, in a system screen that [askDeviceLock] opens; it returns true only when that screen confirmed.
+     * Returns null only once confirmed. A device without a lock is refused. A blank message means the person cancelled.
+     */
+    internal suspend fun confirmOwner(
+        activity: FragmentActivity,
+        view: View,
+        askDeviceLock: suspend (Intent) -> Boolean,
+    ): VaultPromptFailure? {
+        val noLock = VaultPromptFailure("Set a screen lock on this device to see your 12 words.", retryOnResume = false)
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        if (!keyguard.isDeviceSecure) return noLock
+        val title = "Show Recovery Words"
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            val screen = keyguard.createConfirmDeviceCredentialIntent(title, "Confirm with your device lock to see your 12 words.")
+                ?: return noLock
+            return if (askDeviceLock(screen)) null else VaultPromptFailure("", retryOnResume = false)
+        }
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle("Confirm with biometrics or device lock to see your 12 words.")
+            .setAllowedAuthenticators(allowedAuthenticators())
+            .build()
+        return suspendCancellableCoroutine { cont ->
+            lateinit var prompt: BiometricPrompt
+            lateinit var observer: DefaultLifecycleObserver
+            fun settle(failure: VaultPromptFailure?) {
+                activity.lifecycle.removeObserver(observer)
+                if (cont.isActive) cont.resume(failure)
+            }
+            val host = ActivityVaultPromptHost(
+                activity = activity,
+                handler = Handler(Looper.getMainLooper()),
+                authenticate = { prompt.authenticate(promptInfo) },
+                cancelPrompt = { prompt.cancelAuthentication() },
+            )
+            val attempt = VaultPromptAttempt(
+                // The sheet that asks has the focus, not the activity window under it.
+                host = object : VaultPromptHost by host {
+                    override fun isPromptHidden(): Boolean =
+                        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && view.hasWindowFocus()
+                },
+                finish = {},
+                onSuccess = { settle(null) },
+                onFailure = { settle(it) },
+            )
+            observer = object : DefaultLifecycleObserver {
+                override fun onStop(owner: LifecycleOwner) = attempt.stopped()
+            }
+            prompt = BiometricPrompt(
+                activity,
+                ContextCompat.getMainExecutor(activity),
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = attempt.succeeded()
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        val cancelled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                        val message = if (cancelled) "" else errString.toString().ifBlank { "Could not confirm it is you. Try again." }
+                        attempt.failed(VaultPromptFailure(message, retryOnResume = false))
+                    }
+                },
+            )
+            activity.lifecycle.addObserver(observer)
+            cont.invokeOnCancellation { attempt.stopped() }
+            attempt.start()
+        }
     }
 
     fun clearStoredKey() {

@@ -22,8 +22,9 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use peartube::keychain;
+use peartube::keychain::{self, OwnerCheck};
 use peartube::media_source::{DownloadSource, download_source};
+use peartube::recovery_words::window_can_return;
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
@@ -336,6 +337,8 @@ pub struct PearTube {
     pub vault: VaultStatus,
     vault_epoch: u64,
     pub vault_busy: bool,
+    /// The window is out of screen capture because it showed the recovery words.
+    window_uncaptured: bool,
     pub vault_error: Option<SharedString>,
     pub account_sync: AccountSyncStatus,
     pub pair_status: PairStatus,
@@ -927,6 +930,10 @@ impl PearTube {
                 this.idle_trim_task = None;
                 this.prefetch_visible_room_art(cx);
             } else {
+                if let Screen::Settings(form) = &mut this.screen {
+                    form.recovery_words.window_inactive();
+                    cx.notify();
+                }
                 this.schedule_idle_memory_trim(cx);
             }
         });
@@ -953,6 +960,7 @@ impl PearTube {
             },
             vault_epoch: 0,
             vault_busy: false,
+            window_uncaptured: false,
             vault_error: None,
             account_sync: AccountSyncStatus::default(),
             pair_status: PairStatus::default(),
@@ -5990,6 +5998,7 @@ impl PearTube {
     }
 
     fn clear_personal_memory_on_lock(&mut self) {
+        self.hide_recovery_words();
         self.watch_history.clear();
         self.visited_shelves.clear();
         self.synced_album_art.clear();
@@ -6172,7 +6181,7 @@ impl PearTube {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
                         this.purge_plaintext_personal_files();
-                        this.show_notice("Vault encrypted with Touch ID / macOS Keychain — plaintext caches cleared.".into(), cx);
+                        this.show_notice("Vault is on. Unlock it with Touch ID or your Mac password.".into(), cx);
                     }
                     Err(err) => {
                         this.vault_error = Some(err.into());
@@ -6302,6 +6311,69 @@ impl PearTube {
             }
         })
         .detach();
+    }
+
+    /// Shows the 12 words in Settings, after Touch ID or the macOS password.
+    pub fn show_recovery_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Screen::Settings(form) = &mut self.screen else { return };
+        let Some(request) = form.recovery_words.start() else { return };
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let check = run_blocking(|| keychain::check_device_owner(c"Show your 12 recovery words"))
+                .await
+                .unwrap_or(OwnerCheck::Failed);
+            // macOS gives the focus back a moment after the prompt closes: wait up to two seconds.
+            for _ in 0..20 {
+                if this.update_in(cx, |_, window, _| window.is_window_active()).unwrap_or(true) {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            let fetch = this.update_in(cx, |this, window, cx| {
+                let Screen::Settings(form) = &mut this.screen else { return false };
+                cx.notify();
+                form.recovery_words.checked(request, check, window.is_window_active())
+            });
+            if !fetch.unwrap_or(false) {
+                return;
+            }
+            let words = match worker() {
+                Ok(w) => w.recovery_words().await.ok(),
+                Err(_) => None,
+            };
+            let failed = words.is_none();
+            let _ = this.update(cx, |this, cx| {
+                if let Screen::Settings(form) = &mut this.screen {
+                    let mut hidden = false;
+                    form.recovery_words.answer(request, words, || {
+                        hidden = keychain::hide_main_window_from_capture();
+                        hidden
+                    });
+                    this.window_uncaptured |= hidden;
+                    cx.notify();
+                }
+            });
+            if failed {
+                // The state on the card can be old: the vault locked, or the words are gone.
+                refresh(&this, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn hide_recovery_words(&mut self) {
+        if let Screen::Settings(form) = &mut self.screen {
+            form.recovery_words.hide();
+        }
+    }
+
+    fn window_can_return_to_capture(&self) -> bool {
+        let card = match &self.screen {
+            Screen::Settings(form) => Some(&form.recovery_words),
+            _ => None,
+        };
+        window_can_return(self.window_uncaptured, card)
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10153,11 +10225,17 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let mut count_changed = false;
     let _ = this.update(cx, |this, cx| {
         if let Ok(ident) = result.2 {
+            if this.identity.as_ref().is_some_and(|open| !open.same_account(&ident)) {
+                this.hide_recovery_words();
+            }
             this.identity = Some(ident);
         }
         if let Ok(vs) = result.3
             && this.vault_epoch == vault_epoch_before
         {
+            if vs.configured && vs.locked {
+                this.hide_recovery_words();
+            }
             this.vault = vs;
         }
         if let Ok(acc) = result.4 {
@@ -10514,6 +10592,15 @@ pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 
 impl Render for PearTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_can_return_to_capture() {
+            // The frame drawn now is the first one without the words, so wait for the next.
+            cx.on_next_frame(window, |this, _, _| {
+                if this.window_can_return_to_capture() {
+                    keychain::return_window_to_capture();
+                    this.window_uncaptured = false;
+                }
+            });
+        }
         if self.vault.configured && self.vault.locked {
             self.close_floating_pip(cx);
             self.close_minimized_video(window, cx);

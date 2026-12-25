@@ -260,6 +260,10 @@ class Worker(context: Context) {
             call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
         )
 
+    /** The saved words of the open account, for the one section that shows them. Never log or keep the reply. */
+    suspend fun recoveryWords(): RecoveryPhraseDraft =
+        RecoveryPhraseDraft.from(call("recoveryWords") as? JSONObject)
+
     suspend fun claimDevice(
         masterSeed: String = "",
         mnemonic: String = "",

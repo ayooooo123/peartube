@@ -404,7 +404,7 @@ impl PearTube {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("This phrase is shown once now and never stored by PearTube. Only its derived key is saved in your encrypted macOS Keychain vault. If you lose all your devices, these 12 words are the only way to recover your channel."),
+                            .child("This phrase is shown once now, and PearTube does not store it. If you lose all your devices, these 12 words are the only way to recover your channel."),
                     ),
             )
             .when_some(self.pair_error.clone(), |t, err| {

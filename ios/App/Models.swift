@@ -374,6 +374,9 @@ struct VaultStatus: Equatable {
         slots = j.objects("slots").map(VaultSlotInfo.init)
         pendingCount = Int(j.number("pendingCount"))
     }
+
+    /// Whether a failed vault setup may take back its device key. `status` is what the engine says after the failure.
+    static func mayDropNewKey(_ status: [String: Any]?) -> Bool { true }
 }
 
 struct AccountSyncStatus: Equatable {

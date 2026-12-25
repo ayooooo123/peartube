@@ -1879,6 +1879,13 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// The local half of an unlock. Not private: the tests have no biometric key to unlock with.
+    func openLocalSeals(vmkHex: String) {
+        furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+        loadSealedFurthest()
+        sealPlaintextFurthestIfNeeded()
+    }
+
     /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
     private func loadSealedFurthest() {
         guard let storage, let key = furthestSealKey,
@@ -4594,7 +4601,8 @@ final class AppModel: ObservableObject {
                 furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
                 sealPlaintextFurthestIfNeeded()
             } catch {
-                VaultKeychain.deleteKey()
+                let after = try? await worker.vaultStatus()
+                if VaultStatus.mayDropNewKey(after) { VaultKeychain.deleteKey() }
                 throw error
             }
             settings.mnemonic = ""
@@ -4628,9 +4636,7 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
-            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
-            loadSealedFurthest()
-            sealPlaintextFurthestIfNeeded()
+            openLocalSeals(vmkHex: vmkHex)
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()

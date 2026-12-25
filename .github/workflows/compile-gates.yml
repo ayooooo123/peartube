@@ -98,12 +98,20 @@ jobs:
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
-      # The step above does not build the test targets. This one adds only them; it does not run the tests.
+      # The step above does not build the test targets. This one adds only them.
       - name: Build the iOS test targets
         run: >-
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
           -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
           ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build-for-testing
+      # Only the tests that guard the user's saved data run here; the full suite takes too long for a gate.
+      - name: Run the saved-data tests on a simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][-1].udid')
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device" -derivedDataPath ios/build/derived \
+            -parallel-testing-enabled NO -only-testing:PearTubeTests/LocalStateSafetyTests \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO test-without-building
 
   ios:
     needs: [changes, ios-build]

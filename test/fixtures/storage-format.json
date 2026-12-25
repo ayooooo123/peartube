@@ -15,7 +15,8 @@
           "formerFounded": [],
           "accessKeys": {}
         },
-        "format": 1
+        "format": 1,
+        "recoveryWords": "minted"
       }
     },
     {
@@ -33,6 +34,67 @@
           "accessKeys": {
             "f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6:2": "0707070707070707070707070707070707070707070707070707070707070707"
           }
+        },
+        "format": 1,
+        "recoveryWords": "legal winner thank year wave sausage worth useful legal winner thank yellow"
+      }
+    },
+    {
+      "name": "main folder: 12 words sealed by the JS engine, backup not confirmed",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9\",\n    \"sealedWords\": \"2a0558e84ce49b66b42f23ad42d0fd800a2572cdcc549ddc434507724f508b229d1ad37778a411398690280463ed7476619dde9de86bc4158b9ca6ef5dd70171ee959b1adf03c07d49d4496905c8d3cecfd99c02d3d4cf05dd938ca68d5b92ff386acdf76617896b1210dbbbc8becfecf8486b7a28e2ab5a0c10a4\"\n  }\n}"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
+        "identity": {
+          "masterSeed": "bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91",
+          "founded": "",
+          "formerFounded": [],
+          "accessKeys": {}
+        },
+        "recoveryWords": "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        "format": 1
+      }
+    },
+    {
+      "name": "main folder: backup of the 12 words confirmed",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"channelKey\": \"45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9\",\n    \"sealedWords\": \"\"\n  }\n}"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
+        "identity": {
+          "masterSeed": "bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91",
+          "founded": "",
+          "formerFounded": [],
+          "accessKeys": {}
+        },
+        "recovery": {
+          "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
+          "sealedWords": ""
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "main folder: a backup record in a shape this engine cannot read",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"recovery\": {\n    \"v\": 9,\n    \"addedBy\": \"a newer engine\"\n  }\n}"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "45483c3b8c4c91aa85c2c70cbc9a7c1fa5b742a776b2d215e2238605ab0ee8e9",
+        "identity": {
+          "masterSeed": "bf034d459f448c7a4919f070c0b9730ad8ae7b273c99bc82890e71d4ae27ea91",
+          "founded": "",
+          "formerFounded": [],
+          "accessKeys": {}
+        },
+        "recovery": {
+          "v": 9,
+          "addedBy": "a newer engine"
         },
         "format": 1
       }

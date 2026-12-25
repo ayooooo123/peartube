@@ -198,6 +198,40 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     }
   }
 
+  // A damaged list may never authorise a cleanup. Five shapes, each leaving the copies listed somewhere on disk,
+  // on both paths: the saved copies survive all of them.
+  const damaged = {
+    'a missing primary': (storage) => rmSync(join(storage, LIST), { force: true }),
+    'both copies missing': (storage) => {
+      rmSync(join(storage, LIST), { force: true })
+      rmSync(join(storage, `${LIST}.bak`), { force: true })
+    },
+    'a stale backup': (storage) => {
+      rmSync(join(storage, LIST), { force: true })
+      writeFileSync(join(storage, `${LIST}.bak`), JSON.stringify([]))
+    },
+    'a valid empty list beside a backup that names copies': (storage) =>
+      writeFileSync(join(storage, LIST), JSON.stringify([])),
+    'a wrong-type entry while the copies are listed': (storage) =>
+      writeFileSync(join(storage, LIST), JSON.stringify({ 0: copied.blobs }))
+  }
+  for (const [name, damage] of Object.entries(damaged)) {
+    for (const [what, run] of Object.entries(clean)) {
+      await t.test(`${what} with ${name} keeps every saved copy`, async () => {
+        const storage = folder()
+        cpSync(original, storage, { recursive: true })
+        damage(storage)
+        phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+        await run(phone)
+        for (const op of [copied, unfinished, published]) {
+          assert.equal(await heldBlocks(phone, op.blobs), 3, `${name}: a saved copy survived ${what}`)
+        }
+        await phone.close()
+        phone = null
+      })
+    }
+  }
+
   await t.test('the first cleanup pass makes a missing list, also under the limit', async () => {
     const storage = folder()
     cpSync(original, storage, { recursive: true })

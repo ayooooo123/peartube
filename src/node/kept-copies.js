@@ -103,6 +103,9 @@ export function createKeptCopies(storage, { write = writeJsonState } = {}) {
   let lost = !load(file)
   // The backup may be one change behind, so it is evidence and not the list.
   if (lost) load(backup)
+  // A list that reads as empty while a backup still names copies is not evidence that nothing is kept: the empty
+  // file may be a write that was cut short. The copies the backup names are kept, and the list is put together again.
+  if (!lost && kept.size === 0 && load(backup) && kept.size > 0) lost = true
 
   const save = (path, list) => write(path, [...list], { mode: 0o600, spaces: 0 })
 

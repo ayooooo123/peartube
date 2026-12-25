@@ -341,6 +341,12 @@ impl TvLink {
         }
     }
 
+    /// The same, with the other account that is on this Mac (`other_account_note`) if this one cannot be read.
+    pub fn notice_with(self, other_account: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+        let (headline, detail) = self.notice()?;
+        Some((headline, other_account.filter(|_| self == TvLink::Unreadable).unwrap_or(detail)))
+    }
+
     /// Linking writes an account, so it is off while an unreadable one may be there.
     pub fn can_link(self) -> bool {
         self != TvLink::Unreadable
@@ -1003,7 +1009,12 @@ mod tests {
         for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
             let (headline, detail) = link.notice().expect("a notice");
             assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+            let shown = link.notice_with(Some("both folders"));
+            let expected = if link == TvLink::Unreadable { "both folders" } else { detail };
+            assert_eq!(shown, Some((headline, expected)), "{link:?}");
+            assert_eq!(link.notice_with(None), link.notice(), "{link:?}");
         }
+        assert_eq!(TvLink::Linked.notice_with(Some("both folders")), None);
     }
 
     #[test]

@@ -67,6 +67,10 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
+import com.peartube.app.CATALOG_SEARCH_LIMIT_MS
+import com.peartube.app.CATALOG_SEARCH_READ_TIMEOUT_MS
+import com.peartube.app.CatalogSearchRequests
+import com.peartube.app.searchCatalogProgressively
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
 import com.peartube.app.findIn
@@ -421,6 +425,10 @@ data class TvCatalogSearchState(
     val externalBusy: Boolean = false,
     val homeRelayConfigured: Boolean = false,
     val error: String? = null,
+    /** Why the movies and shows catalog found nothing for [query]; shown beside library matches too. */
+    val catalogError: String? = null,
+    /** The catalog's own note for [query], such as clearnet metadata being off. */
+    val note: String? = null,
 )
 
 data class TvTitleDetailState(
@@ -2594,6 +2602,13 @@ class TvModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private val _catalogSearch = MutableStateFlow(TvCatalogSearchState())
     val catalogSearch: StateFlow<TvCatalogSearchState> = _catalogSearch.asStateFlow()
 
@@ -4393,6 +4408,7 @@ class TvModel(
         val q = rawQuery.trim()
         searchJob?.cancel()
         if (q.length < 2) {
+            catalogSearchRequests.clear()
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
@@ -4463,12 +4479,37 @@ class TvModel(
             _searchExternalVideos.value = emptyList()
             _searchExternalCreators.value = emptyList()
         }
-        _catalogSearch.value = _catalogSearch.value.copy(query = q, busy = true, externalBusy = includeExternal, error = null)
+        val sameQuery = prevQuery.equals(q, ignoreCase = true)
+        _catalogSearch.value = _catalogSearch.value.copy(
+            query = q,
+            busy = true,
+            // Another query's titles never stand in for this one's while it searches.
+            movies = if (sameQuery) _catalogSearch.value.movies else emptyList(),
+            series = if (sameQuery) _catalogSearch.value.series else emptyList(),
+            externalBusy = includeExternal,
+            error = null,
+            catalogError = null,
+            note = null,
+        )
         _globalSearch.value = GlobalSearch(query = q, busy = true)
         try {
             coroutineScope {
-                val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                launch {
+                    searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                        val shown = _catalogSearch.value
+                        _catalogSearch.value = shown.copy(
+                            query = q,
+                            busy = outcome.searching,
+                            movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                            series = if (outcome.seriesPending) shown.series else outcome.series,
+                            homeRelayConfigured = shown.homeRelayConfigured ||
+                                _externalConfig.value?.capabilities?.homeRelayConfigured == true,
+                            catalogError = outcome.error.takeUnless { outcome.searching },
+                            note = outcome.note,
+                        )
+                    }
+                }
                 val globalDef = async { runCatching { worker.searchGlobal(q) } }
                 val extDef = if (includeExternal) {
                     async { loopbackApi.searchExternalStreams(query = q) }
@@ -4482,26 +4523,6 @@ class TvModel(
                         )
                     }
                 } else null
-
-                val moviesRes = moviesDef.await()
-                val seriesRes = seriesDef.await()
-                val movies = moviesRes.getOrNull()?.items.orEmpty()
-                val series = seriesRes.getOrNull()?.items.orEmpty()
-                // Surface fast Cinemeta catalog results (~100 ms) immediately while slower
-                // external video/indexer/P2P fan-outs complete in parallel.
-                _catalogSearch.value = _catalogSearch.value.copy(
-                    query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
-                    externalBusy = includeExternal,
-                    homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-                    error = if (movies.isEmpty() && series.isEmpty() && !includeExternal) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
-                    } else {
-                        null
-                    },
-                )
 
                 val extVideosJob = launch {
                     val extVideosRes = extVideosDef?.await() ?: return@launch
@@ -4526,34 +4547,28 @@ class TvModel(
                 globalJob.join()
 
                 val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
-                val hasAnyHits = movies.isNotEmpty() ||
-                    series.isNotEmpty() ||
-                    extCandidates.isNotEmpty() ||
-                    _searchExternalVideos.value.isNotEmpty() ||
-                    _searchExternalCreators.value.isNotEmpty()
-                val firstErr = if (hasAnyHits) {
-                    extRes?.exceptionOrNull()?.message
-                } else {
-                    moviesRes.exceptionOrNull()?.message
-                        ?: seriesRes.exceptionOrNull()?.message
-                        ?: extRes?.exceptionOrNull()?.message
-                }
 
-                _catalogSearch.value = TvCatalogSearchState(
+                // The catalog's failure stays in catalogError, shown with the movie and show results; the banner
+                // carries the streams search failure only. The catalog half owns `busy` and may still be listening
+                // past its limit: the streams results do not wait for it.
+                _catalogSearch.value = _catalogSearch.value.copy(
                     query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
                     externalCandidates = extCandidates,
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured
                         ?: (_externalConfig.value?.capabilities?.homeRelayConfigured == true),
-                    error = firstErr,
+                    error = extRes?.exceptionOrNull()?.message,
                 )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            _catalogSearch.value = _catalogSearch.value.copy(busy = false, externalBusy = false, error = e.message)
+            val state = _catalogSearch.value
+            _catalogSearch.value = state.copy(
+                busy = false,
+                externalBusy = false,
+                error = e.message,
+                catalogError = if (state.movies.isEmpty() && state.series.isEmpty()) e.message else state.catalogError,
+            )
             _globalSearch.value = _globalSearch.value.copy(busy = false, error = e.message)
         }
     }

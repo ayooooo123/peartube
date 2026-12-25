@@ -1,7 +1,14 @@
 package com.peartube.app
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -946,6 +953,147 @@ data class CatalogBrowseResult(
     }
 }
 
+/** What one catalog search found, movies and series asked together: the titles, or why there are none. */
+data class CatalogSearchOutcome(
+    val movies: List<CatalogBrowseItem>,
+    val series: List<CatalogBrowseItem>,
+    val error: String?,
+    val note: String?,
+    /** A half still waiting for its answer; its list is empty only because nothing came yet. */
+    val moviesPending: Boolean = false,
+    val seriesPending: Boolean = false,
+    /** A half still waiting inside its limit: the search shows as running. */
+    val searching: Boolean = false,
+)
+
+/**
+ * How long a catalog search half may take before the screen says it got no answer, with a Retry. The search keeps
+ * listening after it: a later answer still shows.
+ */
+const val CATALOG_SEARCH_LIMIT_MS = 15_000L
+
+/**
+ * Over HTTP, how long a catalog search socket may stay silent before the read gives up. A backstop for a dead
+ * connection, far past the on-screen limit so a slow answer is never cut off. In-process HRPC has no such read limit.
+ */
+const val CATALOG_SEARCH_READ_TIMEOUT_MS = 120_000
+
+/**
+ * The movie and series requests of the latest catalog search, kept in [scope] so they outlive the search that
+ * started them. Asking again for the same query, as Retry does, reuses a request still running or one that
+ * answered; only a failed or provisional answer is asked again. A new query cancels the old query's requests.
+ */
+class CatalogSearchRequests(
+    private val scope: CoroutineScope,
+    private val fetch: suspend (type: String, query: String) -> Result<CatalogBrowseResult>,
+) {
+    private class Half(val answer: Deferred<Result<CatalogBrowseResult>>) {
+        @Volatile var reusable = true
+    }
+
+    private var query = ""
+    private val halves = HashMap<String, Half>()
+
+    @Synchronized
+    fun answer(query: String, type: String): Deferred<Result<CatalogBrowseResult>> {
+        if (query != this.query) clear(query)
+        halves[type]?.takeIf { it.reusable && !it.answer.isCancelled }?.let { return it.answer }
+        lateinit var half: Half
+        val answer = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            fetch(type, query).also { result ->
+                if (result.getOrNull()?.provisional != false) half.reusable = false
+            }
+        }
+        half = Half(answer)
+        halves[type] = half
+        answer.start()
+        return answer
+    }
+
+    @Synchronized
+    fun clear(query: String = "") {
+        halves.values.forEach { it.answer.cancel() }
+        halves.clear()
+        this.query = query
+    }
+}
+
+/** The catalog search failure shown when a half got no answer within its limit. */
+const val CATALOG_SEARCH_NO_ANSWER = "Movies and shows search got no answer. Check the connection and retry."
+
+/**
+ * Listens for the movie and series answers to [query] from [requests] and calls [publish] after each change, so
+ * the half that answers first shows without waiting for the other; `done` is true once both answered. A half
+ * still silent after [limitMs] publishes [CATALOG_SEARCH_NO_ANSWER] while the search keeps listening: its
+ * answer, when it comes, replaces the message. Leaving this function never cancels the requests.
+ */
+suspend fun searchCatalogProgressively(
+    requests: CatalogSearchRequests,
+    query: String,
+    limitMs: Long = CATALOG_SEARCH_LIMIT_MS,
+    publish: (outcome: CatalogSearchOutcome, done: Boolean) -> Unit,
+) = coroutineScope {
+    // (isSeries, answer); a null answer means the half passed its limit and is still being waited for.
+    val events = Channel<Pair<Boolean, Result<CatalogBrowseResult>?>>(4)
+    for (isSeries in listOf(false, true)) {
+        val answer = requests.answer(query, if (isSeries) "series" else "movie")
+        launch {
+            val early = withTimeoutOrNull(limitMs) { answer.await() }
+            if (early == null) {
+                events.send(isSeries to null)
+                events.send(isSeries to answer.await())
+            } else {
+                events.send(isSeries to early)
+            }
+        }
+    }
+    var movies: Result<CatalogBrowseResult>? = null
+    var series: Result<CatalogBrowseResult>? = null
+    var moviesLate = false
+    var seriesLate = false
+    while (movies == null || series == null) {
+        val (isSeries, answer) = events.receive()
+        when {
+            answer == null && isSeries -> seriesLate = true
+            answer == null -> moviesLate = true
+            isSeries -> series = answer
+            else -> movies = answer
+        }
+        publish(catalogSearchOutcome(movies, series, moviesLate, seriesLate), movies != null && series != null)
+    }
+}
+
+/**
+ * Reads the movie and series answers of one catalog search, either still pending (null); an error or note counts
+ * only when no answer so far found anything.
+ */
+fun catalogSearchOutcome(
+    movies: Result<CatalogBrowseResult>?,
+    series: Result<CatalogBrowseResult>?,
+    moviesLate: Boolean = false,
+    seriesLate: Boolean = false,
+): CatalogSearchOutcome {
+    val movieResult = movies?.getOrNull()
+    val seriesResult = series?.getOrNull()
+    val movieItems = movieResult?.items.orEmpty()
+    val seriesItems = seriesResult?.items.orEmpty()
+    val empty = movieItems.isEmpty() && seriesItems.isEmpty()
+    return CatalogSearchOutcome(
+        movies = movieItems,
+        series = seriesItems,
+        error = if (!empty) null else movies?.exceptionOrNull()?.message
+            ?: series?.exceptionOrNull()?.message
+            ?: movieResult?.error?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.error?.takeIf { it.isNotBlank() }
+            ?: CATALOG_SEARCH_NO_ANSWER.takeIf { (movies == null && moviesLate) || (series == null && seriesLate) },
+        note = if (!empty) null else movieResult?.note?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.note?.takeIf { it.isNotBlank() },
+        moviesPending = movies == null,
+        seriesPending = series == null,
+        searching = (movies == null && !moviesLate) || (series == null && !seriesLate),
+    )
+}
+
 data class CatalogEpisode(
     val id: String,
     val season: Int,
@@ -1275,6 +1423,7 @@ suspend fun LoopbackApi.browseCatalog(
     genre: String = "",
     query: String = "",
     skip: Int = 0,
+    readTimeoutMs: Int = 15_000,
 ): Result<CatalogBrowseResult> {
     val params = buildList {
         val cleanType = if (type.equals("series", ignoreCase = true)) "series" else "movie"
@@ -1291,7 +1440,7 @@ suspend fun LoopbackApi.browseCatalog(
     val json = requestJson(
         method = "GET",
         path = "/v1/catalog/browse?${params.joinToString("&")}",
-        readTimeoutMs = 15_000,
+        readTimeoutMs = readTimeoutMs,
     ).getOrElse { return Result.failure(it) }
     return withContext(Dispatchers.Default) {
         try {

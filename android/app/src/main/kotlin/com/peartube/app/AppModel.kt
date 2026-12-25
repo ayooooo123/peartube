@@ -1535,6 +1535,13 @@ class AppModel(private val app: Application) {
     private var unifiedExternalSearchJob: Job? = null
     private var catalogSearchJob: Job? = null
     private var catalogSearchSeq: Long = 0L
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private var catalogRefreshBurstJob: Job? = null
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
@@ -11714,6 +11721,7 @@ class AppModel(private val app: Application) {
         catalogSearchJob?.cancel()
         val seq = ++catalogSearchSeq
         if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
+            catalogSearchRequests.clear()
             catalogSearch.value = CatalogSearchState()
             return
         }
@@ -11725,38 +11733,18 @@ class AppModel(private val app: Application) {
         }
         catalogSearchJob = scope.launch {
             try {
-                coroutineScope {
-                    val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                    val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
-                    val moviesRes = moviesDef.await()
-                    val seriesRes = seriesDef.await()
-                    if (seq != catalogSearchSeq) return@coroutineScope
-                    val movieResult = moviesRes.getOrNull()
-                    val seriesResult = seriesRes.getOrNull()
-                    val movies = movieResult?.items.orEmpty()
-                    val series = seriesResult?.items.orEmpty()
-                    val empty = movies.isEmpty() && series.isEmpty()
-                    val err = if (empty) {
-                        moviesRes.exceptionOrNull()?.message
-                            ?: seriesRes.exceptionOrNull()?.message
-                            ?: movieResult?.error?.takeIf { it.isNotBlank() }
-                            ?: seriesResult?.error?.takeIf { it.isNotBlank() }
-                    } else {
-                        null
-                    }
-                    val note = if (empty) {
-                        movieResult?.note?.takeIf { it.isNotBlank() }
-                            ?: seriesResult?.note?.takeIf { it.isNotBlank() }
-                    } else {
-                        null
-                    }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                    if (seq != catalogSearchSeq) return@searchCatalogProgressively
+                    // A refresh keeps the titles of the half that has not answered yet.
+                    val shown = catalogSearch.value
                     catalogSearch.value = CatalogSearchState(
                         query = q,
-                        busy = false,
-                        movies = movies,
-                        series = series,
-                        error = err,
-                        note = note,
+                        busy = outcome.searching,
+                        movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                        series = if (outcome.seriesPending) shown.series else outcome.series,
+                        error = outcome.error.takeUnless { outcome.searching },
+                        note = outcome.note,
                     )
                 }
             } catch (e: Exception) {

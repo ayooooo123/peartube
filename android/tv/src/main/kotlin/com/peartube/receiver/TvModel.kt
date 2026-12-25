@@ -4095,11 +4095,8 @@ class TvModel(
                         _discoverCreators.value = res.creators
                         syncDiscoverFollowStates(res.creators)
                         val syncSource = matched?.source?.ifBlank { cleanSource } ?: cleanSource
-                        if (syncSource.isNotBlank() &&
-                            !_vaultStatus.value.locked &&
-                            _accountSyncStatus.value.open &&
-                            _accountSyncStatus.value.writable
-                        ) {
+                        // The engine keeps a write that the account cannot take yet, and sends it later.
+                        if (syncSource.isNotBlank()) {
                             val canonKey = DiscoverAccountKeyLogic.canonicalKey(
                                 syncSource,
                                 targetId,
@@ -4139,11 +4136,7 @@ class TvModel(
                             val srcName = creator.source.ifBlank { cleanSource }.ifBlank { "web" }
                             val cId = creator.id.ifBlank { creator.url }
                             val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
-                            if (accountKey.isNotBlank() &&
-                                !_vaultStatus.value.locked &&
-                                _accountSyncStatus.value.open &&
-                                _accountSyncStatus.value.writable
-                            ) {
+                            if (accountKey.isNotBlank()) {
                                 runCatching {
                                     worker.accountPut(
                                         accountKey,

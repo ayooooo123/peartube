@@ -601,7 +601,7 @@ class RecoveryWordsTest {
         const val RESTORE_NEEDS = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online."
         const val NEEDED = "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history."
         const val CONFIRMED = "You confirmed your copy of the 12 recovery words, so PearTube does not show them any more."
-        const val GONE = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history."
+        const val GONE = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote words down, keep them, but do not rely on them alone. Link a second device now: the words alone do not bring back your history."
         const val NOT_CHECKED = "PearTube cannot check now if this device has your 12 recovery words."
         const val NOT_CHECKED_LOCKED = "Your vault is locked, so PearTube cannot check now if this device has your 12 recovery words. Unlock it first."
         const val SHOW = "Show the 12 words"

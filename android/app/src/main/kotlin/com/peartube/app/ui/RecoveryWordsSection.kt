@@ -60,7 +60,7 @@ internal fun RecoveryWordsSection(model: AppModel) {
             "confirmed" -> Note("You confirmed your copy of the 12 recovery words, so PearTube does not show them any more.")
             // Only an open vault can prove that the words are gone: a vault from 0.5.0 can hold them inside.
             "unknown" if !(vault.configured && vault.locked) ->
-                Note("PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history.")
+                Note("PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote words down, keep them, but do not rely on them alone. Link a second device now: the words alone do not bring back your history.")
             else -> Note(
                 if (vault.configured && vault.locked) {
                     "Your vault is locked, so PearTube cannot check now if this device has your 12 recovery words. Unlock it first."

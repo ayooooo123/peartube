@@ -31,7 +31,7 @@ final class RecoveryWordsTests: XCTestCase {
         )
         XCTAssertEqual(
             state("unknown")?.text,
-            "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history."
+            "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote words down, keep them, but do not rely on them alone. Link a second device now: the words alone do not bring back your history."
         )
         XCTAssertEqual(state("later")?.text, "PearTube cannot check now if this device has your 12 recovery words.")
         XCTAssertEqual(

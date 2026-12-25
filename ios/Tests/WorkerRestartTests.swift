@@ -243,6 +243,8 @@ final class WorkerRestartTests: XCTestCase {
         let storage = try XCTUnwrap(model.storage)
         let saved = storage.load("settings.json", fallback: Settings())
         addTeardownBlock { try? storage.save(saved, name: "settings.json") }
+        // The simulator may hold the settings of an earlier run; the launch then marks the welcome step as done.
+        UserDefaults.standard.removeObject(forKey: onboardingKey)
         return model
     }
 

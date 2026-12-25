@@ -119,6 +119,49 @@ fn one_launch() {
     println!("\nLAUNCH: {said}");
 }
 
+/// The receiver of v0.5.0 kept its key in the Mac app's folder. A phone that paired with it needs that key and token.
+#[test]
+fn an_updated_receiver_keeps_its_paired_phones() {
+    if std::env::var_os(ONE_LAUNCH).is_some() {
+        peartube::worker::set_app_dir_name("PearTubeReceiver");
+        assert!(peartube::worker::prepare_engine_folders());
+        let info = within("the receiver", || {
+            let settings = offline();
+            let start = worker().expect("the worklet").receiver_start_with_options(
+                "PearTube Mac TV",
+                false,
+                Some(&settings),
+                None,
+                None,
+            );
+            block_on(start).expect("start the receiver")
+        });
+        return println!("\nRECEIVER: {} {} {}", info.device_id, info.pair_code, info.pairing_uri);
+    }
+    let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("updated-receiver");
+    let _ = std::fs::remove_dir_all(&home);
+    let old = home.join("Library/Caches/PearTube/cast");
+    std::fs::create_dir_all(&old).expect("create Caches");
+    let (id, token) = ("0d".repeat(16), "7e".repeat(16));
+    let identity = serde_json::json!({
+        "deviceId": id, "name": "PearTube Mac TV", "seed": "1f".repeat(32), "pairToken": token, "pairCode": "AB2CD3"
+    });
+    std::fs::write(old.join("receiver.json"), identity.to_string()).expect("write the old identity");
+    let before = files(&old);
+    for start in ["first", "second"] {
+        let mut app = Command::new(std::env::current_exe().expect("this test"));
+        app.args(["--exact", "--nocapture", "an_updated_receiver_keeps_its_paired_phones"]);
+        app.env(ONE_LAUNCH, "1").env("HOME", &home).env_remove("PEARTUBE_STORAGE");
+        let out = String::from_utf8(app.output().expect("run this test").stdout).expect("text");
+        let said = out.lines().find_map(|line| line.strip_prefix("RECEIVER: ")).unwrap_or_else(|| panic!("{out}"));
+        assert!(said.starts_with(&format!("{id} AB2CD3 ")) && said.contains(&token), "{start}: {said}");
+        let own = home.join("Library/Application Support/PearTubeReceiver/cast/receiver.json");
+        let own: serde_json::Value = serde_json::from_slice(&std::fs::read(own).expect("its own file")).expect("json");
+        assert_eq!(own, identity, "{start}");
+        assert!(files(&old) == before, "{start}: the old folder is only read");
+    }
+}
+
 #[test]
 fn a_failed_start_names_the_other_account() {
     use std::os::unix::fs::PermissionsExt;

@@ -187,6 +187,29 @@ test('a save and a removal while the list is lost survive a restart', (t) => {
   }
 })
 
+test('a rebuild that did not finish runs again at the next start', (t) => {
+  const { dir, file } = folder(t)
+  writeFileSync(file, `["${A}"`)
+  assert.equal(createKeptCopies(dir).isLost(), true)
+  const again = createKeptCopies(dir)
+  assert.equal(again.needsRebuild?.(), true, 'the logs were not read yet')
+  again.settle([B])
+  assert.equal(createKeptCopies(dir).needsRebuild(), false, 'the second copy has every name')
+})
+
+test('a list that appears while the list is lost gives its names', (t) => {
+  for (const content of [`["${B}"`, JSON.stringify([B])]) {
+    const { dir, file } = folder(t)
+    writeFileSync(file, '')
+    createKeptCopies(dir).settle([A])
+    // An older version that ran in between writes its own list.
+    writeFileSync(file, content)
+    const kept = createKeptCopies(dir)
+    assert.equal(kept.isLost(), true)
+    assert.deepEqual(names(kept), [A, B])
+  }
+})
+
 for (const damaged of ['kept-copies.json', 'kept-copies.json.bak', 'kept-copies.lost']) {
   test(`${damaged} damaged again while the list is lost: still lost, no name goes`, (t) => {
     const { dir, file } = folder(t)

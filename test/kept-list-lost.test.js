@@ -163,6 +163,52 @@ test('cleanup and a list of saved copies that was damaged', async (t) => {
     }
   })
 
+  // A store whose own channel log misses the block that names the listed copy. The gap is made by hand here.
+  const copyWithGap = async () => {
+    const dir = copy()
+    await open(dir)
+    const own = (await phone.search('imdb:tt0000002')).find((e) => e.local !== false)
+    const writer = own.key.split('/')[1]
+    const log = phone.store.get({ key: Buffer.from(writer, 'hex'), active: false })
+    await log.ready()
+    let gap = 0
+    for (let seq = 1; seq < log.length; seq++) {
+      if (Buffer.from(await log.get(seq)).includes(listed.blobs)) gap = seq
+    }
+    assert.ok(log.writable && gap > 0, 'the log names the copy after its first block')
+    await log.clear(gap)
+    assert.equal(await log.has(gap), false)
+    await log.close()
+    await close()
+    for (const name of [LIST, BACKUP]) rmSync(join(dir, name), { force: true })
+    return dir
+  }
+
+  await t.test('a damaged list and a gap in the log: lost, and changes are saved', async () => {
+    const dir = await copyWithGap()
+    writeFileSync(join(dir, LIST), `["${unnamed.blobs}"`)
+    await open(dir)
+    await assert.rejects(phone.clearCache(null), REFUSED, 'the pass that rebuilds is refused too')
+    await assertRefused('first start')
+    await phone.keepCopy(streamed.blobs, true)
+    await phone.keepCopy(unnamed.blobs, false)
+    await close()
+    await open(dir)
+    await assertRefused('second start')
+    await close()
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, BACKUP), 'utf8')), [streamed.blobs])
+  })
+
+  await t.test('no trace of a list and a gap in the log: cleanup still works', async () => {
+    const dir = await copyWithGap()
+    for (const when of ['first start', 'second start']) {
+      await open(dir)
+      await phone.clearCache(null)
+      assert.equal((await held()).streamed, 0, when)
+      await close()
+    }
+  })
+
   await t.test(
     'a save in the first moments of a first update does not make a lost list',
     async () => {

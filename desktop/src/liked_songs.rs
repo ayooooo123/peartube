@@ -410,16 +410,65 @@ mod tests {
     use super::*;
     use crate::worker::Entry;
 
-    #[test]
-    fn a_like_after_a_start_with_a_locked_vault_keeps_the_earlier_likes() {
-        let dir = std::env::temp_dir().join(format!("peartube-liked-start-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp folder");
-        let song = |title: &str| SavedSongRecord {
+    fn song(title: &str) -> SavedSongRecord {
+        SavedSongRecord {
             id: format!("sig:{title}"),
             title: title.into(),
             artist: "Artist".into(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("peartube-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        dir
+    }
+
+    #[test]
+    fn a_damaged_song_file_is_set_aside_and_new_likes_are_saved() {
+        let cut = br#"{"version":1,"items":[{"id":"sig:first","title":"fir"#;
+        let wrong_type = br#"{"version":1,"items":"first"}"#;
+        for (label, bytes) in [("liked-empty", &b""[..]), ("liked-cut", &cut[..]), ("liked-type", &wrong_type[..])] {
+            let dir = temp_dir(label);
+            let file = dir.join("liked-songs.json");
+            std::fs::write(&file, bytes).expect("write damaged file");
+            let (mut liked, _) = load_song_lists(&dir);
+            toggle_liked(&mut liked, song("second"));
+            save_collection_at(&file, &liked);
+            let kept = std::fs::read_dir(&dir)
+                .expect("list")
+                .flatten()
+                .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == bytes));
+            let saved = load_collection_at(&file);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(kept, "{label}: the damaged file was written over");
+            assert_eq!(saved.len(), 1, "{label}: the new like was not saved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_song_file_that_cannot_be_read_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("liked-unreadable");
+        let file = dir.join("liked-songs.json");
+        save_collection_at(&file, &[song("first")]);
+        let before = std::fs::read(&file).expect("read");
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).expect("mode");
+        mode(0o000);
+        let (mut liked, _) = load_song_lists(&dir);
+        toggle_liked(&mut liked, song("second"));
+        save_collection_at(&file, &liked);
+        mode(0o600);
+        let after = std::fs::read(&file).expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after == before, "the unreadable file was written over");
+    }
+
+    #[test]
+    fn a_like_after_a_start_with_a_locked_vault_keeps_the_earlier_likes() {
+        let dir = temp_dir("liked-start");
         let file = dir.join("liked-songs.json");
         save_collection_at(&file, &[song("first")]);
         let (mut liked, _) = load_song_lists(&dir);

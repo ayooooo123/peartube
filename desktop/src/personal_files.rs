@@ -166,8 +166,8 @@ impl History {
 
 /// Whether this Mac holds history or follows that a link would send, so that the user must be asked first.
 pub fn asks_before_link(dir: &Path, settings: &Settings, history: &History) -> bool {
-    let _ = (dir, settings, history);
-    false
+    let linked = settings_for_link(settings, true);
+    !records(&linked, history, &HashMap::new()).is_empty() || !unsealed(dir, &linked, &AccountCopy::default()).is_empty()
 }
 
 /// The settings for a link to another account. Without `add_history` the history and follows stay on this Mac.
@@ -179,6 +179,9 @@ pub fn settings_for_link(settings: &Settings, add_history: bool) -> Settings {
 /// get them later. A history record without a time stays here, and so does a name that the account has already.
 pub fn records(settings: &Settings, history: &History, held: &HashMap<String, Value>) -> HashMap<String, Value> {
     let mut out: HashMap<String, Value> = HashMap::new();
+    if settings.history_stays_here {
+        return out;
+    }
     for (key, value) in history.watch.iter().filter_map(|(map_key, record)| watch_record(map_key, record)) {
         // An old file can hold one title under two keys.
         if !holds(&out, &key, &value) {

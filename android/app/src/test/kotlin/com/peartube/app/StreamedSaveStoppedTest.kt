@@ -194,9 +194,9 @@ class StreamedSaveStoppedTest {
         stopTheVideo()
         reply = JSONObject()
         model.saveDiscoverVideo(video)
-        until("the person is told") { model.error.value != null }
+        until("the save is stopped again") { videoState() == "Stopped" }
+        assertEquals("the person is told", "Could not save V.", model.error.value)
         assertEquals("no save on an unknown state", 1, saves.get())
-        assertEquals("Stopped", videoState())
     }
 
     @Test

@@ -72,22 +72,36 @@ export function syncParentDir(dirPath) {
   }
 }
 
-function findQuarantineBackup(filePath) {
-  const dir = dirname(filePath)
-  const prefix = `${basename(filePath)}.corrupt-`
-  let entries
+function listStateDir(filePath) {
   try {
-    entries = readdirSync(dir)
+    return readdirSync(dirname(filePath))
   } catch (err) {
-    if (err?.code === 'ENOENT') return null
+    if (err?.code === 'ENOENT') return []
     throw new StateFileError(
       'STATE_FILE_UNREADABLE',
       `Failed to inspect state directory for ${filePath}: ${err?.message || String(err)}`,
       { filePath, cause: err }
     )
   }
-  const matches = entries.filter((name) => name.startsWith(prefix)).sort()
-  return matches.length ? join(dir, matches[matches.length - 1]) : null
+}
+
+function findQuarantineBackup(filePath) {
+  const prefix = `${basename(filePath)}.corrupt-`
+  const matches = listStateDir(filePath)
+    .filter((name) => name.startsWith(prefix))
+    .sort()
+  return matches.length ? join(dirname(filePath), matches[matches.length - 1]) : null
+}
+
+/**
+ * Tells whether a damaged `filePath` was moved aside before: `<file>.corrupt-*`, or the
+ * `<file>.quarantine-stage-*` directory that stays when the move could not be finished.
+ */
+export function hasSetAsideCopy(filePath) {
+  const name = basename(filePath)
+  return listStateDir(filePath).some(
+    (entry) => entry.startsWith(`${name}.corrupt-`) || entry.startsWith(`${name}.quarantine-stage-`)
+  )
 }
 
 function writeRawBytesExclusive(destPath, bytes) {

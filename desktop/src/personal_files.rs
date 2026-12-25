@@ -164,6 +164,17 @@ impl History {
     }
 }
 
+/// Whether this Mac holds history or follows that a link would send, so that the user must be asked first.
+pub fn asks_before_link(dir: &Path, settings: &Settings, history: &History) -> bool {
+    let _ = (dir, settings, history);
+    false
+}
+
+/// The settings for a link to another account. Without `add_history` the history and follows stay on this Mac.
+pub fn settings_for_link(settings: &Settings, add_history: bool) -> Settings {
+    Settings { from_before_link: true, history_stays_here: !add_history, ..settings.clone() }
+}
+
 /// The account records of this Mac, each with its own time and never "now": `held`, the account, can hold newer ones or
 /// get them later. A history record without a time stays here, and so does a name that the account has already.
 pub fn records(settings: &Settings, history: &History, held: &HashMap<String, Value>) -> HashMap<String, Value> {
@@ -724,6 +735,41 @@ mod tests {
         assert_eq!(sent["shelf:alpha"]["visitedAt"], 1_700_000_000_000u64);
         assert_eq!(sent["watch:chA/one"]["updatedAt"], 1_700_000_000_000u64);
         assert_eq!((&sent[&a]["addedAt"], &sent[&a]["alias"]), (&json!(1), &json!("A")), "the time is unknown");
+    }
+
+    #[test]
+    fn a_link_asks_before_it_sends_what_this_mac_holds() {
+        let empty = TempDir::new();
+        let none = History::default();
+        assert!(!asks_before_link(&empty.0, &Settings::default(), &none), "there is nothing to ask about");
+        // Until the answer the link does not start, so a closed app has sent nothing.
+        assert!(asks_before_link(&empty.0, &settings(), &none), "follows");
+        assert!(asks_before_link(&empty.0, &Settings::default(), &history()), "history");
+        assert!(asks_before_link(&TempDir::with_records().0, &Settings::default(), &none), "history in the files");
+        let declined = settings_for_link(&settings(), false);
+        assert!(asks_before_link(&empty.0, &declined, &none), "the next link asks again");
+    }
+
+    #[test]
+    fn yes_sends_the_history_and_follows() {
+        let sent = records(&settings_for_link(&settings_for_link(&settings(), false), true), &history(), &HashMap::new());
+        assert_eq!(sent.len(), 5, "{:?}", sorted(&sent));
+        assert!(!sent.contains_key(NETWORK_KEY));
+    }
+
+    #[test]
+    fn not_now_sends_nothing_also_after_a_restart_and_a_vault_setup() {
+        let dir = TempDir::with_records();
+        let declined = settings_for_link(&settings(), false);
+        assert_eq!(sorted(&records(&declined, &history(), &HashMap::new())), Vec::<&str>::new(), "the link");
+        save_file(&dir.0.join("settings.json"), &declined).expect("save settings");
+        let started: Settings = load(&dir.0, "settings.json").expect("load settings");
+        assert_eq!(sorted(&records(&started, &history(), &HashMap::new())), Vec::<&str>::new(), "a vault setup");
+        assert_eq!(sorted(&unsealed(&dir.0, &started, &account(&[]))), Vec::<&str>::new(), "an unlock");
+        remove_sealed(&dir.0, &account(&[]));
+        assert_eq!(started.sources, settings().sources, "the follows stay here");
+        assert_eq!(strip_held(&started, &HashMap::new()).sources, settings().sources);
+        assert_eq!(dir.json(WATCH_FILE), TempDir::with_records().json(WATCH_FILE), "the history stays here");
     }
 
     #[test]

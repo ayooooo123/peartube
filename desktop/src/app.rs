@@ -6821,8 +6821,12 @@ impl PearTube {
             .unwrap_or("");
         let same_channel = !channel_key.is_empty() && channel_key.eq_ignore_ascii_case(current_channel);
         let local_count = if same_channel { 0 } else { self.local_published_count() };
+        let mut settings = self.settings.clone();
+        settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(current_channel));
+        keychain::zeroize_string(&mut settings.mnemonic);
+        let history = History::new(&self.watch_history, &self.visited_shelves, &self.discover_creators);
 
-        if local_count > 0 {
+        if local_count > 0 || personal_files::asks_before_link(&DATA_DIR, &settings, &history) {
             self.pending_local_migration = Some(PendingLocalMigration {
                 master_seed,
                 mnemonic,
@@ -6834,7 +6838,7 @@ impl PearTube {
             cx.notify();
             return;
         }
-        // 0 local published items: silently retire empty local channel and merge local data into Account Sync.
+        // This Mac holds nothing to ask about: retire its empty channel.
         self.complete_account_link(
             master_seed,
             mnemonic,
@@ -6858,12 +6862,17 @@ impl PearTube {
             mig.account_key,
             mig.inviter_name,
             import_local,
-            import_local,
+            import_local && mig.local_item_count > 0,
             cx,
         );
     }
 
+    /// Closing the question about history alone means "Not now". With published files the link stops.
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
+        if self.pending_local_migration.as_ref().is_some_and(|mig| mig.local_item_count == 0) {
+            self.resolve_local_migration(false, cx);
+            return;
+        }
         if let Some(mut mig) = self.pending_local_migration.take() {
             keychain::zeroize_string(&mut mig.master_seed);
             keychain::zeroize_string(&mut mig.mnemonic);
@@ -6897,8 +6906,14 @@ impl PearTube {
             .filter(|s| !s.is_empty());
         let history = History::new(&self.watch_history, &self.visited_shelves, &self.discover_creators);
 
-        let mut next_settings = self.settings.clone();
-        next_settings.from_before_link = true;
+        if !merge_local_data && self.vault.configured {
+            // With a vault the history was only in the account that this Mac leaves.
+            self.load_unsealed_history();
+            save_watch_history(&self.watch_history);
+            save_visited_shelves(&self.visited_shelves);
+        }
+
+        let mut next_settings = personal_files::settings_for_link(&self.settings, merge_local_data);
         let mut old_settings = next_settings.clone();
         next_settings.tracker = channel_key.clone();
         // Never persist plaintext mnemonic to disk; pass mnemonic only in memory if no master_seed.
@@ -6910,9 +6925,6 @@ impl PearTube {
             next_settings
                 .sources
                 .retain(|s| !s.key.eq_ignore_ascii_case(old_ch));
-        }
-        if !merge_local_data {
-            next_settings.sources.clear();
         }
         if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
             keychain::zeroize_string(&mut master_seed);
@@ -7224,7 +7236,9 @@ impl PearTube {
                 }
                 if std::mem::take(&mut this.vault_notice_due) {
                     let left = personal_files::plain_left(&DATA_DIR, &personal_files::strip_for_vault(&this.settings));
-                    let text = if left {
+                    let text = if left && this.settings.history_stays_here {
+                        "Vault is on. The history that you did not add to your account stays on this Mac, unencrypted."
+                    } else if left {
                         "Vault is on. Some history stays on this Mac until your account has it."
                     } else {
                         "Vault encrypted with Touch ID / macOS Keychain."

@@ -58,6 +58,9 @@ pub struct Settings {
     /// sends them to that account.
     #[serde(default)]
     pub from_before_link: bool,
+    /// The user did not add the history and follows of this Mac to the account it linked to, so no later pass does.
+    #[serde(default)]
+    pub history_stays_here: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +80,7 @@ impl Default for Settings {
             onboarding_completed: false,
             pip_bound_to_app: false,
             from_before_link: false,
+            history_stays_here: false,
         }
     }
 }

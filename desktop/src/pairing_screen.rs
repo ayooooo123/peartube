@@ -1169,7 +1169,7 @@ impl PearTube {
             )
     }
 
-    /// Global modal prompt when linking a device that already has 1+ locally published items.
+    /// Global modal prompt when linking a device that already holds published items, history or follows.
     pub fn render_migration_modal(
         &self,
         mig: &PendingLocalMigration,
@@ -1184,6 +1184,28 @@ impl PearTube {
             "your linked account".to_string()
         };
 
+        let (title, question, yes, yes_note, no, no_note) = if count == 0 {
+            (
+                "History on this Mac",
+                "Add the history and follows from this device to your account?".to_string(),
+                "Yes",
+                "Adds watch history, followed channels, creators and visited Soulseek shelves. Newer entries in your account stay.",
+                "Not now",
+                "Nothing is sent. The history and follows stay on this Mac.",
+            )
+        } else {
+            (
+                "Local items on this Mac",
+                format!(
+                    "This Mac has {count} locally published item{} before switching to {target_label}. Choose how you would like to continue:",
+                    if count == 1 { "" } else { "s" }
+                ),
+                "Import into linked channel",
+                "Keeps your local uploads accessible alongside the linked channel and adds your watch history, followed channels, creators and visited Soulseek shelves to the account.",
+                "Replace local channel",
+                "Switches to the linked account without its local uploads. Your history and follows stay on this Mac and are not sent.",
+            )
+        };
         div()
             .id("migration-modal-backdrop")
             .absolute()
@@ -1210,7 +1232,7 @@ impl PearTube {
                                 div()
                                     .text_lg()
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Local items on this Mac"),
+                                    .child(title),
                             )
                             .child(
                                 Button::new("migration-close")
@@ -1226,10 +1248,7 @@ impl PearTube {
                         div()
                             .text_sm()
                             .text_color(rgb(DIM))
-                            .child(format!(
-                                "This Mac has {count} locally published item{} before switching to {target_label}. Choose how you would like to continue:",
-                                if count == 1 { "" } else { "s" }
-                            )),
+                            .child(question),
                     )
                     .child(
                         v_flex()
@@ -1238,7 +1257,7 @@ impl PearTube {
                                 Button::new("migration-import")
                                     .primary()
                                     .disabled(self.pair_busy)
-                                    .label("Import into linked channel")
+                                    .label(yes)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.resolve_local_migration(true, cx);
                                     })),
@@ -1247,13 +1266,13 @@ impl PearTube {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("Keeps your local uploads accessible alongside the linked channel and merges followed channels, watch progress, and Discover creators into Account Sync."),
+                                    .child(yes_note),
                             )
                             .child(
                                 Button::new("migration-replace")
                                     .ghost()
                                     .disabled(self.pair_busy)
-                                    .label("Replace local channel")
+                                    .label(no)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.resolve_local_migration(false, cx);
                                     })),
@@ -1262,7 +1281,7 @@ impl PearTube {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("Switches cleanly to the linked account without merging local uploads."),
+                                    .child(no_note),
                             ),
                     ),
             )

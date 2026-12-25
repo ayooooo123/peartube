@@ -331,6 +331,28 @@ data class StorageCoreBucket(
     }
 }
 
+/**
+ * A file on this phone that no loaded channel lists. [title] is null when nothing on this device names it. [link]
+ * opens it, and is null for a private file. The link names the whole file: it stays out of [StorageBreakdown.rawJson].
+ */
+data class UnlistedFile(
+    val title: String?,
+    val size: Long,
+    val localBytes: Long,
+    val lastUsedAt: Long,
+    val link: String?,
+) {
+    companion object {
+        fun from(json: JSONObject): UnlistedFile = UnlistedFile(
+            title = json.optString("title").takeUnless { json.isNull("title") || it.isBlank() },
+            size = json.optLong("size", 0L),
+            localBytes = json.optLong("localBytes", 0L),
+            lastUsedAt = json.optLong("lastUsedAt", 0L),
+            link = json.optString("link").takeUnless { json.isNull("link") || it.isBlank() },
+        )
+    }
+}
+
 data class StorageBreakdown(
     val activeStorageFolder: String = "",
     val corestoreDiskBytes: Long = 0L,
@@ -354,6 +376,7 @@ data class StorageBreakdown(
     val storageSubdirs: List<StorageDirUsage> = emptyList(),
     val androidDirs: List<StorageDirUsage> = emptyList(),
     val rawJson: String = "{}",
+    val unlistedFiles: List<UnlistedFile> = emptyList(),
 ) {
     companion object {
         private fun parseDirs(arr: JSONArray?): List<StorageDirUsage> {

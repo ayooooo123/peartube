@@ -509,7 +509,7 @@ async function openNode(
     reclaimBlobGarbage: ctx.blobs.reclaimBlobGarbage,
     compactClearedRange: ctx.blobs.compactClearedRange,
     storageUsage: ctx.storage.usage,
-    storageBreakdown: ctx.storage.breakdown,
+    ...ctx.storage.inspect,
     telemetry: ctx.telemetry.snapshot,
     status,
     streamUrl: ctx.blobs.streamUrl,

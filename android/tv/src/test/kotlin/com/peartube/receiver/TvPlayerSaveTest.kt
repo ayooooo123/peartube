@@ -659,11 +659,10 @@ class TvPlayerSaveTest {
         }
     }
 
-    // Once a job list showed job j1 running, a list without j1 shows that the job ended and the engine forgot it. The
-    // save then waits for a library list from a search that started after that list: until that list, the page shows
-    // the video in the library, and a tap starts no save. That list has no video: the page offers Save again.
+    // Once a job list showed job j1 running, a list without j1 does not tell how the job ended. The page says that the
+    // save stopped, also after a library list without the video, and the TV starts no save by itself.
     @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
-    @Test fun pageWaitsForAFreshLibraryListWhenTheJobLeftTheJobList() {
+    @Test fun pageSaysThatTheSaveStoppedWhenTheJobLeftTheJobList() {
         jobs = emptyList()
         onSave = { jobs = listOf(job("j1", "downloading")) }
         onThePage {
@@ -675,14 +674,14 @@ class TvPlayerSaveTest {
             val freshList = holdSearches()
             jobs = emptyList()
             readJobs("a job list without j1")
-            waitFor("the page shows the video in the library before the fresh library list") {
-                pageShows("In PearTube Library")
+            waitFor("the page says that the save stopped before the fresh library list") {
+                pageShows("Save stopped. Retry")
             }
-            tapSaveOnThePage()
-            assertEquals("saves after a tap before the fresh library list", 1, saves.get())
-
+            val searched = searches.get()
             freshList.complete(Unit)
-            waitFor("the page offers Save to PearTube") { pageShows("Save to PearTube") }
+            waitFor("the library answered") { searches.get() > searched }
+            assertTrue("after a library list without the video", pageShows("Save stopped. Retry"))
+            assertEquals("the TV starts no save by itself", 1, saves.get())
         }
     }
 

@@ -201,7 +201,10 @@ test('the refusal says to try again only while the rebuild can still help', (t) 
   const { dir, file } = folder(t)
   writeFileSync(file, `["${A}"`)
   const kept = createKeptCopies(dir)
-  assert.match(kept.refusal(), /Try again in a minute\.$/, 'the logs were not read yet')
+  // `?.` in this file: an engine without the function fails by assertion, not by a TypeError.
+  const early = kept.refusal?.() ?? ''
+  assert.notEqual(early, '', 'the text of the refusal is empty, or the engine has none')
+  assert.match(early, /Try again in a minute\.$/, 'the logs were not read yet')
   const lost =
     'PearTube lost part of its list of saved files. To protect them, it does not free space on this device.'
   kept.settle([B])
@@ -216,6 +219,7 @@ const saveBeforeRebuild = (dir, options) => createKeptCopies(dir, options).set(A
 test('a save before the first rebuild leaves a list that a later rebuild completes', (t) => {
   const { dir, file, backup } = folder(t)
   saveBeforeRebuild(dir)
+  assert.ok(existsSync(join(dir, MARKER)), 'the save marks the first update as open')
   assert.equal(read(join(dir, MARKER)), 'first-update')
   for (const start of ['first', 'second']) {
     const again = createKeptCopies(dir)
@@ -265,7 +269,7 @@ test('a kill at any write of a first update never makes a lost list and loses no
     kept.settle([B])
     const again = createKeptCopies(dir)
     if (saved) assert.ok(again.has(A), `write ${step}: the save is named`)
-    if (again.needsRebuild()) again.settle([B])
+    if (again.needsRebuild?.()) again.settle([B])
     assert.equal(again.isLost(), false, `write ${step}`)
     assert.deepEqual(names(again), saved ? [A, B] : [B], `write ${step}`)
     assert.equal(createKeptCopies(dir).isLost(), false, `write ${step}: after a restart`)

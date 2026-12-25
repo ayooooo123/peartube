@@ -165,6 +165,32 @@
   ],
   "waiting": [
     {
+      "name": "a followed channel with no known time keeps the date 1",
+      "items": [
+        {
+          "line": "a",
+          "ts": 1000000000005,
+          "record": {
+            "type": "put",
+            "key": "source:abababababababababababababababababababababababababababababababab",
+            "value": { "kind": "channel", "alias": "Copy", "addedAt": 1 }
+          }
+        }
+      ],
+      "clear": 0,
+      "rows": [
+        {
+          "line": "a",
+          "key": "source:abababababababababababababababababababababababababababababababab",
+          "at": 1,
+          "deleted": false
+        }
+      ],
+      "gone": [],
+      "clearedAt": 0,
+      "clearWaiting": false
+    },
+    {
       "name": "one row per key, the newest by entry time; a shelf row of an earlier build and an unknown row stay",
       "items": [
         { "line": "a", "ts": 1000000000001, "record": { "type": "put", "key": "watch:film", "value": { "positionMs": 1, "updatedAt": 1000000000001 } } },

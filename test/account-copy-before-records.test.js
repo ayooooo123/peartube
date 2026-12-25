@@ -1,5 +1,6 @@
-// After a link or a restore an app sends its local copies with their original times, before the account's own records
-// have arrived. A copy must not replace what the account holds by then, unless the copy is newer.
+// After a link or a restore an app sends its local copies before the account's own records have arrived. A copy must not
+// replace what the account holds by then, unless the copy is newer. A followed channel has no known time: the app sends
+// the date 1, and the copy only fills a gap.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -12,28 +13,41 @@ const PHRASE =
   'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 const HOUR = 3_600_000
 const T = Date.now() - 10 * HOUR
-const follow = (id, name, addedAt) => [
-  `discover:youtube:${id}`,
-  { source: 'youtube', id, name, addedAt }
+const creator = (n, name, addedAt) => [
+  `discover:youtube:UC${n}`,
+  { source: 'youtube', id: `UC${n}`, name, addedAt }
 ]
+const channel = (n, alias, addedAt) => {
+  const key = `c${n}`.repeat(32)
+  return [`source:${key}`, { key, kind: 'channel', alias, addedAt }]
+}
+const nameOf = (item) => item?.value?.name ?? item?.value?.alias
 
 // What the account did, the copy that the other device sends, and the name both must show at the end.
-const CASES = {
-  'a newer entry': { account: [['put', 'Account', T + HOUR]], copy: ['Copy', T], want: 'Account' },
-  'a new name with the same follow time': {
-    account: [
-      ['put', 'Copy', T],
-      ['put', 'Account', T]
-    ],
-    copy: ['Copy', T],
-    want: 'Account'
-  },
-  'an unfollow': { account: [['put', 'Copy', T], ['del']], copy: ['Copy', T], want: undefined },
-  'an older entry': { account: [['put', 'Account', T]], copy: ['Copy', T + HOUR], want: 'Copy' },
-  nothing: { account: [], copy: ['Copy', T], want: 'Copy' }
-}
-const names = Object.keys(CASES)
-const idOf = (name) => `UC${names.indexOf(name)}`
+const newer = [['put', 'Account', T + HOUR]]
+const older = [['put', 'Account', T]]
+const renamed = [
+  ['put', 'Copy', T],
+  ['put', 'Account', T]
+]
+const unfollowed = [['put', 'Copy', T], ['del']]
+const CASES = [
+  ['creator, a newer entry', creator, newer, T, 'Account'],
+  ['creator, an unfollow', creator, unfollowed, T, undefined],
+  ['creator, an older entry', creator, older, T + HOUR, 'Copy'],
+  ['creator, nothing', creator, [], T, 'Copy'],
+  ['channel, an entry', channel, newer, 1, 'Account'],
+  ['channel, a new name with the same follow time', channel, renamed, 1, 'Account'],
+  ['channel, an unfollow', channel, unfollowed, 1, undefined],
+  ['channel, nothing', channel, [], 1, 'Copy']
+].map(([name, record, account, copyAt, want], n) => ({
+  name,
+  account,
+  want,
+  copyAt,
+  key: record(n)[0],
+  value: (title, at) => record(n, title, at)[1]
+}))
 
 async function until(fn, label) {
   const end = performance.now() + 45_000
@@ -77,18 +91,14 @@ for (const writer of [true, false]) {
       await until(first, 'the device may write')
       await stop(b)
     }
-    for (const name of names) {
-      for (const [act, title, at] of CASES[name].account) {
-        const [key, value] = follow(idOf(name), title, at)
-        await (act === 'del' ? a.accountDelete(key) : a.accountPut(key, value))
-      }
+    for (const { key, value, account } of CASES) {
+      for (const [act, title, at] of account)
+        await (act === 'del' ? a.accountDelete(key) : a.accountPut(key, value(title, at)))
     }
     // No network: none of the account's records is here when the copies are sent.
     const offline = await start(dirB, { mnemonic: PHRASE, join: true, bootstrap: [] })
-    for (const name of names) {
-      const [title, at] = CASES[name].copy
-      const [key, value] = follow(idOf(name), title, at)
-      const res = await offline.accountPut(key, value).catch((err) => err)
+    for (const { key, value, copyAt } of CASES) {
+      const res = await offline.accountPut(key, value('Copy', copyAt)).catch((err) => err)
       assert.equal(Boolean(res.queued), !writer, String(res?.message || 'direct or waiting write'))
     }
     await stop(offline)
@@ -99,14 +109,16 @@ for (const writer of [true, false]) {
     // The device has the account's last record, and the account has the copy that only this device had.
     await a.accountPut('watch:last', { id: 'last', positionMs: 1, updatedAt: T })
     await until(async () => Boolean(await b.accountGet('watch:last')), 'the records arrived')
-    const only = follow(idOf('nothing'))[0]
-    await until(async () => Boolean(await a.accountGet(only)), 'the copy arrived')
-    for (const name of names) {
-      await t.test(`the account holds ${name}`, async () => {
-        for (const node of [a, b]) {
-          const got = await node.accountGet(follow(idOf(name))[0])
-          assert.equal(got?.value?.name, CASES[name].want)
-        }
+    for (const { key } of CASES.filter(({ account }) => account.length === 0))
+      await until(async () => Boolean(await a.accountGet(key)), 'the copy arrived')
+    for (const { name, key, value, want, copyAt } of CASES) {
+      await t.test(name, async () => {
+        for (const node of [a, b]) assert.equal(nameOf(await node.accountGet(key)), want)
+        if (copyAt !== 1) return
+        const res = await b.accountPut(key, value('Copy', copyAt))
+        assert.equal(res.skipped, true, 'a connected device does not write the copy either')
+        assert.equal(nameOf(await b.accountGet(key)), want)
+        if (want === 'Copy') assert.equal((await a.accountGet(key)).value.addedAt, 1)
       })
     }
   })

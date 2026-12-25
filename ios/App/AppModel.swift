@@ -5478,6 +5478,7 @@ final class AppModel: ObservableObject {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
             if !running { await start() }
             guard running else { throw AppFailure("The P2P worker has not started.") }
+            if vault.configured && vault.locked { throw Self.unlockBeforeLink }
             let localPublished = localPublishedEntries()
             let currentChannel = status.string("channel")
             let ask = await hasDataBeforeLink()
@@ -5537,6 +5538,7 @@ final class AppModel: ObservableObject {
             let derivedSeed = Self.deriveMasterSeedHex(from: normalized.mnemonic)
             // Only the running engine knows which creators this device follows.
             if !running, onboardingCompleted { await start() }
+            if vault.configured && vault.locked { throw Self.unlockBeforeLink }
             let localPublished = running ? localPublishedEntries() : []
             let currentChannel = status.string("channel")
             if await hasDataBeforeLink() {
@@ -5566,6 +5568,9 @@ final class AppModel: ObservableObject {
             return false
         }
     }
+
+    private static let unlockBeforeLink = AppFailure("Unlock PearTube first, then link again.")
+    static var thisDevice: String { UIDevice.current.userInterfaceIdiom == .pad ? "this device" : "this iPhone" }
 
     /// The channels this device follows, without its own.
     private func followsBeforeLink() -> [SourceSpec] {
@@ -5609,7 +5614,8 @@ final class AppModel: ObservableObject {
         let name = "\(DataBeforeLink.filePrefix)\(UUID().uuidString)"
         if kept.summary.isEmpty {
             // Only published items, and those stay in the library of the old channel.
-        } else if vault.configured, let key = furthestSealKey {
+        } else if vault.configured {
+            guard let key = furthestSealKey else { throw Self.unlockBeforeLink }
             try storage.writeChecked(SealedFurthest.seal(kept, key: key), name: "\(name).sealed")
         } else {
             try storage.writeChecked(JSONEncoder().encode(kept), name: "\(name).json")
@@ -5631,25 +5637,32 @@ final class AppModel: ObservableObject {
         guard !pairBusy, let storage else { return }
         pairBusy = true
         defer { pairBusy = false }
-        var removed: [String]?
-        if let data = storage.readBeforeLink(file.id, key: furthestSealKey) {
-            removed = await addToAccount(data, linkedChannelKey: status.string("channel"))
+        guard let data = storage.readBeforeLink(file.id, key: furthestSealKey),
+              let left = await addToAccount(data, linkedChannelKey: status.string("channel")) else {
+            await pullAccountSync()
+            notice = "Not all of it is in your account yet. It also stays on \(Self.thisDevice). Try again later."
+            return
         }
-        // What was removed in the account stays removed there, but then this file is its only copy.
-        if let removed { if removed.isEmpty { storage.remove(file.id) } else { storage.setAside(file.id) } }
+        if left.summary.isEmpty, !data.summary.isEmpty {
+            storage.remove(file.id)
+            notice = "Added to your account"
+        } else {
+            storage.setAside(file.id)
+            let result = left.summary == data.summary ? "Nothing to add" : "Added, except: \(left.summary)"
+            notice = "\(result). The old copy stays in a file on \(Self.thisDevice)."
+        }
         filesBeforeLink = storage.filesBeforeLink(key: furthestSealKey)
         await pullAccountSync()
-        if let removed {
-            notice = removed.isEmpty ? "Added to your account" : "Added, except: \(removed.joined(separator: ", ")). "
-                + "That was removed in your account. The old copy stays in a file on this iPhone."
-        } else {
-            notice = "Not all of it is in your account yet. It also stays on this iPhone. Try again later."
-        }
     }
 
     func resolveLocalMigration(importLocal: Bool) async {
         guard let migration = pendingLocalMigration else { return }
         pendingLocalMigration = nil
+        // It can lock while the question is open.
+        if vault.configured, vault.locked || (!importLocal && furthestSealKey == nil) {
+            error = Self.unlockBeforeLink.localizedDescription
+            return
+        }
         pairBusy = true
         pairError = nil
         defer { pairBusy = false }
@@ -5783,17 +5796,18 @@ final class AppModel: ObservableObject {
 
     /// Sends what this device had before a link, each entry with its own time: a newer entry of the account wins, also
     /// when it arrives later. Entries without a time stay here, and so do Soulseek and network settings.
-    /// Returns nil while the account lacks some of it, or else the kinds of entries that were removed there.
+    /// Returns what the account does not hold: entries it removed, or that cannot be sent. Nil while it can still get more.
     @discardableResult
     private func addToAccount(
         _ data: DataBeforeLink, previousChannelKey: String = "", linkedChannelKey: String
-    ) async -> [String]? {
+    ) async -> DataBeforeLink? {
         guard running, let worker else { return nil }
         let readable = !(vault.configured && vault.locked)
         let before = readable ? try? await accountRecords(worker) : nil
         var entries: [(key: String, value: [String: Any], time: Double)] = []
+        func clean(_ key: String) -> String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
         for spec in data.sources {
-            let key = spec.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key = clean(spec.key).lowercased()
             guard key.count == 64, key != linkedChannelKey.lowercased(), key != previousChannelKey.lowercased() else { continue }
             entries.append(("source:\(key)", sourcePayload(key: key, spec, addedAt: Self.unknownTime), 0))
         }
@@ -5805,7 +5819,7 @@ final class AppModel: ObservableObject {
                 "durationMs": progress.durationMs,
                 "updatedAt": progress.updatedAt
             ]
-            entries.append(("watch:\(entryKey.trimmingCharacters(in: .whitespacesAndNewlines))", payload, progress.updatedAt))
+            entries.append(("watch:\(clean(entryKey))", payload, progress.updatedAt))
         }
         // Only an account that is open and has no queue gets this one.
         if before != nil, !data.queue.queueKeys.isEmpty, data.queue.updatedAt > 0 {
@@ -5820,19 +5834,21 @@ final class AppModel: ObservableObject {
         for entry in entries where before?.covers(entry.key, updatedAt: entry.time) != true {
             await syncAccountPut(key: entry.key, value: entry.value)
         }
-        let hasEntriesWithoutTime = creators.count < data.creators.count
-            || data.history.values.contains { $0.positionMs > 0 && $0.updatedAt <= 0 }
-            || data.shelves.contains { $0.visitedAt <= 0 }
-            || (!data.queue.queueKeys.isEmpty && data.queue.updatedAt <= 0)
-        guard !hasEntriesWithoutTime, before != nil, let after = try? await accountRecords(worker),
+        guard before != nil, let after = try? await accountRecords(worker),
               entries.allSatisfy({ after.covers($0.key, updatedAt: $0.time) }) else { return nil }
-        let kinds = [
-            "source": "followed channels", "discover": "creators", "watch": "watch progress", "shelf": "visited shelves",
-            "music": "music queue"
-        ]
-        return Set(entries.filter { after.value($0.key) == nil }.compactMap { entry in
-            kinds[String(entry.key.prefix { $0 != ":" })]
-        }).sorted()
+        // Not `covers` alone: a deletion mark in the account is no copy.
+        func holds(_ key: String, since time: Double) -> Bool {
+            time > 0 && after.value(key) != nil && after.covers(key, updatedAt: time)
+        }
+        var left = data
+        left.sources.removeAll { after.value("source:\(clean($0.key).lowercased())") != nil }
+        left.history = left.history.filter { !holds("watch:\(clean($0.key))", since: $0.value.updatedAt) }
+        left.creators.removeAll { discoverRecord($0).map { after.value($0.key) != nil } ?? false }
+        left.shelves.removeAll { shelf in
+            shelfRecord(shelf).map { holds($0.key, since: shelf.visitedAt) } ?? false
+        }
+        if holds("music:state", since: left.queue.updatedAt) { left.queue = PersistedMusicState() }
+        return left
     }
 
     private var castStorage: String { storage?.privateFiles.appendingPathComponent("cast", isDirectory: true).path ?? "" }

@@ -958,7 +958,7 @@ struct LocalMigrationSheet: View {
                         .foregroundStyle(PTColor.ink)
                         .multilineTextAlignment(.center)
 
-                    Text("Not now: they stay on this iPhone, but PearTube does not show them in the linked account.")
+                    Text("Not now: they stay on \(AppModel.thisDevice), but PearTube does not show them in the linked account.")
                         .font(.callout)
                         .foregroundStyle(PTColor.dim)
                         .multilineTextAlignment(.center)

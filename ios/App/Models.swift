@@ -1058,6 +1058,7 @@ struct AppStorage {
         try writeChecked(sealed, name: name)
         remove(plain)
     }
+    @MainActor
     func filesBeforeLink(key: SymmetricKey?) -> [FileBeforeLink] {
         ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
             .filter { $0.hasPrefix(DataBeforeLink.filePrefix) && !$0.hasSuffix(".old") }.sorted()
@@ -1066,7 +1067,7 @@ struct AppStorage {
                 let day = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
                     .formatted(date: .abbreviated, time: .omitted) ?? "the link"
                 let data = readBeforeLink(name, key: key)
-                let from = data?.fromLinkedAccount == true ? "came from the account linked before" : "this iPhone had before"
+                let from = data?.fromLinkedAccount == true ? "came from the account linked before" : "\(AppModel.thisDevice) had before"
                 return FileBeforeLink(id: name, title: "Add what \(from) \(day): \(data?.summary ?? "cannot be read now")")
             }
     }

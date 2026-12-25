@@ -100,7 +100,7 @@ class VaultEnrollmentTest {
     }
 
     @Test
-    fun vaultSetupCancellationKeepsTheNewKeyRethrowsAndZeroizesVmk() = runBlocking {
+    fun vaultSetupCancellationRollsBackKeychainRethrowsAndZeroizesVmk() = runBlocking {
         val fixedVmk = ByteArray(VaultKeychain.VMK_BYTES) { 0x19.toByte() }
         var clearedCount = 0
 
@@ -118,7 +118,7 @@ class VaultEnrollmentTest {
             // Expected
         }
 
-        assertEquals("the engine can have saved the vault under this key", 0, clearedCount)
+        assertEquals(1, clearedCount)
         assertTrue(fixedVmk.all { it == 0.toByte() })
     }
 

@@ -84,11 +84,17 @@ class VaultKeyKeptTest {
                     JSONObject().put("vmkHex", vaultKey).put("status", status())
                 }
                 "vaultUnlock" -> {
+                    if (notStarted) throw WorkerException("Not started")
                     if (params.getString("vmkHex") != vaultKey) throw WorkerException("Could not unlock the vault")
                     locked = false
                     JSONObject().put("status", status()).put("pending", JSONArray())
                 }
-                "start" -> JSONObject().put("channel", "c".repeat(64))
+                "start" -> {
+                    // Another call opened the vault while this one started the engine.
+                    if (notStarted) locked = false
+                    notStarted = false
+                    JSONObject().put("channel", "c".repeat(64))
+                }
                 else -> throw WorkerException("not in this test: $method")
             }
         }
@@ -102,6 +108,7 @@ class VaultKeyKeptTest {
             @Volatile var statusFails = false
             @Volatile var refuses = false
             @Volatile var losesReply = false
+            @Volatile var notStarted = false
 
             fun status(): JSONObject {
                 val configured = vaultKey.isNotEmpty() && !damaged
@@ -116,6 +123,7 @@ class VaultKeyKeptTest {
                 statusFails = false
                 refuses = false
                 losesReply = false
+                notStarted = false
             }
         }
     }
@@ -225,7 +233,7 @@ class VaultKeyKeptTest {
     companion object {
         private const val VAULT_ALIAS = "peartube.vault.vmk."
         private const val OLD_ALIAS = "peartube.vault.vmk.v1"
-        private val keys = ConcurrentHashMap<String, SecretKey>()
+        private val keys: MutableMap<String, SecretKey> = ConcurrentHashMap()
         private val steps = CopyOnWriteArrayList<Phone>()
         @Volatile private var recording = false
 
@@ -482,6 +490,24 @@ class VaultKeyKeptTest {
         assertEquals(null, model.vaultError.value)
         shutDown(model)
         assertVaultOpens("the second setup")
+    }
+
+    @Test
+    fun aVaultThatIsAlreadyOpenDoesNotRemoveAnyKey() {
+        phoneWithOldVault(locked = false)
+        val oldVault = Engine.vaultKey
+        val model = start()
+        setUpVault(model)
+        // The phone has two keys and tries the new one first, but this vault opens with the old one.
+        Engine.vaultKey = oldVault
+        Engine.locked = true
+        Engine.notStarted = true
+        assertOldKeyIsKept("the engine was open already") {
+            model.unlockVaultWithBiometrics(activity)
+            until("the unlock ends") { !Engine.locked && !model.vaultBusy.value }
+        }
+        shutDown(model)
+        assertVaultOpens("the engine was open already")
     }
 
     @Test

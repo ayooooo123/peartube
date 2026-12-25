@@ -7570,6 +7570,7 @@ class AppModel(private val app: Application) {
                 }
                 scope.launch {
                     var tryNextKey = false
+                    var keyOpenedVault = true
                     try {
                         applyBackgroundPolicy(forceResume = true)
                         val unlockParams = JSONObject().put("vmkHex", vmkHex)
@@ -7597,13 +7598,15 @@ class AppModel(private val app: Application) {
                                         worker.vaultUnlock(unlockParams)
                                     } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
                                 } else {
+                                    // Open already: that does not show which key opened it.
+                                    keyOpenedVault = false
                                     VaultUnlockResult(status = st, pending = emptyList())
                                 }
                             } else {
                                 throw firstErr
                             }
                         }
-                        if (unlocked.status.configured && !unlocked.status.locked) {
+                        if (keyOpenedVault && unlocked.status.configured && !unlocked.status.locked) {
                             runCatching { vaultKeychain.keepOnly(keyId) }
                                 .onFailure { android.util.Log.w("PearTube", "removing unused vault keys failed", it) }
                         }

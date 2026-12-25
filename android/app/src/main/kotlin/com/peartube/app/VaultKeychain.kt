@@ -88,9 +88,8 @@ class VaultKeychain(private val context: Context) {
     /** The keys that can open the vault of this phone, the active one first. */
     internal fun storedKeyIds(): List<String> = runCatching {
         val others = context.noBackupFilesDir.listFiles().orEmpty()
-            .filter { KEY_FILE_NAME.matches(it.name) }
             .sortedByDescending { it.lastModified() }
-            .map { KEY_FILE_NAME.matchEntire(it.name)!!.groupValues[1] }
+            .mapNotNull { KEY_FILE_NAME.matchEntire(it.name)?.groupValues?.get(1) }
         val keyStore = loadKeyStore()
         val stored = (listOf(activeKeyId(), FIRST_KEY_ID) + others).distinct().filter { id ->
             keyFile(id).let { it.isFile && it.length() >= MIN_BLOB_BYTES } && keyStore.containsAlias(keyAlias(id))

@@ -11,8 +11,9 @@ internal sealed interface VaultEnrollmentResult {
 
 /**
  * Makes a new vault. [refusal] says why this phone must not get one now; then nothing is prompted, made or changed.
- * [clearStoredKey] runs when the engine reports an error and may remove only the key that this call made. A cancelled
- * call keeps that key, because the engine can still have saved the vault. [onSaved] runs once the engine has saved it.
+ * [clearStoredKey] runs when the setup call fails or is cancelled. The engine can have saved the vault all the same, so
+ * it may remove only the key that this call made, and only on proof that there is no vault. [onSaved] runs once the
+ * engine has saved it.
  */
 internal suspend fun enrollBiometricVaultFlow(
     deviceLabel: String,
@@ -59,6 +60,7 @@ internal suspend fun enrollBiometricVaultFlow(
         val setupRes = try {
             vaultSetup(params)
         } catch (e: CancellationException) {
+            runCatching { clearStoredKey() }
             throw e
         } catch (e: Exception) {
             runCatching { clearStoredKey() }

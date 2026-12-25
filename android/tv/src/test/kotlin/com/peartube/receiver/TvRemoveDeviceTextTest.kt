@@ -60,8 +60,8 @@ class TvRemoveDeviceTextTest {
             rule.onAllNodesWithText("Remove").assertCountEquals(1)
             rule.onNodeWithText("This device made the channel and cannot be removed yet.").assertExists()
             rule.onNodeWithText(
-                "This stops PearTube on that device from posting. It does not lock out a person who has that device " +
-                    "or your 12 words. They can link again, post or remove videos, and read your account data.",
+                "This removes the device from your list. It does not lock the device out: if someone else has it, " +
+                    "they may still get back in and open your private videos.",
             ).assertExists()
         } finally {
             // Also after a failed assertion.

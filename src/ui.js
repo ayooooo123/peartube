@@ -1748,7 +1748,7 @@ export const page = `<!doctype html>
         </div>
         <div class="msg" id="pairMsg" role="status"></div>
       </div>
-      <p class="meta wrap" id="removeDeviceText" style="margin:0 0 8px" hidden>This stops PearTube on that device from posting. It does not lock out a person who has that device or your 12 words. They can link again, post or remove videos, and read your account data.</p>
+      <p class="meta wrap" id="removeDeviceText" style="margin:0 0 8px" hidden>This removes the device from your list. It does not lock the device out: if someone else has it, they may still get back in and open your private videos.</p>
       <div class="list" id="devices"></div>
       <form id="writerForm" class="card" style="margin-top:12px">
         <div class="field">
@@ -9441,7 +9441,7 @@ function renderChannels () {
             if (!clean) return
             act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
           } }, 'Rename'),
-          canRemove(w) ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null))
+          canRemove(w) ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); toast('Removed from your list. This does not lock the device out: if someone else has it, they may still get back in and open your private videos.'); render() }) }, 'Remove') : null))
     })
       : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
     const vlt = S.vault

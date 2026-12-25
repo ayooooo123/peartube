@@ -13,21 +13,35 @@ function devices(identity) {
   const end = page.indexOf('const vlt = S.vault', start)
   assert.ok(start > 0 && end > start, 'expected the device list in src/ui.js')
   const nodes = {}
+  const calls = []
   // Two braces close the `if` and the function that the slice leaves open.
   vm.runInNewContext(`${page.slice(start, end)} }}\nrenderChannels()`, {
     S: { status: { channel: CREATOR }, sources: {}, settings: {}, identity },
     $: (id) => (nodes[id] ??= { replaceChildren: (...rows) => (nodes[id].rows = rows) }),
-    h: (tag, attrs, ...kids) => ({ kids }),
+    h: (tag, attrs, ...kids) => ({ attrs, kids }),
+    act: (btn, fn) => fn(),
+    api: async (path, { method }) => calls.push(`${method} ${path}`),
+    toast: (message) => calls.push(message),
+    render: () => {},
     short: (key) => key.slice(0, 6),
     copyBtn: () => null
   })
   const text = (node) =>
     node?.kids ? node.kids.map(text).join(' ') : typeof node === 'string' ? node : ''
-  return { rows: nodes.devices.rows.map(text), note: nodes.removeDeviceText }
+  const button = (node, label) =>
+    node?.kids?.[0] === label
+      ? node
+      : node?.kids?.map((kid) => button(kid, label)).find((found) => found)
+  return {
+    rows: nodes.devices.rows.map(text),
+    note: nodes.removeDeviceText,
+    calls,
+    remove: (row) => button(nodes.devices.rows[row], 'Remove').attrs.onclick({})
+  }
 }
 
-test('the web page offers Remove for a linked device and not for the device that made the channel', () => {
-  const { rows, note } = devices({
+test('the web page offers Remove for a linked device and not for the device that made the channel', async () => {
+  const { rows, note, calls, remove } = devices({
     channel: CREATOR,
     role: 'owner',
     writers: [
@@ -43,8 +57,13 @@ test('the web page offers Remove for a linked device and not for the device that
   assert.equal(note?.hidden, false, 'the page says what a removal does before the click')
   assert.match(
     page,
-    /id="removeDeviceText"[^>]*>This stops PearTube on that device from posting\. It does not lock out a person who has that device or your 12 words\. They can link again, post or remove videos, and read your account data\.</
+    /id="removeDeviceText"[^>]*>This removes the device from your list\. It does not lock the device out: if someone else has it, they may still get back in and open your private videos\.</
   )
+  await remove(2)
+  assert.deepEqual(calls, [
+    `DELETE /v1/identity/writers/${'c'.repeat(64)}`,
+    'Removed from your list. This does not lock the device out: if someone else has it, they may still get back in and open your private videos.'
+  ])
 })
 
 test('without a device to remove, the web page does not explain a removal', () => {

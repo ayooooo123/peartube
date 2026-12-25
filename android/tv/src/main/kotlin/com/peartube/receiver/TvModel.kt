@@ -82,6 +82,7 @@ import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
+import com.peartube.app.REMOVED_DEVICE_TEXT
 import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
 import com.peartube.app.recordWatchedDiscoverUrl
@@ -7642,7 +7643,7 @@ class TvModel(
     fun revokeWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed. If someone else has this device, they may still get back in."
+                _notice.value = REMOVED_DEVICE_TEXT
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not remove device."

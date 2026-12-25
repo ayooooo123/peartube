@@ -2450,7 +2450,7 @@ impl TvReceiverApp {
                 let removed = w.revoke_writer(&writer, false).await;
                 let _ = this.update(cx, |this, cx| match removed {
                     Ok(()) => {
-                        this.set_notice("Removed. If someone else has this device, they may still get back in.", cx);
+                        this.set_notice(peartube::worker::REMOVED_DEVICE_TEXT, cx);
                         this.refresh_account_meta(cx);
                     }
                     Err(err) => this.set_error(err, cx),

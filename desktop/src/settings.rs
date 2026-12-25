@@ -2,8 +2,6 @@
 //! optional blind relays, DHT bootstrap, LAN discovery (on by default on fresh installs),
 //! and private routing. Kept in private settings.json, never inside Corestore.
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::personal_files;
@@ -97,12 +95,12 @@ impl Settings {
         self.save_for_vault(false)
     }
 
-    /// Saves settings to disk. When `vault_configured` is true, strips all sensitive/synced fields
-    /// (`mnemonic`, `sources`, `meta_sources`, `relay_through`, `bootstrap`) so the encrypted Private
-    /// Account Autobee (`account-store/`) is the single source of truth on disk.
+    /// Saves settings to disk, never with the `mnemonic`. When `vault_configured` is true, leaves out the synced fields
+    /// (`sources`, `meta_sources`, `relay_through`, `bootstrap`) that the encrypted private account was read to hold.
+    /// The rest stays in the file, as it is the only copy.
     pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
         let to_write = if vault_configured {
-            personal_files::strip_held(self, &HashMap::new())
+            personal_files::strip_for_vault(self)
         } else {
             let mut clean = self.clone();
             clean.mnemonic.clear();

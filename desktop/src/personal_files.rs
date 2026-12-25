@@ -4,14 +4,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::settings::Settings;
+use crate::settings::{Settings, SourceSpec};
+use crate::state_file::{load_json_state, save_json_state};
 use crate::worker::{AccountMergePlan, AccountState};
 
 const WATCH_FILE: &str = "watch-history.json";
 const SHELVES_FILE: &str = "visited-shelves.json";
+const NETWORK_KEY: &str = "prefs:network";
+/// MAX_VISITED_SHELVES in src/account-discover.js.
+const MAX_PLAN_SHELVES: usize = 30;
 
 pub fn normalize_ts_ms(ts: u64) -> u64 {
     if (1_000_000_000..100_000_000_000).contains(&ts) {
@@ -33,6 +40,43 @@ pub fn normalize_meta_key(raw: &str) -> Option<String> {
     (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| key.to_string())
 }
 
+/// What the private account held of the settings (`source:…`, `meta:…`, `prefs:network`) when it was last read. Empty
+/// until this run reads the account, and nothing is stripped before that.
+static HELD: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Mutex::default);
+
+fn held() -> MutexGuard<'static, HashMap<String, Value>> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Returns whether anything changed. A metadata channel that left the account stays noted: the merge plan does not
+/// report that removal, and without the note this Mac would write the channel back.
+pub fn note_held(copy: &AccountCopy) -> bool {
+    let mut held = held();
+    let mut next: HashMap<String, Value> = copy
+        .values
+        .iter()
+        .filter(|(key, _)| key.starts_with("source:") || key.starts_with("meta:") || *key == NETWORK_KEY)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    for (key, value) in held.iter() {
+        if key.starts_with("meta:") && !next.contains_key(key) {
+            next.insert(key.clone(), value.clone());
+        }
+    }
+    let changed = *held != next;
+    *held = next;
+    changed
+}
+
+pub fn forget_held(key: &str) -> bool {
+    held().remove(key).is_some()
+}
+
+/// For a switch to another account.
+pub fn forget_all_held() {
+    held().clear();
+}
+
 /// What the private account was read to hold, by logical key (`watch:…`, `shelf:…`, `source:…`).
 #[derive(Clone, Debug, Default)]
 pub struct AccountCopy {
@@ -42,37 +86,205 @@ pub struct AccountCopy {
 }
 
 impl AccountCopy {
-    pub fn read(_state: &AccountState, _plan: &AccountMergePlan, _sent_shelves: &[String]) -> Self {
-        Self::default()
+    /// `plan` is the merge of this Mac's records with the account, and `sent_shelves` the shelves that went into it.
+    pub fn read(state: AccountState, plan: &AccountMergePlan, sent_shelves: &[String]) -> Self {
+        let values = state
+            .raw
+            .into_iter()
+            .filter_map(|(key, mut record)| Some((key, record.get_mut("value")?.take())))
+            .collect();
+        let mut removed: HashSet<String> =
+            plan.watch_history.remove.iter().map(|key| format!("watch:{key}")).collect();
+        // A full list also drops old shelves that nobody removed.
+        let list = &plan.visited_shelves.list;
+        if plan.visited_shelves.changed && list.len() < MAX_PLAN_SHELVES {
+            removed.extend(
+                sent_shelves
+                    .iter()
+                    .filter(|peer| !list.iter().any(|s| s.peer.eq_ignore_ascii_case(peer)))
+                    .map(|peer| format!("shelf:{}", peer.trim())),
+            );
+        }
+        AccountCopy { values, removed }
+    }
+
+    fn settled(&self, key: &str, local: &Value) -> bool {
+        self.removed.contains(key) || holds(&self.values, key, local)
     }
 }
 
-/// The settings to write to disk while a vault is on.
-pub fn strip_held(settings: &Settings, _held: &HashMap<String, Value>) -> Settings {
+/// Whether `account` holds the record `local`, or a newer one, under `key`.
+fn holds(account: &HashMap<String, Value>, key: &str, local: &Value) -> bool {
+    let Some(copy) = account.get(key) else {
+        return false;
+    };
+    let as_new = |field: &str| {
+        let stamp = |value: &Value| normalize_ts_ms(value[field].as_u64().unwrap_or(0));
+        stamp(copy) >= stamp(local)
+    };
+    if key.starts_with("watch:") {
+        as_new("updatedAt")
+    } else if key.starts_with("shelf:") {
+        as_new("visitedAt")
+    } else if key.starts_with("source:") {
+        local["alias"].as_str().is_none_or(|alias| alias.is_empty() || copy["alias"] == alias)
+    } else {
+        true
+    }
+}
+
+fn source_record(source: &SourceSpec) -> (String, Value) {
+    let key = source.key.to_ascii_lowercase();
+    (format!("source:{key}"), json!({ "key": key, "kind": "channel", "alias": source.alias }))
+}
+
+/// A number field of a plain record: 0 when it is absent, `None` when it is something else.
+fn number(record: &Value, field: &str) -> Option<u64> {
+    record.get(field).map_or(Some(0), Value::as_u64)
+}
+
+fn watch_record(map_key: &str, record: &Value) -> Option<(String, Value)> {
+    let text = |field: &str| record.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    record.as_object()?;
+    let key = text("entryKey").unwrap_or(map_key.trim());
+    if key.is_empty() {
+        return None;
+    }
+    let value = json!({
+        "key": key,
+        "id": text("id").unwrap_or(map_key.trim()),
+        "positionMs": number(record, "positionMs")?,
+        "durationMs": number(record, "durationMs")?,
+        "updatedAt": normalize_ts_ms(number(record, "updatedAt")?),
+    });
+    Some((format!("watch:{key}"), value))
+}
+
+fn shelf_record(record: &Value) -> Option<(String, Value)> {
+    let peer = record.get("peer")?.as_str()?.trim();
+    if peer.is_empty() {
+        return None;
+    }
+    let value = json!({
+        "peer": peer,
+        "label": peer,
+        "visitedAt": normalize_ts_ms(number(record, "visitedAt")?),
+        "trackCount": number(record, "tracks")?,
+        "folderCount": number(record, "size")?,
+    });
+    Some((format!("shelf:{peer}"), value))
+}
+
+/// The settings to write to disk while a vault is on: without what `held` says that the account holds.
+pub fn strip_held(settings: &Settings, held: &HashMap<String, Value>) -> Settings {
     let mut out = settings.clone();
     out.mnemonic.clear();
-    out.sources.clear();
-    out.meta_sources.clear();
-    out.relay_through.clear();
-    out.bootstrap.clear();
+    out.sources.retain(|source| {
+        let (key, value) = source_record(source);
+        !holds(held, &key, &value)
+    });
+    out.meta_sources
+        .retain(|raw| normalize_meta_key(raw).is_none_or(|key| !held.contains_key(&format!("meta:{key}"))));
+    let in_account = |field: &str, list: &[String]| {
+        held.get(NETWORK_KEY).and_then(|prefs| prefs[field].as_array()).is_some_and(|theirs| {
+            list.iter()
+                .all(|ours| theirs.iter().filter_map(Value::as_str).any(|t| t.eq_ignore_ascii_case(ours.trim())))
+        })
+    };
+    if in_account("relayThrough", &out.relay_through) {
+        out.relay_through.clear();
+    }
+    if in_account("bootstrap", &out.bootstrap) {
+        out.bootstrap.clear();
+    }
     out
 }
 
+/// `strip_held` with what this run read from the account.
+pub fn strip_for_vault(settings: &Settings) -> Settings {
+    strip_held(settings, &held())
+}
+
 /// The records in the plain copies that the account does not hold yet.
-pub fn unsealed(_dir: &Path, _settings: &Settings, _copy: &AccountCopy) -> HashMap<String, Value> {
-    HashMap::new()
+pub fn unsealed(dir: &Path, settings: &Settings, copy: &AccountCopy) -> HashMap<String, Value> {
+    let mut out: HashMap<String, Value> = HashMap::new();
+    let watch = load::<HashMap<String, Value>>(dir, WATCH_FILE).unwrap_or_default();
+    for (key, value) in watch.iter().filter_map(|(map_key, record)| watch_record(map_key, record)) {
+        // An old file can hold one title under two keys.
+        if !holds(&out, &key, &value) {
+            out.insert(key, value);
+        }
+    }
+    let shelves = load::<Vec<Value>>(dir, SHELVES_FILE).unwrap_or_default();
+    out.extend(shelves.iter().filter_map(shelf_record));
+    out.extend(settings.sources.iter().map(source_record));
+    out.extend(settings.meta_sources.iter().filter_map(|raw| {
+        let key = normalize_meta_key(raw)?;
+        Some((format!("meta:{key}"), json!({ "key": key, "uri": format!("peartube://meta/{key}") })))
+    }));
+    if !settings.relay_through.is_empty() || !settings.bootstrap.is_empty() {
+        out.insert(
+            NETWORK_KEY.to_string(),
+            json!({
+                "privateRouting": settings.private_routing,
+                "relayThrough": settings.relay_through,
+                "bootstrap": settings.bootstrap,
+            }),
+        );
+    }
+    out.retain(|key, value| !copy.settled(key, value));
+    out
 }
 
 /// Takes the records that the account holds out of the plain files.
-pub fn remove_sealed(dir: &Path, _copy: &AccountCopy) {
-    let _ = std::fs::remove_file(dir.join(WATCH_FILE));
-    let _ = std::fs::remove_file(dir.join(SHELVES_FILE));
+pub fn remove_sealed(dir: &Path, copy: &AccountCopy) {
+    let sealed = |record: Option<(String, Value)>| record.is_some_and(|(key, value)| copy.settled(&key, &value));
+    if let Some(mut watch) = load::<HashMap<String, Value>>(dir, WATCH_FILE) {
+        let before = watch.len();
+        watch.retain(|map_key, record| !sealed(watch_record(map_key, record)));
+        if watch.len() != before {
+            store(dir, WATCH_FILE, &watch, watch.is_empty());
+        }
+    }
+    retain_shelves(dir, |record| !sealed(shelf_record(record)));
+}
+
+/// Takes a shelf that the user removed out of the plain file.
+pub fn remove_shelf(dir: &Path, peer: &str) {
+    retain_shelves(dir, |record| {
+        record.get("peer").and_then(Value::as_str).is_none_or(|p| !p.trim().eq_ignore_ascii_case(peer.trim()))
+    });
+}
+
+fn retain_shelves(dir: &Path, keep: impl Fn(&Value) -> bool) {
+    if let Some(mut shelves) = load::<Vec<Value>>(dir, SHELVES_FILE) {
+        let before = shelves.len();
+        shelves.retain(|record| keep(record));
+        if shelves.len() != before {
+            store(dir, SHELVES_FILE, &shelves, shelves.is_empty());
+        }
+    }
+}
+
+// The errors are not logged: their text can hold a piece of the file.
+fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
+    load_json_state(&dir.join(name)).unwrap_or_else(|_| {
+        eprintln!("peartube: {name} cannot be read, so it is kept and not used");
+        None
+    })
+}
+
+fn store<T: Serialize>(dir: &Path, name: &str, records: &T, empty: bool) {
+    let path = dir.join(name);
+    let stored = if empty { std::fs::remove_file(&path).is_ok() } else { save_json_state(&path, records).is_ok() };
+    if !stored {
+        eprintln!("peartube: {name} was not updated");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::SourceSpec;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,7 +348,7 @@ mod tests {
             .iter()
             .map(|(key, value)| (key.to_string(), json!({ "value": value, "rev": 1, "ts": 1 })))
             .collect();
-        AccountCopy::read(&AccountState { raw, ..Default::default() }, plan, sent)
+        AccountCopy::read(AccountState { raw, ..Default::default() }, plan, sent)
     }
 
     fn settings() -> Settings {
@@ -208,6 +420,37 @@ mod tests {
         assert_eq!(kept.meta_sources, ["c".repeat(64)]);
         assert_eq!(kept.relay_through, ["e".repeat(64)]);
         assert_eq!(kept.bootstrap, ["127.0.0.1:49737"]);
+    }
+
+    #[test]
+    fn network_lists_leave_the_settings_once_the_account_holds_all_of_them() {
+        let mut all = settings();
+        all.relay_through.push("f".repeat(64));
+        let prefs = |relays: Value| {
+            HashMap::from([(
+                NETWORK_KEY.to_string(),
+                json!({ "relayThrough": relays, "bootstrap": ["127.0.0.1:49737"] }),
+            )])
+        };
+        let part = strip_held(&all, &prefs(json!(["f".repeat(64)])));
+        assert_eq!((part.relay_through.len(), part.bootstrap.len()), (2, 0));
+        let full = strip_held(&all, &prefs(json!(["f".repeat(64), "e".repeat(64)])));
+        assert_eq!((full.relay_through.len(), full.bootstrap.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_channel_name_that_the_account_does_not_hold_stays_in_the_settings() {
+        let held = HashMap::from([(format!("source:{}", "a".repeat(64)), json!({ "alias": "" }))]);
+        assert_eq!(strip_held(&settings(), &held).sources, settings().sources);
+    }
+
+    #[test]
+    fn a_shelf_that_the_user_removes_leaves_the_plain_file() {
+        let dir = TempDir::with_records();
+        remove_shelf(&dir.0, "Alpha");
+        let left = dir.json(SHELVES_FILE).expect("shelves file stays");
+        assert_eq!(left.as_array().expect("list").len(), 1);
+        assert_eq!(left[0]["peer"], "beta");
     }
 
     #[test]

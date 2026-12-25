@@ -640,8 +640,8 @@ pub fn delete_key() -> Result<(), String> {
 
 /// Whether a failed vault setup left no vault behind, so the new key opens nothing. `status` is the engine's answer
 /// after the failure.
-pub fn key_is_unused(_status: &Result<VaultStatus, String>) -> bool {
-    true
+pub fn key_is_unused(status: &Result<VaultStatus, String>) -> bool {
+    status.as_ref().is_ok_and(|status| !status.configured)
 }
 
 #[cfg(all(test, target_os = "macos"))]

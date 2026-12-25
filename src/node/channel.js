@@ -7,8 +7,8 @@ import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip, isEmptyViewHead } from './dry-run.js'
 import {
+  canFoundHere,
   channelNamespaces,
-  holdsBlocks,
   settleChannelFounder,
   storeSignsGenesis
 } from './founder.js'
@@ -78,9 +78,9 @@ export async function createChannel(ctx) {
       const opened = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
       createdHere = opened.signsGenesis
       const idVault = ctx.identity.idVault
-      // A store that joined this channel must not found it now, not even with no blocks: the join is the follower's record, and a second writer forks it for everyone.
+      // A store that joined this channel must not found it now, not even with no blocks: the join is the follower's record, and a second writer forks it for everyone. `canFoundHere` adds the other half: a store that holds a writable core of the base it does not sign (a start opened it with the creator's key pair and left no record) must not found it either.
       if (!joining && idVault?.channelKey === targetKey && !opened.joined) {
-        createdHere ||= ctx.identity.seedIsNew() && !(await holdsBlocks(store, targetKey))
+        createdHere ||= ctx.identity.seedIsNew() && (await canFoundHere(store, targetKey))
         if (createdHere) founderKeyPair = idVault.genesisKeyPair
       }
     }

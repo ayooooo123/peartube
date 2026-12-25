@@ -61,6 +61,31 @@ export async function holdsBlocks(store, keyHex) {
   }
 }
 
+// True when this store holds a writable core of the base that it does not sign: a start opened the base with the
+// creator's key pair and left no record of it (a kill between the open and the record), so the core can sign but the
+// store never recorded itself as the writer. Founding that again gives the creator's log a second history here, so an
+// open must never take it. The store decides this; the words and the settings cannot, because every device of an
+// account can derive the creator's key pair.
+export async function holdsWritableBootstrap(store, keyHex) {
+  const key = b4a.from(keyHex, 'hex')
+  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return false
+  const core = store.get({ key, active: false })
+  try {
+    await core.ready()
+    return core.writable
+  } finally {
+    await core.close()
+  }
+}
+
+// True when this start may found the base here: the store holds no block of it and no writable core of it that it does
+// not sign. The caller adds that the words are new to this folder. A store that already took the base once, with the
+// creator's key pair and no record, keeps it read-only instead: the store decides, never the words or the mark.
+export async function canFoundHere(store, keyHex) {
+  if (await holdsBlocks(store, keyHex)) return false
+  return !(await holdsWritableBootstrap(store, keyHex))
+}
+
 // This store founded the base: the seed was made on this device, or the person chose "Create channel".
 export const recordCreator = (bee) => bee.local.setUserData(CREATED, b4a.from([1]))
 

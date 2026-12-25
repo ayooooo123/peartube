@@ -176,8 +176,12 @@ pub fn records(settings: &Settings, history: &History, held: &HashMap<String, Va
     }
     out.extend(history.shelves.iter().filter_map(shelf_record));
     out.extend(history.creators.iter().filter_map(creator_record));
-    let _ = held;
+    out.retain(|_, value| ["updatedAt", "visitedAt", "addedAt"].iter().any(|field| value[*field].as_u64() > Some(0)));
     out.extend(settings.sources.iter().map(source_record));
+    out.retain(|key, _| !((key.starts_with("source:") || key.starts_with("discover:")) && held.contains_key(key)));
+    if settings.from_before_link {
+        return out;
+    }
     out.extend(settings.meta_sources.iter().filter_map(|raw| {
         let key = normalize_meta_key(raw)?;
         let value = json!({ "key": key, "uri": format!("peartube://meta/{key}"), "addedAt": TIME_UNKNOWN });
@@ -199,7 +203,7 @@ pub fn records(settings: &Settings, history: &History, held: &HashMap<String, Va
 
 fn source_record(source: &SourceSpec) -> (String, Value) {
     let key = source.key.to_ascii_lowercase();
-    let value = json!({ "key": key, "kind": "channel", "alias": source.alias });
+    let value = json!({ "key": key, "kind": "channel", "alias": source.alias, "addedAt": TIME_UNKNOWN });
     (format!("source:{key}"), value)
 }
 
@@ -215,7 +219,7 @@ fn creator_record(record: &Value) -> Option<(String, Value)> {
         "name": text("name"),
         "url": text("url"),
         "handle": text("handle"),
-        "addedAt": UNIX_EPOCH.elapsed().ok()?.as_millis() as u64,
+        "addedAt": normalize_ts_ms(number(record, "followedAt")?),
     });
     Some((format!("discover:{source}:{id}"), value))
 }

@@ -166,6 +166,14 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.music.updatedAt, 1_700_000_000_000, "Nobody changed the queue")
     }
 
+    func testSettingsSaveKeepsTheQueueWhileTheVaultIsLocked() async throws {
+        let model = try await startWithDemoQueue(account: .stores, vault: true, locked: true)
+        await model.save(model.settings)
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t1", "t2", "t3"])
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"], "Not in the account yet")
+    }
+
     func testLinkShowsTheQueueOfTheAccountWithoutAVault() async throws { try await linkShowsTheAccountQueue(vault: false) }
     func testLinkShowsTheQueueOfTheAccountWithAVault() async throws { try await linkShowsTheAccountQueue(vault: true) }
 
@@ -190,6 +198,61 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.status["emptyQueueWrites"] as? Int, 0)
         model.entries = demoEntries
         XCTAssertEqual(model.music.queue.map(\.entry.key), ["t1", "t2", "t3"])
+    }
+
+    /// Without a vault the queue is also in a file, and the vault that the link sets up moves that file into the account.
+    func testVaultSetUpInALinkKeepsTheOlderQueueOfTheAccount() async throws {
+        let model = try await startWithDemoQueue(account: .linksToAQueue, vault: false, vaultAfterLink: true)
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"], "The test needs the file")
+        try await linkWithWords(model)
+        XCTAssertTrue(model.vault.configured, "The test needs a vault from the link")
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t3"])
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"])
+    }
+
+    func testVaultSetUpInALinkBringsTheQueueThatTheAccountLacks() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false, vaultAfterLink: true)
+        try await linkWithWords(model)
+        XCTAssertTrue(model.vault.configured, "The test needs a vault from the link")
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t1", "t2", "t3"])
+    }
+
+    func testStartAfterALinkShowsTheQueueOfTheAccountWithoutAVault() async throws { try await startAfterALink(vault: false) }
+    func testStartAfterALinkShowsTheQueueOfTheAccountWithAVault() async throws { try await startAfterALink(vault: true) }
+
+    /// The app ends after the link, before the older queue of the account came: the file is still there.
+    private func startAfterALink(vault: Bool) async throws {
+        try await linkOnce()
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"], "The test needs the file")
+
+        let model = try await startAgain(account: .hasOlderQueue, vault: vault)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t3"])
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"])
+    }
+
+    /// Its own function, so that nothing holds the first model at the second start.
+    private func linkOnce() async throws {
+        try await linkWithWords(try await startWithDemoQueue(account: .linksToNoQueue, vault: false))
+    }
+
+    /// The app was closed and opens again with the files that are on the device.
+    private func startAgain(account: Account, vault: Bool) async throws -> AppModel {
+        WorkerRPCTransport.current?.close()
+        model = nil
+        hooks.remove()
+        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: false))
+        let model = AppModel()
+        self.model = model
+        hooks.model = model
+        for _ in 0 ..< 100 where model.busy || model.loopback == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        // It started on its own; this waits for one whole start.
+        await model.save(model.settings)
+        await model.refresh()
+        return model
     }
 
     func testLinkWithoutLocalDataLeavesTheQueueBehind() async throws {
@@ -417,11 +480,14 @@ final class LocalStateSafetyTests: XCTestCase {
     private func accountValue(_ model: AppModel, _ key: String) -> [String: Any]? {
         AccountRecords(["raw": model.status.object("account")]).value(key)
     }
-
     private static let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
-    private func startWithDemoQueue(account: Account, vault: Bool) async throws -> AppModel {
-        let model = try await startWithSeededFiles(account: account, vault: vault) {
+    private func startWithDemoQueue(
+        account: Account, vault: Bool, locked: Bool = false, vaultAfterLink: Bool = false
+    ) async throws -> AppModel {
+        let model = try await startWithSeededFiles(
+            account: account, vault: vault, locked: locked, vaultAfterLink: vaultAfterLink
+        ) {
             var queue = PersistedMusicState()
             queue.queueKeys = ["t1", "t2", "t3"]
             queue.order = [0, 1, 2]
@@ -551,7 +617,7 @@ final class LocalStateSafetyTests: XCTestCase {
     /// How the fake account answers a write.
     private enum Account: String {
         case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
-        case linksToAQueue, linksToNoQueue, linksToOwnSettings, skipsQueueWrites, arrivesLate
+        case linksToAQueue, linksToNoQueue, linksToOwnSettings, hasOlderQueue, skipsQueueWrites, arrivesLate
     }
 
     @discardableResult
@@ -559,6 +625,7 @@ final class LocalStateSafetyTests: XCTestCase {
         account: Account,
         vault: Bool = true,
         locked: Bool = false,
+        vaultAfterLink: Bool = false,
         relays: [String] = [],
         alter: () throws -> Void = {}
     ) async throws -> AppModel {
@@ -582,7 +649,7 @@ final class LocalStateSafetyTests: XCTestCase {
         settings.relayThrough = relays
         try alter()
 
-        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: locked))
+        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: locked, vaultAfterLink: vaultAfterLink))
         let model = AppModel()
         self.model = model
         hooks.model = model
@@ -613,13 +680,15 @@ final class LocalStateSafetyTests: XCTestCase {
         return model
     }
 
-    private static func script(_ account: Account, vault: Bool, locked: Bool) -> String {
+    private static func script(_ account: Account, vault: Bool, locked: Bool, vaultAfterLink: Bool = false) -> String {
         FakeWorker.healthy
             .replacingOccurrences(of: "const results = {", with: #"""
             const mode = '\#(account.rawValue)'
             const raw = {}
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
+            if (mode === 'hasOlderQueue') raw['music:state'] = { value: { queueKeys: ['t3'], order: [0], updatedAt: 1600000000000 } }
+            const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             const historyWrites = []
             const storedTwice = []
             let emptyQueueWrites = 0
@@ -655,7 +724,6 @@ final class LocalStateSafetyTests: XCTestCase {
               return queue?.updatedAt > localSnapshot.musicUpdatedAt ? { soulseek, musicState: { apply: queue } } : { soulseek }
             }
             const phoneSettings = { slskUser: 'phone-user', slskPassSet: true, slskShare: true }
-            const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             let refused = false
             const put = ({ key, value }) => {
               if (mode === 'refuses') throw new Error('Account write rejected')
@@ -676,7 +744,7 @@ final class LocalStateSafetyTests: XCTestCase {
             const results = {
               start,
               normalizeSettings: ({ settings }) => settings,
-              vaultStatus: () => ({ configured: \#(vault), locked: \#(locked) }),
+              vaultStatus: () => ({ configured: \#(vault) || (\#(vaultAfterLink) && linked), locked: \#(locked) }),
               accountState: () => ({ raw, tombstones: {} }),
               accountPut: put,
               identify: arrive,

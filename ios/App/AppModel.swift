@@ -560,7 +560,8 @@ final class AppModel: ObservableObject {
             recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
             let prefs = storage.load("ui-state.json", fallback: UIPreferences())
             room = prefs.lastRoom
-            let musicState = storage.load("music-state.json", fallback: PersistedMusicState())
+            var musicState = storage.load("music-state.json", fallback: PersistedMusicState())
+            if musicState.beforeLink == true { musicState.updatedAt = 0 }
             music.loadPersisted(musicState)
             visitedShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
             soundfontPresent = FileManager.default.fileExists(atPath: storage.soundfont.path)
@@ -4805,7 +4806,9 @@ final class AppModel: ObservableObject {
         }
 
         let diskMusic = storage.read("music-state.json", empty: PersistedMusicState())
-        if let diskMusic, !diskMusic.queueKeys.isEmpty, !before.covers("music:state", updatedAt: diskMusic.updatedAt) {
+        // A queue from before a link only fills a gap: any queue that the account has stays.
+        let diskMusicTime = diskMusic.map { $0.beforeLink == true ? 0 : $0.updatedAt } ?? 0
+        if let diskMusic, !diskMusic.queueKeys.isEmpty, !before.covers("music:state", updatedAt: diskMusicTime) {
             missing.append(("music:state", musicPayload(diskMusic)))
         }
 
@@ -4848,7 +4851,7 @@ final class AppModel: ObservableObject {
         if shelvesMoved { storage.remove("visited-shelves.json") }
 
         let musicMoved = diskMusic.map {
-            $0.queueKeys.isEmpty || after.covers("music:state", updatedAt: $0.updatedAt)
+            $0.queueKeys.isEmpty || after.covers("music:state", updatedAt: diskMusicTime)
         } ?? false
         if musicMoved { storage.remove("music-state.json") }
 
@@ -5583,6 +5586,10 @@ final class AppModel: ObservableObject {
             } else {
                 try? storage?.save(history, name: "watch-history.json")
             }
+        }
+        if importLocal, var queue = storage?.read("music-state.json", empty: PersistedMusicState()), !queue.queueKeys.isEmpty {
+            queue.beforeLink = true
+            try storage?.save(queue, name: "music-state.json")
         }
         try saveSettingsToDisk(next)
         recordProgress(force: true)

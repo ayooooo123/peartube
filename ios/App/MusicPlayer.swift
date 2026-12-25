@@ -16,6 +16,9 @@ struct PersistedMusicState: Codable {
     var pausedForVideo: Bool = false
     var finished: Bool = false
     var updatedAt: Double = 0
+    /// True in the file when the queue is from before a link: any queue of the linked account is newer than this one.
+    /// The next change writes the file without it.
+    var beforeLink: Bool?
 }
 
 /// Pure queue state machine implementing Rules 1-4 & 13-15 of `design/unified-library.md`.

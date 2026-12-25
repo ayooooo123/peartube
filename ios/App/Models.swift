@@ -961,16 +961,6 @@ struct DataBeforeLink: Codable {
     var queue: PersistedMusicState
 }
 
-/// What was on this device before it was linked, when the person did not add it to the account.
-struct DataBeforeLink: Codable {
-    static let filePrefix = "before-link-"
-    var sources: [SourceSpec]
-    var history: [String: WatchProgress]
-    var creators: [DiscoverCreator]
-    var shelves: [VisitedShelf]
-    var queue: PersistedMusicState
-}
-
 struct AppStorage {
     let root: URL
     let node: URL

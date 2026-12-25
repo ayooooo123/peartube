@@ -595,6 +595,7 @@ fun MusicPlayerFullScreen(
     lyricsByTrackKey: Map<String, String> = emptyMap(),
 ) {
     val state by model.musicState.collectAsState()
+    LaunchedEffect(state.currentTrack?.key) { model.recheckStoppedSaves() }
     val libraryEntries by model.entries.collectAsState()
     val catalog by model.catalog.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()

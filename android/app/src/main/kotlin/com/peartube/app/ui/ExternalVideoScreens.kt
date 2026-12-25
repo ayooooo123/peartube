@@ -161,6 +161,7 @@ fun ExternalVideoWatchScreen(
     }
 
     LaunchedEffect(url, source) {
+        model.recheckStoppedSaves()
         val alreadyLoaded = matchesRequestedVideo(watch, url)
         if (!alreadyLoaded && !loading) {
             model.loadExternalVideo(url = url, source = source)

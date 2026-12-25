@@ -1,5 +1,9 @@
 package com.peartube.app
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.Locale
 
 /**
@@ -43,13 +47,12 @@ class JobListOrder {
 
 /**
  * One running save. [jobId] is "" while the acquire request is in flight. Only a job list whose request
- * started at snapshot [after] or later can show the job. [seen] is true once such a list showed it running.
+ * started at snapshot [after] or later can show the job.
  * [acquireId] is the lowercase id that the saved item gets in the library.
  */
 data class ExternalSaveJob(
     val jobId: String = "",
     val after: Long = 0L,
-    val seen: Boolean = false,
     val acquireId: String = "",
     /** The job left the job list without an end, so only the library can show whether the item is saved. */
     val stopped: Boolean = false,
@@ -131,9 +134,9 @@ data class ExternalSaves(
     fun requestEnded(key: String): ExternalSaves = if (jobs[key]?.jobId == "") copy(jobs = jobs - key) else this
 
     /**
-     * Applies the job list of request [snapshot]. A job that this list no longer shows, after an earlier
-     * list showed it running, is stopped until a list shows it again or the library shows its item. A failed
-     * or cancelled job drops its key, so the button comes back.
+     * Applies the job list of request [snapshot]. A job that this list does not show is stopped until a list
+     * shows it again or the library shows its item. A failed or cancelled job drops its key, so the button
+     * comes back.
      */
     fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
         if (jobs.isEmpty()) return this
@@ -147,8 +150,8 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> left[key] = save.copy(stopped = save.seen)
-                job.isActive -> left[key] = save.copy(seen = true, stopped = false)
+                job == null -> left[key] = save.copy(stopped = true)
+                job.isActive -> left[key] = save.copy(stopped = false)
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }
@@ -158,6 +161,20 @@ data class ExternalSaves(
 
     private fun libraryId(job: AcquireJob): String = job.id.trim().lowercase(Locale.ROOT)
 }
+
+/**
+ * Calls [recheck] every 30 s for 10 minutes after the set of [stopped] saves changes, while it is not empty: the job
+ * list or the library can still show how such a save ended.
+ */
+suspend fun recheckWhileStopped(stopped: Flow<Set<Any>>, recheck: () -> Unit) =
+    stopped.distinctUntilChanged().collectLatest {
+        if (it.isNotEmpty()) {
+            repeat(20) {
+                delay(30_000L)
+                recheck()
+            }
+        }
+    }
 
 /**
  * The save states for the page of [watch]. [pageId] is the id that the save call used for its key.

@@ -84,6 +84,7 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
+import com.peartube.app.recheckWhileStopped
 import com.peartube.app.recordWatchedDiscoverUrl
 import com.peartube.app.refreshExternalStream
 import com.peartube.app.shouldRetryRefreshedStreamUrl
@@ -2774,6 +2775,8 @@ class TvModel(
             }
         }
 
+        scope.launch { recheckWhileStopped(_saves.map { it.stopped.keys }, ::recheckStoppedSaves) }
+
         scope.launch {
             worker.info.collect { recInfo ->
                 val url = recInfo?.apiUrl ?: _status.value?.apiUrl
@@ -3264,6 +3267,14 @@ class TvModel(
         _saves.value = next
         // Undispatched, the search takes its number now: a second done save before it runs needs no second search.
         if (next.needsSearch(library.mark())) scope.launch(start = CoroutineStart.UNDISPATCHED) { library.refresh() }
+    }
+
+    /** Looks again for the end of the stopped saves, in the job list and in the library. */
+    fun recheckStoppedSaves() {
+        if (_saves.value.stopped.isEmpty()) return
+        refreshAcquireJobs()
+        val load = library.state.value
+        if (!load.refreshing && !load.unlinked) scope.launch { library.refresh() }
     }
 
     /**

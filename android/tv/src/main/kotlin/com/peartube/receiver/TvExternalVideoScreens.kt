@@ -371,6 +371,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(route.url, route.source) {
+        model.recheckStoppedSaves()
         val current = watch
         val matchesRoute = current != null && (
             current.webpageUrl.equals(route.url, ignoreCase = true) ||

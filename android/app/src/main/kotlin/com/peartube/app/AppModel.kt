@@ -179,7 +179,7 @@ internal fun resolveStreamSaveState(
         if (job != null) {
             if (job.isDone) return StreamSaveState.Saved
             if (job.isActive) return StreamSaveState.Saving
-        } else {
+        } else if (k !in stoppedKeys) {
             return StreamSaveState.Saving
         }
     }
@@ -1563,6 +1563,8 @@ class AppModel(private val app: Application) {
     private var featuredCreatorsLoaded = false
     private var previousActiveJobIds: Set<String> = emptySet()
     private val jobLists = JobListOrder()
+    // The first job list request that can show the job of a streamed song's save, by job id.
+    private val streamingSaveAfter = HashMap<String, Long>()
     private var seenDoneJobIds: Set<String> = emptySet()
     private var seenDoneJobIdsSeeded = false
     private var lastLoadedApiUrl: String? = null
@@ -4430,6 +4432,7 @@ class AppModel(private val app: Application) {
             streamingSavedKeys.value = streamingSavedKeys.value + trackKeys
             streamingSaveJobs.value = streamingSaveJobs.value - trackKeys
         } else if (!job.isFailed) {
+            streamingSaveAfter[job.jobId] = jobLists.next
             streamingSaveJobs.value = streamingSaveJobs.value + trackKeys.associateWith { job.jobId }
         }
     }
@@ -4448,8 +4451,10 @@ class AppModel(private val app: Application) {
             saveJobMap = streamingSaveJobs.value,
             submittingKeys = streamingSubmittingKeys.value,
             savedKeys = streamingSavedKeys.value,
+            stoppedKeys = streamingStoppedKeys.value,
         )
         if (currentState == StreamSaveState.Saving || currentState == StreamSaveState.Saved) return
+        streamingSaveJobs.value = streamingSaveJobs.value - trackKeys
         streamingStoppedKeys.value = streamingStoppedKeys.value - trackKeys
 
         if (videoId.isNotBlank()) {
@@ -6126,9 +6131,20 @@ class AppModel(private val app: Application) {
             }
         }
         scope.launch {
+            val stopped = combine(externalSaves, streamingStoppedKeys) { saves, songs ->
+                saves.jobs.filterValues { it.stopped }.keys + songs
+            }
+            recheckWhileStopped(stopped, ::recheckStoppedSaves)
+        }
+        scope.launch {
+            val songPending = combine(streamingSaveJobs, streamingStoppedKeys) { saves, stopped ->
+                saves.keys.any { it !in stopped }
+            }
             while (true) {
-                val shouldPoll = combine(acquireJobs, showAddSheet, status, externalSaves) { jobs, sheetOpen, st, saves ->
-                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || saves.pending || jobs.any { it.isActive })
+                val shouldPoll = combine(
+                    acquireJobs, showAddSheet, status, externalSaves, songPending,
+                ) { jobs, sheetOpen, st, saves, song ->
+                    !st?.apiUrl.isNullOrBlank() && (sheetOpen || saves.pending || song || jobs.any { it.isActive })
                 }.first { it }
                 if (shouldPoll) {
                     refreshAcquireJobs()
@@ -6213,6 +6229,7 @@ class AppModel(private val app: Application) {
 
     fun onForeground() {
         inForeground = true
+        recheckStoppedSaves()
         backgroundLockJob?.cancel()
         backgroundLockJob = null
         vaultGraceJob?.cancel()
@@ -8281,63 +8298,73 @@ class AppModel(private val app: Application) {
         refreshAcquireJobs()
     }
 
+    /** Looks again for the end of the stopped saves, in the job list and in the library. */
+    fun recheckStoppedSaves() {
+        if (streamingStoppedKeys.value.isEmpty() && externalSaves.value.jobs.values.none { it.stopped }) return
+        refreshAcquireJobs()
+        refreshes.trySend(Unit)
+    }
+
     fun refreshAcquireJobs() {
-        if (status.value?.apiUrl.isNullOrBlank()) return
-        scope.launch {
-            val snapshot = jobLists.start()
-            // Strict: a job that the list leaves out is stopped, so a reply that is no job list must change nothing.
-            loopbackApi.listJobs(strict = true).onSuccess { jobs ->
-                if (!jobLists.accept(snapshot)) return@onSuccess
-                val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
-                val newlySeenDone = if (seenDoneJobIdsSeeded) {
-                    jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
-                } else {
-                    emptyList()
-                }
-                seenDoneJobIds = seenDoneJobIds + doneIds
-                seenDoneJobIdsSeeded = true
-                val newlyCompleted = jobs.filter {
-                    it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
-                }
-                val vanished = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
-                externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
-                val jobsById = jobs.associateBy { it.jobId }
-                val trackedSaves = streamingSaveJobs.value
-                if (trackedSaves.isNotEmpty()) {
-                    val remaining = LinkedHashMap<String, String>(trackedSaves.size)
-                    val newlySavedKeys = HashSet<String>()
-                    val stoppedKeys = HashSet<String>()
-                    for ((trackKey, jobId) in trackedSaves) {
-                        val job = jobsById[jobId]
-                        when {
-                            job == null && jobId in vanished -> stoppedKeys.add(trackKey)
-                            job == null -> Unit
-                            job.isDone -> newlySavedKeys.add(trackKey)
-                            job.isFailed -> Unit
-                            else -> remaining[trackKey] = jobId
-                        }
-                    }
-                    if (newlySavedKeys.isNotEmpty()) {
-                        streamingSavedKeys.value = streamingSavedKeys.value + newlySavedKeys
-                    }
-                    if (stoppedKeys.isNotEmpty()) {
-                        streamingStoppedKeys.value = streamingStoppedKeys.value + stoppedKeys
-                    }
-                    if (remaining.size != trackedSaves.size) {
-                        streamingSaveJobs.value = remaining
-                    }
-                }
-                if (newlyCompleted.isNotEmpty() || vanished.isNotEmpty()) {
-                    scheduleCatalogRefreshBurst()
-                    newlyCompleted.firstOrNull()?.let { done ->
-                        notice.value = "Saved ${done.title.ifBlank { "track" }} in library"
-                    }
-                }
-                previousActiveJobIds = jobs.filter { it.isActive }.map { it.jobId }.toSet()
-                acquireJobs.value = jobs
-                applyBackgroundPolicy()
+        scope.launch { loadAcquireJobs() }
+    }
+
+    /** Reads the job list and applies it. True when the engine answered with a job list. */
+    private suspend fun loadAcquireJobs(): Boolean {
+        if (status.value?.apiUrl.isNullOrBlank()) return false
+        val snapshot = jobLists.start()
+        // Strict: a job that the list leaves out is stopped, so a reply that is no job list must change nothing.
+        return loopbackApi.listJobs(strict = true).onSuccess { jobs ->
+            if (!jobLists.accept(snapshot)) return@onSuccess
+            val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
+            val newlySeenDone = if (seenDoneJobIdsSeeded) {
+                jobs.filter { it.isDone && it.jobId !in seenDoneJobIds }
+            } else {
+                emptyList()
             }
-        }
+            seenDoneJobIds = seenDoneJobIds + doneIds
+            seenDoneJobIdsSeeded = true
+            val newlyCompleted = jobs.filter {
+                it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
+            }
+            val vanished = previousActiveJobIds.any { oldId -> jobs.none { it.jobId == oldId } }
+            externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
+            val jobsById = jobs.associateBy { it.jobId }
+            val trackedSaves = streamingSaveJobs.value
+            if (trackedSaves.isNotEmpty()) {
+                val remaining = LinkedHashMap<String, String>(trackedSaves.size)
+                val newlySavedKeys = HashSet<String>()
+                val stoppedKeys = HashSet<String>()
+                for ((trackKey, jobId) in trackedSaves) {
+                    val job = jobsById[jobId]
+                    when {
+                        // A stopped save keeps its job, so a later list can show that it still runs or is done.
+                        job == null -> {
+                            remaining[trackKey] = jobId
+                            if (snapshot >= (streamingSaveAfter[jobId] ?: 0L)) stoppedKeys.add(trackKey)
+                        }
+                        job.isDone -> newlySavedKeys.add(trackKey)
+                        job.isFailed -> Unit
+                        else -> remaining[trackKey] = jobId
+                    }
+                }
+                if (newlySavedKeys.isNotEmpty()) {
+                    streamingSavedKeys.value = streamingSavedKeys.value + newlySavedKeys
+                }
+                streamingStoppedKeys.value = streamingStoppedKeys.value - trackedSaves.keys + stoppedKeys
+                streamingSaveJobs.value = remaining
+                streamingSaveAfter.keys.retainAll(remaining.values.toSet())
+            }
+            if (newlyCompleted.isNotEmpty() || vanished) {
+                scheduleCatalogRefreshBurst()
+                newlyCompleted.firstOrNull()?.let { done ->
+                    notice.value = "Saved ${done.title.ifBlank { "track" }} in library"
+                }
+            }
+            previousActiveJobIds = jobs.filter { it.isActive }.map { it.jobId }.toSet()
+            acquireJobs.value = jobs
+            applyBackgroundPolicy()
+        }.isSuccess
     }
 
     fun cancelOrDismissJob(jobId: String) {
@@ -9511,19 +9538,21 @@ class AppModel(private val app: Application) {
      * from this state and follows it (see the collector in init): its Save button stays off while a save of the
      * video runs, also in a player that plays the video again, and comes back when the save fails.
      */
-    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean {
+    private fun externalVideoSaveStarted(watch: DiscoverWatchResult): Boolean =
+        externalSaveStatusNow(watch).video.savingOrSaved
+
+    private fun externalSaveStatusNow(watch: DiscoverWatchResult): ExternalSaveStatus {
         val libraryIds = entries.value.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) }
         val activeAcquireIds = acquireJobs.value.mapNotNullTo(HashSet()) { job ->
             job.id.lowercase(Locale.ROOT).takeIf { job.isActive }
         }
-        val status = externalSaveStatus(
+        return externalSaveStatus(
             watch = watch,
             pageId = watch.id.ifBlank { watch.webpageUrl.trim() },
             saves = externalSaves.value,
             libraryIds = libraryIds,
             activeAcquireIds = activeAcquireIds,
         )
-        return status.video.savingOrSaved
     }
 
     fun playExternalVideoStream(
@@ -9615,6 +9644,9 @@ class AppModel(private val app: Application) {
     fun saveDiscoverVideo(watch: DiscoverWatchResult, audioOnly: Boolean = false) {
         val targetUrl = watch.webpageUrl.trim()
         if (targetUrl.isEmpty()) return
+        // A second tap starts no second save while one runs.
+        val shown = externalSaveStatusNow(watch)
+        if ((if (audioOnly) shown.audio else shown.video).savingOrSaved) return
         val submitKey = watch.id.ifBlank { targetUrl }
         val music = if (audioOnly) {
             MusicMeta(
@@ -9625,10 +9657,24 @@ class AppModel(private val app: Application) {
             null
         }
         val saveKey = externalSaveKey(submitKey, audioOnly)
+        val stopped = externalSaves.value.jobs[saveKey]?.takeIf { it.stopped }
         discoverSubmittingIds.value = discoverSubmittingIds.value + submitKey
         externalSaves.value = externalSaves.value.requested(saveKey)
         scope.launch {
             try {
+                // The job of a stopped save can be back: a retry then follows it, with no second save.
+                if (stopped != null) {
+                    if (!loadAcquireJobs()) {
+                        externalSaves.value = externalSaves.value.let { it.copy(jobs = it.jobs + (saveKey to stopped)) }
+                        error.value = "Could not save ${watch.title}."
+                        return@launch
+                    }
+                    val back = acquireJobs.value.firstOrNull { it.jobId == stopped.jobId && (it.isActive || it.isDone) }
+                    if (back != null) {
+                        externalSaves.value = externalSaves.value.submitted(saveKey, back, after = jobLists.next)
+                        return@launch
+                    }
+                }
                 val ytVid = if (audioOnly) extractYouTubeVideoId(targetUrl) else null
                 val direct = ytVid?.let {
                     acquireResolvedYouTubeTrack(

@@ -110,6 +110,10 @@ export function createChannelWriters(
     if (!selfHasAuthority && !writers.some((w) => w.role === 'owner' && w.key !== wHex)) {
       throw new Error('Cannot remove the last remaining owner device')
     }
+    // A local check only: apply still accepts the removal of a creator that an older version wrote.
+    if (wHex === primaryKey) {
+      throw new Error('This device made the channel and cannot be removed yet.')
+    }
     const purge = Boolean(purgeEntries)
     const rotate = Boolean(rotateEpoch)
     await append({ type: 'revoke', writer: wHex, purgeEntries: purge })

@@ -235,10 +235,14 @@ test(
     // Guard: a device cannot remove itself.
     await assert.rejects(() => b.revokeWriter(bWriter), /Cannot remove this device from itself/)
 
-    // Equal owner removal: paired device B revokes the founding device A!
-    const rev = await b.revokeWriter(aWriter)
-    assert.equal(rev.revoked, true)
-    assert.equal(rev.writer, aWriter)
+    // The founding device stays: the removal is refused on this device.
+    await assert.rejects(() => b.revokeWriter(aWriter), {
+      message: 'This device made the channel and cannot be removed yet.'
+    })
+    assert.equal((await b.identity()).writers.length, 2)
+
+    // An older version could still remove it. Its operation, written directly, applies as before.
+    await b.append({ type: 'revoke', writer: aWriter, purgeEntries: false })
 
     await until(
       async () => {

@@ -64,30 +64,31 @@ test(
       'device B becomes an owner'
     )
 
-    // Control: before removal, A's write lands and reaches B.
-    const before = await a.accountPut('watch:imdb:tt0841001', watch('imdb:tt0841001', 1_000))
+    // Control: before removal, B's write lands and reaches A. A also has B's `device:` record then, which names the
+    // account writer to remove: B wrote it earlier, when it claimed.
+    const before = await b.accountPut('watch:imdb:tt0841001', watch('imdb:tt0841001', 1_000))
     assert.equal(before.rev, 1)
     await until(
-      async () => (await b.accountGet('watch:imdb:tt0841001'))?.value.positionMs === 1_000,
+      async () => (await a.accountGet('watch:imdb:tt0841001'))?.value.positionMs === 1_000,
       45_000,
-      "B reads A's write"
+      "A reads B's write"
     )
 
-    const removed = await b.revokeWriter(a.status().writer)
+    const removed = await a.revokeWriter(b.status().writer)
     assert.equal(removed.revoked, true)
-    // B writes after the removal, so once A reads this record it has applied the removal too.
-    await b.accountPut('watch:imdb:tt0841002', watch('imdb:tt0841002', 2_000))
+    // A writes after the removal, so once B reads this record it has applied the removal too.
+    await a.accountPut('watch:imdb:tt0841002', watch('imdb:tt0841002', 2_000))
     await until(
-      async () => (await a.accountGet('watch:imdb:tt0841002'))?.value.positionMs === 2_000,
+      async () => (await b.accountGet('watch:imdb:tt0841002'))?.value.positionMs === 2_000,
       45_000,
-      "A reads B's write after the removal"
+      "B reads A's write after the removal"
     )
 
     await assert.rejects(
-      () => a.accountPut('watch:imdb:tt0841003', watch('imdb:tt0841003', 3_000)),
+      () => b.accountPut('watch:imdb:tt0841003', watch('imdb:tt0841003', 3_000)),
       (err) => err.code === 'ACCOUNT_WRITE_REJECTED',
       'a removed device cannot report an account write as saved'
     )
-    assert.equal(await a.accountGet('watch:imdb:tt0841003'), null)
+    assert.equal(await b.accountGet('watch:imdb:tt0841003'), null)
   }
 )

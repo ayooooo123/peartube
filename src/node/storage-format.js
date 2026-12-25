@@ -58,7 +58,8 @@ const IDENTITY_FIELDS = new Set([
   'mnemonic',
   'founded',
   'formerFounded',
-  'accessKeys'
+  'accessKeys',
+  'recovery'
 ])
 // The vault.enc payload fields this engine reads, likewise.
 export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])

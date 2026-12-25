@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:
 import { basename, dirname, join } from 'node:path'
 import { logger } from '#logger'
 import { deriveIdentityFromSeed, normalizeMnemonic, validateMnemonic } from '../src/mnemonic.js'
-import { seedHexFromMnemonic } from '../src/node/identity.js'
+import { seedHexFromMnemonic } from '../src/node/seed.js'
 import { assertStorageFormat, openStorageFolder } from '../src/node/storage-format.js'
 import { readLegacyIdentity } from '../src/node/migrate-helpers.js'
 import { API_PORT, HEX64 } from '../src/protocol.js'

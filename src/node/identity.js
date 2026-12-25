@@ -6,42 +6,15 @@ import {
   deriveIdentityFromSeed,
   formatAccessUri,
   generateMnemonic,
-  mnemonicToMasterSeed,
   normalizeMnemonic,
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
 import { writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
+import { createRecoveryWords } from './recovery-words.js'
+import { lockedError, parseOptionalSeed, seedHexFromMnemonic } from './seed.js'
 import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
-
-// The master seed of a recovery phrase as 64 hex. The seed buffer is wiped before it returns.
-export function seedHexFromMnemonic(phrase) {
-  const buf = mnemonicToMasterSeed(phrase)
-  try {
-    return b4a.toString(buf, 'hex')
-  } finally {
-    sodium.sodium_memzero(buf)
-  }
-}
-
-function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = false) {
-  const cleanSeed = String(masterSeed || '')
-    .trim()
-    .toLowerCase()
-  if (cleanSeed) {
-    if (HEX64.test(cleanSeed)) return cleanSeed
-    if (strict) throw new Error('Master seed must be 64 hex characters')
-    return ''
-  }
-  const cleanPhrase = normalizeMnemonic(mnemonic)
-  if (!cleanPhrase) return ''
-  if (!validateMnemonic(cleanPhrase)) {
-    if (strict) throw new Error('Invalid 12- or 24-word recovery phrase')
-    return ''
-  }
-  return seedHexFromMnemonic(cleanPhrase)
-}
 
 function validatePersistedIdentity(val) {
   if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
@@ -88,8 +61,8 @@ export function createIdentity({
   guest = false,
   onUpdate = null
 }) {
-  // Private 0600 identity/vault storage beside settings.json: holds ONLY the derived 32-byte masterSeed
-  // and subscriber epoch passes, never the 12-word phrase and never in Corestore.
+  // Private 0600 identity/vault storage beside settings.json, never in Corestore: the derived 32-byte masterSeed,
+  // subscriber epoch passes and, only sealed and only until a backup is confirmed, the 12 words (`recovery`).
   const identityFile = join(storage, 'identity.json')
   let vault = createVaultManager(storage)
   const lockListeners = new Set()
@@ -124,6 +97,17 @@ export function createIdentity({
   const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 
+  const recovery = createRecoveryWords(saved.recovery, {
+    account: () => ({
+      idVault,
+      seedHex: currentSeedHex,
+      channelKey: idVault?.channelKey || vault.metadata()?.channelKey,
+      locked: vault.isLocked()
+    }),
+    save: saveIdentity,
+    onUpdate
+  })
+
   if (vault.isConfigured()) {
     if (vaultKey) {
       try {
@@ -132,7 +116,10 @@ export function createIdentity({
         idVault = deriveIdentityFromSeed(currentSeedHex)
         loadAccessMap(unlocked.accessKeys)
         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-        if (unlocked.mnemonic) dirty = true
+        if (unlocked.mnemonic) {
+          dirty = true
+          recovery.sealLegacy(unlocked)
+        }
       } catch (err) {
         // A vault this engine cannot read is refused, never skipped like a wrong key.
         if (!bestEffortVaultKey || err.code === 'IDENTITY_UNREADABLE') throw err
@@ -159,17 +146,21 @@ export function createIdentity({
     dirty = Boolean(
       (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
+    recovery.sealLegacy(saved)
   }
   markStorageFormat(storage, format)
 
   function writePlaintextIdentity(payload) {
-    writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
+    const record = { ...payload, recovery: recovery.record(), ...extraFields }
+    writeJsonState(identityFile, record, { mode: 0o600, readBack: true })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
   function saveIdentity() {
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
+      // First, because the vault save below drops an older engine's plain words: a crash between the two keeps a copy.
+      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
       vault.saveUnlocked(
         { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
         {
@@ -179,7 +170,6 @@ export function createIdentity({
           sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
         }
       )
-      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
       dirty = false
       return
     }
@@ -195,8 +185,10 @@ export function createIdentity({
   function ensureVault() {
     if (vault.isLocked()) return null
     if (!idVault) {
-      currentSeedHex = seedHexFromMnemonic(generateMnemonic(12))
+      const words = generateMnemonic(12)
+      currentSeedHex = seedHexFromMnemonic(words)
       idVault = deriveIdentityFromSeed(currentSeedHex)
+      recovery.keep(words)
       dirty = true
     }
     return idVault
@@ -238,6 +230,8 @@ export function createIdentity({
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
+    // vault.enc holds no words, and identity.json is not read for them once it exists: they are on disk sealed first.
+    if (dirty) saveIdentity()
     const res = vault.setup({
       payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
       metadata: {
@@ -271,6 +265,7 @@ export function createIdentity({
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
     if (payload.mnemonic) {
       try {
+        recovery.sealLegacy(payload)
         saveIdentity()
         // ast-grep-ignore: js-no-empty-catch -- best-effort migration of legacy vault payload on unlock
       } catch {}
@@ -390,7 +385,7 @@ export function createIdentity({
 
   function beginSeedSwitch() {
     if (vault.isLocked()) {
-      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+      throw lockedError()
     }
     const hadFile = existsSync(identityFile)
     const prevRawFile = hadFile ? readFileSync(identityFile) : null
@@ -463,10 +458,10 @@ export function createIdentity({
 
   function ensureVaultPersisted() {
     if (vault.isLocked()) {
-      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+      throw lockedError()
     }
     const v = ensureVault()
-    if (!v) throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+    if (!v) throw lockedError()
     if (dirty) saveIdentity()
     onUpdate?.()
     return v
@@ -476,11 +471,11 @@ export function createIdentity({
     return Boolean(guest && !currentSeedHex && !vault.isConfigured())
   }
 
-  // The 12-word recovery phrase is shown strictly once at generation and never retained or revealed again.
   function vaultIdentityFields() {
     return {
       guest: isGuest(),
       mnemonicSet: Boolean(currentSeedHex || vault.isConfigured()),
+      wordsBackup: recovery.backup(),
       vaultConfigured: vault.isConfigured(),
       vaultLocked: vault.isLocked()
     }
@@ -540,6 +535,8 @@ export function createIdentity({
     saveIdentity,
     switchMasterSeed,
     switchMnemonic,
+    recoveryWords: recovery.reveal,
+    confirmRecoveryWords: recovery.confirm,
     addAccessKey,
     epochAccess,
     vaultIdentityFields

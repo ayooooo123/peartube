@@ -15,15 +15,19 @@ const REMOVED = 'This device was removed from the account. It cannot link other 
 const removed = (err) => err.message === REMOVED && err.code === 'device_removed'
 const opts = { timeout: 180_000 }
 
-async function until(fn, label, ms = 45_000) {
+async function until(fn, label, ms = 45_000, timedOut = (message) => new Error(message)) {
   const end = Date.now() + ms
   for (;;) {
     const value = await fn()
     if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
+    if (Date.now() > end) throw timedOut(`Timed out waiting for ${label}`)
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
 }
+
+// `until` for the behavior under test: a miss is a failed assertion, not a broken setup.
+const holds = (fn, label) =>
+  until(fn, label, 15_000, (message) => new assert.AssertionError({ message }))
 
 // A is the creator, B is linked with the words.
 async function account(t) {
@@ -104,7 +108,7 @@ test('a removed device makes no code and answers no TV, also after a restart', o
   const tv = await w.open('TV', { guest: true })
   const qr = tv.pairStart({ mode: 'candidate', deviceName: 'TV' }).qrPayload
   const refuses = async () => {
-    await until(() => {
+    await holds(() => {
       try {
         w.nodes.B.pairStart({ deviceName: 'B' })
         return false
@@ -130,7 +134,7 @@ test('a code made before the removal closes when the device learns of it', opts,
   const { uri } = w.nodes.B.pairStart({ deviceName: 'B' })
   await w.remove()
   await w.learns()
-  await until(() => !w.nodes.B.pairStatus().active, 'the code to close', 10_000)
+  await holds(() => !w.nodes.B.pairStatus().active, 'the code to close')
   const { settled } = await askWithCode(w, uri, 'D', 5_000)
   assert.equal((await settled).secret, undefined)
   assert.equal(w.nodes.B.pairStatus().pendingRequest, undefined)
@@ -149,7 +153,7 @@ test(
     const { requestId } = await request(b)
     await w.open('A')
     await w.learns()
-    await until(() => !b.pairStatus().active, 'the request to close', 10_000)
+    await holds(() => !b.pairStatus().active, 'the request to close')
     await assert.rejects(() => b.pairApprove(requestId), removed)
     const res = await settled
     assert.equal(res.secret, undefined)
@@ -165,7 +169,7 @@ test('a TV whose QR was scanned before the removal gets no secret', opts, async 
   const { requestId } = await b.pairAccept({ uri: qr, phoneName: 'B', timeoutMs: 30_000 })
   await w.remove()
   await w.learns()
-  await until(() => !b.pairStatus().accepting, 'the TV session to close', 10_000)
+  await holds(() => !b.pairStatus().accepting, 'the TV session to close')
   await assert.rejects(() => b.pairApprove(requestId), removed)
   assert.equal(b.pairStatus().lastEvent.reason, REMOVED)
   assert.equal(w.secret('TV'), '')
@@ -265,7 +269,7 @@ test('a removed device that was locked refuses after it is unlocked', opts, asyn
   await until(() => !b.channel.writable, 'B to lose its writer')
   assert.throws(() => b.pairStart({ deviceName: 'B' }), /Unlock your vault/)
   b.unlockVault({ passphrase: 'made up passphrase' })
-  await until(() => {
+  await holds(() => {
     try {
       b.pairStart({ deviceName: 'B' })
       return false

@@ -406,7 +406,7 @@ test('M1 Caveat 2: stale or same-candidate reconnect replaces pending request af
     account: { open: async () => {}, claimDevice: async () => {} },
     life: { closing: false },
     update: () => {}
-  }, { removal: null })
+  })
 
   async function noisePair () {
     let aToB, bToA

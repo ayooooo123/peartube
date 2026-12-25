@@ -17,7 +17,6 @@ import {
   derivePairSessionKey,
   encryptPairPayload
 } from '../pairing.js'
-import { createRemovalWatch } from './device-removal.js'
 import { createCandidateHost } from './pair-candidate-host.js'
 import { createCandidateDialer } from './pair-candidate-dialer.js'
 import { zeroizeBuf } from './pair-transport.js'
@@ -31,10 +30,10 @@ export function createDevicePairing(
     claimWithSeed = null,
     claimWithMnemonic = null,
     verifyCandidateLink = null,
-    inWriterOrder = (fn) => fn(),
-    removal = createRemovalWatch(ctx)
+    inWriterOrder = (fn) => fn()
   } = {}
 ) {
+  const { removal } = ctx
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
   // Each live pairJoin attempt's verification code ({ sasCode, deviceName, startedAt } or null),
   // in start order. Attempts run side by side (a retry with another code while the first still

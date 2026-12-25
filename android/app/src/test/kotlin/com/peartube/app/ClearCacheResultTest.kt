@@ -73,7 +73,8 @@ class ClearCacheResultTest {
         val model = AppModel(app)
         try {
             model.clearCache()
-            waitUntil { model.notice.value?.startsWith("Clearing") == false || model.error.value != null }
+            // Not model.error: a unit test has no worklet, so the model always reports a failed start there.
+            waitUntil { model.notice.value?.startsWith("Clearing") == false }
             assertTrue("the old store folder was offered to the engine", ShadowClearCacheEngineBridge.reclaims.get() > 0)
             return model.notice.value
         } finally {

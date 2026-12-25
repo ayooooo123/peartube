@@ -1541,7 +1541,7 @@ export async function createBlobs(ctx) {
   }
 
   async function hasRemoteChannelWriters() {
-    const writers = await ctx.channel.listWriters?.().catch((err) => {
+    const writers = await ctx.channel.listWriters?.({ complete: true }).catch((err) => {
       logger.debug('blobs listWriters failed:', err?.message || err)
       return null
     })
@@ -2663,8 +2663,10 @@ export async function createBlobs(ctx) {
         await ctx.channel.append({ type: 'remove', key: fullKey })
       }
 
+      // Another writer's title may still name this span, and this device may not rewrite it.
+      const listed = await hasLiveBlobReference(g.blobs, g.blob.blockOffset).catch(() => true)
       const clearEnd = Math.min(oldSlot.core.length, g.blob.blockOffset + g.blob.blockLength)
-      if (clearEnd > g.blob.blockOffset) {
+      if (!listed && clearEnd > g.blob.blockOffset) {
         await oldSlot.core.clear(g.blob.blockOffset, clearEnd)
         ensureBlockCounter(oldSlot.core)
         syncBlockCounter(oldSlot.core).catch(() => {})

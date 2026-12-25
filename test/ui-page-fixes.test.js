@@ -113,14 +113,36 @@ test(
       label: 'metadata card saved'
     })
     await addIndexer()
+    await until(
+      "document.querySelector('#toast').textContent === 'Saved'",
+      'metadata card confirmed'
+    )
+    await page.evalJs("dismissToast(); document.querySelector('#toast').textContent = ''")
     await press('externalSettingsCard', 'Save changes')
     await waitFor(async () => (await indexers()) === 1, { label: 'provider card saved' })
-    await until("document.querySelector('#extCfgMsg').textContent === 'Saved.'", 'save confirmed')
+    await until('!dirtyCards.size', 'provider card drawn again')
+    // The refresh after a save draws the whole tab again: the confirmation must outlive it.
+    await page.evalJs('renderSettings(true)')
+    await until("document.querySelector('#toast').textContent === 'Saved'", 'save confirmed')
     await press('externalSettingsCard', 'Remove')
     await new Promise((resolve) => setTimeout(resolve, 300))
     assert.equal(await indexers(), 1, 'Remove waits for Save too')
     await press('externalSettingsCard', 'Save changes')
     await waitFor(async () => (await indexers()) === 0, { label: 'removal saved' })
+
+    // What Save would send, with private routing off and then on.
+    const sends = (priv) =>
+      page.evalJs(`(() => {
+        const was = S.status.privateRouting
+        S.status.privateRouting = ${priv}
+        paintExternalSettings()
+        const patch = torrentSettings()
+        S.status.privateRouting = was
+        paintExternalSettings()
+        return ['dhtEnabled' in patch.torrent, 'shareMagnetIndex' in patch]
+      })()`)
+    assert.deepEqual(await sends(false), [true, true], 'Save sends both P2P switches')
+    assert.deepEqual(await sends(true), [false, false], 'private routing keeps the saved values')
   }
 )
 
@@ -208,6 +230,11 @@ test(
 
     await page.evalJs(
       `renderPreview('http://127.0.0.1:9/Harbor.Lights.mkv', ${JSON.stringify(identified(null))})`
+    )
+    assert.equal(
+      await page.evalJs("Boolean(document.querySelector('#addEpisode'))"),
+      true,
+      'the form offers to name the episode'
     )
     await page.evalJs("document.querySelector('#addEpisode').click()")
     await until(

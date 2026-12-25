@@ -11755,18 +11755,21 @@ function paintExternalSettings (host = $('extSettingsDyn')) {
 }
 
 // What the BitTorrent fields say. A switch that private routing holds off is not sent.
-function torrentPatch () {
-  const patch = {
-    torrent: {
-      enabled: $('extTorrentEnabled').checked,
-      cacheMaxMb: Number($('extTorrentCacheMb').value) || 2048,
-      seedingEnabled: $('extTorrentSeeding').checked,
-      maxUploadKbps: Number($('extTorrentUploadKbps').value) || 0,
-      seedRatioLimit: Number($('extTorrentRatio').value) || 0
-    }
+function torrentSettings () {
+  const btDht = $('extTorrentDht')
+  const shareMagnet = $('extShareMagnetIndex')
+  // As the switches were drawn, not as the relay is now: a switch drawn off by private routing is no choice.
+  const priv = btDht.disabled
+  const torrentPatch = {
+    enabled: $('extTorrentEnabled').checked,
+    cacheMaxMb: Number($('extTorrentCacheMb').value) || 2048,
+    seedingEnabled: $('extTorrentSeeding').checked,
+    maxUploadKbps: Number($('extTorrentUploadKbps').value) || 0,
+    seedRatioLimit: Number($('extTorrentRatio').value) || 0
   }
-  if (!$('extTorrentDht').disabled) patch.torrent.dhtEnabled = $('extTorrentDht').checked
-  if (!$('extShareMagnetIndex').disabled) patch.shareMagnetIndex = $('extShareMagnetIndex').checked
+  const patch = { torrent: torrentPatch }
+  if (!priv) torrentPatch.dhtEnabled = btDht.checked
+  if (!priv) patch.shareMagnetIndex = shareMagnet.checked
   if ($('extAllowClearnet')) patch.allowExternalOverClearnet = $('extAllowClearnet').checked
   return patch
 }
@@ -11836,7 +11839,7 @@ function externalSettingsCard () {
     if (dKey.value.trim() && !addDebrid()) return
     if ((iUrl.value.trim() || iKey.value.trim()) && !addIndexer()) return
     act(ev.currentTarget, async () => {
-      const patch = extDraft.torrent ? torrentPatch() : {}
+      const patch = extDraft.torrent ? torrentSettings() : {}
       if (extDraft.debrid) patch.debrid = extDraft.debrid
       if (extDraft.indexers) patch.indexers = extDraft.indexers
       if (extDraft.homeRelay) {
@@ -11847,7 +11850,7 @@ function externalSettingsCard () {
       }
       if (Object.keys(patch).length) extCfg = await api('/v1/external/config', { method: 'PUT', body: patch })
       redrawCard(card)
-      say('extCfgMsg', 'Saved.')
+      toast('Saved')
     }, 'extCfgMsg')
   }
 

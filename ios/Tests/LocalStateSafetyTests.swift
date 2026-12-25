@@ -194,16 +194,99 @@ final class LocalStateSafetyTests: XCTestCase {
 
     func testLinkWithoutLocalDataLeavesTheQueueBehind() async throws {
         let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
-        model.pendingLocalMigration = PendingLocalMigration(
-            mnemonic: Self.words, channelKey: "", accountKey: "", inviterName: "", localItemCount: 1, previousChannelKey: ""
-        )
-        await model.resolveLocalMigration(importLocal: false)
-        await model.refresh()
+        try await linkWithWords(model, addLocalData: false)
         XCTAssertNil(model.status["accountQueue"] as? [String])
         XCTAssertEqual(model.status["emptyQueueWrites"] as? Int, 0)
         model.entries = demoEntries
         XCTAssertEqual(model.music.queue.count, 0)
         XCTAssertEqual(queueOnDisk(), [])
+    }
+
+    // MARK: The question before a link
+
+    func testNotNowSendsNothingAndKeepsTheDataWithoutAVault() async throws { try await notNowKeepsTheData(vault: false) }
+    func testNotNowSendsNothingAndKeepsTheDataWithAVault() async throws { try await notNowKeepsTheData(vault: true) }
+
+    /// Also not at a later start, when a vault takes what is in the app's lists.
+    private func notNowKeepsTheData(vault: Bool) async throws {
+        try await linkNotNow(vault: vault)
+        let kept = try XCTUnwrap(try setAsideData().first)
+        XCTAssertEqual(kept.sources.map(\.key), [String(repeating: "c", count: 64)])
+        XCTAssertEqual(kept.history["a"]?.positionMs, 60_000)
+        XCTAssertEqual(kept.history["b"]?.positionMs, 90_000)
+        XCTAssertEqual(kept.creators.map(\.id), ["c"])
+        XCTAssertEqual(kept.shelves.map(\.peer), ["Peer"])
+        XCTAssertEqual(kept.queue.queueKeys, ["t1", "t2", "t3"])
+
+        let later = try await startAgain(account: .stores, vault: true)
+        XCTAssertEqual(sentKeys(later), [])
+        XCTAssertEqual(try setAsideData().count, 1)
+    }
+
+    /// Its own function, so that nothing holds the first model at the second start.
+    private func linkNotNow(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: vault)
+        model.discoverCreators = [creatorC]
+        try await linkWithWords(model, addLocalData: false)
+        XCTAssertEqual(sentKeys(model), [])
+        XCTAssertTrue(model.history.isEmpty, "It is no part of the linked account")
+        XCTAssertTrue(model.visitedShelves.isEmpty)
+        XCTAssertTrue(model.settings.sources.isEmpty)
+        XCTAssertEqual(model.status["creatorsRemoved"] as? Int, 1, "The engine would list the creator again")
+    }
+
+    func testCancelLeavesEverythingAsItWas() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        let asked = await model.linkWithRecoveryPhrase(Self.words)
+        XCTAssertTrue(asked, model.pairError ?? "")
+        XCTAssertNotNil(model.pendingLocalMigration, "The app must ask first")
+        model.pendingLocalMigration = nil
+        await model.refresh()
+        XCTAssertEqual(model.status["linked"] as? Bool, false)
+        XCTAssertEqual(sentKeys(model), [])
+        XCTAssertEqual(Set(model.history.keys), ["a", "b"])
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"])
+        XCTAssertFalse(exists("linked.json"))
+    }
+
+    func testAnEndBeforeTheAnswerLeavesEverythingAsItWas() async throws {
+        try await askAndEnd()
+        let model = try await startAgain(account: .linksToNoQueue, vault: false)
+        XCTAssertNil(model.pendingLocalMigration)
+        XCTAssertEqual(model.status["linked"] as? Bool, false)
+        XCTAssertEqual(sentKeys(model), [])
+        XCTAssertEqual(Set(model.history.keys), ["a", "b"])
+        XCTAssertEqual(model.settings.sources.map(\.key), [String(repeating: "c", count: 64)])
+    }
+
+    private func askAndEnd() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        _ = await model.linkWithRecoveryPhrase(Self.words)
+    }
+
+    /// Progress is sent at most every 10 seconds, so a write can wait while the person links the device.
+    func testAWaitingWatchWriteDoesNotReachTheLinkedAccount() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        play(model)
+        model.cast = ["session": ["state": ["entry": ["key": "playing", "id": "playing"], "positionMs": 610_000, "durationMs": 900_000]]]
+        model.recordProgress()
+        try await linkWithWords(model, addLocalData: false)
+        try await Task.sleep(for: .seconds(11))
+        await model.refresh()
+        XCTAssertEqual(sentKeys(model), [])
+        XCTAssertEqual(try setAsideData().first?.history["playing"]?.positionMs, 610_000)
+    }
+
+    private var creatorC: DiscoverCreator {
+        DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c", followedAt: 1_600_000_000_000)
+    }
+
+    private func sentKeys(_ model: AppModel) -> [String] { model.status.object("account").keys.sorted() }
+
+    private func setAsideData() throws -> [DataBeforeLink] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix(DataBeforeLink.filePrefix) }
+            .map { try JSONDecoder().decode(DataBeforeLink.self, from: Data(contentsOf: file($0))) }
     }
 
     // MARK: A link leaves the account's own entries alone
@@ -219,7 +302,7 @@ final class LocalStateSafetyTests: XCTestCase {
 
     func testLinkBringsWhatTheAccountLacksWithItsOldTime() async throws {
         let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
-        model.discoverCreators = [DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c", followedAt: 1_600_000_000_000)]
+        model.discoverCreators = [creatorC]
         try await linkWithWords(model)
         let follow = try XCTUnwrap(accountValue(model, followKey)?["addedAt"] as? Double)
         XCTAssertEqual(follow, 1, "Nobody followed it now, and this phone does not know when: any other entry must win")
@@ -351,9 +434,12 @@ final class LocalStateSafetyTests: XCTestCase {
         return model
     }
 
-    private func linkWithWords(_ model: AppModel) async throws {
-        let linked = await model.linkWithRecoveryPhrase(Self.words)
-        XCTAssertTrue(linked, model.pairError ?? "")
+    private func linkWithWords(_ model: AppModel, addLocalData: Bool = true) async throws {
+        let asked = await model.linkWithRecoveryPhrase(Self.words)
+        XCTAssertTrue(asked, model.pairError ?? "")
+        XCTAssertNotNil(model.pendingLocalMigration, "The app must ask first")
+        await model.resolveLocalMigration(importLocal: addLocalData)
+        XCTAssertNil(model.error)
         await model.refresh()
         XCTAssertEqual(model.status["linked"] as? Bool, true, "The test needs the other account")
     }
@@ -537,6 +623,7 @@ final class LocalStateSafetyTests: XCTestCase {
             const historyWrites = []
             const storedTwice = []
             let emptyQueueWrites = 0
+            let creatorsRemoved = 0
             let linked = false
             // Like the engine: of two entries the one with the newer time stays, also when it arrives later.
             const arrive = () => {
@@ -593,12 +680,13 @@ final class LocalStateSafetyTests: XCTestCase {
               accountState: () => ({ raw, tombstones: {} }),
               accountPut: put,
               identify: arrive,
+              'discover.creators.delete': () => (creatorsRemoved++, { removed: true, creators: [] }),
               'settings.get': () => phoneSettings,
               'settings.update': ({ slskUser, slskShare }) => Object.assign(phoneSettings, { slskUser, slskShare }),
             """#)
             .replacingOccurrences(of: "accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),", with: "accountMergePlan: queuePlan,")
             .replacingOccurrences(of: "() => { Bare.exit(3); return {} }", with: "() => ({ creator: followed, creators: [followed] })")
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ account: raw, plansAsked, historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ account: raw, creatorsRemoved, plansAsked, historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String) -> RecentWatchItem {
@@ -615,6 +703,10 @@ final class LocalStateSafetyTests: XCTestCase {
     private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: file(name).path) }
     private func clearFiles() {
         for name in [history, recents, shelves, music, "settings.json", "linked.json", SealedFurthest.fileName, sealedRecents, "furthest-positions.json"] {
+            try? FileManager.default.removeItem(at: file(name))
+        }
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where name.hasPrefix(DataBeforeLink.filePrefix) || name.hasSuffix(".old") {
             try? FileManager.default.removeItem(at: file(name))
         }
     }

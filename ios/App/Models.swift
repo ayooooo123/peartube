@@ -951,6 +951,26 @@ struct PendingLocalMigration: Identifiable, Equatable {
     }
 }
 
+/// What was on this device before it was linked, when the person did not add it to the account.
+struct DataBeforeLink: Codable {
+    static let filePrefix = "before-link-"
+    var sources: [SourceSpec]
+    var history: [String: WatchProgress]
+    var creators: [DiscoverCreator]
+    var shelves: [VisitedShelf]
+    var queue: PersistedMusicState
+}
+
+/// What was on this device before it was linked, when the person did not add it to the account.
+struct DataBeforeLink: Codable {
+    static let filePrefix = "before-link-"
+    var sources: [SourceSpec]
+    var history: [String: WatchProgress]
+    var creators: [DiscoverCreator]
+    var shelves: [VisitedShelf]
+    var queue: PersistedMusicState
+}
+
 struct AppStorage {
     let root: URL
     let node: URL
@@ -1019,12 +1039,16 @@ struct AppStorage {
     func writeSealed(_ sealed: Data, name: String) throws {
         try sealed.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
+    /// Fails if the file does not read back from disk.
+    func writeChecked(_ data: Data, name: String) throws {
+        try writeSealed(data, name: name)
+        guard try Data(contentsOf: privateFiles.appendingPathComponent(name)) == data else {
+            throw AppFailure("The saved copy does not read back.")
+        }
+    }
     /// The plain file goes only after its sealed replacement reads back from disk.
     func writeSealed(_ sealed: Data, name: String, replacing plain: String) throws {
-        try writeSealed(sealed, name: name)
-        guard try Data(contentsOf: privateFiles.appendingPathComponent(name)) == sealed else {
-            throw AppFailure("The sealed copy does not read back.")
-        }
+        try writeChecked(sealed, name: name)
         remove(plain)
     }
     /// Keeps a file under another name, out of the way of a new one.

@@ -1563,6 +1563,8 @@ class AppModel(private val app: Application) {
         context = app,
         scope = scope,
         dataDir = dataDir,
+        vaultConfigured = { vaultStatus.value.configured },
+        vaultLocked = { vaultStatus.value.configured && vaultStatus.value.locked },
         resolveStreamUrl = { entry -> resolveEntry(entry, forMusic = true) },
         prefetchLibraryTrack = { entry -> prefetchLibraryMusicEntry(entry) },
         fetchAutoplayTracks = { seed, excludeVideoIds ->
@@ -2525,7 +2527,10 @@ class AppModel(private val app: Application) {
         }
         val ms = musicState.value
         val track = ms.currentTrack
-        if (track != null && (ms.playing || ms.buffering || (musicSessionActive && !ms.pausedForVideo))) {
+        val hiddenByVault = track?.needsVault == true && vaultStatus.value.configured && vaultStatus.value.locked
+        if (track != null && !hiddenByVault &&
+            (ms.playing || ms.buffering || (musicSessionActive && !ms.pausedForVideo))
+        ) {
             val art = track.artUrl.takeIf { it.isNotBlank() }
                 ?: ExternalDiscoveryApi.cachedAlbumArtUrl(track.artist, track.album)
             return MediaSessionSnapshot(
@@ -6263,6 +6268,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = vaultStatus.value.copy(locked = true)
+            lockMusic()
         } else {
             pendingVaultLock = false
         }
@@ -6385,6 +6391,7 @@ class AppModel(private val app: Application) {
         pendingVaultLock = true
         val lockEpoch = vaultEpoch.incrementAndGet()
         vaultStatus.value = curVault.copy(locked = true)
+        lockMusic()
         if (!workerSuspended) {
             scope.launch {
                 val lockedStatus = runCatching {
@@ -6418,6 +6425,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             val lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = latestVault.copy(locked = true)
+            lockMusic()
             if (!workerSuspended) {
                 val lockedStatus = runCatching {
                     withTimeoutOrNull(8_000L) { worker.vaultLock() }
@@ -7037,7 +7045,7 @@ class AppModel(private val app: Application) {
     fun removeChannelEntry(key: String) {
         scope.launch {
             runCatching { worker.removeEntry(key) }
-                .onSuccess { notice.value = "Removed from channel"; refresh() }
+                .onSuccess { music.onEntryRemoved(key); notice.value = "Removed from channel"; refresh() }
                 .onFailure { error.value = it.message }
         }
     }
@@ -7623,6 +7631,7 @@ class AppModel(private val app: Application) {
                     // Flush sealed personal state and watched marks before the vault locks.
                     flushVaultPersonalState()
                     flushVaultFurthest()
+                    music.onVaultLock()
                     worker.vaultLock()
                 } ?: throw IllegalStateException("Locking the vault timed out. Try again.")
                 updateVaultStatus(locked)
@@ -7654,8 +7663,11 @@ class AppModel(private val app: Application) {
         vaultStatus.value = next
         if (next.configured) {
             markOnboardingCompleted()
+            // A new vault seals the saved queue at once.
+            if (!prev.configured) music.persistNow(notifyRemote = false)
         }
         if (next.configured && next.locked) {
+            lockMusic()
             clearSensitiveInMemoryState()
             if (inForeground && vaultKeychain.hasStoredKey() && !manualVaultLocked && !promptedForCurrentLock && !vaultBusy.value) {
                 promptedForCurrentLock = true
@@ -7683,6 +7695,12 @@ class AppModel(private val app: Application) {
                 accountSyncTriggers.trySend(Unit)
             }
         }
+    }
+
+    /** Stops a private song before the engine cuts its bytes, and takes its title out of the media controls. */
+    private fun lockMusic() {
+        music.onVaultLock()
+        syncMediaService()
     }
 
     private fun clearSensitiveInMemoryState() {

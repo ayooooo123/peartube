@@ -817,7 +817,7 @@ impl PearTube {
 
         card_section(
             "Streaming providers & indexers",
-            "PearTube checks your library, P2P relays, and P2P magnet index first, then falls back to Embedded BitTorrent, Debrid, Indexers, or Usenet.",
+            "PearTube checks your library, P2P relays, and P2P magnet index first, then falls back to Embedded BitTorrent, Debrid, Indexers, or Usenet. Provider settings stay on this device.",
             v_flex()
                 .gap_4()
                 .when_some(ext.error.clone(), |d, err| d.child(inline_error(err)))

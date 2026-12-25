@@ -902,6 +902,8 @@ fun ExternalStreamingSettingsSection(
             )
         }
 
+        Text(text = "Provider settings stay on this device.", color = Dim, fontSize = 12.5.sp)
+
         // --- 01 · DEBRID (Calm 1-Card Prompt when empty -> Illuminated Rack Modules + Header Add when populated) ---
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             EngravedSectionHeader(

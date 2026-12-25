@@ -541,7 +541,7 @@ fun TvProvidersScreen(model: TvModel) {
     ) {
         TvSectionHeader(
             title = "Providers & Sources",
-            subtitle = "Debrid, Indexers, Usenet, Direct Torrent, Home Relay handoff, and Ranking.",
+            subtitle = "Debrid, Indexers, Usenet, Direct Torrent, Home Relay handoff, and Ranking. Provider settings stay on this device.",
             trailing = {
                 TvFocusButton(
                     label = "Reload",

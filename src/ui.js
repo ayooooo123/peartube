@@ -9341,7 +9341,7 @@ $('pairApproveBtn').onclick = ev => act(ev.currentTarget, async () => {
   const reqId = S.pair && S.pair.pendingRequest ? S.pair.pendingRequest.requestId : ''
   const r = await api('/v1/pair/approve', { body: { requestId: reqId } })
   S.pair = r.pair
-  say('pairMsg', 'Approved ' + (r.deviceName || 'new device') + '. Everything will sync automatically.')
+  say('pairMsg', 'Approved ' + (r.deviceName || 'new device') + '. Your account will sync automatically. Provider settings stay on this device.')
   refresh()
 }, 'pairMsg')
 $('pairDenyBtn').onclick = ev => act(ev.currentTarget, async () => {
@@ -11655,7 +11655,7 @@ function externalSettingsCard () {
 
   return h('div', { class: 'card', id: 'externalSettingsCard' },
     h('h3', null, 'Streaming providers & indexers'),
-    h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired.'),
+    h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired. Provider settings stay on this device.'),
     dyn,
     addDebridForm,
     addIxForm,

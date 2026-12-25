@@ -763,7 +763,10 @@ final class AppModel: ObservableObject {
             var sanitized = next
             sanitized.mnemonic = ""
             try saveSettingsToDisk(sanitized)
-            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop(byPerson: false)
+            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close()
+            let wasPlaying = music.isPlaying
+            let queue = music.park()
+            if wasPlaying { music.onSaveState?(queue) }
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
             workerRestartsLeft = Self.workerRestartLimit
@@ -5563,7 +5566,6 @@ final class AppModel: ObservableObject {
         let savedCreators = discoverCreators
         let savedShelves = visitedShelves
         let savedSoulseek = soulseekSettings
-        let savedMusic = storage?.load("music-state.json", fallback: PersistedMusicState())
 
         var next = settings
         next.tracker = channelKey
@@ -5585,7 +5587,15 @@ final class AppModel: ObservableObject {
         clearVideoQueueState()
         clearActiveExternalPlayback()
         player.close()
-        music.stop(byPerson: false)
+        // A write that still waits belongs to the account before this one.
+        musicSyncTask?.cancel()
+        musicSyncTask = nil
+        let savedMusic = music.park()
+        // Without a time, any queue of the linked account is newer than this one.
+        var queue = importLocal ? savedMusic : PersistedMusicState()
+        queue.updatedAt = 0
+        music.loadPersisted(queue)
+        if !importLocal { storage?.remove("music-state.json") }
         settings = next
         entries = []
         status = [:]
@@ -5635,10 +5645,15 @@ final class AppModel: ObservableObject {
         await pullAccountSync()
 
         if importLocal {
+            // Only an account that is open and has no queue gets this one.
+            var accountLacksQueue = false
+            if let worker, running, !(vault.configured && vault.locked), let records = try? await accountRecords(worker) {
+                accountLacksQueue = !records.covers("music:state")
+            }
             await pushLocalStateSnapshot(
                 sources: savedSources,
                 history: savedHistory,
-                musicState: savedMusic,
+                musicState: accountLacksQueue ? savedMusic : nil,
                 creators: savedCreators,
                 shelves: savedShelves,
                 soulseek: savedSoulseek,

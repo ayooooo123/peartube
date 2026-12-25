@@ -143,7 +143,7 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(controller.queue.count, 1)
         XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The time of the other device")
 
-        controller.stop(byPerson: false)
+        controller.park()
         XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The app restarts its engine")
     }
 

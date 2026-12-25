@@ -1330,7 +1330,6 @@ class AppModel(private val app: Application) {
     private var lastMusicSyncAt = 0L
     private var lastMusicSyncTrackKey = ""
     private val appliedAccessKeyIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    @Volatile private var applyingRemoteSync = false
 
     val loopbackApi = LoopbackApi { status.value?.apiUrl }
     val acquireJobs = MutableStateFlow<List<AcquireJob>>(emptyList())
@@ -10523,8 +10522,8 @@ class AppModel(private val app: Application) {
         )
     }
 
+    /** Only a change that the person makes calls this and [pushAccountDelete]; what a sync applies is not sent back. */
     private fun pushAccountPut(key: String, value: JSONObject) {
-        if (applyingRemoteSync) return
         // A refused write is sealed again only for the account that sent it (Worker.vaultSealPending).
         val owner = vaultStatus.value.sealPublicKey
         scope.launch {
@@ -10556,7 +10555,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun pushAccountDelete(key: String) {
-        if (applyingRemoteSync) return
         // A refused delete is sealed again only for the account that sent it (Worker.vaultSealPending).
         val owner = vaultStatus.value.sealPublicKey
         scope.launch {
@@ -10587,7 +10585,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
-        if (applyingRemoteSync) return
         if (vaultStatus.value.configured && vaultStatus.value.locked) return
         val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
@@ -10624,7 +10621,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun syncMusicStateToAccount(snapshot: MusicState) {
-        if (applyingRemoteSync) return
         if (!snapshot.hasQueue && !snapshot.finished) return
         val currentTrackKey = snapshot.currentTrack?.key.orEmpty()
         if (currentTrackKey.isBlank() && !snapshot.finished) return
@@ -10724,24 +10720,18 @@ class AppModel(private val app: Application) {
         if (vaultStatus.value.locked || pendingVaultLock) return
         val localSnapshot = buildAccountLocalSnapshot()
         val plan = runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
-        applyingRemoteSync = true
-        try {
-            applyRemoteSourcesPlan(plan.sources)
-            applyRemoteWatchHistoryPlan(plan.watchHistory)
-            plan.musicState.apply?.let { music.applyRemoteState(it, entries.value) }
-            applyRemoteDiscoverCreatorsPlan(plan.discoverCreators)
-            applyRemoteAccessKeysPlan(plan.accessKeys)
-            plan.soulseek.apply?.let { mergeRemoteSoulseek(it) }
-            if (plan.visitedShelves.changed) {
-                visitedShelves.value = plan.visitedShelves.list
-                persistVisitedShelves(plan.visitedShelves.list)
-            }
-            plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
-        } finally {
-            applyingRemoteSync = false
+        applyRemoteSourcesPlan(plan.sources)
+        applyRemoteWatchHistoryPlan(plan.watchHistory)
+        plan.musicState.apply?.let { music.applyRemoteState(it, entries.value) }
+        applyRemoteDiscoverCreatorsPlan(plan.discoverCreators)
+        applyRemoteAccessKeysPlan(plan.accessKeys)
+        plan.soulseek.apply?.let { mergeRemoteSoulseek(it) }
+        if (plan.visitedShelves.changed) {
+            visitedShelves.value = plan.visitedShelves.list
+            persistVisitedShelves(plan.visitedShelves.list)
         }
-        // Album art parses URLs and writes a file per record, which held the main thread for seconds. It pushes
-        // nothing back to the account, so it also needs no place in the window that holds back pushes.
+        plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
+        // Album art parses URLs and writes a file per record, which held the main thread for seconds.
         withContext(albumArtIo) { mergeRemoteAlbumArt(plan.albumArt) }
     }
 

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 #if canImport(PearTube)
 @testable import PearTube
@@ -18,6 +19,8 @@ final class LocalStateSafetyTests: XCTestCase {
     private let shelves = "visited-shelves.json"
     private let music = "music-state.json"
     private let sealedRecents = "recent-watches.sealed"
+    private let positions = "furthest-positions.json"
+    private let likes = "liked-songs.json"
 
     override func setUp() async throws {
         savedOnboarding = UserDefaults.standard.object(forKey: onboardingKey)
@@ -92,6 +95,251 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertFalse(exists(history))
     }
 
+    // MARK: The person's change reaches the account
+
+    func testUnfollowDuringASyncReachesTheAccount() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        let followed = String(repeating: "c", count: 64)
+        try await duringASync(model) { await model.removeSource(followed) }
+        XCTAssertFalse(model.settings.sources.contains { $0.key == followed })
+        let changes = await accountChanges(model) { !$0.isEmpty }
+        XCTAssertEqual(changes, ["del source:\(followed)"], "Else the next sync follows the channel again")
+    }
+
+    func testProgressDuringASyncReachesTheAccount() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        try await duringASync(model) { self.play(model) }
+        let changes = await accountChanges(model) { !$0.isEmpty }
+        XCTAssertEqual(changes, ["put watch:playing"])
+    }
+
+    // MARK: Clear History
+
+    func testClearIsOneAccountRecordWithoutAVault() async throws { try await clearIsOneRecord(vault: false) }
+    func testClearIsOneAccountRecordWithAVault() async throws { try await clearIsOneRecord(vault: true) }
+
+    /// Deletes for each title would miss the titles that only another device knows.
+    private func clearIsOneRecord(vault: Bool) async throws {
+        let before = Date().timeIntervalSince1970 * 1000
+        let model = try await startWithSeededFiles(account: .stores, vault: vault)
+        let earlier = await accountChanges(model) { _ in true }
+        model.clearHistory()
+        let changes = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        let new = Array(changes.dropFirst(earlier.count))
+        XCTAssertEqual(new.count, 1, "\(new)")
+        let at = try XCTUnwrap(new.first.flatMap { Double($0.replacingOccurrences(of: "put watch-cleared:", with: "")) })
+        XCTAssertGreaterThanOrEqual(at, before)
+    }
+
+    func testClearRemovesWatchedRowsFromEveryFileAndNothingElse() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false) { try self.seedPositionsLikesAndOldCopy() }
+        model.clearHistory()
+        try assertNoWatchedRow()
+        try assertOtherListsStay(model)
+    }
+
+    func testClearWithAVaultRemovesSealedAndUnreadableFiles() async throws {
+        let model = try await startWithSeededFiles(account: .stores) { try self.seedPositionsLikesAndOldCopy() }
+        model.openLocalSeals(vmkHex: vmkHex)
+        try Data("damaged".utf8).write(to: file(history))
+        model.clearHistory()
+        try assertNoWatchedRow()
+        XCTAssertFalse(exists(sealedRecents))
+        XCTAssertFalse(exists(SealedFurthest.fileName))
+        XCTAssertFalse(exists(history))
+    }
+
+    func testClearOfAnotherDeviceRemovesOnlyOlderRowsFromTheFiles() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false, clearedAt: 1_700_000_000_000) {
+            try self.seedPositionsLikesAndOldCopy()
+            try AppStorage().save([self.recent("film"), self.recent("later", at: 1_700_000_000_001)], name: self.recents)
+        }
+        XCTAssertEqual(Set(model.history.keys), ["b"])
+        let storage = try AppStorage()
+        XCTAssertEqual(Set(storage.load(history, fallback: [String: WatchProgress]()).keys), ["b"])
+        XCTAssertEqual(storage.load(recents, fallback: [RecentWatchItem]()).map(\.id), ["later"])
+        XCTAssertEqual(Set(storage.load(positions, fallback: [String: FurthestPosition]()).keys), ["b"])
+        try assertOtherListsStay(model)
+    }
+
+    func testClearOfAnotherDeviceReachesSealedFilesThatOpenLater() async throws {
+        let key = try XCTUnwrap(SealedFurthest.key(vmkHex: vmkHex))
+        let model = try await startWithSeededFiles(account: .stores, clearedAt: 1_700_000_000_000) {
+            try SealedFurthest.seal([self.recent("film"), self.recent("later", at: 1_700_000_000_001)], key: key)
+                .write(to: self.file(self.sealedRecents))
+            try SealedFurthest.seal(self.seededPositions, key: key).write(to: self.file(SealedFurthest.fileName))
+        }
+        model.openLocalSeals(vmkHex: vmkHex)
+        let storage = try AppStorage()
+        let films = storage.readSealed(sealedRecents, empty: [RecentWatchItem](), key: key)
+        XCTAssertEqual(films?.map(\.id), ["later"])
+        let furthest = storage.readSealed(SealedFurthest.fileName, empty: [String: FurthestPosition](), key: key)
+        XCTAssertEqual(furthest.map { Set($0.keys) }, ["b"])
+    }
+
+    /// The clock of the clearing device was a day ahead. The engine then names only the times that device knew, and the
+    /// film watched here after the real clear is not among them.
+    func testClearFromAClockADayAheadKeepsWhatWasWatchedHereAfterIt() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let model = try await startWithSeededFiles(
+            account: .aheadClear, vault: false, clearedTimes: [1_700_000_000_000, 1_700_000_000_001]
+        ) {
+            try self.seedPositionsLikesAndOldCopy()
+            let storage = try AppStorage()
+            var rows = storage.load(self.history, fallback: [String: WatchProgress]())
+            rows["mine"] = WatchProgress(positionMs: 5_000, durationMs: 600_000, updatedAt: Double(now) + 0.7)
+            try storage.save(rows, name: self.history)
+            var furthest = self.seededPositions
+            furthest["mine"] = FurthestPosition(ms: 5_000, updatedAt: Double(now) + 0.7)
+            try storage.save(furthest, name: self.positions)
+            try storage.save([self.recent("mine", at: now), self.recent("film")], name: self.recents)
+        }
+        XCTAssertEqual(Set(model.history.keys), ["mine"])
+        XCTAssertEqual(model.recentWatches.map(\.id), ["mine"])
+        let storage = try AppStorage()
+        XCTAssertEqual(Set(storage.load(history, fallback: [String: WatchProgress]()).keys), ["mine"])
+        XCTAssertEqual(Set(storage.load(positions, fallback: [String: FurthestPosition]()).keys), ["mine"])
+        XCTAssertEqual(storage.load(recents, fallback: [RecentWatchItem]()).map(\.id), ["mine"])
+    }
+
+    /// With a vault, the old plain history goes only if the account holds it or the clear took it.
+    func testClearFromAClockADayAheadDoesNotCountALaterRowAsMoved() async throws {
+        let model = try await startWithSeededFiles(account: .aheadClear, clearedTimes: [1_700_000_000_000])
+        await model.refresh()
+        XCTAssertEqual(model.status["historyWrites"] as? [String], ["watch:b"], "Only the row that was not cleared moves")
+        XCTAssertFalse(exists(history))
+    }
+
+    /// The engine takes a clear as given if it is up to one minute ahead of this clock.
+    func testWatchingRightAfterAClearFromAClockSecondsAheadStays() async throws {
+        let ahead = (Date().timeIntervalSince1970 * 1000 + 50_000).rounded()
+        let model = try await startWithSeededFiles(account: .stores, vault: false, clearedAt: ahead)
+        XCTAssertEqual(model.history.count, 0)
+        play(model)
+        await model.pullAccountSync()
+        XCTAssertEqual(Set(model.history.keys), ["playing"])
+        XCTAssertEqual(Set(try AppStorage().load(history, fallback: [String: WatchProgress]()).keys), ["playing"])
+    }
+
+    /// The history row names the title, so an older copy with another time goes with it.
+    func testClearedHistoryRowTakesItsOtherCopiesAlong() async throws {
+        let model = try await startWithSeededFiles(account: .removesHistoryRowB, vault: false) {
+            let storage = try AppStorage()
+            try storage.save(["b": FurthestPosition(ms: 90_000, updatedAt: 1_600_000_000_000)], name: self.positions)
+            var film = self.recent("b-film", at: 1_600_000_000_000)
+            film.entryKey = "b"
+            try storage.save([film, self.recent("other")], name: self.recents)
+        }
+        XCTAssertEqual(Set(model.history.keys), ["a"])
+        let storage = try AppStorage()
+        XCTAssertEqual(storage.load(positions, fallback: [String: FurthestPosition]()).count, 0)
+        XCTAssertEqual(storage.load(recents, fallback: [RecentWatchItem]()).map(\.id), ["other"])
+    }
+
+    func testClearOnAClockDaysBehindCoversNewerRows() async throws {
+        let ahead = (Date().timeIntervalSince1970 * 1000 + 5 * 86_400_000).rounded()
+        let model = try await startWithSeededFiles(account: .stores, vault: false) {
+            try AppStorage().save(["a": WatchProgress(positionMs: 1, durationMs: 2, updatedAt: ahead)], name: self.history)
+        }
+        model.clearHistory()
+        let changes = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        let at = changes.compactMap { Double($0.replacingOccurrences(of: "put watch-cleared:", with: "")) }.max() ?? 0
+        XCTAssertGreaterThanOrEqual(at, ahead)
+        try assertNoWatchedRow()
+
+        play(model)
+        await model.pullAccountSync()
+        XCTAssertEqual(Set(model.history.keys), ["playing"], "Watched after the clear, on the slow clock")
+        let storage = try AppStorage()
+        XCTAssertEqual(Set(storage.load(history, fallback: [String: WatchProgress]()).keys), ["playing"])
+        XCTAssertEqual(Set(storage.load(positions, fallback: [String: FurthestPosition]()).keys), ["playing"])
+    }
+
+    /// The first clear came from a slow clock and left a row. With the clock corrected, the next clear takes it.
+    func testSecondClearRemovesWhatAClearFromAWrongClockLeft() async throws {
+        let model = try await startWithSeededFiles(
+            account: .stores, vault: false, clearedAt: 1_700_000_000_000, nextClearAt: 1_700_000_000_001
+        ) {
+            try self.seedPositionsLikesAndOldCopy()
+            try AppStorage().save([self.recent("film"), self.recent("later", at: 1_700_000_000_001)], name: self.recents)
+        }
+        XCTAssertEqual(Set(try AppStorage().load(history, fallback: [String: WatchProgress]()).keys), ["b"])
+        await model.pullAccountSync()
+        XCTAssertEqual(model.history.count, 0)
+        XCTAssertEqual(model.recentWatches.count, 0)
+        try assertNoWatchedRow()
+        try assertOtherListsStay(model)
+    }
+
+    func testWatchingWhileAClearWaitsStays() async throws {
+        let model = try await startWithSeededFiles(account: .refusesFirstClear, vault: false)
+        model.clearHistory()
+        play(model)
+        try await Task.sleep(for: .seconds(1))
+        await model.pullAccountSync()
+        await model.pullAccountSync()
+        XCTAssertFalse(model.watchClearWaiting)
+        XCTAssertEqual(Set(model.history.keys), ["playing"])
+        XCTAssertEqual(Set(try AppStorage().load(history, fallback: [String: WatchProgress]()).keys), ["playing"])
+    }
+
+    /// A lock empties the lists in memory, and with them the newest watch time.
+    func testClearAfterALockStillCoversRowsFromAClockAhead() async throws {
+        let ahead = (Date().timeIntervalSince1970 * 1000 + 5 * 86_400_000).rounded()
+        let model = try await startWithSeededFiles(account: .stores) {
+            try AppStorage().save(["a": WatchProgress(positionMs: 1, durationMs: 2, updatedAt: ahead)], name: self.history)
+        }
+        model.clearInMemoryPersonalState()
+        model.clearHistory()
+        let changes = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        let at = changes.compactMap { Double($0.replacingOccurrences(of: "put watch-cleared:", with: "")) }.max() ?? 0
+        XCTAssertGreaterThanOrEqual(at, ahead)
+    }
+
+    func testRefusedClearFromBeforeTheAccountOpenedIsSentLater() async throws {
+        let model = try await startWithSeededFiles(account: .opensAfterClear, vault: false)
+        model.clearHistory()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(model.watchClearWaiting)
+        await model.pullAccountSync()
+        let changes = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        XCTAssertEqual(changes.filter { $0.hasPrefix("put watch-cleared:") }.count, 1)
+        XCTAssertFalse(model.watchClearWaiting)
+    }
+
+    func testRefusedClearIsNeverSentToAnotherAccount() async throws {
+        let model = try await startWithSeededFiles(account: .switchesAfterClear, vault: false)
+        model.clearHistory()
+        try await Task.sleep(for: .seconds(1))
+        await model.pullAccountSync()
+        await model.refresh()
+        let changes = model.status["changes"] as? [String] ?? []
+        XCTAssertEqual(changes.filter { $0.hasPrefix("put watch-cleared:") }, [])
+        XCTAssertFalse(model.watchClearWaiting)
+    }
+
+    func testWaitingClearSaysSoUntilItIsSent() async throws {
+        let model = try await startWithSeededFiles(account: .queuesClear, vault: false)
+        XCTAssertFalse(model.watchClearWaiting)
+        model.clearHistory()
+        _ = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        await model.pullAccountSync()
+        XCTAssertTrue(model.watchClearWaiting)
+        await model.pullAccountSync()
+        XCTAssertFalse(model.watchClearWaiting, "The engine sent it")
+    }
+
+    func testClearThatWasRefusedIsSentAgain() async throws {
+        let model = try await startWithSeededFiles(account: .refusesFirstClear, vault: false)
+        model.clearHistory()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(model.watchClearWaiting)
+        await model.pullAccountSync()
+        let changes = await accountChanges(model) { $0.contains { $0.hasPrefix("put watch-cleared:") } }
+        XCTAssertEqual(changes.filter { $0.hasPrefix("put watch-cleared:") }.count, 1)
+        XCTAssertFalse(model.watchClearWaiting)
+    }
+
     // MARK: Recent watches stay on the device
 
     func testRecentWatchesStayUntilAKeyCanSealThem() async throws {
@@ -162,12 +410,80 @@ final class LocalStateSafetyTests: XCTestCase {
     // MARK: Helpers
 
     /// How the fake account answers a write.
-    private enum Account: String { case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory }
+    private enum Account: String {
+        case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory
+        case queuesClear, refusesFirstClear, opensAfterClear, switchesAfterClear, aheadClear, removesHistoryRowB
+    }
+
+    private let seededPositions = [
+        "a": FurthestPosition(ms: 60_000, updatedAt: 1_700_000_000_000),
+        "b": FurthestPosition(ms: 90_000, updatedAt: 1_700_000_000_001)
+    ]
+
+    private func seedPositionsLikesAndOldCopy() throws {
+        try AppStorage().save(seededPositions, name: positions)
+        SongCollectionStore(directory: folder, filename: likes).save([SavedSongRecord(id: "liked", title: "Song", artist: "Artist")])
+        let old = file("\(sealedRecents).copy.old")
+        try Data("sealed under an earlier vault".utf8).write(to: old)
+        let time = Date(timeIntervalSince1970: 1_600_000_000)
+        try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: old.path)
+    }
+
+    private func assertNoWatchedRow(line: UInt = #line) throws {
+        let storage = try AppStorage()
+        XCTAssertEqual(storage.load(history, fallback: [String: WatchProgress]()).count, 0, line: line)
+        XCTAssertEqual(storage.load(recents, fallback: [RecentWatchItem]()).count, 0, line: line)
+        XCTAssertEqual(storage.load(positions, fallback: [String: FurthestPosition]()).count, 0, line: line)
+        XCTAssertEqual(oldCopies(), [], line: line)
+    }
+
+    private func assertOtherListsStay(_ model: AppModel, line: UInt = #line) throws {
+        let storage = try AppStorage()
+        XCTAssertEqual(oldCopies(), [], line: line)
+        XCTAssertTrue(model.settings.sources.contains { $0.key == String(repeating: "c", count: 64) }, line: line)
+        XCTAssertEqual(storage.load(shelves, fallback: [VisitedShelf]()).map(\.peer), ["Peer"], line: line)
+        XCTAssertEqual(storage.load(music, fallback: PersistedMusicState()).queueKeys, ["song-1", "song-2"], line: line)
+        XCTAssertEqual(SongCollectionStore(directory: folder, filename: likes).load().map(\.id), ["liked"], line: line)
+    }
+
+    private func oldCopies() -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".old") }
+    }
+
+    /// The fake account's second merge plan, the first one after the start, adds this follow.
+    private static let syncedFollow = String(repeating: "d", count: 64)
+
+    /// Runs one sync and the person's `change` inside it: the sync adds a follow, and the fake engine takes two seconds
+    /// to answer that.
+    private func duringASync(_ model: AppModel, change: @escaping @MainActor () async -> Void) async throws {
+        var made: Task<Void, Never>?
+        let started = model.$settings
+            .first { $0.sources.contains { $0.key == Self.syncedFollow } }
+            .sink { _ in made = Task { @MainActor in await change() } }
+        await model.pullAccountSync()
+        started.cancel()
+        try await XCTUnwrap(made, "The sync did not add its follow").value
+    }
+
+    /// Every put and delete the fake account got, once `done` accepts them or five seconds are over.
+    private func accountChanges(_ model: AppModel, until done: ([String]) -> Bool) async -> [String] {
+        let end = Date().addingTimeInterval(5)
+        while true {
+            await model.refresh()
+            let changes = model.status["changes"] as? [String] ?? []
+            if done(changes) || Date() > end { return changes }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
 
     @discardableResult
     private func startWithSeededFiles(
         account: Account,
+        vault: Bool = true,
         locked: Bool = false,
+        clearedAt: Double = 0,
+        nextClearAt: Double = 0,
+        clearedTimes: [Int64] = [],
         alter: () throws -> Void = {}
     ) async throws -> AppModel {
         let storage = try AppStorage()
@@ -189,7 +505,11 @@ final class LocalStateSafetyTests: XCTestCase {
         settings.sources = [SourceSpec(key: String(repeating: "c", count: 64))]
         try alter()
 
-        hooks = try RuntimeHooks(script: Self.script(account, locked: locked))
+        hooks = try RuntimeHooks(
+            script: Self.script(
+                account, vault: vault, locked: locked, clearedAt: clearedAt, nextClearAt: nextClearAt, clearedTimes: clearedTimes
+            )
+        )
         let model = AppModel()
         self.model = model
         hooks.model = model
@@ -197,11 +517,15 @@ final class LocalStateSafetyTests: XCTestCase {
         try storage.save(settings, name: "settings.json")
         model.settings = settings
         await model.start()
-        XCTAssertTrue(model.vault.configured, "The test needs a running node with a vault")
+        XCTAssertNotNil(model.loopback, "The test needs a running node")
+        XCTAssertEqual(model.vault.configured, vault)
         return model
     }
 
-    private static func script(_ account: Account, locked: Bool) -> String {
+    /// Another device's clear is there from the start (`clearedAt`), or arrives with the second plan (`nextClearAt`).
+    private static func script(
+        _ account: Account, vault: Bool, locked: Bool, clearedAt: Double, nextClearAt: Double, clearedTimes: [Int64]
+    ) -> String {
         FakeWorker.healthy
             .replacingOccurrences(of: "const results = {", with: #"""
             const mode = '\#(account.rawValue)'
@@ -209,6 +533,14 @@ final class LocalStateSafetyTests: XCTestCase {
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             const historyWrites = []
             const storedTwice = []
+            const changes = []
+            let clearedAt = \#(Int64(clearedAt))
+            const clearedTimes = \#(clearedTimes)
+            if (mode === 'aheadClear') {
+              const ahead = Date.now() + 86400000
+              raw[`watch-cleared:${ahead}`] = { value: { at: ahead } }
+            }
+            let clearWaits = 0
             let refused = false
             const put = ({ key, value }) => {
               if (mode === 'refuses') throw new Error('Account write rejected')
@@ -216,21 +548,57 @@ final class LocalStateSafetyTests: XCTestCase {
                 refused = true
                 throw new Error('Account write rejected')
               }
+              const refusesClear = ['refusesFirstClear', 'opensAfterClear', 'switchesAfterClear'].includes(mode)
+              if (refusesClear && !refused && key.startsWith('watch-cleared:')) {
+                refused = true
+                throw new Error('Account write rejected')
+              }
+              if (key.startsWith('watch-cleared:')) {
+                // Like the engine: a clear that is more than a minute ahead of this clock sets no limit.
+                if (value.at <= Date.now() + 60000) clearedAt = Math.max(clearedAt, value.at)
+                changes.push(`put ${key}`)
+                if (mode !== 'queuesClear') return { key }
+                clearWaits = 1
+                return { key, queued: true, pendingCount: 1 }
+              }
               if (key.startsWith('watch:')) historyWrites.push(key)
               if (raw[key]) storedTwice.push(key)
               if (mode !== 'forgets') raw[key] = { value }
+              changes.push(`put ${key}`)
               return { key }
             }
+            const accountKey = () => {
+              if (mode === 'opensAfterClear' && !refused) return ''
+              return mode === 'switchesAfterClear' && refused ? 'other' : 'account'
+            }
             const results = {
-              vaultStatus: () => ({ configured: true, locked: \#(locked) }),
-              accountState: () => ({ raw, tombstones: {} }),
+              vaultStatus: () => ({ configured: \#(vault), locked: \#(locked) }),
+              accountDelete: ({ key }) => { delete raw[key]; changes.push(`del ${key}`); return { key } },
+              accountSyncStatus: () => ({ open: true, writable: true, accountKey: accountKey() }),
+              accountState: () => ({ raw, tombstones: {}, watchClearedAt: clearedAt, watchClearedTimes: clearedTimes }),
               accountPut: put,
             """#)
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice,")
+            .replacingOccurrences(
+                of: "if (method !== 'external.play')",
+                with: "if (method === 'addSource') return setTimeout(answer, 2000)\n      if (method !== 'external.play')"
+            )
+            .replacingOccurrences(
+                of: "(++plansAsked === busyPlan ? plan : {})",
+                with: """
+                ({
+                  ...(++plansAsked === 2 ? { sources: { add: [{ key: '\(syncedFollow)' }] } } : {}),
+                  watchClearedAt: (clearedAt = Math.max(clearedAt, plansAsked >= 2 ? \(Int64(nextClearAt)) : 0)),
+                  watchClearedTimes: clearedTimes,
+                  watchHistory: mode === 'removesHistoryRowB' ? { remove: ['b'] } : {},
+                  watchClearWaiting: clearWaits-- > 0
+                })
+                """
+            )
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, changes,")
     }
 
-    private func recent(_ id: String) -> RecentWatchItem {
-        RecentWatchItem(id: id, kind: "catalog", title: "Film", positionMs: 60_000, durationMs: 600_000, watchedAtMs: 1_700_000_000_000)
+    private func recent(_ id: String, at watchedAtMs: Int64 = 1_700_000_000_000) -> RecentWatchItem {
+        RecentWatchItem(id: id, kind: "catalog", title: "Film", positionMs: 60_000, durationMs: 600_000, watchedAtMs: watchedAtMs)
     }
 
     /// One step of playback on another device, which the app records like its own.
@@ -242,7 +610,11 @@ final class LocalStateSafetyTests: XCTestCase {
     private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
     private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: file(name).path) }
     private func clearFiles() {
-        for name in [history, recents, shelves, music, "settings.json", SealedFurthest.fileName, sealedRecents, "furthest-positions.json"] {
+        let named = [
+            history, recents, shelves, music, positions, likes, sealedRecents,
+            SealedFurthest.fileName, "settings.json", "watch-cleared.json", "watch-clear-unsent.json"
+        ]
+        for name in named + oldCopies() {
             try? FileManager.default.removeItem(at: file(name))
         }
     }

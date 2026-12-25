@@ -438,6 +438,8 @@ final class AppModel: ObservableObject {
     private var lastAppliedSoulseekSignature = ""
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
+    /// True while a Clear History waits on this device, so the other devices still show the old rows.
+    @Published private(set) var watchClearWaiting = false
     private var vaultMigrationCompleted = false
     private var vaultMigration: Task<Void, Never>?
     /// Set once the account holds the follows and relays of `settings.json`. Until then that file keeps its own.
@@ -499,7 +501,8 @@ final class AppModel: ObservableObject {
         try storage?.save(value, name: "settings.json")
     }
 
-    private func clearInMemoryPersonalState() {
+    /// Not private: the tests lock with it.
+    func clearInMemoryPersonalState() {
         history = [:]
         recentWatches = []
         becauseYouWatchedShelves = []

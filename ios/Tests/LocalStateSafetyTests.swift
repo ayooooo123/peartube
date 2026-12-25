@@ -381,13 +381,98 @@ final class LocalStateSafetyTests: XCTestCase {
         await model.addDataBeforeLink(try XCTUnwrap(model.filesBeforeLink.first))
         XCTAssertEqual(
             model.notice,
-            "Added, except: music queue. That was removed in your account. The old copy stays in a file on this iPhone."
+            "Added, except: 3 queued songs. The old copy stays in a file on this iPhone."
         )
         await model.refresh()
         XCTAssertNotNil(accountValue(model, "watch:a"), "The test needs a finished move")
         XCTAssertNil(accountValue(model, "music:state"))
         XCTAssertEqual(model.filesBeforeLink, [])
         XCTAssertEqual(try setAsideData().first?.queue.queueKeys, ["t1", "t2", "t3"])
+    }
+
+    /// The account keeps its own queue, so the one in the file is nowhere else.
+    func testSettingsRowKeepsTheFileIfTheAccountHasAnotherOlderQueue() async throws {
+        try await linkNotNow(vault: false)
+        let model = try await startAgain(account: .hasOlderQueue, vault: false)
+        await model.addDataBeforeLink(try XCTUnwrap(model.filesBeforeLink.first))
+        XCTAssertEqual(model.notice, "Added, except: 3 queued songs. The old copy stays in a file on this iPhone.")
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t3"])
+        XCTAssertEqual(try setAsideData().first?.queue.queueKeys, ["t1", "t2", "t3"])
+    }
+
+    func testSettingsRowWithOnlyTheChannelOfTheAccountKeepsTheFile() async throws {
+        let model = try await addKeptData(sources: [String(repeating: "e", count: 64)])
+        XCTAssertEqual(model.notice, "Nothing to add. The old copy stays in a file on this iPhone.")
+        XCTAssertTrue(try keptFileIsSetAside())
+    }
+
+    func testSettingsRowWithOnlyUnplayedVideosKeepsTheFile() async throws {
+        let model = try await addKeptData(history: ["zero": 0])
+        XCTAssertEqual(model.notice, "Nothing to add. The old copy stays in a file on this iPhone.")
+        XCTAssertTrue(try keptFileIsSetAside())
+    }
+
+    func testSettingsRowNamesWhatItDidNotAdd() async throws {
+        let model = try await addKeptData(sources: [String(repeating: "e", count: 64)], history: ["zero": 0, "played": 60_000])
+        XCTAssertEqual(
+            model.notice, "Added, except: 1 follow, 1 watched video. The old copy stays in a file on this iPhone."
+        )
+        XCTAssertTrue(try keptFileIsSetAside())
+        await model.refresh()
+        XCTAssertNotNil(accountValue(model, "watch:played"))
+        XCTAssertNil(accountValue(model, "watch:zero"))
+    }
+
+    private let keptFile = "before-link-test.json"
+
+    private func addKeptData(sources: [String] = [], history: [String: Double] = [:]) async throws -> AppModel {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        try await linkWithWords(model, addLocalData: false)
+        XCTAssertEqual(model.status.string("channel"), String(repeating: "e", count: 64))
+        let kept = DataBeforeLink(
+            sources: sources.map { SourceSpec(key: $0) },
+            history: history.mapValues { WatchProgress(positionMs: $0, durationMs: 600_000, updatedAt: 1_700_000_000_000) },
+            creators: [], shelves: [], queue: PersistedMusicState()
+        )
+        try AppStorage().save(kept, name: keptFile)
+        await model.addDataBeforeLink(FileBeforeLink(id: keptFile, title: ""))
+        return model
+    }
+
+    private func keptFileIsSetAside() throws -> Bool {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .contains { $0.hasPrefix(keptFile) && $0.hasSuffix(".old") }
+    }
+
+    // MARK: A link with a vault that is not open
+
+    private let unlockFirst = "Unlock PearTube first, then link again."
+
+    /// A pairing link opens its sheet above the lock screen.
+    func testLinkWithALockedVaultAsksToUnlockFirst() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: true, locked: true)
+        let joined = await model.joinDeviceWithInvite("code")
+        XCTAssertFalse(joined)
+        XCTAssertEqual(model.pairError, unlockFirst)
+        let linked = await model.linkWithRecoveryPhrase(Self.words)
+        XCTAssertFalse(linked)
+        XCTAssertEqual(model.pairError, unlockFirst)
+        XCTAssertNil(model.pendingLocalMigration)
+        XCTAssertTrue(exists(history))
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"])
+    }
+
+    /// The vault can also lock while the question is open. Without its key there is only plain text to write.
+    func testNotNowWritesNoPlainTextNextToAVault() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: true)
+        let asked = await model.linkWithRecoveryPhrase(Self.words)
+        XCTAssertTrue(asked, model.pairError ?? "")
+        await model.resolveLocalMigration(importLocal: false)
+        XCTAssertEqual(model.error, unlockFirst)
+        XCTAssertEqual(try setAsideData().count, 0)
+        XCTAssertEqual(Set(model.history.keys), ["a", "b"], "Nothing changes")
+        await model.refresh()
+        XCTAssertEqual(model.status["linked"] as? Bool, false)
     }
 
     func testARefusedWriteOfTheSettingsRowKeepsTheData() async throws { try await settingsRowKeepsTheData(.refuses) }
@@ -485,7 +570,9 @@ final class LocalStateSafetyTests: XCTestCase {
     private func setAsideData() throws -> [DataBeforeLink] {
         try FileManager.default.contentsOfDirectory(atPath: folder.path)
             .filter { $0.hasPrefix(DataBeforeLink.filePrefix) }
-            .map { try JSONDecoder().decode(DataBeforeLink.self, from: Data(contentsOf: file($0))) }
+            .map { name in
+                try XCTUnwrap(try AppStorage().readBeforeLink(name, key: SealedFurthest.key(vmkHex: vmkHex)))
+            }
     }
 
     // MARK: A link leaves the account's own entries alone
@@ -646,6 +733,8 @@ final class LocalStateSafetyTests: XCTestCase {
     }
 
     private func linkWithWords(_ model: AppModel, addLocalData: Bool = true) async throws {
+        // Like an unlock: what stays on the device is sealed then.
+        if model.vault.configured, !addLocalData { model.openLocalSeals(vmkHex: vmkHex) }
         let asked = await model.linkWithRecoveryPhrase(Self.words)
         XCTAssertTrue(asked, model.pairError ?? "")
         XCTAssertNotNil(model.pendingLocalMigration, "The app must ask first")

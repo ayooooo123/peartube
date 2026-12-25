@@ -986,6 +986,8 @@ impl MusicAudio {
     /// few seconds, also while paused. The queue stays on this Mac with its own date, so it does not look newer than the
     /// queue of the linked account.
     pub fn close_for_link(&mut self, queue: &mut MusicQueue, position_ms: u64) {
+        self.close();
+        queue.pending_remote = None;
         queue.saved_position_ms = position_ms;
     }
 

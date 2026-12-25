@@ -187,38 +187,86 @@ pub fn prepare(
     Some(vec![line(&NODE), line(&CAST)])
 }
 
+/// What `take_receiver` did. `locks` keep every other app off the same key; hold them until this app ends.
+#[derive(Debug)]
+pub struct Taken {
+    pub copied: bool,
+    /// What was wrong with the other place, if the key came from one of two.
+    pub passed_over: Option<NotTaken>,
+    pub locks: Vec<std::fs::File>,
+}
+
+/// Why the receiver must not start: the engine would make a new key, or run beside another app with the same one.
+#[derive(Debug, PartialEq)]
+pub enum NotTaken {
+    /// The old receiver runs, or a Mac app that casts without an account, with the old receiver's key.
+    InUse,
+    /// This file is there, and holds no key.
+    Damaged(PathBuf),
+    /// What could not be read or written, and why.
+    Failed(String),
+}
+
 /// Up to v0.5.0 the receiver kept its key and pairing secrets in the `cast/` of the Mac app. A receiver without a
 /// `cast/` of its own gets a copy, so the paired phones still find it and are let in. The old file is only read. This
 /// happens once: from then on `cast` is not empty, and what the receiver has there is never replaced.
 ///
-/// `app_roots` are the Mac app's folders in Caches and in Application Support. Returns whether it took one.
+/// `app_roots` are the Mac app's folders in Caches and in Application Support.
 pub fn take_receiver(
     app_roots: [&Path; 2],
     cast: &Path,
     exclude: impl Fn(&Path) -> io::Result<()>,
-) -> io::Result<bool> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+) -> Result<Taken, NotTaken> {
+    let locks = keep_others_off(app_roots)?;
     if !is_free(cast) {
-        return Ok(false);
+        return Ok(Taken { copied: false, passed_over: None, locks });
     }
-    // Application Support has the older key if both have one. It is read again at the end, because the Mac app may
-    // move the folder there at this moment.
-    let [caches, support] = app_roots;
-    let mut found = None;
-    for root in [support, caches, support] {
-        match std::fs::read(root.join("cast/receiver.json")) {
-            Ok(file) if is_receiver(&file) => {
-                found = Some(file);
-                break;
+    // Caches comes first. If both have a key, the old receiver ran again after the Mac app had moved the first one, and
+    // it answered with the one in Caches until now. If the Mac app moves the folder at this moment, it is found too.
+    let mut problem = None;
+    for root in app_roots {
+        let path = root.join("cast/receiver.json");
+        let file = match read_small(&path) {
+            Ok(file) => file,
+            Err(err) => {
+                let behind_a_link = storage_with(&root.join("cast"), &["receiver.json"]) == AccountStorage::Unreadable
+                    || (root.is_symlink() && !root.exists());
+                if err.kind() != io::ErrorKind::NotFound || behind_a_link {
+                    problem = Some(NotTaken::Failed(format!("{}: {err}", path.display())));
+                }
+                continue;
             }
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
+        };
+        match is_receiver(&file) {
+            // A key that cannot be read now may still come back, so that counts more.
+            None => problem = problem.or(Some(NotTaken::Damaged(path))),
+            Some(false) => {}
+            Some(true) => {
+                write_whole(&file, cast, exclude)
+                    .map_err(|err| NotTaken::Failed(format!("{}: {err}", cast.display())))?;
+                return Ok(Taken { copied: true, passed_over: problem, locks });
+            }
         }
     }
-    let Some(file) = found else { return Ok(false) };
-    // `cast` appears with the whole file in it, or not at all: then the next launch tries again.
+    problem.map_or(Ok(Taken { copied: false, passed_over: None, locks }), Err)
+}
+
+/// The engine's `receiver.json` has about 200 bytes. Of a much larger file only the start is read, which is no JSON.
+fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = Vec::new();
+    std::fs::File::open(path)?.take(64 * 1024).read_to_end(&mut file)?;
+    Ok(file)
+}
+
+/// `cast` appears with the whole file in it, or not at all: then the next launch tries again.
+fn write_whole(file: &[u8], cast: &Path, exclude: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let tmp = cast.with_extension("tmp");
+    if tmp.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+        std::fs::remove_file(&tmp)?;
+    }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&tmp)?;
     let _ = exclude(&tmp);
     let mut out = std::fs::OpenOptions::new()
@@ -227,20 +275,38 @@ pub fn take_receiver(
         .truncate(true)
         .mode(0o600)
         .open(tmp.join("receiver.json"))?;
-    out.write_all(&file)?;
+    out.write_all(file)?;
     out.sync_all()?;
     std::fs::rename(&tmp, cast)?;
-    Ok(true)
+    // The copy is there. If a power loss undoes the rename, the next launch makes it again.
+    let _ = cast.parent().map(|dir| std::fs::File::open(dir).and_then(|dir| dir.sync_all()));
+    Ok(())
 }
 
-/// Whether the receiver app wrote this file. The Mac app has one too if it cast without an account, under the engine's
-/// default name. No phone paired with that key, and two apps must not share one.
-fn is_receiver(file: &[u8]) -> bool {
-    let Ok(id) = serde_json::from_slice::<serde_json::Value>(file) else { return false };
-    let seed = id["seed"].as_str().unwrap_or_default();
-    seed.len() == 64
-        && seed.bytes().all(|b| b.is_ascii_hexdigit())
-        && id["name"].as_str().is_some_and(|name| name != "PearTube TV")
+/// Whether the receiver app wrote this `receiver.json`, or `None` if it holds no key. The Mac app has a file too if it
+/// cast without an account, under the engine's default name. No phone paired with that key.
+fn is_receiver(file: &[u8]) -> Option<bool> {
+    let id: serde_json::Value = serde_json::from_slice(file).ok()?;
+    let seed = id["seed"].as_str()?;
+    (seed.len() == 64 && seed.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id["name"] != "PearTube TV")
+}
+
+/// Two apps with one key take each other's phones. The engine locks this file of its store as long as it runs, and
+/// does not start if another process has the lock (v0.5.0 too). So the new receiver holds the old one's lock.
+fn keep_others_off(app_roots: [&Path; 2]) -> Result<Vec<std::fs::File>, NotTaken> {
+    let mut locks = Vec::new();
+    for cast in app_roots.map(|root| root.join("cast")) {
+        if read_small(&cast.join("receiver.json")).ok().and_then(|file| is_receiver(&file)) != Some(true) {
+            continue;
+        }
+        // Without a store, or without access to it, the old receiver does not run.
+        let Ok(store) = std::fs::File::open(cast.join("corestore/CORESTORE")) else { continue };
+        if matches!(store.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return Err(NotTaken::InUse);
+        }
+        locks.push(store);
+    }
+    Ok(locks)
 }
 
 /// Whether another process has a store in `dir`, or in a folder of it, open.
@@ -827,9 +893,8 @@ mod tests {
         let id = |name: &str| json!({ "name": name, "seed": "1f".repeat(32), "pairToken": "aa" }).to_string();
         let file = "cast/receiver.json";
         let take = |roots: &Roots| {
-            let cast = roots.support().join("own/cast");
-            let took = take_receiver([&roots.old(), &roots.support()], &cast, exclude_from_backup).unwrap();
-            (took, std::fs::read_to_string(cast.join("receiver.json")).ok())
+            let took = take(roots).unwrap().copied;
+            (took, std::fs::read_to_string(roots.support().join("own").join(file)).ok())
         };
         let old = id("PearTube Mac TV");
         // The Mac app may have moved its folder before the receiver starts.
@@ -850,12 +915,191 @@ mod tests {
             roots.write(&format!("Support/own/{file}"), &own);
             assert_eq!(take(&roots), (false, Some(own)), "{place}");
         }
-        for not_a_receiver in [id("PearTube TV"), old.replace("1f1f", "1f"), "{".into()] {
-            let roots = Roots::new(&[], &[]);
-            roots.write(&format!("Caches/{file}"), &not_a_receiver);
-            assert_eq!(take(&roots), (false, None), "{not_a_receiver}");
-        }
+        let roots = Roots::new(&[], &[]);
+        roots.write(&format!("Caches/{file}"), &id("PearTube TV"));
+        assert_eq!(take(&roots), (false, None), "the Mac app's own file");
         assert_eq!(take(&Roots::new(&[], &[])), (false, None));
+    }
+
+    const OWN: &str = "own/cast/receiver.json";
+    const OLD_LOCK: &str = "cast/corestore/CORESTORE";
+
+    fn take(roots: &Roots) -> Result<Taken, NotTaken> {
+        take_receiver([&roots.old(), &roots.support()], &roots.support().join("own/cast"), exclude_from_backup)
+    }
+
+    fn receiver(seed: &str) -> String {
+        json!({ "name": "PearTube Mac TV", "seed": seed.repeat(32), "pairToken": "aa" }).to_string()
+    }
+
+    /// Bytes, times and file numbers of the old place, folders included.
+    fn stamps(roots: &Roots) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut paths = roots.files("Caches");
+        paths.extend(["", "cast", "cast/corestore"].map(String::from));
+        let stamp = |path: String| {
+            let (meta, path) = (roots.old().join(&path).symlink_metadata().ok()?, roots.old().join(&path));
+            let times = (meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
+            Some(format!("{path:?} {} {times:?} {:?}", meta.ino(), std::fs::read(&path).ok()))
+        };
+        paths.into_iter().filter_map(stamp).collect()
+    }
+
+    /// A new key would lock out every paired phone for good, so the receiver must stop before the engine makes one.
+    #[test]
+    fn an_old_key_that_cannot_be_taken_stops_the_receiver_until_it_can() {
+        for state in ["no access", "link to a missing disk", "damaged", "empty", "no seed", "failing write"] {
+            let mut roots = Roots::new(&[], &[]);
+            let old = roots.old().join(CAST);
+            roots.write(&format!("Caches/{CAST}"), &receiver("1f"));
+            match state {
+                "no access" => roots.block("Caches/cast".into(), 0),
+                "link to a missing disk" => {
+                    std::fs::rename(roots.old().join("cast"), roots.root.join("disk")).unwrap();
+                    symlink("../no disk", roots.old().join("cast")).unwrap();
+                }
+                "damaged" => std::fs::write(&old, "{\"seed\":").unwrap(),
+                "empty" => std::fs::write(&old, "").unwrap(),
+                "no seed" => std::fs::write(&old, "{\"name\":\"PearTube Mac TV\"}").unwrap(),
+                // A folder is where the copy goes first.
+                _ => std::fs::create_dir_all(roots.support().join("own/cast.tmp/receiver.json")).unwrap(),
+            }
+            let before = stamps(&roots);
+            for start in 1..=2 {
+                match take(&roots) {
+                    Err(NotTaken::Damaged(file)) if ["damaged", "empty", "no seed"].contains(&state) => {
+                        assert_eq!(file, old, "{state}")
+                    }
+                    Err(NotTaken::Failed(why)) if state != "damaged" && state != "empty" && state != "no seed" => {
+                        let place = if state == "failing write" { roots.support() } else { roots.old() };
+                        assert!(why.contains(&place.display().to_string()), "{state}: {why}")
+                    }
+                    other => panic!("{state}, start {start}: {other:?}"),
+                }
+                assert!(!roots.support().join("own/cast").exists(), "{state}: the next start must try again");
+            }
+            assert_eq!(stamps(&roots), before, "{state}: the old folder is only read");
+            match state {
+                "no access" => roots.set_access(true),
+                "link to a missing disk" => symlink("disk", roots.root.join("no disk")).unwrap(),
+                "failing write" => std::fs::remove_dir(roots.support().join("own/cast.tmp/receiver.json")).unwrap(),
+                _ => std::fs::write(&old, receiver("1f")).unwrap(),
+            }
+            assert!(take(&roots).expect(state).copied, "{state}");
+            assert_eq!(std::fs::read_to_string(roots.support().join(OWN)).unwrap(), receiver("1f"), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_bad_file_in_one_place_does_not_hide_the_key_in_the_other() {
+        for (bad, good) in [("Support", "Caches"), ("Caches", "Support")] {
+            for state in ["a folder", "no access", "link to a missing disk", "damaged", "too large"] {
+                let mut roots = Roots::new(&[], &[]);
+                roots.write(&format!("{good}/{CAST}"), &receiver("1f"));
+                let file = roots.root.join(bad).join(CAST);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                match state {
+                    "a folder" => std::fs::create_dir(&file).unwrap(),
+                    "no access" => {
+                        std::fs::write(&file, receiver("2e")).unwrap();
+                        roots.block(format!("{bad}/{CAST}"), 0);
+                    }
+                    "link to a missing disk" => symlink("no disk", &file).unwrap(),
+                    "damaged" => std::fs::write(&file, "{").unwrap(),
+                    _ => std::fs::write(&file, " ".repeat(1 << 20) + &receiver("2e")).unwrap(),
+                }
+                let taken = take(&roots).unwrap_or_else(|why| panic!("{state} in {bad}: {why:?}"));
+                assert!(taken.copied, "{state} in {bad}");
+                assert_eq!(std::fs::read_to_string(roots.support().join(OWN)).unwrap(), receiver("1f"), "{state} in {bad}");
+                // The place that is read first is the only one that can be passed over.
+                assert_eq!(taken.passed_over.is_some(), bad == "Caches", "{state} in {bad}");
+                assert!(file.symlink_metadata().is_ok(), "{state} in {bad}: it stays");
+            }
+        }
+    }
+
+    /// While a key may be there that nobody can read now, the user is not offered a new pairing.
+    #[test]
+    fn a_key_that_cannot_be_read_counts_more_than_a_damaged_one() {
+        for (unreadable, damaged) in [("Support", "Caches"), ("Caches", "Support")] {
+            let roots = Roots::new(&[], &[]);
+            roots.write(&format!("{damaged}/{CAST}"), "{");
+            std::fs::create_dir_all(roots.root.join(unreadable).join(CAST)).unwrap();
+            let why = take(&roots).unwrap_err();
+            assert!(matches!(&why, NotTaken::Failed(why) if why.contains(unreadable)), "{unreadable}: {why:?}");
+            assert!(!roots.support().join("own/cast").exists(), "{unreadable}");
+        }
+    }
+
+    /// The Mac app of v0.5.1 moves the old key to Application Support. A v0.5.0 receiver that runs after that makes
+    /// another one in Caches, and answers with it until the update.
+    #[test]
+    fn of_two_old_keys_the_last_one_in_use_is_taken() {
+        let roots = Roots::new(&[], &[]);
+        roots.write(&format!("Support/{CAST}"), &receiver("1f"));
+        roots.write(&format!("Caches/{CAST}"), &receiver("2e"));
+        assert!(take(&roots).unwrap().copied);
+        assert_eq!(std::fs::read_to_string(roots.support().join(OWN)).unwrap(), receiver("2e"));
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_temporary_folder_does_not_block() {
+        for link in [false, true] {
+            let roots = Roots::new(&[], &["own/keep"]);
+            roots.write(&format!("Caches/{CAST}"), &receiver("1f"));
+            let tmp = roots.support().join("own/cast.tmp");
+            if link { symlink("nowhere", &tmp).unwrap() } else { std::fs::write(&tmp, "").unwrap() }
+            assert!(take(&roots).unwrap().copied, "link: {link}");
+            assert!(roots.support().join("own/cast").symlink_metadata().unwrap().is_dir(), "link: {link}");
+        }
+    }
+
+    /// The old receiver holds this lock as long as it runs, and does not start if another process has it. So does a
+    /// Mac app that casts without an account: it uses the same key.
+    #[test]
+    fn two_apps_never_use_one_receiver_key() {
+        for place in ["Caches", "Support"] {
+            let roots = Roots::new(&[], &[]);
+            roots.write(&format!("{place}/{CAST}"), &receiver("1f"));
+            roots.write(&format!("{place}/{OLD_LOCK}"), "");
+            let before = stamps(&roots);
+            let other_app = || std::fs::File::open(roots.root.join(place).join(OLD_LOCK)).unwrap();
+            // Closing is not enough here: a process that another test starts may have the file for a moment.
+            let quit = |lock: &std::fs::File| lock.unlock().unwrap();
+            let running = other_app();
+            running.try_lock().unwrap();
+            assert_eq!(take(&roots).err(), Some(NotTaken::InUse), "{place}: first start");
+            assert!(!roots.support().join("own").exists(), "{place}: nothing is copied while it runs");
+            quit(&running);
+
+            let taken = take(&roots).unwrap();
+            assert!(taken.copied, "{place}: it has ended");
+            assert!(other_app().try_lock().is_err(), "{place}: the old one must not start beside the new one");
+            taken.locks.iter().for_each(quit);
+
+            let running = other_app();
+            running.try_lock().unwrap();
+            assert_eq!(take(&roots).err(), Some(NotTaken::InUse), "{place}: a later start");
+            // Two receivers on one Mac do not work, whatever their keys are. The new one keeps its own.
+            roots.write(&format!("Support/{OWN}"), &receiver("2e"));
+            assert_eq!(take(&roots).err(), Some(NotTaken::InUse), "{place}: another key");
+            quit(&running);
+            assert!(!take(&roots).unwrap().copied, "{place}: another key");
+            assert_eq!(std::fs::read_to_string(roots.support().join(OWN)).unwrap(), receiver("2e"), "{place}");
+            assert_eq!(stamps(&roots), before, "{place}: the old folder is only read");
+        }
+    }
+
+    /// What is wrong with the old file does not matter to a receiver that has its own.
+    #[test]
+    fn a_receiver_with_its_own_key_starts_beside_a_damaged_old_one() {
+        for old in [receiver("1f"), "{".into(), String::new()] {
+            let roots = Roots::new(&[OLD_LOCK], &[]);
+            roots.write(&format!("Caches/{CAST}"), &old);
+            roots.write(&format!("Support/{OWN}"), &receiver("2e"));
+            assert!(!take(&roots).unwrap().copied, "{old}");
+            assert_eq!(std::fs::read_to_string(roots.support().join(OWN)).unwrap(), receiver("2e"), "{old}");
+        }
     }
 
     #[test]

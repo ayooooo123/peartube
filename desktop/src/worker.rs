@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::engine_folders;
+use crate::engine_folders::{self, NotTaken};
 use crate::ipc_hrpc::{HrpcClient, HrpcHandler, into_router};
 use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
@@ -1756,23 +1756,69 @@ pub fn prepare_engine_folders() -> bool {
     let rename = |old: &Path, new: &Path| std::fs::rename(old, new);
     if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, rename, engine_folders::exclude_from_backup) {
         log.iter().for_each(|line| eprintln!("{line}"));
-        // The receiver app has folders of its own since v0.5.1.
-        let (caches, support) = (STORE_DIR.with_file_name("PearTube"), DATA_DIR.with_file_name("PearTube"));
-        if *STORE_DIR != *DATA_DIR && support != *DATA_DIR {
-            let exclude = engine_folders::exclude_from_backup;
-            match engine_folders::take_receiver([&caches, &support], &FOLDERS.cast, exclude) {
-                Ok(true) => eprintln!("PearTube: took the pairing of the older receiver over"),
-                Ok(false) => {}
-                Err(err) => eprintln!("PearTube: did not take the pairing of the older receiver over: {err}"),
-            }
-        }
-        return true;
+        return take_old_receiver();
     }
     eprintln!("PearTube: another PearTube has the library in Caches open");
-    let alert = "display alert \"Another PearTube is open\" message \
-                 \"An older PearTube is using your library. Quit it, then open this one again.\"";
-    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert]).status();
+    alert("Another PearTube is open", "An older PearTube is using your library. Quit it, then open this one again.", "");
     false
+}
+
+/// The receiver app has folders of its own since v0.5.1 (`engine_folders::take_receiver`). If this returns `false`,
+/// the engine must not start: it would make a new key and lock out every paired phone, or share a key.
+fn take_old_receiver() -> bool {
+    static LOCKS: OnceLock<Vec<std::fs::File>> = OnceLock::new();
+    let (caches, support) = (STORE_DIR.with_file_name("PearTube"), DATA_DIR.with_file_name("PearTube"));
+    if *STORE_DIR == *DATA_DIR || support == *DATA_DIR {
+        return true;
+    }
+    let taken = engine_folders::take_receiver([&caches, &support], &FOLDERS.cast, engine_folders::exclude_from_backup);
+    if let Err(why) = &taken {
+        eprintln!("PearTube: did not take the pairing of the older receiver over: {why:?}");
+    }
+    match taken {
+        Ok(taken) => {
+            if taken.copied {
+                eprintln!("PearTube: took the pairing of the older receiver over");
+            }
+            if let Some(why) = taken.passed_over {
+                eprintln!("PearTube: another file of the older receiver was not used: {why:?}");
+            }
+            let _ = LOCKS.set(taken.locks);
+            true
+        }
+        Err(NotTaken::InUse) => {
+            let message = "An older PearTube Receiver, or PearTube, is using the pairing of this receiver. \
+                           Quit it, then open this one again.";
+            alert("Another PearTube is open", message, "");
+            false
+        }
+        Err(NotTaken::Failed(why)) => {
+            let message = format!(
+                "{why}\n\nPearTube Receiver did not start, so your phones stay paired. Fix this, then open it again."
+            );
+            alert("PearTube Receiver can't take over its paired phones", &message, "");
+            false
+        }
+        // Nobody can repair the key, so the user may go on without it.
+        Err(NotTaken::Damaged(file)) => {
+            let message = format!(
+                "This file is damaged: {}\n\nQuit if you can put a good copy back. If you start a new pairing, \
+                 you must pair every phone again.",
+                file.display()
+            );
+            let buttons = "buttons {\"Start New Pairing\", \"Quit\"} default button \"Quit\" cancel button \"Quit\"";
+            alert("PearTube Receiver can't read its paired phones", &message, buttons)
+        }
+    }
+}
+
+/// Shows a message and waits. Returns `false` if the user chose the cancel button in `buttons`, or nothing was shown.
+fn alert(title: &str, message: &str, buttons: &str) -> bool {
+    let show = format!("display alert (item 1 of argv) message (item 2 of argv) {buttons}");
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", &show, "-e", "end run", title, message])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Every receiver start names its folder. The worklet keeps the last one, so after a link in the same run the

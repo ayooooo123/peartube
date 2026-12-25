@@ -32,6 +32,7 @@ import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.SimilarTitlesLogic
+import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
@@ -7474,18 +7475,21 @@ class AppModel(private val app: Application) {
             "Biometrics / PIN",
         ).joinToString(" · ")
         scope.launch {
+            var newKeyId = ""
             try {
                 when (
                     val outcome = enrollBiometricVaultFlow(
                         deviceLabel = deviceLabel,
                         canAuthenticate = vaultKeychain::canAuthenticate,
+                        refusal = ::vaultSetupRefusal,
                         enrollAndWrap = { vmkBytes ->
                             suspendCancellableCoroutine { cont ->
                                 vaultKeychain.enrollAndWrap(
                                     activity = activity,
                                     vmkBytes = vmkBytes,
-                                    onSuccess = {
-                                        if (cont.isActive) cont.resume(Result.success(Unit))
+                                    onSuccess = { id ->
+                                        newKeyId = id
+                                        if (cont.isActive) cont.resume(Result.success(Unit)) else vaultKeychain.discard(id)
                                     },
                                     onError = { msg ->
                                         if (cont.isActive) cont.resume(Result.failure(IllegalStateException(msg)))
@@ -7494,7 +7498,13 @@ class AppModel(private val app: Application) {
                             }
                         },
                         vaultSetup = { params -> worker.vaultSetup(params) },
-                        clearStoredKey = vaultKeychain::clearStoredKey,
+                        onSaved = { vaultKeychain.activate(newKeyId) },
+                        clearStoredKey = {
+                            // The engine can have saved the vault although its reply was lost. Only proof that there
+                            // is no vault makes the new key useless.
+                            val after = currentVaultStatus()
+                            if (after != null && !after.configured && !vaultEncExistsOnDisk()) vaultKeychain.discard(newKeyId)
+                        },
                     )
                 ) {
                     is VaultEnrollmentResult.Success -> {
@@ -7518,10 +7528,34 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun unlockVaultWithBiometrics(activity: FragmentActivity) {
+    private suspend fun currentVaultStatus(): VaultStatus? = try {
+        withTimeoutOrNull(10_000L) { worker.vaultStatus() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Why this phone must not get a new vault now, or null. A phone with any sign of a vault keeps that vault. */
+    private suspend fun vaultSetupRefusal(): String? {
+        val live = currentVaultStatus()
+            ?: return "PearTube could not check the vault on this phone. Nothing was changed. Try again."
+        return when {
+            live.configured && live.locked -> "This phone already has a vault. Unlock it first. Nothing was changed."
+            !live.configured && (vaultKeychain.mayHoldVaultKey() || vaultEncExistsOnDisk()) ->
+                "This phone already has a vault key, so PearTube did not make a new one. Nothing was changed."
+            else -> null
+        }
+    }
+
+    fun unlockVaultWithBiometrics(activity: FragmentActivity) = unlockVaultWithKeys(activity, vaultKeychain.storedKeyIds())
+
+    /** Tries the first of [keyIds]; if the engine does not accept that key, it asks again for the next one. */
+    private fun unlockVaultWithKeys(activity: FragmentActivity, keyIds: List<String>) {
         if (vaultBusy.value) return
         if (activity.isFinishing || activity.isDestroyed) return
-        if (!vaultKeychain.hasStoredKey()) {
+        val keyId = keyIds.firstOrNull()
+        if (keyId == null) {
             vaultError.value = "No biometric vault key is stored on this device."
             return
         }
@@ -7535,6 +7569,7 @@ class AppModel(private val app: Application) {
         autoUnlockRequested.value = false
         vaultKeychain.authenticateAndUnwrap(
             activity = activity,
+            id = keyId,
             onSuccess = { vmkBytes ->
                 val vmkHex = try {
                     VaultKeychain.bytesToHex(vmkBytes)
@@ -7542,6 +7577,8 @@ class AppModel(private val app: Application) {
                     VaultKeychain.zeroize(vmkBytes)
                 }
                 scope.launch {
+                    var tryNextKey = false
+                    var keyOpenedVault = true
                     try {
                         applyBackgroundPolicy(forceResume = true)
                         val unlockParams = JSONObject().put("vmkHex", vmkHex)
@@ -7569,11 +7606,17 @@ class AppModel(private val app: Application) {
                                         worker.vaultUnlock(unlockParams)
                                     } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
                                 } else {
+                                    // Open already: that does not show which key opened it.
+                                    keyOpenedVault = false
                                     VaultUnlockResult(status = st, pending = emptyList())
                                 }
                             } else {
                                 throw firstErr
                             }
+                        }
+                        if (keyOpenedVault && unlocked.status.configured && !unlocked.status.locked) {
+                            runCatching { vaultKeychain.keepOnly(keyId) }
+                                .onFailure { android.util.Log.w("PearTube", "removing unused vault keys failed", it) }
                         }
                         pendingVaultLock = false
                         manualVaultLocked = false
@@ -7590,9 +7633,11 @@ class AppModel(private val app: Application) {
                         if (e is CancellationException) throw e
                         android.util.Log.e("PearTube", "unlockVaultWithBiometrics failed: ${e.message}", e)
                         vaultError.value = e.message ?: "Could not unlock vault."
+                        tryNextKey = e is WorkerException && keyIds.size > 1
                     } finally {
                         vaultBusy.value = false
                     }
+                    if (tryNextKey) unlockVaultWithKeys(activity, keyIds.drop(1))
                 }
             },
             onFailure = { failure ->
@@ -10438,7 +10483,6 @@ class AppModel(private val app: Application) {
         val localCreatorsSnapshot = discoverCreators.value
         val localShelvesSnapshot = visitedShelves.value
         val localSoulseekSnapshot = soulseekSettings.value
-        val hadBiometricVault = vaultStatus.value.configured || vaultKeychain.hasStoredKey()
 
         val initialClaim = runCatching {
             worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
@@ -10499,12 +10543,7 @@ class AppModel(private val app: Application) {
 
         val liveVault = runCatching { worker.vaultStatus() }.getOrNull()
         if (liveVault != null) updateVaultStatus(liveVault)
-        val alreadyUnlockedVault = liveVault?.configured == true && !liveVault.locked
-        if (hadBiometricVault && activity != null && vaultKeychain.canAuthenticate() && !alreadyUnlockedVault) {
-            enableBiometricVault(activity)
-        } else if (alreadyUnlockedVault) {
-            migrateAndScrubPlaintextPersonalFiles()
-        }
+        if (liveVault?.configured == true && !liveVault.locked) migrateAndScrubPlaintextPersonalFiles()
 
         refresh()
         syncFromAccount()

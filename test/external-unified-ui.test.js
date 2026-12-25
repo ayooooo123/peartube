@@ -169,14 +169,6 @@ test('src/ui.js single-file markup and controls match M4 unified UI contract', (
     uiHtml.includes('if (S.settings && !needsToken) loadExternalConfig()'),
     'External config preload is auth-gated'
   )
-  assert.ok(
-    uiHtml.includes('if (!priv) torrentPatch.dhtEnabled = btDht.checked'),
-    'Private routing preserves underlying dhtEnabled'
-  )
-  assert.ok(
-    uiHtml.includes('if (!priv) patch.shareMagnetIndex = shareMagnet.checked'),
-    'Private routing preserves underlying shareMagnetIndex'
-  )
 })
 
 test(
@@ -302,6 +294,19 @@ test(
   })()`),
       { label: 'Test BitTorrent result toast' }
     )
+    // What Save would send, with private routing off and then on.
+    const sends = (priv) =>
+      page.evalJs(`(() => {
+        const was = S.status.privateRouting
+        S.status.privateRouting = ${priv}
+        paintExternalSettings()
+        const patch = torrentPatch()
+        S.status.privateRouting = was
+        paintExternalSettings()
+        return ['dhtEnabled' in patch.torrent, 'shareMagnetIndex' in patch]
+      })()`)
+    assert.deepEqual(await sends(false), [true, true], 'Save sends both P2P switches')
+    assert.deepEqual(await sends(true), [false, false], 'Private routing keeps the saved values')
     assert.deepEqual(
       page.getErrors(),
       [],

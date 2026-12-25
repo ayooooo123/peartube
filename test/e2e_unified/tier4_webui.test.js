@@ -283,9 +283,10 @@ test('S5.1 Web UI: auth login, #externalSettingsCard embedded BitTorrent control
     if (btn) btn.setAttribute('data-e2e-pick', 'add-indexer')
   })()`)
   await page.click('[data-e2e-pick="add-indexer"]')
+  await page.click('#externalSettingsCard .save')
   await waitFor(
-    () => page.evalJs("(document.getElementById('extCfgMsg')?.textContent || '').includes('Indexer saved.')"),
-    { timeoutMs: 15_000, label: '#extCfgMsg Indexer saved.' }
+    () => page.evalJs("document.getElementById('extCfgMsg')?.textContent === 'Saved.'"),
+    { timeoutMs: 15_000, label: '#extCfgMsg Saved.' }
   )
 
   const cfgRes = await relayA.apiJson('/v1/external/config')

@@ -611,6 +611,12 @@ test('F8.T1: Web UI #settings updates External Providers and Embedded BitTorrent
     const txt = await page.evalJs("document.querySelector('#extSettingsDyn')?.innerText || ''")
     return txt.includes('stremio')
   }, { timeoutMs: 10_000, intervalMs: 100, label: 'Stremio indexer rendered in #extSettingsDyn' })
+  await page.click('#externalSettingsCard .save')
+  await waitFor(
+    () => page.evalJs("document.querySelector('#extCfgMsg')?.textContent === 'Saved.'"),
+    { timeoutMs: 10_000, intervalMs: 100, label: 'external settings saved' }
+  )
+
 
   await page.goto(`${relay.url}/#settings`)
   await page.waitForSelector('#externalSettingsCard', { visible: true })

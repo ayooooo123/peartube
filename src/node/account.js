@@ -23,7 +23,7 @@ import {
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
-import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
+import { foundsAccount, recordCreator, signsGenesis as localSignsGenesis } from './founder.js'
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
@@ -215,23 +215,18 @@ export async function createAccountSync(ctx) {
     }
 
     if (cancelled()) return
-    // A Create retried over an account first opened by key founded it there; that core never stores its signer.
-    const isExistingFounder =
-      (hasLocal && localHex === targetAccKey) || (await storeSignsGenesis(ns, targetAccKey))
-    // Connecting to a home relay or third-party content tracker does NOT mean joining another
-    // device's personal Account Autobee (which is keyed by idVault.accountKey).
-    // "Create channel" (`found`) names its own channel as the tracker and founds the account too.
-    const joiningOwnChannel = Boolean(
-      !ctx.opts.found && ctx.opts.tracker && ctx.opts.tracker === idVault?.channelKey
-    )
-    const isNewFounder =
-      !hasLocal &&
-      !joinOpt &&
-      !join &&
-      !ctx.identity.isGuest() &&
-      !joiningOwnChannel &&
-      (!founded || founded === idVault.channelKey)
-    const useFounder = Boolean(!canBlind && idVault && (isExistingFounder || isNewFounder))
+    const ownName = `account:${targetAccKey}`
+    const names = matchesLegacy ? ['account', ownName] : [ownName, 'account']
+    const useFounder =
+      !canBlind &&
+      (await foundsAccount(ctx, accountStore, {
+        names,
+        hasLocal,
+        localHex,
+        joining: joinOpt || join
+      }))
+    // A lock wipes the keys that the founder path below signs with.
+    if (cancelled()) return
     accountBee = new Autobee(ns, useFounder ? null : b4a.from(targetAccKey, 'hex'), {
       ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),
       apply: makeAccountApply(() => currentAccountKey),
@@ -248,6 +243,7 @@ export async function createAccountSync(ctx) {
     if (cancelled()) return
 
     if (useFounder && accountBee.local.length === 0 && localSignsGenesis(accountBee) && idVault) {
+      await recordCreator(accountBee)
       await accountBee.append(
         b4a.from(JSON.stringify({ type: 'init', owner: idVault.ownerPublicKey }))
       )

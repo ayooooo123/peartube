@@ -213,6 +213,7 @@ async function run() {
     const pub = await createNode({
       storage: d1,
       mnemonic: generateMnemonic(),
+      found: true,
       bootstrap: [{ host: '127.0.0.1', port: 1 }]
     })
     const sub = await createNode({

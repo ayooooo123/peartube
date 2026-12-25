@@ -134,6 +134,7 @@ test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, deni
     inviter = await createNode({
       storage: dirInv,
       mnemonic: PHRASE_OWNER,
+      found: true,
       bootstrap: testnet.bootstrap
     })
     candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
@@ -260,11 +261,13 @@ test('pairing candidate previously joined to another channel omits foreign write
     inviter = await createNode({
       storage: dirInv,
       mnemonic: PHRASE_OWNER,
+      found: true,
       bootstrap: testnet.bootstrap
     })
     other = await createNode({
       storage: dirOther,
       mnemonic: generateMnemonic(12),
+      found: true,
       bootstrap: testnet.bootstrap
     })
     await inviter.publish(
@@ -370,6 +373,7 @@ test('fresh-node pairJoin succeeds without pre-connecting and approve protects p
         inviter = await createNode({
           storage: dirInv,
           mnemonic: PHRASE_OWNER,
+          found: true,
           bootstrap: testnet.bootstrap
         })
         candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
@@ -405,6 +409,7 @@ test('fresh-node pairJoin succeeds without pre-connecting and approve protects p
       inviter = await createNode({
         storage: dirInv,
         mnemonic: PHRASE_OWNER,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
@@ -485,17 +490,20 @@ test(
       inviter = await createNode({
         storage: dirInv,
         mnemonic: PHRASE_OWNER,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
       strangerIdle = await createNode({
         storage: dirStr1,
         mnemonic: generateMnemonic(12),
+        found: true,
         bootstrap: testnet.bootstrap
       })
       strangerActive = await createNode({
         storage: dirStr2,
         mnemonic: generateMnemonic(12),
+        found: true,
         bootstrap: testnet.bootstrap
       })
 
@@ -736,6 +744,7 @@ test('Bug 3: lockVault ends active pairing session and rejects in-flight pairJoi
     inviter = await createNode({
       storage: dirInv,
       mnemonic: PHRASE_OWNER,
+      found: true,
       bootstrap: testnet.bootstrap
     })
     candidate = await createNode({ storage: dirCand, bootstrap: testnet.bootstrap })
@@ -778,11 +787,13 @@ test(
       inviter = await createNode({
         storage: dirInv,
         mnemonic: PHRASE_OWNER,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       other = await createNode({
         storage: dirOther,
         mnemonic: generateMnemonic(12),
+        found: true,
         bootstrap: testnet.bootstrap
       })
       await inviter.publish(
@@ -876,6 +887,7 @@ test(
       foreign = await createNode({
         storage: dirForeign,
         mnemonic: generateMnemonic(12),
+        found: true,
         bootstrap: testnet.bootstrap
       })
       inviter = await createNode({

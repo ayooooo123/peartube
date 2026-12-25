@@ -531,7 +531,12 @@ test(
     const d1Dir = tmp('creator-relay')
     const mnemonic = generateMnemonic()
     assert.equal(mnemonic.split(' ').length, 12, 'generated 12-word BIP-39 phrase')
-    const d1 = await createNode({ storage: d1Dir, bootstrap: testnet.bootstrap, mnemonic })
+    const d1 = await createNode({
+      storage: d1Dir,
+      bootstrap: testnet.bootstrap,
+      mnemonic,
+      found: true
+    })
     nodes.push(d1)
     const d1Ident = await d1.identity({ revealMnemonic: true })
     assert.equal(

@@ -209,7 +209,7 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
   let node = null
   let srv = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE, found: true, bootstrap: [] })
     const initialChannel = node.status().channel
     const setup = node.setupVault({
       passphrase: 'test-vault-passphrase',
@@ -411,7 +411,7 @@ test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and end
   const dir = mkdtempSync(join(tmpdir(), 'pt-vault-zero-'))
   let node = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE, found: true, bootstrap: [] })
     node.setupVault({ passphrase: 'zero-ram-passphrase', iterations: 10_000 })
 
     const pub = await node.publish(

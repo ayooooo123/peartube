@@ -158,7 +158,12 @@ test('two owner devices sync all state types, deletes, and stay isolated from pu
   let nodeB = null
   let stranger = null
   try {
-    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      mnemonic: PHRASE_A,
+      found: true,
+      bootstrap: dht.bootstrap
+    })
     nodeB = await createNode({
       storage: dirB,
       mnemonic: PHRASE_A,
@@ -307,7 +312,12 @@ test('blind-mirror locked relay syncs offline phones, and sealed pending deltas 
     assert.equal((await relay.accountSyncStatus()).open, true)
 
     // Phone A connects to Relay, encrypts vault, locks, queues a sealed watch delta, unlocks, and syncs to Relay.
-    phoneA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })
+    phoneA = await createNode({
+      storage: dirA,
+      mnemonic: PHRASE_A,
+      found: true,
+      bootstrap: dht.bootstrap
+    })
     await phoneA.connectPeer(relay.peerKey)
     phoneA.setupVault({ passphrase: 'phone-a-passphrase', iterations: 10_000 })
     phoneA.lockVault()
@@ -409,7 +419,7 @@ test('Bug 4: immediate re-lock after unlockVault preserves sealed-pending record
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-b4-'))
   let node = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, found: true, bootstrap: [] })
     node.setupVault({ passphrase: 'flush-race-passphrase', iterations: 10_000 })
     node.lockVault()
 
@@ -463,7 +473,7 @@ test('Bug 5: suspend() releases account-store RocksDB lock even without vault, r
   let node = null
   let probeStore = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, found: true, bootstrap: [] })
     assert.equal(node.vaultStatus().configured, false)
     await node.accountPut('shelf:preSuspend', { peer: 'preSuspend', visitedAt: 1000 })
     node.setCacheMaxBytes(100_000_000)
@@ -492,7 +502,7 @@ test('suspend() releases account-store RocksDB lock while vault is configured an
   let node = null
   let probeStore = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, found: true, bootstrap: [] })
     node.setupVault({ passphrase: 'suspend-keep-unlocked-pass', iterations: 10_000 })
     assert.equal(node.vaultStatus().configured, true)
     assert.equal(node.vaultStatus().locked, false)
@@ -558,6 +568,7 @@ test(
       nodeA = await createNode({
         storage: dirA,
         mnemonic: PHRASE_A,
+        found: true,
         bootstrap: testnet.bootstrap,
         privateRouting: true
       })
@@ -624,7 +635,7 @@ test('resume() with non-empty sealed-pending and unlocked vault flushes without 
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-resume-pending-'))
   let node = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, found: true, bootstrap: [] })
     node.setupVault({ passphrase: 'resume-pending-passphrase', iterations: 10_000 })
     node.lockVault()
 
@@ -997,7 +1008,7 @@ test('locked vault auto-seals accountPut/accountDelete, drains on unlock, expose
   const dir = mkdtempSync(join(tmpdir(), 'pt-acc-autoseal-'))
   let node = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE_A, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE_A, found: true, bootstrap: [] })
     const chKey = 'aa'.repeat(32)
     await node.accountPut(`source:${chKey}`, { key: chKey, kind: 'channel', alias: 'Initial' })
 
@@ -1127,7 +1138,12 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
     )
 
     // Come online with the owner founder peer, claim writer access, and verify sealed-pending drains automatically.
-    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      mnemonic: PHRASE_A,
+      found: true,
+      bootstrap: dht.bootstrap
+    })
     await nodeB.connectPeer(nodeA.peerKey)
     await nodeB.accountClaimDevice('Linked Phone')
 

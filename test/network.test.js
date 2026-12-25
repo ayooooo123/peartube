@@ -281,7 +281,7 @@ test('an acquire finished before first sync survives a restart and is announced'
   const net = await createTestnet(3)
   const isolated = await createTestnet(3)
   const mnemonic = generateMnemonic()
-  const a = await createNode({ storage: tmp(), bootstrap: net.bootstrap, mnemonic })
+  const a = await createNode({ storage: tmp(), bootstrap: net.bootstrap, mnemonic, found: true })
   const bytes = randomBytes(200 * 1024)
   const source = createServer((req, res) => res.end(bytes))
   await new Promise((resolve) => source.listen(0, '127.0.0.1', resolve))

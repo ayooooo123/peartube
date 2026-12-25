@@ -41,7 +41,12 @@ test(
   async (t) => {
     const testnet = await createTestnet(3)
     const masterSeed = randomBytes(32).toString('hex')
-    const a = await createNode({ storage: tmp('a'), bootstrap: testnet.bootstrap, masterSeed })
+    const a = await createNode({
+      storage: tmp('a'),
+      bootstrap: testnet.bootstrap,
+      masterSeed,
+      found: true
+    })
     const tracker = (await a.identity()).channel
     const b = await createNode({
       storage: tmp('b'),

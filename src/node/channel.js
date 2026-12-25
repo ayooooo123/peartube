@@ -6,7 +6,12 @@ import { createLandingTracker } from './channel-landings.js'
 import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
-import { settleChannelFounder } from './founder.js'
+import {
+  channelNamespaces,
+  holdsBlocks,
+  settleChannelFounder,
+  storeSignsGenesis
+} from './founder.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -44,8 +49,9 @@ export async function createChannel(ctx) {
   if (!isGuest && joinOpt && initialVault && !targetKey) targetKey = initialVault.channelKey
 
   const explicitTracker = Boolean(targetKey)
+  const joining = joinOpt && explicitTracker
   let founderKeyPair = null
-  let founderChannelKey = null
+  let createdHere = false
   let chNs = null
   let initScope = 'channel:primary'
 
@@ -54,42 +60,29 @@ export async function createChannel(ctx) {
     chNs = ctx.storage.store.namespace('channel:guest')
     initScope = 'channel:guest'
   } else {
-    if (!joinOpt && !ctx.identity.isVaultLocked() && targetKey) {
-      const idVault = ctx.identity.idVault
-      if (
-        idVault &&
-        idVault.channelKey === targetKey &&
-        (ctx.opts.found || ctx.identity.foundedKey() === targetKey)
-      ) {
-        founderKeyPair = idVault.genesisKeyPair
-        founderChannelKey = targetKey
-        targetKey = null
-      }
-    }
-    if (!targetKey && !founderKeyPair) {
-      if (ctx.identity.isVaultLocked()) {
-        const meta = ctx.identity.vaultMetadata()
-        targetKey = ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
-      } else {
-        const ensuredVault = ctx.identity.ensureVault()
-        if (
-          ensuredVault &&
-          ctx.identity.foundedKey() &&
-          ctx.identity.foundedKey() !== ensuredVault.channelKey
-        ) {
-          targetKey = ensuredVault.channelKey
-        } else if (ensuredVault) {
-          founderKeyPair = ensuredVault.genesisKeyPair
-          founderChannelKey = ensuredVault.channelKey
-        }
-      }
-    } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
+    if (ctx.identity.isVaultLocked()) {
+      const meta = ctx.identity.vaultMetadata()
+      targetKey ||= ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
+    } else if (!targetKey) {
+      targetKey = ctx.identity.ensureVault().channelKey
+    } else if (!joining) {
       ctx.identity.ensureVault()
     }
 
-    const nsKey = targetKey || founderChannelKey
-    initScope = nsKey ? `channel:${nsKey}` : 'channel:primary'
+    initScope = targetKey ? `channel:${targetKey}` : 'channel:primary'
     chNs = ctx.storage.store.namespace(initScope)
+    if (targetKey) {
+      // Runs for every open by key too: it repairs the own-log record that a faulty start replaced.
+      const { store } = ctx.storage
+      createdHere = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
+      const idVault = ctx.identity.idVault
+      if (!joining && idVault?.channelKey === targetKey) {
+        createdHere ||=
+          Boolean(ctx.opts.found || ctx.identity.seedIsNew()) &&
+          !(await holdsBlocks(store, targetKey))
+        if (createdHere) founderKeyPair = idVault.genesisKeyPair
+      }
+    }
   }
   const scopedChNs = ctx.replication.scopeStore(chNs, initScope)
   const wakeup = ctx.replication.wakeupFor(initScope)
@@ -114,7 +107,8 @@ export async function createChannel(ctx) {
       info && !info.isRemoved && Math.max(info.weight || 0, info.maxWeight || 0) >= 2
     )
   }
-  channel = new Autobee(scopedChNs, targetKey ? b4a.from(targetKey, 'hex') : null, {
+  const openKey = targetKey && !founderKeyPair ? b4a.from(targetKey, 'hex') : null
+  channel = new Autobee(scopedChNs, openKey, {
     ...(founderKeyPair ? { keyPair: founderKeyPair } : {}),
     apply: primaryApply,
     update: (view, changes) => {
@@ -151,7 +145,9 @@ export async function createChannel(ctx) {
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
   let channelHasEntries = false
-  if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
+  if (!isGuest) {
+    await settleChannelFounder(ctx, channel, { primaryKey, founding: Boolean(founderKeyPair) })
+  }
   logger.event('info', 'channel', 'open', {
     writable: channel.writable,
     founder: ctx.identity.foundedKey() === primaryKey,
@@ -159,8 +155,7 @@ export async function createChannel(ctx) {
   })
   const hasLocalOps = !isGuest && channel.local.length > 1
   let usePrimaryChannel =
-    !isGuest &&
-    (explicitTracker || Boolean(targetKey) || initialSources.length === 0 || hasLocalOps)
+    !isGuest && (explicitTracker || Boolean(openKey) || initialSources.length === 0 || hasLocalOps)
 
   const VIEW_READ_TIMEOUT_MS = 5_000
   const isViewUnavailable = (err) =>
@@ -528,6 +523,7 @@ export async function createChannel(ctx) {
     channel,
     isGuest,
     primaryKey,
+    createdHere,
     wakeup,
     writerCores,
     landedCores,

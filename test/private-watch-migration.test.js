@@ -346,7 +346,8 @@ test(
     const seedNode = await createNode({
       storage: storageDir,
       bootstrap: testnet.bootstrap,
-      mnemonic
+      mnemonic,
+      found: true
     })
     const perVideoPub = await seedNode.publish(
       { id: 'imdb:tt0500001', title: 'Per-Video Movie' },

@@ -43,42 +43,6 @@ function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = fal
   return seedHexFromMnemonic(cleanPhrase)
 }
 
-function validatePersistedIdentity(val) {
-  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
-  if (val.masterSeed !== undefined) {
-    if (typeof val.masterSeed !== 'string') return false
-    const clean = val.masterSeed.trim().toLowerCase()
-    if (clean && !HEX64.test(clean)) return false
-  }
-  if (val.mnemonic !== undefined) {
-    if (typeof val.mnemonic !== 'string') return false
-    const clean = normalizeMnemonic(val.mnemonic)
-    if (clean && !validateMnemonic(clean)) return false
-  }
-  if (val.founded !== undefined) {
-    if (typeof val.founded !== 'string') return false
-    const clean = val.founded.trim().toLowerCase()
-    if (clean && !HEX64.test(clean)) return false
-  }
-  if (val.formerFounded !== undefined) {
-    if (!Array.isArray(val.formerFounded)) return false
-    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
-  }
-  if (val.accessKeys !== undefined) {
-    if (
-      val.accessKeys === null ||
-      typeof val.accessKeys !== 'object' ||
-      Array.isArray(val.accessKeys)
-    ) {
-      return false
-    }
-    for (const v of Object.values(val.accessKeys)) {
-      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
-    }
-  }
-  return true
-}
-
 export function createIdentity({
   storage,
   mnemonic: mnemonicOpt = null,
@@ -98,7 +62,7 @@ export function createIdentity({
 
   // Refuses a folder a newer engine wrote, or an identity it cannot read, before anything here writes.
   // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
-  const folder = openIdentityFolder(storage, vault, validatePersistedIdentity)
+  const folder = openIdentityFolder(storage, vault)
   const { format, saved, extraFields } = folder
 
   const accessKeys = new Map()
@@ -121,7 +85,15 @@ export function createIdentity({
   }
   // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
   let formerFounded = new Set(saved.formerFounded || [])
-  const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
+  // The channel of a seed that this device made and has not founded yet: only such a seed is known to have no other
+  // device. Saved, because a guest makes its seed in one start and founds the channel in the next. An engine that does
+  // not know the field keeps it when it founds the channel.
+  let newChannel = saved.newChannel === foundedKey ? '' : String(saved.newChannel || '')
+  const founderRecord = () => ({
+    founded: foundedKey || '',
+    formerFounded: [...formerFounded],
+    ...(newChannel ? { newChannel } : {})
+  })
   let dirty = false
 
   if (vault.isConfigured()) {
@@ -197,6 +169,7 @@ export function createIdentity({
     if (!idVault) {
       currentSeedHex = seedHexFromMnemonic(generateMnemonic(12))
       idVault = deriveIdentityFromSeed(currentSeedHex)
+      newChannel = idVault.channelKey
       dirty = true
     }
     return idVault
@@ -493,10 +466,15 @@ export function createIdentity({
     isGuest,
     ensureVault,
     ensureVaultPersisted,
+    seedIsNew: () => Boolean(newChannel) && idVault?.channelKey === newChannel,
     beginSeedSwitch,
     foundedKey: () => foundedKey,
     formerFoundedKeys: () => [...formerFounded],
     markFounded: (key) => {
+      if (newChannel === key) {
+        newChannel = ''
+        dirty = true
+      }
       if (foundedKey === key) return
       if (foundedKey) formerFounded.add(foundedKey)
       formerFounded.delete(key)

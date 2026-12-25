@@ -42,7 +42,12 @@ test('single-Corestore Keet migration: zero-copy re-announce syncs pre-pairing f
   let nodeA = null
   let nodeB = null
   try {
-    nodeA = await createNode({ storage: dirA, masterSeed: SEED_A, bootstrap: testnet.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      masterSeed: SEED_A,
+      found: true,
+      bootstrap: testnet.bootstrap
+    })
     const channelA = nodeA.status().channel
 
     // Device B starts independently on its own local channel and acquires a file BEFORE pairing.
@@ -138,7 +143,12 @@ test('legacy separate-folder migration recovers stranded items, cleans dead Prev
   let nodeA = null
   let nodeB = null
   try {
-    nodeA = await createNode({ storage: dirA, masterSeed: SEED_A, bootstrap: testnet.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      masterSeed: SEED_A,
+      found: true,
+      bootstrap: testnet.bootstrap
+    })
     const channelA = nodeA.status().channel
 
     // Pre-fix Device B acquired a song in `trackers/channels-v2` (dirOldB).
@@ -226,7 +236,12 @@ test('post-pairing live co-writer sync: non-indexer device publish wakes founder
   let nodeA = null
   let nodeB = null
   try {
-    nodeA = await createNode({ storage: dirA, masterSeed: SEED_A, bootstrap: testnet.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      masterSeed: SEED_A,
+      found: true,
+      bootstrap: testnet.bootstrap
+    })
     const channelA = nodeA.status().channel
 
     nodeB = await createNode({
@@ -282,7 +297,12 @@ test('vault-protected device stays unlocked across single-Corestore pairing reop
   let nodeA = null
   let nodeB = null
   try {
-    nodeA = await createNode({ storage: dirA, masterSeed: SEED_A, bootstrap: testnet.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      masterSeed: SEED_A,
+      found: true,
+      bootstrap: testnet.bootstrap
+    })
     const channelA = nodeA.status().channel
 
     // Device B configures an encrypted vault.enc and acquires a file before pairing.
@@ -360,7 +380,12 @@ test('unclaimed locked device refuses silent append drop, auto-claims on unlock,
   let nodeB = null
   let acq = null
   try {
-    nodeA = await createNode({ storage: dirA, masterSeed: SEED_A, bootstrap: testnet.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      masterSeed: SEED_A,
+      found: true,
+      bootstrap: testnet.bootstrap
+    })
     const channelA = nodeA.status().channel
 
     // Device B configures a vault and reopens locked BEFORE ever claiming write access.

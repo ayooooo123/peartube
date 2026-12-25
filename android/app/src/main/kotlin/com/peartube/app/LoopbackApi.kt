@@ -1852,6 +1852,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         audio: Boolean,
         music: MusicMeta? = null,
         headers: Map<String, String> = emptyMap(),
+        pageUrl: String? = null,
     ): Result<AcquireJob> {
         val payload = buildAcquirePayload(
             id = id,
@@ -1861,6 +1862,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             audio = audio,
             music = music,
             headers = headers,
+            pageUrl = pageUrl,
         )
         return requestJson(
             method = "POST",
@@ -1910,11 +1912,14 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             audio: Boolean,
             music: MusicMeta? = null,
             headers: Map<String, String> = emptyMap(),
+            pageUrl: String? = null,
         ): JSONObject {
             val source = JSONObject()
                 .put("url", url)
                 .put("page", page)
                 .put("audio", audio)
+            // The page a direct link came from: the engine asks it for a fresh link when this one expires.
+            if (!pageUrl.isNullOrBlank()) source.put("pageUrl", pageUrl)
             val cleanHeaders = headers.filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
             if (cleanHeaders.isNotEmpty()) {
                 val headersObj = JSONObject()

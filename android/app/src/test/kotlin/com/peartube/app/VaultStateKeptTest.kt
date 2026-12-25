@@ -9,8 +9,10 @@ import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -31,6 +33,8 @@ import org.robolectric.annotation.Implements
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.Key
 import java.security.KeyStoreSpi
 import java.security.Provider
@@ -45,7 +49,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
 
 /**
  * What this phone holds is never lost because the account refused a write, a file is damaged, or the key store
@@ -62,6 +69,7 @@ class VaultStateKeptTest {
     /**
      * An engine with an account: [refuse] fails writes ([only] one key), [forget] reports success but stores nothing,
      * [queue] seals writes for later, and [during] runs inside each write, as another device or an account switch would.
+     * A sync applies [plan], and stops at the first link that it opens until [release].
      */
     @Implements(value = EngineBridge::class, isInAndroidSdk = false)
     class Engine {
@@ -74,6 +82,15 @@ class VaultStateKeptTest {
             @Volatile var accountKey = "a1".repeat(32)
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
+            val deletes = CopyOnWriteArrayList<String>()
+            @Volatile var plan: JSONObject? = null
+            @Volatile var held: Continuation<Any?>? = null
+
+            fun release() {
+                val link = held
+                held = null
+                link?.resume(JSONObject())
+            }
 
             fun store(key: String, value: JSONObject) {
                 val rev = (account[key]?.getInt("rev") ?: 0) + 1
@@ -92,6 +109,15 @@ class VaultStateKeptTest {
                 if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
+            }
+            "accountDelete" -> {
+                deletes += params.getString("key")
+                JSONObject()
+            }
+            "accountMergePlan" -> plan ?: throw WorkerException("not in this test: $method")
+            "openUri" -> {
+                held = continuation
+                COROUTINE_SUSPENDED
             }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
@@ -142,6 +168,9 @@ class VaultStateKeptTest {
         Engine.accountKey = "a1".repeat(32)
         Engine.account.clear()
         Engine.writes.clear()
+        Engine.deletes.clear()
+        Engine.plan = null
+        Engine.held = null
         FakeKeyStore.down = false
         Security.addProvider(FakeKeyStoreProvider())
         File(app.noBackupFilesDir, "node").mkdirs()
@@ -406,6 +435,88 @@ class VaultStateKeptTest {
         unlocked()
         until("the good entry reaches the account") { Engine.account.containsKey("watch:old") }
         assertKept("watch-history.json", text)
+    }
+
+    // Changes that the person makes while a sync from the account is applied.
+
+    /** A sync brings a new channel and is still opening it. */
+    private fun syncing(sources: List<SourceSpec> = emptyList()): AppModel {
+        val model = unlocked()
+        settle()
+        model.settings.value = model.settings.value.copy(sources = sources)
+        val added = JSONObject().put("key", "ef".repeat(32)).put("kind", "channel").put("alias", "New")
+        Engine.plan = JSONObject().put("sources", JSONObject().put("add", JSONArray().put(added)))
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        until("the sync opens the new channel") { Engine.held != null }
+        return model
+    }
+
+    /** The sync goes on and ends. */
+    private fun endSync() {
+        Engine.plan = null
+        Engine.release()
+        settle()
+    }
+
+    @Test
+    fun aCreatorUnfollowedDuringASyncIsUnfollowedInTheAccount() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            thread(isDaemon = true) {
+                runCatching {
+                    while (true) server.accept().use { socket ->
+                        val request = socket.getInputStream().bufferedReader()
+                        while (!request.readLine().isNullOrEmpty()) Unit
+                        val body = """{"removed":true,"creators":[]}"""
+                        val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        socket.getOutputStream().write("${head}Content-Length: ${body.length}\r\n\r\n$body".toByteArray())
+                    }
+                }
+            }
+            val model = syncing()
+            model.status.value = Status.from(JSONObject().put("apiUrl", "http://127.0.0.1:${server.localPort}"))
+            val creator = JSONObject().put("id", "UC1").put("source", "youtube").put("name", "A").put("url", "https://a.example")
+            model.discoverCreators.value = listOf(DiscoverCreator.from(creator))
+            model.unfollowDiscoverCreator("UC1")
+            until("the phone unfollows") { model.discoverCreators.value.isEmpty() }
+            endSync()
+            assertTrue("the account keeps the follow, so the next sync brings it back", "discover:youtube:UC1" in Engine.deletes)
+        }
+    }
+
+    @Test
+    fun aChannelRemovedDuringASyncIsRemovedInTheAccount() {
+        val model = syncing(listOf(SourceSpec(channel, "channel", "A")))
+        model.save(model.settings.value.let { s -> s.copy(sources = s.sources.filterNot { it.key == channel }) })
+        endSync()
+        assertEquals(listOf("source:$channel"), Engine.deletes.toList())
+    }
+
+    @Test
+    fun aPositionWatchedDuringASyncReachesTheAccount() {
+        val model = syncing()
+        model.recordWatchProgress(entry("new"), 90_000L, 600_000L, forceSync = true)
+        endSync()
+        assertTrue("the account gets the position", Engine.account.containsKey("watch:new"))
+    }
+
+    @Test
+    fun aSyncSendsNothingOfItsOwn() {
+        val model = unlocked()
+        settle()
+        Engine.writes.clear()
+        val key = "ef".repeat(32)
+        Engine.plan = JSONObject(
+            """{"sources":{"add":[{"key":"$key","kind":"channel","alias":"New"}]},
+            "watchHistory":{"put":[{"entryKey":"old","id":"id:old","positionMs":5000,"durationMs":9000,"updatedAt":5}]},
+            "visitedShelves":{"changed":true,"list":[{"peer":"anna","folderCount":3,"visitedAt":1000}]},
+            "musicState":{"apply":{"trackKey":"t","queueKeys":["t"],"updatedAt":9000}},
+            "networkPrefs":{"apply":{"privateRouting":true,"relayThrough":["$relay"],"bootstrap":[]}}}""",
+        )
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        until("the sync opens the new channel") { Engine.held != null }
+        endSync()
+        assertTrue("the sync is applied", model.settings.value.privateRouting && "old" in model.watchHistory.value)
+        assertEquals(emptyList<String>(), Engine.writes + Engine.deletes)
     }
 
     // Sealed files that will not open.

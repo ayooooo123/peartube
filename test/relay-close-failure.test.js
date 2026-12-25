@@ -33,11 +33,14 @@ const results = { startedAt: new Date().toISOString() }
 
 after(() => {
   mkdirSync(join(root, 'desktop/target/e2e'), { recursive: true })
-  writeFileSync(artifact, JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n')
+  writeFileSync(
+    artifact,
+    JSON.stringify({ ...results, finishedAt: new Date().toISOString() }, null, 2) + '\n'
+  )
 })
 
-function freePort () {
-  return new Promise(resolve => {
+function freePort() {
+  return new Promise((resolve) => {
     const srv = createServer().listen(0, '127.0.0.1', () => {
       const { port } = srv.address()
       srv.close(() => resolve(port))
@@ -65,7 +68,7 @@ export default function ({ node }) {
   emit('host', { host })
   const fail = () => {
     emit('close-failed', { host })
-    throw ${unreadable ? 'new Proxy({}, { get () { throw new Error(\'probe: this value cannot be read\') } })' : `new Error('${reason}')`}
+    throw ${unreadable ? "new Proxy({}, { get () { throw new Error('probe: this value cannot be read') } })" : `new Error('${reason}')`}
   }
   ${sync ? 'node.close = fail' : 'node.channel.close = async () => fail()'}
   process.on('exit', () => emit('exit', { host, storeClosed: node.store.closed }))
@@ -81,7 +84,7 @@ export default function ({ node }) {
 `
 
 // A relay process (bin/relay.js under Bare) on its own testnet, with the probe in its plugins folder.
-async function startRelay (t, probe = {}) {
+async function startRelay(t, probe = {}) {
   const testnet = await createTestnet(3)
   const storage = mkdtempSync(join(tmpdir(), 'peartube-relay-close-failure-'))
   mkdirSync(join(storage, 'plugins'))
@@ -96,7 +99,7 @@ async function startRelay (t, probe = {}) {
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
       PEARTUBE_API_TOKEN: 'synthetic',
-      PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
+      PEARTUBE_BOOTSTRAP: testnet.bootstrap.map((b) => `${b.host}:${b.port}`).join(',')
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
@@ -104,20 +107,32 @@ async function startRelay (t, probe = {}) {
   const errors = []
   let wake = () => {}
   let signalAt = null
-  const out = createInterface({ input: proc.stdout }).on('line', line => {
+  const out = createInterface({ input: proc.stdout }).on('line', (line) => {
     let parsed = null
-    try { parsed = JSON.parse(line) } catch {}
+    try {
+      parsed = JSON.parse(line)
+    } catch {}
     lines.push(parsed && typeof parsed === 'object' ? parsed : { msg: line })
     wake()
   })
-  const err = createInterface({ input: proc.stderr }).on('line', line => errors.push(line))
+  const err = createInterface({ input: proc.stderr }).on('line', (line) => errors.push(line))
   // Resolves once the process has gone and all of its output is read.
-  const ended = Promise.all([once(proc, 'close'), once(out, 'close'), once(err, 'close')]).then(([[code, signal]]) => {
-    const events = lines.filter(l => l.msg === 'probe').map(({ msg, at, ...e }) => ({ ...e, msAfterSignal: signalAt === null ? null : at - signalAt }))
-    return { code, signal, events, errors }
-  })
+  const ended = Promise.all([once(proc, 'close'), once(out, 'close'), once(err, 'close')]).then(
+    ([[code, signal]]) => {
+      const events = lines
+        .filter((l) => l.msg === 'probe')
+        .map(({ msg, at, ...e }) => ({
+          ...e,
+          msAfterSignal: signalAt === null ? null : at - signalAt
+        }))
+      return { code, signal, events, errors }
+    }
+  )
   let gone = false
-  ended.then(() => { gone = true; wake() })
+  ended.then(() => {
+    gone = true
+    wake()
+  })
   t.after(async () => {
     if (!gone) proc.kill('SIGKILL')
     await ended
@@ -128,131 +143,199 @@ async function startRelay (t, probe = {}) {
     base: 'http://127.0.0.1:' + apiPort,
     ended,
     // The first line of the relay's output that `match` accepts.
-    async seen (label, match) {
+    async seen(label, match) {
       const end = Date.now() + 60_000
       for (;;) {
         const hit = lines.find(match)
         if (hit) return hit
         if (gone) throw new Error(`The relay ended before: ${label}\n${errors.join('\n')}`)
         if (Date.now() > end) throw new Error(`Timed out: ${label}\n${errors.join('\n')}`)
-        await new Promise(resolve => { wake = resolve; setTimeout(resolve, 250) })
+        await new Promise((resolve) => {
+          wake = resolve
+          setTimeout(resolve, 250)
+        })
       }
     },
     // The probe events so far, by name.
-    names: () => lines.filter(l => l.msg === 'probe').map(l => l.event),
-    signal () {
+    names: () => lines.filter((l) => l.msg === 'probe').map((l) => l.event),
+    signal() {
       signalAt = Date.now()
       proc.kill('SIGTERM')
     }
   }
-  await relay.seen('relay ready', l => l.msg === 'relay ready')
+  await relay.seen('relay ready', (l) => l.msg === 'relay ready')
   return relay
 }
 
-const namesOf = run => run.events.map(e => e.event)
-const traceOf = run => `\n${namesOf(run).join(', ') || '(no probe events)'}\n${run.errors.slice(-5).join('\n')}`
+const namesOf = (run) => run.events.map((e) => e.event)
+const traceOf = (run) =>
+  `\n${namesOf(run).join(', ') || '(no probe events)'}\n${run.errors.slice(-5).join('\n')}`
 const json = { 'content-type': 'application/json', authorization: 'Bearer synthetic' }
 
 // What every case must show once the relay has ended: one node only, which was asked to close once and whose store
 // was still open at exit, the failure on stderr with its reason, and an exit 1 that the relay made itself.
-function checkUncleanExit (run, expected = reason) {
+function checkUncleanExit(run, expected = reason) {
   const { code, signal, events, errors } = run
   const trace = traceOf(run)
-  assert.deepEqual(events.filter(e => e.event === 'host').map(e => e.host), [1], 'one plugin host: no second node was opened' + trace)
-  assert.equal(events.filter(e => e.event === 'close-failed').length, 1, 'the node was asked to close once, and that close failed' + trace)
-  const exit = events.find(e => e.event === 'exit')
+  assert.deepEqual(
+    events.filter((e) => e.event === 'host').map((e) => e.host),
+    [1],
+    'one plugin host: no second node was opened' + trace
+  )
+  assert.equal(
+    events.filter((e) => e.event === 'close-failed').length,
+    1,
+    'the node was asked to close once, and that close failed' + trace
+  )
+  const exit = events.find((e) => e.event === 'exit')
   assert.ok(exit, 'the relay exited by itself' + trace)
-  assert.equal(exit.storeClosed, false, 'the store was still open at exit, which is why an exit 0 would be wrong' + trace)
-  assert.equal(errors.filter(l => l.includes('relay did not stop cleanly') && l.includes(expected)).length, 1, 'the relay printed the failure once' + trace)
-  assert.deepEqual({ code, signal }, { code: 1, signal: null }, 'the relay exited 1 by itself' + trace)
+  assert.equal(
+    exit.storeClosed,
+    false,
+    'the store was still open at exit, which is why an exit 0 would be wrong' + trace
+  )
+  assert.equal(
+    errors.filter((l) => l.includes('relay did not stop cleanly') && l.includes(expected)).length,
+    1,
+    'the relay printed the failure once' + trace
+  )
+  assert.deepEqual(
+    { code, signal },
+    { code: 1, signal: null },
+    'the relay exited 1 by itself' + trace
+  )
 }
 
 // Two restarts in a row. The relay must refuse each one with the failure, and neither may open a second node.
-async function refusedRestarts (relay, result, expected = reason) {
+async function refusedRestarts(relay, result, expected = reason) {
   for (const attempt of ['first', 'second']) {
     const res = await fetch(relay.base + '/v1/restart', { method: 'POST', headers: json })
     const reply = { status: res.status, body: await res.json() }
     result.replies.push(reply)
     assert.equal(reply.status, 500, `the ${attempt} restart failed: ${JSON.stringify(reply)}`)
-    assert.ok(String(reply.body.error).includes('The node did not close: ' + expected), `the ${attempt} restart's reply names the failure: ${JSON.stringify(reply)}`)
-    assert.deepEqual(relay.names().filter(n => n === 'host'), ['host'], `no second node after the ${attempt} restart`)
+    assert.ok(
+      String(reply.body.error).includes('The node did not close: ' + expected),
+      `the ${attempt} restart's reply names the failure: ${JSON.stringify(reply)}`
+    )
+    assert.deepEqual(
+      relay.names().filter((n) => n === 'host'),
+      ['host'],
+      `no second node after the ${attempt} restart`
+    )
   }
 }
 
-test('a node that fails to close at shutdown is not a clean exit', { timeout: 120_000 }, async t => {
-  const result = results.shutdown = { pass: false }
-  const relay = await startRelay(t)
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run)
-  result.pass = true
-})
+test(
+  'a node that fails to close at shutdown is not a clean exit',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.shutdown = { pass: false })
+    const relay = await startRelay(t)
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run)
+    result.pass = true
+  }
+)
 
-test('a restart whose node fails to close reports it, opens no other node, and the exit is not clean', { timeout: 120_000 }, async t => {
-  const result = results.restart = { pass: false, replies: [] }
-  const relay = await startRelay(t)
-  await refusedRestarts(relay, result)
-  const status = await fetch(relay.base + '/v1/status')
-  assert.equal(status.status, 200, 'the API stays up without a node')
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run)
-  result.pass = true
-})
+test(
+  'a restart whose node fails to close reports it, opens no other node, and the exit is not clean',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.restart = { pass: false, replies: [] })
+    const relay = await startRelay(t)
+    await refusedRestarts(relay, result)
+    const status = await fetch(relay.base + '/v1/status')
+    assert.equal(status.status, 200, 'the API stays up without a node')
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run)
+    result.pass = true
+  }
+)
 
-test('a settings change that reopens a node that fails to close carries the failure as its warning', { timeout: 120_000 }, async t => {
-  const result = results.settings = { pass: false }
-  const relay = await startRelay(t)
-  // Not a live setting: applying it reopens the node.
-  const res = await fetch(relay.base + '/v1/settings', { method: 'PUT', headers: json, body: JSON.stringify({ hiverelayReplicas: 4 }) })
-  const reply = await res.json()
-  result.reply = { status: res.status, changed: reply.changed, warning: reply.warning }
-  assert.equal(res.status, 200, 'the change was saved')
-  assert.ok(String(reply.warning).includes(reason), `the reply's warning names the failure: ${JSON.stringify(result.reply)}`)
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run)
-  result.pass = true
-})
+test(
+  'a settings change that reopens a node that fails to close carries the failure as its warning',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.settings = { pass: false })
+    const relay = await startRelay(t)
+    // Not a live setting: applying it reopens the node.
+    const res = await fetch(relay.base + '/v1/settings', {
+      method: 'PUT',
+      headers: json,
+      body: JSON.stringify({ hiverelayReplicas: 4 })
+    })
+    const reply = await res.json()
+    result.reply = { status: res.status, changed: reply.changed, warning: reply.warning }
+    assert.equal(res.status, 200, 'the change was saved')
+    assert.ok(
+      String(reply.warning).includes(reason),
+      `the reply's warning names the failure: ${JSON.stringify(result.reply)}`
+    )
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run)
+    result.pass = true
+  }
+)
 
-test('a shutdown signal during a restart whose node then fails to close is not a clean exit', { timeout: 120_000 }, async t => {
-  const result = results.signalDuringRestart = { pass: false }
-  // The plugin stop ends 300 ms after the signal, well inside the 2 s that shutdown gives a restart in flight: the
-  // restart closes the node, and the stop that shutdown asks for afterwards finds none.
-  const relay = await startRelay(t, { holdMs: 300 })
-  // No reply is expected: shutdown closes the API while the restart runs.
-  fetch(relay.base + '/v1/restart', { method: 'POST', headers: json }).catch(() => {})
-  await relay.seen('the restart reached the plugin stop', l => l.msg === 'probe' && l.event === 'stop-started')
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run)
-  const closed = run.events.find(e => e.event === 'close-failed')
-  assert.ok(closed.msAfterSignal > 0, `the node was closed after the signal (${closed.msAfterSignal} ms)` + traceOf(run))
-  result.pass = true
-})
+test(
+  'a shutdown signal during a restart whose node then fails to close is not a clean exit',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.signalDuringRestart = { pass: false })
+    // The plugin stop ends 300 ms after the signal, well inside the 2 s that shutdown gives a restart in flight: the
+    // restart closes the node, and the stop that shutdown asks for afterwards finds none.
+    const relay = await startRelay(t, { holdMs: 300 })
+    // No reply is expected: shutdown closes the API while the restart runs.
+    fetch(relay.base + '/v1/restart', { method: 'POST', headers: json }).catch(() => {})
+    await relay.seen(
+      'the restart reached the plugin stop',
+      (l) => l.msg === 'probe' && l.event === 'stop-started'
+    )
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run)
+    const closed = run.events.find((e) => e.event === 'close-failed')
+    assert.ok(
+      closed.msAfterSignal > 0,
+      `the node was closed after the signal (${closed.msAfterSignal} ms)` + traceOf(run)
+    )
+    result.pass = true
+  }
+)
 
-test('a node-close failure whose reason cannot be read is kept all the same', { timeout: 120_000 }, async t => {
-  const result = results.unreadable = { pass: false, replies: [] }
-  const relay = await startRelay(t, { unreadable: true })
-  await refusedRestarts(relay, result, unreadableReason)
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run, unreadableReason)
-  result.pass = true
-})
+test(
+  'a node-close failure whose reason cannot be read is kept all the same',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.unreadable = { pass: false, replies: [] })
+    const relay = await startRelay(t, { unreadable: true })
+    await refusedRestarts(relay, result, unreadableReason)
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run, unreadableReason)
+    result.pass = true
+  }
+)
 
-test('a node whose close() throws before it returns a promise is kept as a failure too', { timeout: 120_000 }, async t => {
-  const result = results.sync = { pass: false, replies: [] }
-  const relay = await startRelay(t, { sync: true })
-  await refusedRestarts(relay, result)
-  relay.signal()
-  const run = await relay.ended
-  Object.assign(result, run)
-  checkUncleanExit(run)
-  result.pass = true
-})
+test(
+  'a node whose close() throws before it returns a promise is kept as a failure too',
+  { timeout: 120_000 },
+  async (t) => {
+    const result = (results.sync = { pass: false, replies: [] })
+    const relay = await startRelay(t, { sync: true })
+    await refusedRestarts(relay, result)
+    relay.signal()
+    const run = await relay.ended
+    Object.assign(result, run)
+    checkUncleanExit(run)
+    result.pass = true
+  }
+)

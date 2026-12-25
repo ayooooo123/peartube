@@ -14,18 +14,19 @@ const BROWSER_CANDIDATES = [
   '/usr/bin/chromium-browser'
 ]
 
-function resolveBrowserBinary (explicit) {
+function resolveBrowserBinary(explicit) {
   const path = explicit || process.env.PUPPETEER_EXECUTABLE_PATH || ''
   if (path) {
     if (!existsSync(path)) throw new Error(`Browser executable not found: ${path}`)
     return path
   }
-  const found = BROWSER_CANDIDATES.find(p => existsSync(p))
-  if (!found) throw new Error(`No Chromium/Brave browser binary found. Set PUPPETEER_EXECUTABLE_PATH.`)
+  const found = BROWSER_CANDIDATES.find((p) => existsSync(p))
+  if (!found)
+    throw new Error(`No Chromium/Brave browser binary found. Set PUPPETEER_EXECUTABLE_PATH.`)
   return found
 }
 
-function attachCdpSocket (wsUrl) {
+function attachCdpSocket(wsUrl) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl)
     let seq = 0
@@ -35,8 +36,9 @@ function attachCdpSocket (wsUrl) {
     const requests = []
     const reqById = new Map()
 
-    const failPending = reason => {
-      const err = reason instanceof Error ? reason : new Error(String(reason || 'CDP WebSocket closed'))
+    const failPending = (reason) => {
+      const err =
+        reason instanceof Error ? reason : new Error(String(reason || 'CDP WebSocket closed'))
       for (const entry of pending.values()) entry.reject(err)
       pending.clear()
       if (!settledOpen) {
@@ -45,23 +47,24 @@ function attachCdpSocket (wsUrl) {
       }
     }
 
-    const send = (method, params = {}, sessionId = undefined) => new Promise((res, rej) => {
-      if (ws.readyState !== WebSocket.OPEN) {
-        rej(new Error(`CDP WebSocket not open for ${method}`))
-        return
-      }
-      const id = ++seq
-      pending.set(id, { resolve: res, reject: rej })
-      try {
-        const msg = sessionId ? { id, method, params, sessionId } : { id, method, params }
-        ws.send(JSON.stringify(msg))
-      } catch (err) {
-        pending.delete(id)
-        rej(err)
-      }
-    })
+    const send = (method, params = {}, sessionId = undefined) =>
+      new Promise((res, rej) => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          rej(new Error(`CDP WebSocket not open for ${method}`))
+          return
+        }
+        const id = ++seq
+        pending.set(id, { resolve: res, reject: rej })
+        try {
+          const msg = sessionId ? { id, method, params, sessionId } : { id, method, params }
+          ws.send(JSON.stringify(msg))
+        } catch (err) {
+          pending.delete(id)
+          rej(err)
+        }
+      })
 
-    ws.onmessage = ev => {
+    ws.onmessage = (ev) => {
       const m = JSON.parse(ev.data)
       if (m.id && pending.has(m.id)) {
         const { resolve: res, reject: rej } = pending.get(m.id)
@@ -73,17 +76,25 @@ function attachCdpSocket (wsUrl) {
       if (m.method === 'Target.attachedToTarget') {
         const sid = m.params?.sessionId
         if (sid) {
-          send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 }, sid).catch(() => {})
+          send(
+            'Network.enable',
+            { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 },
+            sid
+          ).catch(() => {})
           if (m.params.waitingForDebugger) {
             send('Runtime.runIfWaitingForDebugger', {}, sid).catch(() => {})
           }
         }
       } else if (m.method === 'Runtime.consoleAPICalled') {
         if (m.params.type === 'error' || m.params.type === 'warning') {
-          issues.push(`${m.params.type}: ${m.params.args.map(a => a.value ?? a.description).join(' ')}`)
+          issues.push(
+            `${m.params.type}: ${m.params.args.map((a) => a.value ?? a.description).join(' ')}`
+          )
         }
       } else if (m.method === 'Runtime.exceptionThrown') {
-        issues.push(`exception: ${m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text}`)
+        issues.push(
+          `exception: ${m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text}`
+        )
       } else if (m.method === 'Log.entryAdded') {
         const entry = m.params.entry
         const isGlHint = /^\[\.WebGL-[^\]]*\]GL Driver Message/.test(entry.text || '')
@@ -92,7 +103,12 @@ function attachCdpSocket (wsUrl) {
         }
       } else if (m.method === 'Network.requestWillBeSent') {
         const key = `${m.sessionId || ''}:${m.params.requestId}`
-        const rec = { url: m.params.request.url, method: m.params.request.method, status: null, failed: null }
+        const rec = {
+          url: m.params.request.url,
+          method: m.params.request.method,
+          status: null,
+          failed: null
+        }
         reqById.set(key, rec)
         requests.push(rec)
       } else if (m.method === 'Network.responseReceived') {
@@ -100,7 +116,8 @@ function attachCdpSocket (wsUrl) {
         if (reqById.has(key)) reqById.get(key).status = m.params.response.status
       } else if (m.method === 'Network.loadingFailed') {
         const key = `${m.sessionId || ''}:${m.params.requestId}`
-        if (reqById.has(key)) reqById.get(key).failed = m.params.canceled ? 'cancelled' : m.params.errorText
+        if (reqById.has(key))
+          reqById.get(key).failed = m.params.canceled ? 'cancelled' : m.params.errorText
       }
     }
 
@@ -109,8 +126,15 @@ function attachCdpSocket (wsUrl) {
         await send('Runtime.enable')
         await send('Log.enable')
         await send('Page.enable')
-        await send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 })
-        await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true })
+        await send('Network.enable', {
+          maxTotalBufferSize: 1_000_000,
+          maxResourceBufferSize: 100_000
+        })
+        await send('Target.setAutoAttach', {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true
+        })
         if (!settledOpen) {
           settledOpen = true
           resolve({ ws, send, issues, requests })
@@ -122,12 +146,14 @@ function attachCdpSocket (wsUrl) {
         }
       }
     }
-    ws.onerror = err => failPending(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`))
-    ws.onclose = ev => failPending(new Error(`CDP WebSocket closed (code=${ev?.code ?? 'unknown'})`))
+    ws.onerror = (err) =>
+      failPending(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`))
+    ws.onclose = (ev) =>
+      failPending(new Error(`CDP WebSocket closed (code=${ev?.code ?? 'unknown'})`))
   })
 }
 
-function keyMeta (key) {
+function keyMeta(key) {
   const map = {
     Enter: { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
     Escape: { code: 'Escape', windowsVirtualKeyCode: 27 },
@@ -137,18 +163,22 @@ function keyMeta (key) {
   return map[key] || { code: key, windowsVirtualKeyCode: key.charCodeAt(0) }
 }
 
-function createPageController (session, onClose) {
+function createPageController(session, onClose) {
   const { send, issues, requests } = session
 
-  const evalJs = async expr => {
-    const res = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
+  const evalJs = async (expr) => {
+    const res = await send('Runtime.evaluate', {
+      expression: expr,
+      awaitPromise: true,
+      returnByValue: true
+    })
     if (res.exceptionDetails) {
       throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text)
     }
     return res.result?.value
   }
 
-  const goto = async url => {
+  const goto = async (url) => {
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 })
     await send('Page.navigate', { url })
     await waitFor(
@@ -160,7 +190,8 @@ function createPageController (session, onClose) {
   const waitForSelector = async (sel, opts = {}) => {
     const { timeoutMs = 15_000, visible = false } = opts
     return waitFor(
-      () => evalJs(`(() => {
+      () =>
+        evalJs(`(() => {
         const el = document.querySelector(${JSON.stringify(sel)})
         if (!el) return false
         if (!${visible ? 'true' : 'false'}) return true
@@ -171,7 +202,7 @@ function createPageController (session, onClose) {
     )
   }
 
-  const click = async sel => {
+  const click = async (sel) => {
     await waitForSelector(sel, { visible: true })
     const box = await evalJs(`(() => {
       const el = document.querySelector(${JSON.stringify(sel)})
@@ -182,8 +213,20 @@ function createPageController (session, onClose) {
     })()`)
     if (!box) throw new Error(`Element not clickable: ${sel}`)
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y })
-    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 })
-    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    await send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: box.x,
+      y: box.y,
+      button: 'left',
+      clickCount: 1
+    })
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: box.x,
+      y: box.y,
+      button: 'left',
+      clickCount: 1
+    })
   }
 
   const type = async (sel, text, opts = {}) => {
@@ -202,10 +245,15 @@ function createPageController (session, onClose) {
     await send('Input.insertText', { text })
   }
 
-  const press = async key => {
+  const press = async (key) => {
     const k = keyMeta(key)
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...k })
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: k.code, windowsVirtualKeyCode: k.windowsVirtualKeyCode })
+    await send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key,
+      code: k.code,
+      windowsVirtualKeyCode: k.windowsVirtualKeyCode
+    })
   }
 
   const setViewport = async (width, height, viewOpts = {}) => {
@@ -225,21 +273,21 @@ function createPageController (session, onClose) {
     type,
     press,
     setViewport,
-    getErrors () {
+    getErrors() {
       return [...issues]
     },
-    getRequests () {
-      return requests.map(r => ({ ...r }))
+    getRequests() {
+      return requests.map((r) => ({ ...r }))
     },
-    async close () {
+    async close() {
       await onClose()
     }
   }
 }
 
-function waitForExit (proc, timeoutMs) {
+function waitForExit(proc, timeoutMs) {
   if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true)
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     let settled = false
     const timer = setTimeout(() => {
       if (settled) return
@@ -247,7 +295,7 @@ function waitForExit (proc, timeoutMs) {
       proc.removeListener('exit', onExit)
       resolve(false)
     }, timeoutMs)
-    function onExit () {
+    function onExit() {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -257,7 +305,7 @@ function waitForExit (proc, timeoutMs) {
   })
 }
 
-export async function launchBrowser (opts = {}) {
+export async function launchBrowser(opts = {}) {
   const exe = resolveBrowserBinary(opts.executablePath)
   const userDataDir = mkdtempSync(join(tmpdir(), 'peartube-e2e-cdp-'))
   const flags = [
@@ -282,7 +330,7 @@ export async function launchBrowser (opts = {}) {
   const portFile = join(userDataDir, 'DevToolsActivePort')
   const openSockets = new Set()
 
-  const killGroup = sig => {
+  const killGroup = (sig) => {
     if (process.platform !== 'win32' && proc.pid) {
       try {
         process.kill(-proc.pid, sig)
@@ -291,12 +339,16 @@ export async function launchBrowser (opts = {}) {
         // Fall back to direct PID kill.
       }
     }
-    try { proc.kill(sig) } catch {}
+    try {
+      proc.kill(sig)
+    } catch {}
   }
 
   const cleanupProc = async () => {
     for (const ws of [...openSockets]) {
-      try { ws.close() } catch {}
+      try {
+        ws.close()
+      } catch {}
     }
     openSockets.clear()
     if (proc.exitCode === null && proc.signalCode === null) {
@@ -315,18 +367,24 @@ export async function launchBrowser (opts = {}) {
   let debugPort = ''
   let firstTarget = null
   try {
-    debugPort = await waitFor(() => {
-      if (!existsSync(portFile)) return ''
-      const firstLine = readFileSync(portFile, 'utf8').split('\n')[0].trim()
-      return /^\d+$/.test(firstLine) ? firstLine : ''
-    }, { timeoutMs: 20_000, intervalMs: 50, label: 'DevToolsActivePort' })
+    debugPort = await waitFor(
+      () => {
+        if (!existsSync(portFile)) return ''
+        const firstLine = readFileSync(portFile, 'utf8').split('\n')[0].trim()
+        return /^\d+$/.test(firstLine) ? firstLine : ''
+      },
+      { timeoutMs: 20_000, intervalMs: 50, label: 'DevToolsActivePort' }
+    )
 
-    firstTarget = await waitFor(async () => {
-      const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`)
-      if (!res.ok) return null
-      const targets = await res.json()
-      return targets.find(t => t.type === 'page') || null
-    }, { timeoutMs: 10_000, intervalMs: 50, label: 'initial browser page target' })
+    firstTarget = await waitFor(
+      async () => {
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`)
+        if (!res.ok) return null
+        const targets = await res.json()
+        return targets.find((t) => t.type === 'page') || null
+      },
+      { timeoutMs: 10_000, intervalMs: 50, label: 'initial browser page target' }
+    )
   } catch (err) {
     await cleanupProc()
     throw err
@@ -335,11 +393,13 @@ export async function launchBrowser (opts = {}) {
   let usedFirstTab = false
   return {
     // `token`: the page starts signed in to a relay with that token.
-    async openPage (url = '', { token = '' } = {}) {
+    async openPage(url = '', { token = '' } = {}) {
       let target = firstTarget
       let isSecondary = false
       if (usedFirstTab) {
-        const res = await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: 'PUT' })
+        const res = await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, {
+          method: 'PUT'
+        })
         target = await res.json()
         isSecondary = true
       } else {
@@ -349,12 +409,17 @@ export async function launchBrowser (opts = {}) {
       openSockets.add(session.ws)
       const controller = createPageController(session, async () => {
         openSockets.delete(session.ws)
-        try { session.ws.close() } catch {}
+        try {
+          session.ws.close()
+        } catch {}
         if (isSecondary && target.id) {
-          await fetch(`http://127.0.0.1:${debugPort}/json/close/${target.id}`, { method: 'GET' }).catch(() => {})
+          await fetch(`http://127.0.0.1:${debugPort}/json/close/${target.id}`, {
+            method: 'GET'
+          }).catch(() => {})
         }
       })
-      const vp = opts.viewport === undefined ? { width: 1440, height: 900, mobile: false } : opts.viewport
+      const vp =
+        opts.viewport === undefined ? { width: 1440, height: 900, mobile: false } : opts.viewport
       if (vp) await controller.setViewport(vp.width, vp.height, vp)
       if (token) {
         await session.send('Page.addScriptToEvaluateOnNewDocument', {
@@ -364,7 +429,7 @@ export async function launchBrowser (opts = {}) {
       if (url) await controller.goto(url)
       return controller
     },
-    async close () {
+    async close() {
       await cleanupProc()
     }
   }

@@ -22,13 +22,13 @@ import { freePort, startRelay, startTestnet, withTempDir } from './lib/relay-har
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
-function encodePercent (buf) {
+function encodePercent(buf) {
   let out = ''
   for (let i = 0; i < buf.length; i++) out += '%' + buf[i].toString(16).padStart(2, '0')
   return out
 }
 
-function isPidAlive (pid) {
+function isPidAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
@@ -39,28 +39,41 @@ function isPidAlive (pid) {
 
 test('assertions.mjs: waitFor, verifyByteSlices, measureTiming, assertNever', async () => {
   let attempts = 0
-  const ok = await waitFor(() => {
-    attempts += 1
-    if (attempts === 1) throw new Error('transient startup race')
-    return attempts >= 3 ? 'ready-ok' : false
-  }, { timeoutMs: 2_000, intervalMs: 20, label: 'retry-condition' })
+  const ok = await waitFor(
+    () => {
+      attempts += 1
+      if (attempts === 1) throw new Error('transient startup race')
+      return attempts >= 3 ? 'ready-ok' : false
+    },
+    { timeoutMs: 2_000, intervalMs: 20, label: 'retry-condition' }
+  )
   assert.equal(ok, 'ready-ok')
   assert.equal(attempts, 3)
 
   await assert.rejects(
-    () => waitFor(() => {
-      throw new Error('still booting')
-    }, { timeoutMs: 120, intervalMs: 20, label: 'deadline-check' }),
+    () =>
+      waitFor(
+        () => {
+          throw new Error('still booting')
+        },
+        { timeoutMs: 120, intervalMs: 20, label: 'deadline-check' }
+      ),
     /Timed out after 120ms waiting for deadline-check: still booting/
   )
 
   const expected = Buffer.from([10, 20, 30, 40, 50, 60])
   verifyByteSlices(Buffer.from([30, 40, 50]), expected, 2)
-  assert.throws(() => verifyByteSlices(Buffer.from([30, 41, 50]), expected, 2), /Byte mismatch at offset 3/)
-  assert.throws(() => verifyByteSlices(Buffer.from([20, 30, 40]), expected, 2), /Byte mismatch at offset 2/)
+  assert.throws(
+    () => verifyByteSlices(Buffer.from([30, 41, 50]), expected, 2),
+    /Byte mismatch at offset 3/
+  )
+  assert.throws(
+    () => verifyByteSlices(Buffer.from([20, 30, 40]), expected, 2),
+    /Byte mismatch at offset 2/
+  )
 
   const timed = await measureTiming(async () => {
-    await new Promise(resolve => setTimeout(resolve, 25))
+    await new Promise((resolve) => setTimeout(resolve, 25))
     return 42
   })
   assert.equal(timed.result, 42)
@@ -159,18 +172,20 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
     const hash = '0123456789abcdef0123456789abcdef01234567'
     const media = buildSyntheticMkv(32_768, 99)
     eco.registerCdnFile(`/cdn/${hash}`, media, 'video/x-matroska')
-    eco.setTorrents([{
-      imdbId: 'tt0903747',
-      season: 1,
-      episode: 1,
-      title: 'Breaking.Bad.S01E01.1080p.WEB-DL',
-      infoHash: hash,
-      fileIdx: 0,
-      sizeBytes: media.length,
-      seeders: 42,
-      trackers: ['http://127.0.0.1:9999/announce'],
-      nzbUrl: '/nzb/breaking-bad-s01e01.nzb'
-    }])
+    eco.setTorrents([
+      {
+        imdbId: 'tt0903747',
+        season: 1,
+        episode: 1,
+        title: 'Breaking.Bad.S01E01.1080p.WEB-DL',
+        infoHash: hash,
+        fileIdx: 0,
+        sizeBytes: media.length,
+        seeders: 42,
+        trackers: ['http://127.0.0.1:9999/announce'],
+        nzbUrl: '/nzb/breaking-bad-s01e01.nzb'
+      }
+    ])
 
     const cinCat = await fetch(`${eco.baseUrl}/cinemeta/catalog/movie/top.json`)
     assert.equal(cinCat.status, 200)
@@ -182,7 +197,9 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
 
     const stManifest = await fetch(`${eco.baseUrl}/stremio/manifest.json`)
     assert.equal(stManifest.status, 200)
-    const stStream = await fetch(`${eco.baseUrl}/stremio/stream/series/${encodeURIComponent('tt0903747:1:1')}.json`)
+    const stStream = await fetch(
+      `${eco.baseUrl}/stremio/stream/series/${encodeURIComponent('tt0903747:1:1')}.json`
+    )
     assert.equal(stStream.status, 200)
     const stJson = await stStream.json()
     assert.equal(stJson.streams.length, 1)
@@ -190,7 +207,9 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
 
     const torzCaps = await fetch(`${eco.baseUrl}/torznab?t=caps`)
     assert.ok((await torzCaps.text()).includes('<caps'))
-    const torzSearch = await fetch(`${eco.baseUrl}/torznab?t=tvsearch&imdbid=tt0903747&season=1&ep=1`)
+    const torzSearch = await fetch(
+      `${eco.baseUrl}/torznab?t=tvsearch&imdbid=tt0903747&season=1&ep=1`
+    )
     assert.ok((await torzSearch.text()).includes(hash))
 
     const newzCaps = await fetch(`${eco.baseUrl}/newznab?t=caps`)
@@ -202,7 +221,9 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
 
     const zilPing = await fetch(`${eco.baseUrl}/zilean/healthchecks/ping`)
     assert.equal(await zilPing.text(), 'Healthy')
-    const zilSearch = await fetch(`${eco.baseUrl}/zilean/dmm/filtered?ImdbId=tt0903747&Season=1&Episode=1`)
+    const zilSearch = await fetch(
+      `${eco.baseUrl}/zilean/dmm/filtered?ImdbId=tt0903747&Season=1&Episode=1`
+    )
     assert.equal((await zilSearch.json())[0].info_hash, hash)
 
     const nyaa = await fetch(`${eco.baseUrl}/nyaa/?page=rss&c=1_2&f=0&q=Breaking`)
@@ -211,37 +232,51 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
     // Debrid auth + uncached vs cached flow.
     const rdUnauth = await fetch(`${eco.baseUrl}/rd/user`)
     assert.equal(rdUnauth.status, 401)
-    const rdAuth = await fetch(`${eco.baseUrl}/rd/user`, { headers: { authorization: 'Bearer rd-secret' } })
+    const rdAuth = await fetch(`${eco.baseUrl}/rd/user`, {
+      headers: { authorization: 'Bearer rd-secret' }
+    })
     assert.equal(rdAuth.status, 200)
 
     const rdAdd1 = await fetch(`${eco.baseUrl}/rd/torrents/addMagnet`, {
       method: 'POST',
-      headers: { authorization: 'Bearer rd-secret', 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        authorization: 'Bearer rd-secret',
+        'content-type': 'application/x-www-form-urlencoded'
+      },
       body: `magnet=magnet:?xt=urn:btih:${hash}`
     })
     const { id: rdUncachedId } = await rdAdd1.json()
-    const rdInfo1 = await (await fetch(`${eco.baseUrl}/rd/torrents/info/${rdUncachedId}`, {
-      headers: { authorization: 'Bearer rd-secret' }
-    })).json()
+    const rdInfo1 = await (
+      await fetch(`${eco.baseUrl}/rd/torrents/info/${rdUncachedId}`, {
+        headers: { authorization: 'Bearer rd-secret' }
+      })
+    ).json()
     assert.deepEqual(rdInfo1.links, [])
 
     eco.setDebridCached({ [hash]: true })
     const rdAdd2 = await fetch(`${eco.baseUrl}/rd/torrents/addMagnet`, {
       method: 'POST',
-      headers: { authorization: 'Bearer rd-secret', 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        authorization: 'Bearer rd-secret',
+        'content-type': 'application/x-www-form-urlencoded'
+      },
       body: `magnet=magnet:?xt=urn:btih:${hash}`
     })
     const { id: rdCachedId } = await rdAdd2.json()
-    const rdInfo2 = await (await fetch(`${eco.baseUrl}/rd/torrents/info/${rdCachedId}`, {
-      headers: { authorization: 'Bearer rd-secret' }
-    })).json()
+    const rdInfo2 = await (
+      await fetch(`${eco.baseUrl}/rd/torrents/info/${rdCachedId}`, {
+        headers: { authorization: 'Bearer rd-secret' }
+      })
+    ).json()
     assert.equal(rdInfo2.links.length, 1)
 
     const tbUnauth = await fetch(`${eco.baseUrl}/tb/user/me`)
     assert.equal(tbUnauth.status, 401)
-    const tbCached = await (await fetch(`${eco.baseUrl}/tb/torrents/checkcached?hash=${hash}&format=object`, {
-      headers: { authorization: 'Bearer tb-secret' }
-    })).json()
+    const tbCached = await (
+      await fetch(`${eco.baseUrl}/tb/torrents/checkcached?hash=${hash}&format=object`, {
+        headers: { authorization: 'Bearer tb-secret' }
+      })
+    ).json()
     assert.ok(tbCached.data[hash])
 
     // CDN HEAD / 206 / 416.
@@ -249,12 +284,16 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
     assert.equal(headRes.status, 200)
     assert.equal(Number(headRes.headers.get('content-length')), media.length)
 
-    const partRes = await fetch(`${eco.baseUrl}/cdn/${hash}`, { headers: { range: 'bytes=1024-3071' } })
+    const partRes = await fetch(`${eco.baseUrl}/cdn/${hash}`, {
+      headers: { range: 'bytes=1024-3071' }
+    })
     assert.equal(partRes.status, 206)
     assert.equal(partRes.headers.get('content-range'), `bytes 1024-3071/${media.length}`)
     verifyByteSlices(Buffer.from(await partRes.arrayBuffer()), media, 1024)
 
-    const badRange = await fetch(`${eco.baseUrl}/cdn/${hash}`, { headers: { range: `bytes=${media.length + 100}-` } })
+    const badRange = await fetch(`${eco.baseUrl}/cdn/${hash}`, {
+      headers: { range: `bytes=${media.length + 100}-` }
+    })
     assert.equal(badRange.status, 416)
 
     assert.ok(eco.counts.cinemeta >= 2)
@@ -274,7 +313,7 @@ test('mock-ecosystem.mjs: serves all endpoints, auth gates, Range 206/416, and c
 
 test('relay-harness.mjs: temp dir, ports, testnet, relay boot, token gate, and clean teardown', async () => {
   let seenDir = ''
-  await withTempDir(dir => {
+  await withTempDir((dir) => {
     seenDir = dir
     assert.equal(existsSync(dir), true)
   })
@@ -286,9 +325,10 @@ test('relay-harness.mjs: temp dir, ports, testnet, relay boot, token gate, and c
   const eco = await startMockEcosystem()
   const testnet = await startTestnet(2)
   const token = 'e2e-harness-token'
-  const runtimes = process.env.PEARTUBE_E2E_RUNTIME === 'both'
-    ? ['js', 'rust']
-    : [process.env.PEARTUBE_E2E_RUNTIME === 'rust' ? 'rust' : 'js']
+  const runtimes =
+    process.env.PEARTUBE_E2E_RUNTIME === 'both'
+      ? ['js', 'rust']
+      : [process.env.PEARTUBE_E2E_RUNTIME === 'rust' ? 'rust' : 'js']
 
   try {
     for (const runtime of runtimes) {
@@ -344,7 +384,7 @@ test('cdp-browser.mjs: drives live relay Web UI with zero console or page errors
         const val = await page.evalJs("document.querySelector('#srcInput').value")
         assert.equal(val, 'Matrix')
         assert.deepEqual(page.getErrors(), [])
-        assert.ok(page.getRequests().some(r => r.url.startsWith(relay.url)))
+        assert.ok(page.getRequests().some((r) => r.url.startsWith(relay.url)))
       } finally {
         await page.close()
       }
@@ -358,13 +398,19 @@ test('cdp-browser.mjs: drives live relay Web UI with zero console or page errors
 
 test('run.mjs: --help prints CLI options and exits cleanly', async () => {
   const result = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(HERE, 'run.mjs'), '--help'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(process.execPath, [join(HERE, 'run.mjs'), '--help'], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
     let stdout = ''
     let stderr = ''
-    child.stdout.on('data', d => { stdout += d })
-    child.stderr.on('data', d => { stderr += d })
+    child.stdout.on('data', (d) => {
+      stdout += d
+    })
+    child.stderr.on('data', (d) => {
+      stderr += d
+    })
     child.once('error', reject)
-    child.once('exit', code => resolve({ code, stdout, stderr }))
+    child.once('exit', (code) => resolve({ code, stdout, stderr }))
   })
   assert.equal(result.code, 0)
   assert.ok(result.stdout.includes('--tier='))
@@ -456,7 +502,10 @@ test('mock-ecosystem.mjs regression: strict episode filter, malformed Stremio 40
 
     const tbCreate = await fetch(`${eco.baseUrl}/tb/torrents/createtorrent`, {
       method: 'POST',
-      headers: { authorization: 'Bearer tb-secret', 'content-type': 'application/x-www-form-urlencoded' },
+      headers: {
+        authorization: 'Bearer tb-secret',
+        'content-type': 'application/x-www-form-urlencoded'
+      },
       body: `magnet=magnet:?xt=urn:btih:${h2}`
     })
     assert.equal(tbCreate.status, 200)
@@ -484,7 +533,7 @@ test('cdp-browser.mjs & relay-harness.mjs regression: reject pending CDP RPC on 
   try {
     await assert.rejects(
       () => relay.apiJson('/v1/status', { signal: AbortSignal.abort() }),
-      err => err && err.name === 'AbortError'
+      (err) => err && err.name === 'AbortError'
     )
 
     const browser = await launchBrowser()
@@ -493,7 +542,7 @@ test('cdp-browser.mjs & relay-harness.mjs regression: reject pending CDP RPC on 
       assert.equal(await page.evalJs('1 + 1'), 2)
       const stuckRpc = page.evalJs('new Promise(() => {})')
       const rejection = assert.rejects(stuckRpc, /CDP WebSocket/)
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await new Promise((resolve) => setTimeout(resolve, 25))
       await browser.close()
       await rejection
     } finally {

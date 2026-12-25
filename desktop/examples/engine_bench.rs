@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use peartube::settings::Settings;
-use peartube::worker::worker;
+use peartube::worker::{prepare_engine_folders_with, worker};
 
 const RATE: f64 = 2_000_000.0;
 const MIB: f64 = 1_048_576.0;
@@ -97,6 +97,7 @@ fn main() {
         println!("{}", serde_json::json!({ "phase": "floor", "cpuS": round(cpu - cpu0), "cpuPct": round((cpu - cpu0) / 120.0 * 100.0), "rssMB": round(rss as f64 / 1024.0) }));
         std::process::exit(0);
     }
+    assert!(prepare_engine_folders_with(|doubt| panic!("{doubt:?}")));
     let worker = worker().expect("start the engine");
     futures_executor::block_on(async {
         let phase_start = |name: &str| {

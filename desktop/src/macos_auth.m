@@ -6,6 +6,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Prompts the macOS owner with Touch ID, Apple Watch, or their macOS login password via
 // LocalAuthentication.framework. Works on ad-hoc signed app bundles without requiring a
@@ -733,5 +734,58 @@ int pt_http_get_image_bytes(
         }
         if (buf) free(buf);
         return rc;
+    }
+}
+
+// The question of mac_guard.rs, in a process that shows nothing else. Returns 1 for "I only use it on this Mac".
+// Return, Space and Enter press the highlighted button, which is Quit at first. The arrow keys and Tab move the
+// highlight, so the keys of a remote are enough. Escape, Cmd-Q and Cmd-W quit.
+int pt_ask_which_mac(const char *title, const char *body) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @(title);
+        alert.informativeText = @(body);
+        NSButton *quit = [alert addButtonWithTitle:@"Quit"];
+        NSButton *goOn = [alert addButtonWithTitle:@"I only use it on this Mac"];
+        __block BOOL onQuit = YES;
+        void (^highlight)(void) = ^{
+            quit.keyEquivalent = onQuit ? @"\r" : @"";
+            goOn.keyEquivalent = onQuit ? @"" : @"\r";
+            [alert.window makeFirstResponder:onQuit ? quit : goOn];
+        };
+        // AppKit clears the Return key and the focus of both buttons when the alert opens.
+        [NSRunLoop.mainRunLoop performInModes:@[NSModalPanelRunLoopMode] block:highlight];
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+            NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+            BOOL command = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
+            switch (event.keyCode) {
+                case 123: case 124: case 125: case 126: case 48: // arrows, Tab
+                    onQuit = !onQuit;
+                    highlight();
+                    return nil;
+                case 36: case 49: case 76: // Return, Space, Enter; not one that is still held down from before
+                    if (!event.isARepeat) [(onQuit ? quit : goOn) performClick:nil];
+                    return nil;
+                case 53: // Escape
+                    [quit performClick:nil];
+                    return nil;
+            }
+            if (command && ([key isEqualToString:@"q"] || [key isEqualToString:@"w"])) {
+                [quit performClick:nil];
+                return nil;
+            }
+            return event;
+        }];
+        // Without the app that asked, an answer would do nothing.
+        pid_t app = getppid();
+        NSTimer *timer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+            if (getppid() != app) exit(0);
+        }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+        alert.window.level = NSModalPanelWindowLevel;
+        [NSApp activateIgnoringOtherApps:YES];
+        return [alert runModal] == NSAlertSecondButtonReturn ? 1 : 0;
     }
 }

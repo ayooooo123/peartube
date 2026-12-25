@@ -11,7 +11,7 @@ use futures_executor::block_on;
 use peartube::media_source::IpcByteSource;
 use peartube::settings::Settings;
 use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{Entry, worker};
+use peartube::worker::{Entry, prepare_engine_folders_with, worker};
 use player::ByteSource;
 
 /// The player's read size.
@@ -72,6 +72,7 @@ static LIBRARY: LazyLock<Vec<Entry>> = LazyLock::new(|| {
     let (dir, _) = seed("ipc-media-read");
     // SAFETY: the engine does not run yet, and the other test waits for this lock.
     unsafe { std::env::set_var("PEARTUBE_STORAGE", &dir) };
+    assert!(prepare_engine_folders_with(|doubt| panic!("{doubt:?}")));
     within("starting the engine", || {
         let worker = worker().expect("the worklet");
         block_on(worker.start(&offline())).expect("start the node");
@@ -96,21 +97,42 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 /// Set in the process of one launch.
 const ONE_LAUNCH: &str = "PEARTUBE_TEST_ONE_LAUNCH";
 
+/// The answer of that launch to the question about another Mac: `quit`, `go on`, or `kill` while it waits.
+const ANSWER: &str = "PEARTUBE_TEST_ANSWER";
+
 /// One launch in a process of its own: the folders and the engine are chosen once for a whole run.
 fn launch(home: &Path, storage: Option<&Path>) -> String {
-    let mut app = Command::new(std::env::current_exe().expect("this test"));
-    app.args(["--exact", "--nocapture", "a_failed_start_names_the_other_account"]);
-    app.env(ONE_LAUNCH, "1").env("HOME", home).env_remove("PEARTUBE_STORAGE");
-    if let Some(storage) = storage {
-        app.env("PEARTUBE_STORAGE", storage);
-    }
-    let out = String::from_utf8(app.output().expect("run this test").stdout).expect("text");
+    let out = launch_and_answer(home, storage, "none");
     let said = out.lines().find_map(|line| line.split_once("LAUNCH: ")).map(|(_, said)| said.to_string());
     said.unwrap_or_else(|| panic!("no result: {out}"))
 }
 
+/// Returns all that the launch printed.
+fn launch_and_answer(home: &Path, storage: Option<&Path>, answer: &str) -> String {
+    let mut app = Command::new(std::env::current_exe().expect("this test"));
+    app.args(["--exact", "--nocapture", "a_failed_start_names_the_other_account"]);
+    app.env(ONE_LAUNCH, "1").env(ANSWER, answer).env("HOME", home).env_remove("PEARTUBE_STORAGE");
+    if let Some(storage) = storage {
+        app.env("PEARTUBE_STORAGE", storage);
+    }
+    String::from_utf8(app.output().expect("run this test").stdout).expect("text")
+}
+
 fn one_launch() {
-    assert!(peartube::worker::prepare_engine_folders());
+    let answer = std::env::var(ANSWER).expect("an answer");
+    let may_start = prepare_engine_folders_with(|doubt| {
+        // Whatever part of the app asks for the engine now gets an error.
+        println!("\nASKED: {doubt:?}, engine: {}", if worker().is_ok() { "runs" } else { "no" });
+        match answer.as_str() {
+            "quit" => false,
+            "go on" => true,
+            "kill" => std::process::abort(),
+            _ => panic!("this launch must not ask"),
+        }
+    });
+    if !may_start {
+        return println!("\nENDED, engine: {}", if worker().is_ok() { "runs" } else { "no" });
+    }
     let settings = Settings { bootstrap: offline().bootstrap, lan_discovery: false, ..Settings::load() };
     let said = within("the start", move || match block_on(worker().expect("the worklet").start(&settings)) {
         Ok(status) => format!("opened {}", status.channel),
@@ -202,6 +224,33 @@ fn a_failed_start_names_the_other_account() {
     assert!(files(&tracker) == trackers_before, "written through the link");
     assert!(node.is_symlink(), "the link is not moved");
     assert_eq!(launch(&home, Some(&caches)), said, "main opens the same folder");
+}
+
+/// Data that another Mac used last: nothing moves, opens or is written before the user goes on.
+#[test]
+fn data_from_another_mac_waits_for_the_answer() {
+    let (home, channel) = seed("other-mac");
+    let caches = home.join("Library/Caches/PearTube");
+    let support = home.join("Library/Application Support/PearTube");
+    std::fs::create_dir_all(&caches).expect("create Caches");
+    std::fs::create_dir_all(&support).expect("create Application Support");
+    std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
+    let file = support.join("last-mac.json");
+    let other = r#"{"salt":"00","mac":"another"}"#;
+    std::fs::write(&file, other).expect("write the file of another Mac");
+    let before = files(&home);
+    for answer in ["quit", "kill", "quit"] {
+        let out = launch_and_answer(&home, None, answer);
+        assert!(out.contains("ASKED: OtherMac, engine: no"), "{answer}: {out}");
+        assert_eq!(out.contains("ENDED, engine: no"), answer == "quit", "{answer}: {out}");
+        assert!(!out.contains("LAUNCH: "), "{answer}: {out}");
+        assert!(files(&home) == before, "{answer}: something was written or moved");
+    }
+    let out = launch_and_answer(&home, None, "go on");
+    assert!(out.contains("ASKED: OtherMac, engine: no"), "{out}");
+    assert!(out.contains(&format!("LAUNCH: opened {channel}")), "{out}");
+    assert!(support.join("node/identity.json").is_file(), "the account moved after the answer");
+    assert_eq!(launch(&home, None), format!("opened {channel}"), "the answer is kept");
 }
 
 /// v0.5.0 of the Mac app holds the same lock file. While it runs, a new app ends before it moves or opens anything.

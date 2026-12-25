@@ -22,12 +22,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::engine_folders;
 use crate::ipc_hrpc::{HrpcClient, HrpcHandler, into_router};
 use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
     MediaOpenRes, MediaReadReq, OkRes,
 };
+use crate::{engine_folders, mac_guard};
 use crate::settings::{Settings, SourceSpec};
 
 // worklet/worker.js packed by build.rs with bare-pack.
@@ -1071,6 +1071,8 @@ pub struct Worker {
     shared: Arc<Shared>,
 }
 
+/// Set by `prepare_engine_folders`. Without it no part of the app can start the engine.
+static ENGINE_ALLOWED: AtomicBool = AtomicBool::new(false);
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
     let res = Worker::spawn();
@@ -1081,6 +1083,9 @@ static WORKER: LazyLock<Result<Worker, String>> = LazyLock::new(|| {
 });
 
 pub fn worker() -> Result<&'static Worker, String> {
+    if !ENGINE_ALLOWED.load(Ordering::SeqCst) {
+        return Err("PearTube did not start: its data was not checked yet.".into());
+    }
     WORKER.as_ref().map_err(Clone::clone)
 }
 
@@ -1750,12 +1755,22 @@ pub fn is_account_missing(err: &str) -> bool {
     err.starts_with(ACCOUNT_MISSING)
 }
 
-/// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
-/// returns `false`, the engine must not start: the user has been told why, and this app must end.
+/// Asks about data from another Mac (mac_guard.rs), then moves the engine's folders out of Caches. An app calls this
+/// once, right after its single-instance lock; `worker` fails before. If it returns `false`, the user chose to quit or
+/// has been told why, and this app must end.
 pub fn prepare_engine_folders() -> bool {
+    prepare_engine_folders_with(mac_guard::ask)
+}
+
+/// `prepare_engine_folders` with another way to ask.
+pub fn prepare_engine_folders_with(ask: impl FnOnce(mac_guard::Doubt) -> bool) -> bool {
+    if !mac_guard::may_start(&DATA_DIR, mac_guard::this_mac(), ask, |line| eprintln!("{line}")) {
+        return false;
+    }
     let rename = |old: &Path, new: &Path| std::fs::rename(old, new);
     if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, rename, engine_folders::exclude_from_backup) {
         log.iter().for_each(|line| eprintln!("{line}"));
+        ENGINE_ALLOWED.store(true, Ordering::SeqCst);
         return true;
     }
     eprintln!("PearTube: another PearTube has the library in Caches open");

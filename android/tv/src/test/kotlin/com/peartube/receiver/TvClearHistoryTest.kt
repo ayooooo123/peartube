@@ -14,6 +14,7 @@ import com.peartube.app.Settings
 import com.peartube.app.WatchProgress
 import com.peartube.shared.EngineTransport
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -127,8 +128,16 @@ class TvClearHistoryTest {
         guest.writeText(JSONObject().put("watch", rows(*rows)).put("sources", JSONArray().put(JSONObject().put("key", "cd".repeat(32)).put("kind", "channel").put("alias", "Kept"))).toString())
     }
 
-    private fun start(sourceTimeMs: Long = NOW - DAY) =
-        TvModel(ctx, workerWith(ctx, ClearEngine(engine)), now = { clock }, sourceTimeMs = sourceTimeMs)
+    // By name, so that these tests also compile and fail on code from before the clock check and the waiting line.
+    private fun start(sourceTimeMs: Long = NOW - DAY) = TvModel(ctx, workerWith(ctx, ClearEngine(engine))).also { model ->
+        val time: () -> Long = { clock }
+        for ((name, value) in listOf("now" to time, "sourceTimeMs" to sourceTimeMs)) {
+            TvModel::class.java.declaredFields.firstOrNull { it.name == name }?.apply { isAccessible = true }?.set(model, value)
+        }
+    }
+
+    private fun waiting(model: TvModel) =
+        (TvModel::class.java.methods.firstOrNull { it.name == "getWatchClearWaiting" }?.invoke(model) as? StateFlow<*>)?.value
 
     private fun settle() = repeat(15) {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
@@ -163,7 +172,7 @@ class TvClearHistoryTest {
         assertEquals(emptyMap<String, Long>(), model.chapterFurthest.value)
         assertEquals("no file still names the title", emptyList<String>(), filesWith("old"))
         assertTrue("a channel in the kept copy stays", "Kept" in guest.readText())
-        assertFalse(model.watchClearWaiting.value)
+        assertEquals(false, waiting(model))
         assertShown(start().also { settle() })
     }
 
@@ -204,14 +213,14 @@ class TvClearHistoryTest {
         val model = start()
         settle()
         model.clearRecentWatchHistory()
-        until("the line shows") { model.watchClearWaiting.value }
+        until("the line shows") { waiting(model) == true }
         assertShown(model)
         val again = start()
         again.syncFromAccount()
-        until("the line is back after a restart") { again.watchClearWaiting.value }
+        until("the line is back after a restart") { waiting(again) == true }
         engine.state = JSONObject(engine.state.toString()).put("watchClearWaiting", false)
         again.syncFromAccount()
-        until("the line goes once the clear is sent") { !again.watchClearWaiting.value }
+        until("the line goes once the clear is sent") { waiting(again) == false }
     }
 
     @Test

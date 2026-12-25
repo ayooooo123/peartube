@@ -472,10 +472,15 @@ function cleanupTempFile(tmpPath) {
 
 /**
  * Durably writes a JSON state file via sibling temp file, fsync, atomic rename, and parent dir fsync.
+ * `readBack`: for a file that holds the only copy of a key, the old file stays unless the new bytes read back.
  * Refuses to write when a prior load failed for this path (`STATE_FILE_BLOCKED`) or when an
  * existing file at the destination path is unreadable (`STATE_FILE_UNREADABLE`).
  */
-export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}) {
+export function writeJsonState(
+  filePath,
+  value,
+  { mode = null, spaces = 2, readBack = false } = {}
+) {
   const key = stateKey(filePath)
   if (blockedPaths.has(key)) {
     throw new StateFileError(
@@ -521,6 +526,9 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
     fd = -1
     if (mode !== null) {
       chmodSync(tmpPath, mode)
+    }
+    if (readBack && readFileSync(tmpPath, 'utf8') !== payload) {
+      throw new Error('the written bytes do not read back')
     }
     renameSync(tmpPath, filePath)
     syncParentDir(dir)

@@ -3,8 +3,8 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import {
   DEFAULT_PBKDF2_ITERATIONS,
   HEX48,
@@ -15,6 +15,7 @@ import {
 import { HEX64, HEX144, cleanText } from './protocol.js'
 import { VAULT_PAYLOAD_FIELDS, unknownFields } from './node/storage-format.js'
 import { createSecureSecret } from './secure-buffer.js'
+import { writeJsonState } from './state-file.js'
 import { createVaultPendingQueue } from './vault-pending.js'
 
 export const VAULT_VERSION = 1
@@ -225,13 +226,6 @@ function unwrapFromSlot(slot, creds) {
   return null
 }
 
-function writeAtomic0600(filePath, text) {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp`
-  writeFileSync(tmp, text, { mode: 0o600 })
-  renameSync(tmp, filePath)
-}
-
 export function createVaultManager(storage) {
   const vaultFile = join(storage, 'vault.enc')
   let envelope = null
@@ -267,7 +261,7 @@ export function createVaultManager(storage) {
   loadEnvelope()
 
   function saveEnvelope(next) {
-    writeAtomic0600(vaultFile, JSON.stringify(next, null, 2) + '\n')
+    writeJsonState(vaultFile, next, { mode: 0o600, readBack: true })
     envelope = next
   }
 

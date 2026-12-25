@@ -42,11 +42,18 @@ const savedRecovery = (dir) => JSON.parse(readFileSync(join(dir, 'identity.json'
 const status = (id) => id.vaultIdentityFields().wordsBackup
 const code = (value) => (err) => err.code === value
 
+// An engine that does not keep the words fails here by assertion, not by a missing method.
+function open(opts) {
+  const id = createIdentity(opts)
+  assert.equal(typeof id.recoveryWords, 'function', 'this engine keeps the words')
+  return id
+}
+
 test('vault off: the words outlive a restart, then a confirmed backup erases them', (t) => {
   const storage = folder(t)
-  const { channelKey } = createIdentity({ storage }).ensureVaultPersisted()
+  const { channelKey } = open({ storage }).ensureVaultPersisted()
 
-  const id = createIdentity({ storage })
+  const id = open({ storage })
   assert.equal(status(id), 'needed')
   const { mnemonic, channelKey: shownFor } = id.recoveryWords()
   assert.equal(shownFor, channelKey)
@@ -62,19 +69,19 @@ test('vault off: the words outlive a restart, then a confirmed backup erases the
   assert.throws(() => id.recoveryWords(), code('no_recovery_words'))
   assert.deepEqual(savedRecovery(storage), { channelKey, sealedWords: '' })
 
-  const reopened = createIdentity({ storage })
+  const reopened = open({ storage })
   assert.equal(status(reopened), 'confirmed')
   assert.equal(reopened.ensureVaultPersisted().channelKey, channelKey, 'the account stays')
 })
 
 test('vault on: a locked vault says a backup is needed but gives no words', (t) => {
   const storage = folder(t)
-  const id = createIdentity({ storage })
+  const id = open({ storage })
   const { channelKey } = id.ensureVaultPersisted()
   const { mnemonic } = id.recoveryWords()
   id.setupVault({ vmkHex: VAULT_KEY, rawKeyHex: VAULT_KEY })
 
-  const locked = createIdentity({ storage })
+  const locked = open({ storage })
   assert.equal(status(locked), 'needed')
   assert.throws(() => locked.recoveryWords(), code('vault_locked'))
   assert.throws(() => locked.confirmRecoveryWords({ mnemonic }), code('vault_locked'))
@@ -87,13 +94,13 @@ test('vault on: a locked vault says a backup is needed but gives no words', (t) 
   assert.equal(status(locked), 'confirmed')
   assert.deepEqual(savedRecovery(storage), { channelKey, sealedWords: '' })
 
-  const reopened = createIdentity({ storage, vaultKey: VAULT_KEY })
+  const reopened = open({ storage, vaultKey: VAULT_KEY })
   assert.throws(() => reopened.recoveryWords(), code('no_recovery_words'))
 })
 
 test('a confirm that cannot be saved keeps the words', (t) => {
   const storage = folder(t)
-  const id = createIdentity({ storage })
+  const id = open({ storage })
   id.ensureVaultPersisted()
   const { mnemonic } = id.recoveryWords()
 
@@ -108,7 +115,7 @@ test('a confirm that cannot be saved keeps the words', (t) => {
 
 test('an account made before the words were kept says so and stays as it is', (t) => {
   const storage = folder(t, { masterSeed: SEED })
-  const id = createIdentity({ storage })
+  const id = open({ storage })
   id.ensureVaultPersisted()
   id.saveIdentity()
   assert.equal(status(id), 'unknown')
@@ -124,9 +131,9 @@ test('an update from 0.5.0 seals the plain words it finds', async (t) => {
   await t.test('in identity.json', (t) => {
     const storage = folder(t, { mnemonic: PHRASE })
     assert.deepEqual(filesWith(storage, PHRASE), [join(storage, 'identity.json')], 'control')
-    createIdentity({ storage }).saveIdentity()
+    open({ storage }).saveIdentity()
     assert.deepEqual(filesWith(storage, PHRASE), [])
-    const id = createIdentity({ storage })
+    const id = open({ storage })
     assert.equal(status(id), 'needed')
     assert.deepEqual(id.recoveryWords().mnemonic, PHRASE)
     assert.equal(id.ensureVaultPersisted().channelKey, channelKey)
@@ -141,10 +148,10 @@ test('an update from 0.5.0 seals the plain words it finds', async (t) => {
         vmkHex: VAULT_KEY,
         slot: { kind: 'keychain', rawKeyHex: VAULT_KEY }
       })
-      const id = createIdentity({ storage, vaultKey: atStart ? VAULT_KEY : null })
+      const id = open({ storage, vaultKey: atStart ? VAULT_KEY : null })
       if (atStart) id.saveIdentity()
       else id.unlockVault({ rawKeyHex: VAULT_KEY })
-      const reopened = createIdentity({ storage, vaultKey: VAULT_KEY })
+      const reopened = open({ storage, vaultKey: VAULT_KEY })
       assert.equal(reopened.recoveryWords().mnemonic, PHRASE)
       assert.deepEqual(filesWith(storage, PHRASE), [])
     }
@@ -152,7 +159,7 @@ test('an update from 0.5.0 seals the plain words it finds', async (t) => {
 
   await t.test('but not words of another account beside the seed', (t) => {
     const storage = folder(t, { masterSeed: SEED, mnemonic: PHRASE })
-    const id = createIdentity({ storage })
+    const id = open({ storage })
     id.saveIdentity()
     assert.equal(status(id), 'unknown')
   })
@@ -160,7 +167,7 @@ test('an update from 0.5.0 seals the plain words it finds', async (t) => {
 
 test('the words of one account are never shown or erased for another', (t) => {
   const storage = folder(t)
-  const id = createIdentity({ storage })
+  const id = open({ storage })
   id.ensureVaultPersisted()
   const { mnemonic } = id.recoveryWords()
 
@@ -171,18 +178,18 @@ test('the words of one account are never shown or erased for another', (t) => {
   assert.throws(() => id.confirmRecoveryWords({ mnemonic }), code('wrong_recovery_words'))
   undone.rollback()
   assert.equal(id.recoveryWords().mnemonic, mnemonic, 'a failed switch keeps the words')
-  assert.equal(createIdentity({ storage }).recoveryWords().mnemonic, mnemonic)
+  assert.equal(open({ storage }).recoveryWords().mnemonic, mnemonic)
 })
 
 test('words another program sealed to this account are not shown', (t) => {
   const storage = folder(t, { mnemonic: PHRASE })
-  createIdentity({ storage }).saveIdentity()
+  open({ storage }).saveIdentity()
   const file = join(storage, 'identity.json')
   const saved = JSON.parse(readFileSync(file, 'utf8'))
   const reveal = (sealedWords) => {
     saved.recovery.sealedWords = sealedWords
     writeFileSync(file, JSON.stringify(saved))
-    return createIdentity({ storage }).recoveryWords().mnemonic
+    return open({ storage }).recoveryWords().mnemonic
   }
   const mine = deriveIdentity(PHRASE).sealPublicKey
   assert.equal(reveal(sealForPublicKey(PHRASE, mine)), PHRASE, 'control: its own words are shown')
@@ -208,6 +215,7 @@ test('a worklet start that moves in a 0.5.0 store keeps its words', async (t) =>
     guest: false
   })
   assert.equal(existsSync(old), false, 'control: the old store moved')
+  assert.equal((await worklet.call('identity')).wordsBackup, 'needed')
   assert.equal((await worklet.call('recoveryWords')).mnemonic, PHRASE)
   assert.equal((await worklet.call('identity')).channel, channelKey)
   await worklet.close()

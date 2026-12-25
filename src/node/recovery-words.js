@@ -22,9 +22,20 @@ const wrongWordsError = () =>
 export function createRecoveryWords(saved, { account, save, onUpdate }) {
   let recovery = saved
 
+  function open(sealedWords) {
+    const opened = unsealWithKeyPair(sealedWords, account().idVault.sealKeyPair)
+    if (!opened) return ''
+    const words = b4a.toString(opened)
+    sodium.sodium_memzero(opened)
+    return words
+  }
+
+  // The save that follows can erase the only other copy, so the sealed one has to open first.
   function keep(words) {
     const { channelKey, sealPublicKey } = account().idVault
-    recovery = { channelKey, sealedWords: sealForPublicKey(words, sealPublicKey) }
+    const sealedWords = sealForPublicKey(words, sealPublicKey)
+    if (open(sealedWords) !== words) throw new Error('The sealed recovery words do not open')
+    recovery = { channelKey, sealedWords }
   }
 
   // Older engines saved the plain words. The next save drops them, so the only copy is sealed first.
@@ -55,10 +66,7 @@ export function createRecoveryWords(saved, { account, save, onUpdate }) {
     const { idVault, seedHex, locked } = account()
     if (locked) throw lockedError()
     const sealed = idVault && own()?.sealedWords
-    const opened = sealed ? unsealWithKeyPair(sealed, idVault.sealKeyPair) : null
-    if (!opened) throw noWordsError()
-    const mnemonic = b4a.toString(opened)
-    sodium.sodium_memzero(opened)
+    const mnemonic = sealed ? open(sealed) : ''
     // Anyone who can write identity.json can seal other words to this account's public key, so only its own are shown.
     if (parseOptionalSeed({ mnemonic }, false) !== seedHex) throw noWordsError()
     return { mnemonic, channelKey: idVault.channelKey, accountKey: idVault.accountKey }

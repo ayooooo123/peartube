@@ -152,7 +152,7 @@ export function createIdentity({
 
   function writePlaintextIdentity(payload) {
     const record = { ...payload, recovery: recovery.record(), ...extraFields }
-    writeJsonState(identityFile, record, { mode: 0o600 })
+    writeJsonState(identityFile, record, { mode: 0o600, readBack: true })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
@@ -230,6 +230,8 @@ export function createIdentity({
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
+    // vault.enc holds no words, and identity.json is not read for them once it exists: they are on disk sealed first.
+    if (dirty) saveIdentity()
     const res = vault.setup({
       payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
       metadata: {

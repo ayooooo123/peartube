@@ -19,7 +19,7 @@ import { getHeapSnapshot } from 'node:v8'
 import b4a from 'b4a'
 import { createExternalStore } from '../src/external/store.js'
 import { createIdentity } from '../src/node/identity.js'
-import { seedHexFromMnemonic } from '../src/node/seed.js'
+import { mnemonicToMasterSeed } from '../src/mnemonic.js'
 import { createNode } from '../src/index.js'
 import { rebuildView } from '../src/rebuild-view.js'
 import { decryptVaultPayload } from '../src/vault.js'
@@ -124,10 +124,11 @@ for (const c of table.cases) {
       if (expect.recoveryWords) {
         // A seal differs on each write, so the words are compared, opened by a second engine from the file.
         const reopened = createIdentity({ storage: dir, vaultKey: c.vaultKey || null })
+        assert.equal(reopened.vaultIdentityFields().wordsBackup, 'needed')
         const words = reopened.recoveryWords().mnemonic
         assert.equal(recovery.channelKey, channelKey)
         if (expect.recoveryWords === 'minted') {
-          assert.equal(seedHexFromMnemonic(words), saved.masterSeed)
+          assert.equal(b4a.toString(mnemonicToMasterSeed(words), 'hex'), saved.masterSeed)
         } else assert.equal(words, expect.recoveryWords)
       } else assert.deepEqual(recovery, expect.recovery)
       if (expect.channelKey === 'minted') {

@@ -404,7 +404,7 @@ export function createExternalStreaming({
     if (!active)
       throw Object.assign(new Error('No stream token or candidateId provided'), { status: 400 })
     if (!meta.id && str(active.meta?.id, ID)) meta = active.meta
-    const link = active.resolved.url || ''
+    const link = active.resolved.url || active.resolved.playlistUrl || ''
     let name = withoutLinks(req.title, link)
     // Everybody can read the title of a private save: a name that the person did not see never becomes one.
     if (!name && !isPrivate)

@@ -3,8 +3,8 @@
 //   The relay's /v1/status gives its LAN endpoint, read again before each dial because the port changes on a restart.
 //   It is dialed only when it is the host of the configured URL: a status cannot point this node at another address.
 // Only the Relay URL matters here. The `enabled` switch beside it says where saves go (manager.js).
-// Account Sync copies the URL to the user's other devices. Away from home its private address can be a stranger's
-// machine: the request carries no token and follows no redirect, and what is not a relay's status ends the try.
+// Away from home the URL's private address can be a stranger's machine: the request carries no token and follows no
+// redirect, and what is not a relay's status ends the try.
 // Nothing here is awaited by a search, and with no URL set nothing runs.
 import { lookup } from 'node:dns'
 import { isIPv4 } from 'node:net'
@@ -35,6 +35,11 @@ export async function homeRelayAcquire(relay, body, allowPrivate) {
     allowPrivate,
     allowLan: true
   })
+  if (res.status === 401) {
+    throw Object.assign(new Error('Enter the token of your home relay on this device.'), {
+      status: 502
+    })
+  }
   if (res.status < 200 || res.status >= 300) {
     throw Object.assign(
       new Error(res.data?.error || `Home relay refused acquire (HTTP ${res.status})`),

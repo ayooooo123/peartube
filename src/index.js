@@ -26,7 +26,7 @@ import { attachCoreAnomalyWatch } from './node/core-watch.js'
 import { createLifecycle } from './node/lifecycle.js'
 import { createGlobalSearch } from './search.js'
 import { createMagnetIndex } from './magnet-index.js'
-import { accountWrites } from './device-only.js'
+import { accountItems } from './device-only.js'
 
 // What status() reports before a node exists (an app can ask while a start is still queued). Same fields as status().
 export function idleStatus() {
@@ -479,9 +479,8 @@ async function openNode(
     onVaultUnlock: ctx.identity.onVaultUnlock,
     onVaultSetup: ctx.identity.onVaultSetup,
     accountState: ctx.account.state,
-    accountGet: ctx.account.get,
     accountMergePlan: ctx.account.mergePlan,
-    ...accountWrites(ctx.account),
+    ...accountItems(ctx.account),
     accountClaimDevice: ctx.account.claimDevice,
     accountSyncStatus: ctx.account.status,
     onAccountChange: ctx.account.onChange,

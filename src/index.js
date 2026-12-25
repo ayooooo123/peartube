@@ -3,7 +3,7 @@ import { logger } from '#logger'
 import { attachLogFile } from './diagnostics.js'
 export { diagnosticsReport } from './diagnostics.js'
 export { openStorageFolder } from './node/storage-format.js'
-import { cleanText, parseUri } from './protocol.js'
+import { parseUri } from './protocol.js'
 import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
@@ -19,7 +19,7 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
+import { claimChannel, createWriterChanges, overlayDeviceNames } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -36,6 +36,7 @@ export function idleStatus() {
     channel: '',
     writer: '',
     writable: false,
+    channelProblem: '',
     blobs: '',
     blobBytes: 0,
     cachedBytes: 0,
@@ -205,6 +206,7 @@ async function openNode(
     vaultKey,
     bestEffortVaultKey,
     guest: Boolean(guestOpt),
+    found: Boolean(foundOpt),
     onUpdate: () => ctx.update()
   })
   ctx.storage = await createStorage(ctx)
@@ -228,35 +230,12 @@ async function openNode(
   ctx.meta = await createMeta(ctx)
   logger.event('info', 'node', 'open')
 
-  async function finalizeClaim(nextVault, alias) {
-    if (nextVault.channelKey !== ctx.channel.primaryKey) {
-      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
-    }
-    const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
-    if (!ctx.channel.channel.writable) {
-      await ctx.channel.append({
-        type: 'claim',
-        sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex),
-        alias: cleanText(alias)
-      })
-    }
-    await ctx.account.claimDevice(alias).catch(() => {})
-    await recordSelfDeviceLink(ctx, alias)
-    ctx.update()
-    return {
-      claimed: true,
-      reopenNeeded: false,
-      channel: ctx.channel.primaryKey,
-      writer: writerHex
-    }
-  }
-
   async function claimWithSeed(seedHex, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
+    return claimChannel(ctx, ctx.identity.switchMasterSeed(seedHex), alias)
   }
 
   async function claimWithMnemonic(phrase, { alias = '' } = {}) {
-    return finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
+    return claimChannel(ctx, ctx.identity.switchMnemonic(phrase), alias)
   }
 
   const writerChanges = createWriterChanges(ctx)
@@ -291,7 +270,10 @@ async function openNode(
       founded: ctx.identity.foundedKey() || '',
       writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
       role,
-      writable: !isGuest && Boolean(ctx.channel.channel.writable || role === 'owner'),
+      writable:
+        !isGuest &&
+        !ctx.channel.waitsForCopy() &&
+        Boolean(ctx.channel.channel.writable || role === 'owner'),
       ...ctx.identity.vaultIdentityFields(),
       guest: isGuest,
       writers,

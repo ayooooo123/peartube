@@ -96,8 +96,10 @@ export function createNodeRuntime(ctx) {
     const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const isGuest = Boolean(ctx.channel.isGuest)
     const showPrimary = !isGuest && (ctx.channel.usePrimary() || ctx.channel.hasEntries())
+    const waitsForCopy = ctx.channel.waitsForCopy()
     const writable =
       !isGuest &&
+      !waitsForCopy &&
       Boolean(
         ctx.channel.channel.writable ||
         writerHex === ctx.channel.primaryKey ||
@@ -109,6 +111,8 @@ export function createNodeRuntime(ctx) {
       channel: isGuest ? '' : ctx.channel.primaryKey,
       writer: writerHex,
       writable,
+      // Why this device cannot publish now, '' when it can or when it only follows the channel.
+      channelProblem: waitsForCopy ? 'waits-for-channel-copy' : '',
       blobs: ctx.blobs.blobsKey,
       blobBytes,
       cachedBytes,

@@ -2236,21 +2236,13 @@ impl TvReceiverApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = prepare_post_pair_settings(&self.settings, &creds.channel_key);
-        if let Err(err) = next.save_for_vault(self.vault.configured) {
-            self.pair_busy = false;
-            self.pair_error = Some(err.into());
-            cx.notify();
-            return;
-        }
-        self.settings = next.clone();
+        let mut boot = prepare_post_pair_settings(&self.settings, &creds.channel_key);
         let dev_name = self.receiver_name.clone();
         let open_auth = self.open_auth;
         let vault_key = self.cached_vault_key.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
-            let mut boot = next.clone();
             if creds.master_seed.is_empty() && !creds.mnemonic.is_empty() {
                 boot.mnemonic = creds.mnemonic.clone();
             }
@@ -2264,6 +2256,24 @@ impl TvReceiverApp {
                     });
                     return;
                 }
+            }
+            // The TV counts as linked only once the engine holds the account. A start that fails or is killed leaves a
+            // TV that can link again, not one whose account is gone.
+            let saved = this.update(cx, |this, cx| {
+                let linked = prepare_post_pair_settings(&this.settings, &creds.channel_key);
+                if let Err(err) = linked.save_for_vault(this.vault.configured) {
+                    this.pair_busy = false;
+                    this.pair_error = Some(err.into());
+                    cx.notify();
+                    return false;
+                }
+                this.settings = linked;
+                true
+            });
+            if !saved.unwrap_or(false) {
+                return;
+            }
+            if creds.reopen {
                 let _ = w.claim_device(&creds.master_seed, &creds.mnemonic, &dev_name).await;
                 if let Ok(rec) = w.receiver_start(&dev_name, open_auth).await {
                     let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(rec, window, cx));

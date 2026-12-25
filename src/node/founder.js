@@ -15,7 +15,9 @@ export const signsGenesis = (bee) => bee.local.writable && b4a.equals(bee.local.
 // Opening as the creator also replaced the record of the device's own log, so such a store is repaired here: an own
 // log that refers to this base outranks the record, unless this store founded the base (CREATED). When nothing is
 // proven, the base opens by key with an own log: that can never fork, and it waits until the base admits it.
-export async function storeSignsGenesis(store, namespaces, keyHex) {
+//
+// `unproven`: decides for a store that wrote in the genesis core and has neither a log of its own nor a mark.
+export async function storeSignsGenesis(store, namespaces, keyHex, unproven = async () => true) {
   const key = b4a.from(keyHex, 'hex')
   if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return false
   const genesis = store.get({ key, active: false })
@@ -25,7 +27,7 @@ export async function storeSignsGenesis(store, namespaces, keyHex) {
     if (!local || !b4a.equals(local, key)) return false
     if (await genesis.getUserData(CREATED)) return true
     const { joined, fresh } = await ownLogs(store, namespaces, key)
-    if (!joined && genesis.length > 0) return true
+    if (!joined && genesis.length > 0 && (await unproven())) return true
     await genesis.setUserData('autobee/local', joined || fresh)
     logger.event('warn', 'channel', 'own log restored', { joined: Boolean(joined) })
     return false
@@ -50,7 +52,30 @@ export async function holdsBlocks(store, keyHex) {
 // This store founded the base: the seed was made on this device, or the person chose "Create channel".
 export const recordCreator = (bee) => bee.local.setUserData(CREATED, b4a.from([1]))
 
+// Hypercore closes a log for good when it meets two signed histories of it, but it does not remember that after a
+// restart: the log then takes blocks again that no other device accepts. So the store remembers it, beside the log.
+// Resolves to true when the log is already known to be damaged. The async `onDamage` gets a function that saves the
+// mark: call it later, not at once, because Hypercore closes every open session of the log right after the event.
+export async function watchDamage(store, keyHex, onDamage) {
+  const key = b4a.from(keyHex, 'hex')
+  const core = store.get({ key, active: false, weak: true })
+  await core.ready()
+  core.once('conflict', () => {
+    logger.event('error', 'account', 'log damaged', { key: keyHex })
+    onDamage(async () => {
+      const damaged = store.get({ key, active: false })
+      try {
+        await damaged.setUserData(DAMAGED, b4a.from([1]))
+      } finally {
+        await damaged.close()
+      }
+    }).catch((err) => logger.warn('damaged log not closed cleanly:', err?.message || err))
+  })
+  return Boolean(await core.getUserData(DAMAGED))
+}
+
 const CREATED = 'peartube/created'
+const DAMAGED = 'peartube/damaged'
 
 // `joined`: the log this store used after it opened the base by key, null when there is none or when the named log is
 // the genesis core itself (channels from before the 12 words). `fresh`: the log a first open by key would use.
@@ -86,17 +111,17 @@ export const channelNamespaces = (keyHex) => [`channel:${keyHex}`, 'tracker', 'c
 export async function foundsAccount(ctx, store, { names, hasLocal, localHex, joining }) {
   const { accountKey, channelKey } = ctx.identity.idVault
   if (hasLocal && localHex === accountKey) return true
-  if (await storeSignsGenesis(store, names, accountKey)) return true
-  if (hasLocal || joining || ctx.identity.isGuest()) return false
   // Connecting to a home relay or third-party content tracker does NOT mean joining another device's personal
   // Account Autobee: the device's own channel then stays closed, and its store still says who created it.
-  const createdChannel =
+  const createdChannel = async () =>
     ctx.channel.primaryKey === channelKey
       ? ctx.channel.createdHere
-      : ctx.opts.found ||
-        ctx.identity.seedIsNew() ||
+      : ctx.identity.seedIsNew() ||
         (await storeSignsGenesis(ctx.storage.store, channelNamespaces(channelKey), channelKey))
-  return createdChannel && !(await holdsBlocks(store, accountKey))
+  // A linked device could write in the creator's account log before this rule: the log alone proves nothing.
+  if (await storeSignsGenesis(store, names, accountKey, createdChannel)) return true
+  if (hasLocal || joining || ctx.identity.isGuest()) return false
+  return (await createdChannel()) && !(await holdsBlocks(store, accountKey))
 }
 
 // Once the channel is open: record it as founded and write its init when this store signs its genesis core.
@@ -111,8 +136,11 @@ export async function settleChannelFounder(ctx, channel, { primaryKey, founding 
   if (ctx.identity.isDirty()) {
     try {
       ctx.identity.saveIdentity()
-      // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
-    } catch {}
+    } catch (err) {
+      // Best effort for the founder record, never for the words of this start: the app drops them once it answers.
+      if (ctx.identity.wordsUnsaved()) throw err
+      logger.warn('identity not saved at startup:', err?.message || err)
+    }
   }
   if (founding && genesis && channel.local.length === 0) {
     await channel.append(

@@ -17,7 +17,8 @@ import { createNode } from '../src/index.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
-const { channelKey, accountKey, genesisKeyPair, accountKeyPair } = deriveIdentity(PHRASE)
+const { channelKey, accountKey, genesisKeyPair, accountKeyPair, ownerPublicKey } =
+  deriveIdentity(PHRASE)
 // The stores of a creator and of a linked device, as the real v0.5.0 engine wrote them, and the linked device's log.
 // fixtures/v050-linked.mjs makes both values.
 const LINKED_LOG = '6b7b75111c88be0e3eebf641d44340c00eba639f236448770eeacdaf86d2b718'
@@ -265,8 +266,103 @@ test('the account log follows the same rule', async () => {
   await openAsCreator(join(linked, 'account-store'), 'account', accountKey, accountKeyPair)
   assert.equal(await accountWriter({ storage: linked }), own, 'and goes back after a faulty start')
 
+  // An engine before the fix wrote in the creator's account log on the first start, so no own log refers to it.
+  const founded = v050Store('linked')
+  const accountStore = join(founded, 'account-store')
+  await openAsCreator(accountStore, 'account', accountKey, accountKeyPair, (bee) =>
+    bee.append(b4a.from(JSON.stringify({ type: 'init', owner: ownerPublicKey })))
+  )
+  const repaired = await accountWriter({ storage: founded })
+  assert.notEqual(
+    repaired,
+    accountKey,
+    'the channel shows that this device did not create the account'
+  )
+  assert.equal(await accountWriter({ storage: founded }), repaired)
+
+  // The same log on the device that created the channel stays with its creator.
+  const creator = v050Store('creator')
+  await openAsCreator(
+    join(creator, 'account-store'),
+    'account',
+    accountKey,
+    accountKeyPair,
+    (bee) => bee.append(b4a.from(JSON.stringify({ type: 'init', owner: ownerPublicKey })))
+  )
+  assert.equal(await accountWriter({ storage: creator }), accountKey)
+
   const created = emptyStore()
   const create = { storage: created, tracker: channelKey, mnemonic: PHRASE, found: true }
   assert.equal(await accountWriter(create), accountKey)
   assert.equal(await accountWriter({ storage: created }), accountKey)
+})
+
+const position = (id) => ({ id, positionMs: 1, durationMs: 9 })
+
+test('a linked device says that it waits for the first device, and stops waiting without a restart', async (t) => {
+  const testnet = await createTestnet(3)
+  t.after(() => testnet.destroy())
+  const nodes = []
+  t.after(() => Promise.allSettled(nodes.map((n) => n.close())))
+  const open = async (name) => {
+    const node = await createNode({ bootstrap: testnet.bootstrap, storage: v050Store(name) })
+    nodes.push(node)
+    return node
+  }
+  const problem = async (node) => (await node.accountSyncStatus()).problem
+
+  const linked = await open('linked')
+  await until('the linked device waits', async () => {
+    return (await problem(linked)) === 'waits-for-device'
+  })
+  await assert.rejects(linked.accountPut('watch:early', position('early')))
+
+  const creator = await open('creator')
+  assert.equal(await problem(creator), '')
+  await until('the linked device stops waiting', async () => (await problem(linked)) === '')
+  await until('the linked device can save', () =>
+    linked.accountPut('watch:late', position('late')).then(
+      () => true,
+      () => false
+    )
+  )
+  await until('the creator reads it', () => creator.accountGet('watch:late'))
+})
+
+test('an account log with two histories takes no more entries, also after a restart', async (t) => {
+  const testnet = await createTestnet(3)
+  t.after(() => testnet.destroy())
+  const stores = [v050Store('creator'), v050Store('creator')]
+  // Each copy writes its own first block while the other is off. Hypercore compares the histories of two logs only when
+  // one log is longer.
+  for (const [i, storage] of stores.entries()) {
+    await offline({ storage }, async (node) => {
+      await node.accountPut(`watch:copy${i}`, position(`copy${i}`))
+      if (i === 0) await node.accountPut('watch:longer', position('longer'))
+      assert.equal((await node.accountSyncStatus()).problem, '')
+    })
+  }
+  const nodes = []
+  t.after(() => Promise.allSettled(nodes.map((n) => n.close())))
+  for (const storage of stores) {
+    nodes.push(await createNode({ bootstrap: testnet.bootstrap, storage }))
+  }
+  const refused = (node) =>
+    assert.rejects(node.accountPut('watch:after', position('after')), {
+      code: 'ACCOUNT_LOG_DAMAGED'
+    })
+  for (const node of nodes) {
+    await until('the damage is seen', async () => {
+      return (await node.accountSyncStatus()).problem === 'log-damaged'
+    })
+    await refused(node)
+  }
+  await Promise.all(nodes.splice(0).map((node) => node.close()))
+  for (const [i, storage] of stores.entries()) {
+    await offline({ storage }, async (node) => {
+      assert.equal((await node.accountSyncStatus()).problem, 'log-damaged')
+      await refused(node)
+      assert.ok(await node.accountGet(`watch:copy${i}`), 'the saved entries can still be read')
+    })
+  }
 })

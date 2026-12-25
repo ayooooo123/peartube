@@ -2,46 +2,18 @@ import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { join } from 'node:path'
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import {
-  deriveIdentityFromSeed,
-  formatAccessUri,
-  generateMnemonic,
-  mnemonicToMasterSeed,
-  normalizeMnemonic,
-  validateMnemonic
-} from '../mnemonic.js'
+import { deriveIdentityFromSeed, formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
-import { writeJsonState } from '../state-file.js'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
-import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
-
-// The master seed of a recovery phrase as 64 hex. The seed buffer is wiped before it returns.
-export function seedHexFromMnemonic(phrase) {
-  const buf = mnemonicToMasterSeed(phrase)
-  try {
-    return b4a.toString(buf, 'hex')
-  } finally {
-    sodium.sodium_memzero(buf)
-  }
-}
-
-function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = false) {
-  const cleanSeed = String(masterSeed || '')
-    .trim()
-    .toLowerCase()
-  if (cleanSeed) {
-    if (HEX64.test(cleanSeed)) return cleanSeed
-    if (strict) throw new Error('Master seed must be 64 hex characters')
-    return ''
-  }
-  const cleanPhrase = normalizeMnemonic(mnemonic)
-  if (!cleanPhrase) return ''
-  if (!validateMnemonic(cleanPhrase)) {
-    if (strict) throw new Error('Invalid 12- or 24-word recovery phrase')
-    return ''
-  }
-  return seedHexFromMnemonic(cleanPhrase)
-}
+import { parseOptionalSeed, seedHexFromMnemonic } from './seed-input.js'
+import {
+  markStorageFormat,
+  openIdentityFolder,
+  requireVaultSeed,
+  storageError
+} from './storage-format.js'
+import { logger } from '#logger'
 
 export function createIdentity({
   storage,
@@ -50,6 +22,7 @@ export function createIdentity({
   vaultKey = null,
   bestEffortVaultKey = false,
   guest = false,
+  found = false,
   onUpdate = null
 }) {
   // Private 0600 identity/vault storage beside settings.json: holds ONLY the derived 32-byte masterSeed
@@ -95,6 +68,8 @@ export function createIdentity({
     ...(newChannel ? { newChannel } : {})
   })
   let dirty = false
+  // The seed this folder held before the start options replaced it.
+  let heldSeed = ''
 
   if (vault.isConfigured()) {
     if (vaultKey) {
@@ -102,6 +77,7 @@ export function createIdentity({
         const unlocked = vault.unlock({ vmkHex: vaultKey })
         currentSeedHex = requireVaultSeed(vault, parseOptionalSeed(unlocked, false))
         idVault = deriveIdentityFromSeed(currentSeedHex)
+        heldSeed = currentSeedHex
         loadAccessMap(unlocked.accessKeys)
         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
         if (unlocked.mnemonic) dirty = true
@@ -117,14 +93,19 @@ export function createIdentity({
         currentSeedHex = optSeed
         idVault = deriveIdentityFromSeed(currentSeedHex)
         dirty = true
+      } else if (found) {
+        // Without this, the start would answer with the channel of the new words, and the app would drop words that
+        // no file holds. A start without the mark opens locked: older settings send their words at every launch.
+        throw Object.assign(new Error('Vault is locked'), { code: 'vault_locked', status: 423 })
       }
     }
   } else {
     loadAccessMap(saved.accessKeys)
+    heldSeed = parseOptionalSeed(saved, false)
     currentSeedHex =
       masterSeedOpt || mnemonicOpt
         ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-        : parseOptionalSeed(saved, false)
+        : heldSeed
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
     const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
     // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
@@ -132,14 +113,50 @@ export function createIdentity({
       (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
   }
+  // "Create channel" counts only for the words of this start, and only when they are new to this folder: sent again,
+  // or on a linked device, which holds the same words, it founds nothing.
+  if (found && (masterSeedOpt || mnemonicOpt) && idVault && currentSeedHex !== heldSeed) {
+    if (idVault.channelKey !== foundedKey) newChannel = idVault.channelKey
+  }
+  // The words of this start are not on disk yet: the open must save them or fail.
+  let wordsUnsaved = Boolean(
+    (masterSeedOpt || mnemonicOpt) && idVault && currentSeedHex !== heldSeed
+  )
   markStorageFormat(storage, format)
+  if (wordsUnsaved && folder.noAccount) {
+    // Before any store opens: after a kill, the next start would make another account in silence. Over an account that
+    // is here already, the words wait for `settleChannelFounder`: a vault keeps the seed and the founder record in two
+    // files, and a kill between them is safe only once the store holds the creator's mark.
+    saveIdentity()
+  } else if (wordsUnsaved && folder.storeOnly) {
+    logger.warn(
+      'storage folder holds a store without an identity; the words are saved once it opens'
+    )
+  }
 
   function writePlaintextIdentity(payload) {
     writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
   }
 
+  function readSavedSeed() {
+    if (!vault.isConfigured()) {
+      return readJsonState(identityFile, { onMissing: () => ({}), quarantine: false }).masterSeed
+    }
+    const { nonce, ct } = JSON.parse(readFileSync(vault.vaultFile, 'utf8'))
+    return vault.decryptPayload(nonce, ct)?.masterSeed
+  }
+
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
   function saveIdentity() {
+    writeIdentity()
+    if (!wordsUnsaved) return
+    if (readSavedSeed() !== currentSeedHex) {
+      throw storageError('WORDS_NOT_SAVED', 'the recovery words did not reach the disk')
+    }
+    wordsUnsaved = false
+  }
+
+  function writeIdentity() {
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
       vault.saveUnlocked(
@@ -482,6 +499,7 @@ export function createIdentity({
       dirty = true
     },
     isDirty: () => dirty,
+    wordsUnsaved: () => wordsUnsaved,
     isVaultConfigured: () => vault.isConfigured(),
     isVaultLocked: () => vault.isLocked(),
     reopenVaultKey: () => vault.exportVmkHex(),

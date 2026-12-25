@@ -22,8 +22,14 @@ import {
   groupAccountRecords
 } from '../account-sync.js'
 import { createAccountAuth } from './account-auth.js'
+import { accountStatus, canIndex, damagedError } from './account-status.js'
 import { openCorestore } from './corestore-open.js'
-import { foundsAccount, recordCreator, signsGenesis as localSignsGenesis } from './founder.js'
+import {
+  foundsAccount,
+  recordCreator,
+  signsGenesis as localSignsGenesis,
+  watchDamage
+} from './founder.js'
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
@@ -46,6 +52,8 @@ export async function createAccountSync(ctx) {
   let accountWakeup = null
   let currentAccountKey = ''
   let blindMirror = false
+  // The creator's account log has two histories: other devices take nothing that is written after it.
+  let damaged = false
   let lastSyncAt = 0
   let topicSession = null
   let currentTopic = null
@@ -86,7 +94,7 @@ export async function createAccountSync(ctx) {
   const { authPeers, serveAuthOnConn, initiateAuthOnConn, onPeerConnection } = createAccountAuth(
     ctx,
     {
-      getSession: () => ({ accountStore, accountWakeup, accountBee }),
+      getSession: () => (damaged ? {} : { accountStore, accountWakeup, accountBee }),
       authKeyForSession,
       notifyChange
     }
@@ -147,6 +155,7 @@ export async function createAccountSync(ctx) {
     accountStore = null
     currentAccountKey = ''
     blindMirror = false
+    damaged = false
     ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
     if (bee) await bee.close().catch(() => {})
@@ -223,7 +232,7 @@ export async function createAccountSync(ctx) {
         names,
         hasLocal,
         localHex,
-        joining: joinOpt || join
+        joining: (joinOpt && !ctx.channel.createdHere) || join
       }))
     // A lock wipes the keys that the founder path below signs with.
     if (cancelled()) return
@@ -240,6 +249,18 @@ export async function createAccountSync(ctx) {
       wakeup: accountWakeup
     })
     await accountBee.ready()
+    const watched = accountStore
+    // The open base is dead after the conflict; a new one can still read what was saved, without the network.
+    const onDamage = (saveMark) =>
+      serial(async () => {
+        if (accountStore !== watched) return
+        damaged = true
+        await saveMark()
+        await closeUnlocked()
+        await openUnlocked()
+        notifyChange()
+      })
+    if (await watchDamage(watched, targetAccKey, onDamage)) damaged = true
     if (cancelled()) return
 
     if (useFounder && accountBee.local.length === 0 && localSignsGenesis(accountBee) && idVault) {
@@ -250,8 +271,9 @@ export async function createAccountSync(ctx) {
       await accountBee.updated()
     }
 
-    // Lock and close queue cleanup behind this open, but the swarm can already be gone.
-    if (cancelled()) return
+    // Lock and close queue cleanup behind this open, but the swarm can already be gone. A damaged log stays off the
+    // network: there it only meets the other history again.
+    if (cancelled() || damaged) return
     currentTopic = accountTopic(currentAccountKey)
     topicSession = ctx.net.swarm.join(currentTopic, { server: true, client: true })
     ctx.net.joinLanTopic('account:sync', currentTopic)
@@ -264,9 +286,10 @@ export async function createAccountSync(ctx) {
 
   async function appendOp(op) {
     const bee = accountBee
+    if (damaged) throw damagedError()
     if (!bee || !ctx.identity.idVault || ctx.life.closing || ctx.life.suspended)
       throw new Error('Account sync requires an unlocked vault')
-    if (!bee.writable && authPeers.size === 0 && ctx.net.peerConns.size === 0)
+    if (!canIndex(bee, authPeers.size + ctx.net.peerConns.size))
       throw new Error('Account sync requires a connected peer to index first write')
     const idVault = ctx.identity.idVault
     const writerHex = b4a.toString(bee.local.key, 'hex')
@@ -332,6 +355,7 @@ export async function createAccountSync(ctx) {
     // Close, lock or a replaced identity can land during the queue wait or the version read.
     const ensureOpen = () => {
       if (ctx.life.closing) throw new Error('Node closing')
+      if (damaged) throw damagedError()
       if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
         throw new Error('Account sync unavailable while locked or suspended')
       if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the write')
@@ -455,39 +479,21 @@ export async function createAccountSync(ctx) {
 
   async function status() {
     await lifecycle
-    let recordCount = 0
-    const bee = accountBee
-    if (bee) {
-      await applied(bee).catch(() => {})
-      if (bee === accountBee) {
-        try {
-          for await (const _ of bee.view.createReadStream({
-            gte: b4a.from('a/'),
-            lt: b4a.from('a/\xff')
-          }))
-            recordCount++
-        } catch {
-          recordCount = 0
-        }
-      }
-    }
-    return {
-      open: Boolean(accountBee),
-      writable: Boolean(
-        accountBee && !blindMirror && (accountBee.writable || ctx.identity.idVault)
-      ),
+    return accountStatus(ctx, () => ({
+      bee: accountBee,
       blindMirror,
+      damaged,
       accountKey: currentAccountKey,
-      authenticatedPeers: authPeers.size,
-      recordCount,
+      peers: authPeers.size,
       lastSyncAt
-    }
+    }))
   }
 
   const canFlush = () =>
     Boolean(
       accountBee &&
-      (accountBee.writable || authPeers.size > 0) &&
+      !damaged &&
+      canIndex(accountBee, authPeers.size) &&
       !ctx.life.closing &&
       !ctx.life.suspended &&
       !ctx.identity.isVaultLocked() &&

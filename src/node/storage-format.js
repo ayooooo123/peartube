@@ -126,9 +126,13 @@ export function openIdentityFolder(storage, vault) {
   const format = assertStorageFormat(storage)
   const identityFile = join(storage, 'identity.json')
   let saved
+  let missing = false
   try {
     saved = readJsonState(identityFile, {
-      onMissing: () => ({}),
+      onMissing: () => {
+        missing = true
+        return {}
+      },
       quarantine: false,
       validate: validIdentity
     })
@@ -138,7 +142,16 @@ export function openIdentityFolder(storage, vault) {
   if (!vault.isConfigured() && existsSync(vault.vaultFile)) {
     throw identityUnreadable(`cannot read ${vault.vaultFile}`)
   }
-  return { format, saved, extraFields: unknownFields(saved, IDENTITY_FIELDS) }
+  // `noAccount`: certain that no account was ever here. A store without an identity can be what is left of one.
+  const noIdentity = missing && !vault.isConfigured()
+  const hasStore = ['corestore', 'account-store'].some((name) => existsSync(join(storage, name)))
+  return {
+    format,
+    saved,
+    extraFields: unknownFields(saved, IDENTITY_FIELDS),
+    noAccount: noIdentity && !hasStore,
+    storeOnly: noIdentity && hasStore
+  }
 }
 
 // The seed parsed from an unlocked vault payload. No seed this engine reads means a newer engine's payload: the vault

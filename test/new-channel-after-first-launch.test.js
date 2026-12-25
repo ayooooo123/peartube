@@ -145,14 +145,20 @@ test('Create channel keeps the first launch channel as a source for the local li
   assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
 })
 
-// The first attempt opens the phrase's channel and account by key without their signers (a Create whose `found`
-// did not arrive), and its device claim hangs until the app gives up. Then Create runs again with the same phrase.
+// The device claim of the first attempt hangs until the app gives up. Then Create runs again with the same phrase.
+// (Without the mark on the first attempt the folder looks like a linked device: create-channel-starts.test.js.)
 async function retryCreate({ firstLaunch }) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-retry-'))
   const linked = mkdtempSync(join(tmpdir(), 'peartube-new-channel-linked-'))
   dirs.push(storage, linked)
   if (firstLaunch) await (await createNode({ storage, bootstrap: [] })).close()
-  const failed = await createNode({ storage, bootstrap: [], tracker: channelKey, mnemonic: PHRASE })
+  const failed = await createNode({
+    storage,
+    bootstrap: [],
+    tracker: channelKey,
+    mnemonic: PHRASE,
+    found: true
+  })
   const hung = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' }).catch(() => {})
   await Promise.race([hung, new Promise((resolve) => setTimeout(resolve, 500))])
   await failed.close()

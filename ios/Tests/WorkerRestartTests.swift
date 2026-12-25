@@ -191,7 +191,64 @@ final class WorkerRestartTests: XCTestCase {
         await fulfillment(of: [failed], timeout: 5)
     }
 
+    // MARK: Create and restore
+
+    /// Only "Create channel" says that this device founds the channel of its words.
+    func testCreateChannelSendsTheMarkAndDropsTheWordsAfterTheStart() async throws {
+        let model = try await onboardingModel(holdsWords: true)
+        await model.beginNewChannelOnboarding()
+        XCTAssertNotNil(model.onboardingPhrase)
+
+        await model.confirmNewChannelPhraseAndStart()
+        await model.refresh()
+
+        XCTAssertEqual(starts(of: model).last, ["found": true, "words": true])
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.onboardingPhrase)
+        XCTAssertTrue(model.onboardingCompleted)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: onboardingKey))
+    }
+
+    func testCreateChannelKeepsTheWordsWhenTheEngineDoesNotHoldThem() async throws {
+        let model = try await onboardingModel(holdsWords: false)
+        await model.beginNewChannelOnboarding()
+
+        await model.confirmNewChannelPhraseAndStart()
+
+        XCTAssertNotNil(model.onboardingPhrase, "The words are the only copy")
+        XCTAssertNotNil(model.error)
+        XCTAssertFalse(model.onboardingCompleted)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+    }
+
+    func testRestoreWithARecoveryPhraseSendsNoMark() async throws {
+        let model = try await onboardingModel(holdsWords: true)
+
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+        await model.refresh()
+
+        XCTAssertTrue(restored)
+        let withWords = starts(of: model).filter { $0["words"] == true }
+        XCTAssertFalse(withWords.isEmpty)
+        XCTAssertFalse(withWords.contains { $0["found"] == true })
+        XCTAssertTrue(model.onboardingCompleted)
+    }
+
     // MARK: Helpers
+
+    /// A running model that has no account yet; the test's settings are removed when it ends.
+    private func onboardingModel(holdsWords: Bool) async throws -> AppModel {
+        try hooks.use(script: FakeWorker.onboarding(holdsWords: holdsWords))
+        let model = try await runningModel()
+        let storage = try XCTUnwrap(model.storage)
+        let saved = storage.load("settings.json", fallback: Settings())
+        addTeardownBlock { try? storage.save(saved, name: "settings.json") }
+        return model
+    }
+
+    private func starts(of model: AppModel) -> [[String: Bool]] {
+        model.status["starts"] as? [[String: Bool]] ?? []
+    }
 
     private func runningModel() async throws -> AppModel {
         let model = AppModel()
@@ -328,6 +385,27 @@ enum FakeWorker {
     /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
     /// and that work ends the worker.
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
+    static let phrase = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
+
+    /// A worker that makes a phrase and records each start. `holdsWords`: it opens the channel of the words.
+    static func onboarding(holdsWords: Bool) -> String {
+        healthy
+            .replacingOccurrences(of: "const results = {", with: """
+            const wordsChannel = 'c'.repeat(64)
+            let channel = ''
+            const starts = []
+            const results = {
+              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
+              normalizeSettings: ({ settings }) => settings,
+              start: ({ settings, masterSeed }) => {
+                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
+                if (masterSeed && \(holdsWords)) channel = wordsChannel
+                return { channel }
+              },
+            """)
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
+    }
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in
     /// `reachable`, and with an error otherwise: the first request after 300 ms, each later one after 1 s.

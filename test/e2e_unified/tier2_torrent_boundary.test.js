@@ -16,7 +16,7 @@ import { freePort, startRelay } from './lib/relay-harness.mjs'
 
 const RUNTIME = process.env.PEARTUBE_E2E_RUNTIME === 'rust' ? 'rust' : 'js'
 
-function createCleanup (t) {
+function createCleanup(t) {
   const cleanups = []
   t.after(async () => {
     const errs = []
@@ -31,10 +31,10 @@ function createCleanup (t) {
     if (errs.length === 1) throw errs[0]
     if (errs.length > 1) throw new AggregateError(errs, 'Teardown failed')
   })
-  return fn => cleanups.push(fn)
+  return (fn) => cleanups.push(fn)
 }
 
-function isPidAlive (pid) {
+function isPidAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
@@ -43,13 +43,13 @@ function isPidAlive (pid) {
   }
 }
 
-function encodePercent (buf) {
+function encodePercent(buf) {
   let out = ''
   for (let i = 0; i < buf.length; i++) out += '%' + buf[i].toString(16).padStart(2, '0')
   return out
 }
 
-function decodeCompactPeers (buf) {
+function decodeCompactPeers(buf) {
   const peers = []
   for (let i = 0; i + 6 <= buf.length; i += 6) {
     const ip = `${buf[i]}.${buf[i + 1]}.${buf[i + 2]}.${buf[i + 3]}`
@@ -59,7 +59,7 @@ function decodeCompactPeers (buf) {
   return peers
 }
 
-async function discoverRelayPeers (swarm, infoHash) {
+async function discoverRelayPeers(swarm, infoHash) {
   const rawHash = Buffer.from(infoHash, 'hex')
   const rawPeer = randomBytes(20)
   const sep = swarm.trackerUrl.includes('?') ? '&' : '?'
@@ -68,10 +68,10 @@ async function discoverRelayPeers (swarm, infoHash) {
   if (res.status !== 200) return []
   const dict = bencodeDecode(Buffer.from(await res.arrayBuffer()))
   if (!Buffer.isBuffer(dict?.peers)) return []
-  return decodeCompactPeers(dict.peers).filter(p => p.port !== swarm.seederPort && p.port > 0)
+  return decodeCompactPeers(dict.peers).filter((p) => p.port !== swarm.seederPort && p.port > 0)
 }
 
-async function fetchStream (relay, streamUrl, init = {}) {
+async function fetchStream(relay, streamUrl, init = {}) {
   const res = await fetch(`${relay.url}${streamUrl}`, {
     method: init.method || 'GET',
     headers: init.headers || {},
@@ -81,31 +81,40 @@ async function fetchStream (relay, streamUrl, init = {}) {
   return { status: res.status, headers: res.headers, buf }
 }
 
-async function setupStremioTorrent (relay, eco, torrents, torrentCfg = {}) {
+async function setupStremioTorrent(relay, eco, torrents, torrentCfg = {}) {
   eco.setTorrents(torrents)
   const res = await relay.apiJson('/v1/external/config', {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false, ...torrentCfg },
-      indexers: [{
-        type: 'stremio',
-        name: 'MockStremio',
-        url: `${eco.baseUrl}/stremio`,
-        enabled: true
-      }]
+      indexers: [
+        {
+          type: 'stremio',
+          name: 'MockStremio',
+          url: `${eco.baseUrl}/stremio`,
+          enabled: true
+        }
+      ]
     }
   })
-  assert.equal(res.status, 200, `Expected PUT /v1/external/config 200, got ${res.status}: ${res.text}`)
+  assert.equal(
+    res.status,
+    200,
+    `Expected PUT /v1/external/config 200, got ${res.status}: ${res.text}`
+  )
   return res.data
 }
 
-async function searchFirstCandidate (relay, searchBody) {
+async function searchFirstCandidate(relay, searchBody) {
   const search = await relay.apiJson('/v1/external/search', {
     method: 'POST',
     body: searchBody
   })
   assert.equal(search.status, 200, `Expected search 200, got ${search.status}: ${search.text}`)
-  assert.ok(Array.isArray(search.data?.candidates) && search.data.candidates.length >= 1, 'Expected >= 1 candidate')
+  assert.ok(
+    Array.isArray(search.data?.candidates) && search.data.candidates.length >= 1,
+    'Expected >= 1 candidate'
+  )
   return search.data.candidates[0]
 }
 
@@ -113,7 +122,7 @@ async function searchFirstCandidate (relay, searchBody) {
 // F1: Embedded BitTorrent Engine Capabilities & Config Boundaries (5 tests)
 // ===========================================================================
 
-test('F1.B1: privateRouting=true forces dhtEnabled=false, shareMagnetIndex=false, and blocks clearnet external play with 403', async t => {
+test('F1.B1: privateRouting=true forces dhtEnabled=false, shareMagnetIndex=false, and blocks clearnet external play with 403', async (t) => {
   const defer = createCleanup(t)
   const relay = await startRelay({
     runtime: RUNTIME,
@@ -130,7 +139,11 @@ test('F1.B1: privateRouting=true forces dhtEnabled=false, shareMagnetIndex=false
   })
   assert.equal(putRes.status, 200)
   assert.equal(putRes.data.torrent?.dhtEnabled, false, 'privateRouting must force dhtEnabled=false')
-  assert.equal(putRes.data.shareMagnetIndex, false, 'privateRouting must force shareMagnetIndex=false')
+  assert.equal(
+    putRes.data.shareMagnetIndex,
+    false,
+    'privateRouting must force shareMagnetIndex=false'
+  )
   assert.equal(putRes.data.capabilities?.torrent?.mode, 'embedded')
   assert.equal(putRes.data.capabilities?.torrent?.available, true)
 
@@ -141,7 +154,7 @@ test('F1.B1: privateRouting=true forces dhtEnabled=false, shareMagnetIndex=false
   assert.equal(playRes.status, 403)
 })
 
-test('F1.B2: PUT /v1/external/config clamps cacheMaxMb [64, 32768] and maxConnections [8, 256]', async t => {
+test('F1.B2: PUT /v1/external/config clamps cacheMaxMb [64, 32768] and maxConnections [8, 256]', async (t) => {
   const defer = createCleanup(t)
   const relay = await startRelay({ runtime: RUNTIME })
   defer(() => relay.close())
@@ -157,7 +170,9 @@ test('F1.B2: PUT /v1/external/config clamps cacheMaxMb [64, 32768] and maxConnec
 
   const high = await relay.apiJson('/v1/external/config', {
     method: 'PUT',
-    body: { torrent: { enabled: true, dhtEnabled: false, cacheMaxMb: 999_999, maxConnections: 9_999 } }
+    body: {
+      torrent: { enabled: true, dhtEnabled: false, cacheMaxMb: 999_999, maxConnections: 9_999 }
+    }
   })
   assert.equal(high.status, 200)
   assert.equal(high.data.torrent?.cacheMaxMb, 32768)
@@ -165,7 +180,7 @@ test('F1.B2: PUT /v1/external/config clamps cacheMaxMb [64, 32768] and maxConnec
   assert.equal(high.data.capabilities?.torrent?.cacheMaxBytes, 32768 * 1024 * 1024)
 })
 
-test('F1.B3: rejects invalid torrent.engineUrl and clamps/rejects negative upload or ratio limits', async t => {
+test('F1.B3: rejects invalid torrent.engineUrl and clamps/rejects negative upload or ratio limits', async (t) => {
   const defer = createCleanup(t)
   const relay = await startRelay({ runtime: RUNTIME })
   defer(() => relay.close())
@@ -186,11 +201,17 @@ test('F1.B3: rejects invalid torrent.engineUrl and clamps/rejects negative uploa
   )
   const current = await relay.apiJson('/v1/external/config')
   assert.equal(current.status, 200)
-  assert.ok(Number(current.data.torrent?.maxUploadKbps) >= 0, 'maxUploadKbps must never be stored negative')
-  assert.ok(Number(current.data.torrent?.seedRatioLimit) >= 0, 'seedRatioLimit must never be stored negative')
+  assert.ok(
+    Number(current.data.torrent?.maxUploadKbps) >= 0,
+    'maxUploadKbps must never be stored negative'
+  )
+  assert.ok(
+    Number(current.data.torrent?.seedRatioLimit) >= 0,
+    'seedRatioLimit must never be stored negative'
+  )
 })
 
-test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and DNS-rebound Host (403) on /v1/external/*', async t => {
+test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and DNS-rebound Host (403) on /v1/external/*', async (t) => {
   const defer = createCleanup(t)
   const relay = await startRelay({ runtime: RUNTIME, token: 'secret-tok-f1' })
   defer(() => relay.close())
@@ -205,7 +226,11 @@ test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and
   ]
   for (const [method, path] of endpoints) {
     const res = await relay.apiJson(path, { method, noAuth: true })
-    assert.equal(res.status, 401, `Expected 401 on unauthenticated ${method} ${path}, got ${res.status}`)
+    assert.equal(
+      res.status,
+      401,
+      `Expected 401 on unauthenticated ${method} ${path}, got ${res.status}`
+    )
     assert.equal(res.headers.get('access-control-allow-origin'), null)
   }
 
@@ -214,20 +239,23 @@ test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and
   })
   assert.equal(badOrigin.status, 403)
 
-  const openRelay = await startRelay({ runtime: RUNTIME })
+  const openRelay = await startRelay({ runtime: RUNTIME, token: '' })
   defer(() => openRelay.close())
   const hostUrl = new URL(openRelay.url)
   const reboundStatus = await new Promise((resolve, reject) => {
-    const req = httpRequest({
-      host: hostUrl.hostname,
-      port: Number(hostUrl.port),
-      path: '/v1/external/config',
-      method: 'GET',
-      headers: { host: `evil.example:${hostUrl.port}` }
-    }, res => {
-      res.resume()
-      res.once('end', () => resolve(res.statusCode))
-    })
+    const req = httpRequest(
+      {
+        host: hostUrl.hostname,
+        port: Number(hostUrl.port),
+        path: '/v1/external/config',
+        method: 'GET',
+        headers: { host: `evil.example:${hostUrl.port}` }
+      },
+      (res) => {
+        res.resume()
+        res.once('end', () => resolve(res.statusCode))
+      }
+    )
     req.setTimeout(5_000, () => req.destroy(new Error('DNS-rebind request timed out')))
     req.once('error', reject)
     req.end()
@@ -235,7 +263,7 @@ test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and
   assert.equal(reboundStatus, 403)
 })
 
-test('F1.B5: resolving magnet with torrent.enabled=false reports disabled mode and returns 4xx without hanging', async t => {
+test('F1.B5: resolving magnet with torrent.enabled=false reports disabled mode and returns 4xx without hanging', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -250,32 +278,46 @@ test('F1.B5: resolving magnet with torrent.enabled=false reports disabled mode a
     files: [{ path: 'Disabled.mkv', data: mkv }]
   })
 
-  const cfg = await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'Disabled.Engine.Film.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }], { enabled: false })
+  const cfg = await setupStremioTorrent(
+    relay,
+    eco,
+    [
+      {
+        imdbId: 'tt0133093',
+        title: 'Disabled.Engine.Film.1080p',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        trackers: [swarm.trackerUrl]
+      }
+    ],
+    { enabled: false }
+  )
 
   assert.equal(cfg.capabilities?.torrent?.enabled, false)
   assert.equal(cfg.capabilities?.torrent?.mode, 'disabled')
 
-  const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie', title: 'Disabled' })
+  const cand = await searchFirstCandidate(relay, {
+    id: 'imdb:tt0133093',
+    type: 'movie',
+    title: 'Disabled'
+  })
   const res = await relay.apiJson('/v1/external/resolve', {
     method: 'POST',
     body: { candidateId: cand.id },
     timeoutMs: 10_000
   })
-  assert.ok(res.status >= 400 && res.status < 500, `Expected 4xx when torrent disabled, got ${res.status}`)
+  assert.ok(
+    res.status >= 400 && res.status < 500,
+    `Expected 4xx when torrent disabled, got ${res.status}`
+  )
 })
 
 // ===========================================================================
 // F2: Magnet Resolution & Multi-File Selection Boundaries (5 tests)
 // ===========================================================================
 
-test('F2.B1: out-of-bounds fileIdx (too large, negative, >4095) returns clean error and leaves relay healthy', async t => {
+test('F2.B1: out-of-bounds fileIdx (too large, negative, >4095) returns clean error and leaves relay healthy', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -295,49 +337,70 @@ test('F2.B1: out-of-bounds fileIdx (too large, negative, >4095) returns clean er
   })
 
   for (const badIdx of [99, -5, 5000]) {
-    await setupStremioTorrent(relay, eco, [{
-      imdbId: 'tt0903747',
+    await setupStremioTorrent(relay, eco, [
+      {
+        imdbId: 'tt0903747',
+        season: 1,
+        episode: 1,
+        title: 'Show.S01E01.1080p',
+        infoHash: fixture.infoHash,
+        fileIdx: badIdx,
+        sizeBytes: ep1.length,
+        trackers: [swarm.trackerUrl]
+      }
+    ])
+    const cand = await searchFirstCandidate(relay, {
+      id: 'imdb:tt0903747:s01e01',
+      type: 'series',
       season: 1,
-      episode: 1,
-      title: 'Show.S01E01.1080p',
-      infoHash: fixture.infoHash,
-      fileIdx: badIdx,
-      sizeBytes: ep1.length,
-      trackers: [swarm.trackerUrl]
-    }])
-    const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0903747:s01e01', type: 'series', season: 1, episode: 1 })
+      episode: 1
+    })
     const badRes = await relay.apiJson('/v1/external/resolve', {
       method: 'POST',
       body: { candidateId: cand.id }
     })
     assert.notEqual(badRes.status, 501, 'Embedded torrent engine must be active (never 501)')
     assert.notEqual(badRes.status, 500, `Out-of-bounds fileIdx=${badIdx} must not return HTTP 500`)
-    assert.ok(badRes.status >= 400 && badRes.status < 600, `Expected clean error status for fileIdx=${badIdx}, got ${badRes.status}`)
+    assert.ok(
+      badRes.status >= 400 && badRes.status < 600,
+      `Expected clean error status for fileIdx=${badIdx}, got ${badRes.status}`
+    )
   }
 
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0903747',
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0903747',
+      season: 1,
+      episode: 1,
+      title: 'Show.S01E01.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: ep1.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
+  const goodCand = await searchFirstCandidate(relay, {
+    id: 'imdb:tt0903747:s01e01',
+    type: 'series',
     season: 1,
-    episode: 1,
-    title: 'Show.S01E01.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: ep1.length,
-    trackers: [swarm.trackerUrl]
-  }])
-  const goodCand = await searchFirstCandidate(relay, { id: 'imdb:tt0903747:s01e01', type: 'series', season: 1, episode: 1 })
+    episode: 1
+  })
   const goodRes = await relay.apiJson('/v1/external/resolve', {
     method: 'POST',
     body: { candidateId: goodCand.id }
   })
-  assert.equal(goodRes.status, 200, `Expected 200 after bad fileIdx attempts, got ${goodRes.status}: ${goodRes.text}`)
+  assert.equal(
+    goodRes.status,
+    200,
+    `Expected 200 after bad fileIdx attempts, got ${goodRes.status}: ${goodRes.text}`
+  )
   assert.equal(goodRes.data.sizeBytes, ep1.length)
   const stream = await fetchStream(relay, goodRes.data.streamUrl)
   assert.equal(stream.status, 200)
   verifyByteSlices(stream.buf, ep1, 0)
 })
 
-test('F2.B2: torrent containing only non-video files (txt/jpg/nfo) rejects auto-selection cleanly', async t => {
+test('F2.B2: torrent containing only non-video files (txt/jpg/nfo) rejects auto-selection cleanly', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -355,36 +418,47 @@ test('F2.B2: torrent containing only non-video files (txt/jpg/nfo) rejects auto-
     ]
   })
 
-  eco.setTorrents([{
-    source: 'torznab',
-    imdbId: 'tt0133093',
-    title: 'NonVideo.Bundle.2024',
-    infoHash: fixture.infoHash,
-    magnet: fixture.magnet,
-    sizeBytes: 4_096
-  }])
+  eco.setTorrents([
+    {
+      source: 'torznab',
+      imdbId: 'tt0133093',
+      title: 'NonVideo.Bundle.2024',
+      infoHash: fixture.infoHash,
+      magnet: fixture.magnet,
+      sizeBytes: 4_096
+    }
+  ])
   await relay.apiJson('/v1/external/config', {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false },
-      indexers: [{ type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }]
+      indexers: [
+        { type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }
+      ]
     }
   })
 
-  const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie', title: 'NonVideo' })
+  const cand = await searchFirstCandidate(relay, {
+    id: 'imdb:tt0133093',
+    type: 'movie',
+    title: 'NonVideo'
+  })
   const res = await relay.apiJson('/v1/external/resolve', {
     method: 'POST',
     body: { candidateId: cand.id }
   })
   assert.notEqual(res.status, 501, 'Embedded torrent engine must be active (never 501)')
   assert.notEqual(res.status, 500, 'Non-video-only torrent must not return HTTP 500')
-  assert.ok(res.status >= 400 && res.status < 600, `Expected error on non-video-only torrent, got ${res.status}`)
+  assert.ok(
+    res.status >= 400 && res.status < 600,
+    `Expected error on non-video-only torrent, got ${res.status}`
+  )
 
   const st = await relay.apiJson('/v1/status')
   assert.equal(st.status, 200)
 })
 
-test('F2.B3: dead-peer magnet fails cleanly within bounded timeout without crashing relay', async t => {
+test('F2.B3: dead-peer magnet fails cleanly within bounded timeout without crashing relay', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -393,19 +467,23 @@ test('F2.B3: dead-peer magnet fails cleanly within bounded timeout without crash
 
   const deadPort = await freePort()
   const deadHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-  eco.setTorrents([{
-    source: 'torznab',
-    imdbId: 'tt0133093',
-    title: 'Dead.Swarm.Movie.1080p',
-    infoHash: deadHash,
-    magnet: `magnet:?xt=urn:btih:${deadHash}&tr=${encodeURIComponent(`http://127.0.0.1:${deadPort}/announce`)}`,
-    sizeBytes: 1_048_576
-  }])
+  eco.setTorrents([
+    {
+      source: 'torznab',
+      imdbId: 'tt0133093',
+      title: 'Dead.Swarm.Movie.1080p',
+      infoHash: deadHash,
+      magnet: `magnet:?xt=urn:btih:${deadHash}&tr=${encodeURIComponent(`http://127.0.0.1:${deadPort}/announce`)}`,
+      sizeBytes: 1_048_576
+    }
+  ])
   await relay.apiJson('/v1/external/config', {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false },
-      indexers: [{ type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }]
+      indexers: [
+        { type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }
+      ]
     }
   })
 
@@ -417,13 +495,16 @@ test('F2.B3: dead-peer magnet fails cleanly within bounded timeout without crash
   })
   assert.notEqual(res.status, 501, 'Embedded torrent engine must be active (never 501)')
   assert.notEqual(res.status, 500, 'Dead peer magnet must not return HTTP 500')
-  assert.ok(res.status >= 400 && res.status < 600, `Expected error on dead peer magnet, got ${res.status}`)
+  assert.ok(
+    res.status >= 400 && res.status < 600,
+    `Expected error on dead peer magnet, got ${res.status}`
+  )
 
   const st = await relay.apiJson('/v1/status')
   assert.equal(st.status, 200)
 })
 
-test('F2.B4: unknown candidateId and malformed BTIH magnet return clean 4xx errors', async t => {
+test('F2.B4: unknown candidateId and malformed BTIH magnet return clean 4xx errors', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -440,21 +521,28 @@ test('F2.B4: unknown candidateId and malformed BTIH magnet return clean 4xx erro
     method: 'POST',
     body: {}
   })
-  assert.ok(emptyBody.status === 400 || emptyBody.status === 404, `Expected 400/404, got ${emptyBody.status}`)
+  assert.ok(
+    emptyBody.status === 400 || emptyBody.status === 404,
+    `Expected 400/404, got ${emptyBody.status}`
+  )
 
-  eco.setTorrents([{
-    source: 'torznab',
-    imdbId: 'tt0133093',
-    title: 'Broken.Magnet.1080p',
-    infoHash: 'NOT_HEX_BTIH',
-    magnet: 'magnet:?xt=urn:btih:NOT_HEX_BTIH&dn=Broken',
-    sizeBytes: 1_048_576
-  }])
+  eco.setTorrents([
+    {
+      source: 'torznab',
+      imdbId: 'tt0133093',
+      title: 'Broken.Magnet.1080p',
+      infoHash: 'NOT_HEX_BTIH',
+      magnet: 'magnet:?xt=urn:btih:NOT_HEX_BTIH&dn=Broken',
+      sizeBytes: 1_048_576
+    }
+  ])
   await relay.apiJson('/v1/external/config', {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false },
-      indexers: [{ type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }]
+      indexers: [
+        { type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, enabled: true }
+      ]
     }
   })
 
@@ -477,7 +565,7 @@ test('F2.B4: unknown candidateId and malformed BTIH magnet return clean 4xx erro
   assert.equal(st.status, 200)
 })
 
-test('F2.B5: 0-byte file in torrent fails cleanly or serves 0-byte Content-Length without crashing', async t => {
+test('F2.B5: 0-byte file in torrent fails cleanly or serves 0-byte Content-Length without crashing', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -491,14 +579,16 @@ test('F2.B5: 0-byte file in torrent fails cleanly or serves 0-byte Content-Lengt
     files: [{ path: 'empty.mkv', data: Buffer.alloc(0) }]
   })
 
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'ZeroByte.Mkv.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: 0,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'ZeroByte.Mkv.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: 0,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
   const res = await relay.apiJson('/v1/external/resolve', {
@@ -528,7 +618,7 @@ test('F2.B5: 0-byte file in torrent fails cleanly or serves 0-byte Content-Lengt
 // F3: Byte-Range Seekable Streaming & HTTP Edge Boundaries (5 tests)
 // ===========================================================================
 
-test('F3.B1: out-of-bounds Range header returns 416 Range Not Satisfiable', async t => {
+test('F3.B1: out-of-bounds Range header returns 416 Range Not Satisfiable', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -542,17 +632,22 @@ test('F3.B1: out-of-bounds Range header returns 416 Range Not Satisfiable', asyn
     name: 'OobRangeMkv',
     files: [{ path: 'OobRange.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'OobRange.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'OobRange.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
   const out = await fetchStream(relay, resolved.data.streamUrl, {
@@ -562,7 +657,7 @@ test('F3.B1: out-of-bounds Range header returns 416 Range Not Satisfiable', asyn
   assert.equal(out.headers.get('content-range'), `bytes */${mkv.length}`)
 })
 
-test('F3.B2: inverted or malformed Range header returns 416 or safe 200 without 500', async t => {
+test('F3.B2: inverted or malformed Range header returns 416 or safe 200 without 500', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -576,17 +671,22 @@ test('F3.B2: inverted or malformed Range header returns 416 or safe 200 without 
     name: 'MalformedRangeMkv',
     files: [{ path: 'MalformedRange.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'MalformedRange.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'MalformedRange.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
   const inverted = await fetchStream(relay, resolved.data.streamUrl, {
@@ -597,14 +697,17 @@ test('F3.B2: inverted or malformed Range header returns 416 or safe 200 without 
   const garbage = await fetchStream(relay, resolved.data.streamUrl, {
     headers: { range: 'bytes=invalid-range' }
   })
-  assert.ok(garbage.status === 416 || garbage.status === 200, `Expected 416 or 200, got ${garbage.status}`)
+  assert.ok(
+    garbage.status === 416 || garbage.status === 200,
+    `Expected 416 or 200, got ${garbage.status}`
+  )
   if (garbage.status === 200) {
     assert.equal(garbage.buf.length, mkv.length)
     verifyByteSlices(garbage.buf, mkv, 0)
   }
 })
 
-test('F3.B3: Range extending past EOF clamps end byte to sizeBytes - 1', async t => {
+test('F3.B3: Range extending past EOF clamps end byte to sizeBytes - 1', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -618,17 +721,22 @@ test('F3.B3: Range extending past EOF clamps end byte to sizeBytes - 1', async t
     name: 'ClampEofMkv',
     files: [{ path: 'ClampEof.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'ClampEof.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'ClampEof.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
   const clamped = await fetchStream(relay, resolved.data.streamUrl, {
@@ -640,7 +748,7 @@ test('F3.B3: Range extending past EOF clamps end byte to sizeBytes - 1', async t
   verifyByteSlices(clamped.buf, mkv, 65024)
 })
 
-test('F3.B4: mid-stream client socket abort does not crash relay or break next stream request', async t => {
+test('F3.B4: mid-stream client socket abort does not crash relay or break next stream request', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -654,17 +762,22 @@ test('F3.B4: mid-stream client socket abort does not crash relay or break next s
     name: 'ClientAbortMkv',
     files: [{ path: 'ClientAbort.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'ClientAbort.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'ClientAbort.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
   const ac = new AbortController()
@@ -674,12 +787,15 @@ test('F3.B4: mid-stream client socket abort does not crash relay or break next s
   const first = await reader.read()
   assert.ok(first.value && first.value.length > 0)
   ac.abort()
-  await reader.cancel().catch(err => { void err })
+  await reader.cancel().catch((err) => {
+    void err
+  })
 
-  await waitFor(
-    async () => (await relay.apiJson('/v1/status')).status === 200,
-    { timeoutMs: 5_000, intervalMs: 50, label: 'relay healthy after client socket abort' }
-  )
+  await waitFor(async () => (await relay.apiJson('/v1/status')).status === 200, {
+    timeoutMs: 5_000,
+    intervalMs: 50,
+    label: 'relay healthy after client socket abort'
+  })
 
   const next = await fetchStream(relay, resolved.data.streamUrl, {
     headers: { range: 'bytes=262144-278527' }
@@ -688,7 +804,7 @@ test('F3.B4: mid-stream client socket abort does not crash relay or break next s
   verifyByteSlices(next.buf, mkv, 262144)
 })
 
-test('F3.B5: invalid stream token format and unknown 48-hex token return 404', async t => {
+test('F3.B5: invalid stream token format and unknown 48-hex token return 404', async (t) => {
   const defer = createCleanup(t)
   const relay = await startRelay({ runtime: RUNTIME })
   defer(() => relay.close())
@@ -704,7 +820,7 @@ test('F3.B5: invalid stream token format and unknown 48-hex token return 404', a
 // F4: Bounded Cache, Seeding/Upload Limits & Teardown Boundaries (6 tests)
 // ===========================================================================
 
-test('F4.B1: disabling torrent mid-session tears down active torrents and drops swarm peers', async t => {
+test('F4.B1: disabling torrent mid-session tears down active torrents and drops swarm peers', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -718,20 +834,27 @@ test('F4.B1: disabling torrent mid-session tears down active torrents and drops 
     name: 'DisableMidSession',
     files: [{ path: 'DisableMidSession.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'DisableMidSession.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'DisableMidSession.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
-  const headSlice = await fetchStream(relay, resolved.data.streamUrl, { headers: { range: 'bytes=0-4095' } })
+  const headSlice = await fetchStream(relay, resolved.data.streamUrl, {
+    headers: { range: 'bytes=0-4095' }
+  })
   assert.equal(headSlice.status, 206)
 
   const cfgBefore = await relay.apiJson('/v1/external/config')
@@ -743,13 +866,19 @@ test('F4.B1: disabling torrent mid-session tears down active torrents and drops 
   })
   assert.equal(disabled.status, 200)
 
-  await waitFor(async () => {
-    const cfg = await relay.apiJson('/v1/external/config')
-    return cfg.data.capabilities?.torrent?.activeTorrents === 0 && swarm.stats(fixture.infoHash).connectedPeers === 0
-  }, { timeoutMs: 8_000, intervalMs: 100, label: 'activeTorrents and connectedPeers drop to 0' })
+  await waitFor(
+    async () => {
+      const cfg = await relay.apiJson('/v1/external/config')
+      return (
+        cfg.data.capabilities?.torrent?.activeTorrents === 0 &&
+        swarm.stats(fixture.infoHash).connectedPeers === 0
+      )
+    },
+    { timeoutMs: 8_000, intervalMs: 100, label: 'activeTorrents and connectedPeers drop to 0' }
+  )
 })
 
-test('F4.B2: seedRatioLimit stops relay uploading to local leecher once ratio cap is reached', async t => {
+test('F4.B2: seedRatioLimit stops relay uploading to local leecher once ratio cap is reached', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -763,27 +892,40 @@ test('F4.B2: seedRatioLimit stops relay uploading to local leecher once ratio ca
     name: 'RatioLimitMkv',
     files: [{ path: 'RatioLimit.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'RatioLimit.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }], { enabled: true, seedingEnabled: true, maxUploadKbps: 0, seedRatioLimit: 1.0 })
+  await setupStremioTorrent(
+    relay,
+    eco,
+    [
+      {
+        imdbId: 'tt0133093',
+        title: 'RatioLimit.1080p',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        trackers: [swarm.trackerUrl]
+      }
+    ],
+    { enabled: true, seedingEnabled: true, maxUploadKbps: 0, seedRatioLimit: 1.0 }
+  )
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const resolved = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const resolved = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(resolved.status, 200)
 
   const full = await fetchStream(relay, resolved.data.streamUrl)
   assert.equal(full.status, 200)
   assert.equal(full.buf.length, mkv.length)
 
-  const relayPeers = await waitFor(async () => {
-    const peers = await discoverRelayPeers(swarm, fixture.infoHash)
-    return peers.length ? peers : null
-  }, { timeoutMs: 8_000, intervalMs: 150, label: 'relay peer announcement on tracker' })
+  const relayPeers = await waitFor(
+    async () => {
+      const peers = await discoverRelayPeers(swarm, fixture.infoHash)
+      return peers.length ? peers : null
+    },
+    { timeoutMs: 8_000, intervalMs: 150, label: 'relay peer announcement on tracker' }
+  )
 
   const leech1 = await swarm.createLeecher(fixture.magnet, {
     peerAddr: relayPeers[0],
@@ -793,29 +935,35 @@ test('F4.B2: seedRatioLimit stops relay uploading to local leecher once ratio ca
 
   // Ratio 1.0 has now been met/exceeded; a subsequent leecher from the relay must be stopped/refused with 0 bytes transferred.
   const beforeBytes = swarm.stats(fixture.infoHash).leecherDownloadedBytes
-  await waitFor(async () => {
-    const peersAfter = await discoverRelayPeers(swarm, fixture.infoHash)
-    if (!peersAfter.length) return true
-    try {
-      const probe = await swarm.createLeecher(fixture.magnet, {
-        peerAddr: peersAfter[0],
-        timeoutMs: 2_000,
-        maxBytes: 1
-      })
-      if (probe.bytesDownloaded > 0) return false
-      assert.equal(swarm.stats(fixture.infoHash).leecherDownloadedBytes, beforeBytes)
-      return true
-    } catch (err) {
-      const msg = String(err?.message || '')
-      const expectedRefusal = /ECONNREFUSED|ECONNRESET|EPIPE|closed connection|rejected metadata|Leecher timed out/i.test(msg)
-      assert.ok(expectedRefusal, `Unexpected leecher error while verifying ratio cap: ${msg}`)
-      assert.equal(swarm.stats(fixture.infoHash).leecherDownloadedBytes, beforeBytes)
-      return true
-    }
-  }, { timeoutMs: 8_000, intervalMs: 250, label: 'relay stops seeding after seedRatioLimit=1.0' })
+  await waitFor(
+    async () => {
+      const peersAfter = await discoverRelayPeers(swarm, fixture.infoHash)
+      if (!peersAfter.length) return true
+      try {
+        const probe = await swarm.createLeecher(fixture.magnet, {
+          peerAddr: peersAfter[0],
+          timeoutMs: 2_000,
+          maxBytes: 1
+        })
+        if (probe.bytesDownloaded > 0) return false
+        assert.equal(swarm.stats(fixture.infoHash).leecherDownloadedBytes, beforeBytes)
+        return true
+      } catch (err) {
+        const msg = String(err?.message || '')
+        const expectedRefusal =
+          /ECONNREFUSED|ECONNRESET|EPIPE|closed connection|rejected metadata|Leecher timed out/i.test(
+            msg
+          )
+        assert.ok(expectedRefusal, `Unexpected leecher error while verifying ratio cap: ${msg}`)
+        assert.equal(swarm.stats(fixture.infoHash).leecherDownloadedBytes, beforeBytes)
+        return true
+      }
+    },
+    { timeoutMs: 8_000, intervalMs: 250, label: 'relay stops seeding after seedRatioLimit=1.0' }
+  )
 })
 
-test('F4.B3: 3 concurrent torrent streams isolate bytes cleanly and tear down to 0 peers', async t => {
+test('F4.B3: 3 concurrent torrent streams isolate bytes cleanly and tear down to 0 peers', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -829,10 +977,12 @@ test('F4.B3: 3 concurrent torrent streams isolate bytes cleanly and tear down to
     buildSyntheticMp4(98_304, 102),
     buildSyntheticMkv(98_304, 103)
   ]
-  const fixtures = blobs.map((data, idx) => swarm.addTorrentFixture({
-    name: `Concurrent${idx}`,
-    files: [{ path: `Concurrent${idx}.${idx === 1 ? 'mp4' : 'mkv'}`, data }]
-  }))
+  const fixtures = blobs.map((data, idx) =>
+    swarm.addTorrentFixture({
+      name: `Concurrent${idx}`,
+      files: [{ path: `Concurrent${idx}.${idx === 1 ? 'mp4' : 'mkv'}`, data }]
+    })
+  )
 
   const mockItems = fixtures.map((fix, idx) => ({
     imdbId: `tt013309${idx}`,
@@ -847,27 +997,33 @@ test('F4.B3: 3 concurrent torrent streams isolate bytes cleanly and tear down to
   const resolvedStreams = []
   for (let i = 0; i < fixtures.length; i++) {
     const cand = await searchFirstCandidate(relay, { id: `imdb:tt013309${i}`, type: 'movie' })
-    const res = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+    const res = await relay.apiJson('/v1/external/resolve', {
+      method: 'POST',
+      body: { candidateId: cand.id }
+    })
     assert.equal(res.status, 200)
     resolvedStreams.push({ streamUrl: res.data.streamUrl, expected: blobs[i] })
   }
 
-  const slices = await Promise.all(resolvedStreams.map(item =>
-    fetchStream(relay, item.streamUrl, { headers: { range: 'bytes=8000-40767' } })
-  ))
+  const slices = await Promise.all(
+    resolvedStreams.map((item) =>
+      fetchStream(relay, item.streamUrl, { headers: { range: 'bytes=8000-40767' } })
+    )
+  )
   for (let i = 0; i < slices.length; i++) {
     assert.equal(slices[i].status, 206)
     verifyByteSlices(slices[i].buf, resolvedStreams[i].expected, 8000)
   }
 
   await relay.close()
-  await waitFor(
-    () => fixtures.every(fix => swarm.stats(fix.infoHash).connectedPeers === 0),
-    { timeoutMs: 6_000, intervalMs: 100, label: 'all 3 concurrent swarm peer counts drop to 0' }
-  )
+  await waitFor(() => fixtures.every((fix) => swarm.stats(fix.infoHash).connectedPeers === 0), {
+    timeoutMs: 6_000,
+    intervalMs: 100,
+    label: 'all 3 concurrent swarm peer counts drop to 0'
+  })
 })
 
-test('F4.B4: re-resolving identical infoHash+fileIdx twice does not leak duplicate activeTorrents', async t => {
+test('F4.B4: re-resolving identical infoHash+fileIdx twice does not leak duplicate activeTorrents', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -881,19 +1037,27 @@ test('F4.B4: re-resolving identical infoHash+fileIdx twice does not leak duplica
     name: 'DedupSessionMkv',
     files: [{ path: 'DedupSession.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'DedupSession.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'DedupSession.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const res1 = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const res1 = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(res1.status, 200)
-  const res2 = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const res2 = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(res2.status, 200)
 
   const cfg = await relay.apiJson('/v1/external/config')
@@ -907,7 +1071,7 @@ test('F4.B4: re-resolving identical infoHash+fileIdx twice does not leak duplica
   verifyByteSlices(s2.buf, mkv, 0)
 })
 
-test('F4.B5: seeder drop mid-playback yields clean error without crashing relay', async t => {
+test('F4.B5: seeder drop mid-playback yields clean error without crashing relay', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -921,17 +1085,22 @@ test('F4.B5: seeder drop mid-playback yields clean error without crashing relay'
     name: 'SeederDropMkv',
     files: [{ path: 'SeederDrop.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'SeederDrop.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }])
+  await setupStremioTorrent(relay, eco, [
+    {
+      imdbId: 'tt0133093',
+      title: 'SeederDrop.1080p',
+      infoHash: fixture.infoHash,
+      fileIdx: 0,
+      sizeBytes: mkv.length,
+      trackers: [swarm.trackerUrl]
+    }
+  ])
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const res = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const res = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(res.status, 200)
 
   const head = await fetchStream(relay, res.data.streamUrl, { headers: { range: 'bytes=0-4095' } })
@@ -960,7 +1129,10 @@ test('F4.B5: seeder drop mid-playback yields clean error without crashing relay'
       assert.notEqual(tailStatus, 500, 'Seeder drop must not return HTTP 500')
       assert.notEqual(tailStatus, 501, 'Embedded torrent engine must be active (never 501)')
     }
-    assert.ok(tailFailed || (tailStatus >= 400 && tailStatus < 600), `Expected aborted or clean 4xx/5xx error on seeder drop, got ${tailStatus}`)
+    assert.ok(
+      tailFailed || (tailStatus >= 400 && tailStatus < 600),
+      `Expected aborted or clean 4xx/5xx error on seeder drop, got ${tailStatus}`
+    )
   }
 
   const st = await relay.apiJson('/v1/status')
@@ -968,7 +1140,7 @@ test('F4.B5: seeder drop mid-playback yields clean error without crashing relay'
   assert.equal(isPidAlive(relay.pid), true)
 })
 
-test('F4.B6: seedRatioLimit=0 and cacheMaxMb=64 ceiling preserve healthy bounded state and clean close()', async t => {
+test('F4.B6: seedRatioLimit=0 and cacheMaxMb=64 ceiling preserve healthy bounded state and clean close()', async (t) => {
   const defer = createCleanup(t)
   const eco = await startMockEcosystem()
   defer(() => eco.close())
@@ -982,17 +1154,27 @@ test('F4.B6: seedRatioLimit=0 and cacheMaxMb=64 ceiling preserve healthy bounded
     name: 'CacheCapMkv',
     files: [{ path: 'CacheCap.mkv', data: mkv }]
   })
-  await setupStremioTorrent(relay, eco, [{
-    imdbId: 'tt0133093',
-    title: 'CacheCap.1080p',
-    infoHash: fixture.infoHash,
-    fileIdx: 0,
-    sizeBytes: mkv.length,
-    trackers: [swarm.trackerUrl]
-  }], { enabled: true, cacheMaxMb: 64, seedingEnabled: true, seedRatioLimit: 0 })
+  await setupStremioTorrent(
+    relay,
+    eco,
+    [
+      {
+        imdbId: 'tt0133093',
+        title: 'CacheCap.1080p',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        trackers: [swarm.trackerUrl]
+      }
+    ],
+    { enabled: true, cacheMaxMb: 64, seedingEnabled: true, seedRatioLimit: 0 }
+  )
 
   const cand = await searchFirstCandidate(relay, { id: 'imdb:tt0133093', type: 'movie' })
-  const res = await relay.apiJson('/v1/external/resolve', { method: 'POST', body: { candidateId: cand.id } })
+  const res = await relay.apiJson('/v1/external/resolve', {
+    method: 'POST',
+    body: { candidateId: cand.id }
+  })
   assert.equal(res.status, 200)
 
   const full = await fetchStream(relay, res.data.streamUrl)

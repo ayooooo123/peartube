@@ -208,6 +208,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: peartube
+          build-args: PEARTUBE_COMMIT=${{ github.sha }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
       - id: push-rust
@@ -217,6 +218,7 @@ jobs:
         with:
           context: .
           file: stack/peartube-native/relay.Dockerfile
+          build-args: PEARTUBE_COMMIT=${{ steps.meta.outputs.native_commit }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digests

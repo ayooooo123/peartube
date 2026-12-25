@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
+import pkg from '../package.json' with { type: 'json' }
 import { followedSources } from './index.js'
 import { publicJob, validateJobList } from './acquire.js'
 import { createMetaMirror } from './meta-mirror.js'
@@ -39,6 +40,32 @@ export function readOptFile(p) {
     }
     return null
   }
+}
+
+// What runs, for the start log and the token holder's status. The image sets the commit.
+export function relayBuild(env) {
+  return { engine: 'js', version: pkg.version, commit: env.PEARTUBE_COMMIT || null }
+}
+
+export function logReady({ build, node }, api, https) {
+  console.log(
+    JSON.stringify({
+      msg: 'relay ready',
+      build,
+      api,
+      ...(https ? { https } : {}),
+      ...node.status()
+    })
+  )
+}
+
+export function warnNoToken() {
+  console.log(
+    JSON.stringify({
+      msg: 'no PEARTUBE_API_TOKEN',
+      note: 'Without a token, everybody who can reach this port can add videos to your channel in your name. Settings, devices, pairing, vault and removing are off until you set PEARTUBE_API_TOKEN and restart, also on a relay that was updated.'
+    })
+  )
 }
 
 export function readRelayTls(env, storage) {

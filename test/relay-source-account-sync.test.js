@@ -96,7 +96,7 @@ function makeFakeRelayNode({
 }
 
 async function startApi(node) {
-  const srv = httpMod.createApi({ node })
+  const srv = httpMod.createApi({ node, loopbackOwner: true })
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
   const { port } = srv.address()
   return { srv, baseUrl: `http://127.0.0.1:${port}` }

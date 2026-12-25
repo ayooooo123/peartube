@@ -247,6 +247,64 @@ test('switching peer storage dir preserves TorBox and indexer keys in stable con
   assert.equal(raw.indexers[0].apiKey, 'ix-keep-across-switch')
 })
 
+test('lists that a person cleared stay cleared over a restart and are not refilled from an old USB drive', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'peartube-ext-clear-retain-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'device')
+  const freshDir = join(root, 'device-fresh')
+  const usbDir = join(root, 'usb-peer-seed')
+  for (const d of [dir, freshDir, usbDir]) mkdirSync(d, { recursive: true })
+  const providers = {
+    debrid: [{ id: 'tb-1', type: 'torbox', name: 'TorBox', apiKey: 'tb-old-usb-key' }],
+    indexers: [
+      {
+        id: 'ix-1',
+        type: 'torznab',
+        name: 'Indexer',
+        url: 'https://indexer.example/api',
+        apiKey: 'ix-old-usb-key'
+      }
+    ]
+  }
+  createExternalStore(usbDir).update({ ...providers, updatedAt: 1_000 })
+
+  const store = createExternalStore(dir)
+  store.update({ ...providers, updatedAt: 2_000 })
+  assert.equal(store.get().debridCleared, false)
+  assert.equal(store.get().indexersCleared, false)
+  // Clears both lists, then saves an unrelated setting.
+  store.update({ debrid: [], updatedAt: 3_000 })
+  store.update({ indexers: [], updatedAt: 3_100 })
+  store.update({ ranking: { maxResolution: '1080p' }, updatedAt: 3_200 })
+
+  const reopened = createExternalStore(dir)
+  assert.equal(reopened.get().debridCleared, true)
+  assert.equal(reopened.get().indexersCleared, true)
+  assert.equal(reopened.recoverLegacyStorage([usbDir]), false)
+  assert.equal(reopened.get().debrid.length, 0)
+  assert.equal(reopened.get().indexers.length, 0)
+  assert.equal(reopened.get().ranking.maxResolution, '1080p')
+
+  // A provider that is added again ends the clear of its own list only.
+  reopened.update({
+    debrid: [{ id: 'tb-2', type: 'torbox', name: 'TorBox 2', apiKey: 'tb-restored-789' }],
+    updatedAt: 5_000
+  })
+  const again = createExternalStore(dir)
+  assert.equal(again.get().debridCleared, false)
+  assert.equal(again.get().debrid[0].apiKey, 'tb-restored-789')
+  assert.equal(again.get().indexersCleared, true)
+
+  // A device that never had providers has cleared nothing, so the USB drive still fills it.
+  const fresh = createExternalStore(freshDir)
+  fresh.update({ ranking: { maxResolution: '1080p' }, updatedAt: 4_000 })
+  assert.equal(fresh.get().debridCleared, false)
+  assert.equal(fresh.get().indexersCleared, false)
+  assert.equal(fresh.recoverLegacyStorage([usbDir]), true)
+  assert.equal(fresh.get().debrid[0].apiKey, 'tb-old-usb-key')
+  assert.equal(fresh.get().indexers[0].apiKey, 'ix-old-usb-key')
+})
+
 test('malformed nonempty primary config is kept intact and surfaces error instead of being overwritten', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'peartube-ext-malformed-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

@@ -330,7 +330,7 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
     return true
   }
   function announceContent(hex, evict = true) {
-    if (!usable(hex) || touch(announced, hex)) return
+    if (!usable(hex) || ctx.unshared?.has(hex) || touch(announced, hex)) return
     if (announced.size >= MAX_ANNOUNCED) {
       // Catalog reads never displace a topic just because a refresh saw a complete copy. Deliberate
       // joins still rotate the least recently served title out, owned or not: a finished download
@@ -401,7 +401,8 @@ export async function createNetworkTopics(ctx, { swarm, isPrivate, getLan, conte
           candidates.push(hex)
       }
     }
-    for (const hex of ctx.blobs.ownedBlobs.keys()) if (!announced.has(hex)) candidates.push(hex)
+    for (const hex of ctx.blobs.ownedBlobs.keys())
+      if (!announced.has(hex) && !ctx.unshared?.has(hex)) candidates.push(hex)
     if (candidates.length > 0) announceContent(candidates[0])
   }, ANNOUNCE_ROTATE_MS)
   rotateTimer.unref?.()

@@ -41,8 +41,8 @@ impl Doubt {
     fn body(self) -> &'static str {
         match self {
             Self::OtherMac => {
-                "This PearTube data was last used on a different Mac. \
-                 Using it on both can permanently break your channel."
+                "This PearTube data may have come from another Mac. \
+                 Using it on two Macs can permanently break your channel."
             }
             Self::Unknown => {
                 "PearTube can't tell which Mac last used this data. \

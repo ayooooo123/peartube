@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{ImageFormat, SharedString};
@@ -12,9 +13,10 @@ use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
+use peartube::personal_files::{load_file, normalize_ts_ms, save_file, unchanged};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
-use peartube::worker::{AccountStorage, DATA_DIR, Entry, IdentityInfo};
+use peartube::worker::{AccountStorage, Entry, IdentityInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -339,6 +341,12 @@ impl TvLink {
                 "The account data on this Mac can't be read. PearTube changes nothing until it can be read again.",
             )),
         }
+    }
+
+    /// The same, with the other account that is on this Mac (`other_account_note`) if this one cannot be read.
+    pub fn notice_with(self, other_account: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+        let (headline, detail) = self.notice()?;
+        Some((headline, other_account.filter(|_| self == TvLink::Unreadable).unwrap_or(detail)))
     }
 
     /// Linking writes an account, so it is off while an unreadable one may be there.
@@ -673,22 +681,22 @@ pub struct TvWatchProgress {
     pub updated_at: u64,
 }
 
-pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
-    std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+pub fn load_watch_history(dir: &Path) -> HashMap<String, TvWatchProgress> {
+    let mut history: HashMap<String, TvWatchProgress> = load_file(&dir.join("watch-history.json")).unwrap_or_default();
+    // Older versions wrote seconds.
+    history.values_mut().for_each(|w| w.updated_at = normalize_ts_ms(w.updated_at));
+    history
 }
 
-pub fn save_watch_history(map: &HashMap<String, TvWatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+/// Takes out the rows that the merge plan removes. `sent` is the history that the plan was made for.
+pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &[String], sent: &Value) -> bool {
+    let before = history.len();
+    history.retain(|_, w| !removed.contains(&w.entry_key) || !unchanged(sent, &w.entry_key, w.updated_at));
+    history.len() != before
+}
+
+pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>) {
+    let _ = save_file(&dir.join("watch-history.json"), map);
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -778,6 +786,33 @@ mod tests {
     use super::*;
     use peartube::worker::ReceiverInfo;
     use serde_json::json;
+
+    #[test]
+    fn a_removal_takes_out_only_the_rows_that_the_plan_knew() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        let dir = crate::test_files::TestDir::with("watch-history.json", v050);
+        let mut history = load_watch_history(&dir.0);
+        let sent: Value = history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let removed: Vec<String> = history.values().map(|w| w.entry_key.clone()).collect();
+        history.get_mut("old-film").expect("row").updated_at += 1;
+
+        assert!(remove_watched(&mut history, &removed, &sent));
+        save_watch_history(&dir.0, &history);
+
+        assert_eq!(load_watch_history(&dir.0).into_keys().collect::<Vec<_>>(), ["old-film"]);
+    }
+
+    #[test]
+    fn a_history_file_that_fails_to_load_is_kept() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        crate::test_files::check_failed_loads("watch-history.json", v050, |dir| {
+            save_watch_history(dir, &load_watch_history(dir));
+        });
+    }
 
     #[test]
     fn receiver_info_deserializes_with_and_without_api_url() {
@@ -1003,7 +1038,12 @@ mod tests {
         for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
             let (headline, detail) = link.notice().expect("a notice");
             assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+            let shown = link.notice_with(Some("both folders"));
+            let expected = if link == TvLink::Unreadable { "both folders" } else { detail };
+            assert_eq!(shown, Some((headline, expected)), "{link:?}");
+            assert_eq!(link.notice_with(None), link.notice(), "{link:?}");
         }
+        assert_eq!(TvLink::Linked.notice_with(Some("both folders")), None);
     }
 
     #[test]

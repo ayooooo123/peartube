@@ -60,7 +60,7 @@ async function setup(t) {
     return app
   }
   return {
-    creator: () => start(dirs[0], { mnemonic: PHRASE, sources: [source(CREATORS)] }),
+    creator: () => start(dirs[0], { mnemonic: PHRASE, found: true, sources: [source(CREATORS)] }),
     linked: (opts) => start(dirs[1], { sources: [source(LOCAL)], ...opts })
   }
 }

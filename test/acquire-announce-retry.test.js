@@ -433,7 +433,7 @@ test('a repair joins the announce write that an earlier repair left pending, and
   const node = {
     closing: false,
     search: async () => [],
-    ownAnnounces: async () => ({ files: new Set(), sure: true }),
+    ownAnnounces: async () => ({ files: new Set(), sure: true, assertNew: async () => {} }),
     adoptOwned: async () => true,
     append: (op) => {
       appended.push(op)

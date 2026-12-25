@@ -136,7 +136,7 @@ export function createAcquirer(
   // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run. A
   // repair (repairUnannounced) has no run, so its write is always finished here.
   const announce = joinedWrites(
-    (op) => node.append(op, UNADMITTED_WAIT),
+    (op, guard) => node.append(op, { ...UNADMITTED_WAIT, guard }),
     announceTimeout,
     (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
@@ -413,7 +413,8 @@ export function createAcquirer(
           : await node.heldBytes?.(job.announce).catch(() => 0)
         if (!(held >= (job.announce.size || 0))) continue
         // Joins a write still pending from an earlier pass; a failure is retried on the next unlock or kick.
-        await announce(job.jobId, job.announce).catch(() => {})
+        const guard = () => own.assertNew(job.announce.blobs)
+        await announce(job.jobId, job.announce, guard).catch(() => {})
       }
     } finally {
       repairing = false

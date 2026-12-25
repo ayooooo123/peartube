@@ -194,6 +194,75 @@ test('a save of the channel used before is not announced in the channel of anoth
   assert.deepEqual(await titles(other), [])
 })
 
+for (const moment of ['before the check at the write', 'while that check waits for its turn']) {
+  test(`a title announced and deleted between the scan and the write stays deleted: ${moment}`, async (t) => {
+    const { node, jobsFile } = await world(t)
+    const phone = await node('phone', { masterSeed: SEED })
+    const second = await node('second', {
+      masterSeed: SEED,
+      tracker: phone.status().channel,
+      join: true
+    })
+    await second.claimWithSeed(SEED, { alias: 'second' })
+    const op = await put(phone, 'imdb:tt1', 'Deleted')
+    writeFileSync(jobsFile, JSON.stringify([savedJob(op)]))
+    const deleted = async () => {
+      await until(async () => (await titles(second)).includes('Deleted'), 'the title to delete')
+      await second.remove((await second.search('imdb:tt1'))[0].key)
+      await until(async () => (await titles(phone)).length === 0, 'the delete on the phone')
+    }
+    let writes = 0
+    await repair(phone, jobsFile, {
+      append: async (repaired, opts) => {
+        const first = phone.append(op)
+        if (moment.startsWith('before')) {
+          await first
+          await deleted()
+        }
+        const write = phone.append(repaired, opts).then(() => writes++)
+        await Promise.all([write.catch(() => {}), first])
+        if (!moment.startsWith('before')) await deleted()
+        return write
+      }
+    })
+    assert.equal(writes, 0)
+    assert.deepEqual([await titles(phone), await titles(second)], [[], []])
+  })
+}
+
+test('after a stay in a channel that this device joined, nothing is announced', async (t) => {
+  const { node, close, jobsFile } = await world(t)
+  const other = await node('other', { masterSeed: OTHER_SEED })
+  let phone = await node('phone', {
+    masterSeed: OTHER_SEED,
+    tracker: other.status().channel,
+    join: true
+  })
+  await phone.claimWithSeed(OTHER_SEED, { alias: 'phone' })
+  await phone.append(await put(phone, 'imdb:tt1', 'In the joined channel'))
+  const lost = await put(phone, 'imdb:tt2', 'Unknown')
+  await close(phone)
+  phone = await node('phone', { masterSeed: SEED })
+  assert.notEqual(phone.status().channel, other.status().channel)
+  writeFileSync(jobsFile, JSON.stringify([savedJob(lost)]))
+  assert.deepEqual(await repair(phone, jobsFile), [])
+})
+
+test('the own logs prove nothing when the list knows more of them than this device', async (t) => {
+  const { node, jobsFile } = await world(t)
+  const phone = await node('phone', { masterSeed: SEED })
+  await phone.append(await put(phone, 'imdb:tt1', 'Announced'))
+  const lost = await put(phone, 'imdb:tt2', 'Unknown')
+  const { system } = phone.channel
+  const get = system.get.bind(system)
+  system.get = async (key) => {
+    const known = await get(key)
+    return known && Object.create(known, { length: { value: known.length + 9 } })
+  }
+  writeFileSync(jobsFile, JSON.stringify([savedJob(lost)]))
+  assert.deepEqual(await repair(phone, jobsFile), [])
+})
+
 test('with a hole in the log of this device, nothing is announced and the save stays as it is', async (t) => {
   const { root, node, close, jobsFile } = await world(t)
   let phone = await node('phone', { masterSeed: SEED })

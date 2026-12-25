@@ -24,10 +24,10 @@ export function announceWithin(write, ms) {
 // stopped waiting for it.
 export function joinedWrites(append, ms, onLanded) {
   const writes = new Map()
-  return (key, op) => {
+  return (key, ...args) => {
     let entry = writes.get(key)
     if (!entry) {
-      const attempt = Promise.resolve().then(() => append(op))
+      const attempt = Promise.resolve().then(() => append(...args))
       entry = { attempt, refused: null }
       const write = attempt.catch((err) => {
         if (!err?.landing) throw err

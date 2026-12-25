@@ -6,7 +6,7 @@
 //   - Usenet NZB -> pure-socket NNTP -> yEnc decode -> HTTP Range streaming
 //   - Directed Save to PearTube (local Hypercore ingest -> subsequent Play hits PearTube first!)
 //   - Directed Save to paired Home Relay (Bearer auth handoff to /v1/acquire)
-//   - Encrypted Account Sync (`external:config` round-trip)
+//   - Provider settings stay on this device
 //   - Private Routing fail-closed guard (403 unless allowExternalOverClearnet is enabled)
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
@@ -491,7 +491,7 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
     assert.equal(relayAcquired[0].id, 'imdb:tt0133093')
     metrics.checks.homeRelayHandoff = true
 
-    // Case 8: Encrypted Account Sync (`external:config` round-trip)
+    // Case 8: Provider settings stay on this device
     node.setupVault({ passphrase: 'test-passphrase-1234' })
     assert.equal(node.vaultStatus().configured, true)
     assert.equal(node.vaultStatus().locked, false)
@@ -500,9 +500,8 @@ test('embedded MediaStorm external streaming, play cascade, NNTP, directed save,
       body: { ranking: { maxResolution: '1080p', preferHdr: false } }
     })
     const accState = await node.accountState()
-    assert.equal(accState.externalConfig.ranking.maxResolution, '1080p')
-    assert.equal(accState.externalConfig.debrid.length, 2)
-    metrics.checks.encryptedAccountSync = true
+    assert.equal(accState.externalConfig, null)
+    metrics.checks.providerSettingsStayLocal = true
 
     // Case 9: Private Routing fail-closed guard
     const privDir = join(tmp, 'peer-priv')

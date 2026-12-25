@@ -359,7 +359,7 @@ test('JS #2: corrupt receiver.json fails loudly, quarantines bytes, and never re
 // Finding #3 (peartube-js): Corrupt JS state files quarantine & refuse overwrite
 // ---------------------------------------------------------------------------
 
-test('JS #3: corrupt external-providers.json blocks update() and importFromSync() from overwriting it', (t) => {
+test('JS #3: corrupt external-providers.json blocks update() from overwriting it', (t) => {
   const dir = withTempDir(t, 'ext-corrupt')
   const file = join(dir, 'external-providers.json')
   const corruptBytes = '{"debrid":[{"type":"torbox","apiKey":"keep-my-key"'
@@ -376,15 +376,6 @@ test('JS #3: corrupt external-providers.json blocks update() and importFromSync(
     () => store.update({ ranking: { maxResolution: '1080p' } }),
     (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
     'update() must refuse to overwrite corrupt external-providers.json'
-  )
-  assert.throws(
-    () =>
-      store.importFromSync({
-        ranking: { maxResolution: '1080p' },
-        updatedAt: Date.now()
-      }),
-    (err) => err instanceof StateFileError && err.code === 'STATE_FILE_BLOCKED',
-    'importFromSync() must refuse to overwrite corrupt external-providers.json'
   )
   assert.equal(
     readFileSync(file, 'utf8'),

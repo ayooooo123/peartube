@@ -125,7 +125,6 @@ test('createExternalStore rejects arrays and invalid torrent numeric coercions',
   assert.throws(() => store.update({ torrent: [] }), err => err.status === 400)
   assert.throws(() => store.update({ torrent: null }), err => err.status === 400)
   assert.throws(() => store.update({ torrent: 'bad' }), err => err.status === 400)
-  assert.equal(store.importFromSync([]), false)
 
   const invalidNumbers = [null, undefined, true, false, '', '   ', [], [100], {}, 'Infinity', -1, -0.01]
   for (const val of invalidNumbers) {

@@ -256,11 +256,7 @@ export async function openPeerApi({
   })
   const unsubPairChange = node.onPairChange?.(() => notify('pair'))
   const unsubPairEvent = node.onPairEvent?.(() => notify('pair'))
-  node.onAccountChange?.(() => {
-    state.external?.syncFromAccount().catch(() => {})
-  })
   await state.external.applyNodeState().catch(() => {})
-  state.external.syncFromAccount().catch(() => {})
 
   state.chromecast = createChromecastController({
     getNode: () => state.node,

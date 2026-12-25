@@ -2597,7 +2597,7 @@ impl PearTube {
                                     })
                                     .when_some(preview, |d, info| {
                                         let site = info.effective_site(&identified_url);
-                                        let title = info.effective_title();
+                                        let title = info.effective_title(&identified_url);
                                         let author = info.effective_author();
                                         let duration = info.effective_duration_secs().map(format_duration);
                                         d.child(

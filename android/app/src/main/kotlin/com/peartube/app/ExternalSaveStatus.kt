@@ -2,8 +2,16 @@ package com.peartube.app
 
 import java.util.Locale
 
-/** What the external video page shows for one save button. */
-enum class ExternalSaveState { Unsaved, Saving, Saved }
+/**
+ * What the external video page shows for one save button. Stopped: the job left the job list without an end, as after an
+ * engine restart, and the library does not hold the item. The button offers Retry.
+ */
+enum class ExternalSaveState {
+    Unsaved, Saving, Saved, Stopped;
+
+    /** True while a tap on Save must start no save. */
+    val savingOrSaved: Boolean get() = this == Saving || this == Saved
+}
 
 /** The states of the "Save video" and "Save audio" buttons on one external video page. */
 data class ExternalSaveStatus(val video: ExternalSaveState, val audio: ExternalSaveState)
@@ -43,6 +51,8 @@ data class ExternalSaveJob(
     val after: Long = 0L,
     val seen: Boolean = false,
     val acquireId: String = "",
+    /** The job left the job list without an end, so only the library can show whether the item is saved. */
+    val stopped: Boolean = false,
 )
 
 /**
@@ -71,10 +81,12 @@ data class ExternalSaves(
     /** Keys whose finished save the library has shown at some time. A new save of the key keeps it. */
     val listedKeys: Set<String> = emptySet(),
 ) {
-    val pending: Boolean get() = jobs.isNotEmpty()
+    val pending: Boolean get() = jobs.values.any { !it.stopped }
 
-    /** True while a finished save waits for the library to show its item. */
-    val unlisted: Boolean get() = saved.values.any { !it.listed && it.acquireId.isNotEmpty() }
+    /** True while a finished or stopped save waits for the library to show its item. */
+    val unlisted: Boolean
+        get() = saved.values.any { !it.listed && it.acquireId.isNotEmpty() } ||
+            jobs.values.any { it.stopped && it.acquireId.isNotEmpty() }
 
     /** The state of [key]. [libraryIds] holds the lowercase ids of the library items. */
     fun state(key: String, libraryIds: Set<String>): ExternalSaveState {
@@ -85,6 +97,7 @@ data class ExternalSaves(
             } else {
                 ExternalSaveState.Saved
             }
+            jobs[key]?.stopped == true -> ExternalSaveState.Stopped
             key in jobs -> ExternalSaveState.Saving
             else -> ExternalSaveState.Unsaved
         }
@@ -102,13 +115,15 @@ data class ExternalSaves(
     /** True when the library has shown a finished save of [key], also before a later new save of it. */
     fun listed(key: String): Boolean = key in listedKeys
 
-    /** Marks the finished saves whose item the library shows. [libraryIds] holds lowercase ids. */
+    /** Marks the finished and stopped saves whose item the library shows. [libraryIds] holds lowercase ids. */
     fun library(libraryIds: Set<String>): ExternalSaves {
-        val shown = saved.filterValues { !it.listed && it.acquireId in libraryIds }.keys
+        val shown = saved.filterValues { !it.listed && it.acquireId in libraryIds } +
+            jobs.filterValues { it.stopped && it.acquireId in libraryIds }.mapValues { ExternalSaved(it.value.acquireId) }
         if (shown.isEmpty()) return this
         return copy(
-            saved = saved.mapValues { (key, done) -> if (key in shown) done.copy(listed = true) else done },
-            listedKeys = listedKeys + shown,
+            jobs = jobs - shown.keys,
+            saved = saved + shown.mapValues { it.value.copy(listed = true) },
+            listedKeys = listedKeys + shown.keys,
         )
     }
 
@@ -117,8 +132,8 @@ data class ExternalSaves(
 
     /**
      * Applies the job list of request [snapshot]. A job that this list no longer shows, after an earlier
-     * list showed it running, counts as done. A failed or cancelled job drops its key, so the button comes
-     * back.
+     * list showed it running, is stopped until a list shows it again or the library shows its item. A failed
+     * or cancelled job drops its key, so the button comes back.
      */
     fun reconcile(listed: List<AcquireJob>, snapshot: Long): ExternalSaves {
         if (jobs.isEmpty()) return this
@@ -132,8 +147,8 @@ data class ExternalSaves(
             }
             val job = byId[save.jobId]
             when {
-                job == null -> if (save.seen) done[key] = ExternalSaved(save.acquireId) else left[key] = save
-                job.isActive -> left[key] = save.copy(seen = true)
+                job == null -> left[key] = save.copy(stopped = save.seen)
+                job.isActive -> left[key] = save.copy(seen = true, stopped = false)
                 job.isDone -> done[key] = ExternalSaved(libraryId(job).ifEmpty { save.acquireId })
             }
         }
@@ -170,7 +185,7 @@ fun externalSaveStatus(
             (acquireId.isNotEmpty() && acquireId in libraryIds) -> ExternalSaveState.Saved
         tracked == ExternalSaveState.Saving ||
             (acquireId.isNotEmpty() && acquireId in activeAcquireIds) -> ExternalSaveState.Saving
-        else -> ExternalSaveState.Unsaved
+        else -> tracked
     }
     return ExternalSaveStatus(video = video, audio = saves.state(audioKey, libraryIds))
 }

@@ -2250,7 +2250,7 @@ class TvModel(
         },
         // Each list decides the done saves whose job the TV read before its search started, also a list that equals
         // the list on screen.
-        shown = { number -> _saves.value = _saves.value.listed(number) },
+        shown = { number -> _saves.value = _saves.value.listed(number, _entries.value) },
     )
     val libraryLoad: StateFlow<TvLibraryLoad> = library.state
     private val libraryLinking = TvLibraryLinking(library)
@@ -2769,7 +2769,7 @@ class TvModel(
                 val ext = current.external ?: return@collect
                 val watch = ext.discoverWatch ?: return@collect
                 val state = discoverSaveState(watch, ext.discoverUrl, ext.title, audioOnly = false)
-                val saved = state != ExternalSaveState.Unsaved
+                val saved = state.savingOrSaved
                 if (ext.saved != saved) _activePlayback.value = current.copy(external = ext.copy(saved = saved))
             }
         }
@@ -3939,8 +3939,7 @@ class TvModel(
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false) !=
-                ExternalSaveState.Unsaved,
+            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false).savingOrSaved,
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
@@ -4010,7 +4009,7 @@ class TvModel(
         }
         // The page, the player and this tap follow one state: a tap starts no save while a save of the item runs,
         // while a done save waits for a fresh library list, or while the library list holds the item.
-        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly) != ExternalSaveState.Unsaved) return
+        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly).savingOrSaved) return
         val creatorName = matchingWatch?.creator?.displayName.orEmpty()
         val acquireId = discoverAcquireId(matchingWatch, cleanUrl, cleanTitle, audioOnly)
         val music = if (audioOnly) {

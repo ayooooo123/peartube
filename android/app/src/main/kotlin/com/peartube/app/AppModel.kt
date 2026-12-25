@@ -136,6 +136,9 @@ enum class StreamSaveState {
     Unsaved,
     Saving,
     Saved,
+
+    /** The job left the job list without an end, and the library does not hold the song. */
+    Stopped,
 }
 
 internal fun streamSaveLookupKeys(
@@ -160,6 +163,7 @@ internal fun resolveStreamSaveState(
     saveJobMap: Map<String, String>,
     submittingKeys: Set<String>,
     savedKeys: Set<String>,
+    stoppedKeys: Set<String> = emptySet(),
 ): StreamSaveState {
     if (!track.isExternalStream) return StreamSaveState.Saved
     val keys = streamSaveLookupKeys(track.key, track.externalVideoId, track.artist, track.title)
@@ -180,6 +184,7 @@ internal fun resolveStreamSaveState(
         }
     }
     if (keys.any { it in submittingKeys }) return StreamSaveState.Saving
+    if (keys.any { it in stoppedKeys }) return StreamSaveState.Stopped
     return StreamSaveState.Unsaved
 }
 
@@ -1289,6 +1294,8 @@ class AppModel(private val app: Application) {
     val streamingSaveJobs = MutableStateFlow<Map<String, String>>(emptyMap())
     val streamingSubmittingKeys = MutableStateFlow<Set<String>>(emptySet())
     val streamingSavedKeys = MutableStateFlow<Set<String>>(emptySet())
+    /** Songs whose save job left the job list without an end. */
+    val streamingStoppedKeys = MutableStateFlow<Set<String>>(emptySet())
     val downloads = MutableStateFlow<Map<String, DownloadProgress>>(emptyMap())
     private val downloadJobs = ConcurrentHashMap<String, Job>()
 
@@ -4442,7 +4449,8 @@ class AppModel(private val app: Application) {
             submittingKeys = streamingSubmittingKeys.value,
             savedKeys = streamingSavedKeys.value,
         )
-        if (currentState != StreamSaveState.Unsaved) return
+        if (currentState == StreamSaveState.Saving || currentState == StreamSaveState.Saved) return
+        streamingStoppedKeys.value = streamingStoppedKeys.value - trackKeys
 
         if (videoId.isNotBlank()) {
             streamingSubmittingKeys.value = streamingSubmittingKeys.value + trackKeys
@@ -8277,7 +8285,8 @@ class AppModel(private val app: Application) {
         if (status.value?.apiUrl.isNullOrBlank()) return
         scope.launch {
             val snapshot = jobLists.start()
-            loopbackApi.listJobs().onSuccess { jobs ->
+            // Strict: a job that the list leaves out is stopped, so a reply that is no job list must change nothing.
+            loopbackApi.listJobs(strict = true).onSuccess { jobs ->
                 if (!jobLists.accept(snapshot)) return@onSuccess
                 val doneIds = jobs.filter { it.isDone }.map { it.jobId }.toSet()
                 val newlySeenDone = if (seenDoneJobIdsSeeded) {
@@ -8290,17 +8299,18 @@ class AppModel(private val app: Application) {
                 val newlyCompleted = jobs.filter {
                     it.isDone && (it.jobId in previousActiveJobIds || newlySeenDone.any { done -> done.jobId == it.jobId })
                 }
-                val vanishedDone = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
+                val vanished = previousActiveJobIds.filter { oldId -> jobs.none { it.jobId == oldId } }
                 externalSaves.value = externalSaves.value.reconcile(jobs, snapshot)
                 val jobsById = jobs.associateBy { it.jobId }
                 val trackedSaves = streamingSaveJobs.value
                 if (trackedSaves.isNotEmpty()) {
                     val remaining = LinkedHashMap<String, String>(trackedSaves.size)
                     val newlySavedKeys = HashSet<String>()
+                    val stoppedKeys = HashSet<String>()
                     for ((trackKey, jobId) in trackedSaves) {
                         val job = jobsById[jobId]
                         when {
-                            job == null && jobId in vanishedDone -> newlySavedKeys.add(trackKey)
+                            job == null && jobId in vanished -> stoppedKeys.add(trackKey)
                             job == null -> Unit
                             job.isDone -> newlySavedKeys.add(trackKey)
                             job.isFailed -> Unit
@@ -8310,11 +8320,14 @@ class AppModel(private val app: Application) {
                     if (newlySavedKeys.isNotEmpty()) {
                         streamingSavedKeys.value = streamingSavedKeys.value + newlySavedKeys
                     }
+                    if (stoppedKeys.isNotEmpty()) {
+                        streamingStoppedKeys.value = streamingStoppedKeys.value + stoppedKeys
+                    }
                     if (remaining.size != trackedSaves.size) {
                         streamingSaveJobs.value = remaining
                     }
                 }
-                if (newlyCompleted.isNotEmpty() || vanishedDone.isNotEmpty()) {
+                if (newlyCompleted.isNotEmpty() || vanished.isNotEmpty()) {
                     scheduleCatalogRefreshBurst()
                     newlyCompleted.firstOrNull()?.let { done ->
                         notice.value = "Saved ${done.title.ifBlank { "track" }} in library"
@@ -9510,7 +9523,7 @@ class AppModel(private val app: Application) {
             libraryIds = libraryIds,
             activeAcquireIds = activeAcquireIds,
         )
-        return status.video != ExternalSaveState.Unsaved
+        return status.video.savingOrSaved
     }
 
     fun playExternalVideoStream(

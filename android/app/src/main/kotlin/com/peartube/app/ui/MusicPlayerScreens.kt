@@ -306,14 +306,15 @@ fun MiniPlayerDock(
     val saveJobMap by model.streamingSaveJobs.collectAsState()
     val submittingKeys by model.streamingSubmittingKeys.collectAsState()
     val savedKeys by model.streamingSavedKeys.collectAsState()
+    val stoppedKeys by model.streamingStoppedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack ?: return
     val trackLiked = remember(track.key, track.title, track.artist, track.externalVideoId, likedSongs, catalog) {
         val id = canonicalSongId(track.title, track.artist, track.key, track.externalVideoId)
         id.isNotBlank() && catalog.isLiked(likedSongs, id)
     }
-    val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
-        resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
+    val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys, stoppedKeys) {
+        resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys, stoppedKeys)
     }
     val progress = state.durationMs?.takeIf { it > 0L }
         ?.let { (state.positionMs.toFloat() / it).coerceIn(0f, 1f) }
@@ -477,6 +478,9 @@ fun MiniPlayerDock(
                         track.isExternalStream && saveState == StreamSaveState.Saving -> {
                             if (track.artist.isNotBlank()) "Saving to library… · ${track.artist}" else "Saving to library…"
                         }
+                        track.isExternalStream && saveState == StreamSaveState.Stopped -> {
+                            if (track.artist.isNotBlank()) "Save stopped · ${track.artist}" else "Save stopped"
+                        }
                         track.isExternalStream -> {
                             val src = track.externalStreamSource.orEmpty().ifBlank { "Streaming" }
                             if (track.artist.isNotBlank()) "● $src · ${track.artist}" else "● $src"
@@ -538,10 +542,10 @@ fun MiniPlayerDock(
                                 )
                             }
                         }
-                        StreamSaveState.Unsaved -> {
+                        StreamSaveState.Unsaved, StreamSaveState.Stopped -> {
                             CompactCinemaIcon(
                                 icon = AddIcon,
-                                description = "Save to library",
+                                description = if (saveState == StreamSaveState.Stopped) "Retry save" else "Save to library",
                                 tint = Pearl,
                                 size = 36.dp,
                                 iconSize = 20.dp,
@@ -597,6 +601,7 @@ fun MusicPlayerFullScreen(
     val saveJobMap by model.streamingSaveJobs.collectAsState()
     val submittingKeys by model.streamingSubmittingKeys.collectAsState()
     val savedKeys by model.streamingSavedKeys.collectAsState()
+    val stoppedKeys by model.streamingStoppedKeys.collectAsState()
     val likedSongs by model.likedSongs.collectAsState()
     val track = state.currentTrack
     val trackLiked = remember(track?.key, track?.title, track?.artist, track?.externalVideoId, likedSongs, catalog) {
@@ -831,8 +836,8 @@ fun MusicPlayerFullScreen(
 
             val durationMs = state.durationMs ?: 0L
             val shownPos = scrub?.toLong() ?: state.positionMs
-            val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys) {
-                resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys)
+            val saveState = remember(track.key, track.externalVideoId, catalog.allTracks, acquireJobs, saveJobMap, submittingKeys, savedKeys, stoppedKeys) {
+                resolveStreamSaveState(track, catalog, acquireJobs, saveJobMap, submittingKeys, savedKeys, stoppedKeys)
             }
             // The queue holds a copy of the entry from when the song was queued, so the library entry goes first.
             val live = remember(track.entry.key, libraryEntries) { libraryEntries.firstOrNull { it.key == track.entry.key } }
@@ -1386,7 +1391,10 @@ private fun SongMenu(
         when (saveState) {
             StreamSaveState.Saved -> SongAction(CheckIcon, "Saved in library")
             StreamSaveState.Saving -> SongAction(DownloadIcon, "Saving…")
-            StreamSaveState.Unsaved -> SongAction(AddIcon, "Save to Library") {
+            StreamSaveState.Unsaved, StreamSaveState.Stopped -> SongAction(
+                AddIcon,
+                if (saveState == StreamSaveState.Stopped) "Save stopped. Retry" else "Save to Library",
+            ) {
                 onDismiss()
                 model.saveStreamingTrackToLibrary(track)
             }

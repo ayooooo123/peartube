@@ -45,6 +45,7 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 
 /** Records the calls that change what is stored; every other call fails, so the test's own lists stay on screen. */
 @Implements(value = EngineBridge::class, isInAndroidSdk = false)
@@ -52,14 +53,22 @@ class ShadowRemovalEngineBridge {
     @Implementation
     @Suppress("UNUSED_PARAMETER")
     fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
-        if (method !in setOf("remove", "pin", "clearCache")) throw WorkerException("not in this test: $method")
+        if (method !in setOf("remove", "pin", "clearCache")) {
+            // With a refusal under test, no later call answers, so only the refused change can report an error.
+            if (refusal != null) return COROUTINE_SUSPENDED
+            throw WorkerException("not in this test: $method")
+        }
         // "pin" both keeps and releases a file; only its "on" flag tells which.
         calls += listOfNotNull(method, params.optString("key"), params.opt("on")).joinToString(" ")
+        refusal?.let { throw WorkerException(it) }
         return JSONObject()
     }
 
     companion object {
         val calls = CopyOnWriteArrayList<String>()
+
+        /** What the engine answers to a change, or null when it accepts it. */
+        @Volatile var refusal: String? = null
     }
 }
 
@@ -78,6 +87,7 @@ class PhoneStorageListTest {
 
     @Before fun start() {
         ShadowRemovalEngineBridge.calls.clear()
+        ShadowRemovalEngineBridge.refusal = null
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
         // The dialog needs the linked Material resources, as in SettingsRoomTest.
@@ -201,6 +211,22 @@ class PhoneStorageListTest {
         awaitTrue("the library delete") { calls().isNotEmpty() }
         settle()
         assertEquals(listOf("remove ${movie.key}"), calls())
+    }
+
+    @Test fun aRemoveTheEngineRefusesKeepsTheTitleAndReportsWhy() {
+        val movie = movie("Movie A", 100 * MB)
+        show(listOf(movie), ownedBytes = 100 * MB)
+        val remove = hasContentDescription("Delete from library: Movie A")
+        await("the delete button", remove)
+        ShadowRemovalEngineBridge.refusal = "The file is in use"
+        rule.onNode(remove).performScrollTo().performClick()
+        await("the dialog", hasText("Remove anyway"))
+        rule.onNodeWithText("Remove anyway").performClick()
+        awaitTrue("the engine's reason") { model.error.value == "The file is in use" }
+        settle()
+        assertEquals(listOf("remove ${movie.key}"), calls())
+        assertTrue("the title left the list", exists(remove))
+        assertFalse("the app says it removed the title", model.notice.value.orEmpty().startsWith("Removed"))
     }
 
     @Test fun removingAnotherChannelsTitleOnlyUnpinsIt() {

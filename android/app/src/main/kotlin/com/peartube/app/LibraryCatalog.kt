@@ -366,6 +366,17 @@ fun tileFactsLine(t: LibraryTile): String {
     }
 }
 
+/**
+ * A title is on this phone when all of it is saved here ([isSaved]), the rule behind the title page's "On device" and
+ * Listen's "Here". One saved version of a film or an episode is enough: a followed channel's other version of it must
+ * not hide the copy this phone holds. [savedTitle] needs only one file, so a partly saved show is Saved but not here.
+ */
+fun onThisPhone(tile: LibraryTile): Boolean = tile.items.isNotEmpty() && if (tile.kind == LibraryKind.Album) {
+    tile.items.all { isSaved(it.entry) }
+} else {
+    tile.items.groupBy { it.season to it.episode }.values.all { versions -> versions.any { isSaved(it.entry) } }
+}
+
 fun tileStateLabel(t: LibraryTile): Pair<String, Boolean> {
     if (t.items.isNotEmpty() && t.items.all { it.entry.locked }) return "Subscriber pass needed" to false
     if (t.items.isEmpty() || t.items.none { !it.entry.locked && isStreamableLibraryEntry(it.entry) }) {

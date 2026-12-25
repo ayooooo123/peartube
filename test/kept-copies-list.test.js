@@ -323,6 +323,29 @@ for (const damaged of ['kept-copies.json', 'kept-copies.json.bak', 'kept-copies.
   })
 }
 
+test('while the list is lost, a change whose second copy cannot be written is an error', (t) => {
+  for (const damaged of [true, false]) {
+    const { dir, file, backup } = folder(t)
+    if (damaged) writeFileSync(file, `["${A}"`)
+    let broken = false
+    const write = (path, ...rest) =>
+      broken && path === backup ? full() : writeJsonState(path, ...rest)
+    const kept = createKeptCopies(dir, { write })
+    const what = damaged ? 'a damaged list' : 'a first update'
+    if (damaged) kept.settle([B])
+    assert.equal(kept.isLost(), true, what)
+    const before = names(kept)
+    broken = true
+    assert.throws(() => kept.set(C, true), undefined, `${what}: a save`)
+    if (damaged) assert.throws(() => kept.set(B, false), undefined, `${what}: a removal`)
+    assert.deepEqual(names(kept), before, `${what}: memory is as it was`)
+    const again = createKeptCopies(dir)
+    assert.equal(again.isLost(), true, `${what}: the next start knows it`)
+    assert.equal(again.needsRebuild?.(), !damaged, `${what}: a rebuild can still help`)
+    assert.deepEqual(names(again), before, `${what}: no name is lost`)
+  }
+})
+
 test('writes that fail at any step never leave a list that looks complete', (t) => {
   for (const only of [true, false]) {
     for (let step = 0; step < 8; step++) {

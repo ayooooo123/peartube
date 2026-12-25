@@ -239,6 +239,34 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     }
   )
 
+  await t.test('a copy removed while the list is rebuilt stays removed', async (t) => {
+    const storage = folder()
+    cpSync(original, storage, { recursive: true })
+    for (const name of [LIST, `${LIST}.bak`]) rmSync(join(storage, name), { force: true })
+    phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+    const read = Hypercore.prototype.getUserData
+    let reads = 0
+    let release
+    const gate = new Promise((resolve) => (release = resolve))
+    t.mock.method(Hypercore.prototype, 'getUserData', async function (name) {
+      if (name === 'referrer') {
+        reads++
+        await gate
+      }
+      return read.call(this, name)
+    })
+    const rebuild = phone.keepCopy(unfinished.blobs, true)
+    await until(() => reads > 0, 'the rebuild')
+    const removal = phone.keepCopy(copied.blobs, false)
+    release()
+    await Promise.all([rebuild, removal])
+    t.mock.restoreAll()
+    await phone.close()
+    phone = null
+    assert.ok(existsSync(join(storage, LIST)), 'the rebuild writes the list')
+    assert.deepEqual(JSON.parse(readFileSync(join(storage, LIST), 'utf8')), [unfinished.blobs])
+  })
+
   await t.test('one failed read of the log does not keep cleanup off after a save', async (t) => {
     const unread = (t) => {
       const read = Hypercore.prototype.getUserData

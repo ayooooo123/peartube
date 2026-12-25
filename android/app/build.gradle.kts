@@ -300,6 +300,8 @@ androidComponents {
 // Resolve the API 29 test image through Gradle, as in the TV module.
 val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
 tasks.withType<Test>().configureEach {
+    // Each Robolectric setup keeps its own Android framework in this one process: Gradle's 512 MB is not enough.
+    maxHeapSize = "1g"
     inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
     jvmArgumentProviders += CommandLineArgumentProvider {
         listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")

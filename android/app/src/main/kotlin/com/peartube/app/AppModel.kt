@@ -9184,6 +9184,7 @@ class AppModel(private val app: Application) {
                         if (accountKey.isNotBlank()) {
                             pushAccountPut(
                                 accountKey,
+                                // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                 DiscoverAccountKeyLogic.buildAccountPayload(
                                     source = srcName,
                                     id = cId,
@@ -9191,7 +9192,6 @@ class AppModel(private val app: Application) {
                                     url = creator.url,
                                     handle = creator.handle,
                                     channelId = creator.channelId,
-                                    followedAt = creator.followedAt,
                                 ),
                             )
                         }

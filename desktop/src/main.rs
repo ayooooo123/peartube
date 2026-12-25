@@ -22,6 +22,8 @@ mod play;
 mod qr;
 mod settings_screen;
 mod sleeves;
+#[cfg(test)]
+mod test_files;
 mod theme;
 mod video;
 mod watch;

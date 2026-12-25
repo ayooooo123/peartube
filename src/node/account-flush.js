@@ -91,10 +91,10 @@ export function createAccountFlush(
   // does not go to the new account.
   async function flushRows(rows, owner) {
     const sent = []
-    for (const { key, value, deleted, at, line } of rows) {
+    for (const { key, value, deleted, at, queuedAt, line } of rows) {
       if (!canFlush() || ctx.identity.idVault?.accountKey !== owner) break
       try {
-        const res = deleted ? await del(key, at) : await put(key, value, at)
+        const res = deleted ? await del(key, at, queuedAt) : await put(key, value, at, queuedAt)
         sent.push(line)
         for (const fn of sentListeners) fn(key, res)
       } catch (err) {

@@ -31,15 +31,35 @@ export function stampTime({ at, deleted = false }, floor, now) {
 export function replacesEntry({ key, value, deleted, at }, held) {
   if (at !== held.at) return at > held.at
   if (deleted || held.deleted || watchClearTime(key)) return false
-  const known = canonicalizeAccountWrite(key, held.value, held.at).value
-  return JSON.stringify(value) !== JSON.stringify(known)
+  return !sameEntry({ key, value }, held)
+}
+
+// Whether the account holds what the row says, apart from its time.
+function sameEntry({ key, value, deleted }, held) {
+  if (deleted || held.deleted) return Boolean(deleted && held.deleted)
+  const plain = (entry) =>
+    JSON.stringify(canonicalizeAccountWrite(key, withEntryTime(key, entry, held.at), held.at).value)
+  return plain(value) === plain(held.value)
+}
+
+// What a waiting row writes over the entry the account holds, or null for nothing. A time in the future comes from a
+// clock that is ahead, so it does not show that the entry is newer: a row that was queued when it was made takes the
+// time after it. An old copy was queued long after its own time, and keeps that.
+export function rowToSend(row, held, now) {
+  const madeWhenQueued = Math.abs(row.queuedAt - row.at) <= FRESH_MS
+  if (!madeWhenQueued || held.at <= now || held.at < row.at || watchClearTime(row.key))
+    return replacesEntry(row, held) ? row : null
+  if (sameEntry(row, held)) return null
+  const at = held.at + 1
+  return { ...row, at, value: withEntryTime(row.key, row.value, at) }
 }
 
 export function withEntryTime(key, value, at) {
   return isPlainObj(value) && !watchClearTime(key) ? { ...value, [timeField(key)]: at } : value
 }
 
-// The account write in one queue item, or null when this build cannot read it.
+// The account write in one queue item, or null when this build cannot read it. `queuedAt` is when the row was sealed;
+// later rewrites of the file keep the sealed line.
 export function pendingWrite(item) {
   const rec = item?.record
   if (!isPlainObj(rec)) return null
@@ -58,13 +78,15 @@ export function pendingWrite(item) {
   try {
     if (type === 'del') {
       const ts = normalizeTsMs(rec.ts, item.ts)
-      return { key: canonicalizeAccountKey(key), deleted: true, at: normalizeTsMs(ts, 0) }
+      const at = normalizeTsMs(ts, 0)
+      return { key: canonicalizeAccountKey(key), deleted: true, at, queuedAt: item.ts }
     }
     const canon = canonicalizeAccountWrite(key, value, item.ts)
     return {
       ...canon,
       deleted: false,
-      at: entryTime(canon.key, { value: canon.value, ts: item.ts })
+      at: entryTime(canon.key, { value: canon.value, ts: item.ts }),
+      queuedAt: item.ts
     }
   } catch {
     return null
@@ -107,13 +129,15 @@ export function planWaiting(items, accountClear, now) {
 }
 
 // Lays the waiting rows over the account's records, for what this device shows. The newer entry counts.
-export function overlayWaiting({ decrypted, tombstones }, rows) {
+export function overlayWaiting({ decrypted, tombstones }, rows, now = Date.now()) {
   const records = new Map(decrypted)
   const deletes = new Map(tombstones)
-  for (const row of rows) {
-    const { key, value, deleted, at } = row
+  for (const waiting of rows) {
+    const { key } = waiting
     const held = records.get(key) || { ...deletes.get(key), deleted: true }
-    if (!replacesEntry(row, { ...held, at: entryTime(key, held) })) continue
+    const row = rowToSend(waiting, { ...held, at: entryTime(key, held) }, now)
+    if (!row) continue
+    const { value, deleted, at } = row
     records.delete(key)
     deletes.delete(key)
     if (deleted) deletes.set(key, { rev: 0, ts: at, writer: '' })

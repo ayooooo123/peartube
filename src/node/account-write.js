@@ -6,6 +6,7 @@ import {
   entryTime,
   newestPerKey,
   replacesEntry,
+  rowToSend,
   stampTime,
   withEntryTime
 } from '../account-queue.js'
@@ -68,16 +69,18 @@ export function createAccountWriter(
   // The account holds this value already, or a newer entry: nothing is written.
   const notNewer = (key) => ({ key, skipped: true, ok: true, changed: false, reason: 'newer' })
 
-  // Sends one waiting row with its own time. The row may leave the queue only when the account holds it, or a newer
-  // entry.
-  async function replay(row) {
+  // Sends one waiting row with the time it was made. The row may leave the queue only when the account holds it, or a
+  // newer entry.
+  async function replay(waiting) {
     const { bee, accountKey } = session
     const { idVault } = ctx.identity
-    const version = () => readVersion(bee, idVault, accountKey, row.key, slotOf(idVault, row.key))
+    const { key } = waiting
+    const version = () => readVersion(bee, idVault, accountKey, key, slotOf(idVault, key))
     const current = await version()
     if (session.bee !== bee || ctx.identity.idVault !== idVault)
       throw new Error('Account changed during the write')
-    if (!replacesEntry(row, current)) return notNewer(row.key)
+    const row = rowToSend(waiting, current, Date.now())
+    if (!row) return notNewer(key)
     const res = await appendRow(row, current.rev + 1)
     await applied(bee)
     if ((await version()).at < row.at) throw new Error('Account did not take the write')
@@ -165,8 +168,8 @@ export function createAccountWriter(
       await catchUp()
       return (await readAccount()).waiting
     },
-    put: (key, value, at) => replay({ key, value, deleted: false, at }),
-    del: (key, at) => replay({ key, deleted: true, at })
+    put: (key, value, at, queuedAt) => replay({ key, value, deleted: false, at, queuedAt }),
+    del: (key, at, queuedAt) => replay({ key, deleted: true, at, queuedAt })
   })
 
   async function write(logicalKey, value, deleted) {

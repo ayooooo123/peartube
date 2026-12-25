@@ -11,7 +11,7 @@ const rules = existsSync(RULES) ? await import(RULES.href) : null
 const cases =
   rules && existsSync(CASES)
     ? JSON.parse(readFileSync(CASES, 'utf8'))
-    : { stamp: [], clear: [], waiting: [], plan: [] }
+    : { stamp: [], send: [], clear: [], waiting: [], plan: [] }
 const watch = rules ? await import(new URL('../src/account-watch.js', import.meta.url).href) : null
 
 test('the account clears its watch history at the time of the clear record', () => {
@@ -53,11 +53,22 @@ test('the plan of a clear from a clock a day ahead does not name a row made here
 test('the rules and their shared cases are here', () => {
   assert.ok(rules)
   assert.ok(cases.stamp.length > 0 && cases.waiting.length > 0 && cases.plan.length > 0)
+  assert.ok(cases.send.length > 0)
 })
 
 for (const { name, at, deleted, floor, now, expect } of cases.stamp) {
   test(`entry time: ${name}`, () => {
     assert.equal(rules.stampTime({ at, deleted }, floor, now), expect)
+  })
+}
+
+for (const { name, key, row, held, now, expect } of cases.send) {
+  test(`sending a waiting row: ${name}`, () => {
+    const got = rules.rowToSend({ key, ...row }, held, now)
+    assert.equal(got && got.at, expect)
+    if (!got?.value) return
+    const field = key.startsWith('discover:') ? 'addedAt' : 'updatedAt'
+    assert.deepEqual(got.value, { ...row.value, [field]: expect })
   })
 }
 

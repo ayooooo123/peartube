@@ -165,6 +165,7 @@ test('reconcileRelaySourcesWithAccount pulls remote follows, removes tombstones,
   assert.equal(node.sources.has(ALICE), true, 'existing local non-tombstoned follow should stay')
   assert.equal(node.puts.length, 1, 'existing local non-tombstoned follow should backfill once')
   assert.equal(node.puts[0].key, `source:${ALICE}`)
+  assert.equal(node.puts[0].value.addedAt, 1, 'a record that arrives later must win')
 
   // Second pass for the same account key is idempotent (no duplicate puts, no local change).
   const changedAgain = await httpMod.reconcileRelaySourcesWithAccount(node, {

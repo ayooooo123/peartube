@@ -84,6 +84,20 @@ test('two connected devices that both write', { timeout: 180_000 }, async (t) =>
     assert.equal((await b.accountGet(FOLLOW)).rev, rev, 'the same entry is not written again')
   })
 
+  await t.test('a delete stays when a copy with the same time comes after it', async () => {
+    await film(a, 'gone', 5_000, now - HOUR)
+    await both((node) => position(node, 'gone'), 5_000, 'the entry is synced')
+    await a.accountDelete('watch:gone')
+    await both((node) => position(node, 'gone'), undefined, 'the delete is synced')
+    const { ts } = (await b.accountState()).tombstones['watch:gone']
+    const res = await film(b, 'gone', 5_000, ts)
+    assert.equal(res.reason, 'newer')
+    // The next entry of the same device tells that the other one has seen everything before it.
+    await film(b, 'after', 1, now)
+    await both((node) => position(node, 'after'), 1, 'the next entry is synced')
+    for (const node of [a, b]) assert.equal(await position(node, 'gone'), undefined)
+  })
+
   for (const [order, first, second] of [
     ['older copy first', [a, 100, 2 * HOUR], [b, 5_000, HOUR]],
     ['newer copy first', [b, 5_000, HOUR], [a, 100, 2 * HOUR]]

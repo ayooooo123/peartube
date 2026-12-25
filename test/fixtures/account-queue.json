@@ -8,6 +8,88 @@
     { "name": "an entry older than a normal known one keeps its time", "at": 1799999999000, "floor": 1799999999500, "now": 1800000000000, "expect": 1799999999000 },
     { "name": "a delete comes after what it deletes", "deleted": true, "at": 1800000000000, "floor": 1831536000000, "now": 1800000000000, "expect": 1831536000001 }
   ],
+  "send": [
+    {
+      "name": "an edit made while it waited beats an entry from a clock a day ahead",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996401000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does an edit of a follow, which has its own time field",
+      "key": "discover:youtube:UC1",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "source": "youtube", "id": "UC1", "name": "Two", "addedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "value": { "source": "youtube", "id": "UC1", "name": "One", "addedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does a delete",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "deleted": true },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "so does a new entry after a delete",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400000, "deleted": true },
+      "now": 1800000000000,
+      "expect": 1800086400001
+    },
+    {
+      "name": "an old copy that was queued later loses",
+      "key": "watch:a",
+      "row": { "at": 1799996340000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996340000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "an old copy of what the clock ahead wrote loses to its next entry",
+      "key": "watch:a",
+      "row": { "at": 1800086395000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1800086395000 } },
+      "held": { "at": 1800086400000, "value": { "positionMs": 5000, "updatedAt": 1800086400000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "an edit that the account took before the app stopped is not written again",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1800086400001, "value": { "positionMs": 700, "updatedAt": 1800086400001 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "nor is a delete that the account took",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "deleted": true },
+      "held": { "at": 1800086400001, "deleted": true },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "a later time that has passed counts as newer",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1799999999000, "value": { "positionMs": 5000, "updatedAt": 1799999999000 } },
+      "now": 1800000000000,
+      "expect": null
+    },
+    {
+      "name": "a newer row keeps its own time",
+      "key": "watch:a",
+      "row": { "at": 1799996400000, "queuedAt": 1799996400000, "value": { "positionMs": 700, "updatedAt": 1799996400000 } },
+      "held": { "at": 1799996399000, "value": { "positionMs": 5000, "updatedAt": 1799996399000 } },
+      "now": 1800000000000,
+      "expect": 1799996400000
+    }
+  ],
   "clear": [
     {
       "name": "clocks agree: every row up to the clear goes, also one the clearing device did not know",
@@ -82,6 +164,32 @@
     }
   ],
   "waiting": [
+    {
+      "name": "a followed channel with no known time keeps the date 1",
+      "items": [
+        {
+          "line": "a",
+          "ts": 1000000000005,
+          "record": {
+            "type": "put",
+            "key": "source:abababababababababababababababababababababababababababababababab",
+            "value": { "kind": "channel", "alias": "Copy", "addedAt": 1 }
+          }
+        }
+      ],
+      "clear": 0,
+      "rows": [
+        {
+          "line": "a",
+          "key": "source:abababababababababababababababababababababababababababababababab",
+          "at": 1,
+          "deleted": false
+        }
+      ],
+      "gone": [],
+      "clearedAt": 0,
+      "clearWaiting": false
+    },
     {
       "name": "one row per key, the newest by entry time; a shelf row of an earlier build and an unknown row stay",
       "items": [

@@ -425,7 +425,10 @@ final class AppModel: ObservableObject {
     private var historySaved = Date.distantPast
     private var furthestSaved = Date.distantPast
     /// Seals furthest positions at rest while a vault is set up; present only between a biometric unlock and a lock.
-    private var furthestSealKey: SymmetricKey?
+    private var furthestSealKey: SymmetricKey? {
+        // The rows in Settings say what is in the kept files, and those can be sealed.
+        didSet { filesBeforeLink = storage?.filesBeforeLink(key: furthestSealKey) ?? [] }
+    }
     /// Whether this unlock has merged what the sealed file holds. Until then nothing is written to that file.
     private var sealedFurthestMerged = false
     private var sealedRecentsMerged = false
@@ -574,7 +577,7 @@ final class AppModel: ObservableObject {
             if musicState.beforeLink == true { musicState.updatedAt = 0 }
             music.loadPersisted(musicState)
             visitedShelves = storage.load("visited-shelves.json", fallback: [VisitedShelf]())
-            filesBeforeLink = storage.filesBeforeLink
+            filesBeforeLink = storage.filesBeforeLink(key: furthestSealKey)
             soundfontPresent = FileManager.default.fileExists(atPath: storage.soundfont.path)
 
             let likedStore = SongCollectionStore(directory: storage.privateFiles, filename: "liked-songs.json")
@@ -5600,15 +5603,18 @@ final class AppModel: ObservableObject {
             creators.append(creator)
         }
         let kept = DataBeforeLink(
-            sources: followsBeforeLink(), history: history, creators: creators, shelves: visitedShelves, queue: queue
+            fromLinkedAccount: storage.exists(Self.linkedFile), sources: followsBeforeLink(), history: history,
+            creators: creators, shelves: visitedShelves, queue: queue
         )
         let name = "\(DataBeforeLink.filePrefix)\(UUID().uuidString)"
-        if vault.configured, let key = furthestSealKey {
+        if kept.summary.isEmpty {
+            // Only published items, and those stay in the library of the old channel.
+        } else if vault.configured, let key = furthestSealKey {
             try storage.writeChecked(SealedFurthest.seal(kept, key: key), name: "\(name).sealed")
         } else {
             try storage.writeChecked(JSONEncoder().encode(kept), name: "\(name).json")
         }
-        filesBeforeLink = storage.filesBeforeLink
+        filesBeforeLink = storage.filesBeforeLink(key: furthestSealKey)
         for creator in creators { _ = try await api.unfollowDiscoverCreator(id: creator.id) }
         for file in ["watch-history.json", "visited-shelves.json", "music-state.json"] where storage.exists(file) {
             storage.setAside(file)
@@ -5625,17 +5631,20 @@ final class AppModel: ObservableObject {
         guard !pairBusy, let storage else { return }
         pairBusy = true
         defer { pairBusy = false }
-        for name in filesBeforeLink.map(\.id) {
-            guard let data = storage.readBeforeLink(name, key: furthestSealKey),
-                  let allStored = await addToAccount(data, linkedChannelKey: status.string("channel")) else { continue }
-            // What was removed in the account stays removed there, but then this file is its only copy.
-            if allStored { storage.remove(name) } else { storage.setAside(name) }
+        var removed: [String]?
+        if let data = storage.readBeforeLink(file.id, key: furthestSealKey) {
+            removed = await addToAccount(data, linkedChannelKey: status.string("channel"))
         }
-        filesBeforeLink = storage.filesBeforeLink
+        // What was removed in the account stays removed there, but then this file is its only copy.
+        if let removed { if removed.isEmpty { storage.remove(file.id) } else { storage.setAside(file.id) } }
+        filesBeforeLink = storage.filesBeforeLink(key: furthestSealKey)
         await pullAccountSync()
-        notice = filesBeforeLink.isEmpty
-            ? "Added to your account"
-            : "Not all of it is in your account yet. It also stays on this iPhone. Try again later."
+        if let removed {
+            notice = removed.isEmpty ? "Added to your account" : "Added, except: \(removed.joined(separator: ", ")). "
+                + "That was removed in your account. The old copy stays in a file on this iPhone."
+        } else {
+            notice = "Not all of it is in your account yet. It also stays on this iPhone. Try again later."
+        }
     }
 
     func resolveLocalMigration(importLocal: Bool) async {
@@ -5774,11 +5783,11 @@ final class AppModel: ObservableObject {
 
     /// Sends what this device had before a link, each entry with its own time: a newer entry of the account wins, also
     /// when it arrives later. Entries without a time stay here, and so do Soulseek and network settings.
-    /// Returns nil while the account lacks some of it, true if it holds all of it, and false if a part was removed there.
+    /// Returns nil while the account lacks some of it, or else the kinds of entries that were removed there.
     @discardableResult
     private func addToAccount(
         _ data: DataBeforeLink, previousChannelKey: String = "", linkedChannelKey: String
-    ) async -> Bool? {
+    ) async -> [String]? {
         guard running, let worker else { return nil }
         let readable = !(vault.configured && vault.locked)
         let before = readable ? try? await accountRecords(worker) : nil
@@ -5817,7 +5826,13 @@ final class AppModel: ObservableObject {
             || (!data.queue.queueKeys.isEmpty && data.queue.updatedAt <= 0)
         guard !hasEntriesWithoutTime, before != nil, let after = try? await accountRecords(worker),
               entries.allSatisfy({ after.covers($0.key, updatedAt: $0.time) }) else { return nil }
-        return entries.allSatisfy { after.value($0.key) != nil }
+        let kinds = [
+            "source": "followed channels", "discover": "creators", "watch": "watch progress", "shelf": "visited shelves",
+            "music": "music queue"
+        ]
+        return Set(entries.filter { after.value($0.key) == nil }.compactMap { entry in
+            kinds[String(entry.key.prefix { $0 != ":" })]
+        }).sorted()
     }
 
     private var castStorage: String { storage?.privateFiles.appendingPathComponent("cast", isDirectory: true).path ?? "" }

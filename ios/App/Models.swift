@@ -954,11 +954,22 @@ struct PendingLocalMigration: Identifiable, Equatable {
 /// What was on this device before it was linked, when the person did not add it to the account.
 struct DataBeforeLink: Codable {
     static let filePrefix = "before-link-"
+    /// The device had a linked account already, so this came from there.
+    var fromLinkedAccount: Bool?
     var sources: [SourceSpec]
     var history: [String: WatchProgress]
     var creators: [DiscoverCreator]
     var shelves: [VisitedShelf]
     var queue: PersistedMusicState
+
+    var summary: String {
+        [
+            (sources.count + creators.count, "follow", "follows"),
+            (history.count, "watched video", "watched videos"),
+            (shelves.count, "visited shelf", "visited shelves"),
+            (queue.queueKeys.count, "queued song", "queued songs")
+        ].filter { $0.0 > 0 }.map { plural($0.0, $0.1, $0.2) }.joined(separator: ", ")
+    }
 }
 
 /// One kept file and its row in Settings.
@@ -1047,10 +1058,17 @@ struct AppStorage {
         try writeChecked(sealed, name: name)
         remove(plain)
     }
-    var filesBeforeLink: [FileBeforeLink] {
+    func filesBeforeLink(key: SymmetricKey?) -> [FileBeforeLink] {
         ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
             .filter { $0.hasPrefix(DataBeforeLink.filePrefix) && !$0.hasSuffix(".old") }.sorted()
-            .map { FileBeforeLink(id: $0, title: "Add history and follows from before the link") }
+            .map { name in
+                let url = privateFiles.appendingPathComponent(name)
+                let day = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?
+                    .formatted(date: .abbreviated, time: .omitted) ?? "the link"
+                let data = readBeforeLink(name, key: key)
+                let from = data?.fromLinkedAccount == true ? "came from the account linked before" : "this iPhone had before"
+                return FileBeforeLink(id: name, title: "Add what \(from) \(day): \(data?.summary ?? "cannot be read now")")
+            }
     }
     /// `nil` if the file does not read, or is sealed and there is no key now.
     func readBeforeLink(_ name: String, key: SymmetricKey?) -> DataBeforeLink? {

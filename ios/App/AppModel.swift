@@ -4866,8 +4866,10 @@ final class AppModel: ObservableObject {
         } ?? false
         if shelvesMoved { storage.remove("visited-shelves.json") }
 
+        // Not `covers`: a deletion mark in the account is no copy of the queue.
+        let accountMusicTime = after.value("music:state")?.number("updatedAt") ?? 0
         let musicMoved = diskMusic.map {
-            $0.queueKeys.isEmpty || after.covers("music:state", updatedAt: diskMusicTime)
+            $0.queueKeys.isEmpty || (accountMusicTime > 0 && accountMusicTime >= $0.updatedAt.rounded(.down))
         } ?? false
         if musicMoved { storage.remove("music-state.json") }
 

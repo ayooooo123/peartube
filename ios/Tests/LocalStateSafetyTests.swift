@@ -232,6 +232,45 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"])
     }
 
+    /// The account says only that its queue was deleted. So the file is the only copy.
+    func testADeletedQueueInTheAccountKeepsTheFileFromBeforeTheLink() async throws {
+        try await linkOnce()
+        XCTAssertEqual(try AppStorage().load(music, fallback: PersistedMusicState()).beforeLink, true, "The test needs the mark")
+        let model = try await startAgain(account: .deletedQueue, vault: true)
+        XCTAssertNil(model.status["accountQueue"] as? [String])
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"])
+    }
+
+    /// Casting a song pauses the music here, also if none plays. That changes nothing in the queue, so nothing is sent.
+    func testAPauseDoesNotSendTheQueueFromBeforeALink() async throws {
+        try await linkOnce()
+        let model = try await startAgain(account: .deletedQueue, vault: false)
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.count, 3)
+        model.music.pause()
+        try await Task.sleep(for: .milliseconds(500))
+        await model.refresh()
+        XCTAssertNil(model.status["accountQueue"] as? [String], "The person deleted this queue in the account")
+    }
+
+    func testANewerQueueInTheAccountReplacesTheFileFromBeforeTheLink() async throws {
+        try await linkOnce()
+        let model = try await startAgain(account: .hasNewerQueue, vault: true)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["other"])
+        XCTAssertFalse(exists(music))
+    }
+
+    func testAQueueChangeAfterTheLinkIsNoLongerFromBeforeIt() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        try await linkWithWords(model)
+        model.entries = demoEntries
+        model.music.cycleRepeat()
+        let saved = try AppStorage().load(music, fallback: PersistedMusicState())
+        XCTAssertEqual(saved.queueKeys, ["t1", "t2", "t3"])
+        XCTAssertNil(saved.beforeLink)
+        XCTAssertGreaterThan(saved.updatedAt, 1_700_000_000_000)
+    }
+
     /// Its own function, so that nothing holds the first model at the second start.
     private func linkOnce() async throws {
         try await linkWithWords(try await startWithDemoQueue(account: .linksToNoQueue, vault: false))
@@ -499,8 +538,16 @@ final class LocalStateSafetyTests: XCTestCase {
 
     // MARK: A tap counts from now, and an older write shows the newer entry
 
-    func testATapOnFollowCountsFromNow() async throws {
+    func testATapOnFollowCountsFromNow() async throws { try await followTapCountsFromNow(stillListed: false) }
+    func testATapOnFollowCountsFromNowIfTheCreatorIsStillListed() async throws { try await followTapCountsFromNow(stillListed: true) }
+
+    private func followTapCountsFromNow(stillListed: Bool) async throws {
         let model = try await startWithSeededFiles(account: .stores, vault: false)
+        if stillListed {
+            model.discoverCreators = [
+                DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c", followedAt: 1_600_000_000_000)
+            ]
+        }
         let before = (Date().timeIntervalSince1970 * 1000).rounded(.down)
         let followed = await model.followDiscoverCreator(url: "https://example.com/c")
         XCTAssertTrue(followed, model.discoverError ?? "")
@@ -668,7 +715,7 @@ final class LocalStateSafetyTests: XCTestCase {
     /// How the fake account answers a write.
     private enum Account: String {
         case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
-        case linksToAQueue, linksToNoQueue, linksToOwnSettings, hasOlderQueue, skipsQueueWrites, arrivesLate
+        case linksToAQueue, linksToNoQueue, linksToOwnSettings, hasOlderQueue, deletedQueue, skipsQueueWrites, arrivesLate
     }
 
     @discardableResult
@@ -778,7 +825,7 @@ final class LocalStateSafetyTests: XCTestCase {
               start,
               normalizeSettings: ({ settings }) => settings,
               vaultStatus: () => ({ configured: \#(vault) || (\#(vaultAfterLink) && linked), locked: \#(locked) }),
-              accountState: () => ({ raw, tombstones: {} }),
+              accountState: () => ({ raw, tombstones: mode === 'deletedQueue' ? { 'music:state': { ts: 1800000000000 } } : {} }),
               accountPut: put,
               identify: arrive,
               'discover.creators.delete': () => (creatorsRemoved++, { removed: true, creators: [] }),

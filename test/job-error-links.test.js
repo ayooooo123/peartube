@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
 import { failSave } from '../src/providers/save-jobs.js'
-import { jobError } from '../src/diagnostics.js'
 import { createRelayPersistence } from '../src/relay-helpers.js'
 
 const SECRET = 'tok3nZq81'
@@ -66,9 +65,10 @@ test('a failed provider save holds no link either', () => {
 })
 
 test('a link that is only a host keeps its punctuation once', () => {
-  assert.equal(jobError('https://cdn.example.com: timed out'), 'cdn.example.com: timed out')
+  const shown = (text) => failSave({}, new Error(text), false).message
+  assert.equal(shown('https://cdn.example.com: timed out'), 'cdn.example.com: timed out')
   assert.equal(
-    jobError('No answer from http://cdn.example.com:81.'),
+    shown('No answer from http://cdn.example.com:81.'),
     'No answer from cdn.example.com:81.'
   )
 })

@@ -147,16 +147,26 @@ test('a stored job that is not announced yet loses its link title', (t) => {
     { ...base, jobId: 'a', status: 'queued', source: { url: LINK } },
     { ...base, jobId: 'b', status: 'announcing', source: null, announce },
     { ...base, jobId: 'c', status: 'queued', source: { url: LINK }, private: true },
-    { ...base, jobId: 'd', status: 'queued', title: 'My film', source: { url: LINK } }
+    { ...base, jobId: 'd', status: 'queued', title: 'My film', source: { url: LINK } },
+    { ...base, jobId: 'e', status: 'done', source: null, announce, announcedVerified: true }
   ])
   assert.deepEqual(
     acq.list().map((job) => job.title),
-    ['cdn.example.com 2026-01-02', 'cdn.example.com 2026-01-02', 'Private video', 'My film']
+    [
+      'cdn.example.com 2026-01-02',
+      'cdn.example.com 2026-01-02',
+      'Private video',
+      'My film',
+      'cdn.example.com 2026-01-02'
+    ]
   )
   acq.close()
-  const stored = JSON.parse(readFileSync(file, 'utf8')).find((job) => job.jobId === 'b')
-  assert.equal(stored.announce.title, 'cdn.example.com 2026-01-02')
-  assert.deepEqual(stored.announce.music, { artist: 'Band' })
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  const announced = (id) => stored.find((job) => job.jobId === id).announce
+  assert.equal(announced('b').title, 'cdn.example.com 2026-01-02')
+  assert.deepEqual(announced('b').music, { artist: 'Band' })
+  // This one is in the channel already: its record stays equal to the entry.
+  assert.deepEqual(announced('e'), announce)
 })
 
 test('the home relay gets no link and no unseen private file name', async (t) => {

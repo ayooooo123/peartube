@@ -24,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
-use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
+use peartube::personal_files::{self, AccountCopy, History, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
@@ -34,7 +34,7 @@ use peartube::worker::{
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
     AccountStorage, AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR,
     DiscoveredSource, STORE_DIR, Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft,
-    Status, VaultStatus, node_storage_dir, vault_storage, worker,
+    Status, VaultStatus, Worker, node_storage_dir, vault_storage, worker,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
@@ -6109,16 +6109,9 @@ impl PearTube {
         self.vault_error = None;
         cx.notify();
 
-        let snapshot_sources = self.settings.sources.clone();
-        let snapshot_meta = self.settings.meta_sources.clone();
-        let snapshot_watch = self.watch_history.clone();
-        let snapshot_shelves = self.visited_shelves.clone();
-        let snapshot_creators = self.discover_creators.clone();
-        let snapshot_net = (
-            self.settings.private_routing,
-            self.settings.relay_through.clone(),
-            self.settings.bootstrap.clone(),
-        );
+        let mut snapshot = self.settings.clone();
+        keychain::zeroize_string(&mut snapshot.mnemonic);
+        let history = History::new(&self.watch_history, &self.visited_shelves, &self.discover_creators);
 
         let tracker = self.settings.tracker.clone();
 
@@ -6175,94 +6168,7 @@ impl PearTube {
                     if res.is_ok() {
                         // Migrate existing personal state into the encrypted Private Account Autobee.
                         // `sync_from_account` reads it back before it touches the plain files.
-                        let now_ms = now_epoch_ms();
-                        for src in &snapshot_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if k.len() == 64 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &snapshot_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in snapshot_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &snapshot_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &snapshot_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        let _ = w
-                            .account_put(
-                                "prefs:network",
-                                json!({
-                                    "privateRouting": snapshot_net.0,
-                                    "relayThrough": snapshot_net.1,
-                                    "bootstrap": snapshot_net.2,
-                                }),
-                            )
-                            .await;
+                        send_own_records(w, &snapshot, &history).await;
                     }
                     res
                 }
@@ -6989,14 +6895,11 @@ impl PearTube {
             .as_ref()
             .map(|s| s.channel.clone())
             .filter(|s| !s.is_empty());
-        let old_sources = self.settings.sources.clone();
-        let old_meta = self.settings.meta_sources.clone();
-        let old_watch = self.watch_history.clone();
-        let old_creators = self.discover_creators.clone();
-        let old_shelves = self.visited_shelves.clone();
-        let old_api = self.api_client();
+        let history = History::new(&self.watch_history, &self.visited_shelves, &self.discover_creators);
 
         let mut next_settings = self.settings.clone();
+        next_settings.from_before_link = true;
+        let mut old_settings = next_settings.clone();
         next_settings.tracker = channel_key.clone();
         // Never persist plaintext mnemonic to disk; pass mnemonic only in memory if no master_seed.
         keychain::zeroize_string(&mut next_settings.mnemonic);
@@ -7034,19 +6937,6 @@ impl PearTube {
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
-            let old_slsk = if merge_local_data {
-                if let Some(client) = old_api {
-                    run_blocking(move || client.get_soulseek_settings().ok())
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
             let w = match worker() {
                 Ok(w) => w,
                 Err(err) => {
@@ -7079,97 +6969,8 @@ impl PearTube {
                         let _ = w.migrate_local_library().await;
                     }
                     if merge_local_data {
-                        let now_ms = now_epoch_ms();
-                        for src in &old_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if !k.is_empty() && k != st.channel.to_ascii_lowercase() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &old_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in old_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &old_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &old_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        if let Some(slsk) = old_slsk
-                            && !slsk.user.is_empty()
-                        {
-                            let _ = w
-                                .account_put(
-                                    "soulseek:config",
-                                    json!({
-                                        "username": slsk.user,
-                                        "sharePublicMusic": slsk.share,
-                                    }),
-                                )
-                                .await;
-                        }
+                        old_settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(&st.channel));
+                        send_own_records(w, &old_settings, &history).await;
                     }
 
                     keychain::zeroize_string(&mut master_seed);
@@ -10124,6 +9925,15 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
                 let _ = this.update(cx, |this, cx| this.apply_status(status, cx));
             }
         }
+    }
+}
+
+/// Sends what this Mac holds to the private account (`personal_files::records`). The engine keeps a write on disk
+/// until the account can take it.
+async fn send_own_records(w: &Worker, settings: &Settings, history: &History) {
+    let held = w.account_state().await.map(personal_files::held_values).unwrap_or_default();
+    for (key, value) in personal_files::records(settings, history, &held) {
+        let _ = w.account_put(&key, value).await;
     }
 }
 

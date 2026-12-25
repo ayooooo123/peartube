@@ -89,11 +89,7 @@ pub struct AccountCopy {
 impl AccountCopy {
     /// `plan` is the merge of `sent`, the snapshot of this Mac's records, with the account.
     pub fn read(state: AccountState, plan: &AccountMergePlan, sent: &Value) -> Self {
-        let values = state
-            .raw
-            .into_iter()
-            .filter_map(|(key, mut record)| Some((key, record.get_mut("value")?.take())))
-            .collect();
+        let values = held_values(state);
         let mut removed: HashMap<String, u64> = plan
             .watch_history
             .remove
@@ -120,6 +116,11 @@ impl AccountCopy {
     }
 }
 
+/// The values that the account holds, by logical key.
+pub fn held_values(state: AccountState) -> HashMap<String, Value> {
+    state.raw.into_iter().filter_map(|(key, mut record)| Some((key, record.get_mut("value")?.take()))).collect()
+}
+
 /// The time of a record in milliseconds.
 fn stamp(record: &Value, field: &str) -> Option<u64> {
     record[field].as_u64().map(normalize_ts_ms)
@@ -142,9 +143,81 @@ fn holds(account: &HashMap<String, Value>, key: &str, local: &Value) -> bool {
     }
 }
 
+/// The time of a record that this Mac keeps without one. The engine lets a newer entry of the account win, also one
+/// that arrives later, so such a record only fills a gap. 0 would mean "now" to the engine.
+const TIME_UNKNOWN: u64 = 1;
+
+/// History that this Mac holds, in the form of its plain files.
+#[derive(Default)]
+pub struct History {
+    watch: HashMap<String, Value>,
+    shelves: Vec<Value>,
+    creators: Vec<Value>,
+}
+
+impl History {
+    pub fn new(watch: &impl Serialize, shelves: &impl Serialize, creators: &impl Serialize) -> Self {
+        fn rows<T: DeserializeOwned + Default>(records: &impl Serialize) -> T {
+            serde_json::to_value(records).and_then(serde_json::from_value).unwrap_or_default()
+        }
+        History { watch: rows(watch), shelves: rows(shelves), creators: rows(creators) }
+    }
+}
+
+/// The account records of this Mac, each with its own time and never "now": `held`, the account, can hold newer ones or
+/// get them later. A history record without a time stays here, and so does a name that the account has already.
+pub fn records(settings: &Settings, history: &History, held: &HashMap<String, Value>) -> HashMap<String, Value> {
+    let mut out: HashMap<String, Value> = HashMap::new();
+    for (key, value) in history.watch.iter().filter_map(|(map_key, record)| watch_record(map_key, record)) {
+        // An old file can hold one title under two keys.
+        if !holds(&out, &key, &value) {
+            out.insert(key, value);
+        }
+    }
+    out.extend(history.shelves.iter().filter_map(shelf_record));
+    out.extend(history.creators.iter().filter_map(creator_record));
+    let _ = held;
+    out.extend(settings.sources.iter().map(source_record));
+    out.extend(settings.meta_sources.iter().filter_map(|raw| {
+        let key = normalize_meta_key(raw)?;
+        let value = json!({ "key": key, "uri": format!("peartube://meta/{key}"), "addedAt": TIME_UNKNOWN });
+        Some((format!("meta:{key}"), value))
+    }));
+    if !settings.relay_through.is_empty() || !settings.bootstrap.is_empty() {
+        out.insert(
+            NETWORK_KEY.to_string(),
+            json!({
+                "privateRouting": settings.private_routing,
+                "relayThrough": settings.relay_through,
+                "bootstrap": settings.bootstrap,
+                "updatedAt": TIME_UNKNOWN,
+            }),
+        );
+    }
+    out
+}
+
 fn source_record(source: &SourceSpec) -> (String, Value) {
     let key = source.key.to_ascii_lowercase();
-    (format!("source:{key}"), json!({ "key": key, "kind": "channel", "alias": source.alias }))
+    let value = json!({ "key": key, "kind": "channel", "alias": source.alias });
+    (format!("source:{key}"), value)
+}
+
+fn creator_record(record: &Value) -> Option<(String, Value)> {
+    let text = |field: &str| record.get(field).and_then(Value::as_str).unwrap_or("");
+    let (source, id) = (text("source"), text("id"));
+    if source.is_empty() || id.is_empty() {
+        return None;
+    }
+    let value = json!({
+        "source": source,
+        "id": id,
+        "name": text("name"),
+        "url": text("url"),
+        "handle": text("handle"),
+        "addedAt": UNIX_EPOCH.elapsed().ok()?.as_millis() as u64,
+    });
+    Some((format!("discover:{source}:{id}"), value))
 }
 
 /// A number field of a plain record: 0 when it is absent, `None` when it is something else.
@@ -238,31 +311,12 @@ pub fn delete_cleared_copies(dir: &Path, cleared_at: u64) {
 
 /// The records in the plain copies that the account does not hold yet.
 pub fn unsealed(dir: &Path, settings: &Settings, copy: &AccountCopy) -> HashMap<String, Value> {
-    let mut out: HashMap<String, Value> = HashMap::new();
-    let watch = load::<HashMap<String, Value>>(dir, WATCH_FILE).unwrap_or_default();
-    for (key, value) in watch.iter().filter_map(|(map_key, record)| watch_record(map_key, record)) {
-        // An old file can hold one title under two keys.
-        if !holds(&out, &key, &value) {
-            out.insert(key, value);
-        }
-    }
-    let shelves = load::<Vec<Value>>(dir, SHELVES_FILE).unwrap_or_default();
-    out.extend(shelves.iter().filter_map(shelf_record));
-    out.extend(settings.sources.iter().map(source_record));
-    out.extend(settings.meta_sources.iter().filter_map(|raw| {
-        let key = normalize_meta_key(raw)?;
-        Some((format!("meta:{key}"), json!({ "key": key, "uri": format!("peartube://meta/{key}") })))
-    }));
-    if !settings.relay_through.is_empty() || !settings.bootstrap.is_empty() {
-        out.insert(
-            NETWORK_KEY.to_string(),
-            json!({
-                "privateRouting": settings.private_routing,
-                "relayThrough": settings.relay_through,
-                "bootstrap": settings.bootstrap,
-            }),
-        );
-    }
+    let history = History {
+        watch: load(dir, WATCH_FILE).unwrap_or_default(),
+        shelves: load(dir, SHELVES_FILE).unwrap_or_default(),
+        creators: Vec::new(),
+    };
+    let mut out = records(settings, &history, &copy.values);
     out.retain(|key, value| !copy.settled(key, value));
     out
 }
@@ -633,6 +687,76 @@ mod tests {
         let plain = Settings { meta_sources: vec![key.clone()], ..Settings::default() };
         let copy = account(&[(format!("meta:{key}").as_str(), json!({ "key": key }))]);
         assert!(unsealed(&TempDir::new().0, &plain, &copy).is_empty());
+    }
+
+    fn sorted(records: &HashMap<String, Value>) -> Vec<&str> {
+        let mut keys: Vec<_> = records.keys().map(String::as_str).collect();
+        keys.sort();
+        keys
+    }
+
+    fn history() -> History {
+        History::new(
+            &json!({
+                "chA/one": { "entryKey": "chA/one", "id": "one", "durationMs": 9, "updatedAt": 1_700_000_000_000u64 },
+                "chA/old": { "entryKey": "chA/old", "id": "old", "durationMs": 9 },
+            }),
+            &json!([{ "peer": "alpha", "visitedAt": 1_700_000_000u64 }, { "peer": "old" }]),
+            &json!([
+                { "source": "youtube", "id": "UC1", "name": "Synth", "followedAt": 1_600_000_000_000u64 },
+                { "source": "youtube", "id": "UC2", "name": "No time" },
+            ]),
+        )
+    }
+
+    #[test]
+    fn a_link_sends_records_with_their_own_time_and_nothing_else() {
+        let linked = Settings { from_before_link: true, ..settings() };
+        let sent = records(&linked, &history(), &HashMap::new());
+        let (a, b) = (format!("source:{}", "a".repeat(64)), format!("source:{}", "b".repeat(64)));
+        // No network settings, metadata channels or Soulseek settings, and no history without a time.
+        assert_eq!(sorted(&sent), ["discover:youtube:UC1", "shelf:alpha", &a, &b, "watch:chA/one"]);
+        assert_eq!(sent["discover:youtube:UC1"]["addedAt"], 1_600_000_000_000u64);
+        assert_eq!(sent["shelf:alpha"]["visitedAt"], 1_700_000_000_000u64);
+        assert_eq!(sent["watch:chA/one"]["updatedAt"], 1_700_000_000_000u64);
+        assert_eq!((&sent[&a]["addedAt"], &sent[&a]["alias"]), (&json!(1), &json!("A")), "the time is unknown");
+    }
+
+    #[test]
+    fn a_name_in_the_account_is_not_replaced() {
+        let dir = TempDir::new();
+        let key = format!("source:{}", "a".repeat(64));
+        let theirs = json!({ "alias": "New name" });
+        let held = HashMap::from([
+            (key.clone(), theirs.clone()),
+            ("discover:youtube:UC1".to_string(), json!({ "name": "New name" })),
+        ]);
+        let sent = records(&settings(), &history(), &held);
+        assert!(held.keys().all(|key| !sent.contains_key(key)), "{:?}", sorted(&sent));
+        // A later pass after an unlock.
+        assert!(!unsealed(&dir.0, &settings(), &account(&[(&key, theirs)])).contains_key(&key));
+    }
+
+    #[test]
+    fn a_start_after_an_interrupted_link_still_keeps_the_network_settings_here() {
+        // The link wrote its settings, and the app closed before the account arrived.
+        let dir = TempDir::with_records();
+        let linked = Settings { from_before_link: true, ..settings() };
+        save_file(&dir.0.join("settings.json"), &linked).expect("save settings");
+        let started: Settings = load(&dir.0, "settings.json").expect("load settings");
+        let sent = unsealed(&dir.0, &started, &account(&[]));
+        assert!(sent.contains_key("watch:chA/one"), "the history goes");
+        let kept = |key: &&str| *key == NETWORK_KEY || key.starts_with("meta:") || key.starts_with("soulseek:");
+        assert_eq!(sorted(&sent).into_iter().filter(kept).collect::<Vec<_>>(), Vec::<&str>::new());
+        assert_eq!(strip_held(&started, &HashMap::new()).relay_through, settings().relay_through, "they stay here");
+        assert!(sent.values().all(|value| value["addedAt"].as_u64().is_none_or(|at| at == TIME_UNKNOWN)));
+    }
+
+    #[test]
+    fn a_vault_on_a_mac_that_never_linked_takes_all_settings() {
+        let sent = records(&settings(), &History::default(), &HashMap::new());
+        let meta = format!("meta:{}", "c".repeat(64));
+        assert_eq!((&sent[NETWORK_KEY]["updatedAt"], &sent[&meta]["addedAt"]), (&json!(1), &json!(1)));
     }
 
     #[test]

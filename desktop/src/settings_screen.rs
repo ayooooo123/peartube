@@ -610,8 +610,10 @@ impl PearTube {
             };
             let _ = this.update(cx, |this, cx| {
                 let vaulted = this.vault.configured;
+                let from_before_link = this.settings.from_before_link;
                 let saved = normalized.and_then(|mut new| {
                     new.onboarding_completed = true;
+                    new.from_before_link = from_before_link;
                     new.save_for_vault(vaulted).map(|()| new)
                 });
                 match saved {

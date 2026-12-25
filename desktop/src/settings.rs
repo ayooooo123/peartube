@@ -54,6 +54,10 @@ pub struct Settings {
     /// floating as a separate macOS window.
     #[serde(default)]
     pub pip_bound_to_app: bool,
+    /// The network settings and metadata channels are from before a link to another account. Only a change by the user
+    /// sends them to that account.
+    #[serde(default)]
+    pub from_before_link: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +76,7 @@ impl Default for Settings {
             seed_full_metadata: false,
             onboarding_completed: false,
             pip_bound_to_app: false,
+            from_before_link: false,
         }
     }
 }

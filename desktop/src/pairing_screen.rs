@@ -1247,7 +1247,7 @@ impl PearTube {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("Keeps your local uploads accessible alongside the linked channel and merges followed channels, watch progress, Discover creators, and Soulseek settings into Account Sync."),
+                                    .child("Keeps your local uploads accessible alongside the linked channel and merges followed channels, watch progress, and Discover creators into Account Sync."),
                             )
                             .child(
                                 Button::new("migration-replace")

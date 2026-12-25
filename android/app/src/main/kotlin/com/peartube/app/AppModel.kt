@@ -1049,6 +1049,7 @@ data class CatalogSearchState(
     val movies: List<CatalogBrowseItem> = emptyList(),
     val series: List<CatalogBrowseItem> = emptyList(),
     val error: String? = null,
+    val note: String? = null,
 ) {
     val totalCount: Int get() = movies.size + series.size
     val allItems: List<CatalogBrowseItem> get() = movies + series
@@ -1211,6 +1212,8 @@ class AppModel(private val app: Application) {
     val chromecastError = MutableStateFlow<String?>(null)
     private var chromecastPollJob: Job? = null
     private var lanTvPollJob: Job? = null
+    private var lanTvStartJob: Job? = null
+    val lanTvOrigin = MutableStateFlow<LanTvOrigin?>(null)
 
     /** Failed status reads from the connected LAN TV; the remote bar says when it stops answering. */
     val lanTvReach = MutableStateFlow(LanTvReach())
@@ -1532,6 +1535,13 @@ class AppModel(private val app: Application) {
     private var unifiedExternalSearchJob: Job? = null
     private var catalogSearchJob: Job? = null
     private var catalogSearchSeq: Long = 0L
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private var catalogRefreshBurstJob: Job? = null
     private val cinemaDiscoverCache = ConcurrentHashMap<String, CinemaDiscoverData>()
     private var featuredCreatorsLoaded = false
@@ -1553,6 +1563,8 @@ class AppModel(private val app: Application) {
         context = app,
         scope = scope,
         dataDir = dataDir,
+        vaultConfigured = { vaultStatus.value.configured },
+        vaultLocked = { vaultStatus.value.configured && vaultStatus.value.locked },
         resolveStreamUrl = { entry -> resolveEntry(entry, forMusic = true) },
         prefetchLibraryTrack = { entry -> prefetchLibraryMusicEntry(entry) },
         fetchAutoplayTracks = { seed, excludeVideoIds ->
@@ -2515,7 +2527,10 @@ class AppModel(private val app: Application) {
         }
         val ms = musicState.value
         val track = ms.currentTrack
-        if (track != null && (ms.playing || ms.buffering || (musicSessionActive && !ms.pausedForVideo))) {
+        val hiddenByVault = track?.needsVault == true && vaultStatus.value.configured && vaultStatus.value.locked
+        if (track != null && !hiddenByVault &&
+            (ms.playing || ms.buffering || (musicSessionActive && !ms.pausedForVideo))
+        ) {
             val art = track.artUrl.takeIf { it.isNotBlank() }
                 ?: ExternalDiscoveryApi.cachedAlbumArtUrl(track.artist, track.album)
             return MediaSessionSnapshot(
@@ -4883,54 +4898,189 @@ class AppModel(private val app: Application) {
         chromecastBusy.value = true
         chromecastStatusText.value = "Starting playback on ${device.name}…"
         chromecastError.value = null
-        scope.launch {
+        lanTvStartJob?.cancel()
+        lanTvStartJob = scope.launch {
             try {
-                val apiBase = status.value?.apiUrl?.trim()?.trimEnd('/').orEmpty()
-                val rawUrl = when {
-                    pending.isAudio && pending.musicTrack != null && pending.musicTrack.isExternalStream ->
-                        music.resolveCastStreamUrl(pending.musicTrack)
-                    pending.streamUrl.isNotBlank() -> {
-                        val s = pending.streamUrl.trim()
-                        if (s.startsWith("/") && apiBase.isNotBlank()) "$apiBase$s" else s
-                    }
-                    pending.entryKey.isNotBlank() && apiBase.isNotBlank() ->
-                        "$apiBase/v1/blob?key=${Uri.encode(pending.entryKey)}"
-                    else -> ""
-                }
-                if (rawUrl.isBlank()) {
-                    chromecastError.value = "No playable stream URL available for ${device.name}."
-                    return@launch
-                }
-                LanTvCastClient.load(
-                    device = device,
-                    streamUrl = rawUrl,
-                    title = pending.musicTrack?.title?.ifBlank { pending.title } ?: pending.title,
-                    artist = pending.artist,
-                    album = pending.album,
-                    artUrl = pending.artUrl,
-                    entryKey = pending.entryKey,
-                    entryId = if (pending.isAudio) MusicCastEncoding.musicCastId(pending.id, pending.entryKey) else pending.id,
-                    mediaKind = if (pending.isAudio) "music" else "video",
-                    startPositionMs = pending.startPositionMs,
-                ).onSuccess { st ->
-                    lanTvSession.value = st
-                    lanTvReach.value = LanTvReach(device.id)
-                    ensureLanTvPolling()
-                    pendingCast.value = null
-                    showTvsDialog.value = false
-                    if (pending.isAudio) {
-                        music.pause()
-                    } else if (activeVideo.value != null || screen.value is Screen.Play) {
-                        closeVideo()
-                    }
-                    notice.value = "Playing on ${device.name}"
-                }.onFailure { err ->
-                    chromecastError.value = err.message ?: "Could not cast to ${device.name}."
-                }
+                val problem = startOnLanTv(device, pending) ?: return@launch
+                chromecastError.value = problem
+                // With the sheet closed, its error line shows nowhere.
+                if (!showTvsDialog.value) error.value = problem
             } finally {
                 chromecastBusy.value = false
                 chromecastStatusText.value = null
             }
+        }
+    }
+
+    /**
+     * Sends [pending] to [device] and waits until it really plays there; only then does the player on this phone
+     * close. Returns what went wrong, in words for the user, or null.
+     */
+    private suspend fun startOnLanTv(device: LanTvCastDevice, pending: PendingCast): String? {
+        // Read now, not from the last poll: the TV app may have been updated or replaced since.
+        val before = LanTvCastClient.fetchState(device).getOrElse { return "Can’t reach ${device.name}." }
+        val entry = entries.value.firstOrNull { it.key == pending.entryKey } ?: pending.entry
+        val title = lanTvTitle(pending, entry)
+        LanTvLoad.problem(before, title, LanTvLoad.isPrivate(entry))?.let { return it }
+        val (queue, queueIndex) = lanTvQueue(pending, title)
+        if (title.watchLink.isNotEmpty() && entry != null && (entry.local || entry.cachedBytes > 0L)) {
+            // This phone holds the title: with its file open here, the TV can fetch it from this phone.
+            scope.launch {
+                runCatching { worker.warm(entry.key) }
+                    .onFailure { android.util.Log.w("PearTube", "Cast could not open the title here: ${it.message}") }
+            }
+        }
+        val loadId = java.util.UUID.randomUUID().toString()
+        val watch = LanTvStartWatch(loadId)
+        var sent = false
+        try {
+            LanTvCastClient.load(device, title, loadId, queue, queueIndex)
+                .getOrElse { return "${device.name} did not accept this title." }
+            sent = true
+            val (outcome, st) = withTimeoutOrNull(LanTvLoad.START_TIMEOUT_MS) { awaitLanTvStart(device, watch) }
+                ?: return "${device.name} did not start playing in time." + LanTvLoad.pairHint(device, title)
+            sent = false
+            if (outcome is LanTvStart.Failed) {
+                val reason = outcome.reason.takeIf { it.isNotBlank() }?.let { " ${it.trimEnd('.')}." }.orEmpty()
+                return "${device.name} can’t play this.$reason" + LanTvLoad.pairHint(device, title)
+            }
+            onLanTvPlaying(LanTvOrigin(device.id, loadId, pending), st)
+            return null
+        } finally {
+            // Given up or cancelled with the load still open there: it must not start later, with nobody waiting for it.
+            if (sent) scope.launch { LanTvCastClient.command(device, "stop") }
+        }
+    }
+
+    private suspend fun awaitLanTvStart(device: LanTvCastDevice, watch: LanTvStartWatch): Pair<LanTvStart, LanTvCastSession> {
+        while (true) {
+            delay(700L)
+            val st = LanTvCastClient.fetchState(device).getOrNull() ?: continue
+            val now = watch.read(st)
+            if (now != LanTvStart.Waiting) return now to st
+        }
+    }
+
+    private fun onLanTvPlaying(origin: LanTvOrigin, st: LanTvCastSession) {
+        val pending = origin.pending
+        val device = st.device
+        // This phone may have played on while the TV opened the title; the TV takes over from where it is now.
+        val herePositionMs = if (pending.isAudio) {
+            music.state.value.takeIf { it.playing && it.currentTrack?.key == pending.entryKey }?.positionMs
+        } else {
+            videoPositionMs.value.takeIf { activeVideo.value?.entry?.key == pending.entryKey }
+        }
+        lanTvSession.value = st
+        lanTvReach.value = LanTvReach(device.id)
+        lanTvOrigin.value = origin
+        ensureLanTvPolling()
+        pendingCast.value = null
+        showTvsDialog.value = false
+        if (pending.isAudio) {
+            music.pause()
+        } else if (activeVideo.value != null || screen.value is Screen.Play) {
+            closeVideo()
+        }
+        if (herePositionMs != null && herePositionMs - st.positionMs > 3_000L) {
+            controlLanTv("seek", positionMs = herePositionMs)
+        }
+        notice.value = "Playing on ${device.name}"
+    }
+
+    private suspend fun lanTvTitle(pending: PendingCast, entry: Entry?): LanTvTitle {
+        val apiBase = status.value?.apiUrl?.trim()?.trimEnd('/').orEmpty()
+        val track = pending.musicTrack
+        val url = if (pending.isAudio && track != null && track.isExternalStream) {
+            music.resolveCastStreamUrl(track)
+        } else {
+            val s = pending.streamUrl.trim()
+            if (s.startsWith("/") && apiBase.isNotBlank()) "$apiBase$s" else s
+        }
+        val link = LanTvLoad.watchLink(entry)
+        return LanTvTitle(
+            title = track?.title?.ifBlank { pending.title } ?: pending.title,
+            // A library title goes as its link, also when this app has a local address for it.
+            streamUrl = url.takeIf { link.isEmpty() && !LanTvLoad.isPhoneInternal(it) }.orEmpty(),
+            watchLink = link,
+            artist = pending.artist,
+            album = pending.album,
+            artUrl = pending.artUrl,
+            entryKey = pending.entryKey,
+            entryId = if (pending.isAudio) MusicCastEncoding.musicCastId(pending.id, pending.entryKey) else pending.id,
+            mediaKind = if (pending.isAudio) "music" else "video",
+            startPositionMs = pending.startPositionMs,
+        )
+    }
+
+    /**
+     * The library tracks of this phone's queue around the track that [title] is, and its place among them. Tracks
+     * from the internet stay out: this phone finds their address at play time, and it is not there to do so.
+     */
+    private fun lanTvQueue(pending: PendingCast, title: LanTvTitle): Pair<List<LanTvTitle>, Int> {
+        val st = music.state.value
+        if (!pending.isAudio || title.watchLink.isEmpty() || st.currentTrack?.key != pending.entryKey) return emptyList<LanTvTitle>() to 0
+        val live = entries.value.associateBy { it.key }
+        val before = mutableListOf<LanTvTitle>()
+        val after = mutableListOf<LanTvTitle>()
+        st.order.forEachIndexed { place, i ->
+            val track = st.queue.getOrNull(i) ?: return@forEachIndexed
+            if (place == st.index || track.isExternalStream) return@forEachIndexed
+            val entry = live[track.key] ?: track.entry
+            val link = LanTvLoad.watchLink(entry)
+            if (link.isEmpty() || LanTvLoad.isPrivate(entry)) return@forEachIndexed
+            (if (place < st.index) before else after) += LanTvTitle(
+                title = track.title,
+                watchLink = link,
+                artist = track.artist,
+                album = track.album,
+                artUrl = track.artUrl,
+                entryKey = track.key,
+                entryId = MusicCastEncoding.musicCastId(entry.id, track.key),
+                mediaKind = "music",
+            )
+        }
+        return (before + title + after) to before.size
+    }
+
+    /** Stops the cast that this phone started on the connected TV and plays on here from the TV's position. */
+    fun returnLanTvToPhone() {
+        val origin = lanTvOrigin.value ?: return
+        val session = lanTvSession.value ?: return
+        controlLanTv("stop")
+        disconnectLanTv()
+        showTvsDialog.value = false
+        if (origin.pending.isAudio) {
+            if (music.state.value.currentTrack?.key == origin.pending.entryKey ||
+                music.state.value.currentTrack?.key == session.entryKey
+            ) {
+                music.play()
+            } else {
+                origin.pending.musicTrack?.let { music.playTrackList(listOf(it), 0, it.album.ifBlank { it.title }) }
+                music.seekTo(session.positionMs)
+            }
+            return
+        }
+        val entry = entries.value.firstOrNull { it.key == origin.pending.entryKey } ?: origin.pending.entry ?: return
+        openVideo(entry, startPositionMs = session.positionMs.takeIf { it > 0L })
+    }
+
+    /** Before a stop: this phone's place in the title, or in the music queue, moves to where the TV is. */
+    private fun keepLanTvPosition(session: LanTvCastSession) {
+        val origin = lanTvOrigin.value?.takeIf { it.playsIn(session) } ?: return
+        lanTvOrigin.value = null
+        if (session.positionMs <= 0L) return
+        if (origin.pending.isAudio) {
+            val key = session.entryKey.ifEmpty { origin.pending.entryKey }
+            val st = music.state.value
+            if (st.playing) return
+            if (st.currentTrack?.key == key) {
+                music.seekTo(session.positionMs)
+            } else {
+                music.placeAt(st.order.indexOfFirst { st.queue.getOrNull(it)?.key == key }, session.positionMs)
+            }
+        } else {
+            val entry = entries.value.firstOrNull { it.key == origin.pending.entryKey } ?: return
+            recordWatchProgress(entry, session.positionMs, session.durationMs, forceSync = true)
         }
     }
 
@@ -4945,6 +5095,7 @@ class AppModel(private val app: Application) {
         muted: Boolean? = null,
     ) {
         val active = lanTvSession.value ?: return
+        if (action == "stop") keepLanTvPosition(active)
         scope.launch {
             LanTvCastClient.command(
                 device = active.device,
@@ -5696,6 +5847,7 @@ class AppModel(private val app: Application) {
 
     fun playPendingOnThisPhone() {
         val pending = pendingCast.value ?: return
+        lanTvStartJob?.cancel()
         pendingCast.value = null
         showTvsDialog.value = false
         if (pending.musicTrack != null) {
@@ -6116,6 +6268,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = vaultStatus.value.copy(locked = true)
+            lockMusic()
         } else {
             pendingVaultLock = false
         }
@@ -6238,6 +6391,7 @@ class AppModel(private val app: Application) {
         pendingVaultLock = true
         val lockEpoch = vaultEpoch.incrementAndGet()
         vaultStatus.value = curVault.copy(locked = true)
+        lockMusic()
         if (!workerSuspended) {
             scope.launch {
                 val lockedStatus = runCatching {
@@ -6271,6 +6425,7 @@ class AppModel(private val app: Application) {
             pendingVaultLock = true
             val lockEpoch = vaultEpoch.incrementAndGet()
             vaultStatus.value = latestVault.copy(locked = true)
+            lockMusic()
             if (!workerSuspended) {
                 val lockedStatus = runCatching {
                     withTimeoutOrNull(8_000L) { worker.vaultLock() }
@@ -6292,6 +6447,7 @@ class AppModel(private val app: Application) {
         if (backgroundedAtMs == 0L) {
             backgroundedAtMs = now
         }
+        music.persistNow(notifyRemote = false)
         if (settings.value.hasSources) {
             backgroundSyncUntil = now + backgroundSyncWindowMs
             scope.launch {
@@ -6889,7 +7045,7 @@ class AppModel(private val app: Application) {
     fun removeChannelEntry(key: String) {
         scope.launch {
             runCatching { worker.removeEntry(key) }
-                .onSuccess { notice.value = "Removed from channel"; refresh() }
+                .onSuccess { music.onEntryRemoved(key); notice.value = "Removed from channel"; refresh() }
                 .onFailure { error.value = it.message }
         }
     }
@@ -6930,11 +7086,11 @@ class AppModel(private val app: Application) {
                 runCatching { worker.revokeWriter(writerKey) }
                     .onSuccess {
                         runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
-                        notice.value = "Device revoked"
+                        notice.value = "Removed. If someone else has this device, they may still get back in."
                         refresh()
                     }
                     .onFailure {
-                        val msg = it.message ?: "Could not revoke device"
+                        val msg = it.message ?: "Could not remove device"
                         linkedDeviceError.value = msg
                         error.value = msg
                     }
@@ -7439,11 +7595,19 @@ class AppModel(private val app: Application) {
                     }
                 }
             },
-            onError = { msg ->
-                manualVaultLocked = true
-                promptedForCurrentLock = true
-                vaultBusy.value = false
-                vaultError.value = msg
+            onFailure = { failure ->
+                val next = VaultLockUi(
+                    busy = vaultBusy.value,
+                    error = vaultError.value,
+                    manualLock = manualVaultLocked,
+                    promptedForCurrentLock = promptedForCurrentLock,
+                    autoUnlockRequested = autoUnlockRequested.value,
+                ).afterPromptFailure(failure)
+                manualVaultLocked = next.manualLock
+                promptedForCurrentLock = next.promptedForCurrentLock
+                vaultBusy.value = next.busy
+                vaultError.value = next.error
+                autoUnlockRequested.value = next.autoUnlockRequested
             },
         )
     }
@@ -7462,10 +7626,15 @@ class AppModel(private val app: Application) {
         pendingVaultLock = false
         scope.launch {
             try {
-                // Flush sealed personal state and watched marks before the vault locks.
-                flushVaultPersonalState()
-                flushVaultFurthest()
-                updateVaultStatus(worker.vaultLock())
+                // A late lock still lands through the engine's vault event; this bound only frees the UI.
+                val locked = withTimeoutOrNull(15_000L) {
+                    // Flush sealed personal state and watched marks before the vault locks.
+                    flushVaultPersonalState()
+                    flushVaultFurthest()
+                    music.onVaultLock()
+                    worker.vaultLock()
+                } ?: throw IllegalStateException("Locking the vault timed out. Try again.")
+                updateVaultStatus(locked)
                 notice.value = "Vault locked"
                 refresh()
             } catch (e: Exception) {
@@ -7494,8 +7663,11 @@ class AppModel(private val app: Application) {
         vaultStatus.value = next
         if (next.configured) {
             markOnboardingCompleted()
+            // A new vault seals the saved queue at once.
+            if (!prev.configured) music.persistNow(notifyRemote = false)
         }
         if (next.configured && next.locked) {
+            lockMusic()
             clearSensitiveInMemoryState()
             if (inForeground && vaultKeychain.hasStoredKey() && !manualVaultLocked && !promptedForCurrentLock && !vaultBusy.value) {
                 promptedForCurrentLock = true
@@ -7523,6 +7695,12 @@ class AppModel(private val app: Application) {
                 accountSyncTriggers.trySend(Unit)
             }
         }
+    }
+
+    /** Stops a private song before the engine cuts its bytes, and takes its title out of the media controls. */
+    private fun lockMusic() {
+        music.onVaultLock()
+        syncMediaService()
     }
 
     private fun clearSensitiveInMemoryState() {
@@ -11561,36 +11739,30 @@ class AppModel(private val app: Application) {
         catalogSearchJob?.cancel()
         val seq = ++catalogSearchSeq
         if (q.length < 2 || isSearchLink(q) || q.startsWith("@")) {
+            catalogSearchRequests.clear()
             catalogSearch.value = CatalogSearchState()
             return
         }
         val previous = catalogSearch.value
         catalogSearch.value = if (previous.query == q) {
-            previous.copy(busy = true, error = null)
+            previous.copy(busy = true, error = null, note = null)
         } else {
             CatalogSearchState(query = q, busy = true)
         }
         catalogSearchJob = scope.launch {
             try {
-                coroutineScope {
-                    val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                    val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
-                    val moviesRes = moviesDef.await()
-                    val seriesRes = seriesDef.await()
-                    if (seq != catalogSearchSeq) return@coroutineScope
-                    val movies = moviesRes.getOrNull()?.items.orEmpty()
-                    val series = seriesRes.getOrNull()?.items.orEmpty()
-                    val err = if (movies.isEmpty() && series.isEmpty()) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
-                    } else {
-                        null
-                    }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                    if (seq != catalogSearchSeq) return@searchCatalogProgressively
+                    // A refresh keeps the titles of the half that has not answered yet.
+                    val shown = catalogSearch.value
                     catalogSearch.value = CatalogSearchState(
                         query = q,
-                        busy = false,
-                        movies = movies,
-                        series = series,
-                        error = err,
+                        busy = outcome.searching,
+                        movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                        series = if (outcome.seriesPending) shown.series else outcome.series,
+                        error = outcome.error.takeUnless { outcome.searching },
+                        note = outcome.note,
                     )
                 }
             } catch (e: Exception) {
@@ -11599,6 +11771,7 @@ class AppModel(private val app: Application) {
                     catalogSearch.value = catalogSearch.value.copy(
                         busy = false,
                         error = e.message,
+                        note = null,
                     )
                 }
             }

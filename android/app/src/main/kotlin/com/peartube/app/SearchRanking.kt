@@ -26,6 +26,20 @@ object SearchRanking {
     private val POSSESSIVE = Regex("['\u2019]s\\b")
     private val LEADING_ARTICLE = Regex("^(?:the|a|an)\\s+")
 
+    /**
+     * Words so common that a title holding them says nothing about the query. They never count as a match by
+     * themselves when the query also has a meaningful word: "the waltons" must not find "Dark of the Moon".
+     */
+    private val STOP_WORDS = setOf("the", "a", "an", "of", "and", "in", "to")
+
+    /** Lowest text relevance at which a title counts as a search match. */
+    const val MATCH_THRESHOLD = 28.0
+
+    /** What the Movies & TV results say while the catalog searches, after it failed or when it is off. */
+    const val CATALOG_SEARCHING = "Searching movies & TV…"
+    const val CATALOG_METADATA_OFF = "Movies and shows search is off while 2-Hop Private routing or P2P-only metadata is on."
+    private const val CLEARNET_METADATA_DISABLED = "Clearnet metadata disabled"
+
     /** Lightweight domain + nickname synonyms so casual queries match real titles/creators cleanly. */
     private val SYNONYMS: Map<String, List<String>> = mapOf(
         "scifi" to listOf("sci", "fi", "science", "fiction"),
@@ -263,13 +277,20 @@ object SearchRanking {
         var primarySum = 0.0
         var combinedSum = 0.0
         var matchedTokens = 0
+        var meaningfulTokens = 0
+        var meaningfulMatched = 0
         for (qt in qTokens) {
             val qp = phoneticKey(qt)
             val pScore = tokenScore(qt, qp, pTokens, pPhons)
             val cScore = if (sTokens.isEmpty()) pScore else max(pScore, tokenScore(qt, qp, allTokens, allPhons) * 0.90)
             primarySum += pScore
             combinedSum += cScore
-            if (cScore >= 0.65) matchedTokens++
+            val meaningful = qt !in STOP_WORDS
+            if (meaningful) meaningfulTokens++
+            if (cScore >= 0.65) {
+                matchedTokens++
+                if (meaningful) meaningfulMatched++
+            }
         }
 
         val primaryAvg = primarySum / qTokens.size
@@ -278,6 +299,14 @@ object SearchRanking {
 
         // Whole-string trigram similarity catches merged/split typos ("nickfuentas" vs "nick fuentes")
         val triSim = max(trigramSimilarity(qNorm, pNorm), trigramSimilarity(qCompact, pCompact))
+
+        // Stop words alone never match a query that has a meaningful word; merged or split typos of the
+        // meaningful words ("waltns", "lordoftherings") still pass through the trigram check on those words.
+        if (base == 0.0 && meaningfulTokens > 0 && meaningfulMatched == 0 &&
+            meaningfulTrigramSimilarity(qTokens, pTokens) < 0.52
+        ) {
+            return 0.0
+        }
 
         // Require meaningful match so unrelated items stay at 0
         val minCoverage = if (qTokens.size == 1) 1.0 else if (qTokens.size == 2) 0.5 else 0.6
@@ -303,9 +332,64 @@ object SearchRanking {
         return if (combined < 22.0) 0.0 else combined.coerceIn(0.0, 130.0)
     }
 
+    private fun meaningfulTrigramSimilarity(qTokens: List<String>, pTokens: List<String>): Double {
+        val q = qTokens.filterNot { it in STOP_WORDS }.joinToString("")
+        val p = pTokens.filterNot { it in STOP_WORDS }.joinToString("")
+        return trigramSimilarity(q, p)
+    }
+
     /** True if [primary] + [secondary] matches [query] with typo/phonetic tolerance. */
     fun matches(query: String, primary: String, secondary: String = ""): Boolean =
-        textRelevance(query, primary, secondary) >= 28.0
+        textRelevance(query, primary, secondary) >= MATCH_THRESHOLD
+
+    /**
+     * One Movies & TV result list for [query]: the library films and shows that match it and the catalog titles
+     * in [rankedCatalog] order, sorted by text relevance. A library copy goes first on equal relevance, and a
+     * catalog title the library already holds (same IMDb id) is left out. Catalog popularity orders only
+     * catalog titles of equal relevance; catalog titles with no text match stay last, in catalog order.
+     */
+    fun watchSearchHits(
+        query: String,
+        libraryTitles: List<LibraryTile>,
+        rankedCatalog: List<CatalogBrowseItem>,
+    ): List<WatchSearchHit> {
+        val hits = ArrayList<WatchSearchHit>(libraryTitles.size + rankedCatalog.size)
+        val libraryImdb = HashSet<String>()
+        for (tile in libraryTitles) {
+            val rel = textRelevance(query, tile.title, tile.year.orEmpty())
+            if (rel < MATCH_THRESHOLD) continue
+            hits += WatchSearchHit.Library(tile, rel)
+            tile.imdb?.takeIf { it.isNotBlank() }?.let { libraryImdb += it.lowercase(Locale.ROOT) }
+        }
+        for (item in rankedCatalog) {
+            if (item.imdbId.isNotBlank() && item.imdbId.lowercase(Locale.ROOT) in libraryImdb) continue
+            hits += WatchSearchHit.Catalog(item, textRelevance(query, item.title, item.year?.toString().orEmpty()))
+        }
+        // Stable: library hits precede catalog hits of equal relevance, and catalog hits keep their order.
+        hits.sortByDescending { it.relevance }
+        return hits
+    }
+
+    /**
+     * The catalog's state line under Movies & TV search results, or null when there is nothing to say. It shows
+     * beside library matches too: a library hit must not hide that the catalog is still searching, failed or is off.
+     * [error] and [note] belong to the current query only; [hasCatalogTitles] counts catalog titles for it.
+     */
+    fun catalogSearchStatus(
+        query: String,
+        busy: Boolean,
+        error: String?,
+        note: String?,
+        hasCatalogTitles: Boolean,
+        hasAnyTitles: Boolean,
+    ): CatalogSearchStatus? = when {
+        busy && !hasCatalogTitles -> CatalogSearchStatus(CATALOG_SEARCHING, loading = true)
+        !error.isNullOrBlank() -> CatalogSearchStatus(error, failed = true)
+        note == CLEARNET_METADATA_DISABLED -> CatalogSearchStatus(CATALOG_METADATA_OFF)
+        !note.isNullOrBlank() -> CatalogSearchStatus(note)
+        !busy && !hasAnyTitles -> CatalogSearchStatus("No movies or shows match \"$query\".")
+        else -> null
+    }
 
     /** Parses compact counts like "21.5M subscribers", "450K", "1.2B" into approximate count. */
     fun parseCompactCount(raw: String): Long {
@@ -802,6 +886,22 @@ object SearchRanking {
         return bestTitle
     }
 }
+
+/** One Movies & TV search result: a library copy or a catalog title, with its text relevance to the query. */
+sealed class WatchSearchHit {
+    abstract val title: String
+    abstract val relevance: Double
+
+    data class Library(val tile: LibraryTile, override val relevance: Double) : WatchSearchHit() {
+        override val title: String get() = tile.title
+    }
+
+    data class Catalog(val item: CatalogBrowseItem, override val relevance: Double) : WatchSearchHit() {
+        override val title: String get() = item.title
+    }
+}
+
+data class CatalogSearchStatus(val text: String, val loading: Boolean = false, val failed: Boolean = false)
 
 enum class QueryIntent {
     General,

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { rankKit } from './search-rank.js'
 
 const ASSET_VER = (() => {
   try {
@@ -6,7 +7,14 @@ const ASSET_VER = (() => {
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of ['../web/assets/peartube_web.wasm', '../web/assets/peartube_web_lite.wasm']) {
+    for (const rel of [
+    '../web/assets/peartube_web.wasm',
+    '../web/assets/peartube_web_lite.wasm',
+    '../web/assets/peartube_web_h264.wasm',
+    '../web/assets/peartube_web_h265.wasm',
+    '../web/assets/peartube_web_vp9.wasm',
+    '../web/assets/peartube_web_av1.wasm'
+  ]) {
       try {
         const b = readFileSync(new URL(rel, import.meta.url))
         h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
@@ -5058,6 +5066,9 @@ function renderAdd () {
 // (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
 // address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
+// library-rank:begin  src/search-rank.js, so the library ranks as global search does
+const { rankedFirst, catalogRanked } = (${rankKit})()
+// library-rank:end
 const LINK_WORDS = /^(https?|peartube|magnet):[^ ]+$/i
 const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
@@ -5087,11 +5098,12 @@ function findIn (words) {
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
-function findGroup (title, n, body) {
+function findGroup (title, { shown, total }, body) {
+  const more = total > shown.length
   return h('section', { class: 'find-group' },
-    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, n > FIND_SHOWN ? FIND_SHOWN + ' of ' + n : String(n))),
+    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, more ? shown.length + ' of ' + total : String(total))),
     body,
-    n > FIND_SHOWN ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
+    more ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
 }
 function findTrack ({ t, e }) {
   return h('button', { class: 'find-track', 'data-find-track': e.key, onclick: () => openDetail(t.key) },
@@ -5111,14 +5123,16 @@ function renderFind (force) {
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  const albums = tiles.filter(t => t.kind === 'album' && has(t.title))
-  const tracks = tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e })))
-  const films = tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title))
-  const clips = tiles.filter(t => t.kind === 'video' && has(t.title))
+  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
+  const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
+  const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
+  const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
+  const films = top(tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title)), t => t.title)
+  const clips = top(tiles.filter(t => t.kind === 'video' && has(t.title)), t => t.title)
   const link = LINK_WORDS.test(words)
-  const shown = [...albums.slice(0, FIND_SHOWN), ...films.slice(0, FIND_SHOWN), ...clips.slice(0, FIND_SHOWN)]
-  const signature = [words, S.offline, S.loaded, needsToken, albums.length, tracks.length, films.length, clips.length,
-    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.slice(0, FIND_SHOWN).map(r => r.e.key)].join('|')
+  const shown = [...albums.shown, ...films.shown, ...clips.shown]
+  const signature = [words, S.offline, S.loaded, needsToken, albums.total, tracks.total, films.total, clips.total,
+    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.shown.map(r => r.e.key)].join('|')
   if (!force && signature === findSignature) return
   findSignature = signature
   const parts = [h('h2', null, 'In your library')]
@@ -5128,11 +5142,11 @@ function renderFind (force) {
       $('addInput').focus()
     }) }, 'Add to library')))
   }
-  if (albums.length) parts.push(findGroup('Albums', albums.length, h('div', { class: 'album-grid' }, albums.slice(0, FIND_SHOWN).map(albumCard))))
-  if (tracks.length) parts.push(findGroup('Tracks', tracks.length, h('div', { class: 'find-tracks' }, tracks.slice(0, FIND_SHOWN).map(findTrack))))
-  if (films.length) parts.push(findGroup('Movies and series', films.length, h('div', { class: 'grid' }, films.slice(0, FIND_SHOWN).map(videoTile))))
-  if (clips.length) parts.push(findGroup('Clips', clips.length, h('div', { class: 'grid wide-grid' }, clips.slice(0, FIND_SHOWN).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
-  if (!link && !albums.length && !tracks.length && !films.length && !clips.length) {
+  if (albums.total) parts.push(findGroup('Albums', albums, h('div', { class: 'album-grid' }, albums.shown.map(albumCard))))
+  if (tracks.total) parts.push(findGroup('Tracks', tracks, h('div', { class: 'find-tracks' }, tracks.shown.map(findTrack))))
+  if (films.total) parts.push(findGroup('Movies and series', films, h('div', { class: 'grid' }, films.shown.map(videoTile))))
+  if (clips.total) parts.push(findGroup('Clips', clips, h('div', { class: 'grid wide-grid' }, clips.shown.map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
+  if (!link && !albums.total && !tracks.total && !films.total && !clips.total) {
     parts.push(h('div', { class: 'empty' }, S.offline ? 'Cannot reach the relay.' : !S.loaded && !needsToken ? 'Loading the library…' : 'Nothing in your library matches “' + words + '”.'))
   }
   box.replaceChildren(...parts)
@@ -10039,7 +10053,7 @@ function renderSharing () {
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
-      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
+      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
       stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
       stat(String(hr.bulkPeers || 0), 'relays copying from you')))
     if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
@@ -10051,7 +10065,9 @@ function renderSharing () {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
     lines.push(h('div', { class: 'listedit', style: 'margin-top:10px' }, relays.map(r => h('div', { class: 'entry' }, h('span', null, r.label, ' ',
-      h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, later && !running.has(r.label) ? 'Not applied yet' : running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
+      later && !running.has(r.label) ? h('span', { class: 'tag' }, 'Not applied yet')
+        : running.get(r.label)?.refused ? h('span', { class: 'tag warn' }, 'Key refused')
+          : h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
       h('button', { class: 'btn quiet', 'data-fk': 'hive-' + r.ref, onclick: e => act(e.currentTarget, () => saveSettings({ hiverelays: relays.filter(x => x !== r).map(x => x.ref) })) }, 'Remove')))))
   }
   redrawKeepingFocus($('hiveStatus'), lines)
@@ -10917,43 +10933,58 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       } }, 'Play')))
 }
 
+// Release search that shows each source's results as it answers: onUpdate(r) for every merged
+// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
+async function streamExternalSearch (body, onUpdate, isCurrent) {
+  let r = await api('/v1/external/search', { body: { ...body, partial: true } })
+  for (;;) {
+    if (!isCurrent()) return null
+    onUpdate(r)
+    if (!r || !r.searchId || r.complete !== false) return r
+    r = await api('/v1/external/search', { body: { ...body, partial: true, searchId: r.searchId, version: r.version } })
+  }
+}
+
+let extSourcesSeq = 0
 async function openExternalSources (item, trigger) {
   const dlg = $('extSourcesDlg')
   if (!dlg) return
+  const seq = ++extSourcesSeq
   $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
   say('extSourcesMsg', 'Searching PearTube and configured indexers…')
   $('extSourcesList').replaceChildren()
   openOverlay(dlg, trigger)
+  const body = {
+    id: item.id,
+    imdbId: item.imdbId,
+    type: item.type || 'movie',
+    title: item.title,
+    year: item.year || null,
+    season: item.season ?? null,
+    episode: item.episode ?? null
+  }
   try {
-    const r = await api('/v1/external/search', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
+    await streamExternalSearch(body, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
       }
-    })
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    if (!rows.length) {
-      let emptyMsg = 'No sources found. Configure indexers in Settings.'
-      if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-      else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
-      say('extSourcesMsg', emptyMsg)
-      return
-    }
-    say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.')
-    $('extSourcesList').replaceChildren(...rows)
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        let emptyMsg = 'No sources found. Configure indexers in Settings.'
+        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
+        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+        say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
+        return
+      }
+      say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.' + more)
+      $('extSourcesList').replaceChildren(...rows)
+    }, () => seq === extSourcesSeq && dlg.open)
   } catch (err) {
-    say('extSourcesMsg', err.message, true)
+    if (seq === extSourcesSeq) say('extSourcesMsg', err.message, true)
   }
 }
 
@@ -11371,22 +11402,24 @@ async function searchUnifiedStreams (words) {
   say('extUnifiedMsg', 'Searching streams and magnets…')
   list.replaceChildren()
   try {
-    const r = await api('/v1/external/search', { body: parsed })
-    if (seq !== unifiedSearchSeq) return
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-    }
-    if (!rows.length) {
-      wrap.hidden = true
-      list.replaceChildren()
-      return
-    }
-    say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.')
-    list.replaceChildren(...rows.slice(0, 24))
+    await streamExternalSearch(parsed, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
+      }
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        if (more) return say('extUnifiedMsg', 'Searching…' + more)
+        wrap.hidden = true
+        list.replaceChildren()
+        return
+      }
+      say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
+      list.replaceChildren(...rows.slice(0, 24))
+    }, () => seq === unifiedSearchSeq)
   } catch (err) {
     if (seq !== unifiedSearchSeq) return
     say('extUnifiedMsg', err.message, true)
@@ -11416,7 +11449,7 @@ async function searchExternalCatalog (words) {
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
-    const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
+    const items = catalogRanked(m.items || [], s.items || [], words, 12)
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
       items.unshift(detail)
     }
@@ -12443,6 +12476,10 @@ function showStatus (text, isErr = false, persistent = false) {
       }
     }, 4500)
   }
+}
+// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
+function isResumeClearedStatus (text) {
+  return text === 'Buffering…' || text === 'Loading full codec pack…'
 }
 function hideStatus () {
   clearTimeout(pStatusTimer)
@@ -13502,6 +13539,7 @@ function pointerSeekTime (el, ev) {
 }
 
 const MAX_SUB_CUES = 16
+const MSE_RECOVER_MAX = 3
 const MAX_SUB_CANVAS_W = 1920
 const MAX_SUB_CANVAS_H = 1080
 
@@ -14051,6 +14089,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     mseQuotaBackpressure: false,
     mseLazyClear: true,
     mseReusedSb: false,
+    mseKeyframes: [],
+    mseRecoverTries: 0,
+    mseRecoverAt: 0,
     mseInitSentStream: -1,
     staleMseRange: null,
     pendingClearAll: false,
@@ -14702,6 +14743,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!vReady || !aReady) return
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.primed = true
+    p.trackRevert = null
     p.primedAt = performance.now()
     hideStatus()
     p.freeBasePerf = p.primedAt
@@ -15226,7 +15268,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           }
         }
       } catch {
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
     }
     if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
@@ -15429,7 +15471,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
             return
           }
         }
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
       return
     }
@@ -15613,7 +15655,69 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  video.onerror = () => { if (player === p && p.useMse) fallbackSw(currentMediaTime()) }
+  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
+  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
+  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
+  function recoverMse (atSecs) {
+    if (player !== p || !p.useMse) return
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
+      fallbackSw(atSecs)
+      return
+    }
+    if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
+    if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
+      p.useMse = false
+      p.paused = true
+      p.playbackFailed = true
+      $('pPlayBtn').textContent = 'Play'
+      $('pMiniPlay').textContent = 'Play'
+      teardownMse()
+      syncWorkerClock(atSecs, false)
+      rampAndSuspendAudio(p)
+      showStatus('Playback error: this video keeps failing to decode in this browser', true)
+      $('pBadge').textContent = 'Can’t play this file'
+      return
+    }
+    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
+    const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
+    p.mseRecoverTries++
+    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
+    const target = kf ?? from
+    p.mseRecoverAt = target
+    teardownMse()
+    seekTo(target, { forceFull: true, snapKeyframe: true })
+  }
+  p.recoverMse = recoverMse
+
+  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
+  function noteMseKeyframe (pts) {
+    const kfs = p.mseKeyframes
+    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    if (Math.abs(pts - last) < 0.001) return
+    if (pts > last) kfs.push(pts)
+    else {
+      const at = kfs.findIndex(k => k >= pts)
+      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
+    }
+    if (kfs.length > 512) kfs.shift()
+  }
+
+  function teardownMse () {
+    p.sb = null
+    p.audioSb = null
+    p.ms = null
+    p.preOpenedMs = false
+    p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+  }
+
+  video.onerror = () => { if (player === p && p.useMse) recoverMse(currentMediaTime()) }
 
   function updateBadge () {
     if (!p.manifest) return
@@ -15759,6 +15863,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         p.lastReadBlock = 1
         if (!p.workerPrefetch) pumpPrefetch(p)
       }
+      const fullPack = startNeedsFullPack(mf, p)
       const autoMatched = Boolean(
         m.autoStarted &&
         Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
@@ -15767,9 +15872,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         m.autoStarted.subStream === p.subStream &&
         Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
         Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
-      )
+      ) && !fullPack
       if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs })
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
       }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
@@ -15801,6 +15906,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
         stopDoviP5(p)
       }
       if (m.type === 'mseSeg') {
+        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
         if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
         if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
         if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
@@ -15955,8 +16061,26 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       p.subCues.push(cue)
       pruneExpiredSubCues(p, now)
     } else if (m.type === 'subNeedsFull') {
-      if (player === p) {
+      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
+      p.subStream = -1
+      $('pSubSel').value = '-1'
+      showStatus('These subtitles cannot play here')
+    } else if (m.type === 'trackNeedsFull') {
+      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
+      const back = p.trackRevert
+      p.trackRevert = null
+      if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
+        const audioChanged = back.audioStream !== p.audioStream
+        p.audioStream = back.audioStream
+        p.subStream = back.subStream
+        p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+        $('pAudioSel').value = String(p.audioStream)
+        $('pSubSel').value = String(p.subStream)
         seekTo(currentMediaTime(), { forceFull: true })
+        showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
+      } else {
+        showStatus('Playback error: this video needs a codec the player did not load', true)
+        $('pBadge').textContent = 'Can’t play this file'
       }
     } else if (m.type === 'subReady') {
       p.lastSubReadyAt = performance.now()
@@ -16040,7 +16164,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function drawSwFrame (f) {
     p.lastDrawWall = performance.now()
-    if ($('pStatus').textContent === 'Buffering…') hideStatus()
+    if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
     if (f.hwFrame) {
       const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
@@ -16405,14 +16529,20 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     }, { signal: p.domAbort.signal })
     vid.addEventListener('playing', () => {
       if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
-      if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
+      if (player === p && !p.rebuffering && isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     }, { signal: p.domAbort.signal })
   }
   return p
 }
 
+// The worker checked the MSE type against a codec list; the page's exact isTypeSupported can still reject it. A lite
+// engine left with no hardware path for the video loads the full pack on its first start, before any frame.
+function startNeedsFullPack (mf, p) {
+  return Boolean(mf.tier === 'lite' && p.videoStream >= 0 && !p.useMse && !p.allowWebCodecs)
+}
+
 function togglePlay () {
-  if (!player) return
+  if (!player || player.playbackFailed) return
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -16451,7 +16581,8 @@ function togglePlay () {
 }
 
 function seekTo (targetSecs, opts = {}) {
-  if (!player) return
+  // After the MSE recovery bound the player stays stopped with its error showing; reopen the video to retry.
+  if (!player || player.playbackFailed) return
   ensureAudioRunning(player)
   if (player.ended) {
     cancelVideoAutoAdvance()
@@ -16468,6 +16599,8 @@ function seekTo (targetSecs, opts = {}) {
     showStatus('Seeking…')
     return
   }
+  // A user seek starts a fresh MSE recovery budget; recovery and engine restarts seek with forceFull.
+  if (!opts.forceFull) player.mseRecoverTries = 0
   if (!opts.forceFull && !opts.skipInBuffer && player.tryInstantInBufferSeek?.(clamped)) return
   const curTime = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   const snapKeyframe = opts.snapKeyframe ?? (!opts.forceFull && (player.duration || 0) >= 600 && Math.abs(clamped - curTime) >= 10)
@@ -16654,6 +16787,7 @@ if ($('pQualSel')) {
 }
 $('pAudioSel').onchange = () => {
   if (!player) return
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: player.subStream }
   player.audioStream = Number($('pAudioSel').value)
   player.useMseAudio = Boolean(player.useMse && player.mseAudioSupported && player.audioStream >= 0)
   seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
@@ -16661,6 +16795,7 @@ $('pAudioSel').onchange = () => {
 $('pSubSel').onchange = () => {
   if (!player) return
   player.subBackfillPending = false
+  const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
   for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
   player.subCues.length = 0
@@ -16679,6 +16814,7 @@ $('pSubSel').onchange = () => {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
     return
   }
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: prevSub }
   seekTo(now, { forceFull: true })
 }
 $('pMuteBtn').onclick = () => {

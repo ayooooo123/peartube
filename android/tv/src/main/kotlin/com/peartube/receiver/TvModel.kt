@@ -2,10 +2,12 @@ package com.peartube.receiver
 
 import android.content.Context
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
 import com.peartube.app.AccountState
@@ -65,12 +67,17 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
+import com.peartube.app.CATALOG_SEARCH_LIMIT_MS
+import com.peartube.app.CATALOG_SEARCH_READ_TIMEOUT_MS
+import com.peartube.app.CatalogSearchRequests
+import com.peartube.app.searchCatalogProgressively
 import com.peartube.app.buildRelatedDiscoverQueueItems
 import com.peartube.app.fetchSegments
 import com.peartube.app.findIn
 import com.peartube.app.getCatalogTitle
 import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
+import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
@@ -78,9 +85,11 @@ import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
 import com.peartube.app.recordWatchedDiscoverUrl
 import com.peartube.app.refreshExternalStream
+import com.peartube.app.shouldRetryRefreshedStreamUrl
 import com.peartube.app.resolveExternalCandidate
 import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
+import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import com.peartube.shared.DiscoverAccountKeyLogic
@@ -95,6 +104,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -106,6 +116,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -202,6 +213,7 @@ data class TvPlaybackRecoveryState(
     val active: Boolean = false,
     val statusText: String = "",
     val exhausted: Boolean = false,
+    val exhaustedMessage: String = "",
 )
 
 data class ActiveExternalPlayback(
@@ -413,6 +425,10 @@ data class TvCatalogSearchState(
     val externalBusy: Boolean = false,
     val homeRelayConfigured: Boolean = false,
     val error: String? = null,
+    /** Why the movies and shows catalog found nothing for [query]; shown beside library matches too. */
+    val catalogError: String? = null,
+    /** The catalog's own note for [query], such as clearnet metadata being off. */
+    val note: String? = null,
 )
 
 data class TvTitleDetailState(
@@ -2195,6 +2211,7 @@ class TvModel(
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
         private const val CHAPTER_FURTHEST_MAX = 500
+        private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2585,6 +2602,13 @@ class TvModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private val _catalogSearch = MutableStateFlow(TvCatalogSearchState())
     val catalogSearch: StateFlow<TvCatalogSearchState> = _catalogSearch.asStateFlow()
 
@@ -2709,6 +2733,8 @@ class TvModel(
     @Volatile var remoteVideoController: TvRemoteVideoController? = null
     @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
     @Volatile private var remoteServer: TvRemoteServer? = null
+    @Volatile private var lanLoad: TvLanLoad? = null
+    private var lanOpenJob: Job? = null
 
     init {
         TvImageCache.init(appContext)
@@ -4382,6 +4408,7 @@ class TvModel(
         val q = rawQuery.trim()
         searchJob?.cancel()
         if (q.length < 2) {
+            catalogSearchRequests.clear()
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
@@ -4452,12 +4479,37 @@ class TvModel(
             _searchExternalVideos.value = emptyList()
             _searchExternalCreators.value = emptyList()
         }
-        _catalogSearch.value = _catalogSearch.value.copy(query = q, busy = true, externalBusy = includeExternal, error = null)
+        val sameQuery = prevQuery.equals(q, ignoreCase = true)
+        _catalogSearch.value = _catalogSearch.value.copy(
+            query = q,
+            busy = true,
+            // Another query's titles never stand in for this one's while it searches.
+            movies = if (sameQuery) _catalogSearch.value.movies else emptyList(),
+            series = if (sameQuery) _catalogSearch.value.series else emptyList(),
+            externalBusy = includeExternal,
+            error = null,
+            catalogError = null,
+            note = null,
+        )
         _globalSearch.value = GlobalSearch(query = q, busy = true)
         try {
             coroutineScope {
-                val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                launch {
+                    searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                        val shown = _catalogSearch.value
+                        _catalogSearch.value = shown.copy(
+                            query = q,
+                            busy = outcome.searching,
+                            movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                            series = if (outcome.seriesPending) shown.series else outcome.series,
+                            homeRelayConfigured = shown.homeRelayConfigured ||
+                                _externalConfig.value?.capabilities?.homeRelayConfigured == true,
+                            catalogError = outcome.error.takeUnless { outcome.searching },
+                            note = outcome.note,
+                        )
+                    }
+                }
                 val globalDef = async { runCatching { worker.searchGlobal(q) } }
                 val extDef = if (includeExternal) {
                     async { loopbackApi.searchExternalStreams(query = q) }
@@ -4471,26 +4523,6 @@ class TvModel(
                         )
                     }
                 } else null
-
-                val moviesRes = moviesDef.await()
-                val seriesRes = seriesDef.await()
-                val movies = moviesRes.getOrNull()?.items.orEmpty()
-                val series = seriesRes.getOrNull()?.items.orEmpty()
-                // Surface fast Cinemeta catalog results (~100 ms) immediately while slower
-                // external video/indexer/P2P fan-outs complete in parallel.
-                _catalogSearch.value = _catalogSearch.value.copy(
-                    query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
-                    externalBusy = includeExternal,
-                    homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-                    error = if (movies.isEmpty() && series.isEmpty() && !includeExternal) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
-                    } else {
-                        null
-                    },
-                )
 
                 val extVideosJob = launch {
                     val extVideosRes = extVideosDef?.await() ?: return@launch
@@ -4515,34 +4547,28 @@ class TvModel(
                 globalJob.join()
 
                 val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
-                val hasAnyHits = movies.isNotEmpty() ||
-                    series.isNotEmpty() ||
-                    extCandidates.isNotEmpty() ||
-                    _searchExternalVideos.value.isNotEmpty() ||
-                    _searchExternalCreators.value.isNotEmpty()
-                val firstErr = if (hasAnyHits) {
-                    extRes?.exceptionOrNull()?.message
-                } else {
-                    moviesRes.exceptionOrNull()?.message
-                        ?: seriesRes.exceptionOrNull()?.message
-                        ?: extRes?.exceptionOrNull()?.message
-                }
 
-                _catalogSearch.value = TvCatalogSearchState(
+                // The catalog's failure stays in catalogError, shown with the movie and show results; the banner
+                // carries the streams search failure only. The catalog half owns `busy` and may still be listening
+                // past its limit: the streams results do not wait for it.
+                _catalogSearch.value = _catalogSearch.value.copy(
                     query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
                     externalCandidates = extCandidates,
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured
                         ?: (_externalConfig.value?.capabilities?.homeRelayConfigured == true),
-                    error = firstErr,
+                    error = extRes?.exceptionOrNull()?.message,
                 )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            _catalogSearch.value = _catalogSearch.value.copy(busy = false, externalBusy = false, error = e.message)
+            val state = _catalogSearch.value
+            _catalogSearch.value = state.copy(
+                busy = false,
+                externalBusy = false,
+                error = e.message,
+                catalogError = if (state.movies.isEmpty() && state.series.isEmpty()) e.message else state.catalogError,
+            )
             _globalSearch.value = _globalSearch.value.copy(busy = false, error = e.message)
         }
     }
@@ -5485,13 +5511,14 @@ class TvModel(
         }
     }
 
-    fun launchCastPlayback(cmd: TvCommand) {
+    /** [fromLan]: a phone that is not paired sent it, so nothing of this TV's own library may fill in its details. */
+    fun launchCastPlayback(cmd: TvCommand, fromLan: Boolean = false) {
         val url = cmd.streamUrl ?: cmd.httpStreamUrl
         if (url.isNullOrBlank()) {
             _errorBanner.value = "Cast load arrived without a playable stream URL"
             return
         }
-        val matchedEntry = _entries.value.firstOrNull {
+        val matchedEntry = if (fromLan) null else _entries.value.firstOrNull {
             (cmd.entryKey.isNotBlank() && it.key == cmd.entryKey) ||
                 (cmd.entryId.isNotBlank() && it.id == cmd.entryId)
         }
@@ -5627,6 +5654,7 @@ class TvModel(
 
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
         val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
+        val isBadRequest = !manualRetry && isUpstreamBadRequestFailure(effectiveError)
         playbackRecoveryJob = scope.launch {
             try {
                 var exhausted = false
@@ -5650,23 +5678,48 @@ class TvModel(
                         is StreamRecoveryAction.RetryCurrent -> {
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = "Reconnecting stream (${action.attempt}/${action.maxAttempts})…",
+                                statusText = if (isBadRequest) {
+                                    "Refreshing stream link after HTTP 400…"
+                                } else {
+                                    "Reconnecting stream (${action.attempt}/${action.maxAttempts})…"
+                                },
                             )
                             if (!manualRetry && action.delayMs > 0L) {
                                 delay(action.delayMs)
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
                             var nextUrl = playback.streamUrl
+                            var refreshedUrl = ""
+                            var refreshedToken = ""
+                            var refreshSucceeded = false
                             if (ext != null && ext.token.isNotBlank()) {
                                 val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
-                                val refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedToken = refreshed?.token.orEmpty()
+                                refreshSucceeded = refreshed?.refreshed == true
                                 if (refreshedUrl.isNotBlank()) {
                                     nextUrl = refreshedUrl
                                 }
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
-                            val updatedExt = ext?.copy(retryAttempt = action.attempt)
+                            val updatedExt = ext?.let { current ->
+                                current.copy(
+                                    token = refreshedToken.ifBlank { current.token },
+                                    retryAttempt = action.attempt,
+                                )
+                            }
                             if (ext == null) localRetryAttempt = action.attempt
+                            if (
+                                isBadRequest && isExternal &&
+                                !shouldRetryRefreshedStreamUrl(playback.streamUrl, refreshedUrl, refreshSucceeded)
+                            ) {
+                                // Refreshing produced neither a new link nor an upstream refresh: never loop on the same rejected URL.
+                                currentExt = updatedExt
+                                if (updatedExt != null) {
+                                    _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = updatedExt)
+                                }
+                                continue
+                            }
                             _playbackRecovery.value = TvPlaybackRecoveryState()
                             val retriedPlayback = playback.copy(
                                 streamUrl = nextUrl,
@@ -5722,10 +5775,10 @@ class TvModel(
                             val nextCand = action.candidate
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = if (isBufferingStall) {
-                                    "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
-                                } else {
-                                    "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                statusText = when {
+                                    isBufferingStall -> "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    isBadRequest -> "Stream rejected (HTTP 400) — switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    else -> "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
                                 },
                             )
                             val updatedTried = ext.triedCandidateIds + nextCand.id
@@ -5741,10 +5794,10 @@ class TvModel(
                                 val providerLabel = DebridProviderType.labelFor(
                                     playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
                                 )
-                                _notice.value = if (isBufferingStall) {
-                                    "Switched to faster stream ($providerLabel)."
-                                } else {
-                                    "Switched to alternate stream ($providerLabel)."
+                                _notice.value = when {
+                                    isBufferingStall -> "Switched to faster stream ($providerLabel)."
+                                    isBadRequest -> "Stream rejected (HTTP 400); switched to alternate stream ($providerLabel)."
+                                    else -> "Switched to alternate stream ($providerLabel)."
                                 }
                                 launchExternalPlayResult(
                                     result = playResult,
@@ -5783,18 +5836,36 @@ class TvModel(
                     }
                 }
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        _notice.value = "No faster alternate source available; continuing current stream."
-                    }
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
-                    if (isBufferingStall) {
-                        _notice.value = "No faster alternate source available; continuing current stream."
-                    }
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             }
         }
@@ -6014,7 +6085,8 @@ class TvModel(
         val currentPlay = _activePlayback.value ?: return
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
-        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
+        val discoverToRelay = activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && target == "relay"
+        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && !discoverToRelay) {
             // The player shows the state of the video page, and saveExternalVideo starts no second save while that
             // state is not Unsaved. An audio copy does not stop the tap.
             saveExternalVideo(
@@ -6032,7 +6104,8 @@ class TvModel(
                 val resolvedTarget = target ?: if (activeExt.homeRelayConfigured && !isLocalTorrent) "relay" else "local"
                 val res = loopbackApi.saveExternalStream(
                     token = activeExt.token,
-                    id = activeExt.id,
+                    url = activeExt.discoverUrl.takeIf { discoverToRelay },
+                    id = activeExt.discoverWatch?.acquireId?.takeIf { discoverToRelay && it.isNotBlank() } ?: activeExt.id,
                     title = activeExt.title,
                     year = activeExt.year,
                     target = resolvedTarget,
@@ -6458,6 +6531,7 @@ class TvModel(
                 val errMsg = "Could not play ${meta.title}"
                 _errorBanner.value = errMsg
                 _musicState.value = TvMusicPlayerState(error = errMsg)
+                lanLoadFailed(cmd.seq, errMsg)
                 // The cast ends here: tell the receiver, so it stops reading for this load. A newer load may have
                 // taken the music player while this one opened; this reports and frees only its own load.
                 if (castLoads.musicSeq == cmd.seq) {
@@ -6530,8 +6604,10 @@ class TvModel(
                             }
                             // A newer track may have taken the music player during the report; leave it playing.
                             if (musicHandle != opened || castLoads.musicSeq != cmd.seq) break
+                            val next = lanLoad?.takeIf { it.seq == cmd.seq }?.request?.neighbour(1)
                             castLoads.finish(cmd.seq)
                             stopMusic(reportCastIdle = false)
+                            if (next != null) openLanLoad(newLanLoad(next))
                             break
                         }
                         val prev = _musicState.value
@@ -6689,6 +6765,7 @@ class TvModel(
             audioTrack = snap.audio,
             subtitleTrack = snap.subtitle,
             error = snap.error,
+            castSeq = playback.castCommandSeq,
         )
     }
 
@@ -6702,25 +6779,121 @@ class TvModel(
         val curVol = audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, maxVol) ?: maxVol
         val muted = audioMgr?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curVol == 0
         val nav = _navState.value
-        return TvRemoteHttpCodec.buildStateJson(
-            video = remoteVideoSnapshot,
-            music = _musicState.value,
+        // The load is read before the players: one that ends in between reads "ended" at the next poll, never too early.
+        val load = lanLoad
+        val video = remoteVideoSnapshot
+        val music = _musicState.value
+        val state = TvRemoteHttpCodec.buildStateJson(
+            video = video,
+            music = music,
             currentTab = nav.activeTab,
             canGoBack = nav.backStack.size > 1 || nav.overlay != TvOverlay.None,
             volume = curVol.toFloat() / maxVol.toFloat(),
             muted = muted,
         )
+        if (load == null) return state
+        return TvRemoteHttpCodec.putLanLoad(
+            state,
+            load,
+            playing = if (video != null) video.castSeq else music.castCommandSeq.takeIf { music.isCastActive },
+            held = _activePlayback.value?.castCommandSeq == load.seq || castLoads.musicSeq == load.seq,
+        )
     }
 
+    /** A load from a phone on this network. The state read that answers it already names it. */
     fun handleRemoteLoad(req: TvRemoteLoadRequest) {
+        val load = newLanLoad(req)
         mainHandler.post {
-            val synthetic = TvCommand(
-                seq = System.currentTimeMillis(),
+            if (lanLoad?.seq != load.seq) return@post
+            worker.wakeForCast()
+            openLanLoad(load)
+        }
+    }
+
+    @Synchronized
+    private fun newLanLoad(req: TvRemoteLoadRequest): TvLanLoad {
+        val seq = maxOf(System.currentTimeMillis(), (lanLoad?.seq ?: 0L) + 1)
+        return TvLanLoad(req, seq).also { lanLoad = it }
+    }
+
+    @Synchronized
+    private fun setLanPhase(seq: Long, phase: TvLanPhase, error: String = "") {
+        lanLoad = lanLoad?.takeIf { it.seq == seq }?.copy(phase = phase, error = error) ?: return
+    }
+
+    /**
+     * The cast load [seq] did not start. The phone that sent it reads one and the same text for every reason; the
+     * reason itself stays in the log of this TV.
+     */
+    fun lanLoadFailed(seq: Long?, reason: String) {
+        if (seq == null || lanLoad?.seq != seq) return
+        Log.w("PearTubeTV", "LAN load failed: $reason")
+        setLanPhase(seq, TvLanPhase.Failed, LAN_LOAD_FAILED)
+    }
+
+    private fun openLanLoad(load: TvLanLoad) {
+        lanOpenJob?.cancel()
+        lanOpenJob = null
+        val req = load.request
+        if (req.watchLink.isEmpty()) {
+            playLanLoad(load, req.streamUrl, "lan", source = null)
+            return
+        }
+        _notice.value = "Opening ${req.title}…"
+        lanOpenJob = scope.launch {
+            val opened = try {
+                Result.success(openLanTitle(req.watchLink))
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            lanOpenJob = null
+            opened.fold(
+                onSuccess = { entry ->
+                    playLanLoad(
+                        load,
+                        entry.streamUrl.ifBlank { "http://peartube.ipc/v1/blob?key=${Uri.encode(entry.key)}" },
+                        if (_settings.value.privateRouting) "private-p2p" else "p2p",
+                        TvDirectSource(entry.key, entry.size),
+                    )
+                },
+                onFailure = { err ->
+                    _errorBanner.value = "Can’t play ${req.title}. $LAN_LOAD_FAILED."
+                    lanLoadFailed(load.seq, err.message.orEmpty())
+                },
+            )
+        }
+    }
+
+    /**
+     * Opens a watch link from a phone that is not paired. The node reads the file by its link alone: it follows no
+     * channel and keeps no key.
+     *
+     * A private title of this TV's library stays closed, even though this node could decrypt it: only the people of
+     * that account may start it. The sender must not learn that the TV holds it, so the TV opens a file that nobody
+     * has in its place. From there on the load is that of an unknown title, with its steps, its time and its answer.
+     */
+    private suspend fun openLanTitle(link: String): Entry = withTimeout(20_000L) {
+        val blobs = TvRemoteHttpCodec.watchLinkBlobs(link)
+        val library = if (library.state.value.loaded) _entries.value else worker.search()
+        val hidden = library.any { (it.isPrivate || it.locked) && TvRemoteHttpCodec.watchLinkBlobs(it.magnetUrl) == blobs }
+        worker.openUri(if (hidden) TvRemoteHttpCodec.unknownWatchLink(link) else link).entry
+            ?: throw IllegalStateException("The link names no title")
+    }
+
+    private fun playLanLoad(load: TvLanLoad, url: String, mode: String, source: TvDirectSource?) {
+        val req = load.request
+        launchCastPlayback(
+            TvCommand(
+                seq = load.seq,
                 action = "load",
                 title = req.title,
-                mode = "lan",
-                streamUrl = req.streamUrl,
-                httpStreamUrl = req.streamUrl,
+                mode = mode,
+                streamUrl = url,
+                httpStreamUrl = url,
                 startPositionMs = req.startPositionMs,
                 entryKey = req.entryKey,
                 entryId = req.entryId,
@@ -6728,9 +6901,25 @@ class TvModel(
                 album = req.album,
                 artUrl = req.artUrl,
                 mediaKind = req.mediaKind,
-            )
-            launchCastPlayback(synthetic)
-        }
+                castSource = source,
+            ),
+            fromLan = true,
+        )
+        // After a player holds the load, so no state read sees it handed over and held by none, which means ended.
+        setLanPhase(load.seq, TvLanPhase.Handed)
+    }
+
+    /** Whether the queue that a phone on this network sent decides the next track. */
+    private fun lanQueueLeads(load: TvLanLoad): Boolean = load.request.queue.isNotEmpty() && when (load.phase) {
+        TvLanPhase.Handed -> castLoads.musicSeq == load.seq
+        TvLanPhase.Opening, TvLanPhase.Failed -> true
+        TvLanPhase.Ended -> false
+    }
+
+    /** Plays the track [delta] places from the LAN load's track in its queue. */
+    private fun stepLanQueue(delta: Int) {
+        val load = lanLoad?.takeIf(::lanQueueLeads) ?: return
+        openLanLoad(newLanLoad(load.request.neighbour(delta) ?: return))
     }
 
     fun handleRemoteCommand(cmd: TvRemoteCommand) {
@@ -6856,6 +7045,7 @@ class TvModel(
                 }
             }
             "stop" -> {
+                stopOpeningLanLoad()
                 if (hasVideo) {
                     videoCtrl?.stop()
                 } else if (activeVideoSessionId != null) {
@@ -6864,12 +7054,8 @@ class TvModel(
                     stopMusic(reportCastIdle = true)
                 }
             }
-            "nextTrack" -> {
-                if (hasMusic) nextMusicTrack()
-            }
-            "prevTrack" -> {
-                if (hasMusic) prevMusicTrack()
-            }
+            "nextTrack" -> nextMusicTrack()
+            "prevTrack" -> prevMusicTrack()
             "expandMusic" -> {
                 if (hasMusic) expandMusicPlayer()
             }
@@ -7027,7 +7213,7 @@ class TvModel(
 
     fun nextMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(1)
         val next = (st.index + 1).coerceAtMost(st.queue.lastIndex)
         if (next != st.index) {
             openMusicTrackAt(
@@ -7044,7 +7230,7 @@ class TvModel(
 
     fun prevMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(-1)
         val prev = (st.index - 1).coerceAtLeast(0)
         if (prev != st.index) {
             openMusicTrackAt(
@@ -7083,8 +7269,17 @@ class TvModel(
         }
     }
 
+    private fun stopOpeningLanLoad() {
+        val job = lanOpenJob ?: return
+        job.cancel()
+        lanOpenJob = null
+        lanLoad?.takeIf { it.phase == TvLanPhase.Opening }?.let { setLanPhase(it.seq, TvLanPhase.Ended) }
+    }
+
     // [castSeq]: the cast load that the music player opens next, which takes the stopped one's place in one step.
     private fun stopMusicInternal(reportCastIdle: Boolean = false, castSeq: Long? = null) {
+        // Every playback starts here, so a newer one also ends a LAN load that still opens.
+        stopOpeningLanLoad()
         musicOpenJob?.cancel()
         musicOpenJob = null
         musicPollJob?.cancel()
@@ -7441,7 +7636,7 @@ class TvModel(
     fun revokeWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed device"
+                _notice.value = "Removed. If someone else has this device, they may still get back in."
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not remove device."

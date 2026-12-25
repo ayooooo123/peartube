@@ -45,10 +45,15 @@ data class WatchHomeFilter(
 fun savedTitle(tile: LibraryTile): Boolean = tile.saved > 0
 
 /**
- * A title is on this phone when every one of its files is saved here ([isSaved]), the rule behind the title page's
- * "On device" and Listen's "Here". [savedTitle] needs only one file, so a partly saved show is Saved but not here.
+ * A title is on this phone when all of it is saved here ([isSaved]), the rule behind the title page's "On device" and
+ * Listen's "Here". One saved version of a film or an episode is enough: a followed channel's other version of it must
+ * not hide the copy this phone holds. [savedTitle] needs only one file, so a partly saved show is Saved but not here.
  */
-fun onThisPhone(tile: LibraryTile): Boolean = tile.items.isNotEmpty() && tile.items.all { isSaved(it.entry) }
+fun onThisPhone(tile: LibraryTile): Boolean = tile.items.isNotEmpty() && if (tile.kind == LibraryKind.Album) {
+    tile.items.all { isSaved(it.entry) }
+} else {
+    tile.items.groupBy { it.season to it.episode }.values.all { versions -> versions.any { isSaved(it.entry) } }
+}
 
 /** A title is watched when any of its files has a watch history entry; "Not watched" is the rest. */
 fun watchedTitle(tile: LibraryTile, history: Map<String, WatchProgress>): Boolean =

@@ -30,7 +30,6 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerHost
 import com.peartube.app.toTrackItem
-import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -279,7 +278,7 @@ class LibraryShuffleAllTest {
         assertShown("On this phone")
         val before = bounds()
         assertTrue("the count of the narrowed list", exists(hasText("1 song")))
-        assertTrue("the line above the list shows only the size", exists(hasText(formatBytes(1_000_000L))))
+        assertTrue("the line above the list shows only the size", exists(hasText("1.0 MB")))
         assertFalse("one count, not two", exists(hasText("matching", substring = true)))
         // Album B is in the library, but not on this phone.
         model.listenTrackFilter.value = "Album B"

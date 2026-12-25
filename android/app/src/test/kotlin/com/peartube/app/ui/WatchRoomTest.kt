@@ -395,6 +395,25 @@ class WatchRoomTest {
         assertTrue("On this phone disagrees with On device:\n" + wrong.joinToString("\n"), wrong.isEmpty())
     }
 
+    @Test fun everyOwnedVideoIsInMyListWhateverItsId() {
+        val owned = listOf(
+            entry("m1", "imdb:tt0000601", "Movie Matched", local = true),
+            entry("m2", "clip:0123456789abcdef", "Movie Unmatched", local = true),
+            entry("m3", "imdb:tt0000603", "Movie Private", local = true).copy(isPrivate = true, locked = true),
+            entry("m4", "imdb:tt0000604", "Movie Twice", local = true),
+        )
+        // A followed channel's larger version of a film this phone holds.
+        val other = entry("m4-other", "imdb:tt0000604", "Movie Twice", local = false).copy(size = 9_000_000L)
+        start(owned + other)
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasText("My list")
+        rule.onAllNodes(tab).onFirst().performClick()
+        rule.waitForIdle()
+        for (chip in listOf("All", "On this phone")) {
+            tapControl(chip)
+            for (e in owned) assertTrue("My list, $chip leaves out ${e.title}", reveal(hasText(e.title)))
+        }
+    }
+
     @Test fun onlineTitlesFollowTheLibrarysSavedRule() {
         // Trending titles carry their own card text, so only the trending card can match it.
         fun trending(imdb: String, title: String) = CinemaDiscoverItem(

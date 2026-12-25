@@ -1,5 +1,14 @@
-import { existsSync, lstatSync, readdirSync, renameSync, rmdirSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  renameSync,
+  rmdirSync
+} from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import fsNative from 'fs-native-extensions'
 import { logger } from '#logger'
 import { deriveIdentityFromSeed, normalizeMnemonic, validateMnemonic } from '../src/mnemonic.js'
 import { seedHexFromMnemonic } from '../src/node/identity.js'
@@ -205,7 +214,8 @@ export function openStartStorage(storageDir, names = null) {
 // the channel that the settings name. Copying only the seed is not enough either: a granted writer's access lives in
 // its writer core, and a founder that appends from an empty genesis core forks the core that its peers hold.
 // Returns the folder it moved, or null when `storageDir` is in use or no old folder clearly belongs to this account.
-// Throws, moving nothing, when the old folder was written by a newer engine: it would become the node's folder.
+// Throws, moving nothing, when the old folder was written by a newer engine (it would become the node's folder) or when
+// another process has it open: a start without it would go on with a new writer.
 export function adoptLegacyNodeStore(
   storageDir,
   { tracker = '', masterSeed = '', mnemonic = '' } = {}
@@ -218,15 +228,37 @@ export function adoptLegacyNodeStore(
   })
   if (!dir) return null
   assertStorageFormat(dir)
+  const locks = lockStore(dir)
   try {
     if (existsSync(storageDir)) rmdirSync(storageDir)
     renameSync(dir, storageDir)
   } catch (err) {
     logger.warn(`moving the old node store ${dir} failed:`, err?.message || err)
     return null
+  } finally {
+    locks.forEach((fd) => closeSync(fd))
   }
   logger.info(`moved the old node store ${dir} to ${storageDir}`)
   return dir
+}
+
+// Takes the locks that an engine holds on an open store, and returns their files; closing them lets go. Throws when
+// another process holds one. On Linux and Android it cannot see the Rust engine's `flock`.
+function lockStore(dir) {
+  const fds = []
+  try {
+    for (const name of ['CORESTORE', 'db/LOCK']) {
+      const file = join(dir, 'corestore', name)
+      if (!existsSync(file)) continue
+      const fd = openSync(file, 'r+')
+      fds.push(fd)
+      if (!fsNative.tryLock(fd)) throw new Error('The old library is open in another process')
+    }
+    return fds
+  } catch (err) {
+    fds.forEach((fd) => closeSync(fd))
+    throw err
+  }
 }
 
 function isUnusedDir(dir) {
@@ -302,6 +334,8 @@ function pickLegacyStore(trackersDir, names) {
         `moving: ${pick ? 1 : 0}; the others stay`
     )
   }
+  // A start that names no account must not begin a new one beside a store that a newer engine wrote.
+  if (!pick && !channel) claims.forEach((s) => assertStorageFormat(s.dir))
   return pick ? pick.dir : null
 }
 

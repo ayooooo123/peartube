@@ -49,9 +49,9 @@ const { openStartStorage } = await import('./worklet/helpers.js')
 syncBuiltinESMExports()
 steps = 0
 const storage = o.dir || join(o.root, 'node')
-if (o.root) openStartStorage(storage, { masterSeed: '${ACCOUNT}' })
 let out
 try {
+  if (o.root) openStartStorage(storage, { masterSeed: '${ACCOUNT}' })
   const node = await createNode({ storage, bootstrap: [], ...(o.guest ? {} : { masterSeed: '${ACCOUNT}' }) })
   const add = async (id) => node.append(await node.put({ id, title: id }, Readable.from([Buffer.alloc(9000, id)])))
   if (o.add) await add(o.add)
@@ -203,7 +203,7 @@ test('a kill at any step of the move leaves one store, and the next start opens 
   assert.ok(kills >= 3, `control: ${kills} kills`)
 })
 
-test('while the old app still runs, a start cannot open the store that it moved', async (t) => {
+test('while the old app still runs, a start neither moves nor opens its store', async (t) => {
   const root = await beforeUpdate(t)
   const oldApp = child({ dir: oldOf(root), hold: 'imdb:tt2' })
   await oldApp.held
@@ -211,7 +211,7 @@ test('while the old app still runs, a start cannot open the store that it moved'
   t.diagnostic(`second start: ${during.error}`)
   assert.ok(during.error, 'the second writer is refused')
   assert.equal(during.reopens, 0)
-  assert.equal(stores(root).length, 1)
+  assert.deepEqual(stores(root), [oldOf(root)])
   oldApp.proc.stdin.write('go')
   assert.ok((await oldApp.done).titles.includes('imdb:tt2'), 'the old app wrote until it closed')
   assert.equal(stores(root).length, 1)

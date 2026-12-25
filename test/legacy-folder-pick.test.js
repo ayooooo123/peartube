@@ -2,12 +2,22 @@
 // writer works, and that writer's log may only grow: a second history of one log splits the channel for every peer.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
+import fsNative from 'fs-native-extensions'
 import { createNode } from '../src/index.js'
 import { deriveIdentityFromSeed } from '../src/mnemonic.js'
 import { LOCAL_DB_CF } from '../src/node/local-db.js'
@@ -188,6 +198,24 @@ test('the same folder is chosen each time, whatever the sizes and whatever canno
         if (name !== moves) assert.ok(existsSync(join(p.trackers, name, 'corestore', 'data')), what)
     }
   }
+})
+
+test('an old folder that another process has open is not moved', async (t) => {
+  const p = phone(t)
+  await oldFolder(join(p.trackers, 'channels-v2'), { masterSeed: SEED_A }, 'imdb:tt1')
+  for (const name of ['CORESTORE', 'db/LOCK']) {
+    // A second handle on the file conflicts like one of another process.
+    const fd = openSync(join(p.trackers, 'channels-v2', 'corestore', name), 'r+')
+    try {
+      assert.equal(fsNative.tryLock(fd), true)
+      assert.throws(() => adoptLegacyNodeStore(p.node, {}), /open in another process/)
+    } finally {
+      closeSync(fd)
+    }
+    assert.ok(existsSync(join(p.trackers, 'channels-v2', 'corestore')), name)
+    assert.ok(!existsSync(p.node), name)
+  }
+  assert.equal(adoptLegacyNodeStore(p.node, {}), join(p.trackers, 'channels-v2'))
 })
 
 test('a node/ that is in use is left alone', (t) => {

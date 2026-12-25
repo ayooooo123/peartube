@@ -1,0 +1,519 @@
+package com.peartube.app
+
+import android.app.Application
+import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.fragment.app.FragmentActivity
+import com.peartube.shared.EngineBridge
+import com.peartube.shared.WorkerException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.job
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.Key
+import java.security.KeyStoreSpi
+import java.security.Provider
+import java.security.SecureRandom
+import java.security.Security
+import java.security.cert.Certificate
+import java.security.spec.AlgorithmParameterSpec
+import java.util.Collections
+import java.util.Date
+import java.util.Enumeration
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
+import javax.crypto.Cipher
+import javax.crypto.KeyGeneratorSpi
+import javax.crypto.SecretKey
+import javax.crypto.spec.SecretKeySpec
+import kotlin.coroutines.Continuation
+
+/**
+ * The key of an existing vault stays on the phone until another key has opened the vault. The tests drive the real
+ * AppModel and VaultKeychain; the engine, the fingerprint prompt and the Android key store are stand-ins.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    sdk = [29],
+    application = Application::class,
+    shadows = [VaultKeyKeptTest.Engine::class, VaultKeyKeptTest.Prompt::class, VaultKeyKeptTest.Biometrics::class],
+    instrumentedPackages = ["com.peartube.shared", "androidx.biometric"],
+)
+class VaultKeyKeptTest {
+    /** The part of the engine that owns the vault. It refuses a setup while locked, like the real one. */
+    @Implements(value = EngineBridge::class, isInAndroidSdk = false)
+    class Engine {
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? {
+            calls += method
+            return when (method) {
+                "vaultStatus" -> if (statusFails) throw WorkerException("no answer") else status()
+                "vaultSetup" -> {
+                    record("the engine is about to save")
+                    if (refuses) throw WorkerException("Could not write the vault")
+                    if (vaultKey.isNotEmpty() && locked) throw WorkerException("Unlock the existing vault before changing it")
+                    vaultKey = params.getString("vmkHex")
+                    locked = false
+                    vaultFile().apply { parentFile!!.mkdirs() }.writeText("{}")
+                    record("the engine saved, the app does not know")
+                    if (losesReply) throw WorkerException("The P2P worker stopped")
+                    JSONObject().put("vmkHex", vaultKey).put("status", status())
+                }
+                "vaultUnlock" -> {
+                    if (params.getString("vmkHex") != vaultKey) throw WorkerException("Could not unlock the vault")
+                    locked = false
+                    JSONObject().put("status", status()).put("pending", JSONArray())
+                }
+                "start" -> JSONObject().put("channel", "c".repeat(64))
+                else -> throw WorkerException("not in this test: $method")
+            }
+        }
+
+        companion object {
+            val calls = CopyOnWriteArrayList<String>()
+            @Volatile var vaultKey = ""
+            @Volatile var locked = false
+            /** The vault file cannot be read: the engine reports no vault. */
+            @Volatile var damaged = false
+            @Volatile var statusFails = false
+            @Volatile var refuses = false
+            @Volatile var losesReply = false
+
+            fun status(): JSONObject {
+                val configured = vaultKey.isNotEmpty() && !damaged
+                return JSONObject().put("configured", configured).put("locked", configured && locked)
+            }
+
+            fun reset() {
+                calls.clear()
+                vaultKey = ""
+                locked = false
+                damaged = false
+                statusFails = false
+                refuses = false
+                losesReply = false
+            }
+        }
+    }
+
+    @Implements(value = BiometricManager::class, isInAndroidSdk = false)
+    class Biometrics {
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        fun canAuthenticate(authenticators: Int): Int = BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    @Implements(value = BiometricPrompt::class, isInAndroidSdk = false)
+    @Suppress("UNUSED_PARAMETER")
+    class Prompt {
+        private lateinit var callback: BiometricPrompt.AuthenticationCallback
+
+        @Implementation
+        fun __constructor__(activity: FragmentActivity, executor: Executor, callback: BiometricPrompt.AuthenticationCallback) {
+            this.callback = callback
+        }
+
+        @Implementation
+        fun authenticate(info: BiometricPrompt.PromptInfo, crypto: BiometricPrompt.CryptoObject) {
+            shown += 1
+            record("the prompt is on the screen")
+            error?.let { return callback.onAuthenticationError(BiometricPrompt.ERROR_USER_CANCELED, it) }
+            val result = BiometricPrompt.AuthenticationResult::class.java.declaredConstructors.first { it.parameterCount == 2 }
+                .apply { isAccessible = true }
+                .newInstance(crypto, BiometricPrompt.AUTHENTICATION_RESULT_TYPE_BIOMETRIC)
+            callback.onAuthenticationSucceeded(result as BiometricPrompt.AuthenticationResult)
+        }
+
+        @Implementation
+        fun cancelAuthentication() {}
+
+        companion object {
+            @Volatile var shown = 0
+            @Volatile var error: String? = null
+        }
+    }
+
+    class FakeKeyStore : KeyStoreSpi() {
+        override fun engineGetKey(alias: String, password: CharArray?): Key? = keys[alias]
+        override fun engineGetCertificateChain(alias: String?): Array<Certificate>? = null
+        override fun engineGetCertificate(alias: String?): Certificate? = null
+        override fun engineGetCreationDate(alias: String?): Date? = null
+        override fun engineSetKeyEntry(alias: String?, key: Key?, password: CharArray?, chain: Array<out Certificate>?) {}
+        override fun engineSetKeyEntry(alias: String?, key: ByteArray?, chain: Array<out Certificate>?) {}
+        override fun engineSetCertificateEntry(alias: String?, cert: Certificate?) {}
+        override fun engineDeleteEntry(alias: String) {
+            keys.remove(alias)
+            if (alias.startsWith(VAULT_ALIAS)) record("deleted $alias")
+        }
+        override fun engineAliases(): Enumeration<String> {
+            record("listing the keys to remove")
+            return Collections.enumeration(keys.keys.toList())
+        }
+        override fun engineContainsAlias(alias: String) = alias in keys
+        override fun engineSize() = keys.size
+        override fun engineIsKeyEntry(alias: String) = alias in keys
+        override fun engineIsCertificateEntry(alias: String?) = false
+        override fun engineGetCertificateAlias(cert: Certificate?): String? = null
+        override fun engineStore(stream: OutputStream?, password: CharArray?) {}
+        override fun engineLoad(stream: InputStream?, password: CharArray?) {}
+    }
+
+    class FakeKeyGenerator : KeyGeneratorSpi() {
+        private lateinit var alias: String
+        override fun engineInit(random: SecureRandom?) {}
+        override fun engineInit(size: Int, random: SecureRandom?) {}
+        override fun engineInit(params: AlgorithmParameterSpec, random: SecureRandom?) {
+            alias = (params as KeyGenParameterSpec).keystoreAlias
+        }
+        override fun engineGenerateKey(): SecretKey = newKey().also {
+            keys[alias] = it
+            if (alias.startsWith(VAULT_ALIAS)) record("made $alias")
+        }
+    }
+
+    class FakeProvider : Provider("AndroidKeyStore", 1.0, "test") {
+        init {
+            put("KeyStore.AndroidKeyStore", FakeKeyStore::class.java.name)
+            put("KeyGenerator.AES", FakeKeyGenerator::class.java.name)
+        }
+    }
+
+    /** What is on the phone if the app dies at this moment. */
+    private class Phone(val step: String) {
+        val files = keyFiles().associateWith { it.readBytes() }
+        val hasVaultFile = vaultFile().isFile
+        val stored = keys.filterKeys { it.startsWith(VAULT_ALIAS) }
+        val vaultKey = Engine.vaultKey
+
+        /** The app starts again on this phone: the engine opens the vault locked. */
+        fun restart() {
+            wipe()
+            files.forEach { (file, bytes) -> file.writeBytes(bytes) }
+            if (hasVaultFile) vaultFile().apply { parentFile!!.mkdirs() }.writeText("{}")
+            keys += stored
+            Engine.reset()
+            Prompt.error = null
+            Engine.vaultKey = vaultKey
+            Engine.locked = true
+        }
+    }
+
+    companion object {
+        private const val VAULT_ALIAS = "peartube.vault.vmk."
+        private const val OLD_ALIAS = "peartube.vault.vmk.v1"
+        private val keys = ConcurrentHashMap<String, SecretKey>()
+        private val steps = CopyOnWriteArrayList<Phone>()
+        @Volatile private var recording = false
+
+        private val folder: File get() = RuntimeEnvironment.getApplication().noBackupFilesDir
+        private val oldFile: File get() = File(folder, "vault-key.bin")
+        private fun vaultFile() = File(folder, "node/vault.enc")
+        private fun keyFiles() = folder.listFiles().orEmpty().filter { it.isFile && it.name.startsWith("vault-key") }
+
+        private fun newKey(): SecretKey = SecretKeySpec(ByteArray(32).also { SecureRandom().nextBytes(it) }, "AES")
+
+        private fun record(step: String) {
+            if (recording) steps += Phone(step)
+        }
+
+        private fun wipe() {
+            keyFiles().forEach { it.delete() }
+            vaultFile().delete()
+            keys.keys.removeAll { it.startsWith(VAULT_ALIAS) }
+        }
+    }
+
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val models = ArrayList<AppModel>()
+    private lateinit var activity: FragmentActivity
+
+    @Before
+    fun emptyPhone() {
+        keys.clear()
+        steps.clear()
+        recording = false
+        Engine.reset()
+        Prompt.shown = 0
+        Prompt.error = null
+        Security.addProvider(FakeProvider())
+        activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+    }
+
+    @After
+    fun closeModels() {
+        recording = false
+        models.toList().forEach(::shutDown)
+        Security.removeProvider("AndroidKeyStore")
+    }
+
+    /** A phone whose vault was made by an app from before keys had their own names. */
+    private fun phoneWithOldVault(locked: Boolean) {
+        val vmk = ByteArray(32) { (it + 1).toByte() }
+        val wrapping = newKey()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, wrapping) }
+        keys[OLD_ALIAS] = wrapping
+        oldFile.writeBytes(cipher.iv + cipher.doFinal(vmk))
+        vaultFile().apply { parentFile!!.mkdirs() }.writeText("{}")
+        Engine.vaultKey = vmk.joinToString("") { "%02x".format(it) }
+        Engine.locked = locked
+    }
+
+    private fun start() = AppModel(app).also { models += it }
+
+    private fun until(what: String, done: () -> Boolean) {
+        val end = System.nanoTime() + 20_000_000_000L
+        while (!done()) {
+            if (System.nanoTime() > end) fail("Never happened: $what")
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(2)
+        }
+    }
+
+    private fun setUpVault(model: AppModel) {
+        model.enableBiometricVault(activity)
+        until("the setup ends") { !model.vaultBusy.value }
+    }
+
+    private fun assertVaultOpens(why: String) {
+        Engine.locked = true
+        val model = start()
+        assertTrue("$why: the phone has no key for its vault", model.vaultKeychain.hasStoredKey())
+        model.unlockVaultWithBiometrics(activity)
+        // A key that the engine does not accept sets an error, and the app then asks for the next key.
+        repeat(400) {
+            if (!Engine.locked && !model.vaultBusy.value) return@repeat
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(2)
+        }
+        assertFalse("$why: no key on the phone opens the vault", Engine.locked)
+        shutDown(model)
+    }
+
+    /** Runs [action] on a phone with an old vault and checks that its key is the same afterwards. */
+    private fun assertOldKeyIsKept(why: String, action: () -> Unit) {
+        val key = keys[OLD_ALIAS]
+        val bytes = oldFile.takeIf { it.isFile }?.readBytes()
+        action()
+        assertEquals("$why: the old Keystore key changed", key, keys[OLD_ALIAS])
+        assertArrayEquals("$why: vault-key.bin changed", bytes, oldFile.takeIf { it.isFile }?.readBytes())
+    }
+
+    @Test
+    fun theOldKeyStaysUntilTheNewKeyHasOpenedTheVault() {
+        phoneWithOldVault(locked = false)
+        val oldVault = Engine.vaultKey
+        assertOldKeyIsKept("after the engine saved the new vault") { setUpVault(start()) }
+        assertFalse("the engine saved a new vault", Engine.vaultKey == oldVault)
+
+        assertVaultOpens("after the change")
+        assertFalse("vault-key.bin is still there", oldFile.exists())
+        assertEquals("only the key of the vault is left", 1, keys.keys.count { it.startsWith(VAULT_ALIAS) })
+        assertVaultOpens("with only the new key")
+    }
+
+    @Test
+    fun aSetupThatFailsChangesNothing() {
+        val failures = mapOf<String, () -> Unit>(
+            "cancelled prompt" to { Prompt.error = "Cancelled" },
+            "failed prompt" to { Prompt.error = "Too many attempts" },
+            "engine refusal" to { Engine.refuses = true },
+        )
+        failures.forEach { (why, arrange) ->
+            wipe()
+            Engine.reset()
+            Prompt.error = null
+            phoneWithOldVault(locked = false)
+            arrange()
+            val model = start()
+            assertOldKeyIsKept(why) { setUpVault(model) }
+            assertTrue("$why: the person sees why", !model.vaultError.value.isNullOrBlank())
+            shutDown(model)
+            Prompt.error = null
+            Engine.refuses = false
+            assertVaultOpens(why)
+        }
+    }
+
+    @Test
+    fun aVaultThatWasSavedOpensAlsoWhenTheReplyWasLost() {
+        listOf(true, false).forEach { hadVault ->
+            wipe()
+            Engine.reset()
+            if (hadVault) phoneWithOldVault(locked = false)
+            Engine.losesReply = true
+            val model = start()
+            setUpVault(model)
+            shutDown(model)
+            assertVaultOpens("reply lost, had a vault: $hadVault")
+        }
+    }
+
+    @Test
+    fun aVaultThatIsLockedOrCannotBeCheckedNeverStartsSetup() {
+        val states = mapOf<String, () -> Unit>(
+            "locked vault" to { phoneWithOldVault(locked = true) },
+            "status call fails" to {
+                phoneWithOldVault(locked = false)
+                Engine.statusFails = true
+            },
+            "the engine cannot read the vault" to {
+                phoneWithOldVault(locked = false)
+                Engine.damaged = true
+            },
+            "only vault-key.bin is left" to {
+                phoneWithOldVault(locked = false)
+                Engine.vaultKey = ""
+                vaultFile().delete()
+                keys.remove(OLD_ALIAS)
+            },
+            "only the Keystore key is left" to {
+                phoneWithOldVault(locked = false)
+                Engine.vaultKey = ""
+                vaultFile().delete()
+                oldFile.delete()
+            },
+            "only the vault file is left" to {
+                phoneWithOldVault(locked = false)
+                Engine.damaged = true
+                keys.remove(OLD_ALIAS)
+                oldFile.delete()
+            },
+        )
+        states.forEach { (why, arrange) ->
+            wipe()
+            Engine.reset()
+            Prompt.shown = 0
+            arrange()
+            val model = start()
+            assertOldKeyIsKept(why) { setUpVault(model) }
+            assertFalse("$why: the engine was asked for a new vault", "vaultSetup" in Engine.calls)
+            assertEquals("$why: a prompt was shown", 0, Prompt.shown)
+            assertTrue("$why: the person sees why", !model.vaultError.value.isNullOrBlank())
+            shutDown(model)
+        }
+    }
+
+    @Test
+    fun linkingAPhoneThatHasAVaultKeepsItsKey() {
+        listOf("locked vault", "status call fails", "the engine cannot read the vault").forEach { why ->
+            wipe()
+            Engine.reset()
+            phoneWithOldVault(locked = true)
+            Engine.statusFails = why == "status call fails"
+            Engine.damaged = why == "the engine cannot read the vault"
+            val model = start()
+            assertOldKeyIsKept(why) {
+                model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone", activity)
+                until("the linking ends") { !model.pairBusy.value && !model.vaultBusy.value }
+            }
+            assertTrue("$why: the linking did not reach the engine", "start" in Engine.calls)
+            assertFalse("$why: the engine was asked for a new vault", "vaultSetup" in Engine.calls)
+            shutDown(model)
+            Engine.statusFails = false
+            Engine.damaged = false
+            assertVaultOpens(why)
+        }
+    }
+
+    @Test
+    fun anAppThatDiesAtAnyStepLeavesAKeyThatOpensTheVault() {
+        listOf(true, false).forEach { hadVault ->
+            wipe()
+            Engine.reset()
+            steps.clear()
+            if (hadVault) phoneWithOldVault(locked = false)
+            recording = true
+            val model = start()
+            setUpVault(model)
+            record("the setup is done")
+            Engine.locked = true
+            model.unlockVaultWithBiometrics(activity)
+            until("the vault opens") { !Engine.locked && !model.vaultBusy.value }
+            record("the vault was opened with the new key")
+            recording = false
+            shutDown(model)
+
+            val withVault = steps.filter { it.vaultKey.isNotEmpty() }
+            assertTrue("too few steps: ${steps.map { it.step }}", withVault.size >= if (hadVault) 6 else 4)
+            withVault.forEach { phone ->
+                phone.restart()
+                assertVaultOpens("the app died when ${phone.step}, had a vault: $hadVault")
+            }
+        }
+    }
+
+    @Test
+    fun aSetupThatNeverSavedAVaultCanBeDoneAgain() {
+        // The app dies while the engine is about to save the first vault of this phone.
+        recording = true
+        val first = start()
+        setUpVault(first)
+        recording = false
+        shutDown(first)
+        val died = steps.first { it.step == "the engine is about to save" }
+        died.restart()
+
+        val model = start()
+        setUpVault(model)
+        assertEquals(null, model.vaultError.value)
+        shutDown(model)
+        assertVaultOpens("the second setup")
+    }
+
+    @Test
+    fun twoSetupsAtOnceMakeOneVault() {
+        phoneWithOldVault(locked = false)
+        val model = start()
+        model.enableBiometricVault(activity)
+        model.enableBiometricVault(activity)
+        until("the setup ends") { !model.vaultBusy.value }
+        assertEquals(1, Engine.calls.count { it == "vaultSetup" })
+        shutDown(model)
+        assertVaultOpens("two setups")
+    }
+
+    @Test
+    fun anUpdatedAppOpensAnOldVaultAndLeavesItsKeyAsItIs() {
+        phoneWithOldVault(locked = true)
+        assertOldKeyIsKept("start and unlock") { assertVaultOpens("old vault") }
+        assertEquals(listOf("vault-key.bin"), keyFiles().map { it.name })
+    }
+
+    private fun shutDown(model: AppModel) {
+        if (!models.remove(model)) return
+        AppModel::class.java.getDeclaredMethod("onCleared").apply { isAccessible = true }.invoke(model)
+        val worker = model.worker
+        val scopes = listOf(model to "scope", worker to "scope", field(worker, "bridge") to "writerScope")
+        val jobs = scopes.map { (owner, name) -> (field(owner, name) as CoroutineScope).coroutineContext.job }
+        jobs.forEach { it.cancel() }
+        (field(worker, "lifecycle") as ExecutorCoroutineDispatcher).close()
+        until("the app's scopes end") { jobs.all { it.isCompleted } }
+    }
+
+    private fun field(owner: Any, name: String): Any =
+        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
+}

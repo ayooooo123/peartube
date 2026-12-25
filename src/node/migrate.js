@@ -7,7 +7,7 @@ import Corestore from 'corestore'
 import CoreStorage from 'hypercore-storage'
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
-import { existsSync, readdirSync, rmSync } from 'node:fs'
+import { existsSync, rmSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { makeApply, makeIsTrusted } from '../apply.js'
 import { HEX64, decodeOp, isSystemViewKey } from '../protocol.js'
@@ -16,17 +16,19 @@ import { readJsonState, writeJsonState } from '../state-file.js'
 import {
   WORKLET_READ_STORAGE_OPTS,
   dirBytes,
+  discoverFollowsMoved,
   entryFingerprint,
   hasWholeBlob,
+  holdsOneWhole,
+  holdsSavedFiles,
   readLegacyIdentity,
   streamCoreRange
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
 import { logger } from '#logger'
 
-const MIGRATION_MARKER_VERSION = 2
-// discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
-const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
+// 3: a title the library only lists, without its bytes, counts as unmigrated.
+const MIGRATION_MARKER_VERSION = 3
 
 async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   const found = []
@@ -162,7 +164,7 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
           ...(op.music ? { music: op.music } : {})
         }
         await ctx.channel.append(nextOp)
-        existing.add(fp)
+        existing.set(fp, [nextOp])
         zeroCopy++
       } catch (err) {
         hadFailure = true
@@ -182,7 +184,7 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
   const core = oldStore.get({ key: b4a.from(op.blobs, 'hex'), active: false })
   try {
     await core.ready()
-    if (!(await hasWholeBlob(core, op.blob))) return false
+    if (!(await hasWholeBlob(core, op.blob))) return null
     const src = streamCoreRange(core, op.blob, () => ctx.life.closing)
     const newOp = await ctx.blobs.put(
       {
@@ -200,10 +202,10 @@ async function copyEntryFromLegacyStore(ctx, oldStore, op) {
         .ready()
         .then(() => bad.purge())
         .catch(() => bad.close().catch(() => {}))
-      return false
+      return null
     }
     await ctx.channel.append(newOp)
-    return true
+    return newOp
   } finally {
     await core.close().catch(() => {})
   }
@@ -224,6 +226,7 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
     }
     const fp = entryFingerprint(op)
     if (existing.has(fp)) {
+      if (!(await holdsOneWhole(ctx, existing.get(fp)))) unmigrated++
       skipped++
       continue
     }
@@ -234,9 +237,9 @@ async function copyChannelOps(ctx, oldStore, ops, existing) {
       continue
     }
     try {
-      const ok = await copyEntryFromLegacyStore(ctx, oldStore, op)
-      if (ok) {
-        existing.add(fp)
+      const newOp = await copyEntryFromLegacyStore(ctx, oldStore, op)
+      if (newOp) {
+        existing.set(fp, [newOp])
         copied++
       } else {
         unmigrated++
@@ -412,21 +415,6 @@ function isActiveAccountDir(ctx, dir) {
   return legacy.founded !== '' && legacy.founded === activeFounded
 }
 
-// True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
-async function discoverFollowsMoved(dir, importDiscoverFollows) {
-  try {
-    const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
-    if (found.length === 0) return true
-    // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
-    if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
-    if (typeof importDiscoverFollows !== 'function') return false
-    return (await importDiscoverFollows(dir)) === true
-  } catch (err) {
-    logger.warn('legacy discover follows check failed:', err?.message || err)
-    return false
-  }
-}
-
 export function createMigrator(ctx) {
   let inflight = null
 
@@ -440,9 +428,12 @@ export function createMigrator(ctx) {
       if (ctx.life.closing)
         return { migrated: 0, zeroCopy: 0, copied: 0, skipped: 0, cleanedSources: [] }
       await ctx.channel.refreshPrimaryCache()
-      const existing = new Set(
-        ctx.channel.primaryCache.entries.map((item) => entryFingerprint(item.entry || item))
-      )
+      const existing = new Map() // fingerprint -> the entries listed under it
+      for (const item of ctx.channel.primaryCache.entries) {
+        const entry = item.entry || item
+        const fp = entryFingerprint(entry)
+        existing.set(fp, [...(existing.get(fp) || []), entry])
+      }
       const migratedChannels = new Set()
 
       const same = await migrateSameStore(ctx, existing, migratedChannels)
@@ -497,7 +488,7 @@ export function createMigrator(ctx) {
   }
 
   // Pre-unification installs left whole store folders behind. Copy what the user owns out of each, then delete
-  // the folders whose copy finished with nothing private left behind. The active store, anything inside it or
+  // the folders whose copy finished with nothing private or saved left behind. The active store, anything inside it or
   // above it, and the protected folders (the cast store) are never deleted. A folder of another or unproven
   // account is never deleted and its follows are never imported. A folder holding Discover follows is deleted
   // only after `importDiscoverFollows(dir)` returns true (every follow durably saved in the active store).
@@ -521,7 +512,8 @@ export function createMigrator(ctx) {
         locked > 0 ||
         overlaps(dir) ||
         resolve(dir, '..') === dir ||
-        !isActiveAccountDir(ctx, dir)
+        !isActiveAccountDir(ctx, dir) ||
+        holdsSavedFiles(dir)
       ) {
         kept++
         continue

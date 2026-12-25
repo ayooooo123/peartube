@@ -151,7 +151,11 @@ test(
     const end = Date.now() + 20_000
     let checks = 0
     while (Date.now() < end) {
-      assert.deepEqual(await normal.search('imdb:tt9300001'), [], 'a normal peer lists no fixture entry')
+      assert.deepEqual(
+        await normal.search('imdb:tt9300001'),
+        [],
+        'a normal peer lists no fixture entry'
+      )
       checks += 1
       await new Promise((resolve) => setTimeout(resolve, 500))
     }

@@ -20,6 +20,10 @@ func rateText(_ bps: Double) -> String {
     if clamped < 1024 { return "\(Int(clamped.rounded())) B/s" }
     return "\(bytes(clamped))/s"
 }
+/// Every screen that can remove a device shows this before the tap.
+let removeDeviceText = "This stops PearTube on that device from posting. It does not lock out a person who has that device or your 12 words. They can link again, post or remove videos, and read your account data."
+/// The engine refuses this removal with the same sentence.
+let creatorDeviceText = "This device made the channel and cannot be removed yet."
 func clock(_ ms: Double) -> String {
     let s = max(0, Int(ms / 1000))
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)

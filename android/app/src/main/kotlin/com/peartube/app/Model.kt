@@ -566,6 +566,14 @@ data class StagedCopies(
 }
 
 
+/** Every screen that can remove a device shows this before the tap. */
+const val REMOVE_DEVICE_TEXT =
+    "This stops PearTube on that device from posting. It does not lock out a person who has that device or your " +
+        "12 words. They can link again, post or remove videos, and read your account data."
+
+/** The engine refuses this removal with the same sentence. */
+const val CREATOR_DEVICE_TEXT = "This device made the channel and cannot be removed yet."
+
 data class WriterInfo(
     val key: String,
     val role: String = "writer",
@@ -595,6 +603,9 @@ data class IdentityInfo(
     val epoch: Long = 1L,
     val accessUri: String = "",
 ) {
+    /** A channel's key is the writer key of the device that made it. */
+    fun madeChannel(writer: WriterInfo): Boolean = writer.key.equals(channel, ignoreCase = true)
+
     companion object {
         fun from(json: JSONObject): IdentityInfo {
             val arr = json.optJSONArray("writers")

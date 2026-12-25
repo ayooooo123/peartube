@@ -344,7 +344,24 @@ struct SettingsScreen: View {
                 }.count
                 let hasAccountAdmin = model.identity.string("role").lowercased() == "owner"
                     || (model.vault.configured && !model.vault.locked)
+                let isThisDevice = { (w: [String: Any]) -> Bool in
+                    w.flag("self") || (!localWriter.isEmpty && w.string("key") == localWriter)
+                }
+                // A channel's key is the writer key of the device that made it.
+                let madeChannel = { (w: [String: Any]) -> Bool in w.string("key") == model.identity.string("channel") }
+                let canRevoke = { (w: [String: Any]) -> Bool in
+                    let role = w.string("role")
+                    return !isThisDevice(w) && !madeChannel(w)
+                        && (!(role.isEmpty || role == "owner") || ownerCount > 1 || hasAccountAdmin)
+                }
 
+                if linkedWriters.contains(where: canRevoke) {
+                    Text(removeDeviceText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(PTColor.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.device.removeText")
+                }
                 if !linkedWriters.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(linkedWriters.enumerated()), id: \.element.selfKey) { idx, w in
@@ -353,8 +370,7 @@ struct SettingsScreen: View {
                             let rawAlias = w.string("alias")
                             let customAlias = rawAlias.lowercased() == "primary" ? "" : rawAlias
                             let role = w.string("role").isEmpty ? "owner" : w.string("role")
-                            let isSelf = w.flag("self") || (!localWriter.isEmpty && key == localWriter)
-                            let canRevoke = !isSelf && (role != "owner" || ownerCount > 1 || hasAccountAdmin)
+                            let isSelf = isThisDevice(w)
                             HStack(spacing: 10) {
                                 Circle()
                                     .fill(isSelf ? PTColor.ok : PTColor.brandHover)
@@ -366,6 +382,12 @@ struct SettingsScreen: View {
                                     Text("\(isSelf ? "THIS DEVICE · " : "")\(role.uppercased()) · \(key.prefix(8).uppercased())")
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(PTColor.dim)
+                                    if madeChannel(w) {
+                                        Text(creatorDeviceText)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(PTColor.dim)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                                 Spacer()
                                 Button("Rename") {
@@ -378,7 +400,7 @@ struct SettingsScreen: View {
                                 .padding(.vertical, 6)
                                 .background(PTColor.raised, in: Capsule())
                                 .accessibilityIdentifier("settings.device.rename.\(key)")
-                                if canRevoke {
+                                if canRevoke(w) {
                                     Button("Remove") {
                                         Task { await model.revokeLinkedWriter(key) }
                                     }

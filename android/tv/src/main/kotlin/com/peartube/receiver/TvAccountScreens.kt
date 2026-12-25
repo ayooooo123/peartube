@@ -40,10 +40,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AccountSyncStatus
+import com.peartube.app.CREATOR_DEVICE_TEXT
 import com.peartube.app.IdentityInfo
 import com.peartube.app.LoopbackApi
+import com.peartube.app.REMOVE_DEVICE_TEXT
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.VaultStatus
+import com.peartube.app.WriterInfo
 import com.peartube.shared.BuildProvenance
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.formatBytes
@@ -185,6 +188,8 @@ fun TvAccountScreen(model: TvModel) {
 
             // Linked Devices (hidden in Guest mode)
             val ownerCount = writers.count { it.role.equals("owner", ignoreCase = true) }
+            fun canRemove(w: WriterInfo) = !w.selfDevice && identity?.role == "owner" && identity?.madeChannel(w) != true &&
+                (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
             if (!isGuest && writers.isNotEmpty()) {
                 item {
                     Column(
@@ -195,11 +200,12 @@ fun TvAccountScreen(model: TvModel) {
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text("Paired Devices (${writers.size})", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        if (writers.any(::canRemove)) {
+                            Text(REMOVE_DEVICE_TEXT, color = TvDim, fontSize = 15.sp)
+                        }
                         writers.forEach { w ->
                             val customAlias = w.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                             val title = customAlias ?: if (w.selfDevice) "This TV" else "Paired device (${w.key.take(6)})"
-                            val canRemove = !w.selfDevice && identity?.role == "owner" &&
-                                (!w.role.equals("owner", ignoreCase = true) || ownerCount > 1)
                             Column(
                                 Modifier
                                     .fillMaxWidth()
@@ -226,12 +232,15 @@ fun TvAccountScreen(model: TvModel) {
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        if (identity?.madeChannel(w) == true) {
+                                            Text(CREATOR_DEVICE_TEXT, color = TvDim, fontSize = 15.sp)
+                                        }
                                     }
                                     TvFocusButton("Rename", onClick = {
                                         renameKey = w.key
                                         renameDraft = customAlias.orEmpty()
                                     })
-                                    if (canRemove) {
+                                    if (canRemove(w)) {
                                         TvFocusButton("Remove", accent = TvDanger, onClick = { model.revokeWriter(w.key) })
                                     }
                                 }

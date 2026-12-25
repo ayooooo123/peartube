@@ -194,6 +194,11 @@ pub struct Entry {
     pub music: Option<MusicMeta>,
 }
 
+/// Every screen that can remove a device shows this before the click.
+pub const REMOVE_DEVICE_TEXT: &str = "This stops PearTube on that device from posting. It does not lock out a person who has that device or your 12 words. They can link again, post or remove videos, and read your account data.";
+/// The engine refuses this removal with the same sentence.
+pub const CREATOR_DEVICE_TEXT: &str = "This device made the channel and cannot be removed yet.";
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriterInfo {

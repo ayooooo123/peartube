@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -27,9 +29,11 @@ import androidx.compose.ui.test.performTextInput
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalIndexerConfig
 import com.peartube.app.ExternalStreamingConfig
+import com.peartube.app.IdentityInfo
 import com.peartube.app.PendingCast
 import com.peartube.app.ShadowLanTvDiscovery
 import com.peartube.app.ShadowNoEngineBridge
+import com.peartube.app.WriterInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -124,6 +128,28 @@ class SettingsRoomTest {
         tap("About & support")
         show("About this build")
         show("Share diagnostics")
+    }
+
+    // Two owners besides this phone, so only the creator's own rule can take its button away.
+    @Test fun aLinkedDeviceCanBeRemovedAndTheDeviceThatMadeTheChannelCannot() {
+        val creator = "a".repeat(64)
+        model.identity.value = IdentityInfo(
+            channel = creator, role = "owner",
+            writers = listOf(
+                WriterInfo(key = creator, role = "owner", alias = "Test Mac"),
+                WriterInfo(key = "b".repeat(64), role = "owner", alias = "Test phone", selfDevice = true),
+                WriterInfo(key = "c".repeat(64), role = "owner", alias = "Test TV"),
+            ),
+        )
+        activity.setContent { SettingsScreen(model) }
+        tap("Sharing")
+        show("Test Mac")
+        rule.onAllNodesWithText("Remove").assertCountEquals(1)
+        show("This device made the channel and cannot be removed yet.")
+        show(
+            "This stops PearTube on that device from posting. It does not lock out a person who has that device or " +
+                "your 12 words. They can link again, post or remove videos, and read your account data.",
+        )
     }
 
     @Test fun theCastPickerLeadsToDiscoveryAndPairingWithoutDroppingThePendingItem() {

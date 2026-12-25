@@ -19,6 +19,7 @@ use peartube::external_api::{
     MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label, indexer_label,
 };
 use peartube::video_queue::{VideoQueueItem, build_library_series_queue};
+use peartube::worker::{CREATOR_DEVICE_TEXT, REMOVE_DEVICE_TEXT};
 use serde_json::{Value, json};
 
 use crate::TvReceiverApp;
@@ -519,6 +520,10 @@ impl TvReceiverApp {
         let identity = shown_identity(self.link, self.identity.as_ref());
         let writers = identity.map(|i| i.writers.clone()).unwrap_or_default();
         let can_revoke = identity.and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
+        // A channel's key is the writer key of the device that made it.
+        let channel = identity.map(|i| i.channel.clone()).unwrap_or_default();
+        let remove_text = (can_revoke && writers.iter().any(|w| !w.self_device && w.key != channel))
+            .then(|| div().text_sm().text_color(rgb(DIM)).child(REMOVE_DEVICE_TEXT));
 
         v_flex()
             .gap_5()
@@ -566,8 +571,9 @@ impl TvReceiverApp {
             .when(!writers.is_empty(), |col| {
                 col.child(card_box(
                     "Linked Devices",
-                    v_flex().gap_2().children(writers.into_iter().enumerate().map(|(i, w)| {
+                    v_flex().gap_2().children(remove_text).children(writers.into_iter().enumerate().map(|(i, w)| {
                         let wkey = w.key.clone();
+                        let made_channel = w.key == channel;
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -577,9 +583,12 @@ impl TvReceiverApp {
                             .child(
                                 v_flex()
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if w.self_device { format!("{} (This TV)", if w.alias.is_empty() { &w.key } else { &w.alias }) } else if w.alias.is_empty() { w.key.clone() } else { w.alias.clone() }))
-                                    .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key))),
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key)))
+                                    .when(made_channel, |info| {
+                                        info.child(div().text_xs().text_color(rgb(DIM)).child(CREATOR_DEVICE_TEXT))
+                                    }),
                             )
-                            .when(can_revoke && !w.self_device, |row| {
+                            .when(can_revoke && !w.self_device && !made_channel, |row| {
                                 row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
                                     this.revoke_writer(wkey.clone(), cx);
                                 })))

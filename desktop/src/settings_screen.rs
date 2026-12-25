@@ -462,6 +462,19 @@ impl PearTube {
                                     ),
                             ))
                         })
+                        .when(self.settings.history_stays_here, |this| {
+                            this.child(card_section(
+                                "History on this Mac",
+                                "The history and follows from before the link stay on this device and are not added to the linked account.",
+                                h_flex().child(
+                                    Button::new("add-history-before-link")
+                                        .small()
+                                        .disabled(self.pair_busy)
+                                        .label("Add history and follows from before the link")
+                                        .on_click(cx.listener(|this, _, _, cx| this.add_history_from_before_link(cx))),
+                                ),
+                            ))
+                        })
                         .when(!first_run, |this| this.child(self.render_meta_card(form, cx)))
                         .when(!first_run, |this| this.child(self.render_external_settings_card(form, cx)))
                         .child(card_section(

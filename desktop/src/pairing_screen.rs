@@ -1191,7 +1191,7 @@ impl PearTube {
                 "Yes",
                 "Adds watch history, followed channels, creators and visited Soulseek shelves. Newer entries in your account stay.",
                 "Not now",
-                "Nothing is sent. The history and follows stay on this Mac.",
+                "They stay on this device and are not added to the linked account. You can add them later in Settings.",
             )
         } else {
             (

@@ -6867,6 +6867,42 @@ impl PearTube {
         );
     }
 
+    /// The later "Yes" to the question of a link. The history stays marked as not added until the engine took it.
+    pub fn add_history_from_before_link(&mut self, cx: &mut Context<Self>) {
+        if self.vault.configured && self.vault.locked {
+            self.show_notice("Unlock the vault first.".into(), cx);
+            return;
+        }
+        let mut settings = personal_files::settings_for_link(&self.settings, true);
+        keychain::zeroize_string(&mut settings.mnemonic);
+        let own = self.status.as_ref().map(|s| s.channel.clone()).unwrap_or_default();
+        settings.sources.retain(|s| !s.key.eq_ignore_ascii_case(&own));
+        let history = History::new(&self.watch_history, &self.visited_shelves, &self.discover_creators);
+        self.pair_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = match worker() {
+                Ok(w) => send_own_records(w, &settings, &history).await,
+                Err(_) => false,
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pair_busy = false;
+                if !sent {
+                    this.fail("Not everything was added. Try again.".into(), cx);
+                    return;
+                }
+                this.settings.history_stays_here = false;
+                if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
+                    this.fail(err, cx);
+                    return;
+                }
+                this.show_notice("History and follows added to your account.".into(), cx);
+                this.sync_from_account(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Closing the question about history alone means "Not now". With published files the link stops.
     pub fn cancel_local_migration(&mut self, cx: &mut Context<Self>) {
         if self.pending_local_migration.as_ref().is_some_and(|mig| mig.local_item_count == 0) {
@@ -9944,11 +9980,14 @@ async fn follow(this: WeakEntity<PearTube>, mut window_shown: UnboundedReceiver<
 
 /// Sends what this Mac holds to the private account (`personal_files::records`). The engine keeps a write on disk
 /// until the account can take it.
-async fn send_own_records(w: &Worker, settings: &Settings, history: &History) {
+/// Returns whether the engine took every record.
+async fn send_own_records(w: &Worker, settings: &Settings, history: &History) -> bool {
     let held = w.account_state().await.map(personal_files::held_values).unwrap_or_default();
+    let mut all = true;
     for (key, value) in personal_files::records(settings, history, &held) {
-        let _ = w.account_put(&key, value).await;
+        all &= w.account_put(&key, value).await.is_ok();
     }
+    all
 }
 
 /// Writes plain records to the account. One that the account refuses stays in its plain file for the next sync.

@@ -773,6 +773,10 @@ mod tests {
         assert_eq!(started.sources, settings().sources, "the follows stay here");
         assert_eq!(strip_held(&started, &HashMap::new()).sources, settings().sources);
         assert_eq!(dir.json(WATCH_FILE), TempDir::with_records().json(WATCH_FILE), "the history stays here");
+        // The button in Settings sends the same records as a "Yes" at the link.
+        let yes = records(&settings_for_link(&settings(), true), &history(), &HashMap::new());
+        assert!(!yes.is_empty());
+        assert_eq!(records(&settings_for_link(&started, true), &history(), &HashMap::new()), yes, "added later");
     }
 
     #[test]

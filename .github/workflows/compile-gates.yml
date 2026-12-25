@@ -110,8 +110,14 @@ jobs:
           device=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][-1].udid')
           xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug \
             -destination "platform=iOS Simulator,id=$device" -derivedDataPath ios/build/derived \
-            -parallel-testing-enabled NO -only-testing:PearTubeTests/LocalStateSafetyTests \
+            -parallel-testing-enabled NO -resultBundlePath ios/build/saved-data.xcresult \
+            -only-testing:PearTubeTests/LocalStateSafetyTests -only-testing:PearTubeTests/StoreBackupTests \
             ARCHS=arm64 CODE_SIGNING_ALLOWED=NO test-without-building
+          # xcodebuild also succeeds when a test is skipped or a class name matches nothing.
+          expected=$(cat ios/Tests/{LocalStateSafety,StoreBackup}Tests.swift | grep -cE '^ *func test')
+          passed=$(xcrun xcresulttool get test-results summary --path ios/build/saved-data.xcresult | jq .passedTests)
+          echo "$passed of $expected saved-data tests passed"
+          [ "$passed" -eq "$expected" ]
 
   ios:
     needs: [changes, ios-build]

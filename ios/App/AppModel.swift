@@ -779,7 +779,7 @@ final class AppModel: ObservableObject {
             var sanitized = next
             sanitized.mnemonic = ""
             try saveSettingsToDisk(sanitized)
-            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
+            recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop(byPerson: false)
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
             workerRestartsLeft = Self.workerRestartLimit
@@ -5719,7 +5719,7 @@ final class AppModel: ObservableObject {
         clearVideoQueueState()
         clearActiveExternalPlayback()
         player.close()
-        music.stop()
+        music.stop(byPerson: false)
         settings = next
         entries = []
         status = [:]

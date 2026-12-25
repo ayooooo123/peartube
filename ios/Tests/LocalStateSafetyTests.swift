@@ -340,6 +340,83 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertFalse(model.watchClearWaiting)
     }
 
+    // MARK: The time of the music queue
+
+    /// Another device saved its queue, then the person changed the one here: that is the newer queue.
+    func testQueueChangedAfterANewerAccountQueueIsKeptAndSent() async throws {
+        let model = try await startWithSeededFiles(account: .hasNewerQueue) {
+            let controller = self.restoredMusic(updatedAt: 1_700_000_000_000)
+            controller.onSaveState = { try? AppStorage().save($0, name: self.music) }
+            controller.cycleRepeat()
+        }
+        await model.refresh()
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t1", "t2", "t3"])
+    }
+
+    func testEveryQueueChangeOfThePersonGetsANewTime() {
+        // The other device's clock is a day ahead: the change here must still count as later.
+        let before = Date().timeIntervalSince1970 * 1000 + 86_400_000
+        let changes: [(String, (MusicController) -> Void)] = [
+            ("play next", { $0.playNext([$0.queue[0]], sourceLabel: "Demo") }),
+            ("play last", { $0.playLast([$0.queue[0]], sourceLabel: "Demo") }),
+            ("shuffle", { $0.toggleShuffle() }),
+            ("repeat", { $0.cycleRepeat() }),
+            ("remove", { $0.removeFromQueue(atOrderIndex: 2) }),
+            ("clear up next", { $0.clearUpNext() }),
+            ("seek", { $0.seek(5_000) }),
+            ("move to a track", { $0.place(atOrderIndex: 2, ms: 5_000) }),
+            ("stop and clear", { $0.stop() })
+        ]
+        for (name, change) in changes {
+            let controller = restoredMusic(updatedAt: before)
+            var stored: PersistedMusicState?
+            controller.onSaveState = { stored = $0 }
+            change(controller)
+            XCTAssertGreaterThan(stored?.updatedAt ?? 0, before, name)
+        }
+    }
+
+    /// Else a phone that only opens would replace the newer queue of another device.
+    func testSavesWithoutAChangeKeepTheTime() {
+        let controller = restoredMusic(updatedAt: 1_700_000_000_000)
+        XCTAssertEqual(controller.updatedAt, 1_700_000_000_000, "Restored")
+        controller.pause()
+        XCTAssertEqual(controller.updatedAt, 1_700_000_000_000, "It was paused already")
+
+        var other = PersistedMusicState()
+        other.queueKeys = ["t1"]
+        other.order = [0]
+        other.updatedAt = 1_750_000_000_000
+        controller.applySyncedState(other, catalog: demoCatalog)
+        XCTAssertEqual(controller.queue.count, 1)
+        XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The time of the other device")
+
+        controller.stop(byPerson: false)
+        XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The app restarts its engine")
+    }
+
+    private var demoCatalog: LibraryCatalog {
+        LibraryCatalog.build(entries: (1 ... 3).map { (track: Int) in
+            MediaEntry(
+                key: "t\(track)", mediaID: "album:T:s01e0\(track)", title: "Demo Artist · Demo Album", size: 1_000,
+                local: true, streamURL: "/missing/t\(track)", seasonNumber: 1, episodeNumber: track, seriesKey: "album:T",
+                music: MusicMeta(title: "Demo \(track)", artist: "Demo Artist")
+            )
+        })
+    }
+
+    private func restoredMusic(updatedAt: Double) -> MusicController {
+        var saved = PersistedMusicState()
+        saved.queueKeys = ["t1", "t2", "t3"]
+        saved.order = [0, 1, 2]
+        saved.updatedAt = updatedAt
+        let controller = MusicController()
+        controller.loadPersisted(saved)
+        controller.restoreIfNeeded(catalog: demoCatalog)
+        XCTAssertEqual(controller.queue.count, 3)
+        return controller
+    }
+
     // MARK: Recent watches stay on the device
 
     func testRecentWatchesStayUntilAKeyCanSealThem() async throws {
@@ -358,6 +435,13 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertTrue(exists(sealedRecents), "Recent watches need a sealed copy")
         XCTAssertFalse(exists(recents))
         XCTAssertEqual(model.recentWatches.map(\.id), ["film"])
+    }
+
+    func testFailedSealedWriteKeepsThePlainFile() throws {
+        let storage = try AppStorage()
+        try storage.save([recent("film")], name: recents)
+        XCTAssertThrowsError(try storage.writeSealed(Data("sealed".utf8), name: "no-such-folder/file", replacing: recents))
+        XCTAssertTrue(exists(recents))
     }
 
     // MARK: A sealed file does not open
@@ -411,7 +495,7 @@ final class LocalStateSafetyTests: XCTestCase {
 
     /// How the fake account answers a write.
     private enum Account: String {
-        case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory
+        case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
         case queuesClear, refusesFirstClear, opensAfterClear, switchesAfterClear, aheadClear, removesHistoryRowB
     }
 
@@ -531,6 +615,7 @@ final class LocalStateSafetyTests: XCTestCase {
             const mode = '\#(account.rawValue)'
             const raw = {}
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
+            if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
             const historyWrites = []
             const storedTwice = []
             const changes = []
@@ -594,7 +679,7 @@ final class LocalStateSafetyTests: XCTestCase {
                 })
                 """
             )
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, changes,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, changes, accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String, at watchedAtMs: Int64 = 1_700_000_000_000) -> RecentWatchItem {

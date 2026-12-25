@@ -999,10 +999,36 @@ struct AppStorage {
         node = root.appendingPathComponent("node", isDirectory: true)
         privateFiles = root.appendingPathComponent("private", isDirectory: true)
         for folder in [root, node, privateFiles] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
-        var folder = node
+        try Self.excludeFromBackup(node)
+        excludeOldStoresFromBackup()
+        try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: privateFiles.path)
+    }
+    private static func excludeFromBackup(_ url: URL) throws {
+        var folder = url
         var values = URLResourceValues(); values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
-        try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: privateFiles.path)
+    }
+    /// Builds before #769 kept each engine store in `trackers/<folder>`. The worklet can move such a folder to `node`
+    /// (worklet/helpers.js), and only a mark on the folder itself moves with it. A folder that cannot be marked does
+    /// not stop the start. The log has only the error code: the error text can name the folder, which is a channel key.
+    private func excludeOldStoresFromBackup() {
+        let fm = FileManager.default
+        let trackers = root.appendingPathComponent("trackers", isDirectory: true)
+        guard fm.fileExists(atPath: trackers.path) else { return }
+        func attempt(_ work: () throws -> Void) {
+            do { try work() } catch {
+                let error = error as NSError
+                print("Could not exclude an old store from backup: \(error.domain) \(error.code)")
+            }
+        }
+        attempt { try Self.excludeFromBackup(trackers) }
+        attempt {
+            for store in try fm.contentsOfDirectory(at: trackers, includingPropertiesForKeys: [.isDirectoryKey]) {
+                attempt {
+                    if try store.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true { try Self.excludeFromBackup(store) }
+                }
+            }
+        }
     }
     var soundfont: URL { privateFiles.appendingPathComponent("soundfont.sf2") }
     func load<T: Decodable>(_ name: String, fallback: T) -> T {

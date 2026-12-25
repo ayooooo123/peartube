@@ -28,10 +28,12 @@ import com.peartube.shared.DiscoverAccountKeyLogic
 import com.peartube.shared.MediaOpenReq
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
-import com.peartube.shared.SealedFurthest
+import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SealedPersonalBlob
+import com.peartube.shared.SealedSnapshot
 import com.peartube.shared.SimilarTitlesLogic
+import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
@@ -1100,6 +1102,8 @@ class AppModel(private val app: Application) {
     @Volatile private var manualVaultLocked = false
     @Volatile private var promptedForCurrentLock = false
     @Volatile private var vaultScrubInFlight = false
+    /** Plain files move into the account once per unlock; what the account refused waits for the next unlock. */
+    private var vaultMoveTried = false
     private val _onboardingPhrase = MutableStateFlow<RecoveryPhraseDraft?>(null)
     val onboardingPhrase: StateFlow<RecoveryPhraseDraft?> = _onboardingPhrase.asStateFlow()
     val onboardingBusy = MutableStateFlow(false)
@@ -1303,16 +1307,21 @@ class AppModel(private val app: Application) {
     val onboardingCompleted = MutableStateFlow(
         loadOnboardingCompleted() || settings.value.hasSources || watchHistory.value.isNotEmpty() || vaultStatus.value.configured,
     )
-    private val historyWrites = Channel<Map<String, WatchProgress>>(Channel.CONFLATED)
+    private val historyWrites = Channel<SealedSnapshot<Map<String, WatchProgress>>>(Channel.CONFLATED)
 
     /**
-     * Furthest positions while a vault is set up, kept in the sealed file ([SealedFurthest]). The account carries
-     * the resume point only, so this is their one durable copy. All disk work for it runs on [furthestIo] in order.
+     * Furthest positions while a vault is set up, kept in the sealed file. The account carries the resume point
+     * only, so this is their one durable copy. All disk work for it runs on [furthestIo] in order.
      */
-    private val sealedFurthestFile = AtomicFile(File(dataDir, SealedFurthest.FILE_NAME))
-    private val sealedHistoryFile = AtomicFile(File(dataDir, SealedPersonalBlob.WATCH_HISTORY_FILE))
-    private val sealedRecentWatchesFile = AtomicFile(File(dataDir, SealedPersonalBlob.RECENT_WATCHES_FILE))
-    private val furthestStore = SealedFurthestStore(write = ::writeSealedFurthest)
+    private val sealedFurthest = SealedFile.furthest(dataDir)
+    private var furthestWhole = false
+    private val furthestStore = SealedFurthestStore(write = { sealedFurthest.save(it, furthestWhole) })
+    private val sealedHistory = SealedFile.watchHistory(dataDir)
+    private val sealedRecentWatches = SealedFile.recentWatches(dataDir)
+
+    /** True while memory holds all that the sealed file holds; until then a write merges and never replaces. */
+    @Volatile private var historyWhole = false
+    @Volatile private var recentWatchesWhole = false
     private val furthestIo = Dispatchers.IO.limitedParallelism(1)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val personalStateIo = Dispatchers.IO.limitedParallelism(1)
@@ -1462,7 +1471,7 @@ class AppModel(private val app: Application) {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val recentWatchIo = Dispatchers.IO.limitedParallelism(1)
     private val recentWatchesFile = AtomicFile(File(dataDir, "recent-watches.json"))
-    private val recentWatchWrites = Channel<List<RecentWatchEntry>>(Channel.CONFLATED)
+    private val recentWatchWrites = Channel<SealedSnapshot<List<RecentWatchEntry>>>(Channel.CONFLATED)
     private val enrichedGenreImdbIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private var homeCatalogShelvesJob: Job? = null
     private var watchMovieShelvesJob: Job? = null
@@ -2008,8 +2017,14 @@ class AppModel(private val app: Application) {
         autoUnlockRequested.value = false
     }
 
-    private fun saveSettingsToDisk(next: Settings, vaultConfigured: Boolean = vaultStatus.value.configured) {
-        next.withoutMnemonic().forDisk(vaultConfigured).save(dataDir)
+    /** With a vault, [moved] names the account keys whose plain copy may leave the file (see [forVaultDisk]). */
+    private fun saveSettingsToDisk(
+        next: Settings,
+        vaultConfigured: Boolean = vaultStatus.value.configured,
+        moved: Set<String> = emptySet(),
+    ) {
+        val clean = next.withoutMnemonic()
+        (if (vaultConfigured) clean.forVaultDisk(Settings.load(dataDir), moved) else clean).save(dataDir)
     }
 
     private fun markOnboardingCompleted() {
@@ -2584,34 +2599,14 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun loadWatchHistory(): Map<String, WatchProgress> = runCatching {
-        val json = JSONObject(historyFile.openRead().bufferedReader().use { it.readText() })
-        json.keys().asSequence().associateWith { WatchProgress.from(json.getJSONObject(it)) }
-    }.getOrDefault(emptyMap())
+    private fun loadWatchHistory(): Map<String, WatchProgress> = readPlainHistory(historyFile).value
 
     private fun historyFurthest(history: Map<String, WatchProgress>): Map<String, Long> =
         buildMap { for ((k, p) in history) if (p.furthestMs > 0L) put(k, p.furthestMs) }
 
-    /** The sealed furthest positions; an absent or unreadable file reads as empty. Call off the main thread. */
-    private fun readSealedFurthest(): Map<String, Long> = runCatching {
-        if (!sealedFurthestFile.baseFile.isFile) return@runCatching emptyMap()
-        SealedFurthest.open(sealedFurthestFile.readFully(), SealedFurthest.keystoreKey()) ?: emptyMap()
-    }.getOrDefault(emptyMap())
-
-    /** True once [map] is sealed on disk. Call off the main thread. */
-    private fun writeSealedFurthest(map: Map<String, Long>): Boolean {
-        var stream: java.io.FileOutputStream? = null
-        return try {
-            val bytes = SealedFurthest.seal(map, SealedFurthest.keystoreKey())
-            stream = sealedFurthestFile.startWrite()
-            stream.write(bytes)
-            sealedFurthestFile.finishWrite(stream)
-            true
-        } catch (_: Exception) {
-            stream?.let(sealedFurthestFile::failWrite)
-            false
-        }
-    }
+    /** The sealed furthest positions that open now. Call on [furthestIo]. */
+    private fun readSealedFurthest(): Map<String, Long> =
+        sealedFurthest.load().also { furthestWhole = it.whole }.value.orEmpty()
 
     /** After an unlock: raise the watched marks from the sealed file; the resume points stay as they are. */
     private suspend fun loadVaultFurthest() {
@@ -2627,66 +2622,23 @@ class AppModel(private val app: Application) {
         if (vaultStatus.value.configured) withContext(furthestIo) { furthestStore.flush() }
     }
 
-    private fun readSealedWatchHistory(): Map<String, WatchProgress> = runCatching {
-        if (!sealedHistoryFile.baseFile.isFile) return@runCatching emptyMap()
-        val raw = SealedPersonalBlob.openString(sealedHistoryFile.readFully(), SealedPersonalBlob.keystoreKey())
-            ?: return@runCatching emptyMap()
-        SealedPersonalBlob.decodeWatchHistory(raw)
-    }.getOrDefault(emptyMap())
-
-    private fun writeSealedWatchHistory(history: Map<String, WatchProgress>): Boolean {
-        var stream: java.io.FileOutputStream? = null
-        return try {
-            val bytes = SealedPersonalBlob.sealString(
-                SealedPersonalBlob.encodeWatchHistory(history),
-                SealedPersonalBlob.keystoreKey(),
-            )
-            stream = sealedHistoryFile.startWrite()
-            stream.write(bytes)
-            sealedHistoryFile.finishWrite(stream)
-            true
-        } catch (_: Exception) {
-            stream?.let(sealedHistoryFile::failWrite)
-            false
-        }
-    }
-
-    private fun readSealedRecentWatches(): List<RecentWatchEntry> = runCatching {
-        if (!sealedRecentWatchesFile.baseFile.isFile) return@runCatching emptyList()
-        val raw = SealedPersonalBlob.openString(sealedRecentWatchesFile.readFully(), SealedPersonalBlob.keystoreKey())
-            ?: return@runCatching emptyList()
-        RecentWatchStoreLogic.fromJsonString(raw)
-    }.getOrDefault(emptyList())
-
-    private fun writeSealedRecentWatches(items: List<RecentWatchEntry>): Boolean {
-        var stream: java.io.FileOutputStream? = null
-        return try {
-            val bytes = SealedPersonalBlob.sealString(
-                RecentWatchStoreLogic.toJsonString(items),
-                SealedPersonalBlob.keystoreKey(),
-            )
-            stream = sealedRecentWatchesFile.startWrite()
-            stream.write(bytes)
-            sealedRecentWatchesFile.finishWrite(stream)
-            true
-        } catch (_: Exception) {
-            stream?.let(sealedRecentWatchesFile::failWrite)
-            false
-        }
-    }
-
     private suspend fun loadVaultPersonalState() {
         val loaded = withContext(personalStateIo) {
             if (!vaultStatus.value.configured || vaultStatus.value.locked) {
                 null
             } else {
-                readSealedWatchHistory() to readSealedRecentWatches()
+                sealedHistory.load() to sealedRecentWatches.load()
             }
         } ?: return
         if (!vaultStatus.value.configured || vaultStatus.value.locked) return
-        val (diskHistory, diskRecent) = loaded
+        val diskHistory = loaded.first.value.orEmpty()
+        val diskRecent = loaded.second.value.orEmpty()
         if (diskHistory.isNotEmpty()) {
-            val mergedHistory = SealedPersonalBlob.mergeWatchHistory(watchHistory.value, diskHistory)
+            // The watched marks may have loaded first, when this history was not there to raise.
+            val mergedHistory = WatchProgress.withFurthest(
+                SealedPersonalBlob.mergeWatchHistory(watchHistory.value, diskHistory),
+                furthestStore.current().orEmpty(),
+            )
             if (mergedHistory != watchHistory.value) {
                 watchHistory.value = mergedHistory
             }
@@ -2699,16 +2651,23 @@ class AppModel(private val app: Application) {
                 refreshBecauseYouWatchedShelves(force = false)
             }
         }
+        historyWhole = loaded.first.whole
+        recentWatchesWhole = loaded.second.whole
     }
 
     private suspend fun flushVaultPersonalState() {
         if (!vaultStatus.value.configured || vaultStatus.value.locked) return
-        val historySnapshot = watchHistory.value
-        val recentSnapshot = _recentWatches.value
-        withContext(personalStateIo) {
-            if (historySnapshot.isNotEmpty()) writeSealedWatchHistory(historySnapshot)
-            if (recentSnapshot.isNotEmpty()) writeSealedRecentWatches(recentSnapshot)
-        }
+        val history = SealedSnapshot(watchHistory.value, historyWhole)
+        val recent = SealedSnapshot(_recentWatches.value, recentWatchesWhole)
+        withContext(personalStateIo) { sealPersonalState(history, recent) }
+    }
+
+    private fun sealPersonalState(
+        history: SealedSnapshot<Map<String, WatchProgress>>,
+        recent: SealedSnapshot<List<RecentWatchEntry>>,
+    ) {
+        if (history.value.isNotEmpty()) sealedHistory.save(history.value, history.whole)
+        if (recent.value.isNotEmpty()) sealedRecentWatches.save(recent.value, recent.whole)
     }
 
     /** [atStart]: the user went back to the start, so a [positionMs] of 0 is the resume point, not a missing one. */
@@ -2726,7 +2685,7 @@ class AppModel(private val app: Application) {
         val vaulted = vaultStatus.value.configured
         if (!locked) {
             watchHistory.value = watchHistory.value + (entry.key to progress)
-            historyWrites.trySend(watchHistory.value)
+            historyWrites.trySend(SealedSnapshot(watchHistory.value, historyWhole))
             if (vaulted) {
                 furthestStore.raise(entry.key, progress.furthestMs)
                 if (forceSync) scope.launch { flushVaultFurthest() } else furthestWrites.trySend(Unit)
@@ -6011,7 +5970,7 @@ class AppModel(private val app: Application) {
         scope.launch(recentWatchIo) {
             if (!(vaultStatus.value.configured && vaultStatus.value.locked)) {
                 val loaded = if (vaultStatus.value.configured) {
-                    withContext(personalStateIo) { readSealedRecentWatches() }
+                    withContext(personalStateIo) { sealedRecentWatches.load().value.orEmpty() }
                 } else {
                     loadRecentWatchesFromDisk()
                 }
@@ -6026,10 +5985,10 @@ class AppModel(private val app: Application) {
             for (items in recentWatchWrites) {
                 if (vaultStatus.value.configured) {
                     if (!vaultStatus.value.locked) {
-                        withContext(personalStateIo) { writeSealedRecentWatches(items) }
+                        withContext(personalStateIo) { sealedRecentWatches.save(items.value, items.whole) }
                     }
                 } else {
-                    saveRecentWatchesToDisk(items)
+                    saveRecentWatchesToDisk(items.value)
                 }
             }
         }
@@ -6044,12 +6003,12 @@ class AppModel(private val app: Application) {
             for (history in historyWrites) {
                 if (vaultStatus.value.configured) {
                     if (!vaultStatus.value.locked) {
-                        writeSealedWatchHistory(history)
+                        sealedHistory.save(history.value, history.whole)
                     }
                     continue
                 }
                 val json = JSONObject()
-                history.forEach { (key, progress) -> json.put(key, progress.json()) }
+                history.value.forEach { (key, progress) -> json.put(key, progress.json()) }
                 var stream: java.io.FileOutputStream? = null
                 try {
                     stream = historyFile.startWrite()
@@ -7474,18 +7433,21 @@ class AppModel(private val app: Application) {
             "Biometrics / PIN",
         ).joinToString(" · ")
         scope.launch {
+            var newKeyId = ""
             try {
                 when (
                     val outcome = enrollBiometricVaultFlow(
                         deviceLabel = deviceLabel,
                         canAuthenticate = vaultKeychain::canAuthenticate,
+                        refusal = ::vaultSetupRefusal,
                         enrollAndWrap = { vmkBytes ->
                             suspendCancellableCoroutine { cont ->
                                 vaultKeychain.enrollAndWrap(
                                     activity = activity,
                                     vmkBytes = vmkBytes,
-                                    onSuccess = {
-                                        if (cont.isActive) cont.resume(Result.success(Unit))
+                                    onSuccess = { id ->
+                                        newKeyId = id
+                                        if (cont.isActive) cont.resume(Result.success(Unit)) else vaultKeychain.discard(id)
                                     },
                                     onError = { msg ->
                                         if (cont.isActive) cont.resume(Result.failure(IllegalStateException(msg)))
@@ -7494,7 +7456,13 @@ class AppModel(private val app: Application) {
                             }
                         },
                         vaultSetup = { params -> worker.vaultSetup(params) },
-                        clearStoredKey = vaultKeychain::clearStoredKey,
+                        onSaved = { vaultKeychain.activate(newKeyId) },
+                        clearStoredKey = {
+                            // The engine can have saved the vault although its reply was lost. Only proof that there
+                            // is no vault makes the new key useless.
+                            val after = currentVaultStatus()
+                            if (after != null && !after.configured && !vaultEncExistsOnDisk()) vaultKeychain.discard(newKeyId)
+                        },
                     )
                 ) {
                     is VaultEnrollmentResult.Success -> {
@@ -7518,10 +7486,34 @@ class AppModel(private val app: Application) {
         }
     }
 
-    fun unlockVaultWithBiometrics(activity: FragmentActivity) {
+    private suspend fun currentVaultStatus(): VaultStatus? = try {
+        withTimeoutOrNull(10_000L) { worker.vaultStatus() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Why this phone must not get a new vault now, or null. A phone with any sign of a vault keeps that vault. */
+    private suspend fun vaultSetupRefusal(): String? {
+        val live = currentVaultStatus()
+            ?: return "PearTube could not check the vault on this phone. Nothing was changed. Try again."
+        return when {
+            live.configured && live.locked -> "This phone already has a vault. Unlock it first. Nothing was changed."
+            !live.configured && (vaultKeychain.mayHoldVaultKey() || vaultEncExistsOnDisk()) ->
+                "This phone already has a vault key, so PearTube did not make a new one. Nothing was changed."
+            else -> null
+        }
+    }
+
+    fun unlockVaultWithBiometrics(activity: FragmentActivity) = unlockVaultWithKeys(activity, vaultKeychain.storedKeyIds())
+
+    /** Tries the first of [keyIds]; if the engine does not accept that key, it asks again for the next one. */
+    private fun unlockVaultWithKeys(activity: FragmentActivity, keyIds: List<String>) {
         if (vaultBusy.value) return
         if (activity.isFinishing || activity.isDestroyed) return
-        if (!vaultKeychain.hasStoredKey()) {
+        val keyId = keyIds.firstOrNull()
+        if (keyId == null) {
             vaultError.value = "No biometric vault key is stored on this device."
             return
         }
@@ -7535,6 +7527,7 @@ class AppModel(private val app: Application) {
         autoUnlockRequested.value = false
         vaultKeychain.authenticateAndUnwrap(
             activity = activity,
+            id = keyId,
             onSuccess = { vmkBytes ->
                 val vmkHex = try {
                     VaultKeychain.bytesToHex(vmkBytes)
@@ -7542,6 +7535,8 @@ class AppModel(private val app: Application) {
                     VaultKeychain.zeroize(vmkBytes)
                 }
                 scope.launch {
+                    var tryNextKey = false
+                    var keyOpenedVault = true
                     try {
                         applyBackgroundPolicy(forceResume = true)
                         val unlockParams = JSONObject().put("vmkHex", vmkHex)
@@ -7569,11 +7564,17 @@ class AppModel(private val app: Application) {
                                         worker.vaultUnlock(unlockParams)
                                     } ?: throw IllegalStateException("Vault unlock timed out. Tap Unlock to try again.")
                                 } else {
+                                    // Open already: that does not show which key opened it.
+                                    keyOpenedVault = false
                                     VaultUnlockResult(status = st, pending = emptyList())
                                 }
                             } else {
                                 throw firstErr
                             }
+                        }
+                        if (keyOpenedVault && unlocked.status.configured && !unlocked.status.locked) {
+                            runCatching { vaultKeychain.keepOnly(keyId) }
+                                .onFailure { android.util.Log.w("PearTube", "removing unused vault keys failed", it) }
                         }
                         pendingVaultLock = false
                         manualVaultLocked = false
@@ -7590,9 +7591,11 @@ class AppModel(private val app: Application) {
                         if (e is CancellationException) throw e
                         android.util.Log.e("PearTube", "unlockVaultWithBiometrics failed: ${e.message}", e)
                         vaultError.value = e.message ?: "Could not unlock vault."
+                        tryNextKey = e is WorkerException && keyIds.size > 1
                     } finally {
                         vaultBusy.value = false
                     }
+                    if (tryNextKey) unlockVaultWithKeys(activity, keyIds.drop(1))
                 }
             },
             onFailure = { failure ->
@@ -7666,6 +7669,7 @@ class AppModel(private val app: Application) {
             // A new vault seals the saved queue at once.
             if (!prev.configured) music.persistNow(notifyRemote = false)
         }
+        if (!next.configured || next.locked) vaultMoveTried = false
         if (next.configured && next.locked) {
             lockMusic()
             clearSensitiveInMemoryState()
@@ -7679,13 +7683,14 @@ class AppModel(private val app: Application) {
         if (next.configured && !next.locked) {
             // After a lock, load again even if the queued lock has not run yet: both run on furthestIo in order.
             if (prev.locked || !furthestStore.loaded) scope.launch { loadVaultFurthest() }
-            if (prev.locked || watchHistory.value.isEmpty() || _recentWatches.value.isEmpty()) {
+            if (prev.locked || !historyWhole || !recentWatchesWhole) {
                 scope.launch { loadVaultPersonalState() }
             }
             if (prev.locked) {
                 reclaimLegacyStorageOnce()
             }
-            if (hasLegacyPlaintextPersonalFiles()) {
+            if (!vaultMoveTried && hasLegacyPlaintextPersonalFiles()) {
+                vaultMoveTried = true
                 scope.launch { migrateAndScrubPlaintextPersonalFiles() }
             }
             if (!status.value?.apiUrl.isNullOrBlank()) {
@@ -7706,21 +7711,14 @@ class AppModel(private val app: Application) {
     private fun clearSensitiveInMemoryState() {
         // Clear personal browsing/history state from RAM while locked; keep active
         // MusicPlayerController, TransferService, and Cast sessions running cleanly.
-        val historySnapshot = watchHistory.value
-        val recentSnapshot = _recentWatches.value
+        val history = SealedSnapshot(watchHistory.value, historyWhole)
+        val recent = SealedSnapshot(_recentWatches.value, recentWatchesWhole)
+        historyWhole = false
+        recentWatchesWhole = false
         watchHistory.value = emptyMap()
         // Every lock path, including the auto lock: write what is still pending, then forget the map.
         scope.launch(furthestIo) { furthestStore.lock() }
-        if (vaultStatus.value.configured && (historySnapshot.isNotEmpty() || recentSnapshot.isNotEmpty())) {
-            scope.launch(personalStateIo) {
-                if (historySnapshot.isNotEmpty()) {
-                    writeSealedWatchHistory(SealedPersonalBlob.mergeWatchHistory(readSealedWatchHistory(), historySnapshot))
-                }
-                if (recentSnapshot.isNotEmpty()) {
-                    writeSealedRecentWatches(SealedPersonalBlob.mergeRecentWatches(readSealedRecentWatches(), recentSnapshot))
-                }
-            }
-        }
+        if (vaultStatus.value.configured) scope.launch(personalStateIo) { sealPersonalState(history, recent) }
         visitedShelves.value = emptyList()
         discoverCreators.value = emptyList()
         discoverCreatorsLoaded.value = false
@@ -7743,9 +7741,9 @@ class AppModel(private val app: Application) {
         vaultScrubInFlight = true
         try {
             val diskSettings = withContext(Dispatchers.IO) { Settings.load(dataDir) }
-            val diskWatch = withContext(Dispatchers.IO) { loadWatchHistory() }
-            val diskRecentWatches = withContext(Dispatchers.IO) { loadRecentWatchesFromDisk() }
-            val diskShelves = withContext(Dispatchers.IO) { loadVisitedShelves() }
+            val diskWatch = withContext(Dispatchers.IO) { readPlainHistory(historyFile) }
+            val diskRecentWatches = withContext(Dispatchers.IO) { readPlainRecentWatches(recentWatchesFile) }
+            val diskShelves = withContext(Dispatchers.IO) { readPlainShelves(visitedShelvesFile) }
             val effectiveCreators = discoverCreators.value.ifEmpty {
                 if (!status.value?.apiUrl.isNullOrBlank()) {
                     loopbackApi.listDiscoverCreators().getOrNull().orEmpty().also { loaded ->
@@ -7763,8 +7761,8 @@ class AppModel(private val app: Application) {
                 val k = spec.key.lowercase(Locale.ROOT)
                 if (k.isNotBlank()) mergedSources[k] = spec.copy(key = k)
             }
-            val mergedWatch = SealedPersonalBlob.mergeWatchHistory(diskWatch, watchHistory.value)
-            val mergedRecentWatches = SealedPersonalBlob.mergeRecentWatches(diskRecentWatches, _recentWatches.value)
+            val mergedWatch = SealedPersonalBlob.mergeWatchHistory(diskWatch.value, watchHistory.value)
+            val mergedRecentWatches = SealedPersonalBlob.mergeRecentWatches(diskRecentWatches.value, _recentWatches.value)
             if (mergedWatch != watchHistory.value) {
                 watchHistory.value = mergedWatch
             }
@@ -7772,7 +7770,7 @@ class AppModel(private val app: Application) {
                 _recentWatches.value = mergedRecentWatches
             }
             val mergedShelves = LinkedHashMap<String, VisitedShelf>()
-            (diskShelves + visitedShelves.value).forEach { shelf ->
+            (diskShelves.value + visitedShelves.value).forEach { shelf ->
                 val k = shelf.peer.lowercase(Locale.ROOT)
                 if (k.isBlank()) return@forEach
                 val existing = mergedShelves[k]
@@ -7784,7 +7782,7 @@ class AppModel(private val app: Application) {
             val effectiveBootstrap = settings.value.bootstrap.ifEmpty { diskSettings.bootstrap }
             val effectivePrivate = settings.value.privateRouting || diskSettings.privateRouting
 
-            migrateLocalStateToAccount(
+            val moved = migrateLocalStateToAccount(
                 sources = mergedSources.values.toList(),
                 watch = mergedWatch,
                 creators = effectiveCreators,
@@ -7812,26 +7810,20 @@ class AppModel(private val app: Application) {
                 furthestStore.flush()
             }
             val (historySealed, recentSealed) = withContext(personalStateIo) {
-                val histOk = mergedWatch.isEmpty() || writeSealedWatchHistory(
-                    SealedPersonalBlob.mergeWatchHistory(readSealedWatchHistory(), mergedWatch),
-                )
-                val recOk = mergedRecentWatches.isEmpty() || writeSealedRecentWatches(
-                    SealedPersonalBlob.mergeRecentWatches(readSealedRecentWatches(), mergedRecentWatches),
-                )
+                val histOk = mergedWatch.isEmpty() || sealedHistory.save(mergedWatch, whole = false)
+                val recOk = mergedRecentWatches.isEmpty() || sealedRecentWatches.save(mergedRecentWatches, whole = false)
                 histOk to recOk
             }
             withContext(Dispatchers.IO) {
-                if (furthestSealed && historySealed) {
-                    runCatching { historyFile.delete() }
-                    runCatching { File(dataDir, "watch-history.json").delete() }
-                }
-                runCatching { visitedShelvesFile.delete() }
-                runCatching { File(dataDir, "visited-shelves.json").delete() }
-                if (recentSealed) {
-                    runCatching { recentWatchesFile.delete() }
-                    runCatching { File(dataDir, "recent-watches.json").delete() }
-                }
-                runCatching { saveSettingsToDisk(scrubbedInMemory, vaultConfigured = true) }
+                if (furthestSealed && historySealed) diskWatch.retire(historyFile)
+                if (mergedShelves.values.all { shelfAccountKey(it.peer) in moved }) diskShelves.retire(visitedShelvesFile)
+                if (recentSealed) diskRecentWatches.retire(recentWatchesFile)
+                val unmoved = scrubbedInMemory.copy(
+                    sources = mergedSources.values.toList(),
+                    relayThrough = effectiveRelays,
+                    bootstrap = effectiveBootstrap,
+                )
+                runCatching { saveSettingsToDisk(unmoved, vaultConfigured = true, moved = moved) }
             }
         } finally {
             vaultScrubInFlight = false
@@ -8712,10 +8704,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun loadVisitedShelves(): List<VisitedShelf> = runCatching {
-        val arr = JSONArray(visitedShelvesFile.openRead().bufferedReader().use { it.readText() })
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(VisitedShelf::from) }.filter { it.peer.isNotBlank() }
-    }.getOrDefault(emptyList())
+    private fun loadVisitedShelves(): List<VisitedShelf> = readPlainShelves(visitedShelvesFile).value
 
     private fun recordVisitedShelf(peer: String, folderCount: Int, syncToAccount: Boolean = true) {
         val entry = VisitedShelf(peer = peer, folderCount = folderCount, visitedAt = System.currentTimeMillis())
@@ -10438,7 +10427,6 @@ class AppModel(private val app: Application) {
         val localCreatorsSnapshot = discoverCreators.value
         val localShelvesSnapshot = visitedShelves.value
         val localSoulseekSnapshot = soulseekSettings.value
-        val hadBiometricVault = vaultStatus.value.configured || vaultKeychain.hasStoredKey()
 
         val initialClaim = runCatching {
             worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
@@ -10499,12 +10487,7 @@ class AppModel(private val app: Application) {
 
         val liveVault = runCatching { worker.vaultStatus() }.getOrNull()
         if (liveVault != null) updateVaultStatus(liveVault)
-        val alreadyUnlockedVault = liveVault?.configured == true && !liveVault.locked
-        if (hadBiometricVault && activity != null && vaultKeychain.canAuthenticate() && !alreadyUnlockedVault) {
-            enableBiometricVault(activity)
-        } else if (alreadyUnlockedVault) {
-            migrateAndScrubPlaintextPersonalFiles()
-        }
+        if (liveVault?.configured == true && !liveVault.locked) migrateAndScrubPlaintextPersonalFiles()
 
         refresh()
         syncFromAccount()
@@ -10520,85 +10503,63 @@ class AppModel(private val app: Application) {
         shelves: List<VisitedShelf>,
         soulseek: SoulseekPeerSettings,
         networkPrefs: AccountNetworkPrefs? = null,
-    ) {
+    ): Set<String> {
         val now = System.currentTimeMillis()
+        val items = LinkedHashMap<String, JSONObject>()
         for (src in sources) {
             if (src.key.isBlank()) continue
-            runCatching {
-                worker.accountPut(
-                    "source:${src.key.lowercase(Locale.ROOT)}",
-                    JSONObject()
-                        .put("key", src.key.lowercase(Locale.ROOT))
-                        .put("kind", src.kind.ifBlank { "channel" })
-                        .put("alias", src.alias)
-                        .put("addedAt", now),
-                )
-            }
+            items[sourceAccountKey(src.key)] = JSONObject()
+                .put("key", src.key.lowercase(Locale.ROOT))
+                .put("kind", src.kind.ifBlank { "channel" })
+                .put("alias", src.alias)
+                .put("addedAt", now)
         }
         for ((key, prog) in watch) {
-            runCatching {
-                worker.accountPut(
-                    "watch:$key",
-                    JSONObject()
-                        .put("key", prog.entryKey)
-                        .put("id", prog.id)
-                        .put("positionMs", prog.positionMs)
-                        .put("durationMs", prog.durationMs)
-                        .put("updatedAt", prog.updatedAt),
-                )
-            }
+            items["watch:$key"] = JSONObject()
+                .put("key", prog.entryKey)
+                .put("id", prog.id)
+                .put("positionMs", prog.positionMs)
+                .put("durationMs", prog.durationMs)
+                .put("updatedAt", prog.updatedAt)
         }
         for (creator in creators) {
             if (creator.id.isBlank() || creator.source.isBlank()) continue
             val accountKey = DiscoverAccountKeyLogic.canonicalKey(creator.source, creator.id, creator.channelId)
             if (accountKey.isBlank()) continue
-            runCatching {
-                worker.accountPut(
-                    accountKey,
-                    DiscoverAccountKeyLogic.buildAccountPayload(
-                        source = creator.source,
-                        id = creator.id,
-                        name = creator.name,
-                        url = creator.url,
-                        handle = creator.handle,
-                        channelId = creator.channelId,
-                        followedAt = creator.followedAt,
-                        nowMs = now,
-                    ),
-                )
-            }
+            items[accountKey] = DiscoverAccountKeyLogic.buildAccountPayload(
+                source = creator.source,
+                id = creator.id,
+                name = creator.name,
+                url = creator.url,
+                handle = creator.handle,
+                channelId = creator.channelId,
+                followedAt = creator.followedAt,
+                nowMs = now,
+            )
         }
         for (shelf in shelves) {
             if (shelf.peer.isBlank()) continue
-            runCatching {
-                worker.accountPut(
-                    "shelf:${shelf.peer}",
-                    JSONObject()
-                        .put("peer", shelf.peer)
-                        .put("label", shelf.peer)
-                        .put("folderCount", shelf.folderCount)
-                        .put("visitedAt", shelf.visitedAt),
-                )
-            }
+            items[shelfAccountKey(shelf.peer)] = JSONObject()
+                .put("peer", shelf.peer)
+                .put("label", shelf.peer)
+                .put("folderCount", shelf.folderCount)
+                .put("visitedAt", shelf.visitedAt)
         }
         if (soulseek.username.isNotBlank()) {
-            runCatching {
-                worker.accountPut(
-                    "soulseek:config",
-                    AccountSoulseekConfig(
-                        username = soulseek.username,
-                        password = "",
-                        server = "",
-                        sharePublicMusic = soulseek.sharePublicMusic,
-                    ).toJson(),
-                )
-            }
+            items["soulseek:config"] = AccountSoulseekConfig(
+                username = soulseek.username,
+                password = "",
+                server = "",
+                sharePublicMusic = soulseek.sharePublicMusic,
+            ).toJson()
         }
-        if (networkPrefs != null) {
-            runCatching {
-                worker.accountPut("prefs:network", networkPrefs.toJson())
-            }
-        }
+        if (networkPrefs != null) items[NETWORK_PREFS_KEY] = networkPrefs.toJson()
+        return moveToAccount(
+            items,
+            accountKey = { worker.accountSyncStatus().accountKey },
+            records = worker::accountRecords,
+            put = worker::accountPut,
+        )
     }
 
     private fun pushAccountPut(key: String, value: JSONObject) {
@@ -10899,7 +10860,7 @@ class AppModel(private val app: Application) {
         if (changed) {
             watchHistory.value = current
             if (!(vaultStatus.value.configured && vaultStatus.value.locked)) {
-                historyWrites.trySend(current)
+                historyWrites.trySend(SealedSnapshot(current, historyWhole))
             }
         }
     }
@@ -12241,7 +12202,7 @@ class AppModel(private val app: Application) {
 
     private fun persistRecentWatchesAsync(items: List<RecentWatchEntry>) {
         if (vaultStatus.value.configured && vaultStatus.value.locked) return
-        recentWatchWrites.trySend(items)
+        recentWatchWrites.trySend(SealedSnapshot(items, recentWatchesWhole))
     }
 
     private fun lookupCachedCatalogMetadata(normImdb: String): Triple<List<String>, String, String> {

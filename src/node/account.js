@@ -7,28 +7,19 @@ import b4a from 'b4a'
 import { logger } from '#logger'
 import { join } from 'node:path'
 import { HEX64, cleanText } from '../protocol.js'
-import {
-  accountTopic,
-  decryptAccountValue,
-  deriveAccountSlotKey,
-  encryptAccountValue,
-  makeAccountApply,
-  makeAccountIsTrusted
-} from '../account-apply.js'
-import {
-  accountMergePlan,
-  canonicalizeAccountKey,
-  canonicalizeAccountWrite,
-  groupAccountRecords
-} from '../account-sync.js'
+import { accountTopic, makeAccountApply, makeAccountIsTrusted } from '../account-apply.js'
+import { accountMergePlan, canonicalizeAccountKey, groupAccountRecords } from '../account-sync.js'
+import { overlayWaiting } from '../account-queue.js'
 import { createAccountAuth } from './account-auth.js'
 import { openCorestore } from './corestore-open.js'
 import { signsGenesis as localSignsGenesis, storeSignsGenesis } from './founder.js'
 import {
   WORKLET_ACCOUNT_STORAGE_OPTS,
   announceAccountWakeup,
-  createAccountFlush
+  createWatchClear
 } from './account-flush.js'
+import { readRecord, readRecordMaps } from './account-records.js'
+import { createAccountWriter, rejected } from './account-write.js'
 import { applied } from './channel.js'
 import { dryRunAccountOp } from './dry-run.js'
 
@@ -52,6 +43,7 @@ export async function createAccountSync(ctx) {
   let lifecycle = Promise.resolve()
   let lockEpoch = 0
 
+  const watchClear = createWatchClear(ctx)
   const writerCores = new Map()
   const changeListeners = new Set()
 
@@ -280,11 +272,7 @@ export async function createAccountSync(ctx) {
         : op
     const dry = await dryRunAccountOp(bee, payload, writerHex)
     // apply would drop a rejected op, so the caller must not report it as written.
-    if (!dry.ok) {
-      throw Object.assign(new Error(`Account write rejected: ${dry.reason}`), {
-        code: 'ACCOUNT_WRITE_REJECTED'
-      })
-    }
+    if (!dry.ok) throw rejected(dry.reason)
     if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
@@ -293,69 +281,17 @@ export async function createAccountSync(ctx) {
     while (bee.local.length <= before) {
       if (ctx.life.closing || ctx.life.suspended || accountBee !== bee)
         throw new Error('Account sync closed before write was durable')
-      if (Date.now() >= deadline) throw new Error('Timed out waiting for account write to index')
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error('Timed out waiting for account write to index'), {
+          code: 'ACCOUNT_WRITE_TIMEOUT'
+        })
+      }
       await new Promise((resolve) => setTimeout(resolve, 250))
       await bee.update()
     }
     await syncWriterCores()
     announceAccountWakeup(accountWakeup, accountBee)
     notifyChange()
-  }
-
-  async function readCurrentRev(bee, slotKey) {
-    await applied(bee)
-    const n = await bee.view.get(b4a.from(`a/${slotKey}`))
-    if (!n) return 0
-    try {
-      return Number(JSON.parse(b4a.toString(n.value))?.rev) || 0
-    } catch {
-      return 0
-    }
-  }
-
-  const put = (logicalKey, value) => write(logicalKey, value, false)
-  const del = (logicalKey) => write(logicalKey, undefined, true)
-
-  async function write(logicalKey, value, deleted) {
-    if (ctx.life.closing) throw new Error('Node closing')
-    const { key, value: cleanValue } = deleted
-      ? { key: canonicalizeAccountKey(logicalKey) }
-      : canonicalizeAccountWrite(logicalKey, value)
-    if (ctx.identity.isVaultConfigured() && ctx.identity.isVaultLocked()) {
-      const sealed = ctx.identity.sealPending(
-        deleted ? { type: 'del', key } : { type: 'put', key, value: cleanValue }
-      )
-      ctx.update()
-      return deleted ? { key, deleted: true, ...sealed } : { key, ...sealed }
-    }
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    // The write belongs to the identity that is current now, not to one that replaces it later.
-    const idVault = ctx.identity.idVault
-    await serial(() => openUnlocked())
-    const bee = accountBee
-    // Close, lock or a replaced identity can land during the queue wait or the version read.
-    const ensureOpen = () => {
-      if (ctx.life.closing) throw new Error('Node closing')
-      if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !bee || accountBee !== bee)
-        throw new Error('Account sync unavailable while locked or suspended')
-      if (ctx.identity.idVault !== idVault) throw new Error('Account changed during the write')
-    }
-    ensureOpen()
-    const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const rev = (await readCurrentRev(bee, slotKey)) + 1
-    ensureOpen()
-    const ts = Date.now()
-    const op = encryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      logicalKey: key,
-      deleted,
-      value: cleanValue,
-      rev,
-      ts
-    })
-    await appendOp(op)
-    return deleted
-      ? { key, slotKey, rev, ts, deleted }
-      : { key, value: cleanValue, slotKey, rev, ts }
   }
 
   async function claimDevice(alias = '') {
@@ -393,37 +329,14 @@ export async function createAccountSync(ctx) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
       throw new Error('Account sync unavailable while locked or suspended')
     await applied(accountBee)
-    const idVault = ctx.identity.idVault
-    const decrypted = new Map()
-    const tombstones = new Map()
-    for await (const node of accountBee.view.createReadStream({
-      gte: b4a.from('a/'),
-      lt: b4a.from('a/\xff')
-    })) {
-      const slotKey = b4a.toString(node.key).slice(2)
-      let rec = null
-      try {
-        rec = JSON.parse(b4a.toString(node.value))
-      } catch {
-        continue
-      }
-      const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-        ...rec,
-        slotKey
-      })
-      if (!opened) continue
-      if (opened.d) {
-        tombstones.set(opened.k, { rev: rec.rev, ts: rec.ts, writer: rec.writer })
-        continue
-      }
-      decrypted.set(opened.k, { value: opened.v, rev: rec.rev, ts: rec.ts, writer: rec.writer })
-    }
-    return { decrypted, tombstones }
+    return readRecordMaps(accountBee, ctx.identity.idVault, currentAccountKey)
   }
 
+  // Only what the account holds: an app may delete its own copy of an entry that is in here. A clear that waits on
+  // this device already hides rows.
   async function state() {
-    const { decrypted, tombstones } = await readStateMaps()
-    return groupAccountRecords(decrypted, tombstones)
+    const { decrypted, tombstones, waiting } = await readAccount()
+    return groupAccountRecords(decrypted, tombstones, waiting)
   }
 
   async function get(logicalKey) {
@@ -433,28 +346,14 @@ export async function createAccountSync(ctx) {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
       throw new Error('Account sync unavailable while locked or suspended')
     await applied(accountBee)
-    const idVault = ctx.identity.idVault
-    const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const node = await accountBee.view.get(b4a.from(`a/${slotKey}`))
-    if (!node) return null
-    let rec = null
-    try {
-      rec = JSON.parse(b4a.toString(node.value))
-    } catch {
-      return null
-    }
-    const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      ...rec,
-      slotKey
-    })
-    if (!opened || opened.d) return null
-    const canon = canonicalizeAccountWrite(opened.k, opened.v, rec.ts || 0)
-    return { key: canon.key, value: canon.value, rev: rec.rev, ts: rec.ts, writer: rec.writer }
+    return readRecord(accountBee, ctx.identity.idVault, currentAccountKey, key)
   }
 
+  // What this device should show: the account's records with the waiting rows laid over them.
   async function mergePlan(localSnapshot = {}) {
-    const remote = await state()
-    return accountMergePlan(localSnapshot, remote)
+    const { waiting, ...maps } = await readAccount()
+    const { decrypted, tombstones } = overlayWaiting(maps, waiting.rows)
+    return accountMergePlan(localSnapshot, groupAccountRecords(decrypted, tombstones, waiting))
   }
 
   async function status() {
@@ -498,7 +397,30 @@ export async function createAccountSync(ctx) {
       ctx.identity.idVault
     )
 
-  const { scheduleFlush } = createAccountFlush(ctx, { canFlush, put, del })
+  const session = {
+    get bee() {
+      return accountBee
+    },
+    get store() {
+      return accountStore
+    },
+    get accountKey() {
+      return currentAccountKey
+    },
+    get writerCores() {
+      return [...writerCores.values()]
+    },
+    authPeers
+  }
+  const { put, del, readAccount, scheduleFlush } = createAccountWriter(ctx, {
+    session,
+    canFlush,
+    open: () => serial(() => openUnlocked()),
+    appendOp,
+    readMaps: readStateMaps,
+    syncWriterCores,
+    watchClear
+  })
   flushScheduler = scheduleFlush
   const logVaultTransition = (err) => {
     logger.debug('account vault transition failed:', err?.message || err)

@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -580,34 +581,54 @@ class PhoneLinkTvTest {
         )
     }
 
-    /** Without the app's own RPC path, the same call goes to the engine's HTTP address. */
+    /** Without the app's own RPC path, every call goes to the engine's HTTP address. */
     @Test
-    fun theHttpPathCarriesTheEnginesCodeToo() = runBlocking {
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
-            launch(Dispatchers.IO) {
-                server.accept().use { conn ->
-                    val input = conn.getInputStream().bufferedReader()
+    fun theHttpPathCarriesTheEnginesReasonToo() = runBlocking {
+        ActiveEngineBridge.current()?.let { ActiveEngineBridge.clearIf(it) }
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val answering = launch(Dispatchers.IO) {
+            val body = JSONObject().put("error", removedText).put("code", "device_removed").toString()
+            val reply =
+                ("HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")
+                    .toByteArray()
+            while (isActive) {
+                val conn = runCatching { server.accept() }.getOrNull() ?: break
+                conn.use {
+                    val input = it.getInputStream().bufferedReader()
                     var length = 0
                     while (true) {
-                        val line = input.readLine()
-                        if (line.isNullOrEmpty()) break
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
                         if (line.startsWith("Content-Length:", ignoreCase = true)) {
                             length = line.substringAfter(':').trim().toInt()
                         }
                     }
                     repeat(length) { input.read() }
-                    val body = JSONObject().put("error", removedText).put("code", "device_removed").toString()
-                    conn.getOutputStream().write(
-                        ("HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")
-                            .toByteArray(),
-                    )
+                    it.getOutputStream().write(reply)
                 }
             }
-            val refused = LoopbackApi { "http://127.0.0.1:${server.localPort}" }.pairAccept("peartube://pair/x")
+        }
+        try {
+            val api = LoopbackApi { "http://127.0.0.1:${server.localPort}" }
+            val host = object : PhoneLinkTvHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Phone"
+                override suspend fun pairAccept(uri: String, phoneName: String) = api.pairAccept(uri, phoneName)
+                override suspend fun pairApprove(requestId: String) = api.pairApprove(requestId)
+                override suspend fun pairDeny(requestId: String, reason: String) = api.pairDeny(requestId, reason)
+                override suspend fun pairCancel(reason: String) = api.pairCancel(reason)
+            }
+            val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+            val controller = PhoneLinkTvController(this, MutableStateFlow(false), stepFlow, host)
+            controller.open()
+            controller.onQrScanned("peartube://pair/$validToken?m=c&pk=$validPk")
             assertEquals(
                 PhoneLinkTvStep.Error(removedText, canRescan = false),
-                PhoneLinkTvLogic.mapErrorToStep(checkNotNull(refused.exceptionOrNull())),
+                withTimeout(5_000L) { stepFlow.first { it is PhoneLinkTvStep.Error } },
             )
+        } finally {
+            answering.cancel()
+            server.close()
         }
     }
 

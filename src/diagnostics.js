@@ -65,7 +65,8 @@ const LINK =
 
 // The error text that a job shows and stores: `redact`, and of each link only its host, as the rest can hold a token.
 export function jobError(text) {
-  const cut = (m, host, magnet) => (host || magnet || 'link') + m.match(/[).,:;\]]*$/)[0]
+  const cut = (m, host, magnet) =>
+    host && m.endsWith(host) ? host : (host || magnet || 'link') + m.match(/[).,:;\]]*$/)[0]
   return redact(String(text).replace(LINK, cut))
 }
 

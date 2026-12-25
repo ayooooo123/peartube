@@ -1,5 +1,5 @@
 {
-  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed) and the marker holds `format`. `enrollKey`: before that save the engine enrolls its vault under this raw keychain key and locks it; it then holds no seed or access key that identity.json held (JS: none in a heap snapshot); identity.json is removed, the vault unlocks with the key, and the save writes the fields this engine does not read from what it kept. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `useReceiverKey` makes it a worklet init with castStorage cast/ first and a start under the receiver key saved there; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given; `relay` is a relay process with PEARTUBE_STORAGE relay/, bootstrap 127.0.0.1:9 and no LAN. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder, and no path in `absent` exists after it (no node opened there under a new key).",
+  "about": "Storage-folder states and what an engine at storageFormat does with each. Both the JS engine (test/storage-format.test.js) and the Rust engine (peartube-native tests/storage_format_fixtures.rs) open every case and must match. Open: the engine creates its identity, persists it, adds `accessKey` when given and saves it once more; identity.json then parses to `identity` (`minted`: a new 64-hex seed; as `newChannel`, the channel key of that seed) and the marker holds `format`. `enrollKey`: before that save the engine enrolls its vault under this raw keychain key and locks it; it then holds no seed or access key that identity.json held (JS: none in a heap snapshot); identity.json is removed, the vault unlocks with the key, and the save writes the fields this engine does not read from what it kept. Locked: no seed is minted and every given file keeps its bytes. Refuse: the open fails with `error` and the folder keeps every byte and gains no file. `vaultPayload`: vault.enc then decrypts (with `vaultKey`) to it. `preOpen`: a whole app folder (`files` by path from its root) and an entry that opens it as the app does: `start` is a worklet start with storageDir node/ and trackersDir trackers/ whose settings name no account; `useReceiverKey` makes it a worklet init with castStorage cast/ first and a start under the receiver key saved there; `receiver` is a worklet init with castStorage cast/, then receiverStart with peerStorage `peerStorage` when given; `relay` is a relay process with PEARTUBE_STORAGE relay/, bootstrap 127.0.0.1:9 and no LAN. Each must fail with `error` before anything writes: every folder in `unchanged` ('' is the root) keeps every byte and gains no file or folder, and no path in `absent` exists after it (no node opened there under a new key).",
   "storageFormat": 1,
   "markerFile": "storage-format.json",
   "cases": [
@@ -12,6 +12,42 @@
         "identity": {
           "masterSeed": "minted",
           "founded": "",
+          "formerFounded": [],
+          "newChannel": "minted",
+          "accessKeys": {}
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "seed made here whose channel is not founded yet",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"newChannel\": \"b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67\",\n  \"accessKeys\": {}\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
+        "identity": {
+          "masterSeed": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "founded": "",
+          "formerFounded": [],
+          "newChannel": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
+          "accessKeys": {}
+        },
+        "format": 1
+      }
+    },
+    {
+      "name": "seed made here whose channel an engine without newChannel founded since",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67\",\n  \"formerFounded\": [],\n  \"accessKeys\": {},\n  \"newChannel\": \"b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67\"\n}\n"
+      },
+      "expect": {
+        "result": "open",
+        "channelKey": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
+        "identity": {
+          "masterSeed": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "founded": "b4cf12c44da397faea1eab2a5b10503205deeb73b3228268bd0d495d19155e67",
           "formerFounded": [],
           "accessKeys": {}
         },
@@ -260,6 +296,16 @@
       "name": "corrupt identity.json",
       "files": {
         "identity.json": "{\"masterSeed\":\"a1a1a1a1a1a1a1a1a1a1"
+      },
+      "expect": {
+        "result": "refuse",
+        "error": "IDENTITY_UNREADABLE"
+      }
+    },
+    {
+      "name": "identity.json newChannel in a shape this engine cannot read",
+      "files": {
+        "identity.json": "{\n  \"masterSeed\": \"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\n  \"founded\": \"\",\n  \"formerFounded\": [],\n  \"newChannel\": \"b4cf12c4\",\n  \"accessKeys\": {}\n}\n"
       },
       "expect": {
         "result": "refuse",

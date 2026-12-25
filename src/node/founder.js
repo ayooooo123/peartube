@@ -1,5 +1,6 @@
 import b4a from 'b4a'
 import hypercoreCrypto from 'hypercore-crypto'
+import { logger } from '#logger'
 
 // True when this store signs the base's genesis core: the signer is the local writer. A Create retried after a
 // failed one reopens a bootstrap first opened by key without the signer, and that bootstrap session stays read-only.
@@ -24,18 +25,22 @@ export async function storeSignsGenesis(ns, keyHex) {
 // Once the channel is open: record it as founded and write its init when this store signs its genesis core.
 // `founding`: opened as its founder, not by key. The active identity's genesis writer founds it, also over an
 // earlier seed's channel (first launch); an older channel whose genesis key is still in the store must not take
-// the record from the active identity.
+// the record from the active identity. A Create killed between the save of vault.enc and of identity.json opens its
+// channel by key at the next start, and still owes it the init.
 export async function settleChannelFounder(ctx, channel, { primaryKey, founding }) {
   const genesis = signsGenesis(channel)
-  const ownsRecord = !ctx.identity.foundedKey() || ctx.identity.idVault?.channelKey === primaryKey
-  if (genesis && ownsRecord) ctx.identity.markFounded(primaryKey)
+  const ownChannel = ctx.identity.idVault?.channelKey === primaryKey
+  if (genesis && (ownChannel || !ctx.identity.foundedKey())) ctx.identity.markFounded(primaryKey)
   if (ctx.identity.isDirty()) {
     try {
       ctx.identity.saveIdentity()
-      // ast-grep-ignore: js-no-empty-catch -- best-effort identity persistence at startup
-    } catch {}
+    } catch (err) {
+      // Best effort for the founder record, never for the words of this start: the app drops them once it answers.
+      if (ctx.identity.wordsUnsaved()) throw err
+      logger.warn('identity not saved at startup:', err?.message || err)
+    }
   }
-  if (founding && genesis && channel.local.length === 0) {
+  if (genesis && (founding || ownChannel) && channel.local.length === 0) {
     await channel.append(
       b4a.from(
         JSON.stringify({

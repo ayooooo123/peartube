@@ -199,14 +199,16 @@ async function openNode(
   // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open before any store
   // is created or opened in the folder.
   ctx.identity = createIdentity({
-    storage,
-    mnemonic: mnemonicOpt,
-    masterSeed: masterSeedOpt,
-    vaultKey,
+    ...parsedOpts,
     bestEffortVaultKey,
-    guest: Boolean(guestOpt),
     onUpdate: () => ctx.update()
   })
+  // This device made these words and has not founded their channel yet: it founds it now, also when an earlier start
+  // was killed. An iPhone sends the words of "Create channel" without the channel key, which looks like a join.
+  if (ctx.identity.seedIsNew()) {
+    if (joinOpt) ctx.opts.tracker ||= ctx.identity.idVault.channelKey
+    Object.assign(ctx.opts, { join: false, found: true })
+  }
   ctx.storage = await createStorage(ctx)
   attachLogFile(storage)
   logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })

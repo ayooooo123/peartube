@@ -76,7 +76,16 @@ async function buildFixture () {
     const streamed = await fetchWhole('imdb:tt9000002')
     const keptList = JSON.parse(readFileSync(join(original, LIST), 'utf8'))
     if (!keptList.includes(saved.blobs)) throw new Error('fixture: the saved copy is not in the list')
-    return { original, saved: saved.blobs, streamed: streamed.blobs, sources, channel: phone.status().channel }
+    // Counted here, on the fixture itself: opening the core in a case copy would make the ceiling skip it.
+    const streamedBlocks = await blocks(phone, streamed.blobs)
+    return {
+      original,
+      saved: saved.blobs,
+      streamed: streamed.blobs,
+      streamedBlocks,
+      sources,
+      channel: phone.status().channel
+    }
   } finally {
     await phone?.close().catch(() => {})
     await publisher?.close().catch(() => {})
@@ -136,7 +145,7 @@ async function sparseLog (fixture) {
 }
 
 // Runs one cleanup path on a fresh copy of the fixture with one damage applied.
-async function measure ({ original, saved, streamed, sources }, damage, path) {
+async function measure ({ original, saved, streamed, streamedBlocks, sources }, damage, path) {
   const storage = folder('case')
   cpSync(original, storage, { recursive: true })
   damage(storage, saved)
@@ -148,7 +157,7 @@ async function measure ({ original, saved, streamed, sources }, damage, path) {
     } catch (err) {
       error = err?.message || String(err)
     }
-    return { saved: await blocks(node, saved), control: await blocks(node, streamed), error }
+    return { saved: await blocks(node, saved), controlBefore: streamedBlocks, control: await blocks(node, streamed), error }
   } finally {
     await node.close().catch(() => {})
   }
@@ -205,7 +214,7 @@ if (asJson) {
   for (const row of rows) {
     const detail = row.error ? ` (${row.error})` : ''
     process.stdout.write(
-      `${row.ok ? 'OK  ' : 'FAIL'} ${row.case.padEnd(width)} | ${row.path.padEnd(17)} | saved ${row.saved}/3 | control ${row.control}/0${detail}\n`
+      `${row.ok ? 'OK  ' : 'FAIL'} ${row.case.padEnd(width)} | ${row.path.padEnd(17)} | saved ${row.saved}/3 | streamed ${row.controlBefore}->${row.control}${detail}\n`
     )
   }
 }

@@ -47,7 +47,9 @@ import java.util.Date
 import java.util.Enumeration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
@@ -125,12 +127,20 @@ class VaultStateKeptTest {
         }
     }
 
-    /** Stands in for the Android key store, which Robolectric lacks: one fixed key, or a failure while [down]. */
+    /**
+     * Stands in for the Android key store, which Robolectric lacks: one fixed key, or a failure while [down]. [onKey]
+     * runs before each answer.
+     */
     class FakeKeyStore : KeyStoreSpi() {
-        companion object { @Volatile var down = false }
+        companion object {
+            @Volatile var down = false
+            @Volatile var onKey: (alias: String?) -> Unit = {}
+        }
 
-        override fun engineGetKey(alias: String?, password: CharArray?): Key =
-            if (down) throw UnrecoverableKeyException("the key store is busy") else SecretKeySpec(ByteArray(32) { 7 }, "AES")
+        override fun engineGetKey(alias: String?, password: CharArray?): Key {
+            onKey(alias)
+            return if (down) throw UnrecoverableKeyException("the key store is busy") else SecretKeySpec(ByteArray(32) { 7 }, "AES")
+        }
         override fun engineGetCertificateChain(alias: String?): Array<Certificate>? = null
         override fun engineGetCertificate(alias: String?): Certificate? = null
         override fun engineGetCreationDate(alias: String?): Date? = null
@@ -517,6 +527,137 @@ class VaultStateKeptTest {
         endSync()
         assertTrue("the sync is applied", model.settings.value.privateRouting && "old" in model.watchHistory.value)
         assertEquals(emptyList<String>(), Engine.writes + Engine.deletes)
+    }
+
+    // "Clear History" on another device. The engine names the rows that go; its time is corrected for wrong clocks.
+
+    private val clearedAt = 2_000_000L
+    private val wrongClock = 9_000_000_000_000L
+
+    private fun clearFromAnotherDevice(model: AppModel) {
+        Engine.plan = JSONObject().put("watchClearedAt", clearedAt).put("watchClearedTimes", JSONArray().put(wrongClock))
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        settle()
+    }
+
+    private val threeRows = arrayOf("old" to 1_000L, "wrong" to wrongClock, "after" to clearedAt + 1)
+    private fun rowsJson() = JSONObject().apply {
+        for ((key, at) in threeRows) put(key, WatchProgress(key, "id:$key", 60_000L, 600_000L, at).json())
+    }.toString()
+    private fun recentsJson() = RecentWatchStoreLogic.toJsonString(threeRows.map { (key, at) -> recent(key, at) })
+
+    /** What a clear must not touch. */
+    private val others = mapOf(
+        "liked-songs.json" to """{"version":1,"items":[]}""",
+        "favorite-artists.json" to """{"version":1,"artists":[]}""",
+        "recent-songs.json" to """{"version":1,"items":[]}""",
+    )
+
+    private fun assertOnlyTheNewerRowIsShown(model: AppModel) {
+        assertEquals(setOf("after"), model.watchHistory.value.keys)
+        assertEquals(listOf("after"), model.recentWatches.value.map { it.id })
+    }
+
+    @Test
+    fun aClearRemovesTheRowsFromThePlainFilesAndTheirCopies() {
+        File(app.noBackupFilesDir, "node/vault.enc").delete()
+        val names = listOf("watch-history.json", "watch-history.json.corrupt-1", "recent-watches.json", "recent-watches.json.corrupt-1")
+        for (name in names) file(name).writeText(if (name.startsWith("watch")) rowsJson() else recentsJson())
+        file("watch-history.json.corrupt-2").apply { writeText("""{"old":{"entry""") }.setLastModified(1_000L)
+        others.forEach { (name, text) -> file(name).writeText(text) }
+        val model = AppModel(app).also { models += it }
+        until("the files load") { model.recentWatches.value.size == 3 }
+        clearFromAnotherDevice(model)
+        assertOnlyTheNewerRowIsShown(model)
+        for (name in names) {
+            val text = file(name).readText()
+            assertTrue("$name keeps the newer row", "\"after\"" in text)
+            assertFalse("$name holds a cleared row", "\"old\"" in text || "\"wrong\"" in text)
+        }
+        assertFalse("an older damaged copy goes", file("watch-history.json.corrupt-2").exists())
+        others.forEach { (name, text) -> assertEquals("$name is not touched", text, file(name).readText()) }
+    }
+
+    @Test
+    fun aClearRemovesTheRowsFromTheSealedFilesAndTheirSecondFiles() {
+        for (end in listOf("", ".later")) {
+            seal(SealedPersonalBlob.WATCH_HISTORY_FILE + end, rowsJson())
+            seal(SealedPersonalBlob.RECENT_WATCHES_FILE + end, recentsJson())
+        }
+        file(SealedFurthest.FILE_NAME).writeBytes(
+            SealedFurthest.seal(mapOf("old" to 300_000L, "wrong" to 300_000L, "after" to 300_000L), SealedFurthest.keystoreKey()),
+        )
+        val model = unlocked()
+        until("the files load") { model.watchHistory.value.size == 3 && model.recentWatches.value.size == 3 }
+        clearFromAnotherDevice(model)
+        assertOnlyTheNewerRowIsShown(model)
+        val files = dir.listFiles()!!.filter { ".sealed" in it.name && it.name != "music-state.sealed" }
+        for (sealed in files) {
+            val text = open(sealed.name).orEmpty()
+            assertFalse("${sealed.name} holds a cleared row", "\"old\"" in text || "\"wrong\"" in text)
+        }
+        assertSealed("after")
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+    }
+
+    @Test
+    fun aSealedFileThatOpensAfterTheClearBringsNoClearedRowBack() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        FakeKeyStore.down = true
+        val model = unlocked()
+        settle()
+        clearFromAnotherDevice(model)
+        FakeKeyStore.down = false
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+        clearFromAnotherDevice(model)
+        for (name in sealedNames.take(2)) assertFalse("$name holds a cleared row", "\"old\"" in open(name).orEmpty())
+    }
+
+    @Test
+    fun aClearDuringTheUnlockLoadBringsNoClearedRowBack() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        val model = AppModel(app).also { models += it }
+        settle()
+        // The unlock load has read the history and stops before it opens the recent watches.
+        val opens = AtomicInteger()
+        val halfway = CountDownLatch(1)
+        val goOn = CountDownLatch(1)
+        FakeKeyStore.onKey = { alias ->
+            if (alias == "peartube.personal-state.v1" && opens.incrementAndGet() == 2) {
+                halfway.countDown()
+                goOn.await(20, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            setLocked(model, false)
+            assertTrue("the load is halfway", halfway.await(10, TimeUnit.SECONDS))
+            clearFromAnotherDevice(model)
+        } finally {
+            goOn.countDown()
+            FakeKeyStore.onKey = {}
+        }
+        until("the load ends") { "after" in model.watchHistory.value && model.recentWatches.value.isNotEmpty() }
+        assertOnlyTheNewerRowIsShown(model)
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+    }
+
+    @Test
+    fun aTitleWatchedAgainAfterTheClearStays() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        val model = unlocked()
+        settle()
+        clearFromAnotherDevice(model)
+        watch(model, "old")
+        clearFromAnotherDevice(model)
+        assertEquals(setOf("old", "after"), model.watchHistory.value.keys)
+        assertEquals(setOf("old", "after"), model.recentWatches.value.map { it.id }.toSet())
+        assertSealed("old")
     }
 
     // Sealed files that will not open.

@@ -125,7 +125,7 @@ private class CatalogApi(
 }
 
 // A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
-private fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker {
+internal fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker {
     val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
     val unsafe = unsafeField.get(null)
     val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)

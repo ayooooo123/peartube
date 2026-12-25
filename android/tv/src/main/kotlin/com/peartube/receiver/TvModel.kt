@@ -2209,6 +2209,8 @@ class TvModel(
     private val appContext: Context,
     val worker: ReceiverWorker,
     librarySearch: (suspend () -> List<Entry>)? = null,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val sourceTimeMs: Long = 0L,
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
@@ -2224,6 +2226,10 @@ class TvModel(
     private val watchHistoryFile = File(castDir, "watch-history.json")
     private val recentlyWatchedFile = File(castDir, "recently-watched.json")
     private val searchHistoryFile = File(castDir, "search-history.json")
+
+    /** A clear made here waits for the account: the other devices still show their history. */
+    private val _watchClearWaiting = MutableStateFlow(false)
+    val watchClearWaiting: StateFlow<Boolean> = _watchClearWaiting.asStateFlow()
 
     private val _settings = MutableStateFlow(Settings.scrubMnemonic(castDir))
     val settings: StateFlow<Settings> = _settings.asStateFlow()

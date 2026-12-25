@@ -187,6 +187,62 @@ pub fn prepare(
     Some(vec![line(&NODE), line(&CAST)])
 }
 
+/// Up to v0.5.0 the receiver kept its key and pairing secrets in the `cast/` of the Mac app. A receiver without a
+/// `cast/` of its own gets a copy, so the paired phones still find it and are let in. The old file is only read. This
+/// happens once: from then on `cast` is not empty, and what the receiver has there is never replaced.
+///
+/// `app_roots` are the Mac app's folders in Caches and in Application Support. Returns whether it took one.
+pub fn take_receiver(
+    app_roots: [&Path; 2],
+    cast: &Path,
+    exclude: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if !is_free(cast) {
+        return Ok(false);
+    }
+    // Application Support has the older key if both have one. It is read again at the end, because the Mac app may
+    // move the folder there at this moment.
+    let [caches, support] = app_roots;
+    let mut found = None;
+    for root in [support, caches, support] {
+        match std::fs::read(root.join("cast/receiver.json")) {
+            Ok(file) if is_receiver(&file) => {
+                found = Some(file);
+                break;
+            }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    let Some(file) = found else { return Ok(false) };
+    // `cast` appears with the whole file in it, or not at all: then the next launch tries again.
+    let tmp = cast.with_extension("tmp");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&tmp)?;
+    let _ = exclude(&tmp);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(tmp.join("receiver.json"))?;
+    out.write_all(&file)?;
+    out.sync_all()?;
+    std::fs::rename(&tmp, cast)?;
+    Ok(true)
+}
+
+/// Whether the receiver app wrote this file. The Mac app has one too if it cast without an account, under the engine's
+/// default name. No phone paired with that key, and two apps must not share one.
+fn is_receiver(file: &[u8]) -> bool {
+    let Ok(id) = serde_json::from_slice::<serde_json::Value>(file) else { return false };
+    let seed = id["seed"].as_str().unwrap_or_default();
+    seed.len() == 64
+        && seed.bytes().all(|b| b.is_ascii_hexdigit())
+        && id["name"].as_str().is_some_and(|name| name != "PearTube TV")
+}
+
 /// Whether another process has a store in `dir`, or in a folder of it, open.
 fn in_use(dir: &Path) -> bool {
     let inner = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
@@ -764,6 +820,42 @@ mod tests {
         let nothing = |_: &Path, _: &Path| panic!("nothing to move");
         assert_eq!(prepare(&only, &only, nothing, |_| panic!("nothing to mark")), Some(Vec::new()));
         assert_eq!(choose(&only, &only).node, only.join("node"));
+    }
+
+    #[test]
+    fn a_receiver_takes_its_old_key_once() {
+        let id = |name: &str| json!({ "name": name, "seed": "1f".repeat(32), "pairToken": "aa" }).to_string();
+        let file = "cast/receiver.json";
+        let take = |roots: &Roots| {
+            let cast = roots.support().join("own/cast");
+            let took = take_receiver([&roots.old(), &roots.support()], &cast, exclude_from_backup).unwrap();
+            (took, std::fs::read_to_string(cast.join("receiver.json")).ok())
+        };
+        let old = id("PearTube Mac TV");
+        // The Mac app may have moved its folder before the receiver starts.
+        for place in ["Caches", "Support"] {
+            let roots = Roots::new(&[], &[]);
+            roots.write(&format!("{place}/{file}"), &old);
+            // What a launch leaves that ended during the write; longer than the file.
+            roots.write("Support/own/cast.tmp/receiver.json", &"{".repeat(999));
+            let left = roots.support().join("own/cast.tmp/receiver.json");
+            std::fs::set_permissions(left, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(take(&roots), (true, Some(old.clone())), "{place}");
+            let cast = roots.support().join("own/cast");
+            assert_eq!(cast.join("receiver.json").metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(!cast.with_extension("tmp").exists());
+            assert_eq!(std::fs::read_to_string(roots.root.join(place).join(file)).unwrap(), old, "only read");
+            // From now on the receiver's own file counts.
+            let own = id("Bedroom");
+            roots.write(&format!("Support/own/{file}"), &own);
+            assert_eq!(take(&roots), (false, Some(own)), "{place}");
+        }
+        for not_a_receiver in [id("PearTube TV"), old.replace("1f1f", "1f"), "{".into()] {
+            let roots = Roots::new(&[], &[]);
+            roots.write(&format!("Caches/{file}"), &not_a_receiver);
+            assert_eq!(take(&roots), (false, None), "{not_a_receiver}");
+        }
+        assert_eq!(take(&Roots::new(&[], &[])), (false, None));
     }
 
     #[test]

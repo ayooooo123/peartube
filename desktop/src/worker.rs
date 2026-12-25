@@ -1756,6 +1756,16 @@ pub fn prepare_engine_folders() -> bool {
     let rename = |old: &Path, new: &Path| std::fs::rename(old, new);
     if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, rename, engine_folders::exclude_from_backup) {
         log.iter().for_each(|line| eprintln!("{line}"));
+        // The receiver app has folders of its own since v0.5.1.
+        let (caches, support) = (STORE_DIR.with_file_name("PearTube"), DATA_DIR.with_file_name("PearTube"));
+        if *STORE_DIR != *DATA_DIR && support != *DATA_DIR {
+            let exclude = engine_folders::exclude_from_backup;
+            match engine_folders::take_receiver([&caches, &support], &FOLDERS.cast, exclude) {
+                Ok(true) => eprintln!("PearTube: took the pairing of the older receiver over"),
+                Ok(false) => {}
+                Err(err) => eprintln!("PearTube: did not take the pairing of the older receiver over: {err}"),
+            }
+        }
         return true;
     }
     eprintln!("PearTube: another PearTube has the library in Caches open");

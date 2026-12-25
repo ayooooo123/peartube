@@ -147,14 +147,102 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(controller.updatedAt, 1_750_000_000_000, "The app restarts its engine")
     }
 
-    private var demoCatalog: LibraryCatalog {
-        LibraryCatalog.build(entries: (1 ... 3).map { (track: Int) in
+    // MARK: The app restarts its engine
+
+    func testSettingsSaveKeepsTheQueueWithoutAVault() async throws { try await settingsSaveKeepsTheQueue(vault: false) }
+    func testSettingsSaveKeepsTheQueueWithAVault() async throws { try await settingsSaveKeepsTheQueue(vault: true) }
+
+    private func settingsSaveKeepsTheQueue(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .stores, vault: vault)
+        await model.save(model.settings)
+        await model.refresh()
+        if vault {
+            XCTAssertEqual(model.status["accountQueue"] as? [String], ["t1", "t2", "t3"])
+        } else {
+            XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"])
+        }
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t1", "t2", "t3"])
+        XCTAssertEqual(model.music.updatedAt, 1_700_000_000_000, "Nobody changed the queue")
+    }
+
+    func testLinkShowsTheQueueOfTheAccountWithoutAVault() async throws { try await linkShowsTheAccountQueue(vault: false) }
+    func testLinkShowsTheQueueOfTheAccountWithAVault() async throws { try await linkShowsTheAccountQueue(vault: true) }
+
+    /// The queue of the account is older than the one here, and still the one that stays.
+    private func linkShowsTheAccountQueue(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .linksToAQueue, vault: vault)
+        try await linkWithWords(model)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t3"])
+        XCTAssertEqual(model.status["emptyQueueWrites"] as? Int, 0)
+        if !vault { XCTAssertEqual(queueOnDisk(), ["t3"]) }
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"])
+    }
+
+    func testLinkToAnAccountWithoutAQueueBringsThisOneWithoutAVault() async throws { try await linkBringsTheQueue(vault: false) }
+    func testLinkToAnAccountWithoutAQueueBringsThisOneWithAVault() async throws { try await linkBringsTheQueue(vault: true) }
+
+    private func linkBringsTheQueue(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: vault)
+        try await linkWithWords(model)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t1", "t2", "t3"])
+        XCTAssertEqual(model.status["emptyQueueWrites"] as? Int, 0)
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t1", "t2", "t3"])
+    }
+
+    func testLinkWithoutLocalDataLeavesTheQueueBehind() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        model.pendingLocalMigration = PendingLocalMigration(
+            mnemonic: Self.words, channelKey: "", accountKey: "", inviterName: "", localItemCount: 1, previousChannelKey: ""
+        )
+        await model.resolveLocalMigration(importLocal: false)
+        await model.refresh()
+        XCTAssertNil(model.status["accountQueue"] as? [String])
+        XCTAssertEqual(model.status["emptyQueueWrites"] as? Int, 0)
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.count, 0)
+        XCTAssertEqual(queueOnDisk(), [])
+    }
+
+    private static let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+
+    private func startWithDemoQueue(account: Account, vault: Bool) async throws -> AppModel {
+        let model = try await startWithSeededFiles(account: account, vault: vault) {
+            var queue = PersistedMusicState()
+            queue.queueKeys = ["t1", "t2", "t3"]
+            queue.order = [0, 1, 2]
+            queue.updatedAt = 1_700_000_000_000
+            try AppStorage().save(queue, name: self.music)
+        }
+        model.entries = demoEntries
+        XCTAssertEqual(model.music.queue.count, 3)
+        model.entries = []
+        return model
+    }
+
+    private func linkWithWords(_ model: AppModel) async throws {
+        let linked = await model.linkWithRecoveryPhrase(Self.words)
+        XCTAssertTrue(linked, model.pairError ?? "")
+        await model.refresh()
+        XCTAssertEqual(model.status["linked"] as? Bool, true, "The test needs the other account")
+    }
+
+    private func queueOnDisk() -> [String]? {
+        try? AppStorage().load(music, fallback: PersistedMusicState()).queueKeys
+    }
+
+    private var demoCatalog: LibraryCatalog { LibraryCatalog.build(entries: demoEntries) }
+
+    private var demoEntries: [MediaEntry] {
+        (1 ... 3).map { (track: Int) in
             MediaEntry(
                 key: "t\(track)", mediaID: "album:T:s01e0\(track)", title: "Demo Artist · Demo Album", size: 1_000,
                 local: true, streamURL: "/missing/t\(track)", seasonNumber: 1, episodeNumber: track, seriesKey: "album:T",
                 music: MusicMeta(title: "Demo \(track)", artist: "Demo Artist")
             )
-        })
+        }
     }
 
     private func restoredMusic(updatedAt: Double) -> MusicController {
@@ -246,11 +334,15 @@ final class LocalStateSafetyTests: XCTestCase {
     // MARK: Helpers
 
     /// How the fake account answers a write.
-    private enum Account: String { case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue }
+    private enum Account: String {
+        case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
+        case linksToAQueue, linksToNoQueue
+    }
 
     @discardableResult
     private func startWithSeededFiles(
         account: Account,
+        vault: Bool = true,
         locked: Bool = false,
         alter: () throws -> Void = {}
     ) async throws -> AppModel {
@@ -273,7 +365,7 @@ final class LocalStateSafetyTests: XCTestCase {
         settings.sources = [SourceSpec(key: String(repeating: "c", count: 64))]
         try alter()
 
-        hooks = try RuntimeHooks(script: Self.script(account, locked: locked))
+        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: locked))
         let model = AppModel()
         self.model = model
         hooks.model = model
@@ -281,11 +373,12 @@ final class LocalStateSafetyTests: XCTestCase {
         try storage.save(settings, name: "settings.json")
         model.settings = settings
         await model.start()
-        XCTAssertTrue(model.vault.configured, "The test needs a running node with a vault")
+        XCTAssertNotNil(model.loopback, "The test needs a running node")
+        XCTAssertEqual(model.vault.configured, vault)
         return model
     }
 
-    private static func script(_ account: Account, locked: Bool) -> String {
+    private static func script(_ account: Account, vault: Bool, locked: Bool) -> String {
         FakeWorker.healthy
             .replacingOccurrences(of: "const results = {", with: #"""
             const mode = '\#(account.rawValue)'
@@ -294,6 +387,20 @@ final class LocalStateSafetyTests: XCTestCase {
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
             const historyWrites = []
             const storedTwice = []
+            let emptyQueueWrites = 0
+            let linked = false
+            const start = ({ masterSeed }) => {
+              if (masterSeed && !linked) {
+                linked = true
+                for (const key of Object.keys(raw)) delete raw[key]
+                if (mode === 'linksToAQueue') raw['music:state'] = { value: { queueKeys: ['t3'], order: [0], updatedAt: 1600000000000 } }
+              }
+              return linked ? { channel: 'e'.repeat(64) } : {}
+            }
+            const queuePlan = ({ localSnapshot }) => {
+              const queue = raw['music:state']?.value
+              return queue?.updatedAt > localSnapshot.musicUpdatedAt ? { musicState: { apply: queue } } : {}
+            }
             let refused = false
             const put = ({ key, value }) => {
               if (mode === 'refuses') throw new Error('Account write rejected')
@@ -302,16 +409,20 @@ final class LocalStateSafetyTests: XCTestCase {
                 throw new Error('Account write rejected')
               }
               if (key.startsWith('watch:')) historyWrites.push(key)
+              if (key === 'music:state' && !value.queueKeys.length) emptyQueueWrites++
               if (raw[key]) storedTwice.push(key)
               if (mode !== 'forgets') raw[key] = { value }
               return { key }
             }
             const results = {
-              vaultStatus: () => ({ configured: true, locked: \#(locked) }),
+              start,
+              normalizeSettings: ({ settings }) => settings,
+              vaultStatus: () => ({ configured: \#(vault), locked: \#(locked) }),
               accountState: () => ({ raw, tombstones: {} }),
               accountPut: put,
             """#)
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, accountQueue: raw['music:state']?.value.queueKeys,")
+            .replacingOccurrences(of: "accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),", with: "accountMergePlan: queuePlan,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String) -> RecentWatchItem {

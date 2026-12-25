@@ -620,6 +620,14 @@ mod tests {
     }
 
     #[test]
+    fn the_music_queue_file_is_never_sent_with_the_plain_records() {
+        let dir = TempDir::with_records();
+        fs::write(dir.0.join("music-state.json"), r#"{"updatedAt":1700000000000}"#).expect("write queue");
+        let keys: Vec<_> = unsealed(&dir.0, &settings(), &account(&[])).into_keys().collect();
+        assert!(!keys.is_empty() && keys.iter().all(|key| !key.starts_with("music")), "{keys:?}");
+    }
+
+    #[test]
     fn a_metadata_channel_in_the_account_is_not_sent_again() {
         let key = "c".repeat(64);
         let plain = Settings { meta_sources: vec![key.clone()], ..Settings::default() };

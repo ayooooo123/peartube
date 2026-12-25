@@ -1,10 +1,15 @@
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
-import { readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { logger } from '#logger'
 import { HEX64, decodeOp } from '../protocol.js'
-import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
+import {
+  clearStateFileBlock,
+  hasSetAsideCopy,
+  readJsonState,
+  writeJsonState
+} from '../state-file.js'
 
 export const KEPT_UNKNOWN =
   'PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute.'
@@ -77,53 +82,78 @@ export async function listedByThisDevice(ctx) {
   return [...copies]
 }
 
-// The files this device saved from other devices (kept-copies.json): cache cleanup must never delete them. A missing
-// or damaged list is `lost`: any cached file may then be a saved one, so nothing is deleted until `settle` has put
-// the list together again from other evidence.
-export function createKeptCopies(storage, { write = writeJsonState } = {}) {
-  const file = join(storage, 'kept-copies.json')
-  const backup = `${file}.bak`
-  const kept = new Set()
-
-  function load(path) {
-    try {
-      const list = readJsonState(path, { onMissing: null, validate: isKeptList })
-      for (const hex of list || []) kept.add(hex)
-      return Boolean(list)
-    } catch (err) {
-      logger.warn('blobs kept-copies load failed:', err?.message || err)
-      // Only a damaged file that is safely set aside may be replaced.
-      if (err?.code === 'STATE_FILE_CORRUPT' && err.quarantinePath) {
-        salvage(err.quarantinePath)
-        clearStateFileBlock(path)
-      }
-      return false
-    }
+// Reads one copy of the list. A missing copy is damaged too when a file set aside earlier proves that there was one.
+function read(path) {
+  try {
+    const list = readJsonState(path, { onMissing: null, validate: isKeptList })
+    return { list: list || [], complete: Boolean(list), damaged: !list && hasSetAsideCopy(path) }
+  } catch (err) {
+    logger.warn('blobs kept-copies load failed:', err?.message || err)
+    // Once the damaged file is moved away, a new one may take its place.
+    if (!existsSync(path)) clearStateFileBlock(path)
+    return { list: [], complete: false, damaged: true }
   }
+}
 
-  // A list that was cut short still names the copies before the cut.
-  function salvage(path) {
+// The names in every file that is left of a list, also one set aside: a list that was cut short still names the
+// copies before the cut.
+function salvage(storage) {
+  const found = []
+  for (const entry of readdirSync(storage, { withFileTypes: true })) {
+    if (!entry.name.startsWith('kept-copies.json')) continue
+    const path = join(storage, entry.name, entry.isDirectory() ? 'data' : '')
     try {
-      for (const [, hex] of readFileSync(path, 'utf8').matchAll(/"([0-9a-f]{64})"/g)) kept.add(hex)
+      for (const [, hex] of readFileSync(path, 'utf8').matchAll(/"([0-9a-f]{64})"/g))
+        found.push(hex)
     } catch (err) {
       logger.warn('blobs kept-copies salvage failed:', err?.message || err)
     }
   }
+  return found
+}
 
-  let lost = !load(file)
-  // The backup may be one change behind, so it is evidence and not the list.
-  if (lost) load(backup)
+function readMarker(path) {
+  if (!existsSync(path)) return null
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) === true
+  } catch (err) {
+    logger.warn('blobs kept-copies marker unreadable:', err?.message || err)
+    return false
+  }
+}
 
+// The files this device saved from other devices (kept-copies.json): cache cleanup must never delete them. While the
+// list is lost, any cached file may be a saved one, so nothing is deleted. `settle` adds the names that other
+// evidence gives.
+// - No trace of a list: a first update from a version that wrote none. `settle` makes the list complete. A list that
+//   was deleted without a trace looks the same.
+// - Any trace (a damaged file, a file set aside, a second copy alone, or the marker kept-copies.lost): nothing proves
+//   that all names were found, so the list stays lost, also after a restart. Only the second copy then holds the
+//   names, because the file itself would read as complete. The marker is `true` once that copy has every name that
+//   can be found, and `false` before.
+export function createKeptCopies(storage, { isNew = false, write = writeJsonState } = {}) {
+  const file = join(storage, 'kept-copies.json')
+  const backup = `${file}.bak`
+  const markerPath = join(storage, 'kept-copies.lost')
   const save = (path, list) => write(path, [...list], { mode: 0o600, spaces: 0 })
+  const mark = (value) => write(markerPath, value, { mode: 0o600 })
 
-  function saveList(list) {
-    try {
-      save(file, list)
-    } catch (err) {
-      // The list in memory is whole, so the next save may try again. A lost list never replaces an unreadable file.
-      if (!lost) clearStateFileBlock(file)
-      throw err
-    }
+  const hadFile = existsSync(file)
+  const main = read(file)
+  const second = read(backup)
+  const noCopy = [main, second].every((copy) => !copy.complete && !copy.damaged)
+  // In a store that this start created, a marker without any copy of a list, also none set aside, is a stray one.
+  if (isNew && noCopy) rmSync(markerPath, { force: true })
+  const marker = readMarker(markerPath)
+  const damaged = marker !== null || (!main.complete && !noCopy)
+  let lost = damaged || !main.complete
+  // `rebuilt`: memory has every name that can be found. `stored`: the disk has them too.
+  let rebuilt = marker === true && second.complete && !hadFile
+  let stored = rebuilt
+  const kept = new Set(main.list)
+  if (damaged) for (const hex of rebuilt ? second.list : salvage(storage)) kept.add(hex)
+
+  function saveBackup(list) {
     try {
       save(backup, list)
     } catch (err) {
@@ -131,32 +161,79 @@ export function createKeptCopies(storage, { write = writeJsonState } = {}) {
     }
   }
 
+  function saveList(list) {
+    try {
+      save(file, list)
+    } catch (err) {
+      // The list in memory is whole, so the next save may try again.
+      clearStateFileBlock(file)
+      throw err
+    }
+    saveBackup(list)
+  }
+
+  // A failure at any step leaves the marker or another trace, and the next start looks for the names again.
+  function storeLost() {
+    if (!rebuilt) mark(false)
+    save(backup, kept)
+    if (rebuilt) mark(true)
+    if (main.complete) rmSync(file, { force: true })
+    stored = true
+  }
+
+  function tryStoreLost() {
+    try {
+      storeLost()
+    } catch (err) {
+      logger.warn('blobs kept-copies repair failed:', err?.message || err)
+    }
+  }
+
+  function settle(found) {
+    for (const hex of found) kept.add(hex)
+    rebuilt = true
+    if (damaged) {
+      stored = false
+      tryStoreLost()
+      return
+    }
+    lost = false
+    // A full disk that refuses the file must not keep cleanup off.
+    try {
+      saveList(kept)
+    } catch (err) {
+      logger.warn('blobs kept-copies save failed:', err?.message || err)
+    }
+  }
+
+  if (damaged) {
+    if (!stored) tryStoreLost()
+  } else if (lost) {
+    if (isNew) settle([])
+  } else if (!second.complete) {
+    // From now on a missing list leaves a trace.
+    saveBackup(kept)
+  }
+
   return {
     has: (hex) => kept.has(hex),
     [Symbol.iterator]: () => kept.values(),
     isLost: () => lost,
-    // Persist first, then change memory: a failed write leaves both as they were. While the list is lost only the
-    // backup is written, because the file itself would read as complete.
+    // True while `settle` can still add names.
+    needsRebuild: () => lost && !rebuilt,
+    settle,
+    // Persist first, then change memory: a failed write leaves both as they were.
     set(hex, on) {
       if (on === kept.has(hex)) return
       const next = new Set(kept)
       if (on) next.add(hex)
       else next.delete(hex)
-      if (lost) save(backup, next)
-      else saveList(next)
+      if (lost) {
+        if (damaged && !stored) storeLost()
+        save(backup, next)
+      } else saveList(next)
       if (on) kept.add(hex)
       else kept.delete(hex)
-    },
-    // `found` names every copy, so it counts at once. A full disk that refuses the file must not keep cleanup off;
-    // the next start puts the list together again.
-    settle(found) {
-      for (const hex of found) kept.add(hex)
-      lost = false
-      try {
-        saveList(kept)
-      } catch (err) {
-        logger.warn('blobs kept-copies save failed:', err?.message || err)
-      }
     }
   }
 }

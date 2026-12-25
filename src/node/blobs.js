@@ -447,9 +447,7 @@ export async function createBlobs(ctx) {
   }
   // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
   // the file again): never cleared as cache. Private, beside settings.json.
-  const kept = createKeptCopies(storage)
-  // A store that this start created holds no files yet, so its empty list is complete.
-  if (ctx.storage.isNew && kept.isLost()) kept.settle([])
+  const kept = createKeptCopies(storage, { isNew: ctx.storage.isNew })
   function commitKeptChange(hex, on) {
     try {
       kept.set(hex, on)
@@ -457,7 +455,6 @@ export async function createBlobs(ctx) {
       logger.warn('blobs kept-copies persist failed:', err?.message || err)
       throw err
     }
-    if (on && kept.isLost()) settleKept()
   }
 
   // Copies that unfinished saves took or were about to list.
@@ -475,17 +472,18 @@ export async function createBlobs(ctx) {
       .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
   }
 
-  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared. Only a save keeps a
-  // copy (src/acquire-copy.js): it is in jobs.json before that, and in this device's own channel log after it. That a
-  // file is whole proves nothing: a film streamed to its end is whole too.
+  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared, and a damaged list
+  // never gets there (kept-copies.js). Only a save keeps a copy (src/acquire-copy.js): it is in jobs.json before that,
+  // and in this device's own channel log after it. That a file is whole proves nothing: a film streamed to its end is
+  // whole too.
   let settlingKept = null
   function settleKept() {
-    if (!kept.isLost()) return Promise.resolve(true)
+    if (!kept.needsRebuild()) return Promise.resolve(!kept.isLost())
     settlingKept ||= (async () => {
       const listed = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
       kept.settle([...listed, ...jobCopies()])
-      return true
+      return !kept.isLost()
     })()
       .catch((err) => {
         logger.warn('blobs kept-copies rebuild failed:', err?.message || err)
@@ -500,6 +498,20 @@ export async function createBlobs(ctx) {
     if (!HEX64.test(hex)) return Promise.resolve()
     const seq = (keepSeq.get(hex) || 0) + 1
     keepSeq.set(hex, seq)
+    if (!kept.needsRebuild()) return applyKeep(hex, on, seq)
+    // The rebuild comes first: it must not bring back a copy that is removed now.
+    if (on) pendingKeep.add(hex)
+    return settleKept()
+      .then(() => {
+        // A second copy written now, without a list, would read as a lost list at the next start.
+        if (kept.needsRebuild() && ctx.life.closing) throw new Error('Node is closing')
+        return applyKeep(hex, on, seq)
+      })
+      .finally(() => {
+        if (keepSeq.get(hex) === seq) pendingKeep.delete(hex)
+      })
+  }
+  function applyKeep(hex, on, seq) {
     if (!on) {
       pendingKeep.delete(hex)
       try {

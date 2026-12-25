@@ -40,6 +40,7 @@ const ALLOWED_STORAGE_ENTRIES = new Set([
   'cache-lru.json',
   'kept-copies.json',
   'kept-copies.json.bak',
+  'kept-copies.lost',
   'pins.json',
   'identity.json',
   'storage-format.json',

@@ -177,7 +177,10 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
         damage(storage)
         rmSync(join(storage, `${LIST}.bak`), { force: true })
         phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
-        await run(phone)
+        // A damaged list stays lost, and cleanup deletes nothing. A missing one without a trace is a first update.
+        const lost = how !== 'a missing list'
+        if (lost && what === 'Clear Cache') await assert.rejects(run(phone), /deleted nothing/)
+        else await run(phone)
         const left = {}
         const files = { streamed, copied, unlisted, unfinished, removed, published }
         for (const [name, op] of Object.entries(files)) {
@@ -186,14 +189,15 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
         await phone.close()
         phone = null
         assert.deepEqual(left, {
-          streamed: 0,
+          streamed: lost ? 3 : 0,
           copied: 3,
-          unlisted: 0,
+          unlisted: lost ? 3 : 0,
           unfinished: 3,
-          removed: 0,
+          removed: lost ? 3 : 0,
           published: 3
         })
-        assert.ok(JSON.parse(readFileSync(join(storage, LIST), 'utf8')).includes(copied.blobs))
+        const names = join(storage, lost ? `${LIST}.bak` : LIST)
+        assert.ok(JSON.parse(readFileSync(names, 'utf8')).includes(copied.blobs))
       })
     }
   }
@@ -215,22 +219,24 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
     )
   })
 
-  await t.test('a list that cannot be written does not stop cleanup or lose a save', async () => {
-    const storage = folder()
-    cpSync(original, storage, { recursive: true })
-    rmSync(join(storage, LIST), { force: true })
-    mkdirSync(join(storage, LIST))
-    phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
-    phone.setCacheMaxBytes(1)
-    await phone.enforceCacheCeiling()
-    await phone.clearCache(null)
-    assert.equal(await heldBlocks(phone, streamed.blobs), 0)
-    for (const op of [copied, unfinished, published]) {
-      assert.equal(await heldBlocks(phone, op.blobs), 3)
+  await t.test(
+    'a list that cannot be read or replaced stops cleanup and loses no save',
+    async () => {
+      const storage = folder()
+      cpSync(original, storage, { recursive: true })
+      rmSync(join(storage, LIST), { force: true })
+      mkdirSync(join(storage, LIST))
+      phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
+      phone.setCacheMaxBytes(1)
+      assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
+      await assert.rejects(phone.clearCache(null), /deleted nothing/)
+      for (const op of [streamed, copied, unfinished, published]) {
+        assert.equal(await heldBlocks(phone, op.blobs), 3)
+      }
+      await phone.close()
+      phone = null
     }
-    await phone.close()
-    phone = null
-  })
+  )
 
   await t.test('a log this device cannot read stops both cleanups and says so', async (t) => {
     const storage = folder()

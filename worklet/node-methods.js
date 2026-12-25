@@ -95,6 +95,13 @@ export function createNodeMethods({
       update()
       return res
     },
+    // The 12 words this device still keeps, for one screen to show, then erased once the person gives them back.
+    recoveryWords: async () => (await current()).recoveryWords(),
+    confirmRecoveryWords: async ({ mnemonic = '' } = {}) => {
+      const res = (await current()).confirmRecoveryWords({ mnemonic })
+      update()
+      return res
+    },
     vaultStatus: async () => (await current()).vaultStatus(),
     vaultSetup: async (params) => {
       const n = await current()

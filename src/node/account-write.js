@@ -92,15 +92,23 @@ export function createAccountWriter(
     const { bee, store, accountKey } = session
     if (!bee || !store || session.authPeers.size === 0) return
     const end = Date.now() + SEND_NOW_MS
-    // A log has no peer for a moment after the sign-in, and `update` does not wait for the first one.
-    const newest = async (core) => {
-      await core.ready()
-      while (!core.writable && core.peers.length === 0) {
+    const until = async (done) => {
+      while (!(await done())) {
         if (Date.now() >= end || session.bee !== bee) return false
         await new Promise((resolve) => setTimeout(resolve, 50))
       }
-      await core.update({ wait: true })
       return true
+    }
+    // A log has no peer for a moment after the sign-in, and `update` does not wait for the first one. The view shows
+    // a log only after its blocks arrive, which `bee.update` does not wait for either.
+    const newest = async (core) => {
+      await core.ready()
+      if (!(await until(() => core.writable || core.peers.length > 0))) return false
+      await core.update({ wait: true })
+      const { key, length } = core
+      if (length === 0) return false
+      await bee.update()
+      return until(() => bee.system.has({ key, length }))
     }
     const within = (promise) => {
       let timer
@@ -114,7 +122,6 @@ export function createAccountWriter(
     await head.close().catch(() => {})
     // A device that never wrote has no other way to know what the account holds: its rows go on waiting.
     if (!found && !bee.writable) throw new Error('The account log did not arrive')
-    await within(bee.update())
     await syncWriterCores()
     await within(Promise.all(session.writerCores.map(newest)))
     await within(bee.update())

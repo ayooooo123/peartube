@@ -42,7 +42,9 @@ export function createChannelWriters(
       : null
   }
 
-  async function listWriters() {
+  // A screen shows what could be read. A caller that deletes passes `complete`: a list that ends early then throws.
+  // An unread founder record needs no throw, because the founder then still counts as a writer.
+  async function listWriters({ complete = false } = {}) {
     if (isGuest) return []
     await applied(channel)
     const selfHex = b4a.toString(channel.local.key, 'hex')
@@ -79,7 +81,7 @@ export function createChannelWriters(
         })
       }
     } catch (err) {
-      if (!isViewUnavailable(err)) throw err
+      if (complete || !isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }

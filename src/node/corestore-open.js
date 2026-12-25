@@ -27,6 +27,9 @@ export async function openCorestore(dir, storageOpts, storeOpts) {
     coreStorage = new CoreStorage(dir, storageOpts)
     store = new Corestore(coreStorage, storeOpts)
     await store.ready()
+    logger.warn(
+      'This storage folder was copied or restored. Two copies that both run damage the channel. Run only one.'
+    )
   }
   return { store, coreStorage }
 }

@@ -2522,6 +2522,8 @@ export async function createBlobs(ctx) {
   } = {}) {
     const writer = b4a.toString(ctx.channel.channel.local.key, 'hex')
     const role = await ctx.channel.localRole()
+    // Without a role (a removed device) no entry can move to the new copy, so nothing is copied or cleared.
+    if (!role) return { total: 0, migrated: 0, deduped: 0, remaining: 0, migratedBytes: 0 }
     const uniformByHash = new Map()
     const legacyGroups = new Map()
     const slotMap = new Map(blobSlots.map((s) => [s.key, s]))

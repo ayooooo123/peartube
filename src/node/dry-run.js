@@ -6,6 +6,7 @@ import { logger } from '#logger'
 import { decodeAccountOp } from '../account-apply.js'
 import { verifyClaim } from '../mnemonic.js'
 import { cleanText, decodeOp } from '../protocol.js'
+import { removedDeviceError } from './admission.js'
 
 const SNAP_TIMEOUT_MS = 5_000
 
@@ -303,6 +304,8 @@ export async function channelAppendSkip(channel, payload, writerKeyHex) {
     writable: channel.writable
   })
   if (dry.ok && dry.changed) return null
+  // Linking a device reads the result of its claim, so a claim returns it. Every other write must not look saved.
+  if (dry.reason === 'writer_revoked' && payload.type !== 'claim') throw removedDeviceError()
   logger.debug('channel append skipped by dry-run:', dry.reason || 'noop')
   return { skipped: true, ok: dry.ok, changed: false, reason: dry.reason || 'noop' }
 }

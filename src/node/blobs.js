@@ -12,7 +12,8 @@ import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
-import { readJsonState, writeJsonState } from '../state-file.js'
+import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
+import { createPinList, PINS_UNKNOWN } from './pin-list.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
@@ -446,30 +447,54 @@ export async function createBlobs(ctx) {
   }
   // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
   // the file again): never cleared as cache. Private, beside settings.json.
-  const keptPath = join(storage, 'kept-copies.json')
-  const kept = new Set()
-  try {
-    for (const hex of JSON.parse(readFileSync(keptPath, 'utf8'))) if (HEX64.test(hex)) kept.add(hex)
-  } catch (err) {
-    if (err?.code !== 'ENOENT') logger.debug('blobs kept-copies load failed:', err?.message || err)
-  }
-  function writeKeptSet(nextSet) {
-    writeFileSync(keptPath, JSON.stringify([...nextSet]), { mode: 0o600 })
-  }
+  const kept = createKeptCopies(storage)
+  // A store that this start created holds no files yet, so its empty list is complete.
+  if (ctx.storage.isNew && kept.isLost()) kept.settle([])
   function commitKeptChange(hex, on) {
-    const currentlyKept = kept.has(hex)
-    if (on === currentlyKept) return
-    const next = new Set(kept)
-    if (on) next.add(hex)
-    else next.delete(hex)
     try {
-      writeKeptSet(next)
+      kept.set(hex, on)
     } catch (err) {
       logger.warn('blobs kept-copies persist failed:', err?.message || err)
       throw err
     }
-    if (on) kept.add(hex)
-    else kept.delete(hex)
+    if (on && kept.isLost()) settleKept()
+  }
+
+  // Copies that unfinished saves took or were about to list.
+  function jobCopies() {
+    let jobs
+    try {
+      jobs = JSON.parse(readFileSync(join(storage, 'jobs.json'), 'utf8'))
+    } catch (err) {
+      if (err?.code !== 'ENOENT') logger.warn('blobs saved jobs unreadable:', err?.message || err)
+      return []
+    }
+    return (Array.isArray(jobs) ? jobs : [])
+      .filter((job) => job && job.status !== 'cancelled' && !job.announcedVerified)
+      .flatMap((job) => [job.announce?.blobs, job.existing?.blobs])
+      .filter((hex) => HEX64.test(hex) && !isOwnedBlob(hex))
+  }
+
+  // Resolves to true once the list of saved copies is known. Until then nothing may be cleared. Only a save keeps a
+  // copy (src/acquire-copy.js): it is in jobs.json before that, and in this device's own channel log after it. That a
+  // file is whole proves nothing: a film streamed to its end is whole too.
+  let settlingKept = null
+  function settleKept() {
+    if (!kept.isLost()) return Promise.resolve(true)
+    settlingKept ||= (async () => {
+      const listed = await listedByThisDevice(ctx)
+      if (ctx.life.closing) return false
+      kept.settle([...listed, ...jobCopies()])
+      return true
+    })()
+      .catch((err) => {
+        logger.warn('blobs kept-copies rebuild failed:', err?.message || err)
+        return false
+      })
+      .finally(() => {
+        settlingKept = null
+      })
+    return settlingKept
   }
   function keepCopy(hex, on = true) {
     if (!HEX64.test(hex)) return Promise.resolve()
@@ -505,10 +530,12 @@ export async function createBlobs(ctx) {
   // Downloads the user asked for (Tier 1): kept whole on this device until the user removes them. They sit outside
   // the cache budget and `clearCache`, and an unfinished one resumes on every boot. Keyed by catalog entry key and
   // stored with enough of the entry to resume without the catalog. Private, beside settings.json.
-  const pinsPath = join(storage, 'pins.json')
+  const pinList = createPinList(storage, { isNew: ctx.storage.isNew })
   const pins = new Map() // entryKey -> { key, id, title, blobs, blob, size, channel, at }
   const pinnedByBlob = new Map() // blobsHex -> Set<entryKey>
   const isHeld = (hex) => kept.has(hex) || pinnedByBlob.has(hex)
+  // While either list is lost, no cleanup may choose what to delete.
+  const savedUnknown = () => kept.isLost() || pinList.isLost()
   function indexPin(p) {
     let keys = pinnedByBlob.get(p.blobs)
     if (!keys) pinnedByBlob.set(p.blobs, (keys = new Set()))
@@ -520,32 +547,16 @@ export async function createBlobs(ctx) {
     keys.delete(p.key)
     if (keys.size === 0) pinnedByBlob.delete(p.blobs)
   }
-  function validPin(p) {
-    return (
-      p &&
-      typeof p.key === 'string' &&
-      p.key.length > 0 &&
-      HEX64.test(p.blobs) &&
-      Number.isSafeInteger(p.blob?.blockOffset) &&
-      Number.isSafeInteger(p.blob?.blockLength) &&
-      p.blob.blockOffset >= 0 &&
-      p.blob.blockLength >= 0
-    )
-  }
-  for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
-    if (!validPin(p)) continue
+  for (const p of pinList.list) {
     pins.set(p.key, p)
     indexPin(p)
-  }
-  function writePins(next) {
-    writeJsonState(pinsPath, [...next.values()], { mode: 0o600 })
   }
   // Persist first, then change memory: a failed write leaves both as they were.
   function commitPin(key, p) {
     const next = new Map(pins)
     if (p) next.set(key, p)
     else next.delete(key)
-    writePins(next)
+    pinList.save(next.values())
     const prev = pins.get(key)
     if (prev) unindexPin(prev)
     if (p) {
@@ -1643,6 +1654,7 @@ export async function createBlobs(ctx) {
       !blobsHex ||
       !blob ||
       blob.blockLength <= 16 ||
+      savedUnknown() ||
       ctx.life.closing ||
       isOwnedBlob(blobsHex) ||
       isHeld(blobsHex) ||
@@ -1750,6 +1762,7 @@ export async function createBlobs(ctx) {
   ) {
     if (
       !hex ||
+      savedUnknown() ||
       ctx.life.closing ||
       isOwnedBlob(hex) ||
       isHeld(hex) ||
@@ -1903,6 +1916,8 @@ export async function createBlobs(ctx) {
       await adoptOrphanCores().catch((err) => {
         logger.warn('blobs orphan adoption failed:', err?.message || err)
       })
+      // Before the limit check: a lost list is put together at the first pass, not after more films were streamed.
+      const keptKnown = await settleKept()
       const budget = cacheMaxBytes
       let total = cachedTotalBytes()
       // The contribution is a promise to the user, but the filesystem has the final say: never fill the disk even
@@ -1911,6 +1926,10 @@ export async function createBlobs(ctx) {
       const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
       if (total <= limit) return { evicted: 0, cachedBytes: total }
+      if (!keptKnown || pinList.isLost()) {
+        logger.warn(keptKnown ? PINS_UNKNOWN : KEPT_UNKNOWN)
+        return { evicted: 0, cachedBytes: total }
+      }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
       // would trigger a pass every couple of seconds.
       const target = Math.floor(limit * 0.9)
@@ -2020,6 +2039,9 @@ export async function createBlobs(ctx) {
   }
 
   async function clearCache(key = null, { keepBlobsHex = null } = {}) {
+    if (!(await settleKept())) throw new Error(KEPT_UNKNOWN)
+    // One title is the person's own choice, and the way to free space when the list cannot come back.
+    if (!key && pinList.isLost()) throw new Error(PINS_UNKNOWN)
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))

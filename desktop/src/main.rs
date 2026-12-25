@@ -106,6 +106,7 @@ fn hold_single_instance() -> Option<std::fs::File> {
 }
 
 fn main() {
+    peartube::mac_guard::answer_if_asked();
     let _instance_lock = match hold_single_instance() {
         Some(lock) => lock,
         None => return,

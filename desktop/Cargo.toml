@@ -53,10 +53,10 @@ compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs
 player = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", features = ["https"] }
 codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
 oxideav-core = "*"
+sha2 = "0.10"
 
 [dev-dependencies]
 futures-executor = "0.3"
-sha2 = "0.10"
 ureq = { version = "3", default-features = false }
 
 [build-dependencies]

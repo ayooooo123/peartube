@@ -16,6 +16,7 @@ pub mod ipc_hrpc {
 }
 pub mod keychain;
 pub mod liked_songs;
+pub mod mac_guard;
 pub mod media_source;
 pub mod mini_drag;
 pub mod playback;

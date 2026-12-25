@@ -240,9 +240,11 @@ async function syncSourceRemoveFromAccount(n, keyRaw) {
   await n.accountDelete(`source:${key}`).catch(() => {})
 }
 
+// `asksBeforeLink`: an app asks the person before the follows of this device go to an account that it links to, and
+// sends them itself. There only the device that created the account sends them from here.
 export async function reconcileRelaySourcesWithAccount(
   node,
-  { backfilledAccounts = null, onLocalChanged = null } = {}
+  { backfilledAccounts = null, onLocalChanged = null, asksBeforeLink = false } = {}
 ) {
   if (!node?.accountSyncStatus || !node?.accountState || !node?.listSources) return false
   const st = await node.accountSyncStatus().catch(() => null)
@@ -299,12 +301,15 @@ export async function reconcileRelaySourcesWithAccount(
     }
   }
 
-  if (st.writable && st.accountKey && node.accountPut) {
+  const maySend = () => !asksBeforeLink || Boolean(node.accountCreatedHere?.())
+  if (st.writable && st.accountKey && node.accountPut && maySend()) {
     const shouldBackfill = !backfilledAccounts || !backfilledAccounts.has(st.accountKey)
     if (shouldBackfill) {
       backfilledAccounts?.add(st.accountKey)
       for (const [key, src] of localByKey.entries()) {
         if (remoteByKey.has(key) || Object.hasOwn(tombstones, `source:${key}`)) continue
+        // A link can replace the account between two writes.
+        if (!maySend()) break
         await node
           .accountPut(`source:${key}`, {
             key,
@@ -1563,6 +1568,7 @@ export function createApi(state) {
     const runSync = () =>
       reconcileRelaySourcesWithAccount(n, {
         backfilledAccounts: backfilledSourcesAccounts,
+        asksBeforeLink: Boolean(state.asksBeforeLink),
         onLocalChanged: async (list) => {
           await state.onSourcesChanged?.(list)
           srv.notify('update')

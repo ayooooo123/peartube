@@ -265,39 +265,63 @@ function namedAccount({ tracker, masterSeed, mnemonic }) {
   return { channel: key || (seed ? channelKeyOf(seed) : ''), seed }
 }
 
-// The old folder of the account that the start names: the folder named after its channel, as builds before #769
-// named it, or else the only one whose identity owns that channel. When the start names no account, the only old
-// folder that holds an identity. Never a folder whose saved seed the start's seed would replace.
+// Where builds before #769 kept a node whose settings named no account: Android, then iOS and the Mac.
+const LEGACY_DEFAULT_FOLDERS = ['channels-v2', 'default']
+
+// The old folder whose writer the start goes on with. For a start that names an account: the folder that founded its
+// channel, because only that one signs the channel's first log; else the folder those builds opened for the same
+// settings (named after the channel, or `linked` for a phrase). Never one whose saved seed the start's seed would
+// replace. For a start that names none: the default folder of those builds, else one that founded a channel. A folder
+// that only joined one must not open without its key: it would found the channel again, over another device's log.
+// Size does not count: a folder can hold most of the titles and still have no writer that works.
 function pickLegacyStore(trackersDir, names) {
   const account = namedAccount(names)
   if (!account) return null
-  const dir = findLegacyStore(trackersDir, account.channel)
-  if (dir && account.seed && !keepsSeed(dir, account.seed)) {
-    logger.warn(`not moving the old node store ${dir}: it holds another account's seed`)
-    return null
+  const { channel, seed } = account
+  const stores = legacyStores(trackersDir)
+  const claims = stores.filter((s) =>
+    channel ? s.name === channel || ownsChannel(s, channel) : s.hasIdentity
+  )
+  const usable = claims.filter((s) =>
+    channel
+      ? !seed || keepsSeed(s, seed)
+      : s.founded !== '' || LEGACY_DEFAULT_FOLDERS.includes(s.name)
+  )
+  const order = channel ? [channel, 'linked', ...LEGACY_DEFAULT_FOLDERS] : LEGACY_DEFAULT_FOLDERS
+  const rank = (s) => {
+    const at = order.indexOf(s.name)
+    const founder = channel && s.errors.length === 0 && s.founded === channel
+    return (at < 0 ? order.length : at) + (founder ? 0 : order.length + 1)
   }
-  return dir
+  const [pick] = usable.sort((a, b) => rank(a) - rank(b))
+  // Folder names can be channel keys, so this line has only counts.
+  if (stores.length > 1 || (claims.length > 0 && !pick)) {
+    const unreadable = stores.filter((s) => s.errors.length > 0).length
+    logger.info(
+      `old node stores: ${stores.length}, of this account: ${claims.length}, unreadable: ${unreadable}, ` +
+        `moving: ${pick ? 1 : 0}; the others stay`
+    )
+  }
+  return pick ? pick.dir : null
 }
 
-function findLegacyStore(trackersDir, owner) {
+// Every old store folder with its saved identity, in name order.
+function legacyStores(trackersDir) {
   let names
   try {
-    names = readdirSync(trackersDir)
+    names = readdirSync(trackersDir).sort()
   } catch (err) {
     if (err?.code !== 'ENOENT') logger.warn(`reading ${trackersDir} failed:`, err?.message || err)
-    return null
+    return []
   }
-  const stores = names.map((name) => join(trackersDir, name)).filter(isNodeStore)
-  if (owner) {
-    const named = stores.find((dir) => basename(dir) === owner)
-    if (named) return named
-    const owned = stores.filter((dir) => ownsChannel(dir, owner))
-    return owned.length === 1 ? owned[0] : null
-  }
-  const withIdentity = stores.filter(
-    (dir) => existsSync(join(dir, 'identity.json')) || existsSync(join(dir, 'vault.enc'))
-  )
-  return withIdentity.length === 1 ? withIdentity[0] : null
+  return names
+    .map((name) => ({ name, dir: join(trackersDir, name) }))
+    .filter(({ dir }) => isNodeStore(dir))
+    .map((store) => {
+      const vaulted = existsSync(join(store.dir, 'vault.enc'))
+      const hasIdentity = vaulted || existsSync(join(store.dir, 'identity.json'))
+      return { ...store, vaulted, hasIdentity, ...readLegacyIdentity(store.dir) }
+    })
 }
 
 function isNodeStore(dir) {
@@ -312,16 +336,13 @@ function isNodeStore(dir) {
 
 // The node loads the start's seed over the folder's own (src/node/identity.js), so a folder keeps its account only
 // when it holds that same seed, a vault for the same channel, or no seed at all.
-function keepsSeed(dir, seed) {
-  const { channelKey, seed: saved, errors } = readLegacyIdentity(dir)
+function keepsSeed({ vaulted, channelKey, seed: saved, errors }, seed) {
   if (errors.length > 0) return false
-  if (existsSync(join(dir, 'vault.enc')))
-    return channelKey !== '' && channelKey === channelKeyOf(seed)
+  if (vaulted) return channelKey !== '' && channelKey === channelKeyOf(seed)
   return saved === '' || saved === seed
 }
 
-function ownsChannel(dir, key) {
-  const { founded, channelKey, seed, errors } = readLegacyIdentity(dir)
+function ownsChannel({ founded, channelKey, seed, errors }, key) {
   if (errors.length > 0) return false
   return founded === key || channelKey === key || (seed !== '' && channelKeyOf(seed) === key)
 }

@@ -1728,6 +1728,7 @@ export async function createMirrorHost({
   }
   if (!closed) {
     soulseekPlugin.resumePersisted?.(ctxFor('soulseek'))
+    for (const [name, p] of plugins) p.resumeSaves?.(ctxFor(name))
   }
 
   timer =

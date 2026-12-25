@@ -1,8 +1,17 @@
 // The save jobs of the YouTube, SoundCloud, and Rumble providers: the job list, the progress of one download, the
 // move of the saved files into the import folder, and the result of their import.
-import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
+import { basename, extname, join } from 'node:path'
 import { logger } from '#logger'
+import { readJsonState, writeJsonState } from '../state-file.js'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
 // Removes a scratch folder of downloads. A folder that stays is removed at the next start of the relay.
@@ -21,27 +30,129 @@ const cancellable = (j) =>
   j.status === 'transferring' ||
   (j.status === 'announcing' && j.phase === 'waiting')
 
-export function createSaveJobs({ onchange }) {
+// How many times the app may stop during one save. After that the save waits for Retry, so a save that kills the app
+// does not kill it at every start.
+const MAX_STARTS = 3
+
+// `file` keeps the request of each save until its files are in the import folder, so a save the app stopped in runs
+// again at the next start (`resume`) and a failed one can be retried. A request can hold a private link: mode 0600.
+export function createSaveJobs({ onchange, file }) {
   const jobs = new Map()
+  let saves = {} // jobId -> { payload, starts, failed, job }
+  let stopping = false
+  try {
+    if (file)
+      saves = readJsonState(file, {
+        onMissing: () => ({}),
+        validate: (val) => val !== null && typeof val === 'object' && !Array.isArray(val)
+      })
+  } catch (err) {
+    logger.error('unfinished saves not loaded:', err?.message || err)
+    file = null
+  }
+
+  function write() {
+    try {
+      if (file) writeJsonState(file, saves, { mode: 0o600, spaces: 0 })
+    } catch (err) {
+      logger.warn('unfinished saves not written:', err?.message || err)
+    }
+  }
+
+  // The save needs no restart: its files are in the import folder, or the person cancelled it.
+  function drop(jobId) {
+    if (!saves[jobId]) return
+    delete saves[jobId]
+    write()
+  }
 
   const publicJob = ({ controller: _c, progressAt, ...rest }) => ({
     ...rest,
+    ...(rest.status === 'failed' && saves[rest.jobId] ? { retryable: true } : {}),
     idleMs:
       rest.status === 'queued' || rest.status === 'transferring' ? Date.now() - progressAt : null
   })
 
   // Adds a job. Above 48 jobs, the oldest finished jobs go first, down to 32.
-  function add(job) {
+  function add(job, { wait: _w, ...payload }) {
     if (jobs.size > 48) {
       for (const [id, j] of jobs) {
         if (j.status === 'done' || j.status === 'failed' || j.status === 'cancelled') {
           jobs.delete(id)
+          drop(id)
           if (jobs.size <= 32) break
         }
       }
     }
     jobs.set(job.jobId, job)
+    if (file) {
+      saves[job.jobId] = { starts: 0, ...saves[job.jobId], payload, job: publicJob(job) }
+      write()
+    }
     onchange?.()
+  }
+
+  // Runs `work`, the whole save of `job`. A save that the app's own close ended did not fail.
+  async function run(job, work) {
+    if (saves[job.jobId]) {
+      saves[job.jobId].starts++
+      write()
+    }
+    try {
+      return await work()
+    } catch (err) {
+      const save = saves[job.jobId]
+      if (save && stopping) save.starts--
+      else if (save) Object.assign(save, { failed: true, job: publicJob(job) })
+      write()
+      throw err
+    }
+  }
+
+  // Takes out of the `items` of a repeated save each one that its earlier run already moved into `dir`: a second copy
+  // would be a second title. True when that leaves none, and the job is done.
+  function allPlaced(jobId, dir, items, nameOf) {
+    if (!saves[jobId] || !existsSync(dir)) return false
+    const there = new Set(readdirSync(dir).map((n) => basename(n, extname(n))))
+    items.splice(0, items.length, ...items.filter((item) => !there.has(nameOf(item, ''))))
+    if (items.length) return false
+    jobs.set(jobId, { ...saves[jobId].job, status: 'done', phase: 'done', error: null })
+    drop(jobId)
+    onchange?.()
+    return true
+  }
+
+  function showFailed(jobId, error) {
+    const save = saves[jobId]
+    save.failed = true
+    Object.assign(save.job, { status: 'failed', phase: 'failed', error })
+    jobs.set(jobId, save.job)
+    write()
+    onchange?.()
+  }
+
+  function again(jobId, mirror, ctx) {
+    mirror(saves[jobId].payload, ctx, jobId).catch((err) =>
+      showFailed(jobId, String(err?.message || err).slice(0, 300))
+    )
+  }
+
+  // Starts the saves again that the last process did not finish, and lists the failed ones.
+  function resume(mirror, ctx) {
+    for (const [jobId, save] of Object.entries(saves)) {
+      if (save.failed) showFailed(jobId, save.job.error)
+      else if (save.starts >= MAX_STARTS)
+        showFailed(jobId, `The app stopped ${MAX_STARTS} times during this save`)
+      else again(jobId, mirror, ctx)
+    }
+  }
+
+  function retry(jobId, mirror, ctx) {
+    if (saves[jobId]?.failed && !stopping) {
+      Object.assign(saves[jobId], { starts: 0, failed: false })
+      again(jobId, mirror, ctx)
+    }
+    return getJob(jobId)
   }
 
   function getJob(jobId) {
@@ -57,11 +168,13 @@ export function createSaveJobs({ onchange }) {
       j.controller.onabort?.()
       j.status = 'cancelled'
       j.phase = 'cancelled'
+      drop(jobId)
       onchange?.()
       return publicJob(j)
     }
     if (j.status !== 'announcing') {
       jobs.delete(jobId)
+      drop(jobId)
       onchange?.()
       return { ...publicJob(j), status: 'removed' }
     }
@@ -71,6 +184,7 @@ export function createSaveJobs({ onchange }) {
   // Stops each job that has placed nothing yet. A save that waits for another import ends as a cancel, as Cancel
   // would; the others end at their next step (a killed download, the wait's next check).
   function abortAll() {
+    stopping = true
     for (const j of jobs.values()) {
       if (cancellable(j)) {
         j.controller.aborted = true
@@ -89,7 +203,20 @@ export function createSaveJobs({ onchange }) {
 
   const listJobs = () => [...jobs.values()].map(publicJob)
 
-  return { publicJob, add, listJobs, getJob, cancelJob, abortAll, activeCount }
+  return {
+    publicJob,
+    add,
+    run,
+    allPlaced,
+    drop,
+    resume,
+    retry,
+    listJobs,
+    getJob,
+    cancelJob,
+    abortAll,
+    activeCount
+  }
 }
 
 // The `onProgress` of one download: `bytes` of this file, after `doneBytes` of the files before it.

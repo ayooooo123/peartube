@@ -12,6 +12,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import b4a from 'b4a'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
@@ -75,7 +76,7 @@ async function buildFixture () {
     const streamed = await fetchWhole('imdb:tt9000002')
     const keptList = JSON.parse(readFileSync(join(original, LIST), 'utf8'))
     if (!keptList.includes(saved.blobs)) throw new Error('fixture: the saved copy is not in the list')
-    return { original, saved: saved.blobs, streamed: streamed.blobs, sources }
+    return { original, saved: saved.blobs, streamed: streamed.blobs, sources, channel: phone.status().channel }
   } finally {
     await phone?.close().catch(() => {})
     await publisher?.close().catch(() => {})
@@ -117,6 +118,23 @@ const PATHS = {
   }
 }
 
+// A copy of the fixture whose own channel log has lost its blocks: the list can no longer be put together from it.
+async function sparseLog (fixture) {
+  const storage = folder('sparse')
+  cpSync(fixture.original, storage, { recursive: true })
+  const node = await createNode({ storage, bootstrap: [], worklet: true, sources: fixture.sources })
+  try {
+    const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
+    await core.ready()
+    const length = core.length
+    await core.clear(0, length)
+    await core.close().catch(() => {})
+    return { ...fixture, original: storage, sparseBlocks: length }
+  } finally {
+    await node.close().catch(() => {})
+  }
+}
+
 // Runs one cleanup path on a fresh copy of the fixture with one damage applied.
 async function measure ({ original, saved, streamed, sources }, damage, path) {
   const storage = folder('case')
@@ -144,6 +162,29 @@ for (const [name, damage] of Object.entries(CASES)) {
     row.ok = row.saved === 3
     rows.push(row)
   }
+}
+// A former log whose blocks are gone: this device's own channel no longer names the copies it listed.
+const sparse = await sparseLog(fixture)
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'sparse former log',
+    path: pathName,
+    sparseBlocks: sparse.sparseBlocks,
+    ...(await measure(sparse, () => {}, path))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// The same, with the list also gone: the copies can then only come from the sparse log, which names none.
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'sparse former log, list also missing',
+    path: pathName,
+    sparseBlocks: sparse.sparseBlocks,
+    ...(await measure(sparse, (dir) => rmSync(join(dir, LIST), { force: true }), path))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
 }
 // The control: an intact list that does not name the streamed film still allows a reclaim.
 for (const [pathName, path] of Object.entries(PATHS)) {

@@ -206,7 +206,102 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(queueOnDisk(), [])
     }
 
-    // MARK: A tap counts from now
+    // MARK: A link leaves the account's own entries alone
+
+    func testLinkKeepsTheChannelNameOfTheAccountWithoutAVault() async throws { try await linkKeepsTheChannelName(vault: false) }
+    func testLinkKeepsTheChannelNameOfTheAccountWithAVault() async throws { try await linkKeepsTheChannelName(vault: true) }
+
+    private func linkKeepsTheChannelName(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .linksToOwnSettings, vault: vault)
+        try await linkWithWords(model)
+        XCTAssertEqual(accountValue(model, followKey)?["alias"] as? String, "Name in the account")
+    }
+
+    func testLinkBringsWhatTheAccountLacksWithItsOldTime() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        model.discoverCreators = [DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c", followedAt: 1_600_000_000_000)]
+        try await linkWithWords(model)
+        let follow = try XCTUnwrap(accountValue(model, followKey)?["addedAt"] as? Double)
+        XCTAssertEqual(follow, 1, "Nobody followed it now, and this phone does not know when: any other entry must win")
+        XCTAssertEqual(accountValue(model, "discover:youtube:c")?["addedAt"] as? Double, 1_600_000_000_000)
+        XCTAssertNotNil(accountValue(model, "watch:a"))
+        XCTAssertNotNil(accountValue(model, "shelf:peer") ?? accountValue(model, "shelf:Peer"))
+    }
+
+    func testLinkSendsNoSoulseekSettings() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        XCTAssertEqual(model.soulseekSettings.user, "phone-user", "The test needs settings on this phone")
+        try await linkWithWords(model)
+        XCTAssertNil(accountValue(model, "soulseek:config"))
+        XCTAssertEqual(model.soulseekSettings, SoulseekSettings(user: "phone-user", passwordSet: true, share: true))
+
+        await model.saveSoulseekSettings(user: "phone-user", password: "demo", share: false)
+        await model.refresh()
+        XCTAssertEqual(accountValue(model, "soulseek:config")?["username"] as? String, "phone-user", "The person saved it")
+        XCTAssertEqual(accountValue(model, "soulseek:config")?["password"] as? String, "demo")
+    }
+
+    func testLinkTakesTheSoulseekSettingsOfTheAccount() async throws {
+        let model = try await startWithDemoQueue(account: .linksToOwnSettings, vault: false)
+        try await linkWithWords(model)
+        XCTAssertEqual(accountValue(model, "soulseek:config")?["username"] as? String, "account-user")
+        XCTAssertEqual(accountValue(model, "soulseek:config")?["password"] as? String, "account-pass")
+        XCTAssertEqual(model.soulseekSettings.user, "account-user")
+    }
+
+    // MARK: The records of the account arrive after the link
+
+    func testLateAccountKeepsItsEntriesWithoutAVault() async throws { try await lateAccountKeepsItsEntries(vault: false) }
+    func testLateAccountKeepsItsEntriesWithAVault() async throws { try await lateAccountKeepsItsEntries(vault: true) }
+
+    /// Until they arrive the account looks empty, so what this device sends must carry its own old time.
+    private func lateAccountKeepsItsEntries(vault: Bool) async throws {
+        let model = try await startWithDemoQueue(account: .arrivesLate, vault: vault)
+        try await linkWithWords(model)
+        XCTAssertNotNil(accountValue(model, followKey), "The test needs an entry that was sent early")
+        _ = try? await XCTUnwrap(model.loopback).identify(url: "arrive")
+        await model.refresh()
+        XCTAssertEqual(accountValue(model, followKey)?["alias"] as? String, "Name in the account")
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["t3"])
+        XCTAssertEqual(accountValue(model, "watch:a")?["updatedAt"] as? Double, 1_700_000_000_000)
+    }
+
+    /// The app ends after a link, and at the next start the vault takes what is left on the device.
+    func testStartAfterALinkSendsNoNetworkOrSoulseekSettings() async throws {
+        let relay = String(repeating: "d", count: 64)
+        try await linkOnce(relay: relay)
+
+        let model = try await startAgain(account: .stores, vault: true)
+        XCTAssertNotNil(accountValue(model, followKey), "The test needs a finished move")
+        XCTAssertNil(accountValue(model, "prefs:network"))
+        XCTAssertNil(accountValue(model, "soulseek:config"))
+        XCTAssertEqual(try AppStorage().load("settings.json", fallback: Settings()).relayThrough, [relay], "The only copy")
+
+        var changed = model.settings
+        changed.privateRouting.toggle()
+        await model.save(changed)
+        await model.refresh()
+        XCTAssertEqual(accountValue(model, "prefs:network")?["relayThrough"] as? [String], [relay], "The person saved it")
+    }
+
+    /// Its own function, so that nothing holds the first model at the second start.
+    private func linkOnce(relay: String) async throws {
+        let model = try await startWithSeededFiles(account: .linksToNoQueue, vault: false, relays: [relay])
+        try await linkWithWords(model)
+        XCTAssertNil(accountValue(model, "prefs:network"))
+    }
+
+    func testEntriesWithoutATimeStayOnTheDevice() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        model.discoverCreators = [DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c")]
+        model.history["old"] = WatchProgress(positionMs: 60_000, durationMs: 600_000, updatedAt: 0)
+        try await linkWithWords(model)
+        XCTAssertNotNil(accountValue(model, "watch:a"), "The test needs a finished link")
+        XCTAssertNil(accountValue(model, "discover:youtube:c"))
+        XCTAssertNil(accountValue(model, "watch:old"))
+    }
+
+    // MARK: A tap counts from now, and an older write shows the newer entry
 
     func testATapOnFollowCountsFromNow() async throws {
         let model = try await startWithSeededFiles(account: .stores, vault: false)
@@ -214,9 +309,30 @@ final class LocalStateSafetyTests: XCTestCase {
         let followed = await model.followDiscoverCreator(url: "https://example.com/c")
         XCTAssertTrue(followed, model.discoverError ?? "")
         await model.refresh()
-        let record = AccountRecords(["raw": model.status.object("account")]).value("discover:youtube:c")
-        let addedAt = try XCTUnwrap(record?["addedAt"] as? Double)
+        let addedAt = try XCTUnwrap(accountValue(model, "discover:youtube:c")?["addedAt"] as? Double)
         XCTAssertGreaterThanOrEqual(addedAt, before, "This device followed the creator long ago, and the person again now")
+    }
+
+    func testASkippedWriteShowsTheNewerEntryAfterOneSync() async throws {
+        let model = try await startWithDemoQueue(account: .skipsQueueWrites, vault: false)
+        model.entries = demoEntries
+        await model.refresh()
+        model.entries = demoEntries
+        let before = try XCTUnwrap(model.status["plansAsked"] as? Int)
+        model.music.cycleRepeat()
+        for _ in 0 ..< 50 where model.music.queue.count != 1 {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"], "The queue that the account holds")
+        try await Task.sleep(for: .milliseconds(500))
+        await model.refresh()
+        XCTAssertEqual(model.status["plansAsked"] as? Int, before + 1)
+    }
+
+    private var followKey: String { "source:" + String(repeating: "c", count: 64) }
+
+    private func accountValue(_ model: AppModel, _ key: String) -> [String: Any]? {
+        AccountRecords(["raw": model.status.object("account")]).value(key)
     }
 
     private static let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
@@ -349,7 +465,7 @@ final class LocalStateSafetyTests: XCTestCase {
     /// How the fake account answers a write.
     private enum Account: String {
         case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
-        case linksToAQueue, linksToNoQueue
+        case linksToAQueue, linksToNoQueue, linksToOwnSettings, skipsQueueWrites, arrivesLate
     }
 
     @discardableResult
@@ -357,6 +473,7 @@ final class LocalStateSafetyTests: XCTestCase {
         account: Account,
         vault: Bool = true,
         locked: Bool = false,
+        relays: [String] = [],
         alter: () throws -> Void = {}
     ) async throws -> AppModel {
         let storage = try AppStorage()
@@ -376,6 +493,7 @@ final class LocalStateSafetyTests: XCTestCase {
         try storage.save(queue, name: music)
         var settings = Settings()
         settings.sources = [SourceSpec(key: String(repeating: "c", count: 64))]
+        settings.relayThrough = relays
         try alter()
 
         hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: locked))
@@ -391,6 +509,24 @@ final class LocalStateSafetyTests: XCTestCase {
         return model
     }
 
+    /// The app was closed and opens again with the files that are on the device.
+    private func startAgain(account: Account, vault: Bool) async throws -> AppModel {
+        WorkerRPCTransport.current?.close()
+        model = nil
+        hooks.remove()
+        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: false))
+        let model = AppModel()
+        self.model = model
+        hooks.model = model
+        for _ in 0 ..< 100 where model.busy || model.loopback == nil {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        // It started on its own; this waits for one whole start.
+        await model.save(model.settings)
+        await model.refresh()
+        return model
+    }
+
     private static func script(_ account: Account, vault: Bool, locked: Bool) -> String {
         FakeWorker.healthy
             .replacingOccurrences(of: "const results = {", with: #"""
@@ -398,29 +534,51 @@ final class LocalStateSafetyTests: XCTestCase {
             const raw = {}
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
-            const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             const historyWrites = []
             const storedTwice = []
             let emptyQueueWrites = 0
             let linked = false
+            // Like the engine: of two entries the one with the newer time stays, also when it arrives later.
+            const arrive = () => {
+              const held = {
+                ['source:' + 'c'.repeat(64)]: { alias: 'Name in the account', addedAt: 1600000000000 },
+                'music:state': { queueKeys: ['t3'], order: [0], updatedAt: 1750000000000 },
+                'watch:a': { key: 'a', positionMs: 1, updatedAt: 1600000000000 }
+              }
+              const time = (value) => value?.addedAt ?? value?.updatedAt ?? 0
+              for (const [key, value] of Object.entries(held)) if (time(value) > time(raw[key]?.value)) raw[key] = { value }
+              return {}
+            }
             const start = ({ masterSeed }) => {
               if (masterSeed && !linked) {
                 linked = true
                 for (const key of Object.keys(raw)) delete raw[key]
                 if (mode === 'linksToAQueue') raw['music:state'] = { value: { queueKeys: ['t3'], order: [0], updatedAt: 1600000000000 } }
+                if (mode === 'linksToOwnSettings') {
+                  raw['source:' + 'c'.repeat(64)] = { value: { alias: 'Name in the account', addedAt: 1600000000000 } }
+                  raw['soulseek:config'] = { value: { username: 'account-user', password: 'account-pass', sharePublicMusic: false, updatedAt: 1600000000000 } }
+                }
               }
               return linked ? { channel: 'e'.repeat(64) } : {}
             }
             const queuePlan = ({ localSnapshot }) => {
+              plansAsked++
               const queue = raw['music:state']?.value
-              return queue?.updatedAt > localSnapshot.musicUpdatedAt ? { musicState: { apply: queue } } : {}
+              const soulseek = { apply: raw['soulseek:config']?.value ?? null }
+              return queue?.updatedAt > localSnapshot.musicUpdatedAt ? { soulseek, musicState: { apply: queue } } : { soulseek }
             }
+            const phoneSettings = { slskUser: 'phone-user', slskPassSet: true, slskShare: true }
+            const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             let refused = false
             const put = ({ key, value }) => {
               if (mode === 'refuses') throw new Error('Account write rejected')
               if (mode === 'refusesFirstHistoryWrite' && !refused && key.startsWith('watch:')) {
                 refused = true
                 throw new Error('Account write rejected')
+              }
+              if (mode === 'skipsQueueWrites' && key === 'music:state') {
+                raw[key] = { value: { queueKeys: ['t3'], order: [0], updatedAt: Date.now() + 3600000 } }
+                return { key, skipped: true, ok: true, changed: false, reason: 'newer' }
               }
               if (key.startsWith('watch:')) historyWrites.push(key)
               if (key === 'music:state' && !value.queueKeys.length) emptyQueueWrites++
@@ -434,10 +592,13 @@ final class LocalStateSafetyTests: XCTestCase {
               vaultStatus: () => ({ configured: \#(vault), locked: \#(locked) }),
               accountState: () => ({ raw, tombstones: {} }),
               accountPut: put,
+              identify: arrive,
+              'settings.get': () => phoneSettings,
+              'settings.update': ({ slskUser, slskShare }) => Object.assign(phoneSettings, { slskUser, slskShare }),
             """#)
             .replacingOccurrences(of: "accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),", with: "accountMergePlan: queuePlan,")
             .replacingOccurrences(of: "() => { Bare.exit(3); return {} }", with: "() => ({ creator: followed, creators: [followed] })")
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ account: raw, historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ account: raw, plansAsked, historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String) -> RecentWatchItem {
@@ -453,7 +614,7 @@ final class LocalStateSafetyTests: XCTestCase {
     private func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
     private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: file(name).path) }
     private func clearFiles() {
-        for name in [history, recents, shelves, music, "settings.json", SealedFurthest.fileName, sealedRecents, "furthest-positions.json"] {
+        for name in [history, recents, shelves, music, "settings.json", "linked.json", SealedFurthest.fileName, sealedRecents, "furthest-positions.json"] {
             try? FileManager.default.removeItem(at: file(name))
         }
     }

@@ -59,15 +59,26 @@ import kotlin.coroutines.Continuation
     instrumentedPackages = ["com.peartube.shared"],
 )
 class VaultStateKeptTest {
-    /** An engine with an account: [refuse] fails writes ([only] one key), [forget] reports success but stores nothing. */
+    /**
+     * An engine with an account: [refuse] fails writes ([only] one key), [forget] reports success but stores nothing,
+     * [queue] seals writes for later, and [during] runs inside each write, as another device or an account switch would.
+     */
     @Implements(value = EngineBridge::class, isInAndroidSdk = false)
     class Engine {
         companion object {
             @Volatile var refuse = false
             @Volatile var only: String? = null
             @Volatile var forget = false
+            @Volatile var queue = false
+            @Volatile var during: (key: String) -> Unit = {}
+            @Volatile var accountKey = "a1".repeat(32)
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
+
+            fun store(key: String, value: JSONObject) {
+                val rev = (account[key]?.getInt("rev") ?: 0) + 1
+                account[key] = JSONObject().put("value", value).put("rev", rev).put("ts", System.currentTimeMillis())
+            }
         }
 
         @Implementation
@@ -75,13 +86,14 @@ class VaultStateKeptTest {
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? = when (method) {
             "accountPut" -> {
                 val key = params.getString("key")
-                if (refuse && (only == null || only == key)) throw WorkerException("Timed out waiting for account write to index")
+                val refused = refuse && (only == null || only == key)
+                if (!refused && !queue && !forget) store(key, params.getJSONObject("value"))
+                during(key)
+                if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
-                if (!forget) {
-                    account[key] = JSONObject().put("value", params.getJSONObject("value")).put("rev", 1).put("ts", System.currentTimeMillis())
-                }
-                JSONObject().put("key", key)
+                JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
             }
+            "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
             else -> throw WorkerException("not in this test: $method")
         }
@@ -125,6 +137,9 @@ class VaultStateKeptTest {
         Engine.refuse = false
         Engine.only = null
         Engine.forget = false
+        Engine.queue = false
+        Engine.during = {}
+        Engine.accountKey = "a1".repeat(32)
         Engine.account.clear()
         Engine.writes.clear()
         FakeKeyStore.down = false
@@ -218,6 +233,113 @@ class VaultStateKeptTest {
         Engine.forget = false
         relock(model)
         assertInAccount()
+    }
+
+    // Two devices change the same entry. This phone visited the shelf at 1000.
+
+    private fun shelfAt(visitedAt: Long) =
+        JSONObject().put("peer", "anna").put("label", "anna").put("folderCount", 9).put("visitedAt", visitedAt)
+
+    private fun accountShelf() = Engine.account["shelf:anna"]!!.getJSONObject("value").getLong("visitedAt")
+
+    /** Another device writes [visitedAt] while this phone's own write of the same shelf does not land. */
+    private fun otherDeviceWritesDuringOurs(visitedAt: Long): AppModel {
+        plainShelvesAndSettings()
+        val shelves = file("visited-shelves.json").readText()
+        Engine.during = { key -> if (key == "shelf:anna") Engine.store(key, shelfAt(visitedAt)) }
+        val model = unlocked()
+        settle()
+        assertEquals("the other device's value is in the account", visitedAt, accountShelf())
+        assertTrue("our entry is still on the phone", file("visited-shelves.json").exists())
+        assertEquals(shelves, file("visited-shelves.json").readText())
+        Engine.during = {}
+        Engine.refuse = false
+        Engine.queue = false
+        return model
+    }
+
+    private fun assertOurShelfArrives(model: AppModel) {
+        relock(model)
+        assertEquals("our newer entry reaches the account", 1_000L, accountShelf())
+        assertFalse("and then leaves the phone", file("visited-shelves.json").exists())
+    }
+
+    @Test
+    fun aRefusedWriteIsNotConfirmedByAnotherDevicesChange() {
+        Engine.store("shelf:anna", shelfAt(500L))
+        Engine.refuse = true
+        assertOurShelfArrives(otherDeviceWritesDuringOurs(700L))
+    }
+
+    @Test
+    fun aRefusedWriteIsNotConfirmedByAnotherDevicesNewRecord() {
+        Engine.refuse = true
+        assertOurShelfArrives(otherDeviceWritesDuringOurs(700L))
+    }
+
+    @Test
+    fun aQueuedWriteIsNotConfirmedByAnotherDevicesChange() {
+        Engine.store("shelf:anna", shelfAt(500L))
+        Engine.queue = true
+        assertOurShelfArrives(otherDeviceWritesDuringOurs(700L))
+    }
+
+    @Test
+    fun aRetryDoesNotReplaceANewerValueOfAnotherDevice() {
+        Engine.refuse = true
+        val model = otherDeviceWritesDuringOurs(700L)
+        Engine.store("shelf:anna", shelfAt(2_000L))
+        relock(model)
+        assertEquals("the newer value stays", 2_000L, accountShelf())
+        assertFalse("our older entry was not sent", "shelf:anna" in Engine.writes)
+    }
+
+    /** A source has no time of its own, so nothing shows that this phone's name for it is the newer one. */
+    @Test
+    fun aRetryDoesNotRenameASourceThatAnotherDeviceNamed() {
+        plainShelvesAndSettings()
+        val key = "source:$channel"
+        Engine.refuse = true
+        Engine.during = { if (it == key) Engine.store(it, JSONObject().put("key", channel).put("kind", "channel").put("alias", "B")) }
+        val model = unlocked()
+        settle()
+        assertTrue("our source is still on the phone", channel in file("settings.json").readText())
+        Engine.during = {}
+        Engine.refuse = false
+        relock(model)
+        assertEquals("the other device's name stays", "B", Engine.account[key]!!.getJSONObject("value").getString("alias"))
+        assertTrue("the other items are sent", "prefs:network" in Engine.writes)
+    }
+
+    @Test
+    fun anAccountSwitchDuringTheMoveMovesNothing() {
+        plainShelvesAndSettings()
+        // The first account holds the shelf already. The second one holds an older shelf and other settings.
+        Engine.store("shelf:anna", shelfAt(1_000L))
+        Engine.during = { key ->
+            if (key == "source:$channel") {
+                Engine.accountKey = "b2".repeat(32)
+                Engine.account.clear()
+                repeat(3) { Engine.store("shelf:anna", shelfAt(500L)) }
+                repeat(3) { Engine.store(key, JSONObject().put("key", channel).put("kind", "channel").put("alias", "")) }
+            }
+        }
+        val model = unlocked()
+        settle()
+        assertTrue("the shelf stays on the phone", file("visited-shelves.json").exists())
+        assertTrue("the source stays on the phone", channel in file("settings.json").readText())
+        Engine.during = {}
+        assertOurShelfArrives(model)
+        assertInAccount()
+    }
+
+    /** The account cleans values, so an accepted write may read back as a different value. */
+    @Test
+    fun anAcceptedWriteThatTheAccountCleanedIsConfirmed() {
+        plainShelvesAndSettings()
+        Engine.during = { if (it == "source:$channel") Engine.account[it]!!.getJSONObject("value").put("alias", "cleaned") }
+        unlocked()
+        until("the source leaves the file") { channel !in file("settings.json").readText() }
     }
 
     @Test

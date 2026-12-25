@@ -12,8 +12,8 @@ import { readdirSync, readFileSync, statfsSync, statSync, writeFileSync } from '
 import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
-import { readJsonState, writeJsonState } from '../state-file.js'
 import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
+import { createPinList, PINS_UNKNOWN } from './pin-list.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
@@ -530,10 +530,12 @@ export async function createBlobs(ctx) {
   // Downloads the user asked for (Tier 1): kept whole on this device until the user removes them. They sit outside
   // the cache budget and `clearCache`, and an unfinished one resumes on every boot. Keyed by catalog entry key and
   // stored with enough of the entry to resume without the catalog. Private, beside settings.json.
-  const pinsPath = join(storage, 'pins.json')
+  const pinList = createPinList(storage, { isNew: ctx.storage.isNew })
   const pins = new Map() // entryKey -> { key, id, title, blobs, blob, size, channel, at }
   const pinnedByBlob = new Map() // blobsHex -> Set<entryKey>
   const isHeld = (hex) => kept.has(hex) || pinnedByBlob.has(hex)
+  // While either list is lost, no cleanup may choose what to delete.
+  const savedUnknown = () => kept.isLost() || pinList.isLost()
   function indexPin(p) {
     let keys = pinnedByBlob.get(p.blobs)
     if (!keys) pinnedByBlob.set(p.blobs, (keys = new Set()))
@@ -545,32 +547,16 @@ export async function createBlobs(ctx) {
     keys.delete(p.key)
     if (keys.size === 0) pinnedByBlob.delete(p.blobs)
   }
-  function validPin(p) {
-    return (
-      p &&
-      typeof p.key === 'string' &&
-      p.key.length > 0 &&
-      HEX64.test(p.blobs) &&
-      Number.isSafeInteger(p.blob?.blockOffset) &&
-      Number.isSafeInteger(p.blob?.blockLength) &&
-      p.blob.blockOffset >= 0 &&
-      p.blob.blockLength >= 0
-    )
-  }
-  for (const p of readJsonState(pinsPath, { onMissing: [], validate: Array.isArray })) {
-    if (!validPin(p)) continue
+  for (const p of pinList.list) {
     pins.set(p.key, p)
     indexPin(p)
-  }
-  function writePins(next) {
-    writeJsonState(pinsPath, [...next.values()], { mode: 0o600 })
   }
   // Persist first, then change memory: a failed write leaves both as they were.
   function commitPin(key, p) {
     const next = new Map(pins)
     if (p) next.set(key, p)
     else next.delete(key)
-    writePins(next)
+    pinList.save(next.values())
     const prev = pins.get(key)
     if (prev) unindexPin(prev)
     if (p) {
@@ -1668,7 +1654,7 @@ export async function createBlobs(ctx) {
       !blobsHex ||
       !blob ||
       blob.blockLength <= 16 ||
-      kept.isLost() ||
+      savedUnknown() ||
       ctx.life.closing ||
       isOwnedBlob(blobsHex) ||
       isHeld(blobsHex) ||
@@ -1776,7 +1762,7 @@ export async function createBlobs(ctx) {
   ) {
     if (
       !hex ||
-      kept.isLost() ||
+      savedUnknown() ||
       ctx.life.closing ||
       isOwnedBlob(hex) ||
       isHeld(hex) ||
@@ -1940,8 +1926,8 @@ export async function createBlobs(ctx) {
       const diskLimit = Number.isFinite(spare) ? Math.max(0, total + spare) : Infinity
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
       if (total <= limit) return { evicted: 0, cachedBytes: total }
-      if (!keptKnown) {
-        logger.warn(KEPT_UNKNOWN)
+      if (!keptKnown || pinList.isLost()) {
+        logger.warn(keptKnown ? PINS_UNKNOWN : KEPT_UNKNOWN)
         return { evicted: 0, cachedBytes: total }
       }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
@@ -2054,6 +2040,8 @@ export async function createBlobs(ctx) {
 
   async function clearCache(key = null, { keepBlobsHex = null } = {}) {
     if (!(await settleKept())) throw new Error(KEPT_UNKNOWN)
+    // One title is the person's own choice, and the way to free space when the list cannot come back.
+    if (!key && pinList.isLost()) throw new Error(PINS_UNKNOWN)
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))

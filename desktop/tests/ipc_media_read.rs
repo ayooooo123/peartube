@@ -111,7 +111,8 @@ fn launch(home: &Path, storage: Option<&Path>) -> String {
 
 fn one_launch() {
     assert!(peartube::worker::prepare_engine_folders());
-    let said = within("the start", || match block_on(worker().expect("the worklet").start(&offline())) {
+    let settings = Settings { bootstrap: offline().bootstrap, lan_discovery: false, ..Settings::load() };
+    let said = within("the start", move || match block_on(worker().expect("the worklet").start(&settings)) {
         Ok(status) => format!("opened {}", status.channel),
         Err(err) => err,
     });
@@ -201,6 +202,90 @@ fn a_failed_start_names_the_other_account() {
     assert!(files(&tracker) == trackers_before, "written through the link");
     assert!(node.is_symlink(), "the link is not moved");
     assert_eq!(launch(&home, Some(&caches)), said, "main opens the same folder");
+}
+
+/// v0.5.0 of the Mac app holds the same lock file. While it runs, a new app ends before it moves or opens anything.
+#[test]
+fn a_running_app_stops_a_new_one_before_the_move() {
+    for (name, exe) in
+        [("PearTube", env!("CARGO_BIN_EXE_PearTube")), ("PearTubeReceiver", env!("CARGO_BIN_EXE_PearTubeReceiver"))]
+    {
+        let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("running-app").join(name);
+        let _ = std::fs::remove_dir_all(&home);
+        let support = home.join("Library/Application Support").join(name);
+        let node = home.join("Library/Caches").join(name).join("node");
+        std::fs::create_dir_all(&support).expect("create Application Support");
+        std::fs::create_dir_all(&node).expect("create node/");
+        std::fs::write(node.join("identity.json"), "{}").expect("write an account");
+        let lock = std::fs::File::create(support.join("instance.lock")).expect("create the lock file");
+        lock.try_lock().expect("hold the lock");
+        let before = files(&home);
+
+        let mut app = Command::new(exe).env("HOME", &home).env_remove("PEARTUBE_STORAGE").spawn().expect("run the app");
+        let end = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            match app.try_wait().expect("wait for the app") {
+                Some(status) => break Some(status),
+                None if Instant::now() > end => break None,
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let _ = app.kill();
+        let _ = app.wait();
+        assert!(status.is_some_and(|status| status.success()), "{name} must end by itself: {status:?}");
+        assert!(files(&home) == before, "{name}: nothing moves and nothing is written");
+    }
+}
+
+/// The engine takes a store whose device file names another inode for a copy: it writes that file again and goes on in
+/// the same log, so two such folders would split the channel. The move must not look like that.
+#[test]
+fn the_moved_store_is_not_a_copy() {
+    use std::os::unix::fs::MetadataExt;
+    let (home, channel) = seed("moved-store");
+    let caches = home.join("Library/Caches/PearTube");
+    let support = home.join("Library/Application Support/PearTube");
+    std::fs::create_dir_all(&caches).expect("create Caches");
+    std::fs::create_dir_all(&support).expect("create Application Support");
+    let device = |root: &Path| {
+        let file = root.join("node/corestore/CORESTORE");
+        let text = std::fs::read(&file).expect("read the device file");
+        (std::fs::metadata(&file).expect("the device file").ino(), text)
+    };
+    std::fs::rename(home.join("node"), caches.join("node")).expect("move the account");
+    let made = device(&caches);
+    for _ in 0..2 {
+        assert_eq!(launch(&home, None), format!("opened {channel}"));
+        assert!(!caches.join("node").exists(), "one folder only");
+        assert!(device(&support) == made, "the engine took the moved store for a copy");
+    }
+
+    // The control: a real copy does make the engine write that file again.
+    let copied = Command::new("cp").arg("-R").arg(support.join("node")).arg(home.join("node")).status();
+    assert!(copied.expect("run cp").success());
+    std::fs::remove_dir_all(support.join("node")).expect("remove the first one");
+    std::fs::rename(home.join("node"), support.join("node")).expect("put the copy there");
+    let copy = device(&support);
+    assert_eq!(launch(&home, None), format!("opened {channel}"));
+    assert!(device(&support) != copy, "the control must reach the reopen");
+}
+
+/// A linked Mac whose account files are gone: a cleaner emptied Caches before the move.
+#[test]
+fn a_start_does_not_replace_a_lost_account() {
+    let (home, channel) = seed("lost-account");
+    let support = home.join("Library/Application Support/PearTube");
+    std::fs::create_dir_all(&support).expect("create Application Support");
+    std::fs::write(support.join("settings.json"), format!("{{\"tracker\":\"{channel}\"}}")).expect("write");
+    for _ in 0..2 {
+        let said = launch(&home, None);
+        assert!(said.contains("did not start and made no new account"), "{said}");
+        assert!(!support.join("node/identity.json").exists(), "a new account was written");
+    }
+    // The same settings open the account that is there.
+    let _ = std::fs::remove_dir_all(support.join("node"));
+    std::fs::rename(home.join("node"), support.join("node")).expect("put the account back");
+    assert_eq!(launch(&home, None), format!("opened {channel}"));
 }
 
 fn entry(id: &str) -> Entry {

@@ -1156,7 +1156,18 @@ impl Worker {
         self.transport.resume();
     }
 
+    /// Starts with the settings that are saved. If they name a channel but the account is gone, the engine does not
+    /// start (`is_account_missing`): it would write a new account, which cannot write to that channel.
     pub async fn start(&self, settings: &Settings) -> Result<Status, String> {
+        if !settings.tracker.is_empty() && settings.mnemonic.is_empty() && engine_account() == AccountStorage::Absent {
+            return Err(format!(
+                "{ACCOUNT_MISSING}: there is no account in {}. Settings name the channel {}. Link this Mac again with \
+                 your recovery phrase or from another device, or remove the channel key in Settings to begin with a new \
+                 account.",
+                node_storage_dir().display(),
+                settings.tracker
+            ));
+        }
         self.start_with_options(settings, None, None, false).await
     }
 
@@ -1732,10 +1743,18 @@ pub fn other_account_note() -> Option<&'static str> {
     NOTE.as_deref()
 }
 
+const ACCOUNT_MISSING: &str = "PearTube did not start and made no new account";
+
+/// Whether `Worker::start` stopped because the account is gone.
+pub fn is_account_missing(err: &str) -> bool {
+    err.starts_with(ACCOUNT_MISSING)
+}
+
 /// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
 /// returns `false`, the engine must not start: the user has been told why, and this app must end.
 pub fn prepare_engine_folders() -> bool {
-    if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, |old, new| std::fs::rename(old, new)) {
+    let rename = |old: &Path, new: &Path| std::fs::rename(old, new);
+    if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, rename, engine_folders::exclude_from_backup) {
         log.iter().for_each(|line| eprintln!("{line}"));
         return true;
     }

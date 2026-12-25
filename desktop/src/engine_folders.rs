@@ -6,6 +6,9 @@
 //! Only the plain case moves: a real folder with an account, to a place that is free. Everything else is opened where
 //! it always was, so the engine finds what it found before. That includes `trackers/`, the layout before #769: the
 //! engine takes an account over from there into `node/` by its own rules, and the next launch moves that `node/`.
+//!
+//! The folders stay out of Time Machine, as they were in Caches: `node/` holds the seed as plain text, and an older
+//! copy put back would write a second history with the same writer key.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -58,6 +61,7 @@ impl Kind {
         old_root: &Path,
         new_root: &Path,
         rename: impl Fn(&Path, &Path) -> io::Result<()>,
+        exclude: impl Fn(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
         let (old, new) = (old_root.join(self.name), new_root.join(self.name));
         if storage_with(&old, self.files) != AccountStorage::Present {
@@ -69,9 +73,37 @@ impl Kind {
         }
         std::fs::read_dir(&old)?;
         std::fs::create_dir_all(new_root)?;
+        // The mark moves with the folder, so a backup never sees the account without it. If it cannot be set, the
+        // account is still safer out of Caches, and `mark` tries again and says so.
+        let _ = exclude(&old);
         // It replaces an empty real folder, and refuses anything else that is there.
         rename(&old, &new)
     }
+
+    /// Marks the folder in use, which may be new, before the engine writes into it. Caches needs no mark.
+    fn mark(&self, new_root: &Path, exclude: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = new_root.join(self.name);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        exclude(&dir)
+    }
+}
+
+/// Keeps a folder and what is in it out of Time Machine, with the attribute that `NSURLIsExcludedFromBackupKey` sets.
+pub fn exclude_from_backup(dir: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+    /// The string "com.apple.backupd" as a binary property list.
+    const VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
+        \0\0\0\0\0\0\x01\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x1c";
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    // SAFETY: both strings end with a NUL, and VALUE is valid for its length. A null buffer of length 0 only asks for
+    // the size.
+    let done = unsafe {
+        libc::getxattr(path.as_ptr(), NAME.as_ptr(), std::ptr::null_mut(), 0, 0, 0) > 0
+            || libc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) == 0
+    };
+    if done { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// The folders that this launch uses.
@@ -130,6 +162,7 @@ pub fn prepare(
     old_root: &Path,
     new_root: &Path,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
+    exclude: impl Fn(&Path) -> io::Result<()>,
 ) -> Option<Vec<String>> {
     if old_root == new_root {
         return Some(Vec::new());
@@ -138,8 +171,9 @@ pub fn prepare(
         return None;
     }
     let line = |kind: &Kind| {
-        let moved = kind.move_plain(old_root, new_root, &rename);
+        let moved = kind.move_plain(old_root, new_root, &rename, &exclude);
         let used = kind.choose(old_root, new_root);
+        let in_backups = if used.starts_with(new_root) { kind.mark(new_root, &exclude).err() } else { None };
         let mut left = kind.left_in(old_root);
         left.retain(|dir| !resolves_into(&used, dir));
         let note = match moved {
@@ -147,7 +181,8 @@ pub fn prepare(
             _ if !left.is_empty() => format!(", left as it is: {left:?}"),
             _ => String::new(),
         };
-        format!("PearTube: using {}{note}", used.display())
+        let backup = in_backups.map_or_else(String::new, |why| format!(", which is not kept out of backups: {why}"));
+        format!("PearTube: using {}{note}{backup}", used.display())
     };
     Some(vec![line(&NODE), line(&CAST)])
 }
@@ -158,7 +193,7 @@ fn in_use(dir: &Path) -> bool {
     std::iter::once(dir.to_path_buf()).chain(inner).any(|store| locked_by_another(&store.join("corestore/db/LOCK")))
 }
 
-/// RocksDB locks this file with `fcntl`, which `File::try_lock` does not see.
+/// The JS engine locks this file with `fcntl`, the Rust engine with `flock`. On macOS, `F_GETLK` sees both.
 fn locked_by_another(file: &Path) -> bool {
     use std::os::fd::AsRawFd;
     let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(file) else { return false };
@@ -273,7 +308,7 @@ mod tests {
             self.root.join("Support")
         }
         fn launch(&self) -> Vec<String> {
-            prepare(&self.old(), &self.support(), rename).expect("no other app is open")
+            prepare(&self.old(), &self.support(), rename, exclude_from_backup).expect("no other app is open")
         }
         fn choose(&self) -> Folders {
             choose(&self.old(), &self.support())
@@ -495,6 +530,73 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_folders_stay_out_of_backups() {
+        let marked = |dir: &Path| {
+            let out = std::process::Command::new("/usr/bin/xattr").arg(dir).output().expect("run xattr");
+            String::from_utf8(out.stdout).unwrap().contains("com_apple_backup_excludeItem")
+        };
+        let roots = Roots::new(&[NODE, CAST], &["settings.json"]);
+        let both = ["node", "cast"].map(|name| roots.support().join(name));
+        // Time Machine may run at any moment, so an account never arrives in the new place without the mark.
+        let marked_rename = |from: &Path, to: &Path| {
+            assert!(marked(from), "{} has no mark yet", from.display());
+            rename(from, to)
+        };
+        prepare(&roots.old(), &roots.support(), marked_rename, exclude_from_backup).expect("no other app is open");
+        assert_eq!(roots.files("Support"), [CAST, NODE, "settings.json"]);
+        assert!(both.iter().all(|dir| marked(dir)));
+        assert!(!marked(&roots.support()), "the settings are backed up as before");
+
+        for dir in &both {
+            assert!(std::process::Command::new("/usr/bin/xattr").arg("-c").arg(dir).status().unwrap().success());
+        }
+        roots.launch();
+        assert!(both.iter().all(|dir| marked(dir)), "the next start sets a missing mark again");
+
+        // The first start of a new Mac: the folders are there, with the mark, before the engine writes into them.
+        let roots = Roots::new(&[], &[]);
+        roots.launch();
+        assert!(["node", "cast"].iter().all(|name| marked(&roots.support().join(name))));
+
+        // Without the mark the account still leaves Caches, and the log says it.
+        let roots = Roots::new(&[NODE], &[]);
+        let refuse = |_: &Path| Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        let log = prepare(&roots.old(), &roots.support(), rename, refuse).expect("no other app is open");
+        assert_eq!(roots.files("Support"), [NODE]);
+        assert!(log[0].contains("Support/node, which is not kept out of backups: "), "{log:?}");
+    }
+
+    /// The process can end between any two steps. Each change is one call here, so an end before change `n` is a
+    /// launch in which every call from `n` on does nothing.
+    #[test]
+    fn a_launch_that_ends_at_any_step_loses_no_account() {
+        for ends_before in 0.. {
+            let roots = Roots::new(&[CAST, STORE], &["settings.json"]);
+            roots.account("Caches/node", "seed");
+            let before = (roots.accounts(), found_in(&roots.old().join("node")));
+            let calls = std::cell::Cell::new(0);
+            let ended = || {
+                calls.set(calls.get() + 1);
+                if calls.get() > ends_before { Err(io::Error::other("the process ended")) } else { Ok(()) }
+            };
+            let stopping_rename = |from: &Path, to: &Path| ended().and_then(|()| rename(from, to));
+            let stopping_mark = |dir: &Path| ended().and_then(|()| exclude_from_backup(dir));
+            prepare(&roots.old(), &roots.support(), stopping_rename, stopping_mark).expect("no other app is open");
+            assert_eq!(found_in(&roots.choose().node), before.1, "before step {ends_before}");
+
+            roots.launch();
+            assert_eq!(roots.choose().node, roots.support().join("node"), "before step {ends_before}");
+            assert_eq!((roots.accounts(), found_in(&roots.choose().node)), before, "before step {ends_before}");
+            assert_eq!(roots.files("Caches"), [""; 0], "before step {ends_before}");
+            assert_eq!(roots.files("Support"), [CAST, STORE, NODE, "settings.json"], "before step {ends_before}");
+            if calls.get() <= ends_before {
+                assert_eq!(calls.get(), 6, "a mark, a rename and the check of the mark, for node/ and cast/");
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn an_account_from_before_769_moves_at_the_second_launch() {
         let roots = Roots::new(&["trackers/channel/corestore/db/CURRENT"], &[]);
         roots.account("Caches/trackers/default", "");
@@ -636,7 +738,8 @@ mod tests {
     #[test]
     fn what_cannot_move_is_used_where_it_is() {
         let roots = Roots::new(&[CAST, NODE], &[]);
-        let log = prepare(&roots.old(), &roots.support(), |_, _| Err(io::Error::other("another volume"))).unwrap();
+        let no_move = |_: &Path, _: &Path| Err(io::Error::other("another volume"));
+        let log = prepare(&roots.old(), &roots.support(), no_move, exclude_from_backup).unwrap();
         assert!(log.iter().all(|line| line.ends_with("did not move to Application Support: another volume")), "{log:?}");
         assert_eq!(roots.files("Caches"), [CAST, NODE]);
         assert_eq!(roots.choose().node, roots.old().join("node"));
@@ -658,31 +761,34 @@ mod tests {
     fn one_place_for_both_moves_nothing() {
         let roots = Roots::new(&[NODE], &[]);
         let only = roots.old();
-        assert_eq!(prepare(&only, &only, |_, _| panic!("nothing to move")), Some(Vec::new()));
+        let nothing = |_: &Path, _: &Path| panic!("nothing to move");
+        assert_eq!(prepare(&only, &only, nothing, |_| panic!("nothing to mark")), Some(Vec::new()));
         assert_eq!(choose(&only, &only).node, only.join("node"));
     }
 
     #[test]
     fn an_older_app_that_has_a_store_open_stops_this_launch() {
         // The apps from before the single-instance lock had only trackers/<folder>.
-        for lock in ["trackers/default", "node", "cast"].map(|store| format!("{store}/corestore/db/LOCK")) {
-            let roots = Roots::new(&[&lock, NODE], &[]);
+        let stores = ["trackers/default", "node", "cast"].map(|store| format!("{store}/corestore/db/LOCK"));
+        for (lock, call) in stores.iter().flat_map(|lock| ["lockf", "flock"].map(|call| (lock, call))) {
+            let roots = Roots::new(&[lock, NODE], &[]);
             let before = roots.files("");
             // A process does not see its own locks, so another one holds it, as an older app would.
             let mut app = std::process::Command::new("python3")
-                .args(["-c", "import fcntl,sys\nf=open(sys.argv[1],'r+')\nfcntl.lockf(f,fcntl.LOCK_EX)\nprint(flush=True)\nsys.stdin.read()"])
-                .arg(roots.old().join(&lock))
+                .args(["-c", "import fcntl,sys\nf=open(sys.argv[1],'r+')\ngetattr(fcntl,sys.argv[2])(f,fcntl.LOCK_EX)\nprint(flush=True)\nsys.stdin.read()"])
+                .arg(roots.old().join(lock))
+                .arg(call)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("run python3");
             io::BufRead::read_line(&mut io::BufReader::new(app.stdout.as_mut().unwrap()), &mut String::new()).unwrap();
-            let started = prepare(&roots.old(), &roots.support(), rename);
+            let started = prepare(&roots.old(), &roots.support(), rename, exclude_from_backup);
             let while_open = roots.files("");
             drop(app.stdin.take());
             app.wait().unwrap();
-            assert_eq!(started, None, "{lock}: this launch must not start the engine");
-            assert_eq!(while_open, before, "{lock}: nothing moves");
+            assert_eq!(started, None, "{lock}, {call}: this launch must not start the engine");
+            assert_eq!(while_open, before, "{lock}, {call}: nothing moves");
             roots.launch();
             assert!(roots.support().join(NODE).is_file(), "{lock}: the older app has ended");
         }

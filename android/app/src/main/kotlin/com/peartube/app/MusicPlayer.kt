@@ -6,7 +6,8 @@ import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
-import com.peartube.shared.SealedPersonalBlob
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.isP2PMediaTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1045,18 +1046,24 @@ internal class CoalescingStateWriter<T : Any>(
 /**
  * Atomic durable storage for the persisted music queue and playback position. With a vault the titles are sealed
  * under the device key, like watch history; the plaintext file goes only after its sealed replacement is on disk.
+ * A sealed queue that does not open is kept, and a queue made meanwhile is stored beside it ([SealedFile]).
  */
 internal class MusicStateStore @JvmOverloads constructor(file: File, private val vaultConfigured: () -> Boolean = { false }) {
     private val plainFile = AtomicFile(file)
-    private val sealedFile = AtomicFile(File(file.parentFile, "music-state.sealed"))
     private val directory = file.parentFile
+    private val sealedFile = SealedFile.personal(
+        File(directory, "music-state.sealed"),
+        { MusicQueue.toJson(it).toString() },
+        ::parse,
+        ::newerQueue,
+    )
+
+    /** False until the sealed queue was loaded; a save then replaces it, also with an empty queue. */
+    private var sealedLoaded = false
 
     fun load(): MusicState {
-        val sealed = runCatching {
-            if (!sealedFile.baseFile.isFile) return@runCatching null
-            SealedPersonalBlob.openString(sealedFile.readFully(), SealedPersonalBlob.keystoreKey())?.let(::parse)
-        }.getOrNull()
-        val plain = runCatching { parse(String(plainFile.readFully(), Charsets.UTF_8)) }.getOrNull()
+        val sealed = sealedFile.load().also { sealedLoaded = it.whole }.value
+        val plain = readPlain().value
         val state = listOfNotNull(sealed, plain).maxByOrNull { it.updatedAt } ?: return MusicState()
         if (plain != null && vaultConfigured()) save(state)
         return state
@@ -1064,27 +1071,29 @@ internal class MusicStateStore @JvmOverloads constructor(file: File, private val
 
     private fun parse(text: String): MusicState = MusicQueue.fromJson(JSONObject(text))
 
+    private fun readPlain(): PlainRead<MusicState?> = PlainRead.of(plainFile, null) { text, _ -> parse(text) }
+
+    /** The newer of two queues. An empty one never wins: the app shows it only because the other did not open. */
+    private fun newerQueue(older: MusicState, newer: MusicState): MusicState =
+        if (older.hasQueue && (!newer.hasQueue || newer.updatedAt < older.updatedAt)) older else newer
+
     fun save(state: MusicState) {
-        val vaulted = vaultConfigured()
-        val target = if (vaulted) sealedFile else plainFile
+        if (vaultConfigured()) {
+            if (sealedFile.save(state, sealedLoaded) && plainFile.baseFile.exists()) readPlain().retire(plainFile)
+            return
+        }
         var stream: FileOutputStream? = null
         try {
             directory?.mkdirs()
-            val text = MusicQueue.toJson(state).toString()
-            val bytes = if (vaulted) {
-                SealedPersonalBlob.sealString(text, SealedPersonalBlob.keystoreKey())
-            } else {
-                text.toByteArray(Charsets.UTF_8)
-            }
-            stream = target.startWrite()
+            val bytes = MusicQueue.toJson(state).toString().toByteArray(Charsets.UTF_8)
+            stream = plainFile.startWrite()
             stream.write(bytes)
-            target.finishWrite(stream)
+            plainFile.finishWrite(stream)
             stream = null
-            // finishWrite only logs a failed rename, so the older file goes once the new one reads back whole.
-            val older = if (vaulted) plainFile else sealedFile
-            if (older.baseFile.exists() && target.readFully().contentEquals(bytes)) older.delete()
+            // finishWrite only logs a failed rename, so the sealed file goes once the new one reads back whole.
+            if (sealedLoaded && plainFile.readFully().contentEquals(bytes)) sealedFile.delete()
         } catch (_: Exception) {
-            stream?.let(target::failWrite)
+            stream?.let(plainFile::failWrite)
         }
     }
 }

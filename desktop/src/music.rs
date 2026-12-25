@@ -5,10 +5,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
+use peartube::personal_files::{load_file, save_file};
 use peartube::soundfont;
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
@@ -320,10 +322,11 @@ fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
 
 impl MusicQueue {
     pub fn load() -> Self {
-        let mut loaded: Self = std::fs::read(DATA_DIR.join("music-state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        Self::load_from(&DATA_DIR)
+    }
+
+    fn load_from(dir: &Path) -> Self {
+        let mut loaded: Self = load_file(&dir.join("music-state.json")).unwrap_or_default();
         // Ephemeral /v1/discover/stream/ tokens never survive a relay restart; drop them on load
         // so reopening the app never shows a dead 404 player.
         let before = loaded.queue.len();
@@ -343,14 +346,11 @@ impl MusicQueue {
     }
 
     pub fn save(&self) {
-        let file = DATA_DIR.join("music-state.json");
-        let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::create_dir_all(&*DATA_DIR);
-        if let Ok(bytes) = serde_json::to_vec(self)
-            && std::fs::write(&tmp, bytes).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &file);
-        }
+        self.save_in(&DATA_DIR);
+    }
+
+    fn save_in(&self, dir: &Path) {
+        let _ = save_file(&dir.join("music-state.json"), self);
     }
 
     fn sanitize(&mut self) {
@@ -982,6 +982,15 @@ impl MusicAudio {
         self.player.as_ref().map(|p| p.state()).unwrap_or_default()
     }
 
+    /// Closes the player before this Mac links to another account: an open player sends its queue to the account every
+    /// few seconds, also while paused. The queue stays on this Mac with its own date, so it does not look newer than the
+    /// queue of the linked account.
+    pub fn close_for_link(&mut self, queue: &mut MusicQueue, position_ms: u64) {
+        self.close();
+        queue.pending_remote = None;
+        queue.saved_position_ms = position_ms;
+    }
+
     pub fn close(&mut self) {
         self.pending_seek_ms = None;
         self.current_key = None;
@@ -997,6 +1006,76 @@ impl MusicAudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const V050: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/music-state.json");
+
+    #[test]
+    fn a_queue_file_that_fails_to_load_is_kept() {
+        crate::test_files::check_failed_loads("music-state.json", V050, |dir| MusicQueue::load_from(dir).save_in(dir));
+    }
+
+    #[test]
+    fn the_queue_of_v050_outlives_a_load_and_a_save() {
+        let dir = crate::test_files::TestDir::with("music-state.json", V050);
+        MusicQueue::load_from(&dir.0).save_in(&dir.0);
+        let titles: Vec<String> = MusicQueue::load_from(&dir.0).queue.into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["Old Song"]);
+    }
+
+    fn linked_account_queue(updated_at: u64) -> AccountMusicStatePlan {
+        AccountMusicStatePlan {
+            track_key: "k2".into(),
+            queue_keys: vec!["k1".into(), "k2".into()],
+            order: vec![0, 1],
+            index: 1,
+            updated_at,
+            ..AccountMusicStatePlan::default()
+        }
+    }
+
+    #[test]
+    fn a_link_closes_the_player_that_would_send_the_old_queue() {
+        let mut queue = MusicQueue::default();
+        queue.play_list_with_seed(vec![track(7)], 0, "Old", None, 1);
+        queue.updated_at = 1_700_000_000_000;
+        queue.pending_remote = Some(linked_account_queue(1_700_000_000_001));
+        let mut audio = MusicAudio::default();
+        audio.player = Some(Arc::new(Player::open(
+            "http://127.0.0.1:1/none",
+            AppleBackend::new(),
+            peartube::playback::CODECS.clone(),
+            PlayerOptions::default(),
+            |_| {},
+        )));
+        audio.close_for_link(&mut queue, 42_000);
+        assert!(!audio.is_open(), "an open player keeps sending the old queue");
+        assert_eq!(queue.pending_remote, None, "a queue that waited belongs to the old account");
+        assert_eq!((queue.queue.len(), queue.saved_position_ms, queue.updated_at), (1, 42_000, 1_700_000_000_000));
+    }
+
+    #[test]
+    fn after_a_link_and_a_restart_the_linked_queue_wins_until_the_person_changes_it() {
+        let dir = crate::test_files::TestDir::with("music-state.json", V050);
+        let mut queue = MusicQueue::load_from(&dir.0);
+        queue.updated_at = 1_700_000_000_000;
+        MusicAudio::default().close_for_link(&mut queue, 42_000);
+        queue.save_in(&dir.0);
+        let mut queue = MusicQueue::load_from(&dir.0);
+        // The engine applies the queue of the account when its date is newer than this one.
+        assert_eq!(queue.updated_at, 1_700_000_000_000, "a link or a restart is not a change");
+
+        let linked = linked_account_queue(1_700_000_000_001);
+        assert!(queue.apply_remote_music_state(&linked, &[track(1).entry, track(2).entry]));
+        queue.save_in(&dir.0);
+        let mut queue = MusicQueue::load_from(&dir.0);
+        let sent = queue.to_account_music_state(0);
+        assert_eq!((&sent["queueKeys"], &sent["updatedAt"]), (&json!(["k1", "k2"]), &json!(linked.updated_at)));
+
+        queue.play_list(vec![track(3)], 0, "New", None);
+        let sent = queue.to_account_music_state(0);
+        assert_eq!(sent["queueKeys"], json!(["k3"]));
+        assert!(sent["updatedAt"].as_u64() > Some(linked.updated_at));
+    }
 
     fn track(n: usize) -> TrackItem {
         TrackItem {

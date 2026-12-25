@@ -228,6 +228,8 @@ final class AppModel: ObservableObject {
     @Published var showLinkDevice = false
     @Published var linkDeviceInitialCode = ""
     @Published var pendingLocalMigration: PendingLocalMigration?
+    /// Files with what this device had before a link, which the person did not add to the account yet.
+    @Published private(set) var filesBeforeLink: [String] = []
     @Published var entries: [MediaEntry] = [] {
         didSet {
             catalog = LibraryCatalog.build(entries: entries)
@@ -5528,6 +5530,8 @@ final class AppModel: ObservableObject {
             return false
         }
     }
+
+    func addDataBeforeLink() async {}
 
     func resolveLocalMigration(importLocal: Bool) async {
         guard let migration = pendingLocalMigration else { return }

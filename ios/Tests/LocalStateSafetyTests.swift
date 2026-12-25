@@ -290,12 +290,50 @@ final class LocalStateSafetyTests: XCTestCase {
     private func linkNotNow(vault: Bool) async throws {
         let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: vault)
         model.discoverCreators = [creatorC]
+        model.settings.relayThrough = [String(repeating: "d", count: 64)]
         try await linkWithWords(model, addLocalData: false)
         XCTAssertEqual(sentKeys(model), [])
         XCTAssertTrue(model.history.isEmpty, "It is no part of the linked account")
         XCTAssertTrue(model.visitedShelves.isEmpty)
         XCTAssertTrue(model.settings.sources.isEmpty)
         XCTAssertEqual(model.status["creatorsRemoved"] as? Int, 1, "The engine would list the creator again")
+    }
+
+    /// Not now, a restart, and then the row in Settings.
+    func testSettingsRowAddsTheKeptDataWithItsOldTimes() async throws {
+        try await linkNotNow(vault: false)
+        let model = try await startAgain(account: .stores, vault: false)
+        XCTAssertEqual(model.filesBeforeLink.count, 1, "Settings shows the row")
+        await model.addDataBeforeLink()
+        await model.refresh()
+        XCTAssertEqual(accountValue(model, followKey)?["addedAt"] as? Double, 1)
+        XCTAssertEqual(accountValue(model, "watch:a")?["updatedAt"] as? Double, 1_700_000_000_000)
+        XCTAssertEqual(accountValue(model, "shelf:peer")?["visitedAt"] as? Double, 1_700_000_000_000)
+        XCTAssertEqual(accountValue(model, "discover:youtube:c")?["addedAt"] as? Double, 1_600_000_000_000)
+        XCTAssertNil(accountValue(model, "soulseek:config"))
+        XCTAssertNil(accountValue(model, "prefs:network"))
+        XCTAssertEqual(try setAsideData().count, 0)
+        XCTAssertEqual(model.filesBeforeLink, [], "The row goes")
+    }
+
+    func testARefusedWriteOfTheSettingsRowKeepsTheData() async throws { try await settingsRowKeepsTheData(.refuses) }
+    func testAWriteOfTheSettingsRowThatDoesNotReadBackKeepsTheData() async throws { try await settingsRowKeepsTheData(.forgets) }
+
+    private func settingsRowKeepsTheData(_ account: Account) async throws {
+        try await linkNotNow(vault: false)
+        let model = try await startAgain(account: account, vault: false)
+        await model.addDataBeforeLink()
+        XCTAssertEqual(try setAsideData().first?.history["a"]?.positionMs, 60_000)
+        XCTAssertEqual(model.filesBeforeLink.count, 1, "The row stays for another try")
+    }
+
+    func testASecondLinkKeepsTheDataOfTheFirst() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        try await linkWithWords(model, addLocalData: false)
+        model.visitedShelves = [VisitedShelf(peer: "Second", visitedAt: 1_700_000_000_005)]
+        try await linkWithWords(model, addLocalData: false)
+        XCTAssertEqual(Set(try setAsideData().flatMap { $0.shelves.map(\.peer) }), ["Peer", "Second"])
+        XCTAssertEqual(model.filesBeforeLink.count, 2)
     }
 
     func testCancelLeavesEverythingAsItWas() async throws {
@@ -480,6 +518,7 @@ final class LocalStateSafetyTests: XCTestCase {
     private func accountValue(_ model: AppModel, _ key: String) -> [String: Any]? {
         AccountRecords(["raw": model.status.object("account")]).value(key)
     }
+
     private static let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
     private func startWithDemoQueue(
@@ -659,24 +698,6 @@ final class LocalStateSafetyTests: XCTestCase {
         await model.start()
         XCTAssertNotNil(model.loopback, "The test needs a running node")
         XCTAssertEqual(model.vault.configured, vault)
-        return model
-    }
-
-    /// The app was closed and opens again with the files that are on the device.
-    private func startAgain(account: Account, vault: Bool) async throws -> AppModel {
-        WorkerRPCTransport.current?.close()
-        model = nil
-        hooks.remove()
-        hooks = try RuntimeHooks(script: Self.script(account, vault: vault, locked: false))
-        let model = AppModel()
-        self.model = model
-        hooks.model = model
-        for _ in 0 ..< 100 where model.busy || model.loopback == nil {
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        // It started on its own; this waits for one whole start.
-        await model.save(model.settings)
-        await model.refresh()
         return model
     }
 

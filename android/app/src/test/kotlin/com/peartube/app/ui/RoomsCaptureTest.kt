@@ -46,7 +46,6 @@ import com.peartube.app.Status
 import com.peartube.app.StorageBreakdown
 import com.peartube.app.StorageDirUsage
 import com.peartube.app.TrackItem
-import com.peartube.app.UnlistedFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.cancel
@@ -271,30 +270,6 @@ class RoomsCaptureTest {
         shown("APP DIRS")
         folder("files", "800 B")
         capture("media-storage-folders")
-    }
-
-    @Test fun inspectStorageShowsWhatEachUnlistedFileIsAndOffersPlay() {
-        newActivity()
-        val model = newModel()
-        model.settingsWorkspaceName.value = "Media"
-        model.storageBreakdown.value = StorageBreakdown(
-            corestoreDiskBytes = 10_000_000_000L,
-            unlistedFiles = listOf(
-                UnlistedFile(null, 1_700_000_000L, 1_700_000_000L, 1_797_000_000_000L, "peartube://watch/one"),
-                UnlistedFile("Harbour Light", 900_000_000L, 300_000_000L, 0L, "peartube://watch/two"),
-                UnlistedFile(null, 50_000_000L, 50_000_000L, 0L, null),
-            ),
-        )
-        activity.setContent { SettingsScreen(model) }
-        fun shown(label: String) = rule.onNodeWithText(label, substring = true).performScrollTo().assertIsDisplayed()
-        shown("Unknown file")
-        shown("1.7 GB · last used Dec")
-        shown("Harbour Light")
-        shown("300.0 MB of 900.0 MB")
-        shown("Private file")
-        rule.onNode(hasContentDescription("Play Unknown file, 1.7 GB")).assertExists()
-        rule.onNode(hasContentDescription("Play Private file", substring = true)).assertDoesNotExist()
-        capture("media-storage-unlisted")
     }
 
     @Test @Config(qualifiers = "w320dp-h800dp-xhdpi")

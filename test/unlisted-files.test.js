@@ -58,6 +58,7 @@ test('files that no channel lists are shown with a name if one is known, and pla
     bootstrap: testnet.bootstrap,
     sources: [{ key: publisher.status().channel, kind: 'channel' }]
   })
+  assert.equal(typeof phone.unlistedFiles, 'function', 'the engine lists files without a channel')
   const ops = {}
   for (const [id, title] of [
     ['imdb:tt0000001', 'Streamed'],

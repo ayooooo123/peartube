@@ -696,16 +696,19 @@ final class AppModel: ObservableObject {
         try saveSettingsToDisk(settings)
         launchArgumentsApplied = true
     }
-    func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+    /// `found`: the person chose "Create channel", so this device founds the channel of `masterSeed`.
+    func start(masterSeed: String? = nil, transientMnemonic: String? = nil, found: Bool = false) async {
         while case .starting(let current) = node {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
-        let task = Task { await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic) }
+        let task = Task {
+            await runStart(masterSeed: masterSeed, transientMnemonic: transientMnemonic, found: found)
+        }
         node = .starting(task)
         await task.value
     }
-    private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
+    private func runStart(masterSeed: String?, transientMnemonic: String?, found: Bool) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
         while true {
@@ -716,6 +719,7 @@ final class AppModel: ObservableObject {
                 if let transientMnemonic, !transientMnemonic.isEmpty {
                     startSettings["mnemonic"] = transientMnemonic
                 }
+                if found { startSettings["found"] = true }
                 status = try await worker.start(
                     storageDir: storage.node.path,
                     settings: startSettings,
@@ -4781,22 +4785,22 @@ final class AppModel: ObservableObject {
         onboardingBusy = true
         error = nil
         let masterSeed = Self.deriveMasterSeedHex(from: draft.mnemonic)
-        // Show-once guarantee: discard the 12 English words immediately and never persist them.
-        onboardingPhrase = nil
         defer { onboardingBusy = false }
         do {
             settings.tracker = ""
             settings.mnemonic = ""
+            // The engine saves the words, reads them back, and only then answers. Until it holds them, the words stay
+            // on screen and the next launch shows the welcome screen again: a kill must not leave another account.
+            await start(masterSeed: masterSeed, found: true)
+            guard running else { return }
+            guard status.string("channel").lowercased() == draft.channelKey.lowercased() else {
+                throw AppFailure("Your channel was not created. Your 12 words are still here; try again.")
+            }
             settings.configured = true
             try saveSettingsToDisk(settings)
             markOnboardingCompleted()
-            await start(masterSeed: masterSeed)
-            if let worker, running {
-                let currentChannel = status.string("channel").lowercased()
-                if !draft.channelKey.isEmpty && currentChannel != draft.channelKey.lowercased() {
-                    _ = try? await worker.claimDevice(masterSeed: masterSeed, alias: UIDevice.current.name)
-                }
-            }
+            // Show-once guarantee: the 12 English words are never saved and never shown again.
+            onboardingPhrase = nil
             if running && !vault.configured && Self.canUseDeviceAuthentication && !ProcessInfo.processInfo.arguments.contains("-peartube-e2e") {
                 await enableBiometricVault()
             }

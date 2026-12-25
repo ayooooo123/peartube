@@ -4,9 +4,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createAcquirer } from '../src/acquire.js'
 import { failSave } from '../src/providers/save-jobs.js'
+import { jobError } from '../src/diagnostics.js'
+import { createRelayPersistence } from '../src/relay-helpers.js'
 
 const SECRET = 'tok3nZq81'
 const LINK = `https://user:${SECRET}@cdn.example.com/dl/${SECRET}/movie.mp4?sig=${SECRET}`
@@ -61,4 +63,34 @@ test('a failed provider save holds no link either', () => {
   const err = failSave(job, new Error(`ERROR: ${LINK}: Video unavailable`), false)
   assert.equal(job.error, 'ERROR: cdn.example.com: Video unavailable')
   assert.equal(err.message, job.error)
+})
+
+test('a link that is only a host keeps its punctuation once', () => {
+  assert.equal(jobError('https://cdn.example.com: timed out'), 'cdn.example.com: timed out')
+  assert.equal(
+    jobError('No answer from http://cdn.example.com:81.'),
+    'No answer from cdn.example.com:81.'
+  )
+})
+
+test('the job list that a relay shows before its engine is open holds no link', (t) => {
+  const job = {
+    id: 'clip:0123456789abcdef',
+    jobId: 'a',
+    title: LINK,
+    status: 'failed',
+    source: null
+  }
+  const storage = dirname(
+    jobsFile(t, [{ ...job, created: 1, error: `The link ${LINK} answered 403` }])
+  )
+  const { fallbackJobs } = createRelayPersistence({
+    storage,
+    env: {},
+    cfg: () => null,
+    getNode: () => null
+  })
+  const [shown] = fallbackJobs()
+  assert.equal(shown.error, 'The link cdn.example.com answered 403')
+  assert.ok(!JSON.stringify(shown).includes(SECRET), JSON.stringify(shown))
 })

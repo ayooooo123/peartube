@@ -27,13 +27,14 @@ import { logger } from '#logger'
 // Space a copy leaves free: the store still needs room for its log and its compaction.
 const COPY_FREE_MARGIN = 512 * 1024 * 1024
 
+// `own`: this device made the channel. An older build also kept the channel of another person under `tracker`.
 async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   const found = []
   const seen = new Set()
-  const add = (nsName, keyHex) => {
+  const add = (nsName, keyHex, own = true) => {
     if (!HEX64.test(keyHex) || keyHex === primaryKey || seen.has(keyHex)) return
     seen.add(keyHex)
-    found.push({ nsName, keyHex })
+    found.push({ nsName, keyHex, own })
   }
 
   for (const foundedHex of foundedKeys) {
@@ -57,10 +58,8 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   try {
     await probe.ready()
     const ref = await probe.getUserData('referrer')
-    let keyHex = ''
-    if (ref) keyHex = b4a.toString(ref, 'hex')
-    else if (probe.length > 0) keyHex = b4a.toString(probe.key, 'hex')
-    if (keyHex) add('tracker', keyHex)
+    if (ref) add('tracker', b4a.toString(ref, 'hex'), b4a.equals(ref, probe.key))
+    else if (probe.length > 0) add('tracker', b4a.toString(probe.key, 'hex'))
   } finally {
     await probe.close().catch(() => {})
     await legacyNs.close().catch(() => {})
@@ -79,6 +78,18 @@ async function discoverCandidateChannels(store, foundedKeys, primaryKey) {
   return found
 }
 
+async function viewAnnounces(bee) {
+  const ops = []
+  await bee.update()
+  for await (const node of bee.view.createReadStream()) {
+    const k = b4a.toString(node.key)
+    if (isSystemViewKey(k) || k.startsWith('source/')) continue
+    const op = decodeOp(node.value)
+    if (op?.type === 'announce') ops.push(op)
+  }
+  return ops
+}
+
 async function readChannelAnnounces(store, nsName, keyHex) {
   const ns = store.namespace(nsName)
   const bee = new Autobee(ns, b4a.from(keyHex, 'hex'), {
@@ -86,21 +97,13 @@ async function readChannelAnnounces(store, nsName, keyHex) {
     optimistic: false,
     isTrusted: makeIsTrusted(() => keyHex)
   })
-  const ops = []
   try {
     await bee.ready()
-    await bee.update()
-    for await (const node of bee.view.createReadStream()) {
-      const k = b4a.toString(node.key)
-      if (isSystemViewKey(k) || k.startsWith('source/')) continue
-      const op = decodeOp(node.value)
-      if (op?.type === 'announce') ops.push(op)
-    }
+    return await viewAnnounces(bee)
   } finally {
     await bee.close().catch(() => {})
     await ns.close().catch(() => {})
   }
-  return ops
 }
 
 async function migrateSameStore(ctx, existing, migratedChannels) {
@@ -116,17 +119,24 @@ async function migrateSameStore(ctx, existing, migratedChannels) {
     hadFailure = true
     errors.push(`same-store discovery failed: ${err?.message || err}`)
   }
-  for (const { nsName, keyHex } of candidates) {
+  const followed = new Set(ctx.sources.listSources().map((s) => s.key))
+  for (const { nsName, keyHex, own } of candidates) {
     if (ctx.life.closing) break
+    // The follow already shows the titles of this channel.
+    if (!own && followed.has(keyHex)) continue
     let ops
     try {
-      ops = await readChannelAnnounces(ctx.storage.store, nsName, keyHex)
+      // A second Autobee of an open channel waits for its writer lock until the source closes.
+      const open = followed.has(keyHex) ? await ctx.sources.wakeSource(keyHex) : null
+      ops = open
+        ? await viewAnnounces(open)
+        : await readChannelAnnounces(ctx.storage.store, nsName, keyHex)
     } catch (err) {
       hadFailure = true
       errors.push(`channel ${keyHex.slice(0, 12)} read failed: ${err?.message || err}`)
       continue
     }
-    let channelComplete = true
+    let channelComplete = own
     for (const op of ops) {
       if (ctx.life.closing) {
         channelComplete = false
@@ -283,7 +293,7 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     )
   )
   const { titles } = marker
-  const channels = new Set()
+  const channels = new Set() // the channels of this device, whose follow can go
   const unclean = new Set() // channels with a title that stays only in the old folder
   const missing = new Map() // fingerprint -> the title that cannot be copied, and why
   const plan = []
@@ -295,9 +305,9 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       [founded, ...formerFounded],
       ctx.channel.primaryKey
     )
-    for (const { nsName, keyHex } of candidates) {
+    for (const { nsName, keyHex, own } of candidates) {
       if (ctx.life.closing) break
-      channels.add(keyHex)
+      if (own) channels.add(keyHex)
       let ops
       try {
         ops = await readChannelAnnounces(oldStore, nsName, keyHex)

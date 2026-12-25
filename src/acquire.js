@@ -383,9 +383,12 @@ export function createAcquirer(
   }
 
   let repairing = false
+  // Announces a finished save whose announce was lost. Only a save that was certainly never in the channel: a title
+  // that a person deleted, on any device, must not become public again. When that is not certain, nothing changes.
   async function repairUnannounced() {
-    if (repairing || closed || node.closing || typeof node.search !== 'function') return
+    if (repairing || closed || node.closing || typeof node.ownAnnounces !== 'function') return
     repairing = true
+    let own = null
     try {
       for (const job of jobs) {
         if (closed || node.closing) break
@@ -397,12 +400,13 @@ export function createAcquirer(
           !job.announce?.blobs
         )
           continue
-        const found = await node.search(job.announce.id).catch(() => [])
-        if (found.some((e) => e.sha256 === job.announce.sha256)) {
+        own ??= await node.ownAnnounces()
+        if (own.files.has(job.announce.blobs)) {
           job.announcedVerified = true
           save()
           continue
         }
+        if (!own.sure) continue
         const adopted = await node.adoptOwned?.(job.announce).catch(() => false)
         const held = adopted
           ? job.announce.size || 0

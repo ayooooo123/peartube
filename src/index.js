@@ -22,6 +22,7 @@ import { createNodeRuntime } from './node/runtime.js'
 import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
+import { ownAnnounces } from './node/own-announces.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
 import { createLifecycle } from './node/lifecycle.js'
 import { createGlobalSearch } from './search.js'
@@ -344,10 +345,8 @@ async function openNode(
     initialServe: shareMagnetIndex,
     ...(magnetIndexIdleMs !== undefined ? { idleMs: magnetIndexIdleMs } : {})
   })
-  undo.push(() => {
-    ctx.search.close()
-    ctx.magnetIndex.close()
-  })
+  undo.push(() => ctx.search.close())
+  undo.push(() => ctx.magnetIndex.close())
 
   const { status, seedableCores, joinPeer, leavePeer, connectPeer, joinHolder } =
     createNodeRuntime(ctx)
@@ -456,6 +455,7 @@ async function openNode(
     entryHealth: ctx.blobs.entryHealth,
     heldBytes: ctx.blobs.heldBytes,
     adoptOwned: ctx.blobs.adoptOwned,
+    ownAnnounces: () => ownAnnounces(ctx),
     keepCopy: ctx.blobs.keepCopy,
     pin: ctx.blobs.pin,
     pins: ctx.blobs.listPins,

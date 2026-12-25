@@ -1,18 +1,16 @@
-import b4a from 'b4a'
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
+import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Readable } from 'streamx'
 import { HEX48 } from '../crypto-primitives.js'
 import { normalizeMnemonic, validateMnemonic } from '../mnemonic.js'
 import { seedHexFromMnemonic } from './identity.js'
 import { HEX64, str } from '../protocol.js'
-import { ALBUM_PIN, MIRRORED_LIST } from '../providers/staging.js'
-import { readJsonState } from '../state-file.js'
+import { clearStateFileBlock, readJsonState, writeJsonState } from '../state-file.js'
 import { logger } from '#logger'
 
 const VAULT_VERSION = 1
-// discover.json, discover.enc, and their quarantined `.corrupt-*` copies or write blocks.
-const DISCOVER_FILE = /^discover\.(json|enc)(\.|$)/
+// 3: the marker also exists while a copy is unfinished, and a finished one can name titles it could not copy.
+const MIGRATION_MARKER_VERSION = 3
 
 function isValidOptionalFounded(val) {
   if (val === undefined || val === '') return true
@@ -108,6 +106,56 @@ export function readLegacyIdentity(dir) {
   return { founded, formerFounded, channelKey, seed, errors }
 }
 
+// What the copy of an old folder into the channel `to` has done, saved in that folder. `result` is set once the copy
+// has finished: the folder is then never scanned again. Until then `titles` holds the fingerprint of every title that
+// is or was in the library, so one that the user deletes is not copied back. `follows`: its Discover follows were
+// imported. A damaged marker, or one that does not prove a finished copy (unversioned markers and older native
+// version 2 markers were also written after incomplete copies), means a new scan.
+export function readMarker(dir, to) {
+  const marker = {
+    path: join(dir, `.migrated-to-${to.slice(0, 16)}`),
+    to,
+    result: null,
+    titles: new Set(),
+    follows: false
+  }
+  let saved = null
+  try {
+    saved = readJsonState(marker.path, { quarantine: false })
+  } catch (err) {
+    logger.warn('migration marker read failed; rescanning:', err?.message || err)
+    clearStateFileBlock(marker.path)
+  }
+  if (saved?.to !== to) return marker
+  const { version, copied = 0, locked = 0, unmigrated, missing = [] } = saved
+  const current = version === MIGRATION_MARKER_VERSION
+  if (
+    current
+      ? Number.isSafeInteger(unmigrated) && unmigrated >= 0
+      : version === 2 && unmigrated === 0
+  ) {
+    marker.result = { copied, locked, unmigrated, missing }
+  } else if (current && Array.isArray(saved.titles)) {
+    marker.titles = new Set(saved.titles)
+  }
+  marker.follows = current && saved.follows === true
+  return marker
+}
+
+export function saveMarker({ path, to, result, titles, follows }) {
+  writeJsonState(
+    path,
+    {
+      version: MIGRATION_MARKER_VERSION,
+      to,
+      at: Date.now(),
+      ...(result || { titles: [...titles] }),
+      ...(follows ? { follows } : {})
+    },
+    { mode: 0o600 }
+  )
+}
+
 export function entryFingerprint(op) {
   return `${op.id || ''}\0${op.sha256 || ''}\0${op.size || 0}`
 }
@@ -118,56 +166,6 @@ export async function hasWholeBlob(core, blob) {
   const len = Number(blob?.blockLength) || 0
   if (len <= 0 || start < 0 || start + len > core.length) return false
   return core.has(start, start + len)
-}
-
-// Whether this store holds every byte of one of `entries`: a listed title can have its bytes on another device only.
-export async function holdsOneWhole(ctx, entries) {
-  for (const { blobs, blob } of entries) {
-    const core = ctx.storage.store.get({ key: b4a.from(blobs, 'hex'), active: false })
-    try {
-      await core.ready()
-      if (await hasWholeBlob(core, blob)) return true
-    } finally {
-      await core.close().catch(() => {})
-    }
-  }
-  return false
-}
-
-// Files the user saved that the migrator does not copy: downloads kept from other channels, and staged files.
-// True as well when that cannot be read, so the folder stays.
-export function holdsSavedFiles(dir) {
-  try {
-    for (const list of ['pins.json', 'kept-copies.json']) {
-      const path = join(dir, list)
-      if (existsSync(path) && JSON.parse(readFileSync(path, 'utf8')).length !== 0) return true
-    }
-    const staging = join(dir, 'staging')
-    return (
-      existsSync(staging) &&
-      readdirSync(staging, { recursive: true, withFileTypes: true }).some(
-        (f) => !f.isDirectory() && f.name !== ALBUM_PIN && f.name !== MIRRORED_LIST
-      )
-    )
-  } catch (err) {
-    logger.warn('legacy folder kept, its saved files are unreadable:', err?.message || err)
-    return true
-  }
-}
-
-// True when `dir` holds no Discover follows, or all of them were durably imported into the active store.
-export async function discoverFollowsMoved(dir, importDiscoverFollows) {
-  try {
-    const found = readdirSync(dir).filter((name) => DISCOVER_FILE.test(name))
-    if (found.length === 0) return true
-    // A quarantined copy or an interrupted write cannot be imported, so the folder stays.
-    if (found.some((name) => !/^discover\.(json|enc)$/.test(name))) return false
-    if (typeof importDiscoverFollows !== 'function') return false
-    return (await importDiscoverFollows(dir)) === true
-  } catch (err) {
-    logger.warn('legacy discover follows check failed:', err?.message || err)
-    return false
-  }
 }
 
 export function streamCoreRange(core, blob, isClosing) {
@@ -192,7 +190,7 @@ export function streamCoreRange(core, blob, isClosing) {
   })
 }
 
-// Bytes of regular files under `dir`, never following links (the same files `rmSync` removes).
+// Bytes of regular files under `dir`, never following links.
 export function dirBytes(dir) {
   let total = 0
   let entries = []

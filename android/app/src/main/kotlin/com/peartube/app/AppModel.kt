@@ -7242,8 +7242,7 @@ class AppModel(private val app: Application) {
 
     /**
      * Older builds kept separate stores under no-backup storage. Once per process (and again after
-     * vault unlock if locked legacy items remained), the node moves owned media out of them and
-     * deletes the ones it finished.
+     * vault unlock or on Clear Cache), the node copies owned media out of them. The folders stay.
      */
     private suspend fun reclaimLegacyStorageNow(): Long {
         val dirs = SafeDirScanner.findLegacyStoreDirs(app.noBackupFilesDir)

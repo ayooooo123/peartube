@@ -186,16 +186,15 @@ export function createNodeMethods({
       if (res.migrated > 0 || res.cleanedSources.length > 0) update()
       return res
     },
-    // Copies owned media out of pre-unification store folders, then deletes each folder whose copy finished.
+    // Copies owned media out of pre-unification store folders. The folders stay.
     reclaimLegacyStorage: async ({ legacyDirs = [] } = {}) => {
       const res = await (
         await current()
       ).reclaimLegacyStorage({
         legacyDirs,
-        protectDirs: [getStorageContext?.()?.castDir],
         importDiscoverFollows: (dir) => getPeerApi()?.state?.discover?.importLegacyFollows(dir)
       })
-      if (res.migrated > 0 || res.removed > 0) update()
+      if (res.migrated > 0) update()
       return res
     },
     renameWriter: async ({ writer, name = '', alias = '' }) => {

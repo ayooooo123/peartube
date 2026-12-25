@@ -1520,7 +1520,8 @@ impl IdentifyResult {
         }
     }
 
-    pub fn effective_title(&self, fallback_url: &str) -> String {
+    /// `""` when nothing names the link. Never the link: it can hold a token, and a title is public.
+    pub fn effective_title(&self) -> String {
         if let Some(m) = self.matched.as_deref()
             && let Some(c) = self.candidates.iter().find(|c| c.id == m && !c.title.trim().is_empty())
         {
@@ -1537,7 +1538,7 @@ impl IdentifyResult {
                 return s.to_string();
             }
         }
-        fallback_url.to_string()
+        String::new()
     }
 
     pub fn effective_author(&self) -> Option<String> {
@@ -1599,17 +1600,17 @@ impl IdentifyResult {
         lower.contains("soundcloud.com") || lower.contains("bandcamp.com")
     }
 
-    pub fn music_meta(&self, audio_only: bool, fallback_url: &str) -> Option<MusicMeta> {
+    pub fn music_meta(&self, audio_only: bool) -> Option<MusicMeta> {
         if let Some(m) = &self.music
             && (m.title.is_some() || m.artist.is_some())
         {
             return Some(m.clone());
         }
         if audio_only {
-            let title = self.effective_title(fallback_url);
+            let title = self.effective_title();
             let artist = self.effective_author();
             return Some(MusicMeta {
-                title: Some(title),
+                title: Some(title).filter(|t| !t.is_empty()),
                 artist,
                 ..Default::default()
             });
@@ -5936,7 +5937,7 @@ mod tests {
         let res = IdentifyResult::from_value(flat).expect("flat identify");
         assert!(res.is_page());
         assert_eq!(res.effective_site("https://soundcloud.com/x/y"), "SoundCloud");
-        assert_eq!(res.effective_title("https://soundcloud.com/x/y"), "Blue Train");
+        assert_eq!(res.effective_title(), "Blue Train");
         assert_eq!(res.effective_author().as_deref(), Some("John Coltrane"));
         assert_eq!(res.effective_duration_secs(), Some(643));
         assert!(res.default_audio_only("https://soundcloud.com/x/y"));
@@ -5957,7 +5958,7 @@ mod tests {
         });
         let res2 = IdentifyResult::from_value(nested).expect("nested identify");
         assert_eq!(res2.effective_site("https://youtube.com/watch?v=abc"), "YouTube");
-        assert_eq!(res2.effective_title("https://youtube.com/watch?v=abc"), "Kind of Blue (Full Album)");
+        assert_eq!(res2.effective_title(), "Kind of Blue (Full Album)");
         assert_eq!(res2.effective_author().as_deref(), Some("Jazz Archive"));
         assert_eq!(res2.effective_duration_secs(), Some(2740));
         assert!(!res2.default_audio_only("https://youtube.com/watch?v=abc"));

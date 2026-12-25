@@ -175,7 +175,7 @@ struct VideoQueueItem: Identifiable, Hashable {
             id: id.isEmpty ? url : id,
             imdbId: nil,
             mediaType: "video",
-            title: title.isEmpty ? url : title,
+            title: title.isEmpty ? "Untitled" : title,
             subtitle: subtitle,
             year: nil,
             season: nil,
@@ -2055,20 +2055,19 @@ final class AppModel: ObservableObject {
             return false
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalTitle = cleanTitle.isEmpty ? "Untitled" : cleanTitle
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalId = cleanId.isEmpty
             ? "clip:\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
             : cleanId
         let music: MusicMeta? = (audioOnly || !cleanArtist.isEmpty)
-            ? MusicMeta(title: finalTitle, artist: cleanArtist.isEmpty ? nil : cleanArtist)
+            ? MusicMeta(title: cleanTitle.isEmpty ? nil : cleanTitle, artist: cleanArtist.isEmpty ? nil : cleanArtist)
             : nil
         do {
             let api = try await ensureLoopback()
             let job = try await api.acquire(
                 id: finalId,
-                title: finalTitle,
+                title: cleanTitle,
                 url: cleanURL,
                 page: page,
                 audio: audioOnly,
@@ -2076,7 +2075,7 @@ final class AppModel: ObservableObject {
             )
             upsertJob(job)
             await refreshJobs(silent: true)
-            notice = "Added to library queue: \(finalTitle)"
+            notice = "Added to library queue: \(job.title)"
             return true
         } catch {
             identifyError = error.localizedDescription

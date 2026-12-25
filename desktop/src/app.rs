@@ -2034,10 +2034,10 @@ impl PearTube {
         };
         cx.notify();
 
-        let title = info.effective_title(&url);
+        let title = info.effective_title();
         let id = info.effective_id(&url);
         let page = info.is_page();
-        let music = info.music_meta(audio_only, &url);
+        let music = info.music_meta(audio_only);
         let req = AcquireRequest {
             id,
             title: title.clone(),

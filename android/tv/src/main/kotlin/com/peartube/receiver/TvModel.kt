@@ -661,7 +661,7 @@ data class TvVideoQueueItem(
             ).joinToString(" · ")
             return TvVideoQueueItem(
                 kind = TvVideoQueueItemKind.DiscoverVideo,
-                title = item.title.ifBlank { item.url },
+                title = item.title.ifBlank { "Untitled" },
                 subtitle = subtitle,
                 entry = null,
                 externalId = item.acquireId.ifBlank { item.id }.ifBlank { item.url },
@@ -4015,7 +4015,7 @@ class TvModel(
         val acquireId = discoverAcquireId(matchingWatch, cleanUrl, cleanTitle, audioOnly)
         val music = if (audioOnly) {
             MusicMeta(
-                title = cleanTitle,
+                title = title.trim().takeIf { it.isNotEmpty() },
                 artist = creatorName.takeIf { it.isNotBlank() },
             )
         } else {
@@ -4042,16 +4042,17 @@ class TvModel(
                 }
                 loopbackApi.acquire(
                     id = acquireId,
-                    title = cleanTitle,
+                    // Never the link: the engine names a save without a title.
+                    title = title.trim(),
                     url = cleanUrl,
                     page = true,
                     audio = audioOnly,
                     music = music,
                 ).onSuccess { job ->
                     _notice.value = if (audioOnly) {
-                        "Saving audio for \"$cleanTitle\" to PearTube…"
+                        "Saving audio for \"${job.title}\" to PearTube…"
                     } else {
-                        "Saving \"$cleanTitle\" to PearTube…"
+                        "Saving \"${job.title}\" to PearTube…"
                     }
                     updateSaves(_saves.value.submitted(item, job, nextList = jobLists.next, mark = library.mark()))
                     refreshAcquireJobs()

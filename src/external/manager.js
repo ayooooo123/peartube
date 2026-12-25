@@ -25,6 +25,7 @@ import {
   serveProxiedStream
 } from './proxy.js'
 import { createHomeRelayLink, homeRelayAcquire } from './home-relay.js'
+import { saveTitle, withoutLinks } from '../save-title.js'
 import { createStreamSessions } from './sessions.js'
 import { createExternalStore } from './store.js'
 import { createTorrentAdapter } from './torrent.js'
@@ -377,7 +378,7 @@ export function createExternalStreaming({
     let active = null
     let tok = req.token || req.streamToken || ''
     let meta = parseCanonicalId(req)
-    let fallbackTitle = req.title || ''
+    const isPrivate = Boolean(req.private)
 
     if (tok) {
       active = sessions.getActiveToken(tok)
@@ -395,15 +396,19 @@ export function createExternalStreaming({
     if (pageUrl) {
       return relayAcquire(cfg, {
         id: str(req.id, ID) ? req.id : undefined,
-        title: fallbackTitle || pageUrl,
+        title: saveTitle(req.title, { link: pageUrl, private: isPrivate }),
         source: { url: pageUrl, page: true, audio: false },
-        private: Boolean(req.private)
+        private: isPrivate
       })
     }
     if (!active)
       throw Object.assign(new Error('No stream token or candidateId provided'), { status: 400 })
     if (!meta.id && str(active.meta?.id, ID)) meta = active.meta
-    if (!fallbackTitle) fallbackTitle = active.meta?.title || active.resolved.filename || ''
+    const link = active.resolved.url || ''
+    let name = withoutLinks(req.title, link)
+    // Everybody can read the title of a private save: a name that the person did not see never becomes one.
+    if (!name && !isPrivate)
+      name = withoutLinks(active.meta?.title, link) || withoutLinks(active.resolved.filename, link)
 
     const target = req.target || (cfg.homeRelay.enabled && cfg.homeRelay.url ? 'relay' : 'local')
     if (target !== 'local' && target !== 'relay') {
@@ -422,17 +427,20 @@ export function createExternalStreaming({
 
     const mediaId = str(meta.id, ID)
       ? meta.id
-      : `clip:${createHash('sha256').update(`${fallbackTitle}:${Date.now()}`).digest('hex').slice(0, 16)}`
+      : `clip:${createHash('sha256').update(`${name}:${Date.now()}`).digest('hex').slice(0, 16)}`
     sessions.deletePrewarm(mediaId)
     sessions.deletePrewarm(`ext:${mediaId}`)
-    const title = formatAcquireTitle({ title: fallbackTitle, year: req.year || meta.year }, meta)
+    const title =
+      name || (meta.imdbId && !isPrivate)
+        ? formatAcquireTitle({ title: name, year: req.year || meta.year }, meta)
+        : saveTitle(req.title, { link, private: isPrivate })
 
     if (target === 'relay') {
       return relayAcquire(cfg, {
         id: mediaId,
         title,
         source: { url: upstreamUrl },
-        private: Boolean(req.private)
+        private: isPrivate
       })
     }
 
@@ -443,7 +451,7 @@ export function createExternalStreaming({
       title,
       source: { url: upstreamUrl },
       channel: req.channel,
-      private: Boolean(req.private)
+      private: isPrivate
     })
     onchange?.()
     return { target: 'local', job, id: mediaId, title }

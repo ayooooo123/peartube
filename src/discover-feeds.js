@@ -1,6 +1,7 @@
 // Pure parsers and normalizers for creator discovery (YouTube Atom RSS, SoundCloud tracks, Rumble HTML/RSS).
 import { createHash } from 'node:crypto'
 import { BROWSER_UA } from './external/http-client.js'
+import { saveTitle } from './save-title.js'
 import b4a from 'b4a'
 
 export const DISCOVER_SOURCES = ['youtube', 'soundcloud', 'rumble', 'odysee', 'peertube']
@@ -129,9 +130,9 @@ export function parseRssItems(xml, creator, registerThumb) {
     const chunk = part.split(/<\/item>/i)[0] || ''
     const url = xmlTag(chunk, 'link')
     if (!/^https?:\/\//i.test(url)) continue
-    const title = (xmlTag(chunk, 'title') || url).slice(0, 300)
     const pubRaw = xmlTag(chunk, 'pubDate')
     const pubMs = pubRaw ? Date.parse(pubRaw) : NaN
+    const title = (xmlTag(chunk, 'title') || saveTitle('', { link: url, at: pubMs })).slice(0, 300)
     const thumbRaw = xmlAttr(chunk, 'media:thumbnail', 'url') || xmlAttr(chunk, 'enclosure', 'url')
     const itemId = sha256Hex(url).slice(0, 12)
     items.push({

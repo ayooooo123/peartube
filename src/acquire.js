@@ -3,7 +3,7 @@ import { randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import b4a from 'b4a'
 import { downloadPage } from './identify.js'
-import { cleanMusic } from './protocol.js'
+import { saveMusic, saveTitle, withoutLinkTitle } from './save-title.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
@@ -70,6 +70,7 @@ export function createAcquirer(
     logger.error('acquire jobs load failed:', err?.message || err)
   }
   for (const job of jobs) {
+    withoutLinkTitle(job)
     if (
       job.status === 'running' ||
       job.status === 'copying' ||
@@ -439,14 +440,15 @@ export function createAcquirer(
   }) {
     if (typeof source?.url !== 'string' || !/^https?:\/\//.test(source.url))
       throw new Error('source.url must be http(s)')
-    const cleanedMusic = cleanMusic(music)
+    const cleanedMusic = saveMusic(music, source.url)
+    const secret = Boolean(isPrivate || source.private)
     const job = {
       jobId: randomUUID(),
       id,
-      title,
+      title: saveTitle(title, { link: source.url, private: secret }),
       plugin,
       channel: Boolean(channel),
-      private: Boolean(isPrivate || source.private),
+      private: secret,
       ...(cleanedMusic ? { music: cleanedMusic } : {}),
       status: 'queued',
       created: Date.now(),

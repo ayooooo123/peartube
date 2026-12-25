@@ -503,7 +503,7 @@ data class VideoQueueItem(
                 entry = null,
                 id = item.acquireId.ifBlank { item.id }.ifBlank { item.url },
                 mediaType = "video",
-                title = item.title.ifBlank { item.url },
+                title = item.title.ifBlank { "Untitled" },
                 subtitle = sub,
                 posterUrl = item.thumbnail,
                 discoverUrl = item.url.trim(),
@@ -8204,13 +8204,14 @@ class AppModel(private val app: Application) {
         }
         if (state.submitting) return
         val identified = state.identified
+        // Never the link: it can hold a token, and everybody with the channel link reads the title. The engine names
+        // a save without a title.
         val title = state.titleInput.trim()
             .ifBlank { identified?.effectiveTitle.orEmpty() }
-            .ifBlank { url }
         val artist = state.artistInput.trim().ifBlank { identified?.effectiveArtist.orEmpty() }
         val id = normalizeAcquireId(
             rawId = identified?.effectiveId?.takeIf { it.isNotBlank() } ?: "",
-            title = title,
+            title = title.ifBlank { url },
             artist = artist,
             url = url,
             audio = state.audioOnly,
@@ -9636,7 +9637,7 @@ class AppModel(private val app: Application) {
                             targetUrl,
                             audioOnly,
                         ),
-                        title = watch.title.ifBlank { targetUrl },
+                        title = watch.title,
                         url = targetUrl,
                         page = true,
                         audio = audioOnly,
@@ -11579,7 +11580,7 @@ class AppModel(private val app: Application) {
                             active.discoverUrl,
                             audio = false,
                         ),
-                        title = active.title.ifBlank { active.discoverUrl },
+                        title = active.title,
                         url = active.discoverUrl,
                         page = true,
                         audio = false,

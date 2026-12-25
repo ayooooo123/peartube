@@ -112,9 +112,10 @@ test('without a channel folder, only the old folder of this account moves', asyn
       channelKey: vaultedKey
     })
 
-    // Several accounts and nothing to choose by: no folder moves.
-    assert.equal(adoptLegacyNodeStore(nodeDir), null)
-    assert.ok(existsSync(a) && existsSync(linked) && existsSync(vaulted))
+    // Several accounts and settings that name none: the default folder of the older build moves, the others stay.
+    assert.equal(adoptLegacyNodeStore(nodeDir), a)
+    assert.ok(!existsSync(a) && existsSync(linked) && existsSync(vaulted))
+    renameSync(nodeDir, a)
 
     // The recovery phrase names the account, not the folder.
     assert.equal(adoptLegacyNodeStore(nodeDir, { mnemonic: PHRASE }), linked)

@@ -635,15 +635,19 @@ final class MusicController: ObservableObject {
         if alreadyWaits { persist(force: true) } else { persistChange() }
     }
 
+    /// The queue with the songs that are not back yet: until then only `persistedPending` has them.
+    var savedState: PersistedMusicState {
+        if !restored, let persistedPending { return persistedPending }
+        return engine.snapshot(positionMs: parkedPositionMs, updatedAt: updatedAt)
+    }
+
     /// The app restarts its engine: the music stops, and `restoreIfNeeded` brings the queue back with the next list.
     /// Returns that queue.
     @discardableResult
     func park() -> PersistedMusicState {
         if audioPlayer.entry != nil, audioPlayer.state.positionMs > 0 { parkedPositionMs = audioPlayer.state.positionMs }
         if isPlaying { stampChange() }
-        var saved = engine.snapshot(positionMs: parkedPositionMs, updatedAt: updatedAt)
-        // Songs that are not back yet are only in here.
-        if !restored, let persistedPending { saved = persistedPending }
+        let saved = savedState
         clearPlayback()
         loadPersisted(saved)
         return saved

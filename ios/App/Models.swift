@@ -1041,6 +1041,16 @@ struct AppStorage {
         try writeChecked(sealed, name: name)
         remove(plain)
     }
+    var filesBeforeLink: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
+            .filter { $0.hasPrefix(DataBeforeLink.filePrefix) && !$0.hasSuffix(".old") }.sorted()
+    }
+    /// `nil` if the file does not read, or is sealed and there is no key now.
+    func readBeforeLink(_ name: String, key: SymmetricKey?) -> DataBeforeLink? {
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        guard name.hasSuffix(".sealed") else { return try? JSONDecoder().decode(DataBeforeLink.self, from: data) }
+        return key.flatMap { SealedFurthest.open(DataBeforeLink.self, data, key: $0) }
+    }
     /// Keeps a file under another name, out of the way of a new one.
     func setAside(_ name: String) {
         let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")

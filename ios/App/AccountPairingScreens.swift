@@ -953,14 +953,22 @@ struct LocalMigrationSheet: View {
                     .padding(.top, 12)
 
                 VStack(spacing: 8) {
-                    Text("Local Channel Has Media")
+                    Text("Add the history and follows from this device to your account?")
                         .font(.title2.weight(.bold))
                         .foregroundStyle(PTColor.ink)
+                        .multilineTextAlignment(.center)
 
-                    Text("This device already has \(plural(migration.localItemCount, "published item", "published items")) on its local channel. Choose how to switch to your linked account.")
+                    Text("Not now: they stay on this iPhone, but PearTube does not show them in the linked account.")
                         .font(.callout)
                         .foregroundStyle(PTColor.dim)
                         .multilineTextAlignment(.center)
+
+                    if migration.localItemCount > 0 {
+                        Text("Yes also imports \(plural(migration.localItemCount, "published item", "published items")) from this device.")
+                            .font(.callout)
+                            .foregroundStyle(PTColor.dim)
+                            .multilineTextAlignment(.center)
+                    }
                 }
 
                 VStack(spacing: 12) {
@@ -970,15 +978,7 @@ struct LocalMigrationSheet: View {
                             dismiss()
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Import into linked channel")
-                                .font(.callout.weight(.semibold))
-                            Text("Keep your local media accessible and merge local follows, watch progress, and Discover creators into Account Sync.")
-                                .font(.caption)
-                                .opacity(0.8)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Yes").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PTPrimaryButtonStyle())
                     .accessibilityIdentifier("migration.import")
@@ -989,18 +989,10 @@ struct LocalMigrationSheet: View {
                             dismiss()
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Replace local channel")
-                                .font(.callout.weight(.semibold))
-                            Text("Switch cleanly to the linked account without merging local uploads.")
-                                .font(.caption)
-                                .foregroundStyle(PTColor.dim)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Not now").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PTQuietButtonStyle())
-                    .accessibilityIdentifier("migration.replace")
+                    .accessibilityIdentifier("migration.notNow")
                 }
 
                 Spacer()

@@ -316,6 +316,18 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.filesBeforeLink, [], "The row goes")
     }
 
+    /// The queue was deleted in the account, so the file is its only copy: the row goes, the file stays under another name.
+    func testSettingsRowKeepsTheFileIfAPartWasRemovedInTheAccount() async throws {
+        try await linkNotNow(vault: false)
+        let model = try await startAgain(account: .deletedQueue, vault: false)
+        await model.addDataBeforeLink()
+        await model.refresh()
+        XCTAssertNotNil(accountValue(model, "watch:a"), "The test needs a finished move")
+        XCTAssertNil(accountValue(model, "music:state"))
+        XCTAssertEqual(model.filesBeforeLink, [])
+        XCTAssertEqual(try setAsideData().first?.queue.queueKeys, ["t1", "t2", "t3"])
+    }
+
     func testARefusedWriteOfTheSettingsRowKeepsTheData() async throws { try await settingsRowKeepsTheData(.refuses) }
     func testAWriteOfTheSettingsRowThatDoesNotReadBackKeepsTheData() async throws { try await settingsRowKeepsTheData(.forgets) }
 

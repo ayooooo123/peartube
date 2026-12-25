@@ -19,6 +19,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -116,7 +117,7 @@ class SettingsRoomTest {
         show("SoundFont 2 Bank")
         tap("Playback")
         tap("Storage")
-        show("Clear Cache")
+        show("See what's on this device")
         tap("Storage")
         tap("Relays")
         for (label in listOf("01 · Routing & Privacy", "P2P Metadata Sources", "Blind Relays & Bootstrap", "Full Relay Mode")) show(label)
@@ -177,6 +178,16 @@ class SettingsRoomTest {
         rule.onNodeWithContentDescription("Close").performClick()
         rule.onNodeWithText("Discard").performClick()
         assertEquals("", model.addSheet.value.rawInput)
+    }
+
+    @Test fun theStorageCapRailChangesTheModelNotJustTheLabel() {
+        model.settingsWorkspaceName.value = "Support"
+        model.settings.value = model.settings.value.copy(cacheMaxGb = 10)
+        activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithTag(ContractIds.settingsCacheMaxGb).performScrollTo()
+        rule.onNodeWithText("25G").performClick()
+        rule.waitForIdle()
+        assertEquals("the cap reaches the model, not just the label", 25, model.settings.value.cacheMaxGb)
     }
 
     private fun show(label: String) = rule.onNodeWithText(label, ignoreCase = true).performScrollTo().assertIsDisplayed()

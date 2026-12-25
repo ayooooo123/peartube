@@ -304,6 +304,12 @@ class Worker(context: Context) {
         return (call("storageBreakdown", JSONObject()) as? JSONObject) ?: JSONObject()
     }
 
+    /** The files on this phone that no loaded channel lists, largest first. */
+    suspend fun unlistedFiles(): List<UnlistedFile> {
+        val list = call("unlistedFiles", JSONObject()) as? JSONArray ?: return emptyList()
+        return List(list.length()) { UnlistedFile.from(list.getJSONObject(it)) }
+    }
+
     suspend fun stagedCopies(drop: Boolean = false): StagedCopies? {
         if (!supportsStorageBreakdown) return null
         val res = call("stagedCopies", JSONObject().put("drop", drop)) as? JSONObject ?: return null

@@ -1018,13 +1018,14 @@ fun ListenScreen(
 
                     if (savedOnly && tracks.isNotEmpty()) {
                         // While the filter words narrow the list, the count is beside Shuffle all.
-                        val size = formatBytes(tracks.sumOf { it.size })
+                        val size = mediaSize(tracks.sumOf { it.size })
                         Text(
                             text = if (trackFilter.isBlank()) "${plural(tracks.size, "song", "songs")} on this phone · $size" else size,
                             color = Dim,
                             fontSize = 13.sp,
                             modifier = Modifier.padding(horizontal = edgePad, vertical = 6.dp),
                         )
+                        StorageShare(model, music = true, Modifier.padding(horizontal = edgePad, vertical = 6.dp))
                     }
                     if (tracks.isEmpty()) {
                         Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {

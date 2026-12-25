@@ -31,6 +31,18 @@ const val MIN_CACHE_MAX_GB = 5
 
 fun clampCacheMaxGb(gb: Int): Int = if (gb in 1 until MIN_CACHE_MAX_GB) MIN_CACHE_MAX_GB else gb
 
+/**
+ * Whether "Make my library available" starts ON for a new install.
+ *
+ * DECIDED for v0.5.1: OFF. The risk is asymmetric - a wrong ON is a privacy leak, a wrong OFF is only a slower
+ * network - so a new install shares nothing until the user opts in. This constant is the only place the choice
+ * lives: the switch in the Storage sheet reads it and writes the saved value.
+ *
+ * Flip to ON in the next release once a test PROVES that private and vaulted entries are never served. Do not
+ * change engine behaviour to match either value; the constant only records the choice.
+ */
+const val MAKE_MY_LIBRARY_AVAILABLE_DEFAULT = false
+
 data class Settings(
     val tracker: String = "",
     val mnemonic: String = "",
@@ -40,6 +52,7 @@ data class Settings(
     val lanDiscovery: Boolean = true,
     val privateRouting: Boolean = false,
     val cacheMaxGb: Int = 10,
+    val makeLibraryAvailable: Boolean = MAKE_MY_LIBRARY_AVAILABLE_DEFAULT,
     val metaSources: List<String> = emptyList(),
     val p2pOnlyMetadata: Boolean = false,
     val seedFullMetadata: Boolean = false,
@@ -80,6 +93,7 @@ data class Settings(
         .put("lanDiscovery", lanDiscovery)
         .put("privateRouting", privateRouting)
         .put("cacheMaxGb", cacheMaxGb)
+        .put("makeLibraryAvailable", makeLibraryAvailable)
         .put("metaSources", JSONArray(metaSources))
         .put("p2pOnlyMetadata", p2pOnlyMetadata)
         .put("seedFullMetadata", seedFullMetadata)
@@ -116,6 +130,7 @@ data class Settings(
                 lanDiscovery = json.optBoolean("lanDiscovery", true),
                 privateRouting = json.optBoolean("privateRouting"),
                 cacheMaxGb = clampCacheMaxGb(json.optInt("cacheMaxGb", 10)),
+                makeLibraryAvailable = json.optBoolean("makeLibraryAvailable", MAKE_MY_LIBRARY_AVAILABLE_DEFAULT),
                 metaSources = parsedMetaSources,
                 p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
                 seedFullMetadata = json.optBoolean("seedFullMetadata", false),
@@ -331,6 +346,28 @@ data class StorageCoreBucket(
     }
 }
 
+/**
+ * A file on this phone that no loaded channel lists. [title] is null when nothing on this device names it. [link]
+ * opens it, and is null for a private file. The link names the whole file: it stays out of [StorageBreakdown.rawJson].
+ */
+data class UnlistedFile(
+    val title: String?,
+    val size: Long,
+    val localBytes: Long,
+    val lastUsedAt: Long,
+    val link: String?,
+) {
+    companion object {
+        fun from(json: JSONObject): UnlistedFile = UnlistedFile(
+            title = json.optString("title").takeUnless { json.isNull("title") || it.isBlank() },
+            size = json.optLong("size", 0L),
+            localBytes = json.optLong("localBytes", 0L),
+            lastUsedAt = json.optLong("lastUsedAt", 0L),
+            link = json.optString("link").takeUnless { json.isNull("link") || it.isBlank() },
+        )
+    }
+}
+
 data class StorageBreakdown(
     val activeStorageFolder: String = "",
     val corestoreDiskBytes: Long = 0L,
@@ -354,6 +391,7 @@ data class StorageBreakdown(
     val storageSubdirs: List<StorageDirUsage> = emptyList(),
     val androidDirs: List<StorageDirUsage> = emptyList(),
     val rawJson: String = "{}",
+    val unlistedFiles: List<UnlistedFile> = emptyList(),
 ) {
     companion object {
         private fun parseDirs(arr: JSONArray?): List<StorageDirUsage> {
@@ -486,6 +524,9 @@ data class Entry(
     val seeders: Int = 0,
     val swarmState: String = "idle",
     val healthOpen: Boolean = false,
+    /** Bytes of other copies of this file held here, and the entry's share of the disk total when that differs. */
+    val copyBytes: Long = 0,
+    val listedBytes: Long? = null,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
     val episodeLabel: String get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else "Movie"
@@ -519,6 +560,8 @@ data class Entry(
             seeders = json.optInt("seeders", 0),
             swarmState = json.optString("swarmState", "idle"),
             healthOpen = json.optBoolean("open", false),
+            copyBytes = json.optLong("copyBytes"),
+            listedBytes = if (json.has("listedBytes") && !json.isNull("listedBytes")) json.optLong("listedBytes") else null,
         )
     }
 }

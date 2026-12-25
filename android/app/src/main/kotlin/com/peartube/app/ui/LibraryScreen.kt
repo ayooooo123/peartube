@@ -257,6 +257,9 @@ fun LibraryScreen(
                 QuietFilterPill(label = option.label, selected = sort == option, onClick = { sort = option })
             }
         }
+        if (show == MyListShow.OnPhone) {
+            StorageShare(model, music = false, Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+        }
 
         if (rows.isEmpty()) {
             Box(

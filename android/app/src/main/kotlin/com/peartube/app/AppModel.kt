@@ -5908,7 +5908,13 @@ class AppModel(private val app: Application) {
             filesDir = app.filesDir,
             cacheDir = app.cacheDir,
         )
-        StorageBreakdown.from(raw, androidDirs)
+        val unlisted = try {
+            worker.unlistedFiles()
+        } catch (e: com.peartube.shared.WorkerException) {
+            android.util.Log.w("PearTube", "unlistedFiles failed: ${e.message}")
+            emptyList() // The totals are still true without the names.
+        }
+        StorageBreakdown.from(raw, androidDirs).copy(unlistedFiles = unlisted)
     }
     val storageBreakdown = storageInspection.breakdown
     val storageBreakdownBusy = storageInspection.busy
@@ -6258,6 +6264,18 @@ class AppModel(private val app: Application) {
             }
             verifyOrReattachCast()
         }
+    }
+
+    /**
+     * "Make my library available" from the Storage sheet. Persisted on this device only: sharing is a choice per
+     * device, not an account setting. The default it starts from is [MAKE_MY_LIBRARY_AVAILABLE_DEFAULT].
+     */
+    fun setMakeLibraryAvailable(on: Boolean) {
+        val prev = settings.value
+        if (prev.makeLibraryAvailable == on) return
+        val next = prev.copy(makeLibraryAvailable = on)
+        runCatching { saveSettingsToDisk(next) }
+        settings.value = next
     }
 
     /** Storage contribution: persisted, then applied to the live worklet. */
@@ -7009,6 +7027,43 @@ class AppModel(private val app: Application) {
         }
     }
 
+    /**
+     * Removes a title listed in Storage. An owned file goes through the library delete only. Another channel's file
+     * is unpinned, which leaves it to the cache limit: nothing here clears the cache.
+     */
+    fun removeFromPhone(row: StoredRow) {
+        if (!row.canRemove) return
+        scope.launch {
+            try {
+                storageInspection.mutate(
+                    mutation = {
+                        var done = 0
+                        var firstError: String? = null
+                        for (key in row.keys) {
+                            try {
+                                if (row.why == StoredWhy.Owned) worker.removeEntry(key) else worker.pin(key, false)
+                                done++
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                if (firstError == null) firstError = e.message ?: "Could not remove ${row.title}"
+                            }
+                        }
+                        done to firstError
+                    },
+                    followUp = { (done, firstError) ->
+                        if (done > 0) notice.value = "Removed ${row.title}"
+                        firstError?.let { error.value = it }
+                        refresh()
+                        loadPins()
+                    },
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error.value = e.message
+            }
+        }
+    }
+
     fun rotateSubscriberPass() {
         scope.launch {
             runCatching { worker.rotateEpoch() }
@@ -7161,11 +7216,6 @@ class AppModel(private val app: Application) {
     fun pinEntry(entry: Entry, on: Boolean = true) {
         val title = entry.music?.title?.takeIf { it.isNotBlank() } ?: entry.title.ifBlank { entry.id }
         pinKey(entry.key, title, on)
-    }
-
-    /** Removes a download by key, for pins whose entry is no longer in the catalog. */
-    fun unpinKey(key: String) {
-        pinKey(key, "", on = false)
     }
 
     private fun pinKey(key: String, title: String, on: Boolean) {

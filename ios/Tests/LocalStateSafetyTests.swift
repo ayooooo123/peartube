@@ -298,8 +298,16 @@ final class LocalStateSafetyTests: XCTestCase {
 
     // MARK: A tap counts from now
 
-    func testATapOnFollowCountsFromNow() async throws {
+    func testATapOnFollowCountsFromNow() async throws { try await followTapCountsFromNow(stillListed: false) }
+    func testATapOnFollowCountsFromNowIfTheCreatorIsStillListed() async throws { try await followTapCountsFromNow(stillListed: true) }
+
+    private func followTapCountsFromNow(stillListed: Bool) async throws {
         let model = try await startWithSeededFiles(account: .stores, vault: false)
+        if stillListed {
+            model.discoverCreators = [
+                DiscoverCreator(id: "c", source: "youtube", name: "C", url: "https://example.com/c", followedAt: 1_600_000_000_000)
+            ]
+        }
         let before = (Date().timeIntervalSince1970 * 1000).rounded(.down)
         let followed = await model.followDiscoverCreator(url: "https://example.com/c")
         XCTAssertTrue(followed, model.discoverError ?? "")

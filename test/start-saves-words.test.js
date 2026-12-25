@@ -168,7 +168,13 @@ function folder(t) {
   })
   return dir
 }
-const saved = (dir) => JSON.parse(readFileSync(join(dir, 'identity.json'), 'utf8'))
+const saved = (dir) => {
+  const file = join(dir, 'identity.json')
+  // The base of this PR writes no identity file for these starts. Say so as an assertion: a bare read ends the
+  // base run with ENOENT, and the proof gate reads that as a second failure beside the assertions.
+  assert.equal(existsSync(file), true, 'the start saves the identity file')
+  return JSON.parse(readFileSync(file, 'utf8'))
+}
 
 test('new words are saved when the identity opens, and only the mark makes them a new channel', (t) => {
   const mine = madeUpAccount('mine')

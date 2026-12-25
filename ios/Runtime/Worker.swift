@@ -192,6 +192,16 @@ final class Worker {
         return draft
     }
 
+    /// The 12 words this device still keeps for the open account. Only the screen that shows them may hold the answer.
+    func recoveryWords() async throws -> RecoveryPhraseDraft {
+        let raw = try await request("recoveryWords") as? [String: Any] ?? [:]
+        let draft = RecoveryPhraseDraft(raw)
+        guard !draft.mnemonic.isEmpty else {
+            throw WorkerError(message: "This device has no recovery words to show.")
+        }
+        return draft
+    }
+
     func claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = "") async throws -> [String: Any] {
         var params: [String: Any] = ["alias": alias]
         if !masterSeed.isEmpty { params["masterSeed"] = masterSeed }

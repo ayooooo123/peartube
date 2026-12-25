@@ -907,6 +907,10 @@ struct LinkDeviceSheet: View {
                 .accessibilityIdentifier("pair.join.phraseToggle")
 
                 if showRecoveryPhrase {
+                    Text("To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online.")
+                        .font(.footnote)
+                        .foregroundStyle(PTColor.dim)
+                        .accessibilityIdentifier("pair.join.phraseNeeds")
                     TextField("Enter your 12- or 24-word recovery phrase", text: $mnemonicInput, axis: .vertical)
                         .lineLimit(3...5)
                         .textInputAutocapitalization(.never)

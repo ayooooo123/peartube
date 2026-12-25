@@ -644,9 +644,6 @@ fn apply_watch_plan(history: &mut HashMap<String, WatchProgress>, plan: AccountW
 
 /// Adds what the plain files hold to what is in memory. The newer watch entry of a title stays.
 fn add_saved_history(dir: &Path, watch: &mut HashMap<String, WatchProgress>, shelves: &mut Vec<VisitedShelf>) {
-    if watch.values().any(|progress| progress.updated_at > 0) {
-        return;
-    }
     for (key, progress) in load_watch_history(dir) {
         if watch.get(&key).is_none_or(|cur| cur.updated_at < progress.updated_at) {
             watch.insert(key, progress);

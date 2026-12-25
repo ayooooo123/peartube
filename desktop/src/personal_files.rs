@@ -209,14 +209,13 @@ pub fn strip_for_vault(settings: &Settings) -> Settings {
 /// Whether a watch row is still the one that `sent`, the `watchHistory` of the merge snapshot, holds. The plan removes
 /// only such a row: one that was watched since then is new.
 pub fn unchanged(sent: &Value, key: &str, updated_at: u64) -> bool {
-    let _ = (sent, key, updated_at);
-    true
+    sent[key]["updatedAt"].as_u64() == Some(normalize_ts_ms(updated_at))
 }
 
 /// Deletes the copies of the history file (a damaged one that was set aside, and what an interrupted write left) that
 /// were last written before the newest Clear History. A later copy can hold rows that stay, so it is kept.
 pub fn delete_cleared_copies(dir: &Path, cleared_at: u64) {
-    if cleared_at < u64::MAX {
+    if cleared_at == 0 {
         return;
     }
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -298,10 +297,6 @@ fn file_name(path: &Path) -> String {
 /// that cannot be read stays, and `save_file` does not write over it.
 // The errors are not logged: their text can hold a piece of the file.
 pub fn load_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
-}
-
-fn load_kept<T: DeserializeOwned>(path: &Path) -> Option<T> {
     load_json_state(path).unwrap_or_else(|err| {
         if matches!(err, StateFileError::Corrupt { quarantine_path: Some(_), .. }) {
             clear_state_file_block(path);
@@ -314,13 +309,15 @@ fn load_kept<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 pub fn save_file<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(value).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|err| err.to_string())
+    save_json_state(path, value).map_err(|_| {
+        let message = format!("{} was not saved", file_name(path));
+        eprintln!("peartube: {message}");
+        message
+    })
 }
 
 fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
-    load_kept(&dir.join(name))
+    load_file(&dir.join(name))
 }
 
 fn store<T: Serialize>(dir: &Path, name: &str, records: &T, empty: bool) {

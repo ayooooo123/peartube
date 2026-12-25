@@ -3000,7 +3000,9 @@ final class AppModel: ObservableObject {
                 discoverBrowse = browse
             }
             notice = "Following \(res.creator?.displayName ?? "creator")"
-            if !applyingRemoteAccountSync, let followed = res.creator {
+            if !applyingRemoteAccountSync, var followed = res.creator {
+                // The engine answers with the first follow time, but this tap is newer than any removal since then.
+                followed.followedAt = Date().timeIntervalSince1970 * 1000
                 await syncDiscoverCreatorPut(followed)
             }
             await loadDiscoverFeed(refresh: false)

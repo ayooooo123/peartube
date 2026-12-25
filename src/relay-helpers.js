@@ -131,32 +131,27 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
     ).map(publicJob)
   }
 
-  function readSavedMetaChannelKey() {
-    const saved = readRelayJson(
-      metaChannelFile,
-      {
-        onMissing: () => null,
-        validate: (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-      },
-      'meta-channel.json'
-    )
-    return typeof saved?.key === 'string' && /^[0-9a-f]{64}$/i.test(saved.key)
-      ? saved.key.toLowerCase()
-      : ''
+  // The relay's own metadata channel, or null when none was ever saved. A damaged or unreadable file throws and stays
+  // in place: it is no reason to create another channel. `paused`: the owner removed the channel from the list.
+  function readSavedMetaChannel() {
+    const saved = readJsonState(metaChannelFile, {
+      quarantine: false,
+      validate: (v) => typeof v?.key === 'string' && /^[0-9a-f]{64}$/i.test(v.key)
+    })
+    return saved && { key: saved.key.toLowerCase(), paused: saved.paused === true }
   }
 
-  function saveMetaChannelKey(key) {
-    writeJsonState(metaChannelFile, { key }, { mode: 0o600 })
+  function saveMetaChannelKey(key, { paused = false } = {}) {
+    writeJsonState(metaChannelFile, paused ? { key, paused } : { key }, { mode: 0o600 })
   }
 
   return {
     jobsFile,
-    metaChannelFile,
     loadSavedSources,
     saveSources,
     syncDirectory,
     fallbackJobs,
-    readSavedMetaChannelKey,
+    readSavedMetaChannel,
     saveMetaChannelKey
   }
 }
@@ -269,30 +264,48 @@ export function createGuardController({ env, cfg, onUpdate, guardScript }) {
   return { stopGuard, applyGuard, status }
 }
 
+// Opens the relay's own metadata channel and mirrors into it. Followers know only its key, so a channel is created only
+// when no key was ever saved. A saved one that cannot be used now is left as it is until the next trigger.
 export function createAutoMirrorController({
   cfg,
-  readSavedMetaChannelKey,
+  readSavedMetaChannel,
   saveMetaChannelKey,
   getStateNode,
   isShuttingDown
 }) {
   let task = null
+  // A created channel whose key is not on disk yet: a save that failed is tried again with the same one.
+  let unsaved = null
+  const mirroring = () =>
+    cfg('autoMirrorMetadata') && !cfg('privateRouting') && !cfg('p2pOnlyMetadata')
 
-  async function run(node) {
-    let metaKey = readSavedMetaChannelKey()
+  async function run(node, resume) {
+    const saved = readSavedMetaChannel()
+    if (!saved && !mirroring()) return
+    if (saved?.paused && !resume && !cfg('metaSources').includes(saved.key)) {
+      const msg = 'own metadata channel is off: it was removed; follow it again to go on'
+      console.log(JSON.stringify({ msg, key: saved.key }))
+      return
+    }
+    if (!saved) unsaved ??= (await node.meta.createChannel({ alias: 'Local Relay' })).key
+    const metaKey = saved?.key ?? unsaved
+    if (!saved || saved.paused) saveMetaChannelKey(metaKey)
+    unsaved = null
+    let error = 'it is read-only here'
     let writable = false
-    if (metaKey) {
-      try {
-        writable = Boolean((await node.meta.addSource(metaKey))?.writable)
-      } catch (err) {
-        console.error(JSON.stringify({ msg: 'meta-channel open failed', error: reasonOf(err) }))
-      }
+    try {
+      writable = (await node.meta.addSource(metaKey)).writable
+    } catch (err) {
+      error = reasonOf(err)
     }
+    // Removed by the owner while it was opening.
+    if (readSavedMetaChannel()?.paused) return void (await node.meta.removeSource(metaKey))
     if (!writable) {
-      metaKey = (await node.meta.createChannel({ alias: 'Local Relay' })).key
-      saveMetaChannelKey(metaKey)
+      const msg = 'own metadata channel cannot be written; its key is kept, nothing is mirrored'
+      console.error(JSON.stringify({ msg, key: metaKey, error }))
+      return
     }
-    if (isShuttingDown() || getStateNode() !== node) return
+    if (!mirroring() || isShuttingDown() || getStateNode() !== node) return
     const mirror = createMetaMirror({ node, metaKey, cinemetaUrl: cfg('cinemetaUrl') })
     const res = await mirror.mirrorNodeCatalog({ limit: 25 })
     if (!isShuttingDown() && getStateNode() === node && res.mirrored > 0) {
@@ -300,10 +313,10 @@ export function createAutoMirrorController({
     }
   }
 
-  function trigger() {
+  // `resume`: also when the owner had removed the own channel.
+  function trigger(resume = false) {
     if (isShuttingDown() || task || !getStateNode()?.meta) return
-    if (!cfg('autoMirrorMetadata') || cfg('privateRouting') || cfg('p2pOnlyMetadata')) return
-    const cur = run(getStateNode())
+    const cur = run(getStateNode(), resume)
       .catch((err) => {
         console.error(JSON.stringify({ msg: 'auto-mirror metadata failed', error: reasonOf(err) }))
       })
@@ -389,7 +402,7 @@ export async function applyLiveRelaySettings({
   if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(cfg('p2pOnlyMetadata'))
   if (has('seedFullMetadata')) node.meta?.setSeedFull?.(cfg('seedFullMetadata'))
   if (has('autoMirrorMetadata', 'p2pOnlyMetadata') && cfg('autoMirrorMetadata'))
-    triggerAutoMirrorMetadata()
+    triggerAutoMirrorMetadata(has('autoMirrorMetadata'))
   if (has('lan', 'lanHost')) {
     await state.cast.setLanHost(lanHost()).catch((err) => {
       console.error(JSON.stringify({ msg: 'cast setLanHost failed', error: reasonOf(err) }))

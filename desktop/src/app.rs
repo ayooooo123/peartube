@@ -918,7 +918,7 @@ impl PearTube {
         } else {
             (load_watch_history(), load_visited_shelves())
         };
-        let (liked_songs, recent_songs) = load_song_lists(&DATA_DIR, initial_vault_locked);
+        let (liked_songs, recent_songs) = load_song_lists(&DATA_DIR);
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };

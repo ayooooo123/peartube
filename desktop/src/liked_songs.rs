@@ -335,11 +335,9 @@ fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
     }
 }
 
-/// The liked and the recent songs, for the start of the app.
-pub fn load_song_lists(dir: &Path, vault_locked: bool) -> (Vec<SavedSongRecord>, Vec<SavedSongRecord>) {
-    if vault_locked {
-        return (Vec::new(), Vec::new());
-    }
+/// The liked and the recent songs, for the start of the app. A locked vault does not change them: only these files hold
+/// them, and the next like saves the whole list.
+pub fn load_song_lists(dir: &Path) -> (Vec<SavedSongRecord>, Vec<SavedSongRecord>) {
     (load_collection_at(&dir.join("liked-songs.json")), load_collection_at(&dir.join("recent-songs.json")))
 }
 
@@ -424,7 +422,7 @@ mod tests {
         };
         let file = dir.join("liked-songs.json");
         save_collection_at(&file, &[song("first")]);
-        let (mut liked, _) = load_song_lists(&dir, true);
+        let (mut liked, _) = load_song_lists(&dir);
         toggle_liked(&mut liked, song("second"));
         save_collection_at(&file, &liked);
         let titles: Vec<String> = load_collection_at(&file).into_iter().map(|s| s.title).collect();

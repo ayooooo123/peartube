@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { unwrapVideoKey, wrapVideoKey } from '../mnemonic.js'
 import { logger } from '#logger'
 import { readJsonState, writeJsonState } from '../state-file.js'
-import { createKeptCopies, KEPT_UNKNOWN, listedByThisDevice } from './kept-copies.js'
+import { createKeptCopies, listedByThisDevice } from './kept-copies.js'
 import { collectKnownSystemDiscs } from './storage-breakdown.js'
 import { isStreamableAnnounce } from './catalog.js'
 import {
@@ -1953,7 +1953,7 @@ export async function createBlobs(ctx) {
       const limit = budget > 0 ? Math.min(budget, diskLimit) : diskLimit
       if (total <= limit) return { evicted: 0, cachedBytes: total }
       if (!keptKnown) {
-        logger.warn(KEPT_UNKNOWN)
+        logger.warn(kept.refusal())
         return { evicted: 0, cachedBytes: total }
       }
       // Evict to 90 % of the budget: without hysteresis one film's trickle
@@ -2065,7 +2065,7 @@ export async function createBlobs(ctx) {
   }
 
   async function clearCache(key = null, { keepBlobsHex = null } = {}) {
-    if (!(await settleKept())) throw new Error(KEPT_UNKNOWN)
+    if (!(await settleKept())) throw new Error(kept.refusal())
     if (key) {
       const entry = await ctx.catalog.findEntry(key)
       if (!entry?.blobs || !entry?.blob || isOwnedBlob(entry.blobs) || isHeld(entry.blobs))

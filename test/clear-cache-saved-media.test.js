@@ -179,7 +179,8 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
         phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
         // A damaged list stays lost, and cleanup deletes nothing. A missing one without a trace is a first update.
         const lost = how !== 'a missing list'
-        if (lost && what === 'Clear Cache') await assert.rejects(run(phone), /deleted nothing/)
+        if (lost && what === 'Clear Cache')
+          await assert.rejects(run(phone), /does not free space on this device/)
         else await run(phone)
         const left = {}
         const files = { streamed, copied, unlisted, unfinished, removed, published }
@@ -229,7 +230,7 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
       phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
       phone.setCacheMaxBytes(1)
       assert.equal((await phone.enforceCacheCeiling()).evicted, 0)
-      await assert.rejects(phone.clearCache(null), /deleted nothing/)
+      await assert.rejects(phone.clearCache(null), /does not free space on this device/)
       for (const op of [streamed, copied, unfinished, published]) {
         assert.equal(await heldBlocks(phone, op.blobs), 3)
       }

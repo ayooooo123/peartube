@@ -11,8 +11,10 @@ import {
   writeJsonState
 } from '../state-file.js'
 
-export const KEPT_UNKNOWN =
+const KEPT_UNKNOWN =
   'PearTube cannot read its list of saved files, so it deleted nothing. Try again in a minute.'
+const KEPT_LOST =
+  'PearTube lost part of its list of saved files. To protect them, it does not free space on this device.'
 
 const isKeptList = (list) =>
   Array.isArray(list) && list.every((hex) => typeof hex === 'string' && HEX64.test(hex))
@@ -221,6 +223,8 @@ export function createKeptCopies(storage, { isNew = false, write = writeJsonStat
     isLost: () => lost,
     // True while `settle` can still add names.
     needsRebuild: () => lost && !rebuilt,
+    // Why cleanup is refused. After the rebuild a list that is still lost stays lost: a new try does not help.
+    refusal: () => (rebuilt ? KEPT_LOST : KEPT_UNKNOWN),
     settle,
     // Persist first, then change memory: a failed write leaves both as they were.
     set(hex, on) {

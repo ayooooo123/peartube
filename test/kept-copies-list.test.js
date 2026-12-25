@@ -197,6 +197,18 @@ test('a rebuild that did not finish runs again at the next start', (t) => {
   assert.equal(createKeptCopies(dir).needsRebuild(), false, 'the second copy has every name')
 })
 
+test('the refusal says to try again only while the rebuild can still help', (t) => {
+  const { dir, file } = folder(t)
+  writeFileSync(file, `["${A}"`)
+  const kept = createKeptCopies(dir)
+  assert.match(kept.refusal(), /Try again in a minute\.$/, 'the logs were not read yet')
+  const lost =
+    'PearTube lost part of its list of saved files. To protect them, it does not free space on this device.'
+  kept.settle([B])
+  assert.equal(kept.refusal(), lost)
+  assert.equal(createKeptCopies(dir).refusal(), lost, 'also after a restart')
+})
+
 test('a list that appears while the list is lost gives its names', (t) => {
   for (const content of [`["${B}"`, JSON.stringify([B])]) {
     const { dir, file } = folder(t)

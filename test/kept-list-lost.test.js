@@ -15,7 +15,10 @@ import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 const BLOCKS = 3
 const LIST = 'kept-copies.json'
 const BACKUP = `${LIST}.bak`
-const REFUSED = /cannot read its list of saved files/
+const REFUSED = {
+  message:
+    'PearTube lost part of its list of saved files. To protect them, it does not free space on this device.'
+}
 
 async function until(fn, label) {
   const end = Date.now() + 30_000

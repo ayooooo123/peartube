@@ -47,6 +47,7 @@ import java.util.Enumeration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
@@ -74,10 +75,14 @@ class VaultStateKeptTest {
         companion object {
             @Volatile var refuse = false
             @Volatile var only: String? = null
+            @Volatile var skip: String? = null
+            val claims = AtomicInteger()
             @Volatile var forget = false
             @Volatile var queue = false
             @Volatile var during: (key: String) -> Unit = {}
             @Volatile var accountKey = "a1".repeat(32)
+            /** The engine says that the vault is open; the link then moves the plain files at once. */
+            @Volatile var vaultOpen = false
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
 
@@ -90,7 +95,9 @@ class VaultStateKeptTest {
         @Implementation
         @Suppress("UNUSED_PARAMETER")
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? = when (method) {
-            "accountPut" -> {
+            "accountPut" -> if (params.getString("key") == skip) {
+                JSONObject().put("key", skip).put("ok", true).put("skipped", true)
+            } else {
                 val key = params.getString("key")
                 val refused = refuse && (only == null || only == key)
                 if (!refused && !queue && !forget) store(key, params.getJSONObject("value"))
@@ -98,6 +105,13 @@ class VaultStateKeptTest {
                 if (refused) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
+            }
+            "claimDevice" -> JSONObject().put("claimed", true).put("channel", "ef".repeat(32)).also { claims.incrementAndGet() }
+            "start" -> JSONObject()
+            "vaultStatus" -> if (vaultOpen) {
+                JSONObject().put("configured", true).put("locked", false)
+            } else {
+                throw WorkerException("not in this test: $method")
             }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
@@ -142,6 +156,9 @@ class VaultStateKeptTest {
     fun vaultOnThisPhone() {
         Engine.refuse = false
         Engine.only = null
+        Engine.skip = null
+        Engine.vaultOpen = false
+        Engine.claims.set(0)
         Engine.forget = false
         Engine.queue = false
         Engine.during = {}
@@ -300,6 +317,193 @@ class VaultStateKeptTest {
         Engine.forget = false
         relock(model)
         assertInAccount()
+    }
+
+    // Linking this phone to an account. Its records may still be on their way, so it can look empty.
+
+    /** Enters 12 words on a phone with a channel, a shelf, a watched title, follows, Soulseek and network settings. */
+    private fun enterWords(change: (AppModel) -> Unit = {}, prepare: () -> Unit = {}): AppModel {
+        plainShelvesAndSettings()
+        file("watch-history.json").writeText(historyJson("old" to 60_000L).toString())
+        prepare()
+        val model = AppModel(app).also { models += it }
+        model.soulseekSettings.value = SoulseekPeerSettings(username = "anna", passwordSet = true)
+        model.discoverCreators.value = listOf(
+            DiscoverCreator(id = "UC1", source = "youtube", name = "A", followedAt = 5_000L, followed = true),
+            DiscoverCreator(id = "UC2", source = "youtube", name = "B", followedAt = 0L, followed = true),
+        )
+        change(model)
+        model.vaultStatus.value = VaultStatus(configured = true, locked = false)
+        model.linkWithRecoveryPhrase(List(12) { "abandon" }.joinToString(" "), "Phone")
+        settle()
+        return model
+    }
+
+    /** Links the phone; the person answers "Yes" to the question, or "Not now". */
+    private fun link(yes: Boolean = true, change: (AppModel) -> Unit = {}, prepare: () -> Unit = {}): AppModel {
+        val model = enterWords(change, prepare)
+        model.resolveLocalMigration(importLocalItems = yes)
+        until("the link ends") { !model.pairBusy.value && Engine.claims.get() > 0 }
+        settle()
+        return model
+    }
+
+    @Test
+    fun aLinkAsksBeforeItSendsWhatThePhoneHolds() {
+        val model = enterWords()
+        assertTrue("the person is asked", model.pendingLocalMigration.value != null)
+        assertEquals("nothing is sent before the answer", emptyList<String>(), Engine.writes.toList())
+    }
+
+    @Test
+    fun aKillBeforeTheAnswerLinksAndSendsNothing() {
+        shutDown(enterWords())
+        AppModel(app).also { models += it }
+        settle()
+        assertEquals(0, Engine.claims.get())
+        assertEquals(emptyList<String>(), Engine.writes.toList())
+        assertTrue("the shelves stay on the phone", "anna" in file("visited-shelves.json").readText())
+    }
+
+    @Test
+    fun notNowSendsNothingAlsoInLaterPasses() {
+        val model = link(yes = false)
+        relock(model)
+        settle()
+        shutDown(model)
+        val again = AppModel(app).also { models += it }
+        again.discoverCreators.value = listOf(
+            DiscoverCreator(id = "UC1", source = "youtube", name = "A", followedAt = 5_000L, followed = true),
+        )
+        setLocked(again, false)
+        settle()
+        assertEquals(emptyList<String>(), Engine.writes.toList())
+        assertTrue("the channel stays on the phone", again.settings.value.sources.any { it.key == channel })
+        assertTrue("the shelf stays", "anna" in file("visited-shelves.json").readText())
+        assertTrue("the watched title stays", "old" in again.watchHistory.value)
+    }
+
+    @Test
+    fun aDeclinedLinkWithAnOpenVaultSendsNothing() {
+        Engine.vaultOpen = true
+        val model = link(yes = false)
+        // The move of the plain files ran: it sealed the watch history.
+        until("the plain history is sealed") { !file("watch-history.json").exists() }
+        settle()
+        assertEquals(emptyList<String>(), Engine.writes.toList())
+        assertTrue("the channel stays on the phone", channel in file("settings.json").readText())
+        assertTrue("the shelf stays", "anna" in file("visited-shelves.json").readText())
+        assertTrue("the watched title stays", "old" in model.watchHistory.value)
+    }
+
+    @Test
+    fun settingsCanAddTheItemsAfterNotNow() {
+        val model = link(yes = false)
+        // By name: the class must also compile on code without this action.
+        val add = model.javaClass.methods.firstOrNull { it.name == "addLocalItemsToAccount" }
+        assertTrue("Settings can add them later", add != null)
+        add!!.invoke(model)
+        until("the items reach the account") { sent("shelf:anna") != null && sent("watch:old") != null }
+        settle()
+        assertEquals(1L, sent("source:$channel")?.getLong("addedAt"))
+        assertFalse("soulseek:config" in Engine.writes || "prefs:network" in Engine.writes)
+        assertEquals("the answer is saved", "yes", file("link-answer").readLines().first())
+    }
+
+    @Test
+    fun aQueueFromBeforeTheLinkIsNotSent() {
+        musicStore().save(queue(1, 1_000L))
+        val model = link()
+        assertEquals(listOf("song-1"), songs(model.musicState.value))
+        call(model, "syncMusicStateToAccount", queue(1, 2_000L))
+        settle()
+        assertFalse("music:state" in Engine.writes)
+        call(model, "syncMusicStateToAccount", queue(2, 3_000L))
+        until("a new queue is sent") { "music:state" in Engine.writes }
+    }
+
+    private fun sent(key: String) = Engine.account[key]?.getJSONObject("value")
+
+    private fun assertNoSettingsSent() = assertEquals(
+        "the settings of the person before the link stay here",
+        emptyList<String>(),
+        Engine.writes.filter { it in listOf("soulseek:config", "prefs:network") },
+    )
+
+    @Test
+    fun aLinkSendsEachEntryWithItsOwnTime() {
+        link()
+        assertEquals("a channel has no time: it only fills a gap", 1L, sent("source:$channel")?.getLong("addedAt"))
+        assertEquals(1_000L, sent("shelf:anna")?.getLong("visitedAt"))
+        assertEquals(1_000L, sent("watch:old")?.getLong("updatedAt"))
+        assertEquals(5_000L, sent("discover:youtube:UC1")?.getLong("addedAt"))
+        assertFalse("a follow without a time is not sent", "discover:youtube:UC2" in Engine.writes)
+    }
+
+    @Test
+    fun aLinkSendsNoSoulseekOrNetworkSettings() {
+        val model = link()
+        assertNoSettingsSent()
+        assertTrue("they stay on the phone", relay in model.settings.value.relayThrough)
+        assertTrue("also in the file", relay in file("settings.json").readText())
+    }
+
+    /** With a vault, the settings that the old account holds are not in the file. The new account never gets them. */
+    @Test
+    fun aLinkSavesTheNetworkSettingsThatOnlyTheOldAccountHeld() {
+        val other = "cd".repeat(32)
+        link(change = { it.settings.value = it.settings.value.copy(relayThrough = listOf(other)) }) {
+            file("settings.json").writeText("""{"tracker":"","sources":[],"relayThrough":[],"bootstrap":[]}""")
+        }
+        assertNoSettingsSent()
+        assertTrue("a restart still finds them", other in file("settings.json").readText())
+    }
+
+    @Test
+    fun aKillAfterTheLinkSendsNoSoulseekOrNetworkSettingsLater() {
+        Engine.refuse = true
+        shutDown(link())
+        Engine.refuse = false
+        val again = AppModel(app).also { models += it }
+        again.soulseekSettings.value = SoulseekPeerSettings(username = "anna", passwordSet = true)
+        setLocked(again, false)
+        until("the later pass sends the channel") { "source:$channel" in Engine.writes }
+        settle()
+        assertNoSettingsSent()
+        assertEquals(1L, sent("source:$channel")?.getLong("addedAt"))
+        assertTrue("the network settings stay on the phone", relay in file("settings.json").readText())
+    }
+
+    @Test
+    fun aLinkKeepsTheNamesOfTheAccount() {
+        val names = mapOf(
+            "source:$channel" to JSONObject().put("key", channel).put("kind", "channel").put("alias", "").put("addedAt", 1L),
+            "discover:youtube:UC1" to JSONObject().put("id", "UC1").put("source", "youtube").put("name", "").put("addedAt", 9L),
+        )
+        link { names.forEach { (key, value) -> Engine.store(key, value) } }
+        assertEquals("nothing replaces them", emptyList<String>(), Engine.writes.filter { it in names })
+    }
+
+    /** The engine skips a write when the account holds something newer, such as a delete. */
+    @Test
+    fun anEntryThatTheAccountHasNewerLeavesThePhone() {
+        plainShelvesAndSettings()
+        Engine.skip = "source:$channel"
+        unlocked()
+        until("the source leaves the file") { channel !in file("settings.json").readText() }
+        assertFalse(Engine.account.containsKey("source:$channel"))
+    }
+
+    /** The phone cannot read its saved Soulseek password back, so a save without a new one has none to send. */
+    @Test
+    fun aSoulseekSaveWithoutAPasswordKeepsTheOneInTheAccount() = replying(JSONObject().put("soulseekUser", "anna")) { url ->
+        val model = unlocked()
+        settle()
+        Engine.store("soulseek:config", JSONObject().put("username", "anna").put("password", "synthetic").put("sharePublicMusic", false))
+        model.status.value = Status.from(JSONObject().put("apiUrl", url))
+        model.saveSoulseekSettings("anna", null, sharePublicMusic = true)
+        until("the save reaches the account") { sent("soulseek:config")?.optBoolean("sharePublicMusic") == true }
+        assertEquals("synthetic", sent("soulseek:config")?.getString("password"))
     }
 
     // Two devices change the same entry. This phone visited the shelf at 1000.

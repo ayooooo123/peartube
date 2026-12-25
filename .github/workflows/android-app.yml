@@ -77,6 +77,7 @@ jobs:
           --tests com.peartube.receiver.TvChapterVaultLockTest
           --tests com.peartube.receiver.TvFollowTimeTest
           --tests com.peartube.receiver.TvWatchedMarksKeptTest
+          --tests com.peartube.receiver.TvGuestImportTest
           --tests com.peartube.receiver.TvSegmentsAndSourceSwitchTest
       - name: Build Phone & TV Receiver APKs
         working-directory: android

@@ -232,6 +232,33 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.music.queue.map(\.entry.key), ["t3"])
     }
 
+    /// The account says only that its queue was deleted. So the file is the only copy.
+    func testADeletedQueueInTheAccountKeepsTheFileFromBeforeTheLink() async throws {
+        try await linkOnce()
+        XCTAssertEqual(try AppStorage().load(music, fallback: PersistedMusicState()).beforeLink, true, "The test needs the mark")
+        let model = try await startAgain(account: .deletedQueue, vault: true)
+        XCTAssertNil(model.status["accountQueue"] as? [String])
+        XCTAssertEqual(queueOnDisk(), ["t1", "t2", "t3"])
+    }
+
+    func testANewerQueueInTheAccountReplacesTheFileFromBeforeTheLink() async throws {
+        try await linkOnce()
+        let model = try await startAgain(account: .hasNewerQueue, vault: true)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["other"])
+        XCTAssertFalse(exists(music))
+    }
+
+    func testAQueueChangeAfterTheLinkIsNoLongerFromBeforeIt() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        try await linkWithWords(model)
+        model.entries = demoEntries
+        model.music.cycleRepeat()
+        let saved = try AppStorage().load(music, fallback: PersistedMusicState())
+        XCTAssertEqual(saved.queueKeys, ["t1", "t2", "t3"])
+        XCTAssertNil(saved.beforeLink)
+        XCTAssertGreaterThan(saved.updatedAt, 1_700_000_000_000)
+    }
+
     /// Its own function, so that nothing holds the first model at the second start.
     private func linkOnce() async throws {
         try await linkWithWords(try await startWithDemoQueue(account: .linksToNoQueue, vault: false))
@@ -416,7 +443,7 @@ final class LocalStateSafetyTests: XCTestCase {
     /// How the fake account answers a write.
     private enum Account: String {
         case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
-        case linksToAQueue, linksToNoQueue, hasOlderQueue
+        case linksToAQueue, linksToNoQueue, hasOlderQueue, deletedQueue
     }
 
     @discardableResult
@@ -501,7 +528,7 @@ final class LocalStateSafetyTests: XCTestCase {
               start,
               normalizeSettings: ({ settings }) => settings,
               vaultStatus: () => ({ configured: \#(vault) || (\#(vaultAfterLink) && linked), locked: \#(locked) }),
-              accountState: () => ({ raw, tombstones: {} }),
+              accountState: () => ({ raw, tombstones: mode === 'deletedQueue' ? { 'music:state': { ts: 1800000000000 } } : {} }),
               accountPut: put,
             """#)
             .replacingOccurrences(of: "accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),", with: "accountMergePlan: queuePlan,")

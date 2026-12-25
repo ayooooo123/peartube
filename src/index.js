@@ -206,7 +206,7 @@ async function openNode(
   // This device made these words and has not founded their channel yet: it founds it now, also when an earlier start
   // was killed. An iPhone sends the words of "Create channel" without the channel key, which looks like a join.
   if (ctx.identity.seedIsNew()) {
-    if (joinOpt) ctx.opts.tracker ||= ctx.identity.idVault.channelKey
+    if (joinOpt) ctx.opts.tracker ||= ctx.identity.idVault?.channelKey
     Object.assign(ctx.opts, { join: false, found: true })
   }
   ctx.storage = await createStorage(ctx)

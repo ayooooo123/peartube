@@ -447,7 +447,7 @@ function assertExistingTargetReadable(filePath, key) {
   }
 }
 
-function writeAllSync(fd, data) {
+export function writeAllSync(fd, data) {
   const buf = Buffer.from(data, 'utf8')
   let offset = 0
   while (offset < buf.length) {
@@ -505,8 +505,13 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
       }
     )
   }
-  payload += '\n'
+  writeFileDurable(filePath, payload + '\n', mode)
+  blockedPaths.delete(key)
+  explicitlyCleared.delete(key)
+}
 
+// Replaces a file in one step: the old text or the new text is on disk, never a part.
+export function writeFileDurable(filePath, text, mode = null) {
   const dir = dirname(filePath)
   mkdirSync(dir, { recursive: true })
 
@@ -515,7 +520,7 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
   let fd = -1
   try {
     fd = openSync(tmpPath, 'wx', mode === null ? 0o666 : mode)
-    writeAllSync(fd, payload)
+    writeAllSync(fd, text)
     fsyncSync(fd)
     closeSync(fd)
     fd = -1
@@ -524,8 +529,6 @@ export function writeJsonState(filePath, value, { mode = null, spaces = 2 } = {}
     }
     renameSync(tmpPath, filePath)
     syncParentDir(dir)
-    blockedPaths.delete(key)
-    explicitlyCleared.delete(key)
   } catch (err) {
     if (fd !== -1) {
       closeSync(fd)

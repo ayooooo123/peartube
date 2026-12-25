@@ -25,13 +25,13 @@ enum RecoveryWordsState: Equatable {
     var text: String {
         switch self {
         case .needed:
-            return "This device still holds the 12 recovery words for your account. Write them on paper. If you lose every linked device, only these words bring your account back."
+            return "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history."
         case .locked:
             return "Unlock your vault first to see your 12 words."
         case .confirmed:
             return "You confirmed your copy of the 12 recovery words, so PearTube does not show them any more."
         case .gone:
-            return "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, they still work. If you did not, link a second device now, so that one lost device does not lock you out."
+            return "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history."
         case .notChecked:
             return "PearTube cannot check now if this device has your 12 recovery words."
         case .notCheckedLocked:

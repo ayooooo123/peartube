@@ -494,7 +494,13 @@ fun LinkDeviceSheet(
                     AnimatedVisibility(showPhraseFallback) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "Disaster recovery only. PearTube makes your account key from these words and does not save what you type here.",
+                                text = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online.",
+                                color = Dim,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                            )
+                            Text(
+                                text = "PearTube makes your account key from these words and does not save what you type here.",
                                 color = Dim,
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,

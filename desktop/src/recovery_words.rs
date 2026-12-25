@@ -8,9 +8,11 @@ use serde_json::Value;
 
 use crate::keychain::{OwnerCheck, zeroize_string};
 
-const NEEDED: &str = "This device still holds the 12 recovery words for your account. Write them on paper. If you lose every linked device, only these words bring your account back.";
+const NEEDED: &str = "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history.";
+/// Shown on both forms that take the words, before the person starts.
+pub(crate) const RESTORE_NEEDS: &str = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online.";
 const CONFIRMED: &str = "You confirmed your copy of the 12 recovery words, so PearTube does not show them any more.";
-const GONE: &str = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, they still work. If you did not, link a second device now, so that one lost device does not lock you out.";
+const GONE: &str = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history.";
 const NOT_CHECKED: &str = "PearTube cannot check now if this device has your 12 recovery words.";
 const NOT_CHECKED_LOCKED: &str =
     "Your vault is locked, so PearTube cannot check now if this device has your 12 recovery words. Unlock it first.";

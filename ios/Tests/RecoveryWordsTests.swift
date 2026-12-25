@@ -23,7 +23,7 @@ final class RecoveryWordsTests: XCTestCase {
     func testEachStateHasItsText() {
         XCTAssertEqual(
             state("needed")?.text,
-            "This device still holds the 12 recovery words for your account. Write them on paper. If you lose every linked device, only these words bring your account back."
+            "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history."
         )
         XCTAssertEqual(
             state("confirmed")?.text,
@@ -31,7 +31,7 @@ final class RecoveryWordsTests: XCTestCase {
         )
         XCTAssertEqual(
             state("unknown")?.text,
-            "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, they still work. If you did not, link a second device now, so that one lost device does not lock you out."
+            "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history."
         )
         XCTAssertEqual(state("later")?.text, "PearTube cannot check now if this device has your 12 recovery words.")
         XCTAssertEqual(

@@ -49,7 +49,7 @@ internal fun RecoveryWordsSection(model: AppModel) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         when (account.wordsBackup) {
             "needed" -> {
-                Note("This device still holds the 12 recovery words for your account. Write them on paper. If you lose every linked device, only these words bring your account back.")
+                Note("This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history.")
                 if (vault.configured && vault.locked) {
                     Note("Unlock your vault first to see your 12 words.")
                 } else {
@@ -60,7 +60,7 @@ internal fun RecoveryWordsSection(model: AppModel) {
             "confirmed" -> Note("You confirmed your copy of the 12 recovery words, so PearTube does not show them any more.")
             // Only an open vault can prove that the words are gone: a vault from 0.5.0 can hold them inside.
             "unknown" if !(vault.configured && vault.locked) ->
-                Note("PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, they still work. If you did not, link a second device now, so that one lost device does not lock you out.")
+                Note("PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history.")
             else -> Note(
                 if (vault.configured && vault.locked) {
                     "Your vault is locked, so PearTube cannot check now if this device has your 12 recovery words. Unlock it first."

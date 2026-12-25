@@ -179,6 +179,15 @@ class RecoveryWordsTest {
         rule.onNodeWithText(SHOW).assertDoesNotExist()
     }
 
+    /** The words alone bring back no history, so the form says what else is needed before the person starts. */
+    @Test fun theRestoreFormNamesWhatMustBeOnline() {
+        activity.setContent { LinkDeviceSheet(model) {} }
+        rule.onNodeWithText(RESTORE_NEEDS).assertDoesNotExist()
+        rule.onNodeWithText("Use 12-word recovery phrase instead").performScrollTo().performClick()
+        rule.onNodeWithText(RESTORE_NEEDS).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Link with recovery phrase").assertExists()
+    }
+
     @Test fun wordsThatCannotBeCheckedAreNeverCalledGone() {
         open("unknown")
         for (other in listOf("", "later")) {
@@ -589,9 +598,10 @@ class RecoveryWordsTest {
     private fun isSecure(window: Window) = window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
 
     private companion object {
-        const val NEEDED = "This device still holds the 12 recovery words for your account. Write them on paper. If you lose every linked device, only these words bring your account back."
+        const val RESTORE_NEEDS = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online."
+        const val NEEDED = "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history."
         const val CONFIRMED = "You confirmed your copy of the 12 recovery words, so PearTube does not show them any more."
-        const val GONE = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, they still work. If you did not, link a second device now, so that one lost device does not lock you out."
+        const val GONE = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote them down, keep them. Link a second device now: the words alone do not bring back your history."
         const val NOT_CHECKED = "PearTube cannot check now if this device has your 12 recovery words."
         const val NOT_CHECKED_LOCKED = "Your vault is locked, so PearTube cannot check now if this device has your 12 recovery words. Unlock it first."
         const val SHOW = "Show the 12 words"

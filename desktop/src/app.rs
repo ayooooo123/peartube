@@ -57,7 +57,7 @@ use crate::cast_screen::CastSheetForm;
 use crate::catalog::{ArtistGroup, Catalog, TrackRow, VideoTile, build_catalog, is_music_entry, is_saved};
 use crate::catalog_shelves::WatchedTitleMeta;
 use crate::liked_songs::{
-    SavedSongRecord, canonical_song_id, load_liked_songs, load_recent_songs, record_recent,
+    SavedSongRecord, canonical_song_id, load_song_lists, record_recent,
     restore_liked, save_liked_songs, save_recent_songs, toggle_liked,
 };
 pub use crate::mini_drag::MiniCorner;
@@ -913,16 +913,12 @@ impl PearTube {
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
-        let (watch_history, visited_shelves, liked_songs, recent_songs) = if initial_vault_locked {
-            (HashMap::new(), Vec::new(), Vec::new(), Vec::new())
+        let (watch_history, visited_shelves) = if initial_vault_locked {
+            (HashMap::new(), Vec::new())
         } else {
-            (
-                load_watch_history(),
-                load_visited_shelves(),
-                load_liked_songs(),
-                load_recent_songs(),
-            )
+            (load_watch_history(), load_visited_shelves())
         };
+        let (liked_songs, recent_songs) = load_song_lists(&DATA_DIR, initial_vault_locked);
         let music_queue = MusicQueue::load();
         let inputs = Self::build_app_inputs(window, cx);
         let screen = if !settings.is_onboarded() { Screen::Welcome } else { Screen::List };

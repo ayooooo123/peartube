@@ -335,16 +335,16 @@ fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
     }
 }
 
-pub fn load_liked_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("liked-songs.json"))
+/// The liked and the recent songs, for the start of the app.
+pub fn load_song_lists(dir: &Path, vault_locked: bool) -> (Vec<SavedSongRecord>, Vec<SavedSongRecord>) {
+    if vault_locked {
+        return (Vec::new(), Vec::new());
+    }
+    (load_collection_at(&dir.join("liked-songs.json")), load_collection_at(&dir.join("recent-songs.json")))
 }
 
 pub fn save_liked_songs(items: &[SavedSongRecord]) {
     save_collection_at(&DATA_DIR.join("liked-songs.json"), items);
-}
-
-pub fn load_recent_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("recent-songs.json"))
 }
 
 pub fn save_recent_songs(items: &[SavedSongRecord]) {
@@ -411,6 +411,26 @@ pub fn record_recent(items: &mut Vec<SavedSongRecord>, mut record: SavedSongReco
 mod tests {
     use super::*;
     use crate::worker::Entry;
+
+    #[test]
+    fn a_like_after_a_start_with_a_locked_vault_keeps_the_earlier_likes() {
+        let dir = std::env::temp_dir().join(format!("peartube-liked-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        let song = |title: &str| SavedSongRecord {
+            id: format!("sig:{title}"),
+            title: title.into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let file = dir.join("liked-songs.json");
+        save_collection_at(&file, &[song("first")]);
+        let (mut liked, _) = load_song_lists(&dir, true);
+        toggle_liked(&mut liked, song("second"));
+        save_collection_at(&file, &liked);
+        let titles: Vec<String> = load_collection_at(&file).into_iter().map(|s| s.title).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(titles, ["second", "first"]);
+    }
 
     fn mk_track_row(key: &str, id: &str, title: &str, artist: &str, album: &str, local: bool, size: u64) -> TrackRow {
         TrackRow {

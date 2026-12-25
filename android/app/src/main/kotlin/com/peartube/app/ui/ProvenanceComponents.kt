@@ -64,17 +64,30 @@ internal data class ProvenanceSummary(
     val isYoutubeMuted: Boolean = false,
 )
 
+private const val OWN_CHANNEL = "Your channel"
+private const val ON_DEVICE = "On device"
+
+/**
+ * Where the bytes of [entries] are, from what this phone holds. The channel cannot say it: every device of one
+ * account shares the channel, and an entry does not name the other devices that hold its bytes.
+ */
+private fun heldPlaceLabel(entries: List<Entry>): String = when {
+    entries.isNotEmpty() && entries.all { isSaved(it) || (it.size > 0L && it.cachedBytes >= it.size) } -> ON_DEVICE
+    entries.any { isSaved(it) || it.cachedBytes > 0L } -> "Partly cached"
+    else -> "Streams over swarm"
+}
+
+/** Whose channel [entry] comes from. It says nothing about where the bytes are, see [heldPlaceLabel]. */
 internal fun resolveEntryOriginLabel(entry: Entry?, status: Status?): String {
     if (entry == null) return "PearTube swarm"
-    if (isSaved(entry)) return "On device"
     val srcKey = entry.source.trim()
     if (srcKey.isNotEmpty() && status != null) {
         if (srcKey.equals(status.channel, ignoreCase = true) || srcKey.equals(status.tracker, ignoreCase = true)) {
-            return "At Home"
+            return OWN_CHANNEL
         }
         val matched = status.sources.firstOrNull { it.key.equals(srcKey, ignoreCase = true) }
         if (matched != null) {
-            if (matched.primary) return "At Home"
+            if (matched.primary) return OWN_CHANNEL
             val alias = matched.alias.trim()
             if (alias.isNotEmpty()) return "$alias's library"
         }
@@ -112,6 +125,7 @@ internal fun buildAlbumProvenance(
     val totalSize = album.totalSize
     val sizeText = totalSize.takeIf { it > 0L }?.let { formatBytes(it) }
     val origin = resolveEntryOriginLabel(primary, status)
+    val place = heldPlaceLabel(entries)
     val verifiedLossless = mediaInfo?.isLosslessAudio == true || hasVerifiedLosslessUrl(primary)
 
     val truthLine = when {
@@ -121,10 +135,10 @@ internal fun buildAlbumProvenance(
         album.isYoutubeOnly && allSaved -> listOfNotNull("AAC 128 kbps", "On device", sizeText).joinToString(" · ") + " ▾"
         album.isYoutubeOnly -> "Stream · YouTube ▾"
         allSaved && verifiedLossless -> listOfNotNull("Lossless", "On device", sizeText).joinToString(" · ") + " ▾"
-        allSaved -> listOfNotNull("On device", sizeText).joinToString(" · ") + " ▾"
+        allSaved || place == ON_DEVICE -> listOfNotNull(ON_DEVICE, sizeText).joinToString(" · ") + " ▾"
         downloading.isNotEmpty() -> downloadingLabel(downloading) + " ▾"
         savedCount > 0 -> "$savedCount of $totalCount on device ▾"
-        origin == "At Home" -> listOfNotNull("At Home", sizeText).joinToString(" · ") + " ▾"
+        origin == OWN_CHANNEL -> listOfNotNull(place, sizeText).joinToString(" · ") + " ▾"
         origin.endsWith("'s library") -> listOfNotNull(origin, sizeText).joinToString(" · ") + " ▾"
         else -> listOfNotNull("Stream · $origin", sizeText).joinToString(" · ") + " ▾"
     }
@@ -158,7 +172,7 @@ internal fun buildAlbumProvenance(
             if (verifiedLossless) "Lossless audio" else "Verified audio"
         }
         album.isYoutubeOnly -> "AAC ~128 kbps · YouTube copy"
-        verifiedLossless -> "Lossless · Local file"
+        verifiedLossless -> if (allSaved) "Lossless · Local file" else "Lossless audio"
         mediaDeferred -> "Not checked yet · Remote swarm file"
         else -> "Standard audio · ${plural(totalCount, "track", "tracks")}"
     }
@@ -184,6 +198,7 @@ internal fun buildVideoProvenance(
 ): ProvenanceSummary {
     val savedHere = primaryEntry?.let { isSaved(it) } == true || tile.allSaved
     val origin = resolveEntryOriginLabel(primaryEntry, status)
+    val place = heldPlaceLabel(listOfNotNull(primaryEntry))
     val bytes = primaryEntry?.size?.takeIf { it > 0L } ?: tile.totalSize
     val sizeText = bytes.takeIf { it > 0L }?.let { formatBytes(it) }
     val cachedBytes = primaryEntry?.cachedBytes ?: 0L
@@ -194,9 +209,9 @@ internal fun buildVideoProvenance(
 
     val truthLine = when {
         primaryEntry?.locked == true -> "Subscriber pass needed ▾"
-        savedHere -> listOfNotNull(tierLabel, "On device", sizeText).joinToString(" · ") + " ▾"
+        savedHere || place == ON_DEVICE -> listOfNotNull(tierLabel, ON_DEVICE, sizeText).joinToString(" · ") + " ▾"
         downloading && primaryEntry != null -> downloadingLabel(listOf(primaryEntry)) + " ▾"
-        origin == "At Home" -> listOfNotNull(tierLabel, "At Home", sizeText).joinToString(" · ") + " ▾"
+        origin == OWN_CHANNEL -> listOfNotNull(tierLabel, place, sizeText).joinToString(" · ") + " ▾"
         origin.endsWith("'s library") -> listOfNotNull(tierLabel, origin, sizeText).joinToString(" · ") + " ▾"
         else -> listOfNotNull(tierLabel, "Stream · $origin", sizeText).joinToString(" · ") + " ▾"
     }

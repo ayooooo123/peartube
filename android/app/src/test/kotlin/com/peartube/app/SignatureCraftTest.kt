@@ -201,7 +201,7 @@ class SignatureCraftTest {
             lan = null,
         )
         val filmSummary = buildVideoProvenance(filmTile, remoteFilm, status, mediaInfo = null, mediaDeferred = true)
-        assertTrue(filmSummary.truthLine.startsWith("At Home · "))
+        assertTrue(filmSummary.truthLine.startsWith("Streams over swarm · "))
         assertTrue(filmSummary.mediaDeferred)
         assertEquals("Not checked yet · Remote swarm file", filmSummary.fitValue)
 

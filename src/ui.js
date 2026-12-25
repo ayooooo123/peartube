@@ -8746,6 +8746,7 @@ function provenanceData (t, selected) {
   const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
   const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
   const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
+  const partHere = t.saved > 0 || t.partial
   let summary = ''
   let originRow = ''
   if (ytAll) {
@@ -8757,7 +8758,9 @@ function provenanceData (t, selected) {
   } else if (ytMix) {
     const ytCount = items.filter(i => isYt(i.e)).length
     summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
-    originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+    // An own channel is shared by every device of the account, so only the bytes held here say where the files are.
+    const place = allLocal ? 'This relay (At Home)' : t.saved === items.length ? 'Cached on this relay' : partHere ? 'This relay and peers' : 'Peer network'
+    originRow = (from || place) + ' · mixed with YouTube'
   } else if (selected) {
     const here = saved(selected)
     const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
@@ -8774,8 +8777,8 @@ function provenanceData (t, selected) {
       summary = ['On device', sizeText].filter(Boolean).join(' · ')
       originRow = 'Cached on this relay'
     }
-  } else if (t.saved > 0 || t.partial) {
-    summary = [from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText].filter(Boolean).join(' · ')
+  } else if (partHere) {
+    summary = [from, t.saved ? t.saved + ' of ' + items.length + ' saved' : 'Partly saved', sizeText].filter(Boolean).join(' · ')
     originRow = from ? from + ' (followed channel)' : 'This relay and peers'
   } else {
     summary = [from || 'On the network', sizeText].filter(Boolean).join(' · ')
@@ -8783,7 +8786,7 @@ function provenanceData (t, selected) {
   }
   let availRow = ''
   if (t.saved === items.length) availRow = items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here'
-  else if (t.saved > 0 || t.partial) availRow = t.saved + ' of ' + items.length + ' saved · streams rest on demand'
+  else if (partHere) availRow = t.saved + ' of ' + items.length + ' saved · streams rest on demand'
   else availRow = 'Streams on demand · no background probes'
   let formatRow = ''
   if (ytAll) {

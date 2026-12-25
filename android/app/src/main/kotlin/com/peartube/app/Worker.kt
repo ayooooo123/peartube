@@ -196,6 +196,9 @@ class Worker(context: Context) {
     suspend fun accountState(): AccountState =
         AccountState.from(call("accountState") as? JSONObject)
 
+    /** The account's records by key, each with its `value` and `rev`, as they read back now. */
+    suspend fun accountRecords(): JSONObject = (call("accountState") as JSONObject).getJSONObject("raw")
+
     suspend fun accountMergePlan(localSnapshot: JSONObject): AccountMergePlan =
         AccountMergePlan.from(call("accountMergePlan", JSONObject().put("localSnapshot", localSnapshot)) as? JSONObject)
 

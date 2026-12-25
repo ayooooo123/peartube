@@ -208,7 +208,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var downBpsHistory: [Double] = []
     @Published private(set) var upBpsHistory: [Double] = []
     @Published var identity: [String: Any] = [:]
-    @Published var vault = VaultStatus()
+    @Published var vault = VaultStatus() {
+        didSet {
+            let wasLocked = oldValue.configured && oldValue.locked
+            if vault.configured && vault.locked && !wasLocked { music.onVaultLock() }
+        }
+    }
     var vaultStatus: VaultStatus { vault }
     @Published var vaultBusy = false
     @Published var vaultError: String?

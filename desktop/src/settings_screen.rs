@@ -625,12 +625,13 @@ impl PearTube {
                     }
                     Ok(new) => {
                         this.push_settings_to_account(&prev_sources, &prev_meta, &new, cx);
+                        let new_channel = !new.tracker.is_empty() && new.tracker != this.settings.tracker;
                         this.settings = new.clone();
                         this.status = None;
                         this.entries.clear();
                         this.catalog = crate::catalog::Catalog::default();
                         this.show_list(cx);
-                        this.start(new, cx);
+                        this.start_on(new, new_channel, cx);
                     }
                 }
             });

@@ -193,6 +193,7 @@ class SignatureCraftTest {
             tracker = "home-chan",
             channel = "home-chan",
             writer = "w",
+            writable = true,
             blobs = "b",
             blobBytes = 0L,
             peers = 1L,
@@ -201,9 +202,9 @@ class SignatureCraftTest {
             lan = null,
         )
         val filmSummary = buildVideoProvenance(filmTile, remoteFilm, status, mediaInfo = null, mediaDeferred = true)
-        assertTrue(filmSummary.truthLine.startsWith("At Home · "))
+        assertTrue(filmSummary.truthLine.startsWith("Your library · "))
         assertTrue(filmSummary.mediaDeferred)
-        assertEquals("Not checked yet · Remote swarm file", filmSummary.fitValue)
+        assertEquals("Not checked yet · Not saved on this phone", filmSummary.fitValue)
 
         val extSummary = buildExternalAlbumProvenance("YouTube Music", totalTracks = 10, ownedCount = 3)
         assertEquals("3 saved · 7 YouTube ▾", extSummary.truthLine)

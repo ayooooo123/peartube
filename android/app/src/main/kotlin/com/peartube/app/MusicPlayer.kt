@@ -9,6 +9,8 @@ import com.peartube.shared.IpcByteSource
 import com.peartube.shared.PlainRead
 import com.peartube.shared.SealedFile
 import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.isVirtualIpcUrl
+import com.peartube.shared.requireNetworkUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -210,7 +212,7 @@ data class TrackItem(
                 return null
             }
             val host = runCatching { java.net.URI(raw).host?.lowercase(java.util.Locale.ROOT) }.getOrNull().orEmpty()
-            if (host.isEmpty() || host in setOf("127.0.0.1", "localhost", "::1", "[::1]")) {
+            if (host.isEmpty() || host in setOf("127.0.0.1", "localhost", "::1", "[::1]") || isVirtualIpcUrl(raw)) {
                 return null
             }
             return raw
@@ -1979,7 +1981,7 @@ class MusicPlayerController(
                                 IpcByteSource(ipcBridge, resolved.key),
                             )
                         } else {
-                            NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
+                            NativePlayer.openWithOptions(requireNetworkUrl(playerUrl), soundfont, "auto", "off", false)
                         }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
@@ -2201,7 +2203,7 @@ class MusicPlayerController(
                 var attemptFailure: String? = null
                 val candidateHandle = withContext(Dispatchers.IO + NonCancellable) {
                     try {
-                        NativePlayer.openWithOptions(playerUrl, soundfont, "auto", "off", false)
+                        NativePlayer.openWithOptions(requireNetworkUrl(playerUrl), soundfont, "auto", "off", false)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         attemptFailure = e.message ?: e.toString()

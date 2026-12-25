@@ -1,0 +1,18 @@
+id: kt-no-raw-open-connection
+snapshots:
+  ? |
+    fun fetch(url: URL) {
+        url.openConnection(proxy)
+    }
+  : labels:
+    - source: url.openConnection(proxy)
+      style: primary
+      start: 26
+      end: 51
+  ? |
+    val conn = URL(url).openConnection() as HttpURLConnection
+  : labels:
+    - source: URL(url).openConnection()
+      style: primary
+      start: 11
+      end: 36

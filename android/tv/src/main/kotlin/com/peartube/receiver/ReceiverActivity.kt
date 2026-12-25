@@ -3,6 +3,7 @@ package com.peartube.receiver
 import android.app.Activity
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
+import com.peartube.shared.requireNetworkUrl
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -1020,7 +1021,7 @@ private fun TvAppRoot(
                 } else {
                     val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(play.streamUrl)
                     NativePlayer.openWithOptions(
-                        url = resolvedUrl,
+                        url = requireNetworkUrl(resolvedUrl),
                         soundfont = null,
                         audioMode = "auto",
                         frameRateMode = "exact",

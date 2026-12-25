@@ -4,6 +4,7 @@ import android.app.Activity
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.requireNetworkUrl
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -313,7 +314,7 @@ fun VideoSessionHost(
                     )
                 } else {
                     NativePlayer.openWithOptions(
-                        LocalStreamProxy.resolvePlayerUrl(liveEntry.streamUrl),
+                        requireNetworkUrl(LocalStreamProxy.resolvePlayerUrl(liveEntry.streamUrl)),
                         soundfont,
                         "auto",
                         frameRateMode,

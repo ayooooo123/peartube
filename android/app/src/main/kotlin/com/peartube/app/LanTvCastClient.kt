@@ -4,12 +4,12 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import com.peartube.shared.openNetworkConnection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -238,7 +238,7 @@ object LanTvCastClient {
             }
             val rangeHeader = lines.drop(1).firstOrNull { it.startsWith("Range:", ignoreCase = true) }
                 ?.substringAfter(':')?.trim()
-            val conn = (URL(upstream).openConnection() as HttpURLConnection).apply {
+            val conn = openNetworkConnection(URL(upstream)).apply {
                 requestMethod = if (method == "HEAD") "HEAD" else "GET"
                 connectTimeout = 8_000
                 readTimeout = 20_000

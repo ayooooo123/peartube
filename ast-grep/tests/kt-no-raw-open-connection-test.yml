@@ -1,0 +1,15 @@
+id: kt-no-raw-open-connection
+valid:
+  - |
+    val conn = openNetworkConnection(URL(url))
+  - |
+    fun openNetworkConnection(url: URL): HttpURLConnection {
+        return url.openConnection() as HttpURLConnection
+    }
+invalid:
+  - |
+    val conn = URL(url).openConnection() as HttpURLConnection
+  - |
+    fun fetch(url: URL) {
+        url.openConnection(proxy)
+    }

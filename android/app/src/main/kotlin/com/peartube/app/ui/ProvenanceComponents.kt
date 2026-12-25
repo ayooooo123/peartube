@@ -25,6 +25,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.peartube.app.Entry
 import com.peartube.app.EntryMediaInfo
 import com.peartube.app.LibraryTile
+import com.peartube.app.LoopbackApi
 import com.peartube.app.Status
 import com.peartube.app.downloadingLabel
 import com.peartube.app.isDownloading
@@ -52,6 +60,8 @@ import com.peartube.app.isYt
 import com.peartube.app.plural
 import com.peartube.shared.formatBytes
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 
 internal data class ProvenanceSummary(
     val truthLine: String,
@@ -64,20 +74,88 @@ internal data class ProvenanceSummary(
     val isYoutubeMuted: Boolean = false,
 )
 
+/** What the sheet knows about [LibraryTile]'s first file; shared by the album and the title screen. */
+@Stable
+internal class ProvenanceProbe(private val api: LoopbackApi, private val scope: CoroutineScope, saved: Boolean) {
+    var media by mutableStateOf<EntryMediaInfo?>(null)
+        private set
+    var deferred by mutableStateOf(!saved)
+        private set
+    var checking by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    /** Law 5: only a file saved on this phone is read without a tap; other files wait for [check]. */
+    suspend fun readSaved(entry: Entry) {
+        val saved = isSaved(entry)
+        deferred = !saved
+        error = null
+        if (!saved || media != null) return
+        api.entryInfo(entry.key, read = false).onSuccess { res ->
+            if (res.media != null) media = res.media
+            deferred = res.mediaDeferred && res.media == null
+        }.onFailure {
+            // Deferred keeps Check sources in the sheet, as the retry.
+            deferred = true
+            error = "Couldn't read this file's details."
+        }
+    }
+
+    fun check(entry: Entry) {
+        if (checking) return
+        checking = true
+        error = null
+        scope.launch {
+            val res = api.entryInfo(entry.key, read = true)
+            checking = false
+            res.onSuccess { info ->
+                if (info.media != null) {
+                    media = info.media
+                    deferred = false
+                } else {
+                    // The reply to an explicit read is never deferred; stay deferred so the user can try again.
+                    error = "Peers did not return file header yet. Try again shortly."
+                }
+            }.onFailure { err ->
+                error = err.message ?: "Could not check file sources right now."
+            }
+        }
+    }
+}
+
+@Composable
+internal fun rememberProvenanceProbe(api: LoopbackApi, tileKey: String, entry: Entry?): ProvenanceProbe {
+    val scope = rememberCoroutineScope()
+    val saved = entry != null && isSaved(entry)
+    val probe = remember(tileKey) { ProvenanceProbe(api, scope, saved) }
+    LaunchedEffect(probe, entry?.key, saved) {
+        if (entry != null) probe.readSaved(entry)
+    }
+    return probe
+}
+
+/** The library that lists the user's own files. It says nothing about which device holds a copy. */
+private const val OWN_LIBRARY = "Your library"
+
+private fun isLibraryOrigin(origin: String) = origin == OWN_LIBRARY || origin.endsWith("'s library")
+
+private fun uncheckedFit(anySaved: Boolean) =
+    if (anySaved) "Not checked yet" else "Not checked yet · Not saved on this phone"
+
 internal fun resolveEntryOriginLabel(entry: Entry?, status: Status?): String {
     if (entry == null) return "PearTube swarm"
     if (isSaved(entry)) return "On device"
     val srcKey = entry.source.trim()
     if (srcKey.isNotEmpty() && status != null) {
-        if (srcKey.equals(status.channel, ignoreCase = true) || srcKey.equals(status.tracker, ignoreCase = true)) {
-            return "At Home"
-        }
         val matched = status.sources.firstOrNull { it.key.equals(srcKey, ignoreCase = true) }
-        if (matched != null) {
-            if (matched.primary) return "At Home"
-            val alias = matched.alias.trim()
-            if (alias.isNotEmpty()) return "$alias's library"
-        }
+        val main = matched?.primary == true ||
+            srcKey.equals(status.channel, ignoreCase = true) || srcKey.equals(status.tracker, ignoreCase = true)
+        if (main && (status.writable || matched?.writable == true)) return OWN_LIBRARY
+        val alias = matched?.alias?.trim().orEmpty()
+        if (alias.isNotEmpty()) return "$alias's library"
+        // Not writable: another person's channel saved as the tracker, or the user's own while the vault is locked.
+        if (main) return "Main channel"
     }
     if (isYt(entry)) return "YouTube"
     if (isSc(entry)) return "SoundCloud"
@@ -124,8 +202,7 @@ internal fun buildAlbumProvenance(
         allSaved -> listOfNotNull("On device", sizeText).joinToString(" · ") + " ▾"
         downloading.isNotEmpty() -> downloadingLabel(downloading) + " ▾"
         savedCount > 0 -> "$savedCount of $totalCount on device ▾"
-        origin == "At Home" -> listOfNotNull("At Home", sizeText).joinToString(" · ") + " ▾"
-        origin.endsWith("'s library") -> listOfNotNull(origin, sizeText).joinToString(" · ") + " ▾"
+        isLibraryOrigin(origin) -> listOfNotNull(origin, sizeText).joinToString(" · ") + " ▾"
         else -> listOfNotNull("Stream · $origin", sizeText).joinToString(" · ") + " ▾"
     }
 
@@ -159,7 +236,7 @@ internal fun buildAlbumProvenance(
         }
         album.isYoutubeOnly -> "AAC ~128 kbps · YouTube copy"
         verifiedLossless -> "Lossless · Local file"
-        mediaDeferred -> "Not checked yet · Remote swarm file"
+        mediaDeferred -> uncheckedFit(entries.any { isSaved(it) })
         else -> "Standard audio · ${plural(totalCount, "track", "tracks")}"
     }
 
@@ -196,8 +273,7 @@ internal fun buildVideoProvenance(
         primaryEntry?.locked == true -> "Subscriber pass needed ▾"
         savedHere -> listOfNotNull(tierLabel, "On device", sizeText).joinToString(" · ") + " ▾"
         downloading && primaryEntry != null -> downloadingLabel(listOf(primaryEntry)) + " ▾"
-        origin == "At Home" -> listOfNotNull(tierLabel, "At Home", sizeText).joinToString(" · ") + " ▾"
-        origin.endsWith("'s library") -> listOfNotNull(tierLabel, origin, sizeText).joinToString(" · ") + " ▾"
+        isLibraryOrigin(origin) -> listOfNotNull(tierLabel, origin, sizeText).joinToString(" · ") + " ▾"
         else -> listOfNotNull(tierLabel, "Stream · $origin", sizeText).joinToString(" · ") + " ▾"
     }
 
@@ -218,7 +294,7 @@ internal fun buildVideoProvenance(
 
     val fitRow = when {
         mediaInfo != null -> mediaInfo.videoFitSummary().ifBlank { "Verified video container" }
-        mediaDeferred -> "Not checked yet · Remote swarm file"
+        mediaDeferred -> uncheckedFit(savedHere || tile.items.any { isSaved(it.entry) })
         else -> if (tile.items.size > 1) "${tile.items.size} copies in library" else "Library copy"
     }
 

@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import com.peartube.shared.openNetworkConnection
 import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -121,7 +122,7 @@ internal object FreshSessionNetwork {
         // unrelated discovery hosts (iTunes, Deezer, Odysee) keep the default route.
         val heldForHost = heldSourceAddress()?.takeIf { isSourceBoundHost(url.host) }
         connectionFactoryForTesting?.let { return it(url, heldForHost) }
-        val conn = url.openConnection() as HttpURLConnection
+        val conn = openNetworkConnection(url)
         conn.setRequestProperty("Connection", "close")
         // Through a proxy the TLS layer rides a tunnel, so a fresh direct socket would bypass it.
         if (heldForHost != null && !usesProxy(url)) {

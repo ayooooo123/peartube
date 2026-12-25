@@ -37,6 +37,7 @@ import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
 import com.peartube.shared.isPlayableEntryTarget
+import com.peartube.shared.openNetworkConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -7328,7 +7329,7 @@ class AppModel(private val app: Application) {
                     notice.value = "Saved $fileName to Downloads"
                     return@launch
                 }
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                conn = openNetworkConnection(URL(url)).apply {
                     connectTimeout = 15_000
                     readTimeout = 45_000
                     requestMethod = "GET"

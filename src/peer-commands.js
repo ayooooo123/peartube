@@ -2,6 +2,7 @@
 // worklet HRPC (`worklet/hrpc-server.js`) and HTTP (`src/http.js`).
 import b4a from 'b4a'
 import { HEX64 } from './protocol.js'
+import { entryInfoOf } from './entry-info.js'
 import {
   cacheLocalMetaPayload,
   deleteMetaSource,
@@ -234,6 +235,15 @@ function buildHandlers(getState, { ensureHttpBridge = null, notify = null } = {}
         skip: Number(skip) || 0,
         limit: Number(limit) || 24
       }),
+
+    // Same reply as GET /v1/entries/info; the app that runs this node is always its owner.
+    'entries.info': async ({ key = '', read } = {}) => {
+      const st = S()
+      return entryInfoOf(st).info(requireFeature(st.node, 'Node'), key, {
+        owner: true,
+        read: read === true || String(read) === '1'
+      })
+    },
 
     // P2P Metadata
     'meta.sources.list': async () => {

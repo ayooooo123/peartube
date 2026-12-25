@@ -699,7 +699,7 @@ impl PearTube {
                     .text_color(rgb(DIM))
                     .child("Enter your 12- or 24-word PearTube recovery phrase."),
             )
-            .child(div().text_sm().text_color(rgb(DIM)).child(crate::recovery_words::RESTORE_NEEDS))
+            .child(div().text_sm().text_color(rgb(DIM)).child(peartube::recovery_words::RESTORE_NEEDS))
             .when_some(self.pair_error.clone(), |t, err| {
                 t.child(div().text_xs().text_color(rgb(DANGER)).child(err))
             })
@@ -1117,7 +1117,7 @@ impl PearTube {
                     }),
             )
             .when(self.settings_link_fallback, |t| {
-                t.child(div().text_xs().text_color(rgb(DIM)).child(crate::recovery_words::RESTORE_NEEDS))
+                t.child(div().text_xs().text_color(rgb(DIM)).child(peartube::recovery_words::RESTORE_NEEDS))
             })
             .child(if self.settings_link_fallback {
                 Input::new(&self.recovery_phrase_input).cleanable(true)

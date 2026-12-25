@@ -10,7 +10,7 @@ use crate::keychain::{OwnerCheck, zeroize_string};
 
 const NEEDED: &str = "This device still holds the 12 recovery words for your account. Write them on paper. Also link a second device: the words alone do not bring back your history.";
 /// Shown on both forms that take the words, before the person starts.
-pub(crate) const RESTORE_NEEDS: &str = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online.";
+pub const RESTORE_NEEDS: &str = "To get your history back, keep another of your devices online. To post again, a device or relay that has your channel must be online.";
 const CONFIRMED: &str = "You confirmed your copy of the 12 recovery words, so PearTube does not show them any more.";
 const GONE: &str = "PearTube cannot show your 12 recovery words on this device, and it cannot make them again. If you wrote words down, keep them, but do not rely on them alone. Link a second device now: the words alone do not bring back your history.";
 const NOT_CHECKED: &str = "PearTube cannot check now if this device has your 12 recovery words.";

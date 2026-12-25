@@ -1,7 +1,7 @@
 // A person with two linked devices removes a video. The bytes may stay on the disk, because the other device can still
 // list the same file, but no peer may read them any more: not a follower that was connected, not a new reader with the
 // old link, not after a restart. A file that some entry still lists stays shared.
-import test from 'node:test'
+import test, { describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -122,49 +122,70 @@ const listed = (node, count) =>
     `the channel lists ${count} films`
   )
 
-for (const devices of [1, 2, 3]) {
-  test(
-    `with ${devices} device(s), a removed video is shared with nobody, also after a restart`,
-    {
-      timeout: 240_000
-    },
-    async (t) => {
-      const s = await setup(t, devices)
-      const viewer = await s.follower()
-      assert.ok(
-        await s.read(viewer, 0, { timeout: 20_000 }),
-        'control: the follower reads the film'
-      )
-      assert.ok(await s.fresh(1, { timeout: 20_000 }), 'control: a new reader with the link')
-      assert.ok(await s.fresh(2, { link: false, timeout: 20_000 }), 'control: with the key only')
-      assert.ok(await s.fresh(3, { direct: s.a, timeout: 20_000 }), 'control: a direct reader')
-
-      await s.a.remove(s.entryKey)
-      assert.equal(await s.read(viewer, 5), false, 'the connected follower gets no further block')
-      assert.equal(await s.fresh(6), false, 'a new reader with the old link gets nothing')
-      assert.equal(await s.fresh(7, { link: false }), false, 'nor one with the key only')
-      assert.equal(await s.fresh(8, { direct: s.a }), false, 'nor a direct reader')
-      if (devices > 1) {
-        assert.equal(
-          await s.held(s.a),
-          s.blocks,
-          'nothing is deleted while another device is linked'
-        )
-      }
-
-      await s.stop(s.a)
-      const again = await s.openA()
-      await listed(again, 0)
-      assert.equal(await s.read(viewer, 9), false, 'after a restart: the follower')
-      assert.equal(await s.fresh(9), false, 'after a restart: the old link')
-      assert.equal(await s.fresh(10, { direct: again }), false, 'after a restart: a direct reader')
-      if (devices > 1) {
-        await again.clearCache()
-        assert.equal(await s.held(again), s.blocks, 'neither a restart nor Clear Cache deletes it')
-      }
-    }
+// Each refused read waits its whole time, so the reads that must all fail run side by side.
+async function refused(reads) {
+  const labels = Object.keys(reads)
+  const got = await Promise.all(Object.values(reads))
+  assert.deepEqual(
+    labels.filter((_, i) => got[i] !== false),
+    [],
+    'these readers still got a block'
   )
 }
+
+describe('removed video, by number of linked devices', { concurrency: 3 }, () => {
+  for (const devices of [1, 2, 3]) {
+    test(
+      `with ${devices} device(s), a removed video is shared with nobody, also after a restart`,
+      {
+        timeout: 240_000
+      },
+      async (t) => {
+        const s = await setup(t, devices)
+        const viewer = await s.follower()
+        assert.ok(
+          await s.read(viewer, 0, { timeout: 20_000 }),
+          'control: the follower reads the film'
+        )
+        assert.ok(await s.fresh(1, { timeout: 20_000 }), 'control: a new reader with the link')
+        assert.ok(await s.fresh(2, { link: false, timeout: 20_000 }), 'control: with the key only')
+        assert.ok(await s.fresh(3, { direct: s.a, timeout: 20_000 }), 'control: a direct reader')
+
+        await s.a.remove(s.entryKey)
+        await refused({
+          'the connected follower': s.read(viewer, 5),
+          'a new reader with the old link': s.fresh(6),
+          'a new reader with the key only': s.fresh(7, { link: false }),
+          'a direct reader': s.fresh(8, { direct: s.a })
+        })
+        if (devices > 1) {
+          assert.equal(
+            await s.held(s.a),
+            s.blocks,
+            'nothing is deleted while another device is linked'
+          )
+        }
+
+        await s.stop(s.a)
+        const again = await s.openA()
+        await listed(again, 0)
+        await refused({
+          'after a restart: the follower': s.read(viewer, 9),
+          'after a restart: the old link': s.fresh(10),
+          'after a restart: a direct reader': s.fresh(11, { direct: again })
+        })
+        if (devices > 1) {
+          await again.clearCache()
+          assert.equal(
+            await s.held(again),
+            s.blocks,
+            'neither a restart nor Clear Cache deletes it'
+          )
+        }
+      }
+    )
+  }
+})
 
 test('a reader in the middle of a download is cut off', { timeout: 120_000 }, async (t) => {
   const s = await setup(t, 2, { blocks: 60 })
@@ -197,8 +218,10 @@ test(
     await s.linked[0].node.remove(s.entryKey)
     await listed(s.a, 0)
     await listed(viewer, 0)
-    assert.equal(await s.read(viewer, 5), false, 'the connected follower gets no further block')
-    assert.equal(await s.fresh(6), false, 'a new reader with the old link gets nothing')
+    await refused({
+      'the connected follower': s.read(viewer, 5),
+      'a new reader with the old link': s.fresh(6)
+    })
     assert.equal(await s.held(s.a), s.blocks, 'nothing is deleted')
   }
 )
@@ -217,8 +240,7 @@ test(
     await offline.remove(s.entryKey)
     await s.stop(offline)
     const back = await s.openA()
-    assert.equal(await s.fresh(1), false, 'the old link')
-    assert.equal(await s.fresh(2, { direct: back }), false, 'a direct reader')
+    await refused({ 'the old link': s.fresh(1), 'a direct reader': s.fresh(2, { direct: back }) })
     assert.equal(await s.held(back), s.blocks, 'nothing is deleted')
   }
 )
@@ -235,8 +257,7 @@ test(
     await s.linked[0].node.remove(s.entryKey)
     const back = await s.openA()
     await listed(back, 0)
-    assert.equal(await s.fresh(1), false, 'the old link')
-    assert.equal(await s.fresh(2, { direct: back }), false, 'a direct reader')
+    await refused({ 'the old link': s.fresh(1), 'a direct reader': s.fresh(2, { direct: back }) })
     assert.equal(await s.held(back), s.blocks, 'nothing is deleted')
   }
 )

@@ -94,7 +94,7 @@ export function createYoutubePlugin({
   onchange = null
 }) {
   const available = typeof ubitInfo === 'function' && typeof downloadPage === 'function'
-  const saveJobs = createSaveJobs({ onchange })
+  const saveJobs = createSaveJobs({ onchange, file: join(storage, 'youtube-jobs.json') })
   const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const workRoot = join(storage, 'youtube-work')
   // Whatever a killed relay left half-downloaded.
@@ -157,7 +157,7 @@ export function createYoutubePlugin({
 
   // Artist and album come from the caller: a video title is not album metadata, and guessing it here would file
   // albums under whatever an uploader typed.
-  async function mirror(payload = {}, ctx) {
+  async function mirror(payload = {}, ctx, jobId = randomUUID()) {
     if (!available) throw unavailable()
     const artist = safeSegment(payload.artist, '').slice(0, 120)
     const album = safeSegment(payload.album, '').slice(0, 120)
@@ -198,7 +198,9 @@ export function createYoutubePlugin({
         `${String(t.track).padStart(2, '0')} - ${t.title}`,
         String(t.track).padStart(2, '0')
       ) + ext
-    const jobId = randomUUID()
+    const finalDir = join(stagingRoot, folderName)
+    if (saveJobs.allPlaced(jobId, finalDir, tracks, fileOf))
+      return { queued: false, job: getJob(jobId) }
     const job = {
       jobId,
       id: release,
@@ -227,7 +229,7 @@ export function createYoutubePlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
+    saveJobs.add(job, payload)
 
     const run = async () => {
       let workDir = null
@@ -304,7 +306,6 @@ export function createYoutubePlugin({
               )
         }
         if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
-        const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         // Runs only once no other import holds the folder (`placeAndScan`), in one step with this album's own
         // import: until then nothing is in the import folder, so a save that is cancelled or gives up while it waits
@@ -318,6 +319,7 @@ export function createYoutubePlugin({
             sidecar: null
           }))
           placeFiles({ finalDir, folderName, pin, files, placed })
+          saveJobs.drop(jobId)
           job.phase = 'importing'
           onchange?.()
         }
@@ -355,7 +357,7 @@ export function createYoutubePlugin({
       }
     }
 
-    const result = chain.then(run)
+    const result = chain.then(() => saveJobs.run(job, run))
     chain = result.catch(() => {})
     if (payload.wait === true) return result
     result.catch(() => {})
@@ -436,6 +438,8 @@ export function createYoutubePlugin({
     listJobs,
     getJob,
     cancelJob,
+    retryJob: (jobId, ctx) => saveJobs.retry(jobId, mirror, ctx),
+    resumeSaves: (ctx) => saveJobs.resume(mirror, ctx),
     thumbnail,
     stop,
     info

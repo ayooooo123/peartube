@@ -54,7 +54,7 @@ export function createRumblePlugin({
   const canSearch = typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange })
+  const saveJobs = createSaveJobs({ onchange, file: join(storage, `${NAME}-jobs.json`) })
   const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
@@ -154,7 +154,7 @@ export function createRumblePlugin({
     return ''
   }
 
-  async function mirror(payload = {}, ctx) {
+  async function mirror(payload = {}, ctx, jobId = randomUUID()) {
     if (!canSave) throw unavailable()
     const audio = Boolean(payload.audio)
     const yearMatch = /^(1[89]\d{2}|20\d{2})$/.exec(String(payload.year ?? '').trim())
@@ -243,7 +243,9 @@ export function createRumblePlugin({
           ) + ext
         : safeSegment(item.title, 'Video') + ext
     const defaultExt = audio ? '.m4a' : '.mp4'
-    const jobId = randomUUID()
+    const finalDir = join(stagingRoot, folderName)
+    if (saveJobs.allPlaced(jobId, finalDir, items, fileOf))
+      return { queued: false, job: getJob(jobId) }
     const job = {
       jobId,
       id: entryId,
@@ -270,7 +272,7 @@ export function createRumblePlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
+    saveJobs.add(job, payload)
 
     const run = async () => {
       let workDir = null
@@ -327,7 +329,6 @@ export function createRumblePlugin({
           )
         }
         if (job.skipped.length) job.note = skippedNote(job, items.length, 'items')
-        const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         const place = () => {
           // Audio is an album, pinned to its release. A video is one file, with its id in a `<file>.json` sidecar.
@@ -343,6 +344,7 @@ export function createRumblePlugin({
             sidecar: audio ? null : sidecarOf(g.item)
           }))
           placeFiles({ finalDir, folderName, pin, files, placed })
+          saveJobs.drop(jobId)
           job.phase = 'importing'
           onchange?.()
         }
@@ -380,7 +382,7 @@ export function createRumblePlugin({
       }
     }
 
-    const result = chain.then(run)
+    const result = chain.then(() => saveJobs.run(job, run))
     chain = result.catch(() => {})
     if (payload.wait === true) return result
     result.catch(() => {})
@@ -451,6 +453,8 @@ export function createRumblePlugin({
     listJobs,
     getJob,
     cancelJob,
+    retryJob: (jobId, ctx) => saveJobs.retry(jobId, mirror, ctx),
+    resumeSaves: (ctx) => saveJobs.resume(mirror, ctx),
     thumbnail,
     status: info,
     info,

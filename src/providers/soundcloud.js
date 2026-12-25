@@ -67,7 +67,7 @@ export function createSoundcloudPlugin({
   const canSearch = typeof searchTracks === 'function' || typeof fetchBytes === 'function'
   const canSave = typeof downloadPage === 'function'
   const available = canSearch && canSave
-  const saveJobs = createSaveJobs({ onchange })
+  const saveJobs = createSaveJobs({ onchange, file: join(storage, `${NAME}-jobs.json`) })
   const { publicJob, listJobs, getJob, cancelJob } = saveJobs
   const thumbUrls = new Map()
   const thumbs = new Map()
@@ -177,7 +177,7 @@ export function createSoundcloudPlugin({
     }
   }
 
-  async function mirror(payload = {}, ctx) {
+  async function mirror(payload = {}, ctx, jobId = randomUUID()) {
     if (!canSave) throw unavailable()
     const isSingle = !Array.isArray(payload.tracks) && typeof payload.url === 'string'
     let artist
@@ -233,7 +233,9 @@ export function createSoundcloudPlugin({
         `${String(t.track).padStart(2, '0')} - ${t.title}`,
         String(t.track).padStart(2, '0')
       ) + ext
-    const jobId = randomUUID()
+    const finalDir = join(stagingRoot, folderName)
+    if (saveJobs.allPlaced(jobId, finalDir, tracks, fileOf))
+      return { queued: false, job: getJob(jobId) }
     const job = {
       jobId,
       id: release,
@@ -259,7 +261,7 @@ export function createSoundcloudPlugin({
       progressAt: Date.now(),
       controller: { aborted: false, onabort: null }
     }
-    saveJobs.add(job)
+    saveJobs.add(job, payload)
 
     const run = async () => {
       let workDir = null
@@ -316,7 +318,6 @@ export function createSoundcloudPlugin({
           )
         }
         if (job.skipped.length) job.note = skippedNote(job, tracks.length, 'tracks')
-        const finalDir = join(stagingRoot, folderName)
         const placed = new Set()
         const place = () => {
           const pin = { release, title: albumTitle, artist }
@@ -326,6 +327,7 @@ export function createSoundcloudPlugin({
             sidecar: null
           }))
           placeFiles({ finalDir, folderName, pin, files, placed })
+          saveJobs.drop(jobId)
           job.phase = 'importing'
           onchange?.()
         }
@@ -362,7 +364,7 @@ export function createSoundcloudPlugin({
       }
     }
 
-    const result = chain.then(run)
+    const result = chain.then(() => saveJobs.run(job, run))
     chain = result.catch(() => {})
     if (payload.wait === true) return result
     result.catch(() => {})
@@ -430,6 +432,8 @@ export function createSoundcloudPlugin({
     listJobs,
     getJob,
     cancelJob,
+    retryJob: (jobId, ctx) => saveJobs.retry(jobId, mirror, ctx),
+    resumeSaves: (ctx) => saveJobs.resume(mirror, ctx),
     thumbnail,
     status: info,
     info,

@@ -31,7 +31,7 @@ use crate::external_api::{
     ExternalSearchCounts, ExternalSearchRequest, ExternalSearchResult, PlayTargetMeta,
     normalize_imdb_code, parse_unified_search_query,
 };
-use crate::list::{detail_column, floating_back_pill, format_bytes};
+use crate::list::{detail_column, floating_back_pill, format_bytes, public_save_line};
 use crate::sleeves::video_art_with_poster;
 use crate::theme::{
     ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK,
@@ -5086,6 +5086,7 @@ impl PearTube {
                         row.child(div().text_xs().text_color(rgb(DIM)).child(line))
                     }),
             )
+            .child(public_save_line())
             .children(res.candidates.iter().take(40).enumerate().map(|(i, cand)| {
                 let row_state = CandidateRowState {
                     idx: i,

@@ -105,8 +105,11 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1298,25 +1301,19 @@ private fun AutoAcquireToastBar(model: AppModel) {
                         .clip(CircleShape)
                         .background(Accent),
                 )
+                // One text, status first: on a narrow screen or at a large font only the title is cut.
                 Text(
-                    text = "Saving as ${if (plan.audioOnly) "Audio" else "Video"}",
-                    color = Accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                Text(
-                    text = "·",
-                    color = Dim,
-                    fontSize = 12.sp,
-                )
-                Text(
-                    text = displayTitle,
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = Accent, fontWeight = FontWeight.SemiBold)) {
+                            append("Saving as ${if (plan.audioOnly) "Audio" else "Video"} · public")
+                        }
+                        withStyle(SpanStyle(color = Dim)) { append(" · ") }
+                        append(displayTitle)
+                    },
                     color = Ink,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )

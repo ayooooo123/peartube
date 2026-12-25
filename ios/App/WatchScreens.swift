@@ -1808,6 +1808,7 @@ struct CreatorChannelScreen: View {
                     }
                     .padding(.horizontal, 16)
                 } else if let items = page?.items {
+                    if !items.isEmpty { PublicSaveLine().padding(.horizontal, 16) }
                     LazyVStack(spacing: 0) {
                         ForEach(items) { item in
                             channelVideoRow(item)

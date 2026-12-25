@@ -293,6 +293,18 @@ struct PTSectionHeader: View {
     }
 }
 
+/// Shown once on each screen that starts a save, because every save lands in the public channel.
+struct PublicSaveLine: View {
+    static let text = "Saves are public. People who follow your channel can see them, and others may find them in search."
+
+    var body: some View {
+        Text(Self.text)
+            .font(.caption)
+            .foregroundStyle(PTColor.dim)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct PTDivider: View {
     var inset: CGFloat = 0
 

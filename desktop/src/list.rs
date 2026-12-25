@@ -107,6 +107,14 @@ pub fn p2p_summary(status: Option<&Status>) -> Option<String> {
     ))
 }
 
+const PUBLIC_SAVE_TEXT: &str =
+    "Saves are public. People who follow your channel can see them, and others may find them in search.";
+
+/// Shown once on each screen that starts a save, because every save lands in the public channel.
+pub fn public_save_line() -> Div {
+    div().text_xs().text_color(rgb(DIM)).child(PUBLIC_SAVE_TEXT)
+}
+
 pub fn column() -> Div {
     v_flex().w_full().max_w(px(1560.)).mx_auto().pl(px(76.)).pr(px(40.))
 }
@@ -2634,6 +2642,7 @@ impl PearTube {
                                                             col.child(div().text_xs().text_color(rgb(DIM)).child(a))
                                                         }),
                                                 )
+                                                .child(public_save_line())
                                                 .child(
                                                     h_flex()
                                                         .justify_between()

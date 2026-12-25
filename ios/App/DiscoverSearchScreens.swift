@@ -535,6 +535,7 @@ struct DiscoverScreen: View {
                     .foregroundStyle(PTColor.dim)
                     .padding(.vertical, 4)
             } else {
+                PublicSaveLine()
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(displayedItems) { item in
                         discoverItemCard(item)
@@ -1172,9 +1173,32 @@ struct SearchScreen: View {
         return best?.match
     }
 
+    /// True when the current tab shows at least one result with a save button.
+    private var showsPublicSaves: Bool {
+        switch scope {
+        case .all: return hasSourceResults([.youtube, .soundcloud, .rumble, .soulseek]) || hasStreamCandidates
+        case .videos: return hasSourceResults([.youtube, .rumble])
+        case .music: return hasSourceResults([.soundcloud, .soulseek])
+        case .streams: return hasStreamCandidates
+        case .moviesAndTV, .library: return false
+        }
+    }
+
+    private func hasSourceResults(_ kinds: [MediaSourceKind]) -> Bool {
+        guard model.sourceSearchQuery == trimmedQuery, let resp = model.sourceSearchResponse else { return false }
+        // Soulseek albums stay on screen when the source is switched off; the other sources do not.
+        return kinds.contains { ($0 == .soulseek || model.enabledSources.contains($0)) && !resp.results(for: $0).isEmpty }
+    }
+
+    private var hasStreamCandidates: Bool {
+        guard model.unifiedSearchQuery == trimmedQuery, (model.unifiedSearchError ?? "").isEmpty else { return false }
+        return model.unifiedSearchResult?.candidates.isEmpty == false
+    }
+
     private func searchResultsBody(local: LibrarySearchResults) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
+                if showsPublicSaves { PublicSaveLine() }
                 switch scope {
                 case .all:
                     allResultsContent(local: local)
@@ -2704,6 +2728,7 @@ struct ShelfScreen: View {
                         .foregroundStyle(PTColor.dim)
                         .padding(.vertical, 16)
                 } else {
+                    PublicSaveLine()
                     ForEach(filteredFolders) { folder in
                         shelfFolderCard(folder)
                     }
@@ -2977,6 +3002,7 @@ struct AddToLibrarySheet: View {
                             Toggle("Audio only", isOn: $audioOnly)
                                 .accessibilityIdentifier("add.preview.audioOnly")
 
+                            PublicSaveLine()
                             Button {
                                 guard let target = extractedInput else { return }
                                 saving = true

@@ -26,7 +26,7 @@ use crate::api::{
 use crate::app::{ChannelSort, DetailView, DiscoverItemStatus, ExternalPlayLaunch, PearTube};
 use crate::catalog::monogram;
 use crate::external_api::ExternalPlayContext;
-use crate::list::column;
+use crate::list::{column, public_save_line};
 use crate::playback_continuity::filter_unseen_related;
 use crate::sleeves::video_art;
 use crate::theme::{
@@ -836,7 +836,14 @@ impl PearTube {
                     .when(!video.qualities.is_empty(), |c| {
                         c.child(self.render_ext_video_qualities(&video, cx))
                     })
-                    .child(self.render_ext_video_action_bar(&video, cx))
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(self.render_ext_video_action_bar(&video, cx))
+                            .when(self.ext_video_library_status(&video) == DiscoverItemStatus::Available, |c| {
+                                c.child(public_save_line())
+                            }),
+                    )
                     .child(self.render_ext_video_creator_strip(&video.creator, cx))
                     .when(!video.description.trim().is_empty(), |c| {
                         c.child(self.render_ext_video_description(&video.description, cx))
@@ -1857,7 +1864,7 @@ impl PearTube {
                 )
             })
             .when(!visible.is_empty(), |col| {
-                col.child(
+                col.child(public_save_line()).child(
                     h_flex()
                         .gap_4()
                         .flex_wrap()

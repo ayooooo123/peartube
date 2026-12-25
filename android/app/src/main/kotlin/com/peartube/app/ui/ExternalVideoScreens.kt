@@ -506,6 +506,9 @@ fun ExternalVideoWatchScreen(
                                     }
                                 }
                             }
+                            if (saveStatus.video == ExternalSaveState.Unsaved || saveStatus.audio == ExternalSaveState.Unsaved) {
+                                PublicSaveLine()
+                            }
                         }
                     }
 
@@ -1092,6 +1095,7 @@ fun CreatorChannelScreen(
                             )
                         }
                     } else {
+                        item(key = "channel-public") { PublicSaveLine(Modifier.padding(horizontal = 16.dp)) }
                         items(filteredItems, key = { "ch-item-${it.id}-${it.url}" }) { item ->
                             val inLib = item.inLibrary ||
                                 (item.acquireId.isNotBlank() && item.acquireId.lowercase(Locale.ROOT) in libraryIds)

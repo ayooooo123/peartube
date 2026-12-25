@@ -570,6 +570,8 @@ fun SoulseekBrowserScreen(
                         }
                     }
 
+                    item(key = "slsk-public") { PublicSaveLine() }
+
                     itemsIndexed(
                         filteredResults,
                         key = { idx, item -> "slsk-browser-${item.peer}-${item.folder}-$idx" },

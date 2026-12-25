@@ -1079,6 +1079,7 @@ struct ExternalSourcesSheet: View {
                         .foregroundStyle(PTColor.dim)
                         .padding(.vertical, 8)
                 } else {
+                    PublicSaveLine()
                     ForEach(visible) { candidate in
                         ExternalCandidateCardView(
                             candidate: candidate,

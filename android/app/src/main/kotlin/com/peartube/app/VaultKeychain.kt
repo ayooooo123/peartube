@@ -21,6 +21,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.KeyStore
+import java.security.SecureRandom
 import java.util.Arrays
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -60,20 +61,58 @@ internal class ActivityVaultPromptHost(
 /**
  * Hardware-backed AndroidKeyStore AES-256-GCM bridge for PearTube's 32-byte Vault Master Key (VMK).
  *
- * The AES-256-GCM wrapping key (`peartube.vault.vmk.v1`) never leaves Android Keystore and requires
- * per-use Biometric / Device Credential confirmation via `BiometricPrompt.CryptoObject`.
- * The encrypted `[12-byte IV || AES-GCM ciphertext]` blob is written atomically (`0600`) to
- * `noBackupFilesDir/vault-key.bin`.
+ * The AES-256-GCM wrapping key never leaves Android Keystore and requires per-use Biometric / Device
+ * Credential confirmation via `BiometricPrompt.CryptoObject`. The encrypted
+ * `[12-byte IV || AES-GCM ciphertext]` blob is written atomically (`0600`) to `noBackupFilesDir`.
+ *
+ * Every enrollment makes a key with its own id, so it never touches a stored one:
+ * - id `v1`: Keystore entry `peartube.vault.vmk.v1`, file `vault-key.bin` (all phones before ids existed).
+ * - any other id: Keystore entry `peartube.vault.vmk.<id>`, file `vault-key-<id>.bin`.
+ *
+ * `vault-key-active` names the key to try first; without that file it is `v1`. Any other stored key stays a
+ * candidate for unlock until [keepOnly], which runs only after a key has opened the vault. So an app that dies
+ * at any point leaves the key of the vault on the phone.
  */
 class VaultKeychain(private val context: Context) {
-    private val keyFile: File
-        get() = File(context.noBackupFilesDir, VAULT_KEY_FILE)
+    private val activeFile: File
+        get() = File(context.noBackupFilesDir, ACTIVE_KEY_FILE)
 
-    fun hasStoredKey(): Boolean {
-        val file = keyFile
-        if (!file.isFile || file.length() < MIN_BLOB_BYTES) return false
-        return runCatching { loadKeyStore().containsAlias(KEY_ALIAS) }.getOrDefault(false)
-    }
+    private fun keyFile(id: String) =
+        File(context.noBackupFilesDir, if (id == FIRST_KEY_ID) VAULT_KEY_FILE else "vault-key-$id.bin")
+
+    private fun keyAlias(id: String) = ALIAS_PREFIX + id
+
+    private fun activeKeyId(): String =
+        activeFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } ?: FIRST_KEY_ID
+
+    /** The keys that can open the vault of this phone, the active one first. */
+    internal fun storedKeyIds(): List<String> = runCatching {
+        val others = context.noBackupFilesDir.listFiles().orEmpty()
+            .sortedByDescending { it.lastModified() }
+            .mapNotNull { KEY_FILE_NAME.matchEntire(it.name)?.groupValues?.get(1) }
+        val keyStore = loadKeyStore()
+        val stored = (listOf(activeKeyId(), FIRST_KEY_ID) + others).distinct().filter { id ->
+            keyFile(id).let { it.isFile && it.length() >= MIN_BLOB_BYTES } && keyStore.containsAlias(keyAlias(id))
+        }
+        // Android can invalidate one key; it must not hide the others. A single key keeps its own error message.
+        if (stored.size > 1) stored.filter(::isValid).ifEmpty { stored } else stored
+    }.getOrDefault(emptyList())
+
+    private fun isValid(id: String): Boolean = runCatching {
+        val iv = keyFile(id).readBytes().copyOf(GCM_IV_BYTES)
+        val key = loadKeyStore().getKey(keyAlias(id), null) as SecretKey
+        Cipher.getInstance(TRANSFORMATION).init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+    }.isSuccess
+
+    fun hasStoredKey(): Boolean = storedKeyIds().isNotEmpty()
+
+    /**
+     * True if this phone has, or had, the key of a vault: any part of it counts, and so does a key store that
+     * does not answer. A key whose vault was never saved does not count.
+     */
+    internal fun mayHoldVaultKey(): Boolean =
+        activeFile.exists() || keyFile(FIRST_KEY_ID).exists() ||
+            runCatching { loadKeyStore().containsAlias(KEY_ALIAS) }.getOrDefault(true)
 
     fun canAuthenticate(): Boolean {
         val manager = BiometricManager.from(context)
@@ -83,11 +122,12 @@ class VaultKeychain(private val context: Context) {
     /**
      * Generates a fresh hardware-gated AES-256-GCM key, prompts the user to authenticate,
      * encrypts the 32-byte [vmkBytes], and writes `[12-byte IV || ciphertext]` atomically (0600).
+     * [onSuccess] gets the id of the new key. Stored keys stay as they are, also when this fails.
      */
     fun enrollAndWrap(
         activity: FragmentActivity,
         vmkBytes: ByteArray,
-        onSuccess: () -> Unit,
+        onSuccess: (String) -> Unit,
         onError: (String) -> Unit,
     ) {
         if (vmkBytes.size != VMK_BYTES) {
@@ -99,13 +139,15 @@ class VaultKeychain(private val context: Context) {
             return
         }
         val plainVmk = vmkBytes.copyOf()
+        val id = bytesToHex(ByteArray(KEY_ID_BYTES).also { SecureRandom().nextBytes(it) })
         val cipher = try {
-            val secretKey = generateWrappingKey()
+            val secretKey = generateWrappingKey(keyAlias(id))
             Cipher.getInstance(TRANSFORMATION).apply {
                 init(Cipher.ENCRYPT_MODE, secretKey)
             }
         } catch (e: Exception) {
             zeroize(plainVmk)
+            deleteKey(id)
             onError(e.message ?: "Could not initialize hardware keystore cipher.")
             return
         }
@@ -127,32 +169,36 @@ class VaultKeychain(private val context: Context) {
                 val blob = ByteArray(iv.size + ciphertext.size)
                 System.arraycopy(iv, 0, blob, 0, iv.size)
                 System.arraycopy(ciphertext, 0, blob, iv.size, ciphertext.size)
-                writeAtomic0600(keyFile, blob)
+                writeAtomic0600(keyFile(id), blob)
+                if (!keyFile(id).readBytes().contentEquals(blob)) {
+                    throw IOException("The new vault key could not be read back.")
+                }
             },
             onSuccess = {
                 zeroize(plainVmk)
-                onSuccess()
+                onSuccess(id)
             },
             onFailure = { failure ->
                 zeroize(plainVmk)
+                deleteKey(id)
                 onError(failure.message)
             },
         )
     }
 
     /**
-     * Prompts the user with `BiometricPrompt.CryptoObject` to unwrap the 32-byte VMK stored in
-     * `noBackupFilesDir/vault-key.bin`. Callers MUST call [zeroize] on the returned byte array
-     * immediately after use.
+     * Prompts the user with `BiometricPrompt.CryptoObject` to unwrap the 32-byte VMK of the stored key [id].
+     * Callers MUST call [zeroize] on the returned byte array immediately after use.
      */
     internal fun authenticateAndUnwrap(
         activity: FragmentActivity,
+        id: String,
         onSuccess: (ByteArray) -> Unit,
         onFailure: (VaultPromptFailure) -> Unit,
     ) {
         val onError = { msg: String -> onFailure(VaultPromptFailure(msg, retryOnResume = false)) }
         val blob = try {
-            val file = keyFile
+            val file = keyFile(id)
             if (!file.isFile) {
                 onError("No hardware-protected vault key found on this device.")
                 return
@@ -171,7 +217,7 @@ class VaultKeychain(private val context: Context) {
         val ciphertext = blob.copyOfRange(GCM_IV_BYTES, blob.size)
 
         val cipher = try {
-            val secretKey = getExistingWrappingKey()
+            val secretKey = loadKeyStore().getKey(keyAlias(id), null) as? SecretKey
             if (secretKey == null) {
                 onError("Android Keystore key is missing for this vault.")
                 return
@@ -275,12 +321,28 @@ class VaultKeychain(private val context: Context) {
         attempt.start()
     }
 
-    fun clearStoredKey() {
-        runCatching { keyFile.delete() }
+    /** The engine has saved the vault under key [id]: try it first from now on. Every other key stays. */
+    internal fun activate(id: String) = writeAtomic0600(activeFile, id.toByteArray())
+
+    /** Key [id] has just opened the vault, so no other stored key can: remove the others. */
+    internal fun keepOnly(id: String) {
+        if (activeKeyId() != id) activate(id)
+        val files = context.noBackupFilesDir.list().orEmpty().mapNotNull { KEY_FILE_NAME.matchEntire(it)?.groupValues?.get(1) }
+        val aliases = loadKeyStore().aliases().toList().filter { it.startsWith(ALIAS_PREFIX) }.map { it.removePrefix(ALIAS_PREFIX) }
+        (files + aliases + FIRST_KEY_ID).distinct().filter { it != id }.forEach(::deleteKey)
+    }
+
+    /** Removes a new key that no vault uses. */
+    internal fun discard(id: String) {
+        if (activeKeyId() != id) deleteKey(id)
+    }
+
+    private fun deleteKey(id: String) {
+        runCatching { keyFile(id).delete() }
         runCatching {
             val ks = loadKeyStore()
-            if (ks.containsAlias(KEY_ALIAS)) {
-                ks.deleteEntry(KEY_ALIAS)
+            if (ks.containsAlias(keyAlias(id))) {
+                ks.deleteEntry(keyAlias(id))
             }
         }
     }
@@ -305,20 +367,10 @@ class VaultKeychain(private val context: Context) {
 
     private fun loadKeyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-    private fun getExistingWrappingKey(): SecretKey? {
-        val ks = loadKeyStore()
-        if (!ks.containsAlias(KEY_ALIAS)) return null
-        return ks.getKey(KEY_ALIAS, null) as? SecretKey
-    }
-
-    private fun generateWrappingKey(): SecretKey {
-        val ks = loadKeyStore()
-        if (ks.containsAlias(KEY_ALIAS)) {
-            runCatching { ks.deleteEntry(KEY_ALIAS) }
-        }
+    private fun generateWrappingKey(alias: String): SecretKey {
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val specBuilder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -357,6 +409,15 @@ class VaultKeychain(private val context: Context) {
                 throw IOException("Cannot atomically write ${target.name}")
             }
             chmod0600(target)
+            // The new name must be on disk before anything that depends on it, or a power cut can undo it.
+            runCatching {
+                val dir = Os.open((parent ?: context.noBackupFilesDir).path, OsConstants.O_RDONLY, 0)
+                try {
+                    Os.fsync(dir)
+                } finally {
+                    Os.close(dir)
+                }
+            }
         } catch (e: Exception) {
             runCatching { tmp.delete() }
             throw e
@@ -375,7 +436,12 @@ class VaultKeychain(private val context: Context) {
     }
 
     companion object {
-        const val KEY_ALIAS = "peartube.vault.vmk.v1"
+        private const val ALIAS_PREFIX = "peartube.vault.vmk."
+        private const val FIRST_KEY_ID = "v1"
+        const val KEY_ALIAS = ALIAS_PREFIX + FIRST_KEY_ID
+        private const val ACTIVE_KEY_FILE = "vault-key-active"
+        private const val KEY_ID_BYTES = 8
+        private val KEY_FILE_NAME = Regex("vault-key-([0-9a-f]{16})\\.bin")
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val VAULT_KEY_FILE = "vault-key.bin"

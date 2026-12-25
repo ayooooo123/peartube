@@ -55,7 +55,7 @@ use peartube::video_queue::{
 use peartube::worker::{
     AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    account_storage, node_storage_dir, set_app_dir_name, worker,
+    engine_account, other_account_note, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -305,7 +305,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
-            link: tv_link(&settings, account_storage(&node_storage_dir())),
+            link: tv_link(&settings, engine_account()),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -441,7 +441,7 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let link = tv_link(&settings, account_storage(&node_storage_dir()));
+        let link = tv_link(&settings, engine_account());
         let started = match start_mode(&settings, link) {
             StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
                 Ok(st) => {
@@ -483,7 +483,12 @@ impl TvReceiverApp {
     }
 
     fn link_on_disk(&self) -> TvLink {
-        tv_link(&self.settings, account_storage(&node_storage_dir()))
+        tv_link(&self.settings, engine_account())
+    }
+
+    /// The headline and the explanation, if the account of this TV is not usable.
+    pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
+        self.link.notice_with(other_account_note())
     }
 
     /// The account is on the disk, but the engine cannot open it.
@@ -498,7 +503,7 @@ impl TvReceiverApp {
         if !self.link_on_disk().can_link() {
             self.link = TvLink::Unreadable;
         }
-        self.link.notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+        self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
     }
 
     /// Whether a pairing may start. If not, it says why.
@@ -2043,7 +2048,7 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.set_error(detail, cx);
             return;
         }
@@ -2296,7 +2301,7 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.vault_error = Some(detail.into());
             cx.notify();
             return;
@@ -3696,6 +3701,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

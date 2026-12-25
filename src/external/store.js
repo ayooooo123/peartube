@@ -10,6 +10,7 @@ import { assertStorageFormat } from '../node/storage-format.js'
 import {
   collectLegacyCandidates,
   inspectConfigFile,
+  listClearedFields,
   mergeLegacyCandidates,
   reconcileSyncImport,
   resolveClearedFlag
@@ -95,6 +96,7 @@ function defaultConfig() {
       apiToken: ''
     },
     ranking: { ...DEFAULT_RANKING },
+    clearedFields: [],
     updatedAt: 0
   }
 }
@@ -372,11 +374,17 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
       }
     }
     if (Object.hasOwn(patch, 'ranking')) next.ranking = normalizeRanking(patch.ranking, cur.ranking)
+    next.clearedFields = listClearedFields(
+      next,
+      cur,
+      explicitUpdate ? cur.clearedFields : patch.clearedFields
+    )
     next.updatedAt = Number(patch.updatedAt) || Date.now()
     return next
   }
 
-  const parseConfig = (raw) => mergeUpdate(defaultConfig(), raw, { explicitUpdate: false })
+  const parseConfig = (raw, base = defaultConfig()) =>
+    mergeUpdate(base, raw, { explicitUpdate: false })
   let state = defaultConfig()
   let hasPrimaryOnDisk = false
   let lastMigrationError = null

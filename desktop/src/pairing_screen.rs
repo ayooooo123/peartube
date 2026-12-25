@@ -13,7 +13,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use peartube::worker::{PairPendingRequest, PairStatus};
+use peartube::worker::{CREATOR_DEVICE_TEXT, PairPendingRequest, PairStatus, REMOVE_DEVICE_TEXT};
 
 use crate::app::{PearTube, PendingLocalMigration, WelcomeMode};
 use crate::qr::qr_card;
@@ -831,6 +831,7 @@ impl PearTube {
                     .unwrap_or(false)
                     || (self.vault.configured && !self.vault.locked);
                 let rename_target = self.rename_writer_target.clone();
+                let mut any_removable = false;
                 let rows: Vec<_> = deduped
                     .into_iter()
                     .map(|w| {
@@ -848,7 +849,11 @@ impl PearTube {
                         } else {
                             format!("Paired device · {role_label}")
                         };
-                        let can_revoke = !w.self_device && (!is_owner || owner_count > 1 || has_account_admin);
+                        // A channel's key is the writer key of the device that made it.
+                        let made_channel = w.key.eq_ignore_ascii_case(&channel);
+                        let can_revoke =
+                            !w.self_device && !made_channel && (!is_owner || owner_count > 1 || has_account_admin);
+                        any_removable |= can_revoke;
                         let is_renaming = rename_target.as_deref() == Some(w.key.as_str());
                         let wk_rename = w.key.clone();
                         let wk_revoke = w.key.clone();
@@ -868,7 +873,10 @@ impl PearTube {
                                         v_flex()
                                             .gap_0p5()
                                             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
-                                            .child(div().text_xs().text_color(rgb(DIM)).child(subtitle)),
+                                            .child(div().text_xs().text_color(rgb(DIM)).child(subtitle))
+                                            .when(made_channel, |info| {
+                                                info.child(div().text_xs().text_color(rgb(DIM)).child(CREATOR_DEVICE_TEXT))
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -942,6 +950,9 @@ impl PearTube {
                                 .text_color(rgb(DIM))
                                 .child("Devices"),
                         )
+                        .when(any_removable, |list| {
+                            list.child(div().text_xs().text_color(rgb(DIM)).child(REMOVE_DEVICE_TEXT))
+                        })
                         .children(rows),
                 )
             })

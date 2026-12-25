@@ -566,6 +566,21 @@ data class StagedCopies(
 }
 
 
+/** Every screen that can remove a device shows this before the tap. */
+const val REMOVE_DEVICE_TEXT =
+    "This removes the device from your list. It does not lock the device out: if someone else has it, they may " +
+        "still get back in and open your private videos."
+
+/** Every screen that can remove a device shows this after it. */
+const val REMOVED_DEVICE_TEXT =
+    "Removed from your list. This does not lock the device out: if someone else has it, they may still get back in " +
+        "and open your private videos."
+
+/** The engine refuses this removal with the first sentence. */
+const val CREATOR_DEVICE_TEXT =
+    "This device made the channel and cannot be removed yet. If you no longer have it, the only sure way to keep " +
+        "new videos away from it is a new channel."
+
 data class WriterInfo(
     val key: String,
     val role: String = "writer",
@@ -595,6 +610,9 @@ data class IdentityInfo(
     val epoch: Long = 1L,
     val accessUri: String = "",
 ) {
+    /** A channel's key is the writer key of the device that made it. */
+    fun madeChannel(writer: WriterInfo): Boolean = writer.key.equals(channel, ignoreCase = true)
+
     companion object {
         fun from(json: JSONObject): IdentityInfo {
             val arr = json.optJSONArray("writers")

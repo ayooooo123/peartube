@@ -7045,7 +7045,7 @@ class AppModel(private val app: Application) {
                 runCatching { worker.revokeWriter(writerKey) }
                     .onSuccess {
                         runCatching { worker.identity(false) }.getOrNull()?.let { identity.value = it }
-                        notice.value = "Removed. If someone else has this device, they may still get back in."
+                        notice.value = REMOVED_DEVICE_TEXT
                         refresh()
                     }
                     .onFailure {

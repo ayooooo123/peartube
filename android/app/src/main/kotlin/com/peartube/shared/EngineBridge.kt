@@ -14,7 +14,8 @@ import org.json.JSONTokener
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class WorkerException(message: String) : Exception(message)
+/** [code] is the engine's error code, empty when it sent none. */
+class WorkerException(message: String, val code: String = "") : Exception(message)
 
 /** The engine is gone: the transport has nothing to send to. */
 class EngineClosedException(cause: Throwable? = null) : Exception(cause)
@@ -156,7 +157,7 @@ class EngineBridge(
             )
             ControlRes.decode(replyBytes).resultJson
         } catch (e: BareRpcRemoteException) {
-            throw WorkerException(e.message)
+            throw WorkerException(e.message, e.code)
         }
     }
 

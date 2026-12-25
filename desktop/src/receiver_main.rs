@@ -2446,12 +2446,14 @@ impl TvReceiverApp {
 
     pub(crate) fn revoke_writer(&mut self, writer: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker()
-                && w.revoke_writer(&writer, false).await.is_ok()
-            {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_notice("Removed. If someone else has this device, they may still get back in.", cx);
-                    this.refresh_account_meta(cx);
+            if let Ok(w) = worker() {
+                let removed = w.revoke_writer(&writer, false).await;
+                let _ = this.update(cx, |this, cx| match removed {
+                    Ok(()) => {
+                        this.set_notice(peartube::worker::REMOVED_DEVICE_TEXT, cx);
+                        this.refresh_account_meta(cx);
+                    }
+                    Err(err) => this.set_error(err, cx),
                 });
             }
         })

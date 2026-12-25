@@ -70,10 +70,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.CREATOR_DEVICE_TEXT
 import com.peartube.app.Diagnostics
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
+import com.peartube.app.REMOVE_DEVICE_TEXT
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
 import com.peartube.app.StorageDirUsage
@@ -566,12 +568,16 @@ fun SettingsScreen(model: AppModel) {
                                     }
                                     val hasAccountAdmin = identity?.role.equals("owner", ignoreCase = true) ||
                                         (vault.configured && !vault.locked)
+                                    fun canRemove(writer: com.peartube.app.WriterInfo) = !writer.selfDevice && identity?.madeChannel(writer) != true &&
+                                        (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1 || hasAccountAdmin)
+                                    if (linkedWriters.any(::canRemove)) {
+                                        Text(REMOVE_DEVICE_TEXT, color = Dim, fontSize = 12.5.sp)
+                                    }
                                     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                         linkedWriters.forEachIndexed { idx, writer ->
                                             if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                                             val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
-                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1 || hasAccountAdmin)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -597,6 +603,9 @@ fun SettingsScreen(model: AppModel) {
                                                         fontSize = 10.5.sp,
                                                         fontFamily = FontFamily.Monospace,
                                                     )
+                                                    if (identity?.madeChannel(writer) == true) {
+                                                        Text(CREATOR_DEVICE_TEXT, color = Dim, fontSize = 11.5.sp)
+                                                    }
                                                 }
                                                 Box(
                                                     modifier = Modifier
@@ -610,7 +619,7 @@ fun SettingsScreen(model: AppModel) {
                                                 ) {
                                                     Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                                                 }
-                                                if (canRemove) {
+                                                if (canRemove(writer)) {
                                                     val isRevoking = revokingWriterKey == writer.key
                                                     Box(
                                                         modifier = Modifier

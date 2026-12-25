@@ -6013,7 +6013,7 @@ impl PearTube {
                 match w.revoke_writer(&writer_key, false).await {
                     Ok(()) => {
                         let _ = this.update(cx, |this, cx| {
-                            this.show_notice("Removed. If someone else has this device, they may still get back in.".into(), cx)
+                            this.show_notice(peartube::worker::REMOVED_DEVICE_TEXT.into(), cx)
                         });
                         refresh(&this, cx).await;
                     }

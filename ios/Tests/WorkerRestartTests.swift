@@ -191,6 +191,20 @@ final class WorkerRestartTests: XCTestCase {
         await fulfillment(of: [failed], timeout: 5)
     }
 
+    // MARK: No engine
+
+    func testARemovalWithoutAnEngineIsNotReportedAsDone() async {
+        hooks.hasBundle = false
+        let model = AppModel()
+        self.model = model
+        model.error = nil
+
+        await model.revokeLinkedWriter(String(repeating: "c", count: 64))
+
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(model.error, "The embedded worker is unavailable.")
+    }
+
     // MARK: Helpers
 
     private func runningModel() async throws -> AppModel {
@@ -239,6 +253,8 @@ final class RuntimeHooks {
     private(set) var oldWorkletExitedAtCreation: [Bool] = []
     private(set) var expirationHandler: (() -> Void)?
     var grantsBackgroundTime = true
+    /// Without the bundle no `Worker` can be made.
+    var hasBundle = true
     weak var model: AppModel?
     private var ended: [Bool] = []
     private var oldWorkletExited: Bool?
@@ -259,7 +275,7 @@ final class RuntimeHooks {
                 return MainActor.assumeIsolated {
                     self.created += 1
                     if let exited = self.oldWorkletExited { self.oldWorkletExitedAtCreation.append(exited) }
-                    return self.bundle as NSURL
+                    return self.hasBundle ? self.bundle as NSURL : nil
                 }
             }
             return block

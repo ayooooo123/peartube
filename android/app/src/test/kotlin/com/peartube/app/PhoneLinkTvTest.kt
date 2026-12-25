@@ -1,11 +1,20 @@
 package com.peartube.app
 
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.BareRpcWire
+import com.peartube.shared.CompactDecoder
+import com.peartube.shared.CompactEncoder
+import com.peartube.shared.EngineBridge
+import com.peartube.shared.EngineTransport
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -13,6 +22,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
 
 class PhoneLinkTvTest {
     private val validToken = "A".repeat(64) // 64 base64url chars -> 48 decoded bytes
@@ -505,6 +516,157 @@ class PhoneLinkTvTest {
         controller.close()
         assertEquals(false, sheetOpen.value)
         assertEquals(PhoneLinkTvStep.Scan, stepFlow.value)
+    }
+
+    private val removedText = "This device was removed from the account. It cannot link other devices."
+
+    /** Scans a TV code while the engine answers every call with this error, over the app's own RPC path. */
+    private fun stepAfterEngineError(message: String, code: String): PhoneLinkTvStep = runBlocking {
+        val client = CompletableDeferred<(ByteArray) -> Unit>()
+        val stop = CompletableDeferred<Unit>()
+        val bridge = EngineBridge(
+            transport = object : EngineTransport {
+                override val supportsBinaryRpc: Boolean = true
+
+                override suspend fun sendBytes(data: ByteArray) {
+                    val dec = CompactDecoder(data, 4, data.size)
+                    if (dec.uint() != BareRpcWire.TYPE_REQUEST) return
+                    val enc = CompactEncoder()
+                    enc.uint(BareRpcWire.TYPE_RESPONSE)
+                    enc.uint(dec.uint())
+                    enc.bool(true)
+                    enc.uint(0L)
+                    enc.utf8(message)
+                    enc.utf8(code)
+                    enc.int(0L)
+                    client.await()(BareRpcWire.frame(enc.toByteArray()))
+                }
+
+                override suspend fun readBytes(onBytes: (ByteArray) -> Unit) {
+                    client.complete(onBytes)
+                    stop.await()
+                }
+            },
+            onEvent = { _, _ -> },
+        )
+        val reader = launch(Dispatchers.IO) { bridge.read() }
+        ActiveEngineBridge.set(bridge)
+        try {
+            val api = LoopbackApi { "http://peartube.ipc" }
+            val host = object : PhoneLinkTvHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Phone"
+                override suspend fun pairAccept(uri: String, phoneName: String) = api.pairAccept(uri, phoneName)
+                override suspend fun pairApprove(requestId: String) = api.pairApprove(requestId)
+                override suspend fun pairDeny(requestId: String, reason: String) = api.pairDeny(requestId, reason)
+                override suspend fun pairCancel(reason: String) = api.pairCancel(reason)
+            }
+            val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+            val controller = PhoneLinkTvController(this, MutableStateFlow(false), stepFlow, host)
+            controller.open()
+            controller.onQrScanned("peartube://pair/$validToken?m=c&pk=$validPk")
+            withTimeout(5_000L) { stepFlow.first { it is PhoneLinkTvStep.Error } }
+        } finally {
+            ActiveEngineBridge.clearIf(bridge)
+            stop.complete(Unit)
+            reader.join()
+        }
+    }
+
+    @Test
+    fun aPhoneRemovedFromTheAccountReadsTheEnginesReasonAndNotThatTheTvIsOffline() {
+        assertEquals(
+            PhoneLinkTvStep.Error(removedText, canRescan = false),
+            stepAfterEngineError(removedText, "device_removed"),
+        )
+    }
+
+    /** Without the app's own RPC path, every call goes to the engine's HTTP address. */
+    @Test
+    fun theHttpPathCarriesTheEnginesReasonToo() = runBlocking {
+        ActiveEngineBridge.current()?.let { ActiveEngineBridge.clearIf(it) }
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val answering = launch(Dispatchers.IO) {
+            val body = JSONObject().put("error", removedText).put("code", "device_removed").toString()
+            val reply =
+                ("HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")
+                    .toByteArray()
+            while (isActive) {
+                val conn = runCatching { server.accept() }.getOrNull() ?: break
+                conn.use {
+                    val input = it.getInputStream().bufferedReader()
+                    var length = 0
+                    while (true) {
+                        val line = input.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            length = line.substringAfter(':').trim().toInt()
+                        }
+                    }
+                    repeat(length) { input.read() }
+                    it.getOutputStream().write(reply)
+                }
+            }
+        }
+        try {
+            val api = LoopbackApi { "http://127.0.0.1:${server.localPort}" }
+            val host = object : PhoneLinkTvHost {
+                override fun isVaultLocked() = false
+                override fun defaultDeviceName() = "Phone"
+                override suspend fun pairAccept(uri: String, phoneName: String) = api.pairAccept(uri, phoneName)
+                override suspend fun pairApprove(requestId: String) = api.pairApprove(requestId)
+                override suspend fun pairDeny(requestId: String, reason: String) = api.pairDeny(requestId, reason)
+                override suspend fun pairCancel(reason: String) = api.pairCancel(reason)
+            }
+            val stepFlow = MutableStateFlow<PhoneLinkTvStep>(PhoneLinkTvStep.Scan)
+            val controller = PhoneLinkTvController(this, MutableStateFlow(false), stepFlow, host)
+            controller.open()
+            controller.onQrScanned("peartube://pair/$validToken?m=c&pk=$validPk")
+            assertEquals(
+                PhoneLinkTvStep.Error(removedText, canRescan = false),
+                withTimeout(5_000L) { stepFlow.first { it is PhoneLinkTvStep.Error } },
+            )
+        } finally {
+            answering.cancel()
+            server.close()
+        }
+    }
+
+    @Test
+    fun aPhoneThatCouldNotBeCheckedReadsTryAgainAndCanScanAgain() {
+        val text = "Could not check that this device is still linked. Try again."
+        assertEquals(PhoneLinkTvStep.Error(text), stepAfterEngineError(text, "device_unchecked"))
+    }
+
+    @Test
+    fun aNetworkFailureStillReadsThatTheTvCannotBeReached() {
+        for ((message, code) in listOf("Could not reach the TV." to "", "socket hang up" to "ECONNRESET")) {
+            assertEquals(
+                PhoneLinkTvStep.Error(PhoneLinkTvLogic.ERROR_UNREACHABLE),
+                stepAfterEngineError(message, code),
+            )
+        }
+    }
+
+    @Test
+    fun aRemovalWhileTheCodeIsOnTheScreenReadsTheEnginesReason() {
+        val sas = PhoneLinkTvStep.ConfirmSas(requestId = "req-1", sessionId = "sess-1", sasCode = "4817")
+        assertEquals(
+            PhoneLinkTvStep.Error(removedText, canRescan = false),
+            PhoneLinkTvLogic.onRemotePairEvent(
+                sas,
+                PairEvent(type = "failed", sessionId = "sess-1", step = "removed", reason = removedText),
+                activeSessionId = "sess-1",
+            ),
+        )
+        assertEquals(
+            PhoneLinkTvStep.Error(PhoneLinkTvLogic.ERROR_UNREACHABLE),
+            PhoneLinkTvLogic.onRemotePairEvent(
+                sas,
+                PairEvent(type = "failed", sessionId = "sess-1", step = "deliver", reason = "socket hang up"),
+                activeSessionId = "sess-1",
+            ),
+        )
     }
 
     @Test

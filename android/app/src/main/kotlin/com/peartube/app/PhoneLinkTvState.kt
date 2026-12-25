@@ -43,15 +43,28 @@ object PhoneLinkTvLogic {
     const val ERROR_INVALID_QR = "Scan the QR code shown on your TV."
     const val ERROR_TV_CANCELLED = "Linking was cancelled on your TV."
 
+    /** The engine refuses to link with this code after another device removed this phone from the account. */
+    const val CODE_DEVICE_REMOVED = "device_removed"
+
+    /** The engine could not check that this phone is still linked. */
+    const val CODE_DEVICE_UNCHECKED = "device_unchecked"
+
     fun isVaultLockedError(raw: String?): Boolean {
         val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return text.contains("vault_locked") || text.contains("vault is locked") || text.contains("unlock your vault")
     }
 
-    fun mapErrorToStep(raw: String?): PhoneLinkTvStep {
+    fun mapErrorToStep(raw: String?, code: String = ""): PhoneLinkTvStep {
+        // These are about this phone, not the TV, and the engine's text says what to do. A removed phone cannot scan again.
+        if ((code == CODE_DEVICE_REMOVED || code == CODE_DEVICE_UNCHECKED) && !raw.isNullOrBlank()) {
+            return PhoneLinkTvStep.Error(message = raw, canRescan = code == CODE_DEVICE_UNCHECKED)
+        }
         if (isVaultLockedError(raw)) return PhoneLinkTvStep.VaultLocked
         return PhoneLinkTvStep.Error(message = friendlyErrorMessage(raw))
     }
+
+    fun mapErrorToStep(err: Throwable): PhoneLinkTvStep =
+        mapErrorToStep(err.message, (err as? LoopbackApiException)?.code.orEmpty())
 
     fun friendlyErrorMessage(raw: String?): String {
         val text = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -155,7 +168,8 @@ object PhoneLinkTvLogic {
                     }
                 },
             )
-            "failed" -> mapErrorToStep(event.reason)
+            // This event has no error code: the step "removed" says the same.
+            "failed" -> mapErrorToStep(event.reason, if (event.step == "removed") CODE_DEVICE_REMOVED else "")
             else -> current
         }
     }
@@ -250,7 +264,7 @@ class PhoneLinkTvController(
                     }
                     stepFlow.value = confirmedStep
                 }.onFailure { err ->
-                    stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
+                    stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err)
                 }
             }
         }
@@ -287,7 +301,7 @@ class PhoneLinkTvController(
                         shouldNotifySuccess = true
                     }
                 }.onFailure { err ->
-                    stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err.message)
+                    stepFlow.value = PhoneLinkTvLogic.mapErrorToStep(err)
                 }
             }
             if (shouldNotifySuccess) {

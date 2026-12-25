@@ -2,6 +2,7 @@ package com.peartube.app
 
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.RecentWatchEntry
+import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.mapLoopbackRouteToHrpc
 import kotlinx.coroutines.CancellationException
@@ -1827,7 +1828,12 @@ data class EntryInfoResult(
     }
 }
 
-class LoopbackApiException(message: String, val statusCode: Int? = null) : IOException(message)
+class LoopbackApiException(
+    message: String,
+    val statusCode: Int? = null,
+    /** The engine's error code, empty when it sent none. */
+    val code: String = "",
+) : IOException(message)
 
 /**
  * HTTP client for the device's own loopback peer API (`status.apiUrl`).
@@ -2708,7 +2714,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     throw e
                 } catch (e: Exception) {
                     val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
-                    Result.failure(LoopbackApiException(msg))
+                    Result.failure(LoopbackApiException(msg, code = (e as? WorkerException)?.code.orEmpty()))
                 }
             }
         }
@@ -2751,7 +2757,8 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     503 -> "The local peer engine or source is currently unavailable (HTTP 503)."
                     else -> "Local peer answered HTTP $code."
                 }
-                return@withContext Result.failure(LoopbackApiException(message, code))
+                val errorCode = runCatching { JSONObject(text).optString("code") }.getOrDefault("")
+                return@withContext Result.failure(LoopbackApiException(message, code, errorCode))
             }
 
             if (text.isBlank()) {

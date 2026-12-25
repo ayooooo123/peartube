@@ -1748,6 +1748,7 @@ export const page = `<!doctype html>
         </div>
         <div class="msg" id="pairMsg" role="status"></div>
       </div>
+      <p class="meta wrap" id="removeDeviceText" style="margin:0 0 8px" hidden>This removes the device from your list. It does not lock the device out: if someone else has it, they may still get back in and open your private videos.</p>
       <div class="list" id="devices"></div>
       <form id="writerForm" class="card" style="margin-top:12px">
         <div class="field">
@@ -9420,15 +9421,18 @@ function renderChannels () {
     const writers = (ident && ident.writers) || []
     const ownerCount = writers.filter(w => !w.role || w.role === 'owner').length
     const hasAccountAdmin = Boolean(ident && ident.role === 'owner') || Boolean(S.vault && S.vault.configured && !S.vault.locked)
+    // A channel's key is the writer key of the device that made it.
+    const madeChannel = w => w.key === ident.channel
+    const canRemove = w => !w.self && !madeChannel(w) && ((w.role && w.role !== 'owner') || ownerCount > 1 || hasAccountAdmin)
+    $('removeDeviceText').hidden = !writers.some(canRemove)
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
-      const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
       return h('div', { class: 'item' },
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),
-          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key))),
+          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key)),
+          madeChannel(w) ? h('div', { class: 'hint' }, 'This device made the channel and cannot be removed yet. If you no longer have it, the only sure way to keep new videos away from it is a new channel.') : null),
         h('div', { class: 'acts' },
           h('button', { class: 'btn quiet', onclick: e => {
             const next = window.prompt('Device name', customAlias)
@@ -9437,7 +9441,7 @@ function renderChannels () {
             if (!clean) return
             act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
           } }, 'Rename'),
-          canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null))
+          canRemove(w) ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); toast('Removed from your list. This does not lock the device out: if someone else has it, they may still get back in and open your private videos.'); render() }) }, 'Remove') : null))
     })
       : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
     const vlt = S.vault

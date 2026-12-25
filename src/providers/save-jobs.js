@@ -2,6 +2,7 @@
 // move of the saved files into the import folder, and the result of their import.
 import { copyFileSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { jobError } from '../diagnostics.js'
 import { logger } from '#logger'
 import { ALBUM_PIN, freePaths, noteMirrored, pinnedRelease } from './staging.js'
 
@@ -282,7 +283,7 @@ export function failSave(job, err, cancelled, onchange) {
   } else {
     job.status = 'failed'
     job.phase = 'failed'
-    job.error = String(err?.message || err).slice(0, 300)
+    job.error = jobError(err?.message || err).slice(0, 300)
   }
   job.speed = 0
   onchange?.()

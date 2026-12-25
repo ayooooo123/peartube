@@ -1,5 +1,6 @@
 // The title a save gets. Everybody with the channel link reads the title of every entry, private ones too, and a link
 // can hold a token: a title never contains one.
+import { jobError } from './diagnostics.js'
 import { cleanMusic } from './protocol.js'
 import { hostOf } from './identify-meta.js'
 
@@ -76,9 +77,10 @@ export function saveMusic(music, link = '') {
   })
 }
 
-// Versions up to v0.5.0 let a link become the title of a job. An entry that is already in the channel keeps its title;
+// Versions up to v0.5.0 let a link into the title and the error of a job. An entry that is already in the channel keeps its title;
 // only the job, and an announce that is still to come, change.
-export function withoutLinkTitle(job) {
+export function cleanStoredJob(job) {
+  if (job.error) job.error = jobError(job.error)
   const link = job.source?.url || ''
   const pending = job.announce && !job.announcedVerified ? [job, job.announce] : [job]
   for (const it of pending) {

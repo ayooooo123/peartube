@@ -60,6 +60,15 @@ export function redact(text) {
   )
 }
 
+const LINK =
+  /\bhttps?:\/\/(?:[^\s/?#"'<>]*@)?([^\s/?#"'<>]*)[^\s"'<>]*|\bhttps?%3a%2f%2f[^\s"'<>]*|\b(magnet):\?[^\s"'<>]*/gi
+
+// The error text that a job shows and stores: `redact`, and of each link only its host, as the rest can hold a token.
+export function jobError(text) {
+  const cut = (m, host, magnet) => (host || magnet || 'link') + m.match(/[).,:;\]]*$/)[0]
+  return redact(String(text).replace(LINK, cut))
+}
+
 function clip(text, max) {
   return text.length > max ? text.slice(0, max) + '…' : text
 }

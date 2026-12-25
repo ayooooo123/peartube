@@ -59,11 +59,12 @@ import kotlin.coroutines.Continuation
     instrumentedPackages = ["com.peartube.shared"],
 )
 class VaultStateKeptTest {
-    /** An engine with an account: [refuse] fails every write, [forget] reports success but stores nothing. */
+    /** An engine with an account: [refuse] fails writes ([only] one key), [forget] reports success but stores nothing. */
     @Implements(value = EngineBridge::class, isInAndroidSdk = false)
     class Engine {
         companion object {
             @Volatile var refuse = false
+            @Volatile var only: String? = null
             @Volatile var forget = false
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
@@ -73,8 +74,8 @@ class VaultStateKeptTest {
         @Suppress("UNUSED_PARAMETER")
         fun call(method: String, params: JSONObject, continuation: Continuation<Any?>): Any? = when (method) {
             "accountPut" -> {
-                if (refuse) throw WorkerException("Timed out waiting for account write to index")
                 val key = params.getString("key")
+                if (refuse && (only == null || only == key)) throw WorkerException("Timed out waiting for account write to index")
                 writes += key
                 if (!forget) {
                     account[key] = JSONObject().put("value", params.getJSONObject("value")).put("rev", 1).put("ts", System.currentTimeMillis())
@@ -122,6 +123,7 @@ class VaultStateKeptTest {
     @Before
     fun vaultOnThisPhone() {
         Engine.refuse = false
+        Engine.only = null
         Engine.forget = false
         Engine.account.clear()
         Engine.writes.clear()
@@ -185,6 +187,26 @@ class VaultStateKeptTest {
         settle()
         relock(second)
         assertEquals("each item is written once", localKeys.sorted(), Engine.writes.filter { it in localKeys }.sorted())
+    }
+
+    @Test
+    fun onlyTheRefusedItemStaysOnThePhone() {
+        plainShelvesAndSettings()
+        Engine.refuse = true
+        Engine.only = "source:$channel"
+        val model = unlocked()
+        until("the other items reach the account") { Engine.account.size == 2 }
+        settle()
+        assertFalse("the shelves moved", file("visited-shelves.json").exists())
+        assertFalse("the network settings moved", relay in file("settings.json").readText())
+        assertTrue("the refused source stays", channel in file("settings.json").readText())
+        model.setCacheLimit(7)
+        assertTrue("another settings save keeps it", channel in file("settings.json").readText())
+        Engine.refuse = false
+        relock(model)
+        assertInAccount()
+        assertEquals(localKeys.sorted(), Engine.writes.filter { it in localKeys }.sorted())
+        until("the source leaves the file") { channel !in file("settings.json").readText() }
     }
 
     @Test
@@ -337,6 +359,17 @@ class VaultStateKeptTest {
         assertEquals(setOf("old", "new"), third.recentWatches.value.map { it.id }.toSet())
         watch(third, "newest")
         assertSealed("old", "new", "newest")
+    }
+
+    @Test
+    fun anEmptySealedFileDoesNotStopNewEntries() {
+        sealedNames.forEach { file(it).writeBytes(ByteArray(0)) }
+        val first = unlocked()
+        settle()
+        watch(first, "new")
+        shutDown(first)
+        val second = unlocked()
+        until("the entry survives a restart") { "new" in second.watchHistory.value && second.recentWatches.value.any { it.id == "new" } }
     }
 
     @Test

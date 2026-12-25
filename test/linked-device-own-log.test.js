@@ -4,7 +4,7 @@
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -184,6 +184,35 @@ test('a linked device that a faulty start already opened as the creator goes bac
       assert.equal(await writerOf({ storage }), LINKED_LOG, 'and stays there')
     }
   }
+})
+
+// The owner's fault, at the real open: the mark was saved, and a start then opened the creator log with the creator's
+// key pair and died before the record and the first block. A later start with the words and no mark must not take that
+// log: the store says it does not sign genesis, and that decision drives the open.
+test('a mark a killed create left does not found the creator log on a later start', async () => {
+  const storage = emptyStore()
+  // What a start killed between the mark and the store open leaves: the words and the mark in identity.json, no
+  // founder record, and no store.
+  writeFileSync(
+    join(storage, 'identity.json'),
+    JSON.stringify({ masterSeed: deriveIdentity(PHRASE).masterSeedHex(), newChannel: channelKey })
+  )
+  // A faulty start then opened the creator log with the creator's key pair: writable, no block, no record.
+  await openAsCreator(
+    join(storage, 'corestore'),
+    `channel:${channelKey}`,
+    channelKey,
+    genesisKeyPair
+  )
+  await offline({ storage, mnemonic: PHRASE }, (node) => {
+    assert.equal(
+      node.status().channel,
+      channelKey,
+      'the words on disk are the ones this start sent'
+    )
+    assert.notEqual(node.status().writer, channelKey, 'never writes in the log of the creator')
+    assert.equal(node.channel.writable, false, 'and waits until the channel admits it')
+  })
 })
 
 test('words alone never make a device the creator', async () => {

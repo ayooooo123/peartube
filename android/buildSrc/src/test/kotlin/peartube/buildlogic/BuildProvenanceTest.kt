@@ -15,7 +15,9 @@ class BuildProvenanceTest {
 
     private fun git(dir: File, vararg args: String) {
         val p = ProcessBuilder(listOf("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid") + args)
-            .directory(dir).redirectErrorStream(true).start()
+            .directory(dir).redirectErrorStream(true)
+            .apply { environment()["GIT_COMMITTER_DATE"] = "1700000000 +0000" }
+            .start()
         val out = p.inputStream.bufferedReader().readText()
         check(p.waitFor() == 0) { "git ${args.joinToString(" ")}: $out" }
     }
@@ -26,6 +28,7 @@ class BuildProvenanceTest {
     fun aTreeWithoutGitHasNoCommit() {
         val rev = project().sourceRevision(temp.newFolder("plain"))
         assertEquals("", rev.commit)
+        assertEquals(0L, rev.timeMs)
         assertFalse(rev.modified)
     }
 
@@ -44,6 +47,7 @@ class BuildProvenanceTest {
 
         File(repo, "a.txt").writeText("b")
         val edited = project.sourceRevision(repo)
+        assertEquals("the time is the commit's, whenever the build runs", 1_700_000_000_000L, clean.timeMs)
         assertEquals(clean.commit, edited.commit)
         assertTrue(edited.modified)
 

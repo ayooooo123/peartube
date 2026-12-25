@@ -1,5 +1,6 @@
 package com.peartube.app
 
+import com.peartube.shared.WatchClear
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -886,6 +887,10 @@ data class AccountState(
     val visitedShelves: List<VisitedShelf> = emptyList(),
     val networkPrefs: AccountNetworkPrefs? = null,
     val albumArt: Map<String, JSONObject> = emptyMap(),
+    /** The watched rows that a "Clear History" removes on this device. */
+    val watchCleared: WatchClear.Answer = WatchClear.Answer(),
+    /** A clear made on this device is not in the account yet. */
+    val watchClearWaiting: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject?): AccountState {
@@ -1000,6 +1005,8 @@ data class AccountState(
                 visitedShelves = parsedShelves,
                 networkPrefs = AccountNetworkPrefs.from(json.optJSONObject("networkPrefs")),
                 albumArt = parsedAlbumArt,
+                watchCleared = WatchClear.answer(json),
+                watchClearWaiting = json.optBoolean("watchClearWaiting", false),
             )
         }
     }
@@ -1237,6 +1244,8 @@ data class AccountMergePlan(
     val visitedShelves: AccountVisitedShelvesMergePlan = AccountVisitedShelvesMergePlan(),
     val networkPrefs: AccountNetworkPrefsMergePlan = AccountNetworkPrefsMergePlan(),
     val albumArt: Map<String, JSONObject> = emptyMap(),
+    /** The watched rows that a "Clear History" removes on this device. */
+    val watchCleared: WatchClear.Answer = WatchClear.Answer(),
 ) {
     companion object {
         fun from(json: JSONObject?): AccountMergePlan {
@@ -1261,6 +1270,7 @@ data class AccountMergePlan(
                 visitedShelves = AccountVisitedShelvesMergePlan.from(json.optJSONObject("visitedShelves")),
                 networkPrefs = AccountNetworkPrefsMergePlan.from(json.optJSONObject("networkPrefs")),
                 albumArt = parsedAlbumArt,
+                watchCleared = WatchClear.answer(json),
             )
         }
     }

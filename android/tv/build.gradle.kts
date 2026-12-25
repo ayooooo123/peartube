@@ -189,6 +189,7 @@ android {
         buildConfigField("String", "ENGINE", "\"$engine\"")
         buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
         buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("long", "SOURCE_TIME_MS", "${buildSource.timeMs}L")
         buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     ndkVersion = "29.0.14206865"

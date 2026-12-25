@@ -99,6 +99,7 @@ import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
+import com.peartube.shared.WatchClear
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -2210,13 +2211,14 @@ class TvModel(
     val worker: ReceiverWorker,
     librarySearch: (suspend () -> List<Entry>)? = null,
     private val now: () -> Long = System::currentTimeMillis,
-    private val sourceTimeMs: Long = 0L,
+    private val sourceTimeMs: Long = BuildConfig.SOURCE_TIME_MS,
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
         private const val CHAPTER_FURTHEST_MAX = 500
         private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
+        private const val CLEAR_FAILED = "The watch history could not be cleared. Try again."
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -2226,10 +2228,6 @@ class TvModel(
     private val watchHistoryFile = File(castDir, "watch-history.json")
     private val recentlyWatchedFile = File(castDir, "recently-watched.json")
     private val searchHistoryFile = File(castDir, "search-history.json")
-
-    /** A clear made here waits for the account: the other devices still show their history. */
-    private val _watchClearWaiting = MutableStateFlow(false)
-    val watchClearWaiting: StateFlow<Boolean> = _watchClearWaiting.asStateFlow()
 
     private val _settings = MutableStateFlow(Settings.scrubMnemonic(castDir))
     val settings: StateFlow<Settings> = _settings.asStateFlow()
@@ -2260,6 +2258,12 @@ class TvModel(
     )
     val libraryLoad: StateFlow<TvLibraryLoad> = library.state
     private val libraryLinking = TvLibraryLinking(library)
+
+    private val watchClear = WatchClear()
+
+    /** A clear made here waits for the account: the other devices still show their history. */
+    private val _watchClearWaiting = MutableStateFlow(false)
+    val watchClearWaiting: StateFlow<Boolean> = _watchClearWaiting.asStateFlow()
 
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
@@ -2427,6 +2431,10 @@ class TvModel(
                 override fun onSettingsUpdated(next: Settings) {
                     _settings.value = next
                     saveSettingsToDisk(next)
+                }
+                override suspend fun onWatchCleared(state: AccountState) {
+                    _watchClearWaiting.value = state.watchClearWaiting
+                    if (watchClear.follow(state.watchCleared)) removeClearedRows()
                 }
                 override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
                     _watchHistory.value = next
@@ -6199,7 +6207,8 @@ class TvModel(
     }
 
     fun recordRecentWatch(item: TvRecentWatchItem) {
-        val next = TvRecentWatchLogic.upsert(_recentlyWatched.value, item)
+        val stamped = item.copy(watchedAtMs = watchClear.stamp(item.watchedAtMs))
+        val next = TvRecentWatchLogic.upsert(_recentlyWatched.value, stamped)
         _recentlyWatched.value = next
         saveRecentlyWatched(next)
     }
@@ -6279,17 +6288,79 @@ class TvModel(
         saveRecentlyWatched(next)
     }
 
-    fun clearRecentWatchHistory() {
-        _recentlyWatched.value = emptyList()
-        saveRecentlyWatched(emptyList())
-        _chapterFurthest.value = emptyMap()
-        sealedFurthest.clear()
-        scope.launch(diskIo) {
-            runCatching { chapterFurthestFile.delete() }
-            runCatching { sealedFurthestFile.delete() }
-        }
-        _notice.value = "Watch history cleared"
+    /**
+     * A TV without a battery clock can start with an old date until the network sets it, and a clear with that date
+     * would miss newer rows. False, with a message, while the clock is older than this app.
+     */
+    fun canClearWatchHistory(): Boolean {
+        if (now() >= sourceTimeMs) return true
+        _notice.value = "The time on this device is not set yet. Try again in a minute."
+        return false
     }
+
+    /**
+     * Clears the history of the account and of this TV. The account comes first: a clear that it did not take or queue
+     * changes nothing here.
+     */
+    fun clearRecentWatchHistory() {
+        if (!canClearWatchHistory()) return
+        scope.launch {
+            val shown = _watchHistory.value.values.map { it.updatedAt } + _recentlyWatched.value.map { it.watchedAtMs }
+            val time = now()
+            val at = watchClear.next(time, shown.maxOrNull() ?: 0L)
+            val hasAccount = _firstRunState.value.accountMode in listOf(TvAccountMode.Linked, TvAccountMode.Standalone)
+            val sent = !hasAccount || runCatching { worker.accountPut("watch-cleared:$at", JSONObject().put("at", at)) }
+                .onSuccess { _watchClearWaiting.value = it.optBoolean("queued", false) }
+                .isSuccess
+            if (!sent) {
+                _notice.value = CLEAR_FAILED
+                return@launch
+            }
+            remoteAccountSyncCoordinator.onHistoryClearedHere()
+            // Until the next sync brings the engine's answer: all that is on this TV now goes.
+            watchClear.follow(WatchClear.Answer(maxOf(time, watchClear.answer.limit), shown.filterTo(HashSet()) { it > time }))
+            val removed = removeClearedRows()
+            _chapterFurthest.value = emptyMap()
+            sealedFurthest.clear()
+            val marksRemoved = withContext(diskIo) {
+                // Again on the disk thread: an unlock load that ran in between has put the marks back.
+                sealedFurthest.clear()
+                (!chapterFurthestFile.exists() || chapterFurthestFile.delete()) && sealedFurthestFile.delete()
+            }
+            _chapterFurthest.value = emptyMap()
+            _notice.value = if (removed && marksRemoved) "Watch history cleared" else CLEAR_FAILED
+            if (hasAccount) syncFromAccountInternal()
+        }
+    }
+
+    /** Removes the rows that [watchClear] names, and the watched marks of their titles. True once the files are done too. */
+    private suspend fun removeClearedRows(): Boolean {
+        val cleared = watchClear.answer
+        _watchHistory.value = watchClear.rows(_watchHistory.value)
+        _recentlyWatched.value = watchClear.recentItems(_recentlyWatched.value)
+        val filesDone = withContext(diskIo) {
+            listOf(
+                watchClear.cutFile(watchHistoryFile),
+                watchClear.cutFile(recentlyWatchedFile),
+                firstRunAccountActions.cutKeptGuestSnapshot(watchClear),
+            ).all { it }
+        }
+        val gone = watchClear.droppedTitles(kept = _watchHistory.value.keys + _recentlyWatched.value.flatMap { listOf(it.id, it.entryKey) })
+        val marks = _chapterFurthest.value - gone
+        if (marks.size < _chapterFurthest.value.size) {
+            _chapterFurthest.value = marks
+            chapterFurthestDirty = !_vaultStatus.value.configured
+            persistChapterFurthest()
+        }
+        val marksDone = withContext(diskIo) {
+            sealedFurthest.forget(gone)
+            SealedFile.removeMarks(sealedFurthestFile, gone)
+        }
+        if (filesDone && marksDone) watchClear.finish(cleared, gone)
+        return filesDone && marksDone
+    }
+
+    private fun WatchClear.recentItems(items: List<TvRecentWatchItem>) = items(items, { it.watchedAtMs }) { listOf(it.id, it.entryKey) }
 
     fun openWatchHistory() {
         _navState.value = TvStateLogic.pushRoute(_navState.value, TvRoute.WatchHistory)
@@ -6446,7 +6517,7 @@ class TvModel(
             id = entry.id,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
-            now = now,
+            now = watchClear.stamp(now),
         )
         val next = _watchHistory.value.toMutableMap().apply { put(entry.key, prog) }
         _watchHistory.value = next

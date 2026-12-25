@@ -16,6 +16,7 @@ import { HEX64, HEX144, cleanText } from './protocol.js'
 import { VAULT_PAYLOAD_FIELDS, unknownFields } from './node/storage-format.js'
 import { createSecureSecret } from './secure-buffer.js'
 import { createVaultPendingQueue } from './vault-pending.js'
+import { dropDeviceOnly } from './device-only.js'
 
 export const VAULT_VERSION = 1
 export { DEFAULT_PBKDF2_ITERATIONS, hmacSha256, pbkdf2Sha256 }
@@ -238,7 +239,9 @@ export function createVaultManager(storage) {
   let vmk = null
   // The unlocked payload's fields this engine does not read (a newer engine's), sealed again with every save.
   let payloadExtras = {}
-  const pending = createVaultPendingQueue(storage, () => envelope?.sealPublicKey || '')
+  const pending = dropDeviceOnly(
+    createVaultPendingQueue(storage, () => envelope?.sealPublicKey || '')
+  )
   const { pendingFile, pendingCount } = pending
 
   function loadEnvelope() {

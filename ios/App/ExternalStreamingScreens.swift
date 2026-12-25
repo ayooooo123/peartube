@@ -1449,6 +1449,10 @@ struct ExternalProvidersSettingsSection: View {
                     .background(PTColor.bad.opacity(0.14), in: RoundedRectangle(cornerRadius: PTRadius.control))
             }
 
+            Text("Provider settings stay on this device.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(PTColor.dim)
+
             // 01 · DEBRID (Calm 1-card prompt when empty -> Illuminated Rack Modules + Header Add when populated)
             VStack(alignment: .leading, spacing: 12) {
                 PTEngravedSectionHeader(

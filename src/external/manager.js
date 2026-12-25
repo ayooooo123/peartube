@@ -3,7 +3,7 @@
 //   - PearTube-first Play Cascade (local/followed -> P2P global -> external indexers + providers)
 //   - Ephemeral Range-capable HTTP stream proxy (`/v1/external/stream/:token`)
 //   - Directed PearTube ingestion (`saveToPearTube`: local acquirer or paired home-relay handoff)
-//   - Encrypted Account Sync push/pull (`external:config`)
+// Provider settings stay on this device: no account record is read or written for them.
 import { createHash } from 'node:crypto'
 import { ID, str } from '../protocol.js'
 import { privateUrlsAllowed } from '../ssrf.js'
@@ -110,30 +110,6 @@ export function createExternalStreaming({
     })
   }
 
-  async function pushConfigToAccountSync() {
-    const node = getNode?.()
-    if (!node?.accountPut || node.vaultStatus?.()?.locked) return
-    await node.accountPut('external:config', store.exportForSync()).catch((err) => {
-      void err
-    })
-  }
-
-  async function syncFromAccount() {
-    const node = getNode?.()
-    if (!node?.accountState) return false
-    if (node.vaultStatus?.()?.locked) return false
-    const acc = await node.accountState().catch(() => null)
-    const remote = acc?.externalConfig || acc?.raw?.['external:config']?.value
-    if (!remote) return false
-    const changed = store.importFromSync(remote)
-    if (changed) {
-      sessions.clearPrewarm()
-      await applyNodeState()
-      onchange?.()
-    }
-    return changed
-  }
-
   function capabilities() {
     const cfg = store.get()
     const activeDebrid = cfg.debrid.filter((d) => d.enabled && d.apiKey)
@@ -165,7 +141,6 @@ export function createExternalStreaming({
     const view = store.update(patch)
     sessions.clearPrewarm()
     await applyNodeState()
-    await pushConfigToAccountSync()
     onchange?.()
     return { ...maskView(view), capabilities: capabilities() }
   }
@@ -499,7 +474,6 @@ export function createExternalStreaming({
     if (!store.recoverLegacyStorage(dirs)) return false
     sessions.clearPrewarm()
     await applyNodeState()
-    await pushConfigToAccountSync()
     onchange?.()
     return true
   }
@@ -514,7 +488,6 @@ export function createExternalStreaming({
     getConfig,
     updateConfig,
     applyNodeState,
-    syncFromAccount,
     recoverFromLegacyStorage,
     capabilities,
     testTarget,

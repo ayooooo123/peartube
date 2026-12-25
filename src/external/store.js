@@ -1,7 +1,7 @@
 // Private 0600 configuration store for external streaming providers, indexers, Usenet,
 // direct torrent fallback, ranking preferences, and home relay handoff.
-// Secrets are never returned in API views and never written to Corestore; they sync across
-// linked devices solely via the encrypted Account Autobee (`external:config`).
+// Secrets are never returned in API views, never written to Corestore and never sent to the account:
+// the settings stay on this device.
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_RANKING } from './release-parser.js'
@@ -11,7 +11,6 @@ import {
   collectLegacyCandidates,
   inspectConfigFile,
   mergeLegacyCandidates,
-  reconcileSyncImport,
   resolveClearedFlag
 } from './store-sync.js'
 
@@ -434,17 +433,6 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
       hasPrimaryOnDisk = true
       lastMigrationError = null
       return redactConfig(state)
-    },
-    exportForSync() {
-      return JSON.parse(JSON.stringify(state))
-    },
-    importFromSync(remote) {
-      const next = reconcileSyncImport(state, remote, parseConfig)
-      if (!next) return false
-      persistState(next)
-      state = next
-      hasPrimaryOnDisk = true
-      return true
     }
   }
 }

@@ -12,14 +12,16 @@ export const KEPT_UNKNOWN =
 const isKeptList = (list) =>
   Array.isArray(list) && list.every((hex) => typeof hex === 'string' && HEX64.test(hex))
 
-// Applies the entries that this device wrote to one channel log.
-async function readOwnLog(core, listed, removed) {
+// Applies the entries that this device wrote to one channel log. An `unnamed` core counts as a log only if it starts
+// with a channel entry. Another one may be a log that cannot be read, so the list cannot be known.
+async function readOwnLog(core, listed, removed, { unnamed = false } = {}) {
   const writer = b4a.toString(core.key, 'hex')
   for (let seq = 0; seq < core.length; seq++) {
     // A missing block came from another device with this key: this one keeps all that it writes.
     const block = await core.get(seq, { wait: false })
     const value = block && decodeOplog(block).value
     const op = value && decodeOp(value)
+    if (unnamed && seq === 0 && !op) throw new Error(`Core ${writer} may be a channel log`)
     if (op?.type === 'remove') removed.add(op.key)
     if (op?.type !== 'announce') continue
     const key = `${op.id}/${writer}/${op.blobs}:${op.blob.blockOffset}`
@@ -35,6 +37,12 @@ export async function listedByThisDevice(ctx) {
   const { store, coreStorage } = ctx.storage
   const discs = []
   for await (const { discoveryKey } of coreStorage.createCoreStream()) discs.push(discoveryKey)
+  // The store records the name each core was made with. Media, views and the old Hyperbee have their own names. A log
+  // has the name `local`, or none when it was made from a key.
+  const otherCores = new Set()
+  for await (const { alias, discoveryKey } of coreStorage.createAliasStream(null)) {
+    if (alias.name !== 'local') otherCores.add(b4a.toString(discoveryKey, 'hex'))
+  }
   const listed = new Map() // entry -> blobsHex
   const removed = new Set()
   for (let i = 0; i < discs.length; i += 256) {
@@ -46,8 +54,10 @@ export async function listedByThisDevice(ctx) {
       const core = store.get({ discoveryKey: batch[j], active: false })
       try {
         await core.ready()
-        // Autobee names the channel on each log this device writes; a media file has no such name.
-        if (await core.getUserData('referrer')) await readOwnLog(core, listed, removed)
+        // Autobee names the channel on each log this device writes. PearTube 0.4.42 used one that did not.
+        const unnamed = !(await core.getUserData('referrer'))
+        if (unnamed && otherCores.has(b4a.toString(batch[j], 'hex'))) continue
+        await readOwnLog(core, listed, removed, { unnamed })
       } finally {
         await core.close().catch(() => {})
       }

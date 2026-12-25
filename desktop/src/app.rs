@@ -2325,8 +2325,14 @@ impl PearTube {
     }
 
     pub fn start(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.start_on(settings, false, cx);
+    }
+
+    /// `new_channel`: the user has just entered the channel, so a missing account is not a lost one.
+    pub fn start_on(&mut self, settings: Settings, new_channel: bool, cx: &mut Context<Self>) {
         self.start = Some(cx.spawn(async move |this, cx| {
             let started = match worker() {
+                Ok(w) if new_channel => w.start_with_seed(&settings, None).await.map(drop),
                 Ok(w) => w.start(&settings).await.map(drop),
                 Err(err) => Err(err),
             };
@@ -2353,7 +2359,15 @@ impl PearTube {
     }
 
     pub(crate) fn fail(&mut self, error: String, cx: &mut Context<Self>) {
+        // It names two folders, or says how to get the account back, so it stays until the user closes it.
+        let stays = peartube::worker::other_account_note() == Some(error.as_str())
+            || peartube::worker::is_account_missing(&error);
         self.error = Some(error.into());
+        if stays {
+            self.error_dismiss_task = None;
+            cx.notify();
+            return;
+        }
         self.error_dismiss_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(ERROR_AUTO_DISMISS_MS))
@@ -6719,7 +6733,7 @@ impl PearTube {
             return;
         }
         let needs_bootstrap_node = self.status.is_none();
-        let boot_settings = self.settings.clone();
+        let mut boot_settings = self.settings.clone();
         self.pair_busy = true;
         self.pair_error = None;
         cx.notify();
@@ -6737,9 +6751,16 @@ impl PearTube {
                     return;
                 }
             };
-            if needs_bootstrap_node
-                && let Err(err) = w.start(&boot_settings).await
-            {
+            let mut started = Ok(());
+            if needs_bootstrap_node {
+                started = w.start(&boot_settings).await.map(drop);
+                if started.as_ref().is_err_and(|err| peartube::worker::is_account_missing(err)) {
+                    // This link brings the account back. Until then the engine writes no other one.
+                    boot_settings.tracker.clear();
+                    started = w.start_guest(&boot_settings).await.map(drop);
+                }
+            }
+            if let Err(err) = started {
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
                     this.pair_error = Some(err.into());

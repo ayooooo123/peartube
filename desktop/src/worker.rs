@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::engine_folders;
 use crate::ipc_hrpc::{HrpcClient, HrpcHandler, into_router};
 use crate::ipc_schema::peartube_ipc::{
     ArtGetReq, ArtGetRes, ControlReq, ControlRes, EventMsg, MediaCloseReq, MediaOpenReq,
@@ -1142,7 +1143,7 @@ impl Worker {
         // and registers where casting keeps its identity.
         worker.control_call_blocking(
             "init",
-            json!({ "castStorage": STORE_DIR.join("cast").to_string_lossy() }),
+            json!({ "castStorage": FOLDERS.cast.to_string_lossy() }),
         )?;
         Ok(worker)
     }
@@ -1157,7 +1158,18 @@ impl Worker {
         self.transport.resume();
     }
 
+    /// Starts with the settings that are saved. If they name a channel but the account is gone, the engine does not
+    /// start (`is_account_missing`): it would write a new account, which cannot write to that channel.
     pub async fn start(&self, settings: &Settings) -> Result<Status, String> {
+        if !settings.tracker.is_empty() && settings.mnemonic.is_empty() && engine_account() == AccountStorage::Absent {
+            return Err(format!(
+                "{ACCOUNT_MISSING}: there is no account in {}. Settings name the channel {}. Link this Mac again with \
+                 your recovery phrase or from another device, or remove the channel key in Settings to begin with a new \
+                 account.",
+                node_storage_dir().display(),
+                settings.tracker
+            ));
+        }
         self.start_with_options(settings, None, None, false).await
     }
 
@@ -1171,7 +1183,26 @@ impl Worker {
             "settings": settings_json,
             "useReceiverKey": false,
         });
-        self.call_as("start", params).await
+        self.start_engine(params).await
+    }
+
+    /// A start in the account folder. If the engine cannot open that (its error then names the folder) and there is
+    /// another account, the error says where both are. If nobody can tell whether there is an account, the engine
+    /// does not start: it takes a link to a missing identity.json or vault.enc for no account, and writes a new one.
+    async fn start_engine(&self, params: Value) -> Result<Status, String> {
+        if engine_account() == AccountStorage::Unreadable {
+            let note = other_account_note().map_or_else(
+                || format!("PearTube can't open the account in {}. PearTube did not start.", node_storage_dir().display()),
+                str::to_string,
+            );
+            return Err(note);
+        }
+        self.call_as("start", params).await.map_err(|err| {
+            let about_folder = err.contains(&*node_storage_dir().to_string_lossy());
+            let Some(note) = other_account_note().filter(|_| about_folder) else { return err };
+            eprintln!("PearTube: the engine did not start: {err}");
+            note.to_string()
+        })
     }
 
     pub async fn start_with_seed(&self, settings: &Settings, master_seed: Option<&str>) -> Result<Status, String> {
@@ -1180,15 +1211,12 @@ impl Worker {
 
     /// Starts the engine in the account folder without an account, for a pairing: it writes no identity before that.
     pub async fn start_guest(&self, settings: &Settings) -> Result<Status, String> {
-        self.call_as(
-            "start",
-            json!({
-                "storageDir": node_storage_dir().to_string_lossy(),
-                "settings": settings,
-                "useReceiverKey": true,
-                "guest": true,
-            }),
-        )
+        self.start_engine(json!({
+            "storageDir": node_storage_dir().to_string_lossy(),
+            "settings": settings,
+            "useReceiverKey": true,
+            "guest": true,
+        }))
         .await
     }
 
@@ -1210,7 +1238,7 @@ impl Worker {
         if let Some(vk) = vault_key.filter(|s| !s.is_empty()) {
             params["vaultKey"] = Value::String(vk.to_string());
         }
-        let status: Status = self.call_as("start", params).await?;
+        let status = self.start_engine(params).await?;
         eprintln!("PearTube: node started, channel {} tracker {}", status.channel, status.tracker);
         Ok(status)
     }
@@ -1433,7 +1461,8 @@ impl Worker {
         open_auth: bool,
         settings: &Settings,
     ) -> Result<ReceiverInfo, String> {
-        let mut params = receiver_start_params(name, open_auth, "guest");
+        // Nothing in it is worth keeping, so it stays in Caches.
+        let mut params = receiver_start_params(name, open_auth, &STORE_DIR.join("guest"));
         params["settings"] = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         params["guest"] = json!(true);
         self.call_as("receiverStart", params).await
@@ -1447,7 +1476,7 @@ impl Worker {
         vault_key: Option<&str>,
         master_seed: Option<&str>,
     ) -> Result<ReceiverInfo, String> {
-        let mut params = receiver_start_params(name, open_auth, "cast");
+        let mut params = receiver_start_params(name, open_auth, &FOLDERS.cast);
         if let Some(s) = settings {
             params["settings"] = serde_json::to_value(s).map_err(|e| e.to_string())?;
         }
@@ -1696,15 +1725,52 @@ fn app_dir_name() -> &'static str {
     APP_DIR_NAME.get().copied().unwrap_or("PearTube")
 }
 
-/// Returns the single canonical node storage directory (`<STORE_DIR>/node`).
+/// The same folders for the whole run, whatever the engine writes into them.
+static FOLDERS: LazyLock<engine_folders::Folders> =
+    LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR));
+
+/// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it did not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
-    STORE_DIR.join("node")
+    FOLDERS.node.clone()
+}
+
+/// Whether the engine has an account to start with (engine_folders.rs).
+pub fn engine_account() -> AccountStorage {
+    engine_folders::account(&FOLDERS.node)
+}
+
+/// What the user reads when the engine cannot open the account, if there is another one in Caches. Nothing chooses it.
+pub fn other_account_note() -> Option<&'static str> {
+    static NOTE: LazyLock<Option<String>> = LazyLock::new(|| FOLDERS.other_account_note());
+    NOTE.as_deref()
+}
+
+const ACCOUNT_MISSING: &str = "PearTube did not start and made no new account";
+
+/// Whether `Worker::start` stopped because the account is gone.
+pub fn is_account_missing(err: &str) -> bool {
+    err.starts_with(ACCOUNT_MISSING)
+}
+
+/// Moves the engine's folders out of Caches. An app calls this once, right after its single-instance lock. If it
+/// returns `false`, the engine must not start: the user has been told why, and this app must end.
+pub fn prepare_engine_folders() -> bool {
+    let rename = |old: &Path, new: &Path| std::fs::rename(old, new);
+    if let Some(log) = engine_folders::prepare(&STORE_DIR, &DATA_DIR, rename, engine_folders::exclude_from_backup) {
+        log.iter().for_each(|line| eprintln!("{line}"));
+        return true;
+    }
+    eprintln!("PearTube: another PearTube has the library in Caches open");
+    let alert = "display alert \"Another PearTube is open\" message \
+                 \"An older PearTube is using your library. Quit it, then open this one again.\"";
+    let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", alert]).status();
+    false
 }
 
 /// Every receiver start names its folder. The worklet keeps the last one, so after a link in the same run the
 /// receiver would go on in `guest/`.
-fn receiver_start_params(name: &str, open_auth: bool, folder: &str) -> Value {
-    json!({ "name": name, "openAuth": open_auth, "peerStorage": STORE_DIR.join(folder).to_string_lossy() })
+fn receiver_start_params(name: &str, open_auth: bool, folder: &Path) -> Value {
+    json!({ "name": name, "openAuth": open_auth, "peerStorage": folder.to_string_lossy() })
 }
 
 /// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
@@ -1717,9 +1783,16 @@ pub enum AccountStorage {
     Unreadable,
 }
 
+pub(crate) const ACCOUNT_FILES: &[&str] = &["identity.json", "vault.enc"];
+
 pub fn account_storage(dir: &Path) -> AccountStorage {
+    storage_with(dir, ACCOUNT_FILES)
+}
+
+/// Whether `dir` holds one of `files`.
+pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
     let mut found = AccountStorage::Absent;
-    for file in ["identity.json", "vault.enc"].map(|file| dir.join(file)) {
+    for file in files.iter().map(|file| dir.join(file)) {
         match std::fs::metadata(&file) {
             Ok(meta) if meta.is_file() => return AccountStorage::Present,
             // Missing, and not behind a link to a place that is not there now.
@@ -1733,17 +1806,16 @@ pub fn account_storage(dir: &Path) -> AccountStorage {
     found
 }
 
-/// Where the app keeps its settings and the engine's unpacked assets: the same
-/// place the Dioxus app used, so an upgrade keeps them. PEARTUBE_STORAGE
-/// overrides this and STORE_DIR.
+/// Where the app keeps its settings, the engine's unpacked assets and the
+/// engine's folders: the same place the Dioxus app used, so an upgrade keeps
+/// them. PEARTUBE_STORAGE overrides this and STORE_DIR.
 pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Application Support/{}", app_dir_name()))
 });
 
-/// Where each tracker's Corestore lives. The app only reads, so its stores hold
-/// nothing peers cannot serve again, and they can be large: keep them out of
-/// backups (Time Machine skips Library/Caches). The OTA updater keeps its store
-/// here too (update.rs).
+/// Only for what can be made again, such as the OTA updater's store (update.rs):
+/// macOS may empty Library/Caches. The engine's folders lived here before they
+/// moved to DATA_DIR.
 pub static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Caches/{}", app_dir_name()))
 });
@@ -1762,7 +1834,7 @@ mod tests {
     #[test]
     fn each_receiver_start_names_its_own_folder() {
         for folder in ["cast", "guest"] {
-            let params = receiver_start_params("TV", true, folder);
+            let params = receiver_start_params("TV", true, &STORE_DIR.join(folder));
             assert_eq!(params["peerStorage"], json!(STORE_DIR.join(folder)), "{folder}");
         }
     }

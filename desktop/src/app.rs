@@ -32,9 +32,9 @@ use peartube::update;
 use peartube::worker::{
     AccountAccessKeysPlan, AccountDiscoverCreatorsPlan, AccountMergePlan, AccountMusicMergePlan,
     AccountNetworkPrefsPlan, AccountSoulseekPlan, AccountSourcesPlan, AccountSyncStatus,
-    AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR, DiscoveredSource, STORE_DIR,
-    Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft, Status,
-    VaultStatus, worker,
+    AccountStorage, AccountVisitedShelvesPlan, AccountWatchHistoryPlan, CastPlayTarget, CastStatus, DATA_DIR,
+    DiscoveredSource, STORE_DIR, Entry, Event, GlobalHit, MusicMeta, OpenUriResult, PairStatus, RecoveryPhraseDraft,
+    Status, VaultStatus, node_storage_dir, vault_storage, worker,
 };
 use player::{Event as PlayerEvent, State as PlayerState};
 use serde::{Deserialize, Serialize};
@@ -338,6 +338,10 @@ pub struct PearTube {
     vault_epoch: u64,
     pub vault_busy: bool,
     pub vault_error: Option<SharedString>,
+    /// A vault setup failed and nobody could tell whether it saved a vault. The next answer of the engine ends this.
+    pub vault_unknown: bool,
+    /// The next sync pass says that the vault is on, and whether plain records are left.
+    vault_notice_due: bool,
     pub account_sync: AccountSyncStatus,
     pub pair_status: PairStatus,
     pub pair_busy: bool,
@@ -656,14 +660,27 @@ fn add_saved_history(dir: &Path, watch: &mut HashMap<String, WatchProgress>, she
     }
 }
 
-fn vault_enc_exists_on_disk(settings: &Settings) -> bool {
+/// Whether the engine folder, or a folder of an older version, holds a vault.
+fn vault_on_disk(tracker: &str) -> AccountStorage {
     let trackers = DATA_DIR.join("trackers");
-    let mut folders: Vec<&str> = Vec::new();
-    if !settings.tracker.is_empty() {
-        folders.push(settings.tracker.as_str());
-    }
-    folders.extend(["linked", "default", "local", "desktop"]);
-    folders.into_iter().any(|f| trackers.join(f).join("vault.enc").exists())
+    let older = [tracker, "linked", "default", "local", "desktop"].into_iter().filter(|name| !name.is_empty());
+    let found: Vec<AccountStorage> = std::iter::once(node_storage_dir())
+        .chain(older.map(|name| trackers.join(name)))
+        .map(|dir| vault_storage(&dir))
+        .collect();
+    [AccountStorage::Present, AccountStorage::Unreadable]
+        .into_iter()
+        .find(|kind| found.contains(kind))
+        .unwrap_or(AccountStorage::Absent)
+}
+
+/// The engine's word on the vault, and the vault file on disk.
+async fn vault_evidence(tracker: &str) -> (Result<VaultStatus, String>, AccountStorage) {
+    let status = match worker() {
+        Ok(w) => w.vault_status().await,
+        Err(err) => Err(err),
+    };
+    (status, vault_on_disk(tracker))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -963,7 +980,8 @@ impl PearTube {
 
     pub fn new(url_rx: UnboundedReceiver<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let initial_vault_locked = settings.is_onboarded() && vault_enc_exists_on_disk(&settings);
+        let initial_vault_locked =
+            settings.is_onboarded() && vault_on_disk(&settings.tracker) == AccountStorage::Present;
         let (watch_history, visited_shelves) = if initial_vault_locked {
             (HashMap::new(), Vec::new())
         } else {
@@ -1006,6 +1024,8 @@ impl PearTube {
             vault_epoch: 0,
             vault_busy: false,
             vault_error: None,
+            vault_unknown: false,
+            vault_notice_due: false,
             account_sync: AccountSyncStatus::default(),
             pair_status: PairStatus::default(),
             pair_busy: false,
@@ -6057,6 +6077,7 @@ impl PearTube {
 
     fn set_vault(&mut self, vault: VaultStatus) {
         self.vault = vault;
+        self.vault_unknown = false;
         if !self.vault.configured && !self.history_loaded {
             add_saved_history(&DATA_DIR, &mut self.watch_history, &mut self.visited_shelves);
             self.history_loaded = true;
@@ -6099,7 +6120,27 @@ impl PearTube {
             self.settings.bootstrap.clone(),
         );
 
+        let tracker = self.settings.tracker.clone();
+
         cx.spawn_in(window, async move |this, cx| {
+            // A new key replaces the old one, and an old vault opens only with the old key.
+            let (status, on_disk) = vault_evidence(&tracker).await;
+            if !keychain::no_vault_saved(&status, on_disk) {
+                let _ = this.update(cx, |this, cx| {
+                    this.vault_busy = false;
+                    let saved = on_disk == AccountStorage::Present || status.as_ref().is_ok_and(|s| s.configured);
+                    this.vault_error = Some(if saved {
+                        "This Mac already has a saved vault, so nothing was changed.".into()
+                    } else {
+                        "PearTube cannot tell if this Mac has a saved vault, so nothing was changed. Quit PearTube and open it again.".into()
+                    });
+                    if let Ok(status) = status {
+                        this.set_vault(status);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
             let key_res = run_blocking(|| {
                 let mut vmk_hex = keychain::generate_vmk_hex()?;
                 if let Err(err) = keychain::save_key(vmk_hex.as_bytes()) {
@@ -6231,15 +6272,14 @@ impl PearTube {
 
             // Setup saves the vault first and can fail after that, and then this key is the one that opens it.
             let mut saved_vault = None;
+            let mut unknown = false;
             if setup_res.is_err() {
-                let status = match worker() {
-                    Ok(w) => w.vault_status().await,
-                    Err(err) => Err(err),
-                };
-                if keychain::key_is_unused(&status) {
+                let (status, on_disk) = vault_evidence(&tracker).await;
+                if keychain::no_vault_saved(&status, on_disk) {
                     let _ = run_blocking(keychain::delete_key).await;
                 } else {
-                    saved_vault = status.ok();
+                    saved_vault = status.ok().filter(|status| status.configured);
+                    unknown = saved_vault.is_none();
                 }
             }
 
@@ -6257,13 +6297,14 @@ impl PearTube {
                             keychain::zeroize_string(&mut this.settings.mnemonic);
                         }
                         let _ = this.settings.save_for_vault(true);
-                        this.show_notice("Vault encrypted with Touch ID / macOS Keychain.".into(), cx);
+                        this.vault_notice_due = true;
                         this.sync_from_account(cx);
                     }
                     Err(err) => {
                         if let Some(status) = saved_vault {
                             this.set_vault(status);
                         }
+                        this.vault_unknown = unknown;
                         this.vault_error = Some(err.into());
                         cx.notify();
                     }
@@ -7316,9 +7357,8 @@ impl PearTube {
             self.load_unsealed_history();
         }
         let links = self.account_links;
-        let sent_shelves: Vec<String> = self.visited_shelves.iter().map(|s| s.peer.clone()).collect();
         let local_snapshot = self.build_account_local_snapshot();
-        let sent_watch = local_snapshot["watchHistory"].clone();
+        let sent = local_snapshot.clone();
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else {
                 let _ = this.update(cx, |this, _| this.account_syncing = false);
@@ -7331,7 +7371,7 @@ impl PearTube {
             let plan = if open { w.account_merge_plan(local_snapshot).await.ok() } else { None };
             let mut copy = state
                 .zip(plan.as_ref())
-                .map(|(state, plan)| AccountCopy::read(state, plan, &sent_shelves));
+                .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
             let Ok((records, mut held_changed)) = this.update(cx, |this, cx| {
                 if this.account_links != links {
                     copy = None;
@@ -7341,7 +7381,7 @@ impl PearTube {
                     this.account_sync = st;
                 }
                 if let Some(merge_plan) = plan.clone() {
-                    this.apply_account_merge_plan(merge_plan, &sent_watch, cx);
+                    this.apply_account_merge_plan(merge_plan, &sent["watchHistory"], cx);
                 }
                 cx.notify();
                 let mut records = HashMap::new();
@@ -7361,9 +7401,9 @@ impl PearTube {
                     .await
                     .ok()
                     .zip(plan.as_ref())
-                    .map(|(state, plan)| AccountCopy::read(state, plan, &sent_shelves));
+                    .map(|(state, plan)| AccountCopy::read(state, plan, &sent));
             }
-            let _ = this.update(cx, |this, _| {
+            let _ = this.update(cx, |this, cx| {
                 this.account_syncing = false;
                 if this.account_links == links
                     && let Some(copy) = &copy
@@ -7373,6 +7413,15 @@ impl PearTube {
                 }
                 if held_changed {
                     let _ = this.settings.save_for_vault(this.vault.configured);
+                }
+                if std::mem::take(&mut this.vault_notice_due) {
+                    let left = personal_files::plain_left(&DATA_DIR, &personal_files::strip_for_vault(&this.settings));
+                    let text = if left {
+                        "Vault is on. Some history stays on this Mac until your account has it."
+                    } else {
+                        "Vault encrypted with Touch ID / macOS Keychain."
+                    };
+                    this.show_notice(text.into(), cx);
                 }
             });
         })

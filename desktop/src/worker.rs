@@ -1789,6 +1789,11 @@ pub fn account_storage(dir: &Path) -> AccountStorage {
     storage_with(dir, ACCOUNT_FILES)
 }
 
+/// Whether an engine folder holds a saved vault.
+pub fn vault_storage(dir: &Path) -> AccountStorage {
+    storage_with(dir, &["vault.enc"])
+}
+
 /// Whether `dir` holds one of `files`.
 pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
     let mut found = AccountStorage::Absent;

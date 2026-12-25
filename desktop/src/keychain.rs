@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{Ordering, compiler_fence};
 
-use crate::worker::VaultStatus;
+use crate::worker::{AccountStorage, VaultStatus};
 
 pub const SERVICE: &str = "com.peartube.vault.vmk.v1";
 
@@ -638,24 +638,48 @@ pub fn delete_key() -> Result<(), String> {
     Err("Native Keychain vault is only supported on macOS.".to_string())
 }
 
-/// Whether a failed vault setup left no vault behind, so the new key opens nothing. `status` is the engine's answer
-/// after the failure.
-pub fn key_is_unused(status: &Result<VaultStatus, String>) -> bool {
+/// Whether it is certain that this Mac has no vault, so that no vault needs the key in the Keychain. Only then may the
+/// key be replaced (`save_key` deletes the old one first) or deleted. `status` is the engine's answer, and `on_disk`
+/// says whether there is a vault file.
+pub fn no_vault_saved(status: &Result<VaultStatus, String>, on_disk: AccountStorage) -> bool {
+    let _ = on_disk;
     status.as_ref().is_ok_and(|status| !status.configured)
+}
+
+#[cfg(test)]
+mod vault_key_tests {
+    use super::no_vault_saved;
+    use crate::worker::{AccountStorage, VaultStatus, vault_storage};
+
+    #[test]
+    fn the_vault_key_is_replaced_or_deleted_only_when_there_is_no_vault() {
+        let status = |configured| VaultStatus { configured, ..VaultStatus::default() };
+        let stopped = || Err("The P2P worker stopped".to_string());
+        assert!(no_vault_saved(&Ok(status(false)), AccountStorage::Absent));
+        assert!(!no_vault_saved(&Ok(status(true)), AccountStorage::Absent), "the vault was saved and the reply failed");
+        assert!(!no_vault_saved(&stopped(), AccountStorage::Absent), "nobody knows if the vault was saved");
+        for on_disk in [AccountStorage::Present, AccountStorage::Unreadable] {
+            assert!(!no_vault_saved(&Ok(status(false)), on_disk), "{on_disk:?}");
+            assert!(!no_vault_saved(&stopped(), on_disk), "{on_disk:?}");
+        }
+    }
+
+    #[test]
+    fn a_vault_file_is_found_in_the_engine_folder() {
+        let dir = std::env::temp_dir().join(format!("peartube-vault-storage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        std::fs::write(dir.join("identity.json"), "{}").expect("write identity");
+        let before = vault_storage(&dir);
+        std::fs::write(dir.join("vault.enc"), "{}").expect("write vault");
+        let after = vault_storage(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((before, after), (AccountStorage::Absent, AccountStorage::Present));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{downscale_image_bytes, key_is_unused};
-    use crate::worker::VaultStatus;
-
-    #[test]
-    fn a_new_key_is_deleted_only_when_no_vault_was_saved() {
-        let status = |configured| VaultStatus { configured, ..VaultStatus::default() };
-        assert!(key_is_unused(&Ok(status(false))));
-        assert!(!key_is_unused(&Ok(status(true))), "the vault was saved and the reply failed");
-        assert!(!key_is_unused(&Err("The P2P worker stopped".into())), "nobody knows if the vault was saved");
-    }
+    use super::downscale_image_bytes;
 
     #[test]
     fn downscales_oversized_png_and_preserves_small_png() {

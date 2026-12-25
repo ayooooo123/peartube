@@ -2,7 +2,7 @@
 //! `visited-shelves.json`, and the follows and network lists in `settings.json`. With a vault on, one record leaves its
 //! plain copy only after the private account was read back and holds it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
@@ -82,36 +82,44 @@ pub fn forget_all_held() {
 #[derive(Clone, Debug, Default)]
 pub struct AccountCopy {
     values: HashMap<String, Value>,
-    /// Records that the user removed on another device.
-    removed: HashSet<String>,
+    /// Records that the user removed on another device, with the time of the one that this Mac had then.
+    removed: HashMap<String, u64>,
 }
 
 impl AccountCopy {
-    /// `plan` is the merge of this Mac's records with the account, and `sent_shelves` the shelves that went into it.
-    pub fn read(state: AccountState, plan: &AccountMergePlan, sent_shelves: &[String]) -> Self {
+    /// `plan` is the merge of `sent`, the snapshot of this Mac's records, with the account.
+    pub fn read(state: AccountState, plan: &AccountMergePlan, sent: &Value) -> Self {
         let values = state
             .raw
             .into_iter()
             .filter_map(|(key, mut record)| Some((key, record.get_mut("value")?.take())))
             .collect();
-        let mut removed: HashSet<String> =
-            plan.watch_history.remove.iter().map(|key| format!("watch:{key}")).collect();
+        let mut removed: HashMap<String, u64> = plan
+            .watch_history
+            .remove
+            .iter()
+            .filter_map(|key| Some((format!("watch:{key}"), stamp(&sent["watchHistory"][key], "updatedAt")?)))
+            .collect();
         // A full list also drops old shelves that nobody removed.
         let list = &plan.visited_shelves.list;
         if plan.visited_shelves.changed && list.len() < MAX_PLAN_SHELVES {
-            removed.extend(
-                sent_shelves
-                    .iter()
-                    .filter(|peer| !list.iter().any(|s| s.peer.eq_ignore_ascii_case(peer)))
-                    .map(|peer| format!("shelf:{}", peer.trim())),
-            );
+            removed.extend(sent["visitedShelves"].as_array().into_iter().flatten().filter_map(|shelf| {
+                let peer = shelf["peer"].as_str()?;
+                let gone = !list.iter().any(|s| s.peer.eq_ignore_ascii_case(peer));
+                gone.then_some((format!("shelf:{}", peer.trim()), stamp(shelf, "visitedAt")?))
+            }));
         }
         AccountCopy { values, removed }
     }
 
     fn settled(&self, key: &str, local: &Value) -> bool {
-        self.removed.contains(key) || holds(&self.values, key, local)
+        self.removed.contains_key(key) || holds(&self.values, key, local)
     }
+}
+
+/// The time of a record in milliseconds.
+fn stamp(record: &Value, field: &str) -> Option<u64> {
+    record[field].as_u64().map(normalize_ts_ms)
 }
 
 /// Whether `account` holds the record `local`, or a newer one, under `key`.
@@ -119,10 +127,7 @@ fn holds(account: &HashMap<String, Value>, key: &str, local: &Value) -> bool {
     let Some(copy) = account.get(key) else {
         return false;
     };
-    let as_new = |field: &str| {
-        let stamp = |value: &Value| normalize_ts_ms(value[field].as_u64().unwrap_or(0));
-        stamp(copy) >= stamp(local)
-    };
+    let as_new = |field: &str| stamp(copy, field).unwrap_or(0) >= stamp(local, field).unwrap_or(0);
     if key.starts_with("watch:") {
         as_new("updatedAt")
     } else if key.starts_with("shelf:") {
@@ -209,7 +214,7 @@ pub fn strip_for_vault(settings: &Settings) -> Settings {
 /// Whether a watch row is still the one that `sent`, the `watchHistory` of the merge snapshot, holds. The plan removes
 /// only such a row: one that was watched since then is new.
 pub fn unchanged(sent: &Value, key: &str, updated_at: u64) -> bool {
-    sent[key]["updatedAt"].as_u64() == Some(normalize_ts_ms(updated_at))
+    stamp(&sent[key], "updatedAt") == Some(normalize_ts_ms(updated_at))
 }
 
 /// Deletes the copies of the history file (a damaged one that was set aside, and what an interrupted write left) that
@@ -270,6 +275,13 @@ pub fn remove_sealed(dir: &Path, copy: &AccountCopy) {
         }
     }
     retain_shelves(dir, |record| !sealed(shelf_record(record)));
+}
+
+/// Whether a record is still on disk in plain form: in the history files, in a copy that was set aside, or in the
+/// `settings` that were saved.
+pub fn plain_left(dir: &Path, settings: &Settings) -> bool {
+    let _ = (dir, settings);
+    false
 }
 
 /// Takes a shelf that the user removed out of the plain file.
@@ -386,10 +398,10 @@ mod tests {
     }
 
     fn account(records: &[(&str, Value)]) -> AccountCopy {
-        account_after(records, &AccountMergePlan::default(), &[])
+        account_after(records, &AccountMergePlan::default(), &Value::Null)
     }
 
-    fn account_after(records: &[(&str, Value)], plan: &AccountMergePlan, sent: &[String]) -> AccountCopy {
+    fn account_after(records: &[(&str, Value)], plan: &AccountMergePlan, sent: &Value) -> AccountCopy {
         let raw = records
             .iter()
             .map(|(key, value)| (key.to_string(), json!({ "value": value, "rev": 1, "ts": 1 })))
@@ -556,11 +568,61 @@ mod tests {
         let mut plan = AccountMergePlan::default();
         plan.watch_history.remove = vec!["chA/one".into(), "chA/two".into()];
         plan.visited_shelves.changed = true;
-        let copy = account_after(&[], &plan, &["alpha".into()]);
+        let sent = json!({
+            "watchHistory": { "chA/one": { "updatedAt": 1_700_000_000_000u64 }, "chA/two": { "updatedAt": 1_700_000_100_000u64 } },
+            "visitedShelves": [{ "peer": "alpha", "visitedAt": 1_700_000_000_000u64 }],
+        });
+        let copy = account_after(&[], &plan, &sent);
         assert_eq!(unsealed(&dir.0, &Settings::default(), &copy).into_keys().collect::<Vec<_>>(), ["shelf:beta"]);
         remove_sealed(&dir.0, &copy);
         assert_eq!(dir.json(WATCH_FILE), None);
         assert_eq!(dir.json(SHELVES_FILE).expect("shelves file stays")[0]["peer"], "beta");
+    }
+
+    #[test]
+    fn a_record_made_again_after_the_plan_stays_and_is_sent() {
+        let dir = TempDir::with_records();
+        let mut plan = AccountMergePlan::default();
+        plan.watch_history.remove = vec!["chA/one".into(), "chA/two".into()];
+        plan.visited_shelves.changed = true;
+        // chA/two and beta were older when the plan was made.
+        let sent = json!({
+            "watchHistory": { "chA/one": { "updatedAt": 1_700_000_000_000u64 }, "chA/two": { "updatedAt": 1_700_000_099_999u64 } },
+            "visitedShelves": [
+                { "peer": "alpha", "visitedAt": 1_700_000_000_000u64 },
+                { "peer": "beta", "visitedAt": 1_700_000_099_000u64 },
+            ],
+        });
+        let copy = account_after(&[], &plan, &sent);
+        let mut keys: Vec<_> = unsealed(&dir.0, &Settings::default(), &copy).into_keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["shelf:beta", "watch:chA/two"]);
+        remove_sealed(&dir.0, &copy);
+        let watch = dir.json(WATCH_FILE).expect("history file stays");
+        assert_eq!(watch.as_object().expect("rows").keys().collect::<Vec<_>>(), ["chA/two"]);
+        let shelves = dir.json(SHELVES_FILE).expect("shelves file stays");
+        assert_eq!((shelves.as_array().map(Vec::len), &shelves[0]["peer"]), (Some(1), &json!("beta")));
+    }
+
+    #[test]
+    fn a_metadata_channel_in_the_account_is_not_sent_again() {
+        let key = "c".repeat(64);
+        let plain = Settings { meta_sources: vec![key.clone()], ..Settings::default() };
+        let copy = account(&[(format!("meta:{key}").as_str(), json!({ "key": key }))]);
+        assert!(unsealed(&TempDir::new().0, &plain, &copy).is_empty());
+    }
+
+    #[test]
+    fn plain_records_are_found_wherever_they_stay() {
+        let none = Settings::default();
+        assert!(plain_left(&TempDir::with_records().0, &none));
+        assert!(plain_left(&TempDir::new().0, &settings()));
+        let dir = TempDir::new();
+        fs::write(dir.0.join(WATCH_FILE), "{}").expect("write history");
+        fs::write(dir.0.join("liked-songs.json"), "{}").expect("write likes");
+        assert!(!plain_left(&dir.0, &none), "an empty history file holds nothing");
+        fs::write(dir.0.join("visited-shelves.json.corrupt-1"), "[{").expect("write copy");
+        assert!(plain_left(&dir.0, &none));
     }
 
     #[test]

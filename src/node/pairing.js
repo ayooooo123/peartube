@@ -17,6 +17,7 @@ import {
   derivePairSessionKey,
   encryptPairPayload
 } from '../pairing.js'
+import { createRemovalWatch } from './device-removal.js'
 import { createCandidateHost } from './pair-candidate-host.js'
 import { createCandidateDialer } from './pair-candidate-dialer.js'
 import { zeroizeBuf } from './pair-transport.js'
@@ -30,7 +31,8 @@ export function createDevicePairing(
     claimWithSeed = null,
     claimWithMnemonic = null,
     verifyCandidateLink = null,
-    inWriterOrder = (fn) => fn()
+    inWriterOrder = (fn) => fn(),
+    removal = createRemovalWatch(ctx)
   } = {}
 ) {
   let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
@@ -67,7 +69,7 @@ export function createDevicePairing(
   }
 
   const candHost = createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLink })
-  const candDialer = createCandidateDialer(ctx, { notify, emitEvent })
+  const candDialer = createCandidateDialer(ctx, { notify, emitEvent, removal })
 
   function shownJoining() {
     let newest = null
@@ -265,6 +267,10 @@ export function createDevicePairing(
 
   ctx.net.connListeners.add(servePairOnConn)
   const unsubLock = ctx.identity.onVaultLock(() => endActive('Vault locked'))
+  // The reason goes to the new device, so it names the other one.
+  const unsubRemoved = removal?.onRemoved(() =>
+    endActive('The other device was removed from the account')
+  )
 
   function start({
     mode = 'inviter',
@@ -284,6 +290,7 @@ export function createDevicePairing(
     if (!idVault) {
       throw new Error('Unlock your vault before adding a device')
     }
+    removal?.checkKnown()
     candHost.cancel('replaced')
     endActive('Replaced by a new pairing session')
     const boundedTtl = Math.min(Math.max(15_000, Number(ttlMs) || PAIR_DEFAULT_TTL_MS), 15 * 60_000)
@@ -322,6 +329,8 @@ export function createDevicePairing(
   }
 
   async function approve(requestId) {
+    // The removal already closed the request: say why instead of "no matching request".
+    removal?.checkKnown()
     if (!active?.pending && candDialer.hasAccepting()) {
       return candDialer.approve(requestId)
     }
@@ -332,6 +341,14 @@ export function createDevicePairing(
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
       throw new Error('Vault is locked')
+    }
+    // An accepted device waits for nothing here. A failed check keeps the request for another try.
+    const checking = removal?.check()
+    if (checking) {
+      await checking
+      if (active !== cur || cur.pending !== req) {
+        throw new Error('No matching pairing request waiting for approval')
+      }
     }
     const idVault = ctx.identity.idVault
     const sessionKey = derivePairSessionKey(cur.inviteEncKey, {
@@ -374,6 +391,19 @@ export function createDevicePairing(
           indexer: true
         })
       ).catch(() => {})
+    }
+    // The removal can arrive during the grant: the secret leaves this device only below.
+    try {
+      await removal?.check()
+    } catch (err) {
+      req.resolve({
+        approved: false,
+        nonce: ZERO_NONCE,
+        ciphertext: b4a.alloc(0),
+        error: 'The other device could not approve the link'
+      })
+      if (active === cur) endActive('Pairing session cancelled')
+      throw err
     }
     req.resolve({
       approved: true,
@@ -452,6 +482,8 @@ export function createDevicePairing(
     },
     close: () => {
       unsubLock()
+      unsubRemoved?.()
+      removal?.close()
       ctx.net.connListeners.delete(servePairOnConn)
       candHost.close()
       candDialer.close()

@@ -85,7 +85,7 @@ test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
     account: { open: async () => {}, claimDevice: async () => {} },
     life: { closing: false },
     update: () => {}
-  })
+  }, { removal: null })
   const holds = (topic) => [...lan.values()].some((held) => held.equals(topic))
 
   const waiting = createPairInvite({ peerKey: NOWHERE })
@@ -133,7 +133,7 @@ test('a pairing dial leaves only the peer it named', async (t) => {
     account: { open: async () => {}, claimDevice: async () => {} },
     life: { closing: false },
     update: () => {}
-  })
+  }, { removal: null })
   const node = createNodeRuntime({
     net: { swarm, lan: null, peerConns: new Set(), connListeners: new Set() },
     life: { closing: false }
@@ -188,7 +188,7 @@ test('pairing and cast each leave only their own join of a peer', async (t) => {
       account: { open: async () => {}, claimDevice: async () => {} },
       life,
       update: () => {}
-    })
+    }, { removal: null })
     const node = createNodeRuntime({ net, life })
     const tv = 'ef'.repeat(32)
     const join = (timeoutMs) =>
@@ -345,7 +345,7 @@ function fakeDevice({ grants = null, inWriterOrder = undefined } = {}) {
     life: { closing: false },
     update: () => hooks.update()
   }
-  const pairing = createDevicePairing(ctx, { inWriterOrder })
+  const pairing = createDevicePairing(ctx, { inWriterOrder, removal: null })
   return {
     keyPair,
     key: b4a.toString(keyPair.publicKey, 'hex'),

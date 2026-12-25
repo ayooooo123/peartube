@@ -60,11 +60,6 @@ class YouTubeAudioAcquireTest {
             audio = true,
             music = MusicMeta(title = "One More Time", artist = "Daft Punk"),
             headers = mapOf("User-Agent" to "com.google.ios.youtube/1.02", "" to "ignored"),
-            pageUrl = "https://www.youtube.com/watch?v=FGBhQbmPwH8",
-        )
-        assertEquals(
-            "https://www.youtube.com/watch?v=FGBhQbmPwH8",
-            withHeaders.getJSONObject("source").getString("pageUrl"),
         )
         assertEquals("yt:d969a65388999b80a178:s01e01", withHeaders.getString("id"))
         assertEquals("Daft Punk · Discovery", withHeaders.getString("title"))

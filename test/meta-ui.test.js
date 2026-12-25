@@ -39,6 +39,7 @@ function makePeerMeta ({ includePeerStats = true } = {}) {
 async function startMetaServer (t, opts = {}) {
   const { meta, stats } = makePeerMeta(opts)
   const srv = createApi({
+    loopbackOwner: true,
     node: {
       privateRouting: false,
       meta,

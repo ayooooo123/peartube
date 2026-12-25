@@ -676,6 +676,7 @@ test('relay E2E: unconfigured inert, stub search+mirror one-level staging, mb: a
       PEARTUBE_STORAGE: storage,
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
       // An OS-assigned port, so this test never collides with a relay already bound to the default 50300.
       PEARTUBE_SLSK_LISTEN_PORT: '0'
@@ -713,7 +714,7 @@ test('relay E2E: unconfigured inert, stub search+mirror one-level staging, mb: a
   const call = async (method, path, body) => {
     const res = await fetch(base + path, {
       method,
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+      headers: { authorization: 'Bearer synthetic', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined
     })
     return { status: res.status, data: await res.json() }

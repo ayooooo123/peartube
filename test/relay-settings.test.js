@@ -20,7 +20,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
-import { get as httpsGet } from 'node:https'
+import { request as httpsRequest } from 'node:https'
 import { createServer } from 'node:net'
 import { createSocket } from 'node:dgram'
 import { tmpdir } from 'node:os'
@@ -101,6 +101,7 @@ async function startRelay (testnet, extraEnv = {}) {
       PEARTUBE_STORAGE: storage,
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
       ...extraEnv
     },
@@ -115,7 +116,7 @@ async function startRelay (testnet, extraEnv = {}) {
   })
   const base = 'http://127.0.0.1:' + apiPort
   const call = async (method, path, body) => {
-    const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+    const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic' }, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: res.status, data: await res.json() }
   }
   return {
@@ -383,7 +384,7 @@ test('a closed acquirer never announces a download that finished after it closed
   result.pass = true
 })
 
-test('relay serves bare-https TLS from storage PEMs with /ca.crt, LAN settingsOpen, and https:// Stremio links', { timeout: 60_000 }, async t => {
+test('relay serves bare-https TLS from storage PEMs with /ca.crt, LAN saves without a token, and https:// Stremio links', { timeout: 60_000 }, async t => {
   const result = results.tls = { pass: false }
   const testnet = await createTestnet(3)
   t.after(() => testnet.destroy())
@@ -398,7 +399,7 @@ test('relay serves bare-https TLS from storage PEMs with /ca.crt, LAN settingsOp
   const ca = readFileSync(join(storage, 'ca.crt'))
 
   // The acquire source below is a loopback server: the relay must opt in to private URLs (src/ssrf.js).
-  const relay = await startRelay(testnet, { PEARTUBE_STORAGE: storage, PEARTUBE_API_PORT: String(apiPort), PEARTUBE_HTTPS_PORT: String(httpsPort), PEARTUBE_ALLOW_PRIVATE_URLS: '1' })
+  const relay = await startRelay(testnet, { PEARTUBE_STORAGE: storage, PEARTUBE_API_PORT: String(apiPort), PEARTUBE_HTTPS_PORT: String(httpsPort), PEARTUBE_ALLOW_PRIVATE_URLS: '1', PEARTUBE_API_TOKEN: '' })
   t.after(() => relay.stop())
 
   const caRes = await fetch(`http://127.0.0.1:${apiPort}/ca.crt`)
@@ -406,18 +407,19 @@ test('relay serves bare-https TLS from storage PEMs with /ca.crt, LAN settingsOp
   assert.equal(caRes.headers.get('content-type'), 'application/x-x509-ca-cert')
   assert.deepEqual(Buffer.from(await caRes.arrayBuffer()), ca, 'plain HTTP serves /ca.crt for one-tap device trust')
 
-  const getTlsJson = path => new Promise((resolve, reject) => {
-    httpsGet(`https://127.0.0.1:${httpsPort}${path}`, { ca }, res => {
+  const tlsJson = (method, path, body) => new Promise((resolve, reject) => {
+    httpsRequest(`https://127.0.0.1:${httpsPort}${path}`, { method, ca, headers: { 'content-type': 'application/json' } }, res => {
       const chunks = []
       res.on('data', c => chunks.push(c))
       res.on('end', () => resolve({ status: res.statusCode, data: JSON.parse(Buffer.concat(chunks).toString()) }))
-    }).on('error', reject)
+    }).on('error', reject).end(body && JSON.stringify(body))
   })
+  const getTlsJson = path => tlsJson('GET', path)
 
   const st = await getTlsJson('/v1/status')
   assert.equal(st.status, 200)
-  assert.equal(st.data.settingsOpen, true, 'bare-https unwraps HTTPSSocket.socket.remoteAddress for LAN settings')
-  assert.equal((await getTlsJson('/v1/settings')).status, 200)
+  assert.equal(st.data.settingsOpen, false, 'settings need a token')
+  assert.equal((await getTlsJson('/v1/settings')).status, 403)
 
   const src = createHttpServer((req, res) => {
     res.writeHead(200, { 'content-length': '1024' })
@@ -425,7 +427,9 @@ test('relay serves bare-https TLS from storage PEMs with /ca.crt, LAN settingsOp
   })
   await new Promise(resolve => src.listen(0, '127.0.0.1', resolve))
   t.after(() => src.close())
-  const job = await relay.send('POST', '/v1/acquire', { id: 'imdb:tt0133093', title: 'The Matrix 1999', source: { url: `http://127.0.0.1:${src.address().port}/matrix.mkv` } })
+  const save = await tlsJson('POST', '/v1/acquire', { id: 'imdb:tt0133093', title: 'The Matrix 1999', source: { url: `http://127.0.0.1:${src.address().port}/matrix.mkv` } })
+  assert.equal(save.status, 200, `bare-https unwraps HTTPSSocket.socket.remoteAddress for LAN saves: ${JSON.stringify(save.data)}`)
+  const job = save.data
   await until(async () => (await relay.get(`/v1/jobs/${job.jobId}`)).status === 'done', 20_000, 'matrix acquired')
 
   const catTls = (await getTlsJson('/catalog/movie/peartube-movies.json')).data

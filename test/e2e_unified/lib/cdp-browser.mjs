@@ -334,7 +334,8 @@ export async function launchBrowser (opts = {}) {
 
   let usedFirstTab = false
   return {
-    async openPage (url = '') {
+    // `token`: the page starts signed in to a relay with that token.
+    async openPage (url = '', { token = '' } = {}) {
       let target = firstTarget
       let isSecondary = false
       if (usedFirstTab) {
@@ -355,6 +356,11 @@ export async function launchBrowser (opts = {}) {
       })
       const vp = opts.viewport === undefined ? { width: 1440, height: 900, mobile: false } : opts.viewport
       if (vp) await controller.setViewport(vp.width, vp.height, vp)
+      if (token) {
+        await session.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `if (location.protocol.startsWith('http')) localStorage.setItem('peartube.token', ${JSON.stringify(token)})`
+        })
+      }
       if (url) await controller.goto(url)
       return controller
     },

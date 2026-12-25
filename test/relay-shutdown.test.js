@@ -160,6 +160,7 @@ async function startRelay (t, plugins, extraEnv = {}, script = join(root, 'bin/r
       PEARTUBE_STORAGE: storage,
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
       ...extraEnv
     },
@@ -286,7 +287,7 @@ function watchFolder (t, count) {
   return dir
 }
 
-const putSettings = (relay, body) => fetch(relay.base + '/v1/settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+const putSettings = (relay, body) => fetch(relay.base + '/v1/settings', { method: 'PUT', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic' }, body: JSON.stringify(body) })
 
 // Sends a settings change and does not wait for the reply: the case goes on while the change is still applying.
 function change (relay, body) {
@@ -313,7 +314,7 @@ async function signalDuringRestart (t, stopMs) {
   const relay = await startRelay(t, { '10-slow.mjs': slowPlugin(stopMs), '20-fail.mjs': failPlugin })
   await relay.seen('relay ready', l => l.msg === 'relay ready')
   // No reply is expected: shutdown closes the API while the restart runs.
-  fetch(relay.base + '/v1/restart', { method: 'POST', headers: { 'content-type': 'application/json' } }).catch(() => {})
+  fetch(relay.base + '/v1/restart', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic' } }).catch(() => {})
   await relay.seen('the restart reached the slow stop', probeEvent('stop-started', 'slow'))
   relay.signal()
   return relay.ended

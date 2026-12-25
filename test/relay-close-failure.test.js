@@ -95,6 +95,7 @@ async function startRelay (t, probe = {}) {
       PEARTUBE_STORAGE: storage,
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -150,7 +151,7 @@ async function startRelay (t, probe = {}) {
 
 const namesOf = run => run.events.map(e => e.event)
 const traceOf = run => `\n${namesOf(run).join(', ') || '(no probe events)'}\n${run.errors.slice(-5).join('\n')}`
-const json = { 'content-type': 'application/json' }
+const json = { 'content-type': 'application/json', authorization: 'Bearer synthetic' }
 
 // What every case must show once the relay has ended: one node only, which was asked to close once and whose store
 // was still open at exit, the failure on stderr with its reason, and an exit 1 that the relay made itself.

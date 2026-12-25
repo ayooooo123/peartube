@@ -334,7 +334,7 @@ test('cdp-browser.mjs: drives live relay Web UI with zero console or page errors
   try {
     const browser = await launchBrowser()
     try {
-      const page = await browser.openPage(relay.url)
+      const page = await browser.openPage(relay.url, { token: relay.token })
       try {
         const title = await page.evalJs('document.title')
         assert.equal(title, 'PearTube')
@@ -489,7 +489,7 @@ test('cdp-browser.mjs & relay-harness.mjs regression: reject pending CDP RPC on 
 
     const browser = await launchBrowser()
     try {
-      const page = await browser.openPage(relay.url)
+      const page = await browser.openPage(relay.url, { token: relay.token })
       assert.equal(await page.evalJs('1 + 1'), 2)
       const stuckRpc = page.evalJs('new Promise(() => {})')
       const rejection = assert.rejects(stuckRpc, /CDP WebSocket/)

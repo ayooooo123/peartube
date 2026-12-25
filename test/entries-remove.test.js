@@ -60,13 +60,13 @@ test('album delete in the import folder: mirrored folders go for good, owner fol
   const port = 8300 + Math.floor(Math.random() * 400)
   const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
-    env: { ...process.env, PEARTUBE_STORAGE: storage, PEARTUBE_WATCH_DIR: watch, PEARTUBE_API_PORT: String(port), PEARTUBE_LAN_HOST: '127.0.0.1', PEARTUBE_API_TOKEN: '' },
+    env: { ...process.env, PEARTUBE_STORAGE: storage, PEARTUBE_WATCH_DIR: watch, PEARTUBE_API_PORT: String(port), PEARTUBE_LAN_HOST: '127.0.0.1', PEARTUBE_API_TOKEN: 'synthetic' },
     stdio: ['ignore', 'pipe', 'pipe']
   })
   const errors = []
   createInterface({ input: proc.stderr }).on('line', line => errors.push(line))
   const call = async (method, path, body) => {
-    const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
+    const res = await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: { authorization: 'Bearer synthetic', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined })
     return { status: res.status, data: await res.json() }
   }
   const rows = async () => (await call('GET', '/v1/entries')).data.results

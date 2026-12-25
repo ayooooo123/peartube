@@ -69,7 +69,7 @@ async function fetchStream (relay, streamUrl, init = {}) {
 async function openBrowserPage (defer, url, opts = {}) {
   const browser = await launchBrowser(opts)
   defer(() => browser.close())
-  const page = await browser.openPage(url)
+  const page = await browser.openPage(url, { token: opts.token })
   defer(() => page.close())
   return page
 }
@@ -489,7 +489,7 @@ test('T2-F8-02: Web UI #settings invalid provider/indexer input shows inline #ex
   const relay = await startRelay({ runtime: RUNTIME })
   defer(() => relay.close())
 
-  const page = await openBrowserPage(defer, `${relay.url}/#settings`)
+  const page = await openBrowserPage(defer, `${relay.url}/#settings`, { token: relay.token })
   await page.waitForSelector('#externalSettingsCard', { visible: true })
   await page.waitForSelector('#extDebridKey', { visible: true })
   await page.waitForSelector('#extIxUrl', { visible: true })
@@ -528,7 +528,7 @@ test('T2-F8-03: Web UI Find short/empty & nonexistent query renders graceful emp
   const relay = await startRelay({ runtime: RUNTIME })
   defer(() => relay.close())
 
-  const page = await openBrowserPage(defer, `${relay.url}/#search`)
+  const page = await openBrowserPage(defer, `${relay.url}/#search`, { token: relay.token })
   await page.waitForSelector('#srcInput', { visible: true })
 
   await page.type('#srcInput', 'a', { clear: true })
@@ -564,7 +564,7 @@ test('T2-F8-04: Web UI dialog#extSourcesDlg displays indexer error cleanly and c
     }
   })
 
-  const page = await openBrowserPage(defer, `${relay.url}/#discover`)
+  const page = await openBrowserPage(defer, `${relay.url}/#discover`, { token: relay.token })
   await page.waitForSelector('#extBrowseMovies', { visible: true })
   await page.click('#extBrowseMovies')
   await page.waitForSelector('#extBrowseList .item', { visible: true })
@@ -621,7 +621,7 @@ test('T2-F8-05: Web UI browser never leaks direct requests to external hosts dur
     }
   })
 
-  const page = await openBrowserPage(defer, `${relay.url}/#discover`)
+  const page = await openBrowserPage(defer, `${relay.url}/#discover`, { token: relay.token })
   await page.waitForSelector('#extBrowseMovies', { visible: true })
   await page.click('#extBrowseMovies')
   await page.waitForSelector('#extBrowseList .item', { visible: true })

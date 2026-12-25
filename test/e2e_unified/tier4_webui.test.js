@@ -334,7 +334,7 @@ test('S5.2 Web UI: Unified Find & Discover -> #extSourcesDlg -> embedded BitTorr
 
   const browser = await launchBrowser()
   cleanups.push(() => browser.close())
-  const page = await browser.openPage(relayA.url)
+  const page = await browser.openPage(relayA.url, { token: relayA.token })
   cleanups.push(() => page.close())
 
   // Browse Discover -> Movies -> Sources -> Play via embedded BitTorrent -> Save to PearTube.
@@ -491,7 +491,7 @@ test('S5.3 Web UI: Two-peer P2P magnet index discovery on Peer B UI with zero ex
 
   const browser = await launchBrowser()
   cleanups.push(() => browser.close())
-  const pageB = await browser.openPage(relayB.url)
+  const pageB = await browser.openPage(relayB.url, { token: relayB.token })
   cleanups.push(() => pageB.close())
 
   await pageB.click('a[data-tab="discover"]')

@@ -56,7 +56,7 @@ test('channels, gossip discovery, cross-channel magnet seeding, reciprocity, Str
   // Main relay acts as the Directory Hub (advertising Creator A's channel in BOTH its tracker and channel, plus temporary listing/unlisting).
   const directory = await createNode({ storage: tmp('directory'), bootstrap: testnet.bootstrap })
   nodes.push(directory)
-  const apiDir = createApi({ node: directory, acquirer: null })
+  const apiDir = createApi({ node: directory, acquirer: null, loopbackOwner: true })
   await new Promise(resolve => apiDir.listen(0, '127.0.0.1', resolve))
   apis.push(apiDir)
   const baseDir = `http://127.0.0.1:${apiDir.address().port}`

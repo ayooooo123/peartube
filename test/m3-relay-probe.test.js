@@ -265,6 +265,7 @@ test('Bug 9: bin/relay.js applies PEARTUBE_CACHE_MAX_GB on startup and across /v
       PEARTUBE_BOOTSTRAP: '127.0.0.1:1',
       PEARTUBE_LAN: '0',
       PEARTUBE_CACHE_MAX_GB: '3',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_PLUGINS_DIR: pluginsDir
     },
     stdio: ['ignore', 'pipe', 'pipe']
@@ -307,7 +308,7 @@ test('Bug 9: bin/relay.js applies PEARTUBE_CACHE_MAX_GB on startup and across /v
   const st1 = await (await fetch(`${base}/v1/status`)).json()
   assert.equal(st1.cacheMaxBytes, 3_000_000_000, 'startup applies PEARTUBE_CACHE_MAX_GB')
 
-  const restartRes = await fetch(`${base}/v1/restart`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  const restartRes = await fetch(`${base}/v1/restart`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic' }, body: '{}' })
   assert.equal(restartRes.status, 200)
   const st2 = await (await fetch(`${base}/v1/status`)).json()
   assert.equal(st2.cacheMaxBytes, 3_000_000_000, '/v1/restart preserves PEARTUBE_CACHE_MAX_GB')

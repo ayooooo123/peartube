@@ -114,7 +114,7 @@ async function openUiPage (t, relay, hashPath = '') {
   const browser = await launchBrowser()
   onCleanup(t, () => browser.close())
   const target = hashPath ? `${relay.url}/${hashPath}` : relay.url
-  const page = await browser.openPage(target)
+  const page = await browser.openPage(target, { token: relay.token })
   onCleanup(t, () => page.close())
   return { browser, page }
 }

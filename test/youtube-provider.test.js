@@ -98,6 +98,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
       PEARTUBE_WATCH_DIR: watchDir,
       PEARTUBE_API_PORT: String(apiPort),
       PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_API_TOKEN: 'synthetic',
       PEARTUBE_BOOTSTRAP: testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(','),
       PEARTUBE_SLSK_LISTEN_PORT: '0'
     },
@@ -123,7 +124,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   const call = async (method, path, body) => {
     const res = await fetch(base + path, {
       method,
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+      headers: { authorization: 'Bearer synthetic', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined
     })
     return { status: res.status, data: await res.json() }
@@ -169,7 +170,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   // 2. Streamed: each source's part is sent when that source finishes, not when the last one does. Here the peer
   // source fails at once (not set up) and YouTube takes 1.5 s, so the first event must arrive about 1.5 s before
   // the second; a reply held back until the end has them together.
-  const sse = await fetch(base + '/v1/search/sources', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'slow blue train', sources: ['soulseek', 'youtube'], stream: true }) })
+  const sse = await fetch(base + '/v1/search/sources', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic' }, body: JSON.stringify({ query: 'slow blue train', sources: ['soulseek', 'youtube'], stream: true }) })
   assert.match(sse.headers.get('content-type'), /text\/event-stream/)
   const events = []
   const reader = sse.body.getReader()
@@ -275,10 +276,10 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   rmSync(mine, { recursive: true })
 
   // The picture route is the owner's: another site's page is refused; an id with no picture is 204, not an error.
-  const evil = await fetch(base + '/v1/providers/youtube/thumb/aaaaaaaaaa1', { headers: { origin: 'http://evil.example' } })
+  const evil = await fetch(base + '/v1/providers/youtube/thumb/aaaaaaaaaa1', { headers: { origin: 'http://evil.example', authorization: 'Bearer synthetic' } })
   assert.equal(evil.status, 403)
   assert.equal(evil.headers.get('access-control-allow-origin'), null)
-  assert.equal((await fetch(base + '/v1/providers/youtube/thumb/x')).status, 204)
+  assert.equal((await fetch(base + '/v1/providers/youtube/thumb/x', { headers: { authorization: 'Bearer synthetic' } })).status, 204)
 
   // 5. Delete the album: files go, and the next scan imports nothing.
   const removed = await call('POST', '/v1/entries/remove', { keys: entries.map(e => e.key) })

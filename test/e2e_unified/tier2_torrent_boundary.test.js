@@ -214,7 +214,7 @@ test('F1.B4: requireOwner rejects missing token (401), foreign Origin (403), and
   })
   assert.equal(badOrigin.status, 403)
 
-  const openRelay = await startRelay({ runtime: RUNTIME })
+  const openRelay = await startRelay({ runtime: RUNTIME, token: '' })
   defer(() => openRelay.close())
   const hostUrl = new URL(openRelay.url)
   const reboundStatus = await new Promise((resolve, reject) => {

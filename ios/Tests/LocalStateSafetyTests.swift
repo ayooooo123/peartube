@@ -260,6 +260,13 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertFalse(exists(music))
     }
 
+    func testAQueueWithTheSameTimeInTheAccountReplacesTheFileFromBeforeTheLink() async throws {
+        try await linkOnce()
+        let model = try await startAgain(account: .hasEqualQueue, vault: true)
+        XCTAssertEqual(model.status["accountQueue"] as? [String], ["other"])
+        XCTAssertFalse(exists(music))
+    }
+
     func testAQueueChangeAfterTheLinkIsNoLongerFromBeforeIt() async throws {
         let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
         try await linkWithWords(model)
@@ -715,7 +722,7 @@ final class LocalStateSafetyTests: XCTestCase {
     /// How the fake account answers a write.
     private enum Account: String {
         case stores, refuses, forgets, refusesFirstHistoryWrite, hasNewerHistory, hasNewerQueue
-        case linksToAQueue, linksToNoQueue, linksToOwnSettings, hasOlderQueue, deletedQueue, skipsQueueWrites, arrivesLate
+        case linksToAQueue, linksToNoQueue, linksToOwnSettings, hasOlderQueue, hasEqualQueue, deletedQueue, skipsQueueWrites, arrivesLate
     }
 
     @discardableResult
@@ -768,6 +775,7 @@ final class LocalStateSafetyTests: XCTestCase {
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
             if (mode === 'hasOlderQueue') raw['music:state'] = { value: { queueKeys: ['t3'], order: [0], updatedAt: 1600000000000 } }
+            if (mode === 'hasEqualQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1700000000000 } }
             const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             const historyWrites = []
             const storedTwice = []

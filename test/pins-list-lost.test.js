@@ -17,9 +17,16 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { createPinList } from '../src/node/pin-list.js'
 import { BLOB_BLOCK_SIZE } from '../src/protocol.js'
 import { writeJsonState } from '../src/state-file.js'
+
+// An engine without this module keeps one unprotected list. Each test then fails for that reason, not on the import.
+const pinListFile = new URL('../src/node/pin-list.js', import.meta.url)
+const pinList = existsSync(pinListFile) ? await import(pinListFile.href) : null
+function createPinList(...args) {
+  assert.ok(pinList, 'the engine has no protected list of downloads')
+  return pinList.createPinList(...args)
+}
 
 const BLOCKS = 3
 const LIST = 'pins.json'

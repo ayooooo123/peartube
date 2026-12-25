@@ -2354,14 +2354,14 @@ class MusicPlayerController(
                         durationMs = ps.durationMs ?: cur.durationMs,
                         playing = ps.playing && !gaveUp,
                         buffering = ps.buffering && ps.error == null && !gaveUp,
-                        // A read that gave up names why from the song and its own entry; a player error keeps the
-                        // screen's own text for the track that failed.
+                        // A failing read names why from the song and its own entry; the player's own error keeps the
+                        // screen's text for the track that failed.
                         error = when {
+                            readFailure != null && (gaveUp || ps.error != null) ->
+                                openedSource?.let { (_, entry) -> songFailureText(readFailure, entry) }
                             ps.error != null ->
                                 ps.error?.let(LocalStreamProxy::playbackError)
                                     ?.let { reason -> cur.currentTrack?.let { openFailure(it, reason) } ?: reason }
-                            gaveUp ->
-                                openedSource?.let { (_, entry) -> readFailure?.let { songFailureText(it, entry) } }
                             else -> null
                         },
                         audioCodec = activeAudioCodec ?: cur.audioCodec,

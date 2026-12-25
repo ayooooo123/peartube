@@ -2,8 +2,11 @@
 //! optional blind relays, DHT bootstrap, LAN discovery (on by default on fresh installs),
 //! and private routing. Kept in private settings.json, never inside Corestore.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::personal_files;
 use crate::worker::DATA_DIR;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -99,13 +102,7 @@ impl Settings {
     /// Account Autobee (`account-store/`) is the single source of truth on disk.
     pub fn save_for_vault(&self, vault_configured: bool) -> Result<(), String> {
         let to_write = if vault_configured {
-            let mut stripped = self.clone();
-            stripped.mnemonic.clear();
-            stripped.sources.clear();
-            stripped.meta_sources.clear();
-            stripped.relay_through.clear();
-            stripped.bootstrap.clear();
-            stripped
+            personal_files::strip_held(self, &HashMap::new())
         } else {
             let mut clean = self.clone();
             clean.mnemonic.clear();

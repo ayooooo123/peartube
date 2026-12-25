@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::media_source::{DownloadSource, download_source};
+use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
@@ -5984,8 +5985,7 @@ impl PearTube {
     }
 
     fn purge_plaintext_personal_files(&mut self) {
-        let _ = std::fs::remove_file(DATA_DIR.join("watch-history.json"));
-        let _ = std::fs::remove_file(DATA_DIR.join("visited-shelves.json"));
+        personal_files::remove_sealed(&DATA_DIR, &AccountCopy::default());
         let _ = self.settings.save_for_vault(true);
     }
 
@@ -6155,7 +6155,13 @@ impl PearTube {
             keychain::zeroize_string(&mut vmk_hex);
 
             if setup_res.is_err() {
-                let _ = run_blocking(keychain::delete_key).await;
+                let status = match worker() {
+                    Ok(w) => w.vault_status().await,
+                    Err(err) => Err(err),
+                };
+                if keychain::key_is_unused(&status) {
+                    let _ = run_blocking(keychain::delete_key).await;
+                }
             }
 
             let succeeded = setup_res.is_ok();
@@ -9797,31 +9803,11 @@ impl Drop for PearTube {
     }
 }
 
-fn normalize_meta_key(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let key = if let Some(rest) = trimmed.strip_prefix("peartube://meta/") {
-        rest.split(['?', '#', '/']).next().unwrap_or("")
-    } else if let Some(rest) = trimmed.strip_prefix("meta:") {
-        rest
-    } else {
-        trimmed.as_str()
-    };
-    (key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).then(|| key.to_string())
-}
-
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn normalize_ts_ms(ts: u64) -> u64 {
-    if (1_000_000_000..100_000_000_000).contains(&ts) {
-        ts.saturating_mul(1000)
-    } else {
-        ts
-    }
 }
 
 fn local_device_name() -> String {

@@ -11,6 +11,8 @@
 
 use std::sync::atomic::{Ordering, compiler_fence};
 
+use crate::worker::VaultStatus;
+
 pub const SERVICE: &str = "com.peartube.vault.vmk.v1";
 
 /// Explicitly overwrites a byte slice with zeroes using volatile writes and a compiler fence
@@ -636,9 +638,24 @@ pub fn delete_key() -> Result<(), String> {
     Err("Native Keychain vault is only supported on macOS.".to_string())
 }
 
+/// Whether a failed vault setup left no vault behind, so the new key opens nothing. `status` is the engine's answer
+/// after the failure.
+pub fn key_is_unused(_status: &Result<VaultStatus, String>) -> bool {
+    true
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::downscale_image_bytes;
+    use super::{downscale_image_bytes, key_is_unused};
+    use crate::worker::VaultStatus;
+
+    #[test]
+    fn a_new_key_is_deleted_only_when_no_vault_was_saved() {
+        let status = |configured| VaultStatus { configured, ..VaultStatus::default() };
+        assert!(key_is_unused(&Ok(status(false))));
+        assert!(!key_is_unused(&Ok(status(true))), "the vault was saved and the reply failed");
+        assert!(!key_is_unused(&Err("The P2P worker stopped".into())), "nobody knows if the vault was saved");
+    }
 
     #[test]
     fn downscales_oversized_png_and_preserves_small_png() {

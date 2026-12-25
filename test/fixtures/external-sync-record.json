@@ -1,0 +1,147 @@
+{
+  "local": {
+    "tmdbApiKey": "tmdb-local",
+    "usenet": {
+      "servers": [{ "id": "nn1", "host": "news.example", "username": "u", "password": "nntp-local" }],
+      "bridge": {
+        "enabled": true,
+        "type": "sabnzbd",
+        "url": "http://bridge.example",
+        "apiKey": "bridge-local"
+      }
+    },
+    "torrent": { "engineUrl": "http://engine.example", "maxUploadKbps": 500 },
+    "homeRelay": { "enabled": true, "url": "http://relay.example", "apiToken": "relay-local" },
+    "ranking": {
+      "maxResolution": "1080p",
+      "preferredTerms": ["remux"],
+      "excludedTerms": ["dubbed"]
+    },
+    "updatedAt": 1000
+  },
+  "clear": {
+    "tmdbApiKey": "",
+    "usenet": { "servers": [], "bridge": { "enabled": false, "url": "", "clearKey": true } },
+    "torrent": { "engineUrl": "" },
+    "homeRelay": { "enabled": false, "url": "", "clearToken": true },
+    "ranking": { "preferredTerms": [], "excludedTerms": [] },
+    "updatedAt": 2000
+  },
+  "clearedFields": [
+    "tmdbApiKey",
+    "usenet.servers",
+    "usenet.bridge.url",
+    "usenet.bridge.apiKey",
+    "torrent.engineUrl",
+    "homeRelay.url",
+    "homeRelay.apiToken",
+    "ranking.preferredTerms",
+    "ranking.excludedTerms"
+  ],
+  "records": {
+    "neverConfigured": {
+      "version": 1,
+      "allowExternalOverClearnet": false,
+      "shareMagnetIndex": false,
+      "tmdbApiKey": "",
+      "debrid": [],
+      "debridCleared": false,
+      "indexers": [],
+      "indexersCleared": false,
+      "usenet": {
+        "servers": [],
+        "bridge": { "enabled": false, "type": "nzbdav", "url": "", "apiKey": "" }
+      },
+      "torrent": {
+        "enabled": true,
+        "engineUrl": "",
+        "cacheMaxMb": 2048,
+        "maxConnections": 64,
+        "seedingEnabled": false,
+        "maxUploadKbps": 0,
+        "seedRatioLimit": 1,
+        "dhtEnabled": true
+      },
+      "homeRelay": { "enabled": false, "url": "", "apiToken": "" },
+      "ranking": {
+        "maxResolution": "720p",
+        "preferCached": true,
+        "preferHdr": true,
+        "preferRemux": false,
+        "maxSizeGb": 0,
+        "minSizeMb": 0,
+        "excludeCam": true,
+        "exclude3d": true,
+        "preferredTerms": [],
+        "excludedTerms": []
+      },
+      "updatedAt": 2000
+    },
+    "missingSections": { "version": 1, "shareMagnetIndex": false, "updatedAt": 2000 },
+    "otherServers": {
+      "version": 1,
+      "tmdbApiKey": "tmdb-remote",
+      "usenet": {
+        "servers": [{ "id": "nn2", "host": "other.example", "password": "nntp-remote" }],
+        "bridge": { "enabled": true, "type": "nzbdav", "url": "http://other.example", "apiKey": "" }
+      },
+      "homeRelay": { "enabled": true, "url": "http://relay.example", "apiToken": "" },
+      "updatedAt": 2000
+    }
+  },
+  "cases": [
+    {
+      "name": "a device that never had these settings clears none of them",
+      "record": "neverConfigured",
+      "expect": {
+        "/shareMagnetIndex": false,
+        "/ranking/maxResolution": "720p",
+        "/tmdbApiKey": "tmdb-local",
+        "/usenet/servers/0/password": "nntp-local",
+        "/usenet/bridge": {
+          "enabled": true,
+          "type": "sabnzbd",
+          "url": "http://bridge.example",
+          "apiKey": "bridge-local"
+        },
+        "/torrent/engineUrl": "http://engine.example",
+        "/homeRelay": {
+          "enabled": true,
+          "url": "http://relay.example",
+          "apiToken": "relay-local"
+        },
+        "/ranking/preferredTerms": ["remux"],
+        "/ranking/excludedTerms": ["dubbed"],
+        "/clearedFields": [],
+        "/updatedAt": 2000
+      }
+    },
+    {
+      "name": "a record without these sections changes none of them",
+      "record": "missingSections",
+      "expect": {
+        "/shareMagnetIndex": false,
+        "/tmdbApiKey": "tmdb-local",
+        "/usenet/servers/0/password": "nntp-local",
+        "/usenet/bridge/apiKey": "bridge-local",
+        "/torrent/engineUrl": "http://engine.example",
+        "/torrent/maxUploadKbps": 500,
+        "/homeRelay/enabled": true,
+        "/homeRelay/apiToken": "relay-local",
+        "/ranking/maxResolution": "1080p",
+        "/ranking/preferredTerms": ["remux"]
+      }
+    },
+    {
+      "name": "filled values replace the local ones, and a key stays with its own server",
+      "record": "otherServers",
+      "expect": {
+        "/tmdbApiKey": "tmdb-remote",
+        "/usenet/servers/0/host": "other.example",
+        "/usenet/bridge/url": "http://other.example",
+        "/usenet/bridge/apiKey": "",
+        "/homeRelay/apiToken": "relay-local"
+      }
+    }
+  ]
+}

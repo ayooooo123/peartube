@@ -109,6 +109,35 @@ test('revokeWriter lets a linked device with vault authority revoke another devi
   assert.deepEqual(appended, [{ type: 'revoke', writer: otherHex, purgeEntries: false }])
 })
 
+test('revokeWriter refuses the primary writer to a device that is not an owner, when a second owner exists', async () => {
+  const primaryKey = b4a.toString(randomBytes(32), 'hex')
+  const selfBuf = randomBytes(32)
+  const view = fakeView()
+  const put = (key, role) =>
+    view.map.set(`writer/${b4a.toString(key, 'hex')}`, b4a.from(JSON.stringify({ role })))
+  put(selfBuf, 'writer')
+  put(randomBytes(32), 'owner')
+  const appended = []
+  const writersApi = createChannelWriters(
+    { identity: { idVault: null }, update() {} },
+    {
+      channel: { local: { key: selfBuf }, view },
+      primaryKey,
+      isGuest: false,
+      applied: async () => {},
+      append: async (op) => {
+        appended.push(op)
+      },
+      currentChannelEpoch: async () => 1
+    }
+  )
+  assert.equal(await writersApi.localRole(), 'writer')
+  await assert.rejects(() => writersApi.revokeWriter(primaryKey), {
+    message: 'This device made the channel and cannot be removed yet.'
+  })
+  assert.deepEqual(appended, [])
+})
+
 test('revokeWriter keeps the last owner of a channel whose primary writer was removed before', async () => {
   const vault = deriveIdentityFromSeed(randomBytes(32).toString('hex'))
   const primaryKey = vault.channelKey

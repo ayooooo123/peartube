@@ -1,22 +1,23 @@
 package com.peartube.receiver
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.test.core.app.ApplicationProvider
+import com.peartube.app.Status
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONObject
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,17 +33,34 @@ class TvOlderFilesRowTest {
     @get:Rule
     val rule = createEmptyComposeRule()
 
-    private var bytes by mutableLongStateOf(3L shl 30)
-
     @Test
-    fun theRowShowsOnlyWhileOlderFilesAreOnDisk() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        activity.setContent { Box(Modifier.fillMaxSize().padding(40.dp)) { TvOlderFilesRow(bytes) } }
-        rule.onNodeWithText("Older PearTube files, kept safe · 3.0 GB").assertIsDisplayed()
-        rule.onNodeWithText("From an earlier version. PearTube does not delete them.").assertIsDisplayed()
-        capture(activity)
-        bytes = 0L
-        rule.onNodeWithText("Older PearTube files", substring = true).assertDoesNotExist()
+    fun accountScreenNamesOlderFilesOnlyWhileTheyAreOnDisk() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val model = TvModel(context, ReceiverWorker(context))
+        report(model, olderFilesBytes = 3L shl 30)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java)
+        try {
+            val activity = controller.setup().get()
+            activity.setContent { TvAccountScreen(model) }
+            val storage = "Apply Network & Storage Settings"
+            rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(storage))
+            rule.onNodeWithText("Older PearTube files, kept safe · 3.0 GB").performScrollTo().assertIsDisplayed()
+            rule.onNodeWithText("From an earlier version. PearTube does not delete them.").performScrollTo().assertIsDisplayed()
+            capture(activity)
+
+            report(model, olderFilesBytes = 0L)
+            rule.onNodeWithText(storage).assertExists()
+            rule.onNodeWithText("Older PearTube files", substring = true).assertDoesNotExist()
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    /** The engine's status, as the TV reads it from the worklet. */
+    @Suppress("UNCHECKED_CAST")
+    private fun report(model: TvModel, olderFilesBytes: Long) {
+        val status = TvModel::class.java.getDeclaredField("_status").apply { isAccessible = true }.get(model)
+        (status as MutableStateFlow<Status?>).value = Status.from(JSONObject().put("olderFilesBytes", olderFilesBytes))
     }
 
     private fun capture(activity: ComponentActivity) {

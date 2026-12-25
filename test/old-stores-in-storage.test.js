@@ -89,10 +89,10 @@ function pageHelpers() {
     script.indexOf('const playable = e =>')
   )
   const h = (tag, attrs, ...kids) => ({ text: kids.join('') })
-  return new Function('size', 'h', block + '\nreturn { keptBytes, keptText, olderFilesRows }')(
-    (n) => n + ' B',
-    h
-  )
+  // A page from before the row existed shows no row.
+  const helpers =
+    "{ keptBytes, keptText, olderFilesRows: typeof olderFilesRows === 'function' ? olderFilesRows : () => [] }"
+  return new Function('size', 'h', block + '\nreturn ' + helpers)((n) => n + ' B', h)
 }
 
 test('the relay page counts older files in Kept and names them in their own row', () => {

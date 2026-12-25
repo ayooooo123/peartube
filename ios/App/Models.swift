@@ -406,23 +406,53 @@ struct AccountSyncStatus: Equatable {
     }
 }
 
+/// The engine's answer to which watched rows are cleared on this device. Only the engine sees the date of a clear and
+/// decides what it means here, because the clock that made it can be wrong.
+struct WatchClear: Codable, Equatable {
+    /// Rows up to this time are cleared.
+    var through: Double = 0
+    /// So are rows with exactly one of these times.
+    var times: Set<Double> = []
+
+    init() {}
+    init(_ j: [String: Any]) {
+        through = j.number("watchClearedAt")
+        times = Set((j["watchClearedTimes"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? [])
+    }
+
+    /// The engine keeps whole milliseconds.
+    func keeps(_ watchedAt: Double) -> Bool {
+        let time = watchedAt.rounded(.down)
+        return (through <= 0 || time > through) && !times.contains(time)
+    }
+}
+
+/// A Clear History that the engine has not taken yet.
+struct UnsentWatchClear: Codable, Equatable {
+    var account: String
+    var at: Double
+}
+
 /// What the account holds, read before and after local data moves into it.
 struct AccountRecords {
     private let raw: [String: Any]
     private let tombstones: [String: Any]
+    private let clear: WatchClear
 
     init(_ state: [String: Any]) {
         raw = state.object("raw")
         tombstones = state.object("tombstones")
+        clear = WatchClear(state)
     }
 
     func value(_ key: String) -> [String: Any]? {
         (raw[key] as? [String: Any])?["value"] as? [String: Any]
     }
 
-    /// True if the account has this record at least as new as `updatedAt`, or saw it deleted after that. The engine
-    /// keeps whole milliseconds.
+    /// True if the account has this record at least as new as `updatedAt`, or saw it deleted or cleared after that.
+    /// The engine keeps whole milliseconds.
     func covers(_ key: String, updatedAt: Double = 0) -> Bool {
+        if key.hasPrefix("watch:"), !clear.keeps(updatedAt) { return true }
         if let value = value(key) {
             return max(value.number("updatedAt"), value.number("visitedAt")) >= updatedAt.rounded(.down)
         }
@@ -783,9 +813,13 @@ struct AccountMergePlan {
     var visitedShelves = VisitedShelvesPlan()
     var networkPrefs = NetworkPrefsPlan()
     var albumArt: [String: [String: Any]] = [:]
+    var watchClear = WatchClear()
+    var watchClearWaiting = false
 
     init() {}
     init(_ j: [String: Any]) {
+        watchClear = WatchClear(j)
+        watchClearWaiting = j.flag("watchClearWaiting")
         sources = SourcesPlan(j.object("sources"))
         watchHistory = WatchHistoryPlan(j.object("watchHistory"))
         musicState = MusicStatePlan(j.object("musicState"))
@@ -1005,6 +1039,22 @@ struct AppStorage {
     func setAside(_ name: String) {
         let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
         try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
+    }
+    /// Rewrites a plain list without its cleared rows. A file that does not read stays as it is.
+    func drop<T: Codable & Collection>(from name: String, empty: T, _ keep: (T) -> T) {
+        guard exists(name), let all = read(name, empty: empty) else { return }
+        let kept = keep(all)
+        if kept.count != all.count { try? save(kept, name: name) }
+    }
+    /// Removes the set-aside copies of a file that were last written up to `time`. No key opens them again.
+    func removeSetAside(_ name: String, writtenUpTo time: Double) {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: privateFiles, includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for url in files where url.lastPathComponent.hasPrefix("\(name).") && url.pathExtension == "old" {
+            let written = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if let written, written.timeIntervalSince1970 * 1000 <= time { try? FileManager.default.removeItem(at: url) }
+        }
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)

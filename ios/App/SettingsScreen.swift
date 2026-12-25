@@ -42,6 +42,7 @@ struct SettingsScreen: View {
     @State private var showChannelKeys = false
     @State private var showSoulseek = false
     @State private var showAdvancedNetwork = false
+    @State private var confirmClearHistory = false
     @State private var renameDeviceKey: String?
     @State private var renameDeviceDraft = ""
     @State private var link = ""
@@ -688,7 +689,7 @@ struct SettingsScreen: View {
                     .accessibilityIdentifier("settings.cache.clear")
 
                     Button {
-                        model.clearHistory()
+                        confirmClearHistory = true
                     } label: {
                         Text("Clear History")
                             .font(.system(size: 13, weight: .semibold))
@@ -699,6 +700,23 @@ struct SettingsScreen: View {
                     }
                     .buttonStyle(PTTactileButtonStyle())
                     .accessibilityIdentifier("settings.history.clear")
+                    .confirmationDialog(
+                        "Clear watch history on all your devices?",
+                        isPresented: $confirmClearHistory,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Clear History", role: .destructive) { model.clearHistory() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Devices that are offline or not updated clear after they update and connect.")
+                    }
+                }
+
+                if model.watchClearWaiting {
+                    Text("Cleared on this device. Your other devices will clear when they sync.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(PTColor.dim)
+                        .accessibilityIdentifier("settings.history.clearWaiting")
                 }
             }
 

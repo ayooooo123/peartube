@@ -428,6 +428,8 @@ final class AppModel: ObservableObject {
     private var sealedFurthestMerged = false
     private var sealedRecentsMerged = false
     private static let sealedRecentsFile = "recent-watches.sealed"
+    private static let watchClearFile = "watch-cleared.json"
+    private static let unsentWatchClearFile = "watch-clear-unsent.json"
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -440,6 +442,14 @@ final class AppModel: ObservableObject {
     private var appliedAccessKeyIDs: Set<String> = []
     /// True while a Clear History waits on this device, so the other devices still show the old rows.
     @Published private(set) var watchClearWaiting = false
+    private var watchClear = WatchClear()
+    /// The answer that the files of this device already follow.
+    private var filesFollow = WatchClear()
+    private var unsentWatchClear: UnsentWatchClear?
+    /// Counts the clears of this device, so that a merge plan from before one is not applied after it.
+    private var ownWatchClears = 0
+    /// A clear with a locked vault must still cover the rows that the lock took out of memory.
+    private var newestBeforeLock: Double = 0
     private var vaultMigrationCompleted = false
     private var vaultMigration: Task<Void, Never>?
     /// Set once the account holds the follows and relays of `settings.json`. Until then that file keeps its own.
@@ -503,6 +513,7 @@ final class AppModel: ObservableObject {
 
     /// Not private: the tests lock with it.
     func clearInMemoryPersonalState() {
+        newestBeforeLock = newestWatchTime()
         history = [:]
         recentWatches = []
         becauseYouWatchedShelves = []
@@ -558,6 +569,8 @@ final class AppModel: ObservableObject {
                     UserDefaults.standard.set(true, forKey: Self.onboardingDefaultsKey)
                 }
             }
+            watchClear = storage.load(Self.watchClearFile, fallback: WatchClear())
+            unsentWatchClear = storage.load(Self.unsentWatchClearFile, fallback: nil)
             history = storage.load("watch-history.json", fallback: [String: WatchProgress]())
             furthestPositions = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
             recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
@@ -1830,14 +1843,15 @@ final class AppModel: ObservableObject {
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
         guard !key.isEmpty, playback.positionMs > 0 else { return }
-        furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: Date().timeIntervalSince1970 * 1000)
+        let watchedAt = watchTime()
+        furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: watchedAt)
 
         // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).
         if !key.hasPrefix("ext:") && !key.hasPrefix("disc:") {
             let previous = history[key]
             let changed = force || previous?.positionMs != playback.positionMs || previous?.durationMs != playback.durationMs
             if changed {
-                let progress = WatchProgress(positionMs: playback.positionMs, durationMs: playback.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000)
+                let progress = WatchProgress(positionMs: playback.positionMs, durationMs: playback.durationMs, updatedAt: watchedAt)
                 history[key] = progress
                 scheduleWatchProgressSync(key: key, mediaID: mediaID.isEmpty ? key : mediaID, progress: progress, immediate: force)
             }
@@ -1850,7 +1864,7 @@ final class AppModel: ObservableObject {
         // Update unified Recently Watched across library, external catalog, and Discover videos.
         let posMs = Int64(max(0, playback.positionMs))
         let durMs = Int64(max(0, playback.durationMs))
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowMs = Int64(watchedAt)
         if var ctx = activeRecentWatchContext, (ctx.entryKey.isEmpty || ctx.entryKey == key) {
             let changed = force || ctx.positionMs != posMs || ctx.durationMs != durMs
             if changed {
@@ -1911,16 +1925,20 @@ final class AppModel: ObservableObject {
         guard let storage, let key = furthestSealKey,
               let sealed = storage.readSealed(SealedFurthest.fileName, empty: [String: FurthestPosition](), key: key)
         else { return }
-        furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
+        let kept = sealed.filter { watchClear.keeps($0.value.updatedAt) }
+        furthestPositions = SealedFurthest.merge(furthestPositions, kept)
         sealedFurthestMerged = true
+        if kept.count != sealed.count { persistFurthest(force: true) }
     }
 
     private func loadSealedRecents() {
         guard let storage, let key = furthestSealKey,
               let sealed = storage.readSealed(Self.sealedRecentsFile, empty: [RecentWatchItem](), key: key)
         else { return }
-        recentWatches = RecentWatchLogic.merge(recentWatches, sealed)
+        let kept = sealed.filter { watchClear.keeps(Double($0.watchedAtMs)) }
+        recentWatches = RecentWatchLogic.merge(recentWatches, kept)
         sealedRecentsMerged = true
+        if kept.count != sealed.count { persistRecentWatches(force: true) }
     }
 
     /// Moves a plaintext furthest-positions file under the vault-derived key. With no key yet, with a sealed file
@@ -1946,31 +1964,118 @@ final class AppModel: ObservableObject {
             SealedFurthest.seal(recentWatches, key: key), name: Self.sealedRecentsFile, replacing: "recent-watches.json"
         )
     }
+
+    /// The time of a row watched now: always after the last clear.
+    private func watchTime() -> Double {
+        max(Date().timeIntervalSince1970 * 1000, watchClear.through + 1)
+    }
+
+    private func newestWatchTime() -> Double {
+        max(
+            newestBeforeLock,
+            history.values.map(\.updatedAt).max() ?? 0,
+            furthestPositions.values.map(\.updatedAt).max() ?? 0,
+            Double(recentWatches.map(\.watchedAtMs).max() ?? 0)
+        )
+    }
+
+    /// Removes what was watched up to now from this device and from the account, so from the other devices too.
     func clearHistory() {
-        let keys = Array(history.keys)
+        let now = Date().timeIntervalSince1970 * 1000
+        let at = max(now, newestWatchTime(), watchClear.through + 1).rounded(.up)
+        ownWatchClears += 1
+        newestBeforeLock = 0
+        for name in ["watch-history.json", "recent-watches.json", "furthest-positions.json", Self.sealedRecentsFile, SealedFurthest.fileName] {
+            storage?.remove(name)
+        }
+        for name in [Self.sealedRecentsFile, SealedFurthest.fileName] {
+            storage?.removeSetAside(name, writtenUpTo: .infinity)
+        }
+        for task in watchSyncTasks.values { task.cancel() }
+        watchSyncTasks = [:]
         history = [:]
+        furthestPositions = [:]
         recentWatches = []
-        becauseYouWatchedShelves = []
         activeRecentWatchContext = nil
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
-        furthestPositions = [:]
-        storage?.remove("furthest-positions.json")
-        storage?.remove(SealedFurthest.fileName)
-        if vault.configured {
-            storage?.remove("watch-history.json")
-            storage?.remove("recent-watches.json")
-            storage?.remove(Self.sealedRecentsFile)
-            Task {
-                for key in keys {
-                    await syncAccountDelete(key: "watch:\(key)")
-                }
-            }
-        } else {
-            do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
-            do { try storage?.save(recentWatches, name: "recent-watches.json") } catch { self.error = error.localizedDescription }
+        becauseYouWatchedShelves = []
+        // Until the engine answers: it takes a clear as given up to one minute ahead of this clock, not further.
+        var expected = watchClear
+        expected.through = min(at, now + 60_000)
+        setWatchClear(expected)
+
+        let unsent = UnsentWatchClear(account: accountSyncStatus.accountKey, at: at)
+        unsentWatchClear = unsent
+        do { try storage?.save(unsent, name: Self.unsentWatchClearFile) } catch { self.error = error.localizedDescription }
+        Task { await sendWatchClear() }
+    }
+
+    private func setWatchClear(_ clear: WatchClear) {
+        guard clear != watchClear else { return }
+        watchClear = clear
+        do { try storage?.save(clear, name: Self.watchClearFile) } catch { self.error = error.localizedDescription }
+    }
+
+    /// Removes one title from the lists that the account does not hold, up to the time of its cleared history row.
+    private func dropWatched(_ key: String, upTo time: Double) {
+        if let furthest = furthestPositions[key], furthest.updatedAt <= time {
+            furthestPositions[key] = nil
+            persistFurthest(force: true)
         }
+        let kept = recentWatches.filter { $0.entryKey != key || Double($0.watchedAtMs) > time }
+        if kept.count != recentWatches.count {
+            recentWatches = kept
+            persistRecentWatches(force: true)
+        }
+    }
+
+    /// Drops the rows that the engine calls cleared from memory and from every file of this device.
+    private func applyWatchClear(_ clear: WatchClear) {
+        setWatchClear(clear)
+        guard clear != WatchClear() else { return }
+        if history.values.contains(where: { !clear.keeps($0.updatedAt) }) {
+            history = history.filter { clear.keeps($0.value.updatedAt) }
+        }
+        furthestPositions = furthestPositions.filter { clear.keeps($0.value.updatedAt) }
+        if recentWatches.contains(where: { !clear.keeps(Double($0.watchedAtMs)) }) {
+            recentWatches.removeAll { !clear.keeps(Double($0.watchedAtMs)) }
+            becauseYouWatchedTask?.cancel()
+            becauseYouWatchedShelves = []
+            Task { await refreshBecauseYouWatchedShelves(force: true) }
+        }
+
+        guard let storage, clear != filesFollow else { return }
+        filesFollow = clear
+        storage.drop(from: "watch-history.json", empty: [String: WatchProgress]()) {
+            $0.filter { clear.keeps($0.value.updatedAt) }
+        }
+        storage.drop(from: "furthest-positions.json", empty: [String: FurthestPosition]()) {
+            $0.filter { clear.keeps($0.value.updatedAt) }
+        }
+        storage.drop(from: "recent-watches.json", empty: [RecentWatchItem]()) {
+            $0.filter { clear.keeps(Double($0.watchedAtMs)) }
+        }
+        for name in [Self.sealedRecentsFile, SealedFurthest.fileName] {
+            storage.removeSetAside(name, writtenUpTo: clear.through)
+        }
+        if storage.exists(SealedFurthest.fileName) { persistFurthest(force: true) }
+        if storage.exists(Self.sealedRecentsFile) { persistRecentWatches(force: true) }
+    }
+
+    /// One record for the whole clear: this device cannot name the titles that only another device knows.
+    private func sendWatchClear() async {
+        guard let unsent = unsentWatchClear else { return }
+        watchClearWaiting = true
+        guard running, let worker,
+              let res = try? await worker.accountPut(key: "watch-cleared:\(Int64(unsent.at))", value: ["at": unsent.at])
+        else { return }
+        guard unsentWatchClear == unsent else { return }
+        unsentWatchClear = nil
+        storage?.remove(Self.unsentWatchClearFile)
+        watchClearWaiting = res.flag("queued")
+        if watchClearWaiting { vault.pendingCount = Int(res.number("pendingCount")) }
     }
     func openURI(_ raw: String) async {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2678,7 +2783,7 @@ final class AppModel: ObservableObject {
                 episode: nil,
                 positionMs: resumeMs,
                 durationMs: Int64((resolved.durationSec ?? 0) * 1000.0),
-                watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+                watchedAtMs: Int64(watchTime())
             )
             activeRecentWatchContext = recentItem
             upsertRecentWatch(recentItem, forcePersist: true)
@@ -3878,7 +3983,7 @@ final class AppModel: ObservableObject {
     }
 
     private func beginRecentWatchForLibraryEntry(_ entry: MediaEntry, startMs: Int64) {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowMs = Int64(watchTime())
         let item = makeRecentWatchItem(from: entry, positionMs: startMs, durationMs: 0, watchedAtMs: nowMs)
         activeRecentWatchContext = item
         upsertRecentWatch(item, forcePersist: true)
@@ -4509,7 +4614,7 @@ final class AppModel: ObservableObject {
             episode: episode,
             positionMs: resumeMs,
             durationMs: 0,
-            watchedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            watchedAtMs: Int64(watchTime())
         )
         activeRecentWatchContext = recentItem
         upsertRecentWatch(recentItem, forcePersist: true)
@@ -5200,12 +5305,22 @@ final class AppModel: ObservableObject {
         if discoverCreators.isEmpty, let api = loopback, let loaded = try? await api.listDiscoverCreators() {
             discoverCreators = loaded
         }
+        // A clear that the engine did not take is sent again, but never to another account.
+        // The key is empty while the account is not open yet.
+        if let unsent = unsentWatchClear {
+            let current = accountSyncStatus.accountKey
+            if unsent.account.isEmpty || current.isEmpty || unsent.account == current {
+                await sendWatchClear()
+            } else {
+                unsentWatchClear = nil
+                storage?.remove(Self.unsentWatchClearFile)
+                watchClearWaiting = false
+            }
+        }
+        let clearsBefore = ownWatchClears
         let snapshot = buildAccountLocalSnapshot()
         guard let rawPlan = try? await worker.accountMergePlan(localSnapshot: snapshot) else { return }
         let plan = AccountMergePlan(rawPlan)
-
-        applyingRemoteAccountSync = true
-        defer { applyingRemoteAccountSync = false }
 
         // 1. Followed channels (sources)
         var settingsChanged = false
@@ -5235,19 +5350,25 @@ final class AppModel: ObservableObject {
             try? saveSettingsToDisk(settings)
         }
 
-        // 2. Watch history (keyed by entryKey, ms timestamps)
-        var historyChanged = false
-        for item in plan.watchHistory.put {
-            history[item.entryKey] = item.progress
-            historyChanged = true
-        }
-        for entryKey in plan.watchHistory.remove {
-            if history.removeValue(forKey: entryKey) != nil {
+        // 2. Watch history (keyed by entryKey, ms timestamps). A plan that does not know the person's last clear would
+        // bring the rows back; the next one knows it.
+        if unsentWatchClear == nil, ownWatchClears == clearsBefore {
+            watchClearWaiting = plan.watchClearWaiting
+            var historyChanged = false
+            for item in plan.watchHistory.put {
+                history[item.entryKey] = item.progress
                 historyChanged = true
             }
-        }
-        if historyChanged && !vault.configured {
-            try? storage?.save(history, name: "watch-history.json")
+            for entryKey in plan.watchHistory.remove {
+                if let gone = history.removeValue(forKey: entryKey) {
+                    historyChanged = true
+                    dropWatched(entryKey, upTo: gone.updatedAt)
+                }
+            }
+            if historyChanged && !vault.configured {
+                try? storage?.save(history, name: "watch-history.json")
+            }
+            applyWatchClear(plan.watchClear)
         }
 
         // 3. Music state (all 11 canonical fields when non-null)
@@ -5256,7 +5377,11 @@ final class AppModel: ObservableObject {
             if !vault.configured {
                 try? storage?.save(persisted, name: "music-state.json")
             }
+            // Only this step can save the applied state again, and it has no wait in it. A flag held over the waits of
+            // the other steps would drop what the person changes meanwhile.
+            applyingRemoteAccountSync = true
             music.applySyncedState(ms, catalog: catalog)
+            applyingRemoteAccountSync = false
         }
 
         // 4. Visited Soulseek shelves
@@ -5584,6 +5709,12 @@ final class AppModel: ObservableObject {
             }
         }
         try saveSettingsToDisk(next)
+        if unsentWatchClear?.account.isEmpty == true {
+            // Tapped before this device knew its account: it must not clear the linked one.
+            unsentWatchClear = nil
+            storage?.remove(Self.unsentWatchClearFile)
+            watchClearWaiting = false
+        }
         recordProgress(force: true)
         clearVideoQueueState()
         clearActiveExternalPlayback()
@@ -5918,7 +6049,7 @@ final class AppModel: ObservableObject {
             return
         }
         let progress = WatchProgress(
-            positionMs: session.positionMs, durationMs: session.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000
+            positionMs: session.positionMs, durationMs: session.durationMs, updatedAt: watchTime()
         )
         history[origin.entry.key] = progress
         scheduleWatchProgressSync(key: origin.entry.key, mediaID: origin.entry.mediaID, progress: progress, immediate: true)

@@ -4671,6 +4671,7 @@ class AppModel(private val app: Application) {
                 dzAlbum = dzAlbum?.takeIf { it.isNotBlank() },
             ),
             headers = headers,
+            pageUrl = "https://www.youtube.com/watch?v=$cleanId",
         )
     }
 

@@ -998,7 +998,9 @@ export function createApi(state) {
     }
     const retryMatch = path.match(/^\/v1\/jobs\/([0-9a-f-]{36})\/retry$/)
     if (retryMatch && req.method === 'POST') {
-      return state.mirror?.retryProviderJob?.(retryMatch[1]) || null
+      return (
+        state.mirror?.retryProviderJob?.(retryMatch[1]) || acquirer?.retry(retryMatch[1]) || null
+      )
     }
     if (req.method === 'GET' && path === '/v1/plugins') {
       return { plugins: state.mirror ? state.mirror.list() : [] }

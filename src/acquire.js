@@ -1,12 +1,12 @@
-import { createReadStream, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { readdirSync, rmSync } from 'node:fs'
 import { randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import b4a from 'b4a'
-import { downloadPage } from './identify.js'
 import { cleanMusic } from './protocol.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
+import { putFromPage, restartFromPage } from './acquire-page.js'
 import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
@@ -16,6 +16,7 @@ import { logger } from '#logger'
 // What anyone may see of a job: no source secrets, no internal announce payload, no per-video key.
 export const publicJob = ({
   source,
+  pageUrl,
   announce,
   existing,
   storeKey,
@@ -24,7 +25,7 @@ export const publicJob = ({
   hashState,
   hashBytes,
   ...job
-}) => job
+}) => (pageUrl && job.status === 'failed' ? { ...job, retryable: true } : job)
 
 export const isValidJobRecord = (job) =>
   job !== null && typeof job === 'object' && !Array.isArray(job)
@@ -124,6 +125,7 @@ export function createAcquirer(
       status: 'done',
       error: null,
       announcedVerified: true,
+      pageUrl: null,
       retryAt: 0,
       size: job.announce.size,
       sha256: job.announce.sha256,
@@ -184,42 +186,16 @@ export function createAcquirer(
       if (!job.announce) {
         let op
         if (job.source.page) {
-          // Page links run through `ubit get` on every attempt so adaptive DASH/HLS tracks mux cleanly without expiring URLs.
-          const tmpDir = mkdtempSync(join(workRoot, 'ubit-dl-'))
-          try {
-            job.total = null
-            job.bytes = 0
-            const dl = await downloadPage(job.source.url, tmpDir, {
-              configDir: ubitConfigDir,
-              ubit,
-              stallTimeout,
-              controller,
-              audio: Boolean(job.source.audio),
-              onProgress({ bytes, total }) {
-                job.bytes = bytes
-                if (total != null) job.total = total
-              }
-            })
-            if (job.status === 'cancelled') throw new Error('Cancelled')
-            if (closed) throw new Error('Closed')
-            const total = dl.size ?? statSync(dl.path).size
-            job.total = total
-            op = await node.put(
-              {
-                id: job.id,
-                title: job.title,
-                expectedSize: total,
-                private: Boolean(job.private),
-                ...(job.music ? { music: job.music } : {})
-              },
-              createReadStream(dl.path),
-              (bytes) => {
-                job.bytes = bytes
-              }
-            )
-          } finally {
-            rmSync(tmpDir, { recursive: true, force: true })
-          }
+          op = await putFromPage({
+            node,
+            job,
+            workRoot,
+            isClosed: () => closed,
+            configDir: ubitConfigDir,
+            ubit,
+            stallTimeout,
+            controller
+          })
         } else {
           const baseHeaders = mergeHeaders(job.source.headers)
           // A named core keeps the blocks earlier attempts wrote; the factory is handed that byte offset and asks the
@@ -327,7 +303,12 @@ export function createAcquirer(
       if (!closed && job.status === 'failed') {
         job.attempts = (job.attempts || 0) + 1
         // Dead-letter 401/403/404/410 sources once instead of choking concurrency slots forever.
-        if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
+        if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) {
+          if (job.pageUrl && !job.source.page) {
+            // A direct link expires (a restart hours later answers 403): ask its page for a fresh one, once.
+            restartFromPage(node, job, maxAttempts - 1)
+          } else job.source = null
+        }
       }
       const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
       const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }
@@ -458,6 +439,10 @@ export function createAcquirer(
         audio: Boolean(source.audio)
       }
     }
+    // The page a direct link came from outlives the link: a failed save starts again from it (`retry`).
+    const pageUrl = source.page ? source.url : source.pageUrl
+    if (/^https?:\/\//.test(pageUrl || ''))
+      Object.assign(job, { pageUrl, audio: Boolean(source.audio) })
     // Public copies only: a private job encrypts its own core.
     if (existing && !job.private)
       job.existing = {
@@ -494,14 +479,16 @@ export function createAcquirer(
     if (job.status === 'queued' || job.status === 'running' || job.status === 'copying') {
       const controller = running.get(job)
       const prevStatus = job.status
-      const prevSource = job.source
+      const { source: prevSource, pageUrl: prevPage } = job
       job.status = 'cancelled'
       job.source = null
+      job.pageUrl = null
       try {
         save()
       } catch (err) {
         job.status = prevStatus
         job.source = prevSource
+        job.pageUrl = prevPage
         throw err
       }
       controller?.abort()
@@ -514,6 +501,19 @@ export function createAcquirer(
       job.status = 'removed'
       drop()
       if (running.delete(job) && !node.closing && !closed) next()
+    }
+    return publicJob(job)
+  }
+
+  // Starts a failed save again from its page. Null when no job has this id.
+  function retry(jobId) {
+    const job = jobs.find((j) => j.jobId === jobId)
+    if (!job) return null
+    if (job.status === 'failed' && job.pageUrl && !closed) {
+      restartFromPage(node, job, 0)
+      job.error = null
+      save()
+      next()
     }
     return publicJob(job)
   }
@@ -535,6 +535,7 @@ export function createAcquirer(
   return {
     add,
     cancel,
+    retry,
     repointBlob,
     kick,
     get: (jobId) => {

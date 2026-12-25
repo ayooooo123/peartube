@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct AppFailure: LocalizedError {
@@ -376,7 +377,8 @@ struct VaultStatus: Equatable {
     }
 
     /// Whether a failed vault setup may take back its device key. `status` is what the engine says after the failure.
-    static func mayDropNewKey(_ status: [String: Any]?) -> Bool { true }
+    /// Only a clear "no vault" counts: without its key, a vault that was saved cannot be opened again.
+    static func mayDropNewKey(_ status: [String: Any]?) -> Bool { status?["configured"] as? Bool == false }
 }
 
 struct AccountSyncStatus: Equatable {
@@ -401,6 +403,38 @@ struct AccountSyncStatus: Equatable {
         }
         recordCount = Int(j.number("recordCount"))
         lastSyncAt = j.number("lastSyncAt")
+    }
+}
+
+/// What the account holds, read before and after local data moves into it.
+struct AccountRecords {
+    private let raw: [String: Any]
+    private let tombstones: [String: Any]
+
+    init(_ state: [String: Any]) {
+        raw = state.object("raw")
+        tombstones = state.object("tombstones")
+    }
+
+    func value(_ key: String) -> [String: Any]? {
+        (raw[key] as? [String: Any])?["value"] as? [String: Any]
+    }
+
+    /// True if the account has this record at least as new as `updatedAt`, or saw it deleted after that. The engine
+    /// keeps whole milliseconds.
+    func covers(_ key: String, updatedAt: Double = 0) -> Bool {
+        if let value = value(key) {
+            return max(value.number("updatedAt"), value.number("visitedAt")) >= updatedAt.rounded(.down)
+        }
+        guard let deleted = tombstones[key] as? [String: Any] else { return false }
+        return deleted.number("ts") >= updatedAt.rounded(.down)
+    }
+
+    /// True if the account's network settings name all these relays and bootstrap nodes.
+    func namesNetwork(of settings: Settings) -> Bool {
+        let value = value("prefs:network") ?? [:]
+        return Set(settings.relayThrough.map { $0.lowercased() }).isSubset(of: value["relayThrough"] as? [String] ?? [])
+            && Set(settings.bootstrap).isSubset(of: value["bootstrap"] as? [String] ?? [])
     }
 }
 
@@ -940,6 +974,37 @@ struct AppStorage {
     func load<T: Decodable>(_ name: String, fallback: T) -> T {
         guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)), let result = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
         return result
+    }
+    func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: privateFiles.appendingPathComponent(name).path)
+    }
+    /// `empty` if there is no file, `nil` if there is one that does not read. Such a file is not empty: keep it.
+    func read<T: Decodable>(_ name: String, empty: T) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+    /// Like `read`, for a file sealed under the vault-derived key.
+    func readSealed<T: Decodable>(_ name: String, empty: T, key: SymmetricKey) -> T? {
+        guard exists(name) else { return empty }
+        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)) else { return nil }
+        return SealedFurthest.open(T.self, data, key: key)
+    }
+    func writeSealed(_ sealed: Data, name: String) throws {
+        try sealed.write(to: privateFiles.appendingPathComponent(name), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+    /// The plain file goes only after its sealed replacement reads back from disk.
+    func writeSealed(_ sealed: Data, name: String, replacing plain: String) throws {
+        try writeSealed(sealed, name: name)
+        guard try Data(contentsOf: privateFiles.appendingPathComponent(name)) == sealed else {
+            throw AppFailure("The sealed copy does not read back.")
+        }
+        remove(plain)
+    }
+    /// Keeps a file under another name, out of the way of a new one.
+    func setAside(_ name: String) {
+        let kept = privateFiles.appendingPathComponent("\(name).\(UUID().uuidString).old")
+        try? FileManager.default.moveItem(at: privateFiles.appendingPathComponent(name), to: kept)
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)

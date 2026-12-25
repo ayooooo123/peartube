@@ -24,8 +24,8 @@ func rateText(_ bps: Double) -> String {
 let removeDeviceText = "This removes the device from your list. It does not lock the device out: if someone else has it, they may still get back in and open your private videos."
 /// Every screen that can remove a device shows this after it.
 let removedDeviceText = "Removed from your list. This does not lock the device out: if someone else has it, they may still get back in and open your private videos."
-/// The engine refuses this removal with the same sentence.
-let creatorDeviceText = "This device made the channel and cannot be removed yet."
+/// The engine refuses this removal with the first sentence.
+let creatorDeviceText = "This device made the channel and cannot be removed yet. If you no longer have it, the only sure way to keep new videos away from it is a new channel."
 func clock(_ ms: Double) -> String {
     let s = max(0, Int(ms / 1000))
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)

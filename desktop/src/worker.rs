@@ -198,8 +198,8 @@ pub struct Entry {
 pub const REMOVE_DEVICE_TEXT: &str = "This removes the device from your list. It does not lock the device out: if someone else has it, they may still get back in and open your private videos.";
 /// Every screen that can remove a device shows this after it.
 pub const REMOVED_DEVICE_TEXT: &str = "Removed from your list. This does not lock the device out: if someone else has it, they may still get back in and open your private videos.";
-/// The engine refuses this removal with the same sentence.
-pub const CREATOR_DEVICE_TEXT: &str = "This device made the channel and cannot be removed yet.";
+/// The engine refuses this removal with the first sentence.
+pub const CREATOR_DEVICE_TEXT: &str = "This device made the channel and cannot be removed yet. If you no longer have it, the only sure way to keep new videos away from it is a new channel.";
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -4544,7 +4544,8 @@ final class AppModel: ObservableObject {
     }
     func revokeLinkedWriter(_ writerKey: String) async {
         do {
-            _ = try await worker?.request("revokeWriter", ["writer": writerKey, "purgeEntries": false])
+            guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
+            _ = try await worker.request("revokeWriter", ["writer": writerKey, "purgeEntries": false])
             notice = removedDeviceText
             await refresh()
         } catch { self.error = error.localizedDescription }

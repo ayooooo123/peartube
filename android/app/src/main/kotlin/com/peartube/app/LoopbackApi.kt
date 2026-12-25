@@ -2757,7 +2757,8 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
                     503 -> "The local peer engine or source is currently unavailable (HTTP 503)."
                     else -> "Local peer answered HTTP $code."
                 }
-                return@withContext Result.failure(LoopbackApiException(message, code))
+                val errorCode = runCatching { JSONObject(text).optString("code") }.getOrDefault("")
+                return@withContext Result.failure(LoopbackApiException(message, code, errorCode))
             }
 
             if (text.isBlank()) {

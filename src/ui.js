@@ -9432,7 +9432,7 @@ function renderChannels () {
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),
           h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key)),
-          madeChannel(w) ? h('div', { class: 'hint' }, 'This device made the channel and cannot be removed yet.') : null),
+          madeChannel(w) ? h('div', { class: 'hint' }, 'This device made the channel and cannot be removed yet. If you no longer have it, the only sure way to keep new videos away from it is a new channel.') : null),
         h('div', { class: 'acts' },
           h('button', { class: 'btn quiet', onclick: e => {
             const next = window.prompt('Device name', customAlias)

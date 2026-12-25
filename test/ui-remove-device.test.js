@@ -51,7 +51,10 @@ test('the web page offers Remove for a linked device and not for the device that
     ]
   })
   assert.doesNotMatch(rows[0], /Remove/)
-  assert.match(rows[0], /This device made the channel and cannot be removed yet\./)
+  assert.match(
+    rows[0],
+    /This device made the channel and cannot be removed yet\. If you no longer have it, the only sure way to keep new videos away from it is a new channel\./
+  )
   assert.doesNotMatch(rows[1], /Remove/)
   assert.match(rows[2], /Remove/)
   assert.equal(note?.hidden, false, 'the page says what a removal does before the click')

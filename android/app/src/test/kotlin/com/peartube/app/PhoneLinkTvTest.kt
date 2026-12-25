@@ -21,6 +21,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
 
 class PhoneLinkTvTest {
     private val validToken = "A".repeat(64) // 64 base64url chars -> 48 decoded bytes
@@ -576,6 +578,37 @@ class PhoneLinkTvTest {
             PhoneLinkTvStep.Error(removedText, canRescan = false),
             stepAfterEngineError(removedText, "device_removed"),
         )
+    }
+
+    /** Without the app's own RPC path, the same call goes to the engine's HTTP address. */
+    @Test
+    fun theHttpPathCarriesTheEnginesCodeToo() = runBlocking {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            launch(Dispatchers.IO) {
+                server.accept().use { conn ->
+                    val input = conn.getInputStream().bufferedReader()
+                    var length = 0
+                    while (true) {
+                        val line = input.readLine()
+                        if (line.isNullOrEmpty()) break
+                        if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                            length = line.substringAfter(':').trim().toInt()
+                        }
+                    }
+                    repeat(length) { input.read() }
+                    val body = JSONObject().put("error", removedText).put("code", "device_removed").toString()
+                    conn.getOutputStream().write(
+                        ("HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")
+                            .toByteArray(),
+                    )
+                }
+            }
+            val refused = LoopbackApi { "http://127.0.0.1:${server.localPort}" }.pairAccept("peartube://pair/x")
+            assertEquals(
+                PhoneLinkTvStep.Error(removedText, canRescan = false),
+                PhoneLinkTvLogic.mapErrorToStep(checkNotNull(refused.exceptionOrNull())),
+            )
+        }
     }
 
     @Test

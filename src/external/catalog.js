@@ -16,6 +16,12 @@ const LIBRARY_INDEX_TTL_MS = 5_000
 const LIBRARY_INDEX_GRACE_MS = 250
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+// A monotonic clock: a wall-clock correction (NTP, DST, a manual change) must not stretch a grace window or a
+// cache TTL. `performance.now()` never jumps; fall back to `Date.now()` only where it is absent.
+const monotonicNow = () =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()
 
 function parseRatingX10(raw) {
   const n = Number(raw)
@@ -237,16 +243,22 @@ export function createCatalogService({
   // One listing at a time per node; the index it builds serves every search after it.
   function refreshLibraryIndex(node) {
     if (libraryListing?.node === node) return libraryListing
-    const run = { node, startedAt: Date.now(), done: null }
+    const run = { node, startedAt: monotonicNow(), done: null }
     run.done = Promise.resolve()
       .then(() => node.search(null))
-      .catch(() => [])
-      .then((entries) => {
-        const idx = libraryIndex(entries)
-        if (libraryListing === run) libraryListing = null
-        if (getNode?.() === node) libraryIndexCache = { node, at: Date.now(), idx }
-        return idx
-      })
+      .then(
+        (entries) => {
+          const idx = libraryIndex(entries)
+          if (libraryListing === run) libraryListing = null
+          if (getNode?.() === node) libraryIndexCache = { node, at: monotonicNow(), idx }
+          return idx
+        },
+        () => {
+          // A failed listing must not erase the last good index, and must leave room for a later retry.
+          if (libraryListing === run) libraryListing = null
+          return null
+        }
+      )
     libraryListing = run
     return run
   }
@@ -257,11 +269,11 @@ export function createCatalogService({
   async function currentLibraryIndex(node) {
     if (!node) return new Map()
     if (libraryIndexCache?.node === node) {
-      if (Date.now() - libraryIndexCache.at >= LIBRARY_INDEX_TTL_MS) refreshLibraryIndex(node)
+      if (monotonicNow() - libraryIndexCache.at >= LIBRARY_INDEX_TTL_MS) refreshLibraryIndex(node)
       return libraryIndexCache.idx
     }
     const run = refreshLibraryIndex(node)
-    const left = LIBRARY_INDEX_GRACE_MS - (Date.now() - run.startedAt)
+    const left = LIBRARY_INDEX_GRACE_MS - (monotonicNow() - run.startedAt)
     if (left <= 0) return new Map()
     let timer
     const grace = new Promise((resolve) => {

@@ -131,3 +131,98 @@ test('catalog results arrive within 1 s of the catalog answer with every followe
     assert.equal(res.items[0].title, 'The Waltons')
   }
 })
+
+test('a backward wall-clock correction does not stretch the badge grace', async (t) => {
+  const { url } = await cinemeta(t, 20)
+  let listings = 0
+  const node = {
+    search: () => {
+      listings++
+      return new Promise(() => {}) // the listing never finishes
+    }
+  }
+  const catalog = createCatalogService({
+    getNode: () => node,
+    getCinemetaUrl: () => url,
+    allowPrivate: true
+  })
+
+  const first = await timedBrowse(catalog, { type: 'series', query: 'waltons' })
+  assert.equal(first.res.items[0].title, 'The Waltons')
+  assert.equal(listings, 1, 'the first search starts one listing')
+
+  // The wall clock jumps 60 s backwards. The grace window is measured from the listing's start, so it must not
+  // stretch: a `Date.now()` grace would wait about a minute here and the search would not return.
+  const realNow = Date.now
+  Date.now = () => realNow() - 60_000
+  t.after(() => {
+    Date.now = realNow
+  })
+
+  const start = performance.now()
+  const second = await Promise.race([
+    timedBrowse(catalog, { type: 'series', query: 'waltons two' }),
+    new Promise((resolve) => setTimeout(() => resolve(null), 2_000))
+  ])
+  assert.ok(second, 'a search after the clock moved backwards must still return')
+  assert.ok(
+    performance.now() - start < 1_500,
+    `returned in ${Math.round(performance.now() - start)} ms`
+  )
+  assert.equal(second.res.items[0].title, 'The Waltons')
+  assert.equal(listings, 1, 'the stuck listing is shared, not restarted')
+})
+
+test('a failed library refresh keeps the last good badges and allows a later retry', async (t) => {
+  const { url } = await cinemeta(t, 20)
+  const entries = [{ id: `imdb:${SAVED.id}:s01e01`, local: true, size: 10, cachedBytes: 10 }]
+  let listings = 0
+  let listingOk = true
+  const node = {
+    search: () => {
+      listings++
+      return listingOk ? Promise.resolve(entries) : Promise.reject(new Error('listing failed'))
+    }
+  }
+  const catalog = createCatalogService({
+    getNode: () => node,
+    getCinemetaUrl: () => url,
+    allowPrivate: true
+  })
+
+  // Move both clocks by hand so the 5 s index TTL can be crossed without waiting: the fix reads the monotonic
+  // `performance.now()`, the old code reads `Date.now()`, and this test must exercise both.
+  const realDateNow = Date.now
+  const realPerfNow = performance.now.bind(performance)
+  let clock = realPerfNow()
+  Date.now = () => clock
+  performance.now = () => clock
+  t.after(() => {
+    Date.now = realDateNow
+    performance.now = realPerfNow
+  })
+
+  const first = await catalog.browse({ type: 'series', query: 'waltons' })
+  const saved = first.items.find((i) => i.imdbId === SAVED.id)
+  assert.equal(saved.inLibrary, true, 'the first listing badges the title')
+
+  // The index is now stale: the next search refreshes it in the background and that listing fails.
+  listingOk = false
+  clock += 6_000
+  const stale = await catalog.browse({ type: 'series', query: 'waltons' })
+  assert.equal(
+    stale.items.find((i) => i.imdbId === SAVED.id).inLibrary,
+    true,
+    'a stale index still answers with its badges'
+  )
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+
+  const after = await catalog.browse({ type: 'series', query: 'waltons' })
+  assert.equal(
+    after.items.find((i) => i.imdbId === SAVED.id).inLibrary,
+    true,
+    'a failed refresh keeps the last good index'
+  )
+  assert.ok(listings >= 3, `a failed refresh allows a later retry (listings ${listings})`)
+})

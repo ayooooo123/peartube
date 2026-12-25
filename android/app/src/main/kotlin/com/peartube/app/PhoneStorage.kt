@@ -68,6 +68,28 @@ data class PhoneStorage(
 }
 
 /**
+ * What this phone actually holds of a title, in plain words. Storage says this per title so a library the Mac
+ * saved is never presented as if the phone held it.
+ */
+enum class HeldHere(val label: String) {
+    /** Whole and kept here. */
+    Saved("Saved here"),
+
+    /** Part of it, or a copy the engine may clear by itself. */
+    Cached("Cached"),
+
+    /** None of it here: it plays from whoever holds it. */
+    Holder("Streaming from a holder"),
+}
+
+/** [e]'s honest state on this phone: what it holds, not what the library claims. */
+fun heldHere(e: Entry): HeldHere = when {
+    e.local -> HeldHere.Saved
+    e.cachedBytes > 0L -> HeldHere.Cached
+    else -> HeldHere.Holder
+}
+
+/**
  * Bytes of [e] held here. The engine sends `listedBytes` when one file is listed under several ids, so that the
  * rows add up to the disk total instead of counting the file twice.
  */

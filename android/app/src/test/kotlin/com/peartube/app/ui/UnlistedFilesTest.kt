@@ -77,7 +77,7 @@ class UnlistedFilesTest {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
         activity.actionBar?.hide()
         model = AppModel(activity.application)
-        model.settingsWorkspaceName.value = "Media"
+        model.settingsWorkspaceName.value = "Support"
         activity.setContent { SettingsScreen(model) }
         rule.onNodeWithText("Advanced").performScrollTo().performClick()
         rule.onNodeWithText("Inspect Storage").performScrollTo().performClick()

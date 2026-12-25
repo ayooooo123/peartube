@@ -6266,6 +6266,18 @@ class AppModel(private val app: Application) {
         }
     }
 
+    /**
+     * "Make my library available" from the Storage sheet. Persisted on this device only: sharing is a choice per
+     * device, not an account setting. The default it starts from is [MAKE_MY_LIBRARY_AVAILABLE_DEFAULT].
+     */
+    fun setMakeLibraryAvailable(on: Boolean) {
+        val prev = settings.value
+        if (prev.makeLibraryAvailable == on) return
+        val next = prev.copy(makeLibraryAvailable = on)
+        runCatching { saveSettingsToDisk(next) }
+        settings.value = next
+    }
+
     /** Storage contribution: persisted, then applied to the live worklet. */
     fun setCacheLimit(gb: Int) {
         val capGb = clampCacheMaxGb(gb)

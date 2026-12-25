@@ -1,11 +1,7 @@
 package com.peartube.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
@@ -14,16 +10,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
@@ -34,9 +23,6 @@ import com.peartube.app.StoredRow
 import com.peartube.app.StoredWhy
 import com.peartube.app.phoneStorage
 import com.peartube.app.plural
-
-private const val FIRST_ROWS = 30
-private const val MORE_ROWS = 100
 
 private val WATCH_KINDS = setOf(StoredKind.Film, StoredKind.Show, StoredKind.Video)
 
@@ -56,63 +42,6 @@ internal fun rememberPhoneStorage(model: AppModel): PhoneStorage {
     }
 }
 
-/** Storage's "Saved by you" titles with their Remove, and the saved bytes that no title explains. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun SavedByYou(model: AppModel, stored: PhoneStorage) {
-    val status by model.status.collectAsState()
-    val identity by model.identity.collectAsState()
-    val settings by model.settings.collectAsState()
-    var picked by rememberSaveable { mutableStateOf<StoredKind?>(null) }
-    var removing by remember { mutableStateOf<StoredRow?>(null) }
-
-    Text("Saved by you", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Text("You chose to keep these here. They stay until you remove them.", color = Dim, fontSize = 12.5.sp, lineHeight = 17.5.sp)
-    Text(
-        text = "${plural(stored.saved.size, "title", "titles")} · ${mediaSize(stored.savedBytes)} · biggest first",
-        color = Ink,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
-        style = TabularNumStyle,
-    )
-    val kinds = StoredKind.entries.filter { kind -> stored.saved.any { it.kind == kind } }
-    val kind = picked?.takeIf { it in kinds }
-    if (kinds.size > 1) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            WatchChip("All ${mediaSize(stored.savedBytes)}", selected = kind == null, onClick = { picked = null })
-            for (option in kinds) {
-                WatchChip(
-                    "${option.filter} ${mediaSize(stored.savedBytesOf(setOf(option)))}",
-                    selected = kind == option,
-                    onClick = { picked = option },
-                )
-            }
-        }
-    }
-    StorageRows(stored.saved.filter { kind == null || it.kind == kind }) { removing = it }
-    if (stored.lockedItems > 0) {
-        StorageNote("Locked items", "${plural(stored.lockedItems, "item", "items")} · Unlock your vault to see them", stored.lockedBytes)
-    }
-    val unnamed = stored.unnamedBytes(status?.blobBytes ?: 0L, status?.pinnedBytes ?: 0L)
-    if (unnamed > 0L) {
-        // Without a title nobody can tell what would be lost, and the engine lists these bytes only as one total.
-        StorageNote("Files PearTube can't name", "Not linked to any title. Kept to be safe.", unnamed)
-    }
-
-    removing?.let { row ->
-        // The engine keeps a deleted file's bytes while another device can still write to the channel.
-        val frees = row.why == StoredWhy.Owned && identity?.writers?.all { it.selfDevice } == true
-        RemoveDialog(row, frees, settings.cacheMaxGb, onKeep = { removing = null }) {
-            removing = null
-            model.removeFromPhone(row)
-        }
-    }
-}
-
-/** What playing left here. No row has a Remove: the engine clears these by itself. */
-@Composable
-internal fun TemporaryTitles(stored: PhoneStorage) = StorageRows(stored.temporary, onRemove = null)
-
 /** Under a library list of what is here: how it fits into Storage's total, with a way there. */
 @Composable
 internal fun StorageShare(model: AppModel, music: Boolean, modifier: Modifier = Modifier) {
@@ -131,54 +60,8 @@ internal fun StorageShare(model: AppModel, music: Boolean, modifier: Modifier = 
     )
 }
 
-@Composable
-private fun StorageRows(rows: List<StoredRow>, onRemove: ((StoredRow) -> Unit)?) {
-    if (rows.isEmpty()) return
-    var limit by rememberSaveable { mutableStateOf(FIRST_ROWS) }
-    Column(
-        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        for (row in rows.take(limit)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(row.title, color = Ink, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(storedFacts(row), color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(mediaSize(row.bytes), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium, style = TabularNumStyle)
-                    if (onRemove != null && row.canRemove) {
-                        val action = if (row.why == StoredWhy.Owned) "Delete from library" else "Remove"
-                        Box(
-                            modifier = Modifier
-                                .cardSurface(PillShape)
-                                .semantics { contentDescription = "$action: ${row.title}" }
-                                .tactilePress { onRemove(row) }
-                                .padding(horizontal = 13.dp, vertical = 7.dp),
-                        ) {
-                            Text(action, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                        }
-                    }
-                }
-            }
-        }
-        if (rows.size > limit) {
-            Text(
-                text = "+${rows.size - limit} more",
-                color = BrandHover,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.fillMaxWidth().tactilePress { limit += MORE_ROWS }.padding(vertical = 8.dp),
-            )
-        }
-    }
-}
-
-private fun storedFacts(row: StoredRow): String = listOfNotNull(
+/** A row's facts, without the honest state: kind, artist, count, and download progress. */
+internal fun storedFacts(row: StoredRow): String = listOfNotNull(
     row.kind.label,
     row.artist.takeIf { row.kind == StoredKind.Music && it.isNotBlank() },
     when (row.kind) {
@@ -190,22 +73,7 @@ private fun storedFacts(row: StoredRow): String = listOfNotNull(
 ).joinToString(" · ")
 
 @Composable
-private fun StorageNote(title: String, text: String, bytes: Long) {
-    Row(
-        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = Ink, fontSize = 14.sp)
-            Text(text, color = Dim, fontSize = 12.sp)
-        }
-        Text(mediaSize(bytes), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium, style = TabularNumStyle)
-    }
-}
-
-@Composable
-private fun RemoveDialog(row: StoredRow, frees: Boolean, cacheMaxGb: Int, onKeep: () -> Unit, onRemove: () -> Unit) {
+internal fun RemoveDialog(row: StoredRow, frees: Boolean, cacheMaxGb: Int, onKeep: () -> Unit, onRemove: () -> Unit) {
     val owned = row.why == StoredWhy.Owned
     val action = when {
         !row.seenElsewhere -> "Remove anyway"

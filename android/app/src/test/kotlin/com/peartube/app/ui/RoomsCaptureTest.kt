@@ -3,6 +3,7 @@ package com.peartube.app.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -22,9 +23,12 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -148,6 +152,32 @@ class RoomsCaptureTest {
         assertClaimsSettled(name)
     }
 
+    /** Draws every shown window, so the capture includes the Material3 sheet's own window. */
+    private fun captureWindows(name: String) {
+        rule.waitForIdle()
+        val root = activity.window.decorView
+        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        rule.runOnIdle {
+            val canvas = Canvas(image)
+            WindowInspector.getGlobalWindowViews().filter { it.isShown }.forEach { it.draw(canvas) }
+        }
+        File("build/rooms").apply { mkdirs() }.resolve("$name.png").outputStream().use {
+            image.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        assertClaimsSettled(name)
+    }
+
+    /** The linked Material resources, without packaging the worklet assets, as in PhoneStorageListTest. */
+    private fun linkMaterialResources() {
+        val resources = File("build/intermediates/linked_resources_binary_format/debug/processDebugResources")
+            .listFiles()!!.single { it.extension == "ap_" }
+        activity.assets.javaClass.getMethod("addAssetPath", String::class.java).invoke(activity.assets, resources.absolutePath)
+    }
+
+    /** A label inside the open Storage sheet, scoped so the page behind it cannot match. */
+    private fun sheet(label: String) =
+        rule.onNode(hasText(label, substring = true) and hasAnyAncestor(hasTestTag("storage.sheet")))
+
     private val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
 
     @Test fun theBarShowsMusicWatchCreatorsAndSearch() {
@@ -233,10 +263,36 @@ class RoomsCaptureTest {
         }
     }
 
-    @Test fun mediaStorageUsesDecimalUnitsAndSeparatesFoldersFromSavedMedia() {
+    @Test fun mediaStorageShowsOneHonestNumberAndOneList() {
         newActivity()
+        linkMaterialResources()
         val model = newModel()
         model.settingsWorkspaceName.value = "Media"
+        model.status.value = Status.from(JSONObject()
+            .put("blobBytes", 2_000_000_000L)
+            .put("pinnedBytes", 1_500_000_000L)
+            .put("cachedBytes", 5_000_000_000L))
+        activity.setContent { SettingsScreen(model) }
+        // One number on the page, and nothing else about storage. Decimal units, and the total is what is held.
+        rule.onNodeWithText("8.5 GB · 0 items").assertIsDisplayed()
+        // The one number opens the real Material3 sheet, the same surface the owner taps.
+        rule.onNodeWithContentDescription("Storage").performScrollTo().performClick()
+        fun shown(label: String) = sheet(label).performScrollTo().assertIsDisplayed()
+        shown("8.5 GB")
+        shown("used on this device")
+        shown("0 items in your library")
+        // No title is listed, so all 2.0 GB owned and 1.5 GB held are in the group that has no names.
+        shown("0 titles · 0 B · biggest first")
+        shown("Files PearTube can't name")
+        shown("3.5 GB")
+        shown("Make my library available")
+        captureWindows("media-storage-sheet")
+    }
+
+    @Test fun storageDiagnosticsKeepsTheEngineTotalsAndFolders() {
+        newActivity()
+        val model = newModel()
+        model.settingsWorkspaceName.value = "Support"
         model.settings.value = model.settings.value.copy(cacheMaxGb = 10)
         model.status.value = Status.from(JSONObject()
             .put("blobBytes", 2_000_000_000L)
@@ -253,10 +309,6 @@ class RoomsCaptureTest {
         )
         activity.setContent { SettingsScreen(model) }
         fun shown(label: String) = rule.onNodeWithText(label, substring = true).performScrollTo().assertIsDisplayed()
-        // No title is listed, so all 2.0 GB owned and 1.5 GB held are in the group that has no names.
-        shown("0 titles · 0 B")
-        shown("Files PearTube can't name")
-        shown("3.5 GB")
         shown("5.0 GB")
         shown("Clears itself above 10 GB")
         val bar = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo))
@@ -280,7 +332,7 @@ class RoomsCaptureTest {
     fun longFolderNamesLeaveRoomForTheFullSize() {
         newActivity()
         val model = newModel()
-        model.settingsWorkspaceName.value = "Media"
+        model.settingsWorkspaceName.value = "Support"
         val storage = StorageDirUsage("sample-storage-folder-with-a-long-name", 123_000_000L, 2)
         val app = StorageDirUsage("sample-application-folder-with-a-long-name", 12_000_000_000L, 3)
         model.storageBreakdown.value = StorageBreakdown(storageSubdirs = listOf(storage), androidDirs = listOf(app))
@@ -305,18 +357,22 @@ class RoomsCaptureTest {
 
     @Test fun mediaStorageClampsNegativeBytesAndSaturatesTheSavedTotal() {
         newActivity()
+        linkMaterialResources()
         val model = newModel()
         model.settingsWorkspaceName.value = "Media"
         val status = Status.from(JSONObject().put("blobBytes", -1L).put("pinnedBytes", 700L).put("cachedBytes", -1L))
         model.status.value = status
         activity.setContent { SettingsScreen(model) }
-        rule.onNodeWithText("0 titles · 0 B · biggest first").assertExists()
-        rule.onNodeWithText("700 B").assertExists()
-        rule.onNodeWithText("0 B").assertExists()
+        rule.onNodeWithText("700 B · 0 items").assertIsDisplayed()
         model.status.value = status.copy(blobBytes = 800L, pinnedBytes = -1L)
-        rule.onNodeWithText("800 B").assertExists()
+        rule.onNodeWithText("800 B · 0 items").assertIsDisplayed()
         model.status.value = status.copy(blobBytes = Long.MAX_VALUE, pinnedBytes = 1L)
-        rule.onNodeWithText("9223372036.9 GB").assertExists()
+        rule.onNodeWithText("9223372036.9 GB · 0 items").assertIsDisplayed()
+        // The real sheet clamps and saturates the same values.
+        model.status.value = status
+        rule.onNodeWithContentDescription("Storage").performScrollTo().performClick()
+        sheet("0 titles · 0 B · biggest first").assertExists()
+        sheet("Files PearTube can't name").assertExists()
     }
 
     @Test @Config(qualifiers = "w640dp-h360dp-xhdpi")
@@ -401,7 +457,7 @@ class RoomsCaptureTest {
     fun storageActionsKeepTheirLabelsOnOneLine() {
         newActivity()
         val model = newModel()
-        model.settingsWorkspaceName.value = "Media"
+        model.settingsWorkspaceName.value = "Support"
         model.storageBreakdown.value = StorageBreakdown()
         activity.setContent { SettingsScreen(model) }
         rule.onNodeWithText("Copy JSON").assertDoesNotExist()

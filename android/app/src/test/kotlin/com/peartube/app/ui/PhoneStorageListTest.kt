@@ -72,7 +72,7 @@ class ShadowRemovalEngineBridge {
     }
 }
 
-/** Storage's "Saved by you" list on the real Settings screen. Titles and sizes are test inputs. */
+/** The one Storage sheet, opened from its number on the real Settings screen. Titles and sizes are test inputs. */
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [29], application = Application::class, qualifiers = "w390dp-h844dp-xhdpi",
@@ -112,7 +112,7 @@ class PhoneStorageListTest {
         val album = (1..3).map { song(it, 100 * MB) }
         show(listOf(movie("Movie Small", 200 * MB)) + album + movie("Movie Large", 6_100 * MB), ownedBytes = 6_600 * MB)
         val titles = listOf("Movie Large", "Artist A · Album A", "Movie Small")
-        await("the album row", hasText("Music · Artist A · 3 songs"))
+        await("the album row", hasText("Saved here · Music · Artist A · 3 songs"))
         for (title in titles) rule.onNodeWithText(title).performScrollTo().assertIsDisplayed()
         // Each size is on its row and on the chip of its kind, so only the row's exact text counts.
         for (size in listOf("6.1 GB", "300.0 MB", "200.0 MB")) rule.onNodeWithText(size).assertExists()
@@ -141,7 +141,9 @@ class PhoneStorageListTest {
         rule.onNodeWithText("30.0 MB").assertExists()
         rule.onNodeWithText("1 title · 100.0 MB · biggest first").assertExists()
         assertFalse("a temporary file has an action", exists(hasContentDescription("Movie Played", substring = true)))
-        assertFalse("a file that is not here is listed", exists(hasText("Movie Absent")))
+        // Row 15: the phone never presents a title it does not hold as if it did. It says so and offers to fetch it.
+        await("the honest label for a title this phone does not hold", hasText("Streaming from a holder", substring = true))
+        rule.onNodeWithContentDescription("Save to this phone: Movie Absent").assertExists()
     }
 
     @Test fun aRunningDownloadIsFirstAndItsProgressIsNotAGap() {
@@ -253,6 +255,26 @@ class PhoneStorageListTest {
         assertFalse(exists(hasText("+2 more")))
     }
 
+    @Test fun aLockedRemoteTitleIsNotOfferedInTheSheet() {
+        // The device vault is open; this title is locked by its own channel (a subscriber lock).
+        val locked = movie("Movie Locked", 900 * MB).copy(local = false, cachedBytes = 0L, locked = true)
+        show(listOf(locked))
+        settle()
+        assertFalse("a locked title is never named in the sheet", exists(hasText("Movie Locked")))
+        rule.onNodeWithContentDescription("Save to this phone: Movie Locked").assertDoesNotExist()
+    }
+
+    @Test fun savingAnAlbumFromTheSheetPinsEveryFile() {
+        // Three songs the phone holds none of, so the album streams from a holder.
+        val album = (1..3).map { song(it, 100 * MB).copy(local = false, cachedBytes = 0L) }
+        show(album)
+        await("the album row", hasText("Streaming from a holder", substring = true))
+        rule.onNodeWithContentDescription("Save to this phone: Artist A · Album A").performScrollTo().performClick()
+        awaitTrue("three pins") { calls().count { it.startsWith("pin ") } == 3 }
+        settle()
+        assertEquals("Save pins every file the row sizes", 3, calls().count { it.startsWith("pin ") })
+    }
+
     // ---- Helpers ----
 
     private fun show(entries: List<Entry>, ownedBytes: Long = 0L, heldBytes: Long = 0L) {
@@ -262,6 +284,10 @@ class PhoneStorageListTest {
         model.entries.value = entries
         activity.setContent { SettingsScreen(model) }
         settle()
+        // The list lives in the sheet now; open it from the one storage number.
+        rule.onNodeWithContentDescription("Storage").performScrollTo().performClick()
+        settle()
+        await("the storage sheet", hasText("Make my library available"))
     }
 
     private fun calls(): List<String> = ShadowRemovalEngineBridge.calls.toList()

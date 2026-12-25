@@ -217,6 +217,7 @@ fun SettingsScreen(model: AppModel) {
     var expanded by rememberSaveable(workspace) { mutableStateOf(listOf(workspace)) }
     val scroll = rememberScrollState()
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
+    var storageSheet by remember { mutableStateOf(false) }
 
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
@@ -245,10 +246,6 @@ fun SettingsScreen(model: AppModel) {
     val bankSelected by model.soundFontSelected.collectAsState()
     val bankBusy by model.soundFontBusy.collectAsState()
     val bankError by model.soundFontError.collectAsState()
-    val storageBreakdown by model.storageBreakdown.collectAsState()
-    val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
-    val storageBreakdownError by model.storageBreakdownError.collectAsState()
-    val stagedCopies by model.stagedCopies.collectAsState()
     val identity by model.identity.collectAsState()
     val revokingWriterKey by model.revokingWriterKey.collectAsState()
     val linkedDeviceError by model.linkedDeviceError.collectAsState()
@@ -327,6 +324,8 @@ fun SettingsScreen(model: AppModel) {
                     metaSources = if (normalized.metaSources.isNotEmpty()) normalized.metaSources else currentMetaSources,
                     p2pOnlyMetadata = normalized.p2pOnlyMetadata || currentP2pOnly,
                     seedFullMetadata = normalized.seedFullMetadata || currentSeedFull,
+                    // Device-local, and the node form does not carry it: applying node changes must keep the choice.
+                    makeLibraryAvailable = settings.makeLibraryAvailable,
                 )
                 model.save(merged)
                 sources = merged.sources.joinToString("\n") { it.key }
@@ -926,244 +925,12 @@ fun SettingsScreen(model: AppModel) {
                             }
 
                             SettingsWorkspace.Media -> {
-                                // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
+                                // One storage number. Everything about storage lives behind it.
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    LaunchedEffect(Unit) {
-                                        model.refreshPins()
-                                        model.refreshStagedCopies()
-                                    }
-                                    val choices = listOf(5, 10, 25, 50, 100, 0)
-                                    val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
-                                    val cachedBytes = status?.cachedBytes ?: 0L
-                                    val progress = if (cacheMaxGb > 0) {
-                                        (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
-                                    } else {
-                                        0f
-                                    }
-                                    EngravedSectionHeader(
-                                        index = "02",
-                                        title = "Storage",
-                                        statusText = if (cacheMaxGb == 0) "NO LIMIT" else "$cacheMaxGb GB LIMIT",
-                                        statusColor = Pearl,
-                                    )
-                                    val stored = rememberPhoneStorage(model)
-                                    SavedByYou(model, stored)
-                                    Text("Temporary", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                                    Row(
-                                        verticalAlignment = Alignment.Bottom,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(
-                                            text = mediaSize(cachedBytes),
-                                            color = Ink,
-                                            fontSize = 36.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = (-1.1).sp,
-                                            style = TabularNumStyle,
-                                        )
-                                        Text(
-                                            text = if (cacheMaxGb == 0) "No limit" else "Clears itself above $cacheMaxGb GB",
-                                            color = Dim,
-                                            fontSize = 11.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.padding(bottom = 6.dp),
-                                        )
-                                    }
-                                    DiscreteLedBar(
-                                        fraction = progress,
-                                        segments = 24,
-                                        modifier = if (cacheMaxGb > 0) Modifier.progressSemantics(progress) else Modifier,
-                                        activeColor = BrandHover,
-                                        warnColor = Warn,
-                                        barHeight = 8.dp,
-                                    )
-                                    GlidingSegmentedRail(
-                                        labels = choiceLabels,
-                                        selectedIndex = choices.indexOf(cacheMaxGb).coerceAtLeast(0),
-                                        onSelect = { idx ->
-                                            val gb = choices[idx]
-                                            cacheMaxGb = gb
-                                            model.setCacheLimit(gb)
-                                        },
-                                        subtle = true,
-                                        modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
-                                    )
-                                    Text(
-                                        text = "PearTube fetched these to play them. What you saved doesn't count toward the limit.",
-                                        color = Dim,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 17.5.sp,
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .cardSurface(PillShape)
-                                            .tactilePress(enabled = !storageBreakdownBusy) {
-                                                model.clearCache(null)
-                                            }
-                                            .padding(horizontal = 13.dp, vertical = 7.dp),
-                                    ) {
-                                        Text(
-                                            text = "Clear Cache",
-                                            color = Warn,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                    Text(
-                                        text = "Clear Cache frees temporary files. It never removes downloads.",
-                                        color = Dim,
-                                        fontSize = 12.sp,
-                                        lineHeight = 16.sp,
-                                    )
-                                    TemporaryTitles(stored)
-                                    stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
-                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(
-                                                text = "Downloaded files · ${mediaSize(staged.bytes)}",
-                                                color = Ink,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                style = TabularNumStyle,
-                                            )
-                                            if (staged.copyBytes > 0L) {
-                                                StagedFilesRow(
-                                                    text = "${mediaSize(staged.copyBytes)} also stored in full in your library.",
-                                                    action = "Delete Copies",
-                                                    onClick = { model.dropStagedCopies() },
-                                                )
-                                            }
-                                            val kept = staged.bytes - staged.copyBytes
-                                            if (kept > 0L) {
-                                                Text(
-                                                    text = "${mediaSize(kept)} kept because no complete library copy was found on this device.",
-                                                    color = Dim,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 16.sp,
-                                                )
-                                            }
-                                        }
-                                    }
-                                    var advanced by rememberSaveable { mutableStateOf(false) }
-                                    if (model.supportsStorageBreakdown || storageBreakdown != null) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .semantics { stateDescription = if (advanced) "Expanded" else "Collapsed" }
-                                                .clickable(role = Role.Button) { advanced = !advanced }
-                                                .padding(vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                "Advanced",
-                                                color = Ink,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            Icon(
-                                                if (advanced) ChevronUpIcon else MinimizeIcon,
-                                                null,
-                                                tint = Dim,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                    }
-                                    if (advanced) {
-                                        FlowRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            if (model.supportsStorageBreakdown) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .cardSurface(PillShape)
-                                                        .tactilePress(enabled = !storageBreakdownBusy) {
-                                                            model.inspectStorageBreakdown()
-                                                        }
-                                                        .padding(horizontal = 13.dp, vertical = 7.dp),
-                                                ) {
-                                                    Text(
-                                                        text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
-                                                        color = Ink,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                    )
-                                                }
-                                            }
-                                            if (storageBreakdown != null) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .cardSurface(PillShape)
-                                                        .tactilePress {
-                                                            // Copy the totals that the model holds at the tap: a clear can drop
-                                                            // the shown ones before this screen draws again.
-                                                            val report = model.storageBreakdown.value ?: return@tactilePress
-                                                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                                                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
-                                                            model.notice.value = "Copied storage breakdown JSON"
-                                                        }
-                                                        .padding(horizontal = 13.dp, vertical = 7.dp),
-                                                ) {
-                                                    Text(
-                                                        text = "Copy JSON",
-                                                        color = Dim,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    storageBreakdownError?.takeIf { advanced }?.let {
-                                        Text(it, color = Danger, fontSize = 12.sp)
-                                    }
-                                    storageBreakdown?.takeIf { advanced }?.let { report ->
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .cardSurface(CardShape)
-                                                .padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = "CORESTORE DISK (${report.activeStorageFolder.ifBlank { "active" }})",
-                                                color = Dim,
-                                                fontSize = 10.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                            Text(
-                                                text = "DB ${mediaSize(report.corestoreDiskBytes)} · .blob ${mediaSize(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${mediaSize(report.sstBytes)} · WAL ${mediaSize(report.walBytes)}",
-                                                color = Ink,
-                                                fontSize = 11.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                            if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
-                                                Text(
-                                                    text = "RocksDB live ${mediaSize(report.rocksdbLiveBytes)} · dead est ${mediaSize(report.rocksdbDeadEstimateBytes)}",
-                                                    color = Dim,
-                                                    fontSize = 11.5.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                )
-                                            }
-                                            Text(
-                                                text = "CORES (${report.totalCores}): owned ${mediaSize(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${mediaSize(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${mediaSize(report.kept.localBytes)} · pinned ${mediaSize(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
-                                                color = Ink,
-                                                fontSize = 11.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                            val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
-                                            Text(
-                                                text = "LRU unindexed ${mediaSize(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${mediaSize(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${mediaSize(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
-                                                color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
-                                                fontSize = 11.5.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                            UnlistedFiles(report.unlistedFiles, model::openUriOrKey)
-                                            StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
-                                            StorageFolders("APP DIRS", report.androidDirs)
-                                        }
-                                    }
+                                    LaunchedEffect(Unit) { model.refreshPins() }
+                                    EngravedSectionHeader(index = "02", title = "Storage")
+                                    StorageSummaryRow(model, rememberPhoneStorage(model)) { storageSheet = true }
+                                    if (storageSheet) StorageSheet(model) { storageSheet = false }
                                 }
                             }
 
@@ -1246,6 +1013,10 @@ fun SettingsScreen(model: AppModel) {
                             }
                             SettingsWorkspace.Support -> {
                                 AboutThisBuildRow()
+                                StorageDiagnostics(model, cacheMaxGb) { gb ->
+                                    cacheMaxGb = gb
+                                    model.setCacheLimit(gb)
+                                }
                                 DiagnosticsRow(model)
                             }
                         }
@@ -1506,6 +1277,240 @@ private fun AboutThisBuildRow() {
             }
         }
         Text(if (copied) "Copied" else "Tap to copy for a bug report", color = Dim, fontSize = 11.5.sp)
+    }
+}
+
+/**
+ * Storage plumbing, off the main surface: the cache cap, the engine's own totals and the folders it writes to.
+ * Nothing here belongs on the Storage sheet the owner sees.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StorageDiagnostics(model: AppModel, cacheMaxGb: Int, onCacheMaxGb: (Int) -> Unit) {
+    val status by model.status.collectAsState()
+    val storageBreakdown by model.storageBreakdown.collectAsState()
+    val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
+    val storageBreakdownError by model.storageBreakdownError.collectAsState()
+    val stagedCopies by model.stagedCopies.collectAsState()
+    val context = LocalContext.current
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) { model.refreshStagedCopies() }
+    val choices = listOf(5, 10, 25, 50, 100, 0)
+    val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
+    val cachedBytes = status?.cachedBytes ?: 0L
+    val progress = if (cacheMaxGb > 0) {
+        (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        EngravedSectionHeader(
+            index = "03",
+            title = "Storage",
+            statusText = if (cacheMaxGb == 0) "NO LIMIT" else "$cacheMaxGb GB LIMIT",
+            statusColor = Pearl,
+        )
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = mediaSize(cachedBytes),
+                color = Ink,
+                fontSize = 36.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-1.1).sp,
+                style = TabularNumStyle,
+            )
+            Text(
+                text = if (cacheMaxGb == 0) "No limit" else "Clears itself above $cacheMaxGb GB",
+                color = Dim,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
+        DiscreteLedBar(
+            fraction = progress,
+            segments = 24,
+            modifier = if (cacheMaxGb > 0) Modifier.progressSemantics(progress) else Modifier,
+            activeColor = BrandHover,
+            warnColor = Warn,
+            barHeight = 8.dp,
+        )
+        GlidingSegmentedRail(
+            labels = choiceLabels,
+            selectedIndex = choices.indexOf(cacheMaxGb).coerceAtLeast(0),
+            onSelect = { idx -> onCacheMaxGb(choices[idx]) },
+            subtle = true,
+            modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
+        )
+        Text(
+            text = "Temporary files PearTube fetched to play them. What you saved doesn't count toward the limit.",
+            color = Dim,
+            fontSize = 12.5.sp,
+            lineHeight = 17.5.sp,
+        )
+        Box(
+            modifier = Modifier
+                .cardSurface(PillShape)
+                .tactilePress(enabled = !storageBreakdownBusy) { model.clearCache(null) }
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+        ) {
+            Text(
+                text = "Clear Cache",
+                color = Warn,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+        stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "Downloaded files · ${mediaSize(staged.bytes)}",
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    style = TabularNumStyle,
+                )
+                if (staged.copyBytes > 0L) {
+                    StagedFilesRow(
+                        text = "${mediaSize(staged.copyBytes)} also stored in full in your library.",
+                        action = "Delete Copies",
+                        onClick = { model.dropStagedCopies() },
+                    )
+                }
+                val kept = staged.bytes - staged.copyBytes
+                if (kept > 0L) {
+                    Text(
+                        text = "${mediaSize(kept)} kept because no complete library copy was found on this device.",
+                        color = Dim,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+            }
+        }
+        if (model.supportsStorageBreakdown || storageBreakdown != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { stateDescription = if (advanced) "Expanded" else "Collapsed" }
+                    .clickable(role = Role.Button) { advanced = !advanced }
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Advanced",
+                    color = Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    if (advanced) ChevronUpIcon else MinimizeIcon,
+                    null,
+                    tint = Dim,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        if (advanced) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (model.supportsStorageBreakdown) {
+                    Box(
+                        modifier = Modifier
+                            .cardSurface(PillShape)
+                            .tactilePress(enabled = !storageBreakdownBusy) {
+                                model.inspectStorageBreakdown()
+                            }
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
+                            color = Ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+                if (storageBreakdown != null) {
+                    Box(
+                        modifier = Modifier
+                            .cardSurface(PillShape)
+                            .tactilePress {
+                                // Copy the totals that the model holds at the tap: a clear can drop
+                                // the shown ones before this screen draws again.
+                                val report = model.storageBreakdown.value ?: return@tactilePress
+                                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
+                                model.notice.value = "Copied storage breakdown JSON"
+                            }
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = "Copy JSON",
+                            color = Dim,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+        storageBreakdownError?.takeIf { advanced }?.let {
+            Text(it, color = Danger, fontSize = 12.sp)
+        }
+        storageBreakdown?.takeIf { advanced }?.let { report ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .cardSurface(CardShape)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "CORESTORE DISK (${report.activeStorageFolder.ifBlank { "active" }})",
+                    color = Dim,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text(
+                    text = "DB ${mediaSize(report.corestoreDiskBytes)} · .blob ${mediaSize(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${mediaSize(report.sstBytes)} · WAL ${mediaSize(report.walBytes)}",
+                    color = Ink,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
+                    Text(
+                        text = "RocksDB live ${mediaSize(report.rocksdbLiveBytes)} · dead est ${mediaSize(report.rocksdbDeadEstimateBytes)}",
+                        color = Dim,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Text(
+                    text = "CORES (${report.totalCores}): owned ${mediaSize(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${mediaSize(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${mediaSize(report.kept.localBytes)} · pinned ${mediaSize(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
+                    color = Ink,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
+                Text(
+                    text = "LRU unindexed ${mediaSize(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${mediaSize(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${mediaSize(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
+                    color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+                UnlistedFiles(report.unlistedFiles, model::openUriOrKey)
+                StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
+                StorageFolders("APP DIRS", report.androidDirs)
+            }
+        }
     }
 }
 

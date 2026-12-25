@@ -31,6 +31,18 @@ const val MIN_CACHE_MAX_GB = 5
 
 fun clampCacheMaxGb(gb: Int): Int = if (gb in 1 until MIN_CACHE_MAX_GB) MIN_CACHE_MAX_GB else gb
 
+/**
+ * Whether "Make my library available" starts ON for a new install.
+ *
+ * DECIDED for v0.5.1: OFF. The risk is asymmetric - a wrong ON is a privacy leak, a wrong OFF is only a slower
+ * network - so a new install shares nothing until the user opts in. This constant is the only place the choice
+ * lives: the switch in the Storage sheet reads it and writes the saved value.
+ *
+ * Flip to ON in the next release once a test PROVES that private and vaulted entries are never served. Do not
+ * change engine behaviour to match either value; the constant only records the choice.
+ */
+const val MAKE_MY_LIBRARY_AVAILABLE_DEFAULT = false
+
 data class Settings(
     val tracker: String = "",
     val mnemonic: String = "",
@@ -40,6 +52,7 @@ data class Settings(
     val lanDiscovery: Boolean = true,
     val privateRouting: Boolean = false,
     val cacheMaxGb: Int = 10,
+    val makeLibraryAvailable: Boolean = MAKE_MY_LIBRARY_AVAILABLE_DEFAULT,
     val metaSources: List<String> = emptyList(),
     val p2pOnlyMetadata: Boolean = false,
     val seedFullMetadata: Boolean = false,
@@ -80,6 +93,7 @@ data class Settings(
         .put("lanDiscovery", lanDiscovery)
         .put("privateRouting", privateRouting)
         .put("cacheMaxGb", cacheMaxGb)
+        .put("makeLibraryAvailable", makeLibraryAvailable)
         .put("metaSources", JSONArray(metaSources))
         .put("p2pOnlyMetadata", p2pOnlyMetadata)
         .put("seedFullMetadata", seedFullMetadata)
@@ -116,6 +130,7 @@ data class Settings(
                 lanDiscovery = json.optBoolean("lanDiscovery", true),
                 privateRouting = json.optBoolean("privateRouting"),
                 cacheMaxGb = clampCacheMaxGb(json.optInt("cacheMaxGb", 10)),
+                makeLibraryAvailable = json.optBoolean("makeLibraryAvailable", MAKE_MY_LIBRARY_AVAILABLE_DEFAULT),
                 metaSources = parsedMetaSources,
                 p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
                 seedFullMetadata = json.optBoolean("seedFullMetadata", false),

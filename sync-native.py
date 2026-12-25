@@ -39,6 +39,11 @@ commit, then name it here. `pin` drops it. A PR that changes any pinned field
 gets the release check first, even if it changes no contract file.
 `check --main` checks `jsRef` against the release the same way, then runs the
 test for every contract file changed since `jsRef`, on each push to main.
+
+A pinned `jsRef` must name a commit on app main (`origin/main`, or `main`): a
+commit off main is served only while the PR ref that carries it lives. A
+`pending` port's `JS_REF` is the app PR's own commit until that PR merges, so it
+is not held to main.
 """
 import hashlib
 import json
@@ -267,6 +272,30 @@ def have_commit(ref):
     return git("cat-file", "-e", f"{ref}^{{commit}}").returncode == 0
 
 
+def app_main():
+    """The ref holding app main; a checkout without one gets a fetch, not a silent pass."""
+    refs = ("origin/main", "main")
+    for ref in refs:
+        if git("rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            return ref
+    if git("remote", "get-url", "origin").returncode != 0:
+        fail("no main branch and no origin remote to compare a JS_REF with app main")
+    git("fetch", "-q", "--no-tags", "origin", "main")
+    for ref in (*refs, "FETCH_HEAD"):
+        if git("rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            return ref
+    fail("cannot resolve app main; fetch full history (fetch-depth: 0)")
+
+
+def require_on_main(ref, field):
+    """Fails unless `ref` is a commit on app main: a pin must outlive the PR that set it."""
+    main = app_main()
+    if git("merge-base", "--is-ancestor", ref, main).returncode == 0:
+        return
+    fail(f"{field} {ref[:9]} is not an ancestor of app main ({main}); "
+         "a JS_REF must name a commit on main, not a PR head that only borrows its ref")
+
+
 def changed_between(a, b, paths):
     diff = git("diff", "--name-only", a, b, "--", *paths)
     if diff.returncode != 0:
@@ -313,7 +342,10 @@ def check_release(lock, jsref, base_lock=None):
 
 
 def pending_port(lock):
-    """(peartube-native commit, the app commit its JS_REF names), read from GitHub, or None."""
+    """(peartube-native commit, the app commit its JS_REF names), read from GitHub, or None.
+
+    This JS_REF is the app PR's own commit until that PR merges, so app main is not required here.
+    """
     pending = lock.get("pending")
     if pending is None:
         return None
@@ -329,6 +361,7 @@ def require_jsref(jsref):
     if not have_commit(jsref):
         fail(f"native.lock jsRef {jsref} is not in this checkout's history and origin does not serve it; "
              "fetch full history (fetch-depth: 0) or re-pin a release whose JS_REF is an app commit on GitHub")
+    require_on_main(jsref, "native.lock jsRef")
 
 
 def cmd_gate(args):
@@ -424,6 +457,7 @@ def cmd_check(args):
     if exists.returncode != 0:
         print(f"jsRef {jsref[:9]} is not in this checkout's history; fetch it to check the engine contract.")
         return 1 if rust else 0
+    require_on_main(jsref, "native.lock jsRef")
     diff = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", jsref, "HEAD", "--", *CONTRACT],
         capture_output=True, text=True,

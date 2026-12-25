@@ -348,6 +348,22 @@ test('a pending commit that GitHub does not serve is a clear error', (t) => {
   assert.match(res.stderr, /pending peartube-native commit aaaaaaaaa/)
 })
 
+test('a jsRef off app main fails in every mode, naming the field, the commit and app main', (t) => {
+  const { git, commit, lock, check, base } = fixture(t)
+  git('checkout', '-q', '-b', 'side')
+  const side = commit({ 'src/a.js': 'a2\n' }, 'off main')
+  git('checkout', '-q', 'main')
+  commit({ 'native.lock': lock({ jsRef: side }) }, 'pin a commit off main')
+  const message = new RegExp(
+    `native\\.lock jsRef ${side.slice(0, 9)} is not an ancestor of app main`
+  )
+  for (const args of [[], ['--strict'], ['--main'], ['--pr', base]]) {
+    const res = check(...args)
+    assert.equal(res.status, 1, `${args.join(' ')}: ${res.stdout}${res.stderr}`)
+    assert.match(res.stderr, message)
+  }
+})
+
 test('a jsRef missing from history is a clear error', (t) => {
   const { commit, lock, check, base } = fixture(t)
   const missing = 'f'.repeat(40)

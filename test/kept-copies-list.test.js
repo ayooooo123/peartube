@@ -237,6 +237,19 @@ test('a save before the first rebuild leaves a list that a later rebuild complet
   assert.equal(createKeptCopies(dir).isLost(), true, 'a second copy without the marker stays lost')
 })
 
+test('a list damaged after the first update finished is lost', (t) => {
+  const { dir, file } = folder(t)
+  saveBeforeRebuild(dir)
+  createKeptCopies(dir).settle([B])
+  writeFileSync(file, `["${A}","${B.slice(0, 20)}`)
+  for (const start of ['first', 'second']) {
+    const kept = createKeptCopies(dir)
+    kept.settle([])
+    assert.equal(kept.isLost(), true, `${start} start`)
+    assert.deepEqual(names(kept), [A, B], `${start} start`)
+  }
+})
+
 test('a kill at any write of a first update never makes a lost list and loses no save', (t) => {
   for (let step = 0; step < 5; step++) {
     const { dir } = folder(t)

@@ -830,10 +830,12 @@ test('offline join:true suspend -> lockVault/accountPut -> unlockVault -> resume
 
     assert.equal(nodeB.vaultStatus().locked, false)
     assert.equal(nodeB.vaultStatus().pendingCount, 1)
-    await assert.rejects(
-      nodeB.accountPut('shelf:offline-unlocked', { peer: 'offline-unlocked', visitedAt: 100 }),
-      /connected peer/i
-    )
+    const waiting = await nodeB.accountPut('shelf:offline-unlocked', {
+      peer: 'offline-unlocked',
+      visitedAt: 100
+    })
+    assert.equal(waiting.queued, true)
+    assert.equal(waiting.pendingCount, 2)
 
     // Come online with the owner founder peer, claim writer access, and verify sealed-pending drains automatically.
     nodeA = await createNode({ storage: dirA, mnemonic: PHRASE_A, bootstrap: dht.bootstrap })

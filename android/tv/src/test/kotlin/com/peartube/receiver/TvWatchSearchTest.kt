@@ -80,7 +80,7 @@ private class WatchSearchEngine(private val apiUrl: String, private val entries:
 
 // The engine's HTTP API: `answer` gives the catalog search reply for a type and query, `other` the reply for any
 // other path; a path `other` has no reply for is a 404.
-private class CatalogApi(
+internal class CatalogApi(
     private val answer: (type: String, query: String) -> JSONObject,
     private val other: (path: String) -> JSONObject? = { null },
 ) : AutoCloseable {
@@ -125,7 +125,7 @@ private class CatalogApi(
 }
 
 // A ReceiverWorker whose engine is `engine`. It is made without running its constructor, which would start the worklet.
-private fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker {
+internal fun workerWith(ctx: Context, engine: EngineTransport): ReceiverWorker {
     val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe").apply { isAccessible = true }
     val unsafe = unsafeField.get(null)
     val allocate = unsafe.javaClass.getMethod("allocateInstance", Class::class.java)

@@ -4147,6 +4147,7 @@ class TvModel(
                                 runCatching {
                                     worker.accountPut(
                                         accountKey,
+                                        // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                         DiscoverAccountKeyLogic.buildAccountPayload(
                                             source = srcName,
                                             id = cId,
@@ -4154,7 +4155,6 @@ class TvModel(
                                             url = creator.url,
                                             handle = creator.handle,
                                             channelId = creator.channelId,
-                                            followedAt = creator.followedAt,
                                         ),
                                     )
                                 }

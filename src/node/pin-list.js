@@ -70,8 +70,9 @@ export function createPinList(storage, { isNew = false, write = writeJsonState }
     list = restored ? second.list : [...main.list, ...extra]
     if (!restored && (main.damaged || second.damaged)) lost = true
   }
-  // A store that this start created holds no files yet, so nothing in it can be lost.
-  if (isNew && lost) {
+  // In a store that this start created, a marker without any copy of a list, also none set aside, is a stray one.
+  const noCopy = [main, second].every((copy) => !copy.complete && !copy.damaged)
+  if (isNew && noCopy && lost) {
     rmSync(marker, { force: true })
     marked = false
     lost = false

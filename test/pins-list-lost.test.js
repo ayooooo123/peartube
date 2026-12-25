@@ -158,6 +158,16 @@ test('a new store and a store that never had a list are not lost', (t) => {
   assert.equal(createPinList(dir).isLost(), false, 'and stays so')
 })
 
+test('a store without its media folder keeps the loss of a damaged list', (t) => {
+  const dir = store(t, { [LIST]: '[', [BACKUP]: '[' })
+  for (const start of ['first', 'second']) {
+    assert.equal(createPinList(dir, { isNew: true }).isLost(), true, `${start} start: lost`)
+  }
+  // The files set aside are proof enough, also when a full disk left nothing else.
+  for (const name of [LIST, BACKUP, 'pins.lost']) rmSync(join(dir, name), { force: true })
+  assert.equal(createPinList(dir, { isNew: true }).isLost(), true, 'only files set aside')
+})
+
 test('a list restored from the second copy stays complete beside the file set aside', (t) => {
   const dir = store(t, { [LIST]: '[', [BACKUP]: [A, B] })
   // The restored list cannot be written at first, so the next start needs the second copy again.

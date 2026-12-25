@@ -382,6 +382,8 @@ test(
       acquirer: null,
       cast: null,
       apiToken: null,
+      // The apps' engine keeps its settings on loopback, so a rebound page is what is left to refuse there.
+      loopbackOwner: true,
       settings: { view: () => ({ settings: { ok: true } }), update: () => ({ changed: [] }) },
       mirror: {
         run: async (name) => {
@@ -467,7 +469,7 @@ test(
     )
     assert.deepEqual(runs, [], 'no plugin ran under DNS rebinding')
 
-    // Local Host forms (`127.0.0.1`, `[::1]`, `localhost`, `.local`) still work without a token on LAN.
+    // Local Host forms (`127.0.0.1`, `[::1]`, `localhost`, `.local`) still work.
     for (const h of [
       `127.0.0.1:${port}`,
       `[::1]:${port}`,

@@ -193,7 +193,12 @@ test('discover HTTP endpoints: follow, feed, browse, thumb proxy, persistence, a
     getEntries: () => entries
   })
 
-  const srv = createApi({ node: null, discover, fallbackStatus: { peers: 0 } })
+  const srv = createApi({
+    loopbackOwner: true,
+    node: null,
+    discover,
+    fallbackStatus: { peers: 0 }
+  })
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise((resolve) => srv.close(resolve)))
   const base = `http://127.0.0.1:${srv.address().port}`

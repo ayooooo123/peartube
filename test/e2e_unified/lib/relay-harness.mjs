@@ -266,7 +266,8 @@ function awaitReadyLine(proc, logs, timeoutMs) {
 
 export async function startRelay(opts = {}) {
   const runtime = opts.runtime || process.env.PEARTUBE_E2E_RUNTIME || 'js'
-  const token = opts.token ?? ''
+  // Settings and removals need a token; `token: ''` starts a relay without one.
+  const token = opts.token ?? 'e2e-token'
   const startupTimeoutMs = opts.startupTimeoutMs ?? 60_000
   const envOverrides = opts.env || {}
 
@@ -286,7 +287,7 @@ export async function startRelay(opts = {}) {
     rmSync(storageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
     if (webDir) rmSync(webDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
-  const childEnv = buildRelayEnv(opts, { apiPort, webDir }, storageDir)
+  const childEnv = buildRelayEnv({ ...opts, token }, { apiPort, webDir }, storageDir)
   let proc
   try {
     proc = spawn(cmd, args, {

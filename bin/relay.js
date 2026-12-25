@@ -32,6 +32,9 @@ import {
   createRelayPersistence,
   lanStatus,
   readRelayTls,
+  logReady,
+  relayBuild,
+  warnNoToken,
   reasonOf
 } from '../src/relay-helpers.js'
 
@@ -78,6 +81,7 @@ const state = {
   cast: null,
   chromecast: null,
   apiToken: env.PEARTUBE_API_TOKEN || null,
+  build: relayBuild(env),
   settings,
   discover: null,
   external: null,
@@ -165,6 +169,7 @@ state.chromecast = createChromecastController({
 })
 const httpsPort = Number(env.PEARTUBE_HTTPS_PORT ?? 8443)
 const apiHost = env.PEARTUBE_API_HOST || '0.0.0.0'
+if (!state.apiToken) warnNoToken()
 api.listen(apiPort, apiHost)
 if (apiHttps && httpsPort > 0) apiHttps.listen(httpsPort, apiHost)
 let shuttingDown = false
@@ -544,15 +549,7 @@ if (!shuttingDown)
     if (err?.code !== SHUTTING_DOWN)
       console.error(JSON.stringify({ msg: 'private guard failed to start', error: err.message }))
   })
-if (!shuttingDown)
-  console.log(
-    JSON.stringify({
-      msg: 'relay ready',
-      api: apiPort,
-      ...(apiHttps && httpsPort > 0 ? { https: httpsPort } : {}),
-      ...state.node.status()
-    })
-  )
+if (!shuttingDown) logReady(state, apiPort, apiHttps && httpsPort > 0 ? httpsPort : 0)
 setInterval(() => {
   if (state.node) console.log(JSON.stringify({ msg: 'heartbeat', ...state.node.status() }))
 }, 60_000).unref()

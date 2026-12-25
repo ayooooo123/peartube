@@ -148,7 +148,7 @@ jobs:
         uses: browser-actions/setup-chrome@v1
       - run: npm ci
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: node --test --test-name-pattern='one library' test/ui.e2e.js
+      - run: node --test --test-name-pattern='one library|without a token' test/ui.e2e.js
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
       # The test closes every handle itself; a hang is a bug, so it fails the step in minutes, not at the job timeout.

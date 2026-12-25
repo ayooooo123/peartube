@@ -2153,6 +2153,7 @@ async function act (btn, fn, msgId) {
   if (btn) btn.disabled = true
   try { return await fn() } catch (err) {
     if (msgId) say(msgId, err.message, true)
+    else if (err.status === 403 && noRelayToken()) openTokenSteps(btn)
     else toast(err.message)
   } finally {
     if (btn) {
@@ -2501,6 +2502,40 @@ function openMenu (opener, label, items) {
   if (overlay && overlay.opener === opener && overlay.el.classList.contains('menu')) return closeOverlay('ui').then(() => opener.focus({ preventScroll: true }))
   const el = h('dialog', { class: 'menu', 'data-temp': '1', 'aria-label': label }, items, h('hr'), h('button', { class: 'mi', 'data-close': true }, 'Close'))
   return openOverlay(el, { opener })
+}
+
+// ---- A relay started without a token refuses its settings, devices and every removal. The controls stay and say how
+// to set one, with a fresh token to copy: the same text then signs in on this page.
+const NEEDS_TOKEN = 'Set a relay token first'
+const noRelayToken = () => Boolean(S.status) && S.status.tokenRequired === false && S.status.settingsOpen === false
+let suggestedToken = ''
+function tokenLine () {
+  if (!suggestedToken) suggestedToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)))
+  return 'PEARTUBE_API_TOKEN=' + suggestedToken
+}
+function tokenSteps () {
+  const line = tokenLine()
+  const way = (name, hint, text) => h('div', { class: 'setting' },
+    h('div', { class: 'what' }, h('span', { class: 'label' }, name), h('span', { class: 'hint' }, hint), h('code', { style: 'overflow-wrap:anywhere' }, text)),
+    copyBtn('Copy', text, 'token-' + name))
+  return [
+    h('p', { class: 'hint' }, 'No relay token: settings, devices, pairing, vault and removing are off.'),
+    h('p', { class: 'hint' }, 'Anybody who reaches this port can add videos in your name.'),
+    way('Docker', 'Create the container again with this before the image name.', '-e ' + line),
+    way('Linux service', 'Add this line to /etc/peartube/relay.env, then restart peartube-relay.', line),
+    way('macOS service', 'Add this under EnvironmentVariables in com.peartube.relay.plist, then load it again.', '<key>PEARTUBE_API_TOKEN</key><string>' + suggestedToken + '</string>'),
+    way('Started by hand', 'Stop the relay and start it with this line.', line + ' npm start'),
+    h('p', { class: 'hint' }, 'Copy the token first: a reload makes a new one.'),
+    h('p', { class: 'hint' }, 'After the restart, reload and sign in with the same token.'),
+    h('div', { class: 'acts' }, copyBtn('Copy token', suggestedToken, 'token-only'))
+  ]
+}
+function openTokenSteps (opener) {
+  return openOverlay(h('dialog', { class: 'sheet', id: 'tokenDlg', 'data-temp': '1', 'aria-labelledby': 'tokenDlgTitle' },
+    h('div', { class: 'sheet-body' },
+      h('h3', { id: 'tokenDlgTitle', tabindex: '-1' }, NEEDS_TOKEN),
+      h('button', { class: 'btn quiet sheet-close', 'data-close': true }, 'Close'),
+      tokenSteps())), { opener })
 }
 
 // ---- More: the relay's own pages fold into a menu when the bar has no room for them in a row.
@@ -7495,7 +7530,7 @@ function downloadBtn (e, quiet, nameOverride) {
 // Two presses: the first arms the button ("Confirm", and what goes said beside it) for 5 s, the second deletes. The
 // owner only, and only this channel's entries: another channel's are its owner's to remove. The toast says whether
 // the file left the disk too (a mirrored file does; one in the import folder stays).
-const ownEntry = e => Boolean(S.settings && e && e.source === S.status.channel)
+const ownEntry = e => Boolean((S.settings || noRelayToken()) && e && e.source === S.status.channel)
 const ICON_TRASH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 11v6M14 11v6M9 7l1-3h4l1 3M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 function removedText (r) {
   const gone = (r && r.removed) || []
@@ -7521,6 +7556,7 @@ function armDelete (b, idle, ask, run) {
   }
   b.onclick = ev => {
     ev.stopPropagation()
+    if (noRelayToken()) { openTokenSteps(b); return }
     if (!timer) {
       b.classList.add('armed')
       b.textContent = 'Confirm'
@@ -7534,6 +7570,7 @@ function armDelete (b, idle, ask, run) {
     else act(b, run)
   }
   idle()
+  if (noRelayToken()) b.title = NEEDS_TOKEN
   return b
 }
 function deleteBtn (e, quiet) {
@@ -9413,6 +9450,12 @@ function renderChannels () {
       h('div', { class: 'acts' },
         copyBtn('Copy pass', ident.accessUri),
         h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/epoch', { body: {} }); toast('Rotated to epoch ' + S.identity.epoch); render() }) }, 'Rotate pass'))))
+  }
+  if (noRelayToken()) {
+    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'Link a device, or restore from the 12 words'),
+      h('div', { class: 'meta' }, 'Needs a token. Start the relay with:'),
+      h('code', { id: 'tokenHere', style: 'overflow-wrap:anywhere' }, tokenLine())),
+      h('div', { class: 'acts' }, copyBtn('Copy line', tokenLine()), h('button', { class: 'btn quiet', onclick: ev => openTokenSteps(ev.currentTarget) }, 'Where to put it'))))
   }
   $('mine').replaceChildren(...mineRows)
   $('devicesWrap').hidden = !canEdit
@@ -11705,9 +11748,13 @@ if ($('pSavePtBtn')) {
 function renderSettings (force) {
   const body = $('settingsBody')
   if (!S.settings) {
+    if (settingsLoaded && !needsToken && noRelayToken()) {
+      if (!$('tokenCard')) body.replaceChildren(h('div', { class: 'card', id: 'tokenCard' }, h('h3', null, 'Set a relay token to change settings here'), tokenSteps()))
+      return
+    }
     body.replaceChildren(h('div', { class: 'card' }, settingsLoaded && needsToken
       ? [h('h3', null, 'Sign in to see settings'), h('div', { class: 'hint' }, 'Use the access token above.')]
-      : h('div', { class: 'hint' }, !settingsLoaded ? 'Loading…' : S.status.settingsOpen === false ? 'Over the internet, settings need the relay’s access token.' : 'Settings are not available on this relay.')))
+      : h('div', { class: 'hint' }, !settingsLoaded ? 'Loading…' : 'Settings are not available on this relay.')))
     return
   }
   if (dirtyCards.size && !force) return

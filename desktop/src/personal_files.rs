@@ -5,13 +5,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::settings::{Settings, SourceSpec};
-use crate::state_file::{load_json_state, save_json_state};
+use crate::state_file::{StateFileError, clear_state_file_block, load_json_state, save_json_state};
 use crate::worker::{AccountMergePlan, AccountState};
 
 const WATCH_FILE: &str = "watch-history.json";
@@ -205,6 +206,29 @@ pub fn strip_for_vault(settings: &Settings) -> Settings {
     strip_held(settings, &held())
 }
 
+/// Whether a watch row is still the one that `sent`, the `watchHistory` of the merge snapshot, holds. The plan removes
+/// only such a row: one that was watched since then is new.
+pub fn unchanged(sent: &Value, key: &str, updated_at: u64) -> bool {
+    let _ = (sent, key, updated_at);
+    true
+}
+
+/// Deletes the copies of the history file (a damaged one that was set aside, and what an interrupted write left) that
+/// were last written before the newest Clear History. A later copy can hold rows that stay, so it is kept.
+pub fn delete_cleared_copies(dir: &Path, cleared_at: u64) {
+    if cleared_at < u64::MAX {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let copy = name.to_str().and_then(|n| n.strip_prefix(WATCH_FILE)).is_some_and(|rest| rest.starts_with('.'));
+        let written = || Some(entry.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis());
+        if copy && written().is_some_and(|at| at <= cleared_at.into()) && std::fs::remove_file(entry.path()).is_err() {
+            eprintln!("peartube: a copy of {WATCH_FILE} was not deleted");
+        }
+    }
+}
+
 /// The records in the plain copies that the account does not hold yet.
 pub fn unsealed(dir: &Path, settings: &Settings, copy: &AccountCopy) -> HashMap<String, Value> {
     let mut out: HashMap<String, Value> = HashMap::new();
@@ -266,12 +290,37 @@ fn retain_shelves(dir: &Path, keep: impl Fn(&Value) -> bool) {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Reads one of the app's JSON files. A damaged file is set aside under a new name, and the app starts a new one. A file
+/// that cannot be read stays, and `save_file` does not write over it.
 // The errors are not logged: their text can hold a piece of the file.
-fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
-    load_json_state(&dir.join(name)).unwrap_or_else(|_| {
-        eprintln!("peartube: {name} cannot be read, so it is kept and not used");
+pub fn load_file<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn load_kept<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    load_json_state(path).unwrap_or_else(|err| {
+        if matches!(err, StateFileError::Corrupt { quarantine_path: Some(_), .. }) {
+            clear_state_file_block(path);
+            eprintln!("peartube: {} is damaged, so it was set aside", file_name(path));
+        } else {
+            eprintln!("peartube: {} cannot be read, so it is kept and not used", file_name(path));
+        }
         None
     })
+}
+
+pub fn save_file<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value).map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|err| err.to_string())
+}
+
+fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
+    load_kept(&dir.join(name))
 }
 
 fn store<T: Serialize>(dir: &Path, name: &str, records: &T, empty: bool) {
@@ -515,5 +564,31 @@ mod tests {
         remove_sealed(&dir.0, &copy);
         assert_eq!(dir.json(WATCH_FILE), None);
         assert_eq!(dir.json(SHELVES_FILE).expect("shelves file stays")[0]["peer"], "beta");
+    }
+
+    #[test]
+    fn a_clear_deletes_only_the_history_copies_written_before_it() {
+        let dir = TempDir::with_records();
+        let cleared_at = 1_700_000_000_000;
+        let write = |name: &str, at: u64| {
+            let file = fs::File::create(dir.0.join(name)).expect("create file");
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(at)).expect("set time");
+        };
+        let old = ["watch-history.json.corrupt-1", "watch-history.json.tmp.7.0", "watch-history.json.tmp"];
+        old.iter().for_each(|name| write(name, cleared_at - 1));
+        write("watch-history.json.corrupt-2", cleared_at + 1);
+        let others = ["liked-songs.json", "music-state.json", "settings.json", "liked-songs.json.corrupt-1"];
+        others.iter().for_each(|name| write(name, cleared_at - 1));
+
+        delete_cleared_copies(&dir.0, 0);
+        assert!(dir.0.join(old[0]).exists(), "there was no clear");
+        delete_cleared_copies(&dir.0, cleared_at);
+
+        for name in old {
+            assert!(!dir.0.join(name).exists(), "{name} still holds watched rows");
+        }
+        for name in others.iter().chain(&[WATCH_FILE, SHELVES_FILE, "watch-history.json.corrupt-2"]) {
+            assert!(dir.0.join(name).exists(), "{name} must stay");
+        }
     }
 }

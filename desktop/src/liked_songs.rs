@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
+use crate::personal_files::{load_file, save_file};
 use crate::worker::DATA_DIR;
 
 const MAX_RECENT_SONGS: usize = 36;
@@ -276,10 +277,7 @@ fn default_version() -> u32 {
     1
 }
 
-fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
-    let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
-        return Vec::new();
-    };
+fn decode_collection(env: SongCollectionEnvelope) -> Vec<SavedSongRecord> {
     let mut seen = HashSet::with_capacity(env.items.len());
     let mut out = Vec::with_capacity(env.items.len());
     for mut item in env.items {
@@ -313,26 +311,11 @@ fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
 }
 
 fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
-    std::fs::read(path)
-        .ok()
-        .map(|b| decode_collection(&b))
-        .unwrap_or_default()
+    load_file(path).map(decode_collection).unwrap_or_default()
 }
 
 fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    let env = SongCollectionEnvelope {
-        version: 1,
-        items: items.to_vec(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&env)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = save_file(path, &SongCollectionEnvelope { version: 1, items: items.to_vec() });
 }
 
 /// The liked and the recent songs, for the start of the app. A locked vault does not change them: only these files hold

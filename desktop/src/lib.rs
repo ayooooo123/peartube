@@ -29,6 +29,8 @@ pub mod settings;
 pub mod soundfont;
 #[forbid(unsafe_code)]
 pub mod state_file;
+#[cfg(test)]
+mod test_files;
 #[forbid(unsafe_code)]
 pub mod thumbhash;
 #[forbid(unsafe_code)]

@@ -482,6 +482,8 @@ pub struct AccountMergePlan {
     pub visited_shelves: AccountVisitedShelvesPlan,
     pub network_prefs: AccountNetworkPrefsPlan,
     pub album_art: HashMap<String, Value>,
+    /// The newest Clear History in this Mac's own time, 0 when there is none.
+    pub watch_cleared_at: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

@@ -206,6 +206,19 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(queueOnDisk(), [])
     }
 
+    // MARK: A tap counts from now
+
+    func testATapOnFollowCountsFromNow() async throws {
+        let model = try await startWithSeededFiles(account: .stores, vault: false)
+        let before = (Date().timeIntervalSince1970 * 1000).rounded(.down)
+        let followed = await model.followDiscoverCreator(url: "https://example.com/c")
+        XCTAssertTrue(followed, model.discoverError ?? "")
+        await model.refresh()
+        let record = AccountRecords(["raw": model.status.object("account")]).value("discover:youtube:c")
+        let addedAt = try XCTUnwrap(record?["addedAt"] as? Double)
+        XCTAssertGreaterThanOrEqual(addedAt, before, "This device followed the creator long ago, and the person again now")
+    }
+
     private static let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
     private func startWithDemoQueue(account: Account, vault: Bool) async throws -> AppModel {
@@ -385,6 +398,7 @@ final class LocalStateSafetyTests: XCTestCase {
             const raw = {}
             if (mode === 'hasNewerHistory') raw['watch:a'] = { value: { key: 'a', positionMs: 1, updatedAt: 1800000000000 } }
             if (mode === 'hasNewerQueue') raw['music:state'] = { value: { queueKeys: ['other'], updatedAt: 1750000000000 } }
+            const followed = { id: 'c', source: 'youtube', name: 'C', url: 'https://example.com/c', followedAt: 1600000000000 }
             const historyWrites = []
             const storedTwice = []
             let emptyQueueWrites = 0
@@ -422,7 +436,8 @@ final class LocalStateSafetyTests: XCTestCase {
               accountPut: put,
             """#)
             .replacingOccurrences(of: "accountMergePlan: () => (++plansAsked === busyPlan ? plan : {}),", with: "accountMergePlan: queuePlan,")
-            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
+            .replacingOccurrences(of: "() => { Bare.exit(3); return {} }", with: "() => ({ creator: followed, creators: [followed] })")
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ account: raw, historyWrites, storedTwice, linked, channel: linked ? 'e'.repeat(64) : '', emptyQueueWrites, accountQueue: raw['music:state']?.value.queueKeys,")
     }
 
     private func recent(_ id: String) -> RecentWatchItem {

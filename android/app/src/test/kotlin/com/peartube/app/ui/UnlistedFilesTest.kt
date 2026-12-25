@@ -79,6 +79,7 @@ class UnlistedFilesTest {
         model = AppModel(activity.application)
         model.settingsWorkspaceName.value = "Media"
         activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
         rule.onNodeWithText("Inspect Storage").performScrollTo().performClick()
         rule.waitUntil(10_000) { model.storageBreakdown.value != null }
 

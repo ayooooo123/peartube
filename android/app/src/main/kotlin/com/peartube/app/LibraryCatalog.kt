@@ -371,7 +371,7 @@ fun tileStateLabel(t: LibraryTile): Pair<String, Boolean> {
     if (t.items.isEmpty() || t.items.none { !it.entry.locked && isStreamableLibraryEntry(it.entry) }) {
         return "Unavailable" to false
     }
-    if (t.items.isNotEmpty() && t.saved == t.items.size) return "Saved on device" to true
+    if (onThisPhone(t)) return "Saved on device" to true
     if (t.saved > 0 || t.partial) {
         val text = when (t.kind) {
             LibraryKind.Series -> "${t.saved} saved on device"
@@ -537,8 +537,14 @@ fun buildTiles(entries: List<Entry>): List<LibraryTile> {
             rawAlbums.add(t)
             continue
         }
+        // The first version is the one a title page opens, so a saved one comes before a larger one that streams.
         val sortedItems = t.items.sortedWith(
-            compareBy<TileItem>({ it.season ?: 0 }, { it.episode ?: 0 }, { -it.entry.size }),
+            compareBy<TileItem>(
+                { it.season ?: 0 },
+                { it.episode ?: 0 },
+                { if (isSaved(it.entry)) 0 else 1 },
+                { -it.entry.size },
+            ),
         )
         val savedCount = sortedItems.count { isSaved(it.entry) }
         val partial = sortedItems.any { !isSaved(it.entry) && it.entry.cachedBytes > 0L }

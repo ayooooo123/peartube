@@ -253,13 +253,17 @@ class RoomsCaptureTest {
         )
         activity.setContent { SettingsScreen(model) }
         fun shown(label: String) = rule.onNodeWithText(label, substring = true).performScrollTo().assertIsDisplayed()
+        // No title is listed, so all 2.0 GB owned and 1.5 GB held are in the group that has no names.
+        shown("0 titles · 0 B")
+        shown("Files PearTube can't name")
         shown("3.5 GB")
-        shown("Your channel: 2.0 GB · Pinned and kept: 1.5 GB")
         shown("5.0 GB")
-        shown("OF 10 GB")
+        shown("Clears itself above 10 GB")
         val bar = rule.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo))
         assertEquals(0.5f, bar.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current)
         capture("media-storage-totals")
+        rule.onNodeWithText("DB 10.0 GB", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
         shown("DB 10.0 GB")
         fun folder(name: String, size: String) = rule.onNode(hasText(name) and hasText(size))
             .performScrollTo().assertIsDisplayed()
@@ -281,6 +285,7 @@ class RoomsCaptureTest {
         val app = StorageDirUsage("sample-application-folder-with-a-long-name", 12_000_000_000L, 3)
         model.storageBreakdown.value = StorageBreakdown(storageSubdirs = listOf(storage), androidDirs = listOf(app))
         activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
         for ((folder, size) in listOf(storage to "123.0 MB", app to "12.0 GB")) {
             rule.onNode(hasText(folder.name) and hasText(size)).performScrollTo().assertIsDisplayed()
             for (text in listOf(folder.name, size)) {
@@ -305,7 +310,7 @@ class RoomsCaptureTest {
         val status = Status.from(JSONObject().put("blobBytes", -1L).put("pinnedBytes", 700L).put("cachedBytes", -1L))
         model.status.value = status
         activity.setContent { SettingsScreen(model) }
-        rule.onNodeWithText("Your channel: 0 B · Pinned and kept: 700 B").assertExists()
+        rule.onNodeWithText("0 titles · 0 B · biggest first").assertExists()
         rule.onNodeWithText("700 B").assertExists()
         rule.onNodeWithText("0 B").assertExists()
         model.status.value = status.copy(blobBytes = 800L, pinnedBytes = -1L)
@@ -399,6 +404,8 @@ class RoomsCaptureTest {
         model.settingsWorkspaceName.value = "Media"
         model.storageBreakdown.value = StorageBreakdown()
         activity.setContent { SettingsScreen(model) }
+        rule.onNodeWithText("Copy JSON").assertDoesNotExist()
+        rule.onNodeWithText("Advanced").performScrollTo().performClick()
         rule.onNodeWithText("Copy JSON").performScrollTo()
         capture("storage-actions")
         val labels = listOfNotNull("Inspect Storage".takeIf { model.supportsStorageBreakdown }, "Clear Cache", "Copy JSON")

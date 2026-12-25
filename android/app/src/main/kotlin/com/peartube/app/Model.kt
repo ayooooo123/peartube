@@ -509,6 +509,9 @@ data class Entry(
     val seeders: Int = 0,
     val swarmState: String = "idle",
     val healthOpen: Boolean = false,
+    /** Bytes of other copies of this file held here, and the entry's share of the disk total when that differs. */
+    val copyBytes: Long = 0,
+    val listedBytes: Long? = null,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
     val episodeLabel: String get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else "Movie"
@@ -542,6 +545,8 @@ data class Entry(
             seeders = json.optInt("seeders", 0),
             swarmState = json.optString("swarmState", "idle"),
             healthOpen = json.optBoolean("open", false),
+            copyBytes = json.optLong("copyBytes"),
+            listedBytes = if (json.has("listedBytes") && !json.isNull("listedBytes")) json.optLong("listedBytes") else null,
         )
     }
 }

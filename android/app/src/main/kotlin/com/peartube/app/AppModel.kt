@@ -7015,6 +7015,43 @@ class AppModel(private val app: Application) {
         }
     }
 
+    /**
+     * Removes a title listed in Storage. An owned file goes through the library delete only. Another channel's file
+     * is unpinned, which leaves it to the cache limit: nothing here clears the cache.
+     */
+    fun removeFromPhone(row: StoredRow) {
+        if (!row.canRemove) return
+        scope.launch {
+            try {
+                storageInspection.mutate(
+                    mutation = {
+                        var done = 0
+                        var firstError: String? = null
+                        for (key in row.keys) {
+                            try {
+                                if (row.why == StoredWhy.Owned) worker.removeEntry(key) else worker.pin(key, false)
+                                done++
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                if (firstError == null) firstError = e.message ?: "Could not remove ${row.title}"
+                            }
+                        }
+                        done to firstError
+                    },
+                    followUp = { (done, firstError) ->
+                        if (done > 0) notice.value = "Removed ${row.title}"
+                        firstError?.let { error.value = it }
+                        refresh()
+                        loadPins()
+                    },
+                )
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error.value = e.message
+            }
+        }
+    }
+
     fun rotateSubscriberPass() {
         scope.launch {
             runCatching { worker.rotateEpoch() }
@@ -7167,11 +7204,6 @@ class AppModel(private val app: Application) {
     fun pinEntry(entry: Entry, on: Boolean = true) {
         val title = entry.music?.title?.takeIf { it.isNotBlank() } ?: entry.title.ifBlank { entry.id }
         pinKey(entry.key, title, on)
-    }
-
-    /** Removes a download by key, for pins whose entry is no longer in the catalog. */
-    fun unpinKey(key: String) {
-        pinKey(key, "", on = false)
     }
 
     private fun pinKey(key: String, title: String, on: Boolean) {

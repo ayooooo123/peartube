@@ -211,7 +211,7 @@ private fun titleRipeness(tile: LibraryTile): Ripeness? {
     if (tile.kind != LibraryKind.Series) {
         return tile.items.firstOrNull()?.entry?.takeIf { it.isSwarmVideo() }?.let { ripenessOf(it) }
     }
-    // Catalog items are ordered by season, episode, then largest version first.
+    // Catalog items are ordered by season, episode, then saved and largest version first.
     // Never omit an unsupported episode: that could make a partial show read as Here.
     val episodes = ArrayList<Entry>(tile.items.size)
     for ((index, item) in tile.items.withIndex()) {

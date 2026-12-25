@@ -164,7 +164,7 @@ class ExternalSaveStatusTest {
         val running = job("j3", "yt:x:s01e01", "downloading")
         val saves = Api.submitted(Api.requested(Api.empty(), key), key, running, after = 1)
 
-        assertEquals("never listed", "Saving", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
+        assertEquals("never listed", "Stopped", audio(Api.reconcile(saves, emptyList(), snapshot = 1)))
         val listed = Api.reconcile(saves, listOf(running), snapshot = 1)
         val gone = Api.reconcile(listed, emptyList(), snapshot = 2)
         assertEquals("gone after running", "Stopped", audio(gone))

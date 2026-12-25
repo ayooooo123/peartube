@@ -685,6 +685,34 @@ class TvPlayerSaveTest {
         }
     }
 
+    // A stopped save whose job comes back: the TV shows it by itself, or when the page opens again.
+    private fun stopThenBringBack(look: () -> Unit) {
+        jobs = emptyList()
+        onSave = { jobs = listOf(job("j1", "downloading")) }
+        onThePage {
+            tapSaveOnThePage()
+            readJobs("j1 running")
+            jobs = emptyList()
+            readJobs("a job list without j1")
+            waitFor("the page says that the save stopped") { pageShows("Save stopped. Retry") }
+            jobs = listOf(job("j1", "downloading"))
+            look()
+        }
+    }
+
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun pageShowsAStoppedSaveThatRunsAgain() = stopThenBringBack {
+        shadowOf(Looper.getMainLooper()).idleFor(31, TimeUnit.SECONDS)
+        waitFor("the page shows the save again") { pageShows("Saving…") }
+        assertEquals("the TV starts no save by itself", 1, saves.get())
+    }
+
+    @Config(qualifiers = "w1280dp-h720dp-land-tvdpi")
+    @Test fun openingThePageLooksForAStoppedSave() {
+        stopThenBringBack {}
+        onThePage { waitFor("the page shows the save again") { pageShows("Saving…") } }
+    }
+
     // An audio save of the video is its own item: the audio acquire id of this TV, with music tags. While a job of it
     // runs, the page shows Saving audio… on the audio button; once the library list holds its item, Audio saved. The
     // video button offers Save to PearTube all along.

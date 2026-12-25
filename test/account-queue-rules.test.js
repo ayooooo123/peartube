@@ -7,10 +7,11 @@ import { accountMergePlan, groupAccountRecords } from '../src/account-sync.js'
 
 const CASES = new URL('./fixtures/account-queue.json', import.meta.url)
 const RULES = new URL('../src/account-queue.js', import.meta.url)
-const cases = existsSync(CASES)
-  ? JSON.parse(readFileSync(CASES, 'utf8'))
-  : { stamp: [], clear: [], waiting: [], plan: [] }
 const rules = existsSync(RULES) ? await import(RULES.href) : null
+const cases =
+  rules && existsSync(CASES)
+    ? JSON.parse(readFileSync(CASES, 'utf8'))
+    : { stamp: [], clear: [], waiting: [], plan: [] }
 const watch = rules ? await import(new URL('../src/account-watch.js', import.meta.url).href) : null
 
 test('the account clears its watch history at the time of the clear record', () => {

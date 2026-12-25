@@ -67,9 +67,11 @@ async function setup(t) {
   }
 }
 
+const write = (node, key, value) =>
+  node.accountPut(key, value).catch((err) => assert.fail(`${key} must be kept: ${err.message}`))
 const put = (node, id, updatedAt) =>
-  node.accountPut(`watch:${id}`, { id, positionMs: 1_000, durationMs: 9_000, updatedAt })
-const clear = (node, at) => node.accountPut(`watch-cleared:${at}`, { at })
+  write(node, `watch:${id}`, { id, positionMs: 1_000, durationMs: 9_000, updatedAt })
+const clear = (node, at) => write(node, `watch-cleared:${at}`, { at })
 const titles = async (node) => Object.keys((await node.accountState()).watchHistory).sort()
 const same = async (node, expected) =>
   JSON.stringify(await titles(node)) === JSON.stringify(expected)

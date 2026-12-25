@@ -428,9 +428,9 @@ struct SettingsScreen: View {
                     .accessibilityIdentifier("settings.account.linkDevice")
                 }
 
-                if !model.filesBeforeLink.isEmpty {
-                    Button("Add history and follows from before the link") {
-                        Task { await model.addDataBeforeLink() }
+                ForEach(model.filesBeforeLink) { file in
+                    Button(file.title) {
+                        Task { await model.addDataBeforeLink(file) }
                     }
                     .buttonStyle(PTQuietButtonStyle())
                     .disabled(model.busy || model.pairBusy)

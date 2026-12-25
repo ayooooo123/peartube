@@ -229,7 +229,7 @@ final class AppModel: ObservableObject {
     @Published var linkDeviceInitialCode = ""
     @Published var pendingLocalMigration: PendingLocalMigration?
     /// Files with what this device had before a link, which the person did not add to the account yet.
-    @Published private(set) var filesBeforeLink: [String] = []
+    @Published private(set) var filesBeforeLink: [FileBeforeLink] = []
     @Published var entries: [MediaEntry] = [] {
         didSet {
             catalog = LibraryCatalog.build(entries: entries)
@@ -5621,11 +5621,11 @@ final class AppModel: ObservableObject {
     }
 
     /// The person now adds what stayed on this device at a link. A file goes only once the account holds all of it.
-    func addDataBeforeLink() async {
+    func addDataBeforeLink(_ file: FileBeforeLink) async {
         guard !pairBusy, let storage else { return }
         pairBusy = true
         defer { pairBusy = false }
-        for name in filesBeforeLink {
+        for name in filesBeforeLink.map(\.id) {
             guard let data = storage.readBeforeLink(name, key: furthestSealKey),
                   let allStored = await addToAccount(data, linkedChannelKey: status.string("channel")) else { continue }
             // What was removed in the account stays removed there, but then this file is its only copy.

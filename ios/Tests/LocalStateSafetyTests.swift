@@ -85,6 +85,17 @@ final class LocalStateSafetyTests: XCTestCase {
         XCTAssertEqual(model.status["storedTwice"] as? [String], [])
     }
 
+    /// Only a tap on Follow counts from now. The move into the account is no tap.
+    func testMoveIntoTheAccountKeepsTheFollowTimeOfACreator() async throws {
+        let model = try await startWithSeededFiles(account: .refusesFirstHistoryWrite)
+        model.discoverCreators = [creatorC]
+
+        await model.start()
+        await model.refresh()
+
+        XCTAssertEqual(accountValue(model, "discover:youtube:c")?["addedAt"] as? Double, 1_600_000_000_000)
+    }
+
     func testOlderLocalEntryDoesNotReplaceANewerOneInTheAccount() async throws {
         let model = try await startWithSeededFiles(account: .hasNewerHistory)
         await model.refresh()
@@ -350,7 +361,8 @@ final class LocalStateSafetyTests: XCTestCase {
         try await linkNotNow(vault: false)
         let model = try await startAgain(account: .stores, vault: false)
         XCTAssertEqual(model.filesBeforeLink.count, 1, "Settings shows the row")
-        await model.addDataBeforeLink()
+        await model.addDataBeforeLink(try XCTUnwrap(model.filesBeforeLink.first))
+        XCTAssertEqual(model.notice, "Added to your account")
         await model.refresh()
         XCTAssertEqual(accountValue(model, followKey)?["addedAt"] as? Double, 1)
         XCTAssertEqual(accountValue(model, "watch:a")?["updatedAt"] as? Double, 1_700_000_000_000)
@@ -366,7 +378,11 @@ final class LocalStateSafetyTests: XCTestCase {
     func testSettingsRowKeepsTheFileIfAPartWasRemovedInTheAccount() async throws {
         try await linkNotNow(vault: false)
         let model = try await startAgain(account: .deletedQueue, vault: false)
-        await model.addDataBeforeLink()
+        await model.addDataBeforeLink(try XCTUnwrap(model.filesBeforeLink.first))
+        XCTAssertEqual(
+            model.notice,
+            "Added, except: music queue. That was removed in your account. The old copy stays in a file on this iPhone."
+        )
         await model.refresh()
         XCTAssertNotNil(accountValue(model, "watch:a"), "The test needs a finished move")
         XCTAssertNil(accountValue(model, "music:state"))
@@ -380,7 +396,7 @@ final class LocalStateSafetyTests: XCTestCase {
     private func settingsRowKeepsTheData(_ account: Account) async throws {
         try await linkNotNow(vault: false)
         let model = try await startAgain(account: account, vault: false)
-        await model.addDataBeforeLink()
+        await model.addDataBeforeLink(try XCTUnwrap(model.filesBeforeLink.first))
         XCTAssertEqual(try setAsideData().first?.history["a"]?.positionMs, 60_000)
         XCTAssertEqual(model.filesBeforeLink.count, 1, "The row stays for another try")
     }
@@ -392,6 +408,30 @@ final class LocalStateSafetyTests: XCTestCase {
         try await linkWithWords(model, addLocalData: false)
         XCTAssertEqual(Set(try setAsideData().flatMap { $0.shelves.map(\.peer) }), ["Peer", "Second"])
         XCTAssertEqual(model.filesBeforeLink.count, 2)
+
+        // One tap adds one file, and the row says which one: the second holds what came from the first account.
+        let day = Date().formatted(date: .abbreviated, time: .omitted)
+        let phone = "Add what this iPhone had before \(day): 1 follow, 2 watched videos, 1 visited shelf, 3 queued songs"
+        let account = "Add what came from the account linked before \(day): 1 visited shelf"
+        XCTAssertEqual(Set(model.filesBeforeLink.map(\.title)), [phone, account])
+        await model.addDataBeforeLink(model.filesBeforeLink.first { $0.title == account } ?? model.filesBeforeLink[0])
+        await model.refresh()
+        XCTAssertEqual(sentKeys(model), ["shelf:second"])
+        XCTAssertEqual(model.filesBeforeLink.map(\.title), [phone])
+    }
+
+    /// The same account again, by code: what is in the app belongs to it already, so there is no question.
+    /// What the person kept out of it with Not now is not in the app, and stays in its file.
+    func testJoinOfTheSameAccountLeavesTheKeptFileAlone() async throws {
+        let model = try await startWithDemoQueue(account: .linksToNoQueue, vault: false)
+        try await linkWithWords(model, addLocalData: false)
+        model.history["new"] = WatchProgress(positionMs: 60_000, durationMs: 600_000, updatedAt: 1_700_000_000_003)
+        let joined = await model.joinDeviceWithInvite("code")
+        XCTAssertTrue(joined, model.pairError ?? "")
+        XCTAssertNil(model.pendingLocalMigration)
+        await model.refresh()
+        XCTAssertEqual(sentKeys(model), ["watch:new"])
+        XCTAssertEqual(model.filesBeforeLink.count, 1)
     }
 
     func testCancelLeavesEverythingAsItWas() async throws {
@@ -836,6 +876,7 @@ final class LocalStateSafetyTests: XCTestCase {
               accountState: () => ({ raw, tombstones: mode === 'deletedQueue' ? { 'music:state': { ts: 1800000000000 } } : {} }),
               accountPut: put,
               identify: arrive,
+              pairJoin: () => ({ paired: true, masterSeed: 'a'.repeat(64), channelKey: 'e'.repeat(64) }),
               'discover.creators.delete': () => (creatorsRemoved++, { removed: true, creators: [] }),
               'settings.get': () => phoneSettings,
               'settings.update': ({ slskUser, slskShare }) => Object.assign(phoneSettings, { slskUser, slskShare }),

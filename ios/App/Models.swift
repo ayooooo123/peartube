@@ -961,6 +961,12 @@ struct DataBeforeLink: Codable {
     var queue: PersistedMusicState
 }
 
+/// One kept file and its row in Settings.
+struct FileBeforeLink: Identifiable, Equatable {
+    let id: String
+    let title: String
+}
+
 struct AppStorage {
     let root: URL
     let node: URL
@@ -1041,9 +1047,10 @@ struct AppStorage {
         try writeChecked(sealed, name: name)
         remove(plain)
     }
-    var filesBeforeLink: [String] {
+    var filesBeforeLink: [FileBeforeLink] {
         ((try? FileManager.default.contentsOfDirectory(atPath: privateFiles.path)) ?? [])
             .filter { $0.hasPrefix(DataBeforeLink.filePrefix) && !$0.hasSuffix(".old") }.sorted()
+            .map { FileBeforeLink(id: $0, title: "Add history and follows from before the link") }
     }
     /// `nil` if the file does not read, or is sealed and there is no key now.
     func readBeforeLink(_ name: String, key: SymmetricKey?) -> DataBeforeLink? {

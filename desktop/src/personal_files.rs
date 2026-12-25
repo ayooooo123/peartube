@@ -113,7 +113,10 @@ impl AccountCopy {
     }
 
     fn settled(&self, key: &str, local: &Value) -> bool {
-        self.removed.contains_key(key) || holds(&self.values, key, local)
+        let field = if key.starts_with("shelf:") { "visitedAt" } else { "updatedAt" };
+        // A record that was made again after the snapshot is not the one that was removed.
+        self.removed.get(key).is_some_and(|at| stamp(local, field).unwrap_or(0) <= *at)
+            || holds(&self.values, key, local)
     }
 }
 
@@ -280,8 +283,20 @@ pub fn remove_sealed(dir: &Path, copy: &AccountCopy) {
 /// Whether a record is still on disk in plain form: in the history files, in a copy that was set aside, or in the
 /// `settings` that were saved.
 pub fn plain_left(dir: &Path, settings: &Settings) -> bool {
-    let _ = (dir, settings);
-    false
+    let empty = |name: &str| match load::<Value>(dir, name) {
+        Some(Value::Object(rows)) => rows.is_empty(),
+        Some(Value::Array(rows)) => rows.is_empty(),
+        _ => false,
+    };
+    let in_files = std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        [WATCH_FILE, SHELVES_FILE].iter().any(|file| name.starts_with(file) && !(name == *file && empty(file)))
+    });
+    in_files
+        || !settings.sources.is_empty()
+        || !settings.meta_sources.is_empty()
+        || !settings.relay_through.is_empty()
+        || !settings.bootstrap.is_empty()
 }
 
 /// Takes a shelf that the user removed out of the plain file.

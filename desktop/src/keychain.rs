@@ -642,8 +642,7 @@ pub fn delete_key() -> Result<(), String> {
 /// key be replaced (`save_key` deletes the old one first) or deleted. `status` is the engine's answer, and `on_disk`
 /// says whether there is a vault file.
 pub fn no_vault_saved(status: &Result<VaultStatus, String>, on_disk: AccountStorage) -> bool {
-    let _ = on_disk;
-    status.as_ref().is_ok_and(|status| !status.configured)
+    status.as_ref().is_ok_and(|status| !status.configured) && on_disk == AccountStorage::Absent
 }
 
 #[cfg(test)]

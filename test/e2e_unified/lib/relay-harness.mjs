@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from '../../helpers/relay-process.js'
 import { chmodSync, cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer as createNetServer } from 'node:net'
@@ -23,32 +23,32 @@ const RUST_CANDIDATES = [
   join(PROJECTS_ROOT, 'peartube-native-stack/target/debug/peartube-relay')
 ]
 
-export function freePort () {
+export function freePort() {
   return new Promise((resolve, reject) => {
     const srv = createNetServer()
     srv.once('error', reject)
     srv.listen(0, '127.0.0.1', () => {
       const addr = srv.address()
       const port = typeof addr === 'object' && addr ? addr.port : 0
-      srv.close(err => (err ? reject(err) : resolve(port)))
+      srv.close((err) => (err ? reject(err) : resolve(port)))
     })
   })
 }
 
-export async function startTestnet (count = 3) {
+export async function startTestnet(count = 3) {
   const testnet = await createTestnet(count)
-  const bootstrap = testnet.bootstrap.map(b => `${b.host}:${b.port}`).join(',')
+  const bootstrap = testnet.bootstrap.map((b) => `${b.host}:${b.port}`).join(',')
   return {
     bootstrap,
     bootstrapList: testnet.bootstrap,
     nodes: testnet.nodes,
-    async close () {
+    async close() {
       await testnet.destroy()
     }
   }
 }
 
-export async function withTempDir (fn) {
+export async function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-e2e-'))
   try {
     return await fn(dir)
@@ -57,7 +57,7 @@ export async function withTempDir (fn) {
   }
 }
 
-function resolveRelayCommand (runtime, env) {
+function resolveRelayCommand(runtime, env) {
   if (runtime === 'js') {
     let bareBin = ''
     try {
@@ -75,14 +75,15 @@ function resolveRelayCommand (runtime, env) {
       if (!existsSync(explicit)) throw new Error(`PEARTUBE_RELAY_BIN not found: ${explicit}`)
       return { cmd: explicit, args: [], cwd: dirname(explicit) }
     }
-    const found = RUST_CANDIDATES.find(p => existsSync(p))
-    if (!found) throw new Error(`Rust peartube-relay binary not found in: ${RUST_CANDIDATES.join(', ')}`)
+    const found = RUST_CANDIDATES.find((p) => existsSync(p))
+    if (!found)
+      throw new Error(`Rust peartube-relay binary not found in: ${RUST_CANDIDATES.join(', ')}`)
     return { cmd: found, args: [], cwd: REPO_ROOT }
   }
   throw new Error(`Unsupported relay runtime: ${runtime}`)
 }
 
-function stageRustWebDir () {
+function stageRustWebDir() {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-e2e-web-'))
   try {
     cpSync(join(REPO_ROOT, 'web/assets'), dir, { recursive: true })
@@ -94,7 +95,7 @@ function stageRustWebDir () {
   }
 }
 
-function buildRelayEnv (opts, ports, storageDir) {
+function buildRelayEnv(opts, ports, storageDir) {
   const { bootstrap = '127.0.0.1:1', token = '', cinemetaUrl = '', env = {} } = opts
   const baseEnv = {
     PATH: process.env.PATH || '',
@@ -118,14 +119,14 @@ function buildRelayEnv (opts, ports, storageDir) {
   return { ...baseEnv, ...env }
 }
 
-function pushLog (buf, line) {
+function pushLog(buf, line) {
   if (buf.length >= MAX_LOG_LINES) buf.shift()
   buf.push(line)
 }
 
-function waitForExit (proc, timeoutMs) {
+function waitForExit(proc, timeoutMs) {
   if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve(true)
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     let settled = false
     const timer = setTimeout(() => {
       if (settled) return
@@ -133,7 +134,7 @@ function waitForExit (proc, timeoutMs) {
       proc.removeListener('exit', onExit)
       resolve(false)
     }, timeoutMs)
-    function onExit () {
+    function onExit() {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -143,7 +144,7 @@ function waitForExit (proc, timeoutMs) {
   })
 }
 
-function killTree (proc, sig) {
+function killTree(proc, sig) {
   if (process.platform !== 'win32' && proc.pid) {
     try {
       process.kill(-proc.pid, sig)
@@ -159,7 +160,7 @@ function killTree (proc, sig) {
   }
 }
 
-async function stopProcess (proc, rls) {
+async function stopProcess(proc, rls) {
   for (const rl of rls) rl.close()
   if (proc.exitCode !== null || proc.signalCode !== null) return
   killTree(proc, 'SIGTERM')
@@ -170,17 +171,26 @@ async function stopProcess (proc, rls) {
   }
 }
 
-function createApiClient (baseUrl, token) {
-  return async function apiJson (path, init = {}) {
+function createApiClient(baseUrl, token) {
+  return async function apiJson(path, init = {}) {
     const headers = { ...init.headers }
-    if (token && !init.noAuth && !Object.keys(headers).some(k => k.toLowerCase() === 'authorization')) {
+    if (
+      token &&
+      !init.noAuth &&
+      !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')
+    ) {
       headers.authorization = `Bearer ${token}`
     }
     let body = init.body
-    const isJsonPayload = body !== undefined && body !== null && typeof body === 'object' && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)
+    const isJsonPayload =
+      body !== undefined &&
+      body !== null &&
+      typeof body === 'object' &&
+      !Buffer.isBuffer(body) &&
+      !(body instanceof Uint8Array)
     if (isJsonPayload) {
       body = JSON.stringify(body)
-      if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+      if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
         headers['content-type'] = 'application/json'
       }
     }
@@ -204,7 +214,7 @@ function createApiClient (baseUrl, token) {
   }
 }
 
-function awaitReadyLine (proc, logs, timeoutMs) {
+function awaitReadyLine(proc, logs, timeoutMs) {
   const rlOut = createInterface({ input: proc.stdout })
   const rlErr = createInterface({ input: proc.stderr })
   const rls = [rlOut, rlErr]
@@ -217,14 +227,14 @@ function awaitReadyLine (proc, logs, timeoutMs) {
       reject(new Error(`Relay failed to become ready within ${timeoutMs}ms\n${logs.join('\n')}`))
     }, timeoutMs)
 
-    const finishErr = err => {
+    const finishErr = (err) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       reject(err)
     }
 
-    rlOut.on('line', line => {
+    rlOut.on('line', (line) => {
       pushLog(logs, `[stdout] ${line}`)
       if (settled) return
       try {
@@ -239,20 +249,22 @@ function awaitReadyLine (proc, logs, timeoutMs) {
       }
     })
 
-    rlErr.on('line', line => {
+    rlErr.on('line', (line) => {
       pushLog(logs, `[stderr] ${line}`)
     })
 
-    proc.once('error', err => finishErr(err))
+    proc.once('error', (err) => finishErr(err))
     proc.once('exit', (code, signal) => {
-      finishErr(new Error(`Relay exited before ready (code=${code}, signal=${signal})\n${logs.join('\n')}`))
+      finishErr(
+        new Error(`Relay exited before ready (code=${code}, signal=${signal})\n${logs.join('\n')}`)
+      )
     })
   })
 
   return { promise, rls }
 }
 
-export async function startRelay (opts = {}) {
+export async function startRelay(opts = {}) {
   const runtime = opts.runtime || process.env.PEARTUBE_E2E_RUNTIME || 'js'
   const token = opts.token ?? ''
   const startupTimeoutMs = opts.startupTimeoutMs ?? 60_000
@@ -264,11 +276,11 @@ export async function startRelay (opts = {}) {
 
   const { cmd, args, cwd } = resolveRelayCommand(runtime, envOverrides)
   const exeWebDir = join(dirname(cmd), 'web')
-  const hasBundledWeb = ['index.html', 'player-worker.js', 'peartube_web.wasm']
-    .every(file => existsSync(join(exeWebDir, file)))
-  const needsWebDir = runtime === 'rust' &&
-    !Object.hasOwn(envOverrides, 'PEARTUBE_WEB_DIR') &&
-    !hasBundledWeb
+  const hasBundledWeb = ['index.html', 'player-worker.js', 'peartube_web.wasm'].every((file) =>
+    existsSync(join(exeWebDir, file))
+  )
+  const needsWebDir =
+    runtime === 'rust' && !Object.hasOwn(envOverrides, 'PEARTUBE_WEB_DIR') && !hasBundledWeb
   const webDir = needsWebDir ? stageRustWebDir() : ''
   const cleanupDirs = () => {
     rmSync(storageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
@@ -277,10 +289,9 @@ export async function startRelay (opts = {}) {
   const childEnv = buildRelayEnv(opts, { apiPort, webDir }, storageDir)
   let proc
   try {
-    proc = spawn(cmd, args, {
+    proc = spawnRelayProcess(cmd, args, {
       cwd,
       env: childEnv,
-      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     })
   } catch (err) {
@@ -310,7 +321,7 @@ export async function startRelay (opts = {}) {
     ready,
     logs,
     apiJson: createApiClient(url, token),
-    async close () {
+    async close() {
       if (closing) return closing
       closing = (async () => {
         await stopProcess(proc, rls)

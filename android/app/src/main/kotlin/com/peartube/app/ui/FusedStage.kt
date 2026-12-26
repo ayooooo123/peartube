@@ -110,11 +110,12 @@ internal fun stageView(companion: BottomCompanion, music: MusicState, video: Vid
         StageView(
             title = track.title,
             subtitle = when {
+                music.error != null -> music.error
                 music.pausedForVideo -> "Paused for video"
                 track.artist.isNotBlank() -> track.artist
                 else -> track.album
             },
-            subtitleColor = if (music.pausedForVideo) Warn else Dim,
+            subtitleColor = if (music.error != null) Danger else if (music.pausedForVideo) Warn else Dim,
             art = StageArt.Sleeve(
                 hue = track.hue,
                 seed = track.seed,

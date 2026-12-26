@@ -20,6 +20,7 @@ import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
 import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
+import { createRemovalWatch } from './node/device-removal.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -310,11 +311,9 @@ async function openNode(
     }
   }
 
-  ctx.pairing = createDevicePairing(ctx, {
-    claimWithSeed,
-    claimWithMnemonic,
-    inWriterOrder: writerChanges.inWriterOrder
-  })
+  const { inWriterOrder } = writerChanges
+  ctx.removal = createRemovalWatch(ctx)
+  ctx.pairing = createDevicePairing(ctx, { claimWithSeed, claimWithMnemonic, inWriterOrder })
   undo.push(() => ctx.pairing.close())
   ctx.migrator = createMigrator(ctx)
   await ctx.net.initLan(createLan)

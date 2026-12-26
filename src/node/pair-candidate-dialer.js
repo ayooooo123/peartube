@@ -28,9 +28,10 @@ import {
   zeroizeBuf,
   zeroizeKeys
 } from './pair-transport.js'
+import { removedDeviceError } from './device-removal.js'
 import { leavePeer } from './peer-refs.js'
 
-export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
+export function createCandidateDialer(ctx, { notify, emitEvent, removal = null } = {}) {
   let accepting = null
   let dials = 0 // the last dial's number, which names its LAN topic hold
   // The live accept's generation. A newer accept, a cancel, the vault lock and the close each end
@@ -42,19 +43,20 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   // and then find the TV's channel already open. An ended accept is never joined.
   let connecting = null // { uri, promise }
 
-  const endError = ({ endedBy }) =>
-    endedBy === 'vault_locked'
-      ? lockedVaultError()
-      : Object.assign(new Error(endedBy), { code: endedBy })
+  const endError = ({ endedBy }) => {
+    if (endedBy === 'vault_locked') return lockedVaultError()
+    if (endedBy === 'device_removed') return removedDeviceError()
+    return Object.assign(new Error(endedBy), { code: endedBy })
+  }
 
-  function endCurrent(reason) {
+  function endCurrent(reason, peerReason = reason) {
     const { ch } = generation
     generation.endedBy = reason
     generation = { endedBy: '', ch: null }
     connecting = null
     if (!ch) return
     try {
-      ch.emit('result', { linked: false, reason, rolledBack: false })
+      ch.emit('result', { linked: false, reason: peerReason, rolledBack: false })
       // ast-grep-ignore: js-no-empty-catch -- control channel may already be closed
     } catch {}
     ch.close()
@@ -98,7 +100,27 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     notify()
   })
 
+  function endAccepting(step, reason, peerReason = reason) {
+    if (!accepting) return
+    const sessionId = accepting.sessionIdHex
+    cleanup(accepting, { notifyPeerReason: peerReason })
+    emitEvent({ type: 'failed', role: 'owner', sessionId, step, reason, rolledBack: false })
+    notify()
+  }
+
+  // The TV hears `cancelled`, a reason that every released TV app knows.
+  const unsubRemoved = removal?.onRemoved(() => {
+    endCurrent('device_removed', 'cancelled')
+    endAccepting('removed', removedDeviceError().message, 'cancelled')
+  })
+
   async function accept({ uri = '', phoneName = '', deviceName = '', timeoutMs = 120_000 } = {}) {
+    const checking = removal?.check()
+    if (checking) {
+      const before = generation
+      await checking
+      if (before !== generation) throw endError(before)
+    }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw lockedVaultError()
     const invite = parsePairCandidateInvite(uri)
     const keys = derivePairCandidateKeys(invite.candidateSecret)
@@ -361,10 +383,21 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     return run.promise
   }
 
-  async function approve(requestId = '') {
+  function sessionFor(requestId) {
     const cur = accepting
     if (!cur || (requestId && cur.requestId !== requestId && cur.sessionIdHex !== requestId)) {
       throw new Error('No matching candidate pairing session waiting for approval')
+    }
+    return cur
+  }
+
+  async function approve(requestId = '') {
+    const cur = sessionFor(requestId)
+    // A failed check keeps the session for another try.
+    const checking = removal?.check()
+    if (checking) {
+      await checking
+      sessionFor(cur.requestId)
     }
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
       cleanup(cur, { notifyPeerReason: 'vault_locked' })
@@ -463,10 +496,7 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   }
 
   function deny(requestId = '', reason = 'denied') {
-    const cur = accepting
-    if (!cur || (requestId && cur.requestId !== requestId && cur.sessionIdHex !== requestId)) {
-      throw new Error('No matching candidate pairing session waiting for approval')
-    }
+    const cur = sessionFor(requestId)
     const deviceName = cur.deviceName
     const sessionIdHex = cur.sessionIdHex
     const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
@@ -502,23 +532,13 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     cancel: (reason = 'cancelled') => {
       const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
       endCurrent(cleanReason)
-      if (!accepting) return
-      const cur = accepting
-      cleanup(cur, { notifyPeerReason: cleanReason })
-      emitEvent({
-        type: 'failed',
-        role: 'owner',
-        sessionId: cur.sessionIdHex,
-        step: 'cancelled',
-        reason: cleanReason,
-        rolledBack: false
-      })
-      notify()
+      endAccepting('cancelled', cleanReason)
     },
     status,
     hasAccepting: () => Boolean(accepting),
     close: () => {
       unsubLock()
+      unsubRemoved?.()
       endCurrent('node_closed')
       if (accepting) cleanup(accepting, { notifyPeerReason: 'node_closed' })
     }

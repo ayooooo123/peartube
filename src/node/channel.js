@@ -78,11 +78,9 @@ export async function createChannel(ctx) {
       const opened = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
       createdHere = opened.signsGenesis
       const idVault = ctx.identity.idVault
-      if (!joining && idVault?.channelKey === targetKey) {
-        // A store that joined this channel before must not found it now, not even with no blocks in it: the join is
-        // the record of the person following the channel, and a second writer forks it for everyone.
-        createdHere ||=
-          ctx.identity.seedIsNew() && !opened.joined && !(await holdsBlocks(store, targetKey))
+      // A store that joined this channel must not found it now, not even with no blocks: the join is the follower's record, and a second writer forks it for everyone.
+      if (!joining && idVault?.channelKey === targetKey && !opened.joined) {
+        createdHere ||= ctx.identity.seedIsNew() && !(await holdsBlocks(store, targetKey))
         if (createdHere) founderKeyPair = idVault.genesisKeyPair
       }
     }

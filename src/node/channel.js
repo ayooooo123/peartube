@@ -6,12 +6,7 @@ import { createLandingTracker } from './channel-landings.js'
 import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip, isEmptyViewHead } from './dry-run.js'
-import {
-  channelNamespaces,
-  holdsBlocks,
-  settleChannelFounder,
-  storeSignsGenesis
-} from './founder.js'
+import { decideChannelFounder, settleChannelFounder } from './founder.js'
 import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
@@ -74,15 +69,9 @@ export async function createChannel(ctx) {
     chNs = ctx.storage.store.namespace(initScope)
     if (targetKey) {
       // Runs for every open by key too: it repairs the own-log record that a faulty start replaced.
-      const { store } = ctx.storage
-      const opened = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
-      createdHere = opened.signsGenesis
-      const idVault = ctx.identity.idVault
-      // A store that joined this channel must not found it now, not even with no blocks: the join is the follower's record, and a second writer forks it for everyone.
-      if (!joining && idVault?.channelKey === targetKey && !opened.joined) {
-        createdHere ||= ctx.identity.seedIsNew() && !(await holdsBlocks(store, targetKey))
-        if (createdHere) founderKeyPair = idVault.genesisKeyPair
-      }
+      const founder = await decideChannelFounder(ctx, targetKey, joining)
+      createdHere = founder.createdHere
+      founderKeyPair = founder.keyPair
     }
   }
   const scopedChNs = ctx.replication.scopeStore(chNs, initScope)

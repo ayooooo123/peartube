@@ -1296,6 +1296,37 @@ test('JS #6: migration propagates bee.update() failure, founded-key lookup failu
   assert.deepEqual(failCopyV2.removedSources, [])
   rmSync(marker, { force: true })
 
+  // 1c. A v2 marker written before the folder's corestore was written again (a save that landed in the
+  // old store after the copy) must not delete the folder: that entry is not in the active store yet.
+  const seedCopy = buildMigrator(async () => op, legacySeed)
+  await seedCopy.migrator.migrateLocalLibrary({ legacyDirs: [legacyDir] })
+  assert.equal(existsSync(marker), true, 'the completed copy writes the marker')
+  const lateNode = await createNode({ storage: legacyDir, bootstrap: [] })
+  const lateOp = await lateNode.put(
+    { id: 'imdb:tt9911003', title: 'Saved after the copy' },
+    Readable.from([randomBytes(32 * 1024)])
+  )
+  await lateNode.append(lateOp)
+  await lateNode.close()
+  const failCopyStale = buildMigrator(async () => {
+    throw new Error('simulated copy failure on rescan')
+  }, legacySeed)
+  const reclaimStale = await failCopyStale.migrator.reclaimLegacyStorage({
+    legacyDirs: [legacyDir]
+  })
+  assert.equal(
+    reclaimStale.removed,
+    0,
+    'a marker written before the folder changed must not delete legacyDir'
+  )
+  assert.equal(
+    existsSync(legacyDir),
+    true,
+    'the entry that landed after the copy must survive reclaim'
+  )
+  assert.deepEqual(failCopyStale.removedSources, [])
+  rmSync(marker, { force: true })
+
   // 2. bee.update() failure must propagate, preventing marker write and ghost-source deletion.
   const origUpdate = Autobee.prototype.update
   Autobee.prototype.update = async function () {

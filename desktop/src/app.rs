@@ -6574,17 +6574,23 @@ impl PearTube {
                 };
                 keychain::zeroize_string(&mut mnemonic);
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(mut old_draft) = this.onboarding_phrase.take() {
-                        keychain::zeroize_string(&mut old_draft.mnemonic);
-                    }
-                    this.onboarding_phrase_confirmed = false;
                     this.pair_busy = false;
                     this.settings.onboarding_completed = true;
                     keychain::zeroize_string(&mut this.settings.mnemonic);
                     if !linked_channel.is_empty() {
                         this.settings.tracker = linked_channel;
                     }
-                    let _ = this.settings.save_for_vault(false);
+                    // The words leave the screen last: only once the engine holds them and the welcome step is saved.
+                    if let Err(err) = this.settings.save_for_vault(false) {
+                        this.settings.onboarding_completed = false;
+                        this.pair_error = Some(err.into());
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(mut old_draft) = this.onboarding_phrase.take() {
+                        keychain::zeroize_string(&mut old_draft.mnemonic);
+                    }
+                    this.onboarding_phrase_confirmed = false;
                     this.show_list(cx);
                     this.enable_keychain_vault(window, cx);
                 });
@@ -7011,19 +7017,26 @@ impl PearTube {
         if !merge_local_data {
             next_settings.sources.clear();
         }
-        if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
-            keychain::zeroize_string(&mut master_seed);
-            keychain::zeroize_string(&mut mnemonic);
-            self.pair_busy = false;
-            self.pair_error = Some(err.into());
+        // On a first link, the welcome step is done only once the engine holds the account: a kill before that must
+        // show the welcome screen again, not another account.
+        let first_account = !self.settings.is_onboarded();
+        if first_account {
             cx.notify();
-            return;
+        } else {
+            if let Err(err) = next_settings.save_for_vault(self.vault.configured) {
+                keychain::zeroize_string(&mut master_seed);
+                keychain::zeroize_string(&mut mnemonic);
+                self.pair_busy = false;
+                self.pair_error = Some(err.into());
+                cx.notify();
+                return;
+            }
+            self.settings = next_settings.clone();
+            self.status = None;
+            self.entries.clear();
+            self.catalog = crate::catalog::Catalog::default();
+            self.show_list(cx);
         }
-        self.settings = next_settings.clone();
-        self.status = None;
-        self.entries.clear();
-        self.catalog = crate::catalog::Catalog::default();
-        self.show_list(cx);
 
         let dev_name = local_device_name();
         cx.spawn(async move |this, cx| {
@@ -7067,6 +7080,16 @@ impl PearTube {
 
             match start_res {
                 Ok(st) => {
+                    if first_account {
+                        let linked = next_settings.clone();
+                        let _ = this.update(cx, |this, cx| {
+                            this.settings = linked;
+                            if let Err(err) = this.settings.save_for_vault(this.vault.configured) {
+                                this.fail(err, cx);
+                            }
+                            this.show_list(cx);
+                        });
+                    }
                     let _ = w.claim_device(&master_seed, &mnemonic, &dev_name).await;
                     if keep_local_channel {
                         let _ = w.migrate_local_library().await;

@@ -61,7 +61,7 @@ async function vaultNodeOfB(t) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-switch-retry-test-'))
   dirs.push(storage)
   const app = {
-    node: await createNode({ storage, mnemonic: PHRASE_B, bootstrap: [] }),
+    node: await createNode({ storage, mnemonic: PHRASE_B, found: true, bootstrap: [] }),
     // The worklet's IPC methods over the current node, as the app calls them.
     methods: createNodeMethods({ current: async () => app.node }),
     // Starts the write and the delete together: both wait for the account store.

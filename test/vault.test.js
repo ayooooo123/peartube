@@ -8,7 +8,11 @@ import b4a from 'b4a'
 import * as mnemonicMod from '../src/mnemonic.js'
 const { deriveIdentity, generateMnemonic, sealForPublicKey, unsealWithKeyPair } = mnemonicMod
 let cryptoPrimMod = null
-try { cryptoPrimMod = await import('../src/crypto-primitives.js') } catch (err) { void err }
+try {
+  cryptoPrimMod = await import('../src/crypto-primitives.js')
+} catch (err) {
+  void err
+}
 const {
   DEFAULT_PBKDF2_ITERATIONS,
   HEX48,
@@ -18,7 +22,11 @@ const {
   sha256
 } = cryptoPrimMod || {}
 let vaultMod = null
-try { vaultMod = await import('../src/vault.js') } catch (err) { void err }
+try {
+  vaultMod = await import('../src/vault.js')
+} catch (err) {
+  void err
+}
 const {
   createVaultManager,
   decryptVaultPayload,
@@ -39,7 +47,8 @@ const requireVaultModules = () => {
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 
-const PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
+const PHRASE =
+  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about'
 
 test('mnemonic derives deterministic account and sealed-box keys and zeroizes secrets', () => {
   requireVaultModules()
@@ -62,10 +71,10 @@ test('mnemonic derives deterministic account and sealed-box keys and zeroizes se
 
   a.zeroize()
   assert.equal(a.vaultKey, undefined)
-  assert.ok(a.epochRootKey.every(x => x === 0))
-  assert.ok(a.accountEncryptionKey.every(x => x === 0))
-  assert.ok(a.accountAuthKey.every(x => x === 0))
-  assert.ok(a.sealKeyPair.secretKey.every(x => x === 0))
+  assert.ok(a.epochRootKey.every((x) => x === 0))
+  assert.ok(a.accountEncryptionKey.every((x) => x === 0))
+  assert.ok(a.accountAuthKey.every((x) => x === 0))
+  assert.ok(a.sealKeyPair.secretKey.every((x) => x === 0))
   assert.ok(a.ownerKeyPair ? false : true)
 })
 
@@ -73,12 +82,20 @@ test('vault primitives: pbkdf2-sha256, prf kek, slot wrap, and payload AEAD', ()
   requireVaultModules()
   // RFC 6070 test vector: PBKDF2-HMAC-SHA256("password", "salt", 1, 32)
   const dk1 = pbkdf2Sha256('password', b4a.from('salt'), 1, 32)
-  assert.equal(b4a.toString(dk1, 'hex'), '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b')
+  assert.equal(
+    b4a.toString(dk1, 'hex'),
+    '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b'
+  )
   const dk2 = pbkdf2Sha256('password', b4a.from('salt'), 2, 32)
-  assert.equal(b4a.toString(dk2, 'hex'), 'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43')
+  assert.equal(
+    b4a.toString(dk2, 'hex'),
+    'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43'
+  )
 
-  assert.equal(hmacSha256('key', 'The quick brown fox jumps over the lazy dog').toString('hex'),
-    'f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8')
+  assert.equal(
+    hmacSha256('key', 'The quick brown fox jumps over the lazy dog').toString('hex'),
+    'f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8'
+  )
 
   const saltHex = '11'.repeat(32)
   const prfOutHex = '22'.repeat(32)
@@ -110,8 +127,18 @@ test('vault manager: multiple slots, lock zeroization, write-only sealed queue w
     const prfHex = 'bb'.repeat(32)
     const setupRes = vm.setup({
       payload: { mnemonic: PHRASE, accessKeys: {} },
-      metadata: { channelKey: id.channelKey, ownerPublicKey: id.ownerPublicKey, founded: id.channelKey, sealPublicKey: id.sealPublicKey },
-      slot: { kind: 'passphrase', label: 'Main Pass', passphrase: 'correct horse battery staple', iterations: 10_000 }
+      metadata: {
+        channelKey: id.channelKey,
+        ownerPublicKey: id.ownerPublicKey,
+        founded: id.channelKey,
+        sealPublicKey: id.sealPublicKey
+      },
+      slot: {
+        kind: 'passphrase',
+        label: 'Main Pass',
+        passphrase: 'correct horse battery staple',
+        iterations: 10_000
+      }
     })
     assert.equal(setupRes.vmkHex.length, 64)
     assert.equal(vm.isConfigured(), true)
@@ -136,7 +163,10 @@ test('vault manager: multiple slots, lock zeroization, write-only sealed queue w
     // Lock clears VMK from memory, refuses slot changes, but allows write-only sealed-box queueing.
     vm.lock()
     assert.equal(vm.isLocked(), true)
-    assert.throws(() => vm.addSlot({ kind: 'passphrase', passphrase: 'other pass', iterations: 10_000 }), /locked/i)
+    assert.throws(
+      () => vm.addSlot({ kind: 'passphrase', passphrase: 'other pass', iterations: 10_000 }),
+      /locked/i
+    )
 
     const q1 = vm.sealPending({ type: 'watchProgress', id: 'imdb:tt1', posMs: 120_000 })
     const q2 = vm.sealPending({ type: 'watchProgress', id: 'imdb:tt2', posMs: 30_000 })
@@ -179,7 +209,7 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
   let node = null
   let srv = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE, found: true, bootstrap: [] })
     const initialChannel = node.status().channel
     const setup = node.setupVault({
       passphrase: 'test-vault-passphrase',
@@ -201,7 +231,9 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
 
     // Suspend/resume keeps vault unlocked across brief backgrounding while parking storage/sockets.
     let lockEvents = 0
-    node.onVaultLock(() => { lockEvents++ })
+    node.onVaultLock(() => {
+      lockEvents++
+    })
     await node.suspend()
     assert.equal(lockEvents, 0)
     assert.equal(node.vaultStatus().locked, false)
@@ -236,7 +268,7 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
 
     // Exercise HTTP /v1/vault/* routes.
     srv = createApi({ node, apiToken: 'tok123' })
-    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
     const base = `http://127.0.0.1:${srv.address().port}`
     const auth = { authorization: 'Bearer tok123', 'content-type': 'application/json' }
 
@@ -247,7 +279,11 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
     assert.equal(stRes.status, 200)
     assert.equal((await stRes.json()).locked, true)
 
-    const chRes = await fetch(`${base}/v1/vault/passkey/challenge`, { method: 'POST', headers: auth, body: '{}' })
+    const chRes = await fetch(`${base}/v1/vault/passkey/challenge`, {
+      method: 'POST',
+      headers: auth,
+      body: '{}'
+    })
     const ch = await chRes.json()
     assert.equal(ch.challengeHex.length, 64)
     assert.equal(ch.saltHex.length, 64)
@@ -263,20 +299,26 @@ test('node vault lifecycle: scrubs identity.json, stays unlocked on suspend/resu
     assert.equal(unlocked.pending.length, 1)
     assert.equal(unlocked.pending[0].record.id, 'imdb:tt999')
 
-    const lockRes = await fetch(`${base}/v1/vault/lock`, { method: 'POST', headers: auth, body: '{}' })
+    const lockRes = await fetch(`${base}/v1/vault/lock`, {
+      method: 'POST',
+      headers: auth,
+      body: '{}'
+    })
     assert.equal((await lockRes.json()).locked, true)
 
     // node.close() also locks and zeroizes an unlocked vault.
     node.unlockVault({ passphrase: 'test-vault-passphrase' })
     assert.equal(node.vaultStatus().locked, false)
     let closeLockEvents = 0
-    node.onVaultLock(() => { closeLockEvents++ })
+    node.onVaultLock(() => {
+      closeLockEvents++
+    })
     await node.close()
     assert.equal(closeLockEvents, 1)
     assert.equal(node.vaultStatus().locked, true)
     node = null
   } finally {
-    if (srv) await new Promise(resolve => srv.close(() => resolve()))
+    if (srv) await new Promise((resolve) => srv.close(() => resolve()))
     if (node) await node.close()
     rmSync(dir, { recursive: true, force: true })
   }
@@ -289,7 +331,13 @@ test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leav
   assert.equal(HEX48.test('ab'.repeat(23)), false)
   assert.equal(sha256('abc').byteLength, 32)
   assert.equal(b4a.equals(primHmacSha256('k', 'v'), hmacSha256('k', 'v')), true)
-  assert.equal(b4a.equals(primPbkdf2Sha256('p', '00'.repeat(16), 2, 32), pbkdf2Sha256('p', '00'.repeat(16), 2, 32)), true)
+  assert.equal(
+    b4a.equals(
+      primPbkdf2Sha256('p', '00'.repeat(16), 2, 32),
+      pbkdf2Sha256('p', '00'.repeat(16), 2, 32)
+    ),
+    true
+  )
 
   const a = b4a.from([1, 2, 3, 4])
   const b = b4a.from([1, 2, 3, 4])
@@ -301,7 +349,10 @@ test('crypto-primitives is pure with zero node:fs or vault.js leaks in pure leav
   assert.equal(bufEqual(b4a.alloc(0), b4a.alloc(0)), false)
   assert.equal(bufEqual(null, a), false)
   assert.equal(bufEqual(new Uint8Array([1, 2, 3, 4]).buffer, b4a.alloc(4)), false)
-  assert.equal(bufEqual(new Uint8Array([1, 2, 3, 4]).buffer, new Uint8Array([1, 2, 3, 4]).buffer), false)
+  assert.equal(
+    bufEqual(new Uint8Array([1, 2, 3, 4]).buffer, new Uint8Array([1, 2, 3, 4]).buffer),
+    false
+  )
   assert.equal(bufEqual({ byteLength: 4 }, b4a.alloc(4)), false)
 
   for (const rel of ['src/crypto-primitives.js', 'src/account-apply.js', 'src/pairing.js']) {
@@ -319,7 +370,12 @@ test('two-phase readSealedPending / clearSealedPending preserves unconsumed and 
     const vm = createVaultManager(dir)
     vm.setup({
       payload: { mnemonic: PHRASE, accessKeys: {} },
-      metadata: { channelKey: id.channelKey, ownerPublicKey: id.ownerPublicKey, founded: id.channelKey, sealPublicKey: id.sealPublicKey },
+      metadata: {
+        channelKey: id.channelKey,
+        ownerPublicKey: id.ownerPublicKey,
+        founded: id.channelKey,
+        sealPublicKey: id.sealPublicKey
+      },
       slot: { kind: 'passphrase', passphrase: 'two-phase-passphrase', iterations: 10_000 }
     })
     vm.lock()
@@ -339,8 +395,11 @@ test('two-phase readSealedPending / clearSealedPending preserves unconsumed and 
     assert.equal(vm.pendingCount(), 2)
 
     const rest = vm.readSealedPending(id.sealKeyPair)
-    assert.deepEqual(rest.map(x => x.record.key), ['shelf:two', 'shelf:three'])
-    assert.equal(vm.clearSealedPending(rest.map(x => x.line)), 0)
+    assert.deepEqual(
+      rest.map((x) => x.record.key),
+      ['shelf:two', 'shelf:three']
+    )
+    assert.equal(vm.clearSealedPending(rest.map((x) => x.line)), 0)
     assert.equal(vm.pendingCount(), 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -352,7 +411,7 @@ test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and end
   const dir = mkdtempSync(join(tmpdir(), 'pt-vault-zero-'))
   let node = null
   try {
-    node = await createNode({ storage: dir, mnemonic: PHRASE, bootstrap: [] })
+    node = await createNode({ storage: dir, mnemonic: PHRASE, found: true, bootstrap: [] })
     node.setupVault({ passphrase: 'zero-ram-passphrase', iterations: 10_000 })
 
     const pub = await node.publish(
@@ -369,7 +428,11 @@ test('lockVault zeroizes unlockedVideoKeys, aborts private blob streams, and end
     node.lockVault()
     assert.equal(node.pairStatus().active, false, 'lockVault cancels active pairing session')
     const lockedRes = await fetch(pub.streamUrl)
-    assert.equal(lockedRes.status, 404, 'lockVault clears unlockedVideoKeys so private stream refuses with 404')
+    assert.equal(
+      lockedRes.status,
+      404,
+      'lockVault clears unlockedVideoKeys so private stream refuses with 404'
+    )
 
     node.unlockVault({ passphrase: 'zero-ram-passphrase' })
     const relockedRes = await fetch(pub.streamUrl)

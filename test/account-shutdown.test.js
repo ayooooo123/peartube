@@ -120,6 +120,7 @@ function accountCtx(storage) {
     }
   }
   ctx.identity.idVault = vaultKeys(ctx)
+  ctx.channel = { primaryKey: ctx.identity.idVault.channelKey, createdHere: true }
   return ctx
 }
 

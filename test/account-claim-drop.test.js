@@ -43,7 +43,12 @@ test(
       rmSync(dirA, { recursive: true, force: true })
       rmSync(dirB, { recursive: true, force: true })
     })
-    nodeA = await createNode({ storage: dirA, mnemonic: PHRASE, bootstrap: dht.bootstrap })
+    nodeA = await createNode({
+      storage: dirA,
+      mnemonic: PHRASE,
+      found: true,
+      bootstrap: dht.bootstrap
+    })
     nodeB = await createNode({
       storage: dirB,
       mnemonic: PHRASE,

@@ -323,7 +323,8 @@ async function start() {
   // the primary catalog on the next start (createNode only keeps its own catalog when told the key), hiding its library.
   if (!cfg('channel')) {
     const { tracker, writer } = node.status()
-    if (tracker === writer) settings.remember('channel', writer)
+    // The channel, not the writer: a relay linked with the words writes with a log of its own.
+    if (tracker) settings.remember('channel', tracker)
     // Followed something before this fix: the founded channel comes back on the next reopen, which the UI offers.
     else settings.update({ channel: writer })
   }

@@ -145,17 +145,40 @@ test('Create channel keeps the first launch channel as a source for the local li
   assert.deepEqual(readIdentity(storage).formerFounded, [firstChannel])
 })
 
-// The first attempt opens the phrase's channel and account by key without their signers (a Create whose `found`
-// did not arrive), and its device claim hangs until the app gives up. Then Create runs again with the same phrase.
+// The first attempt is a Create (the mark is on): its claim resolves in memory - a founder claims its own channel
+// instead of waiting for a peer, and the channel is already writable, so claimChannel appends no claim record
+// (src/node/devices.js). The app gives up on that attempt, and the retry has to found the account and claim again.
+// The claim's outcome is asserted, so a change that stops exercising it fails here.
+// (Without the mark on the first attempt the folder looks like a linked device: create-channel-starts.test.js.)
 async function retryCreate({ firstLaunch }) {
   const storage = mkdtempSync(join(tmpdir(), 'peartube-new-channel-retry-'))
   const linked = mkdtempSync(join(tmpdir(), 'peartube-new-channel-linked-'))
   dirs.push(storage, linked)
   if (firstLaunch) await (await createNode({ storage, bootstrap: [] })).close()
-  const failed = await createNode({ storage, bootstrap: [], tracker: channelKey, mnemonic: PHRASE })
-  const hung = failed.claimWithMnemonic(PHRASE, { alias: 'Phone' }).catch(() => {})
-  await Promise.race([hung, new Promise((resolve) => setTimeout(resolve, 500))])
-  await failed.close()
+  const abandoned = await createNode({
+    storage,
+    bootstrap: [],
+    tracker: channelKey,
+    mnemonic: PHRASE,
+    found: true
+  })
+  const first = await within(
+    abandoned.claimWithMnemonic(PHRASE, { alias: 'Phone' }),
+    10_000,
+    'the first claim'
+  )
+  assert.equal(
+    first.claimed,
+    true,
+    'a founder claims its own channel instead of waiting for a peer'
+  )
+  assert.equal(
+    first.reopenNeeded,
+    false,
+    'the channel is already open and writable, so the claim needs no reopen'
+  )
+  assert.equal(first.writer, channelKey, 'the first claim writes in the log of the creator')
+  await abandoned.close()
 
   const testnet = await createTestnet(3)
   const { bootstrap } = testnet
@@ -206,10 +229,10 @@ async function retryCreate({ firstLaunch }) {
   }
 }
 
-test('a Create retried after a hung first attempt ends writable, with init, owner and the founded record', () =>
+test('a Create whose first attempt is abandoned is retried and ends writable, with init, owner and the record', () =>
   retryCreate({ firstLaunch: true }))
 
-test('a Create retried after a hung first attempt on a fresh install founds the account with its owner', () =>
+test('a Create whose first attempt is abandoned on a fresh install founds the account with its owner', () =>
   retryCreate({ firstLaunch: false }))
 
 test('a malformed formerFounded list stops the start and keeps its bytes, as a malformed founded does', async () => {

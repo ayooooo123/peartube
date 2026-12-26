@@ -41,6 +41,30 @@ export async function recordSelfDeviceLink(ctx, preferredName = '') {
   }
 }
 
+// This device joins the channel of `nextVault`, when that is the channel that is open.
+export async function claimChannel(ctx, nextVault, alias) {
+  if (nextVault.channelKey !== ctx.channel.primaryKey) {
+    return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
+  }
+  const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
+  if (!ctx.channel.channel.writable) {
+    await ctx.channel.append({
+      type: 'claim',
+      sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex),
+      alias: cleanText(alias)
+    })
+  }
+  await ctx.account.claimDevice(alias).catch(() => {})
+  await recordSelfDeviceLink(ctx, alias)
+  ctx.update()
+  return {
+    claimed: true,
+    reopenNeeded: false,
+    channel: ctx.channel.primaryKey,
+    writer: writerHex
+  }
+}
+
 export async function renameDevice(ctx, writerKey, name) {
   const wHex = String(writerKey || '')
     .trim()

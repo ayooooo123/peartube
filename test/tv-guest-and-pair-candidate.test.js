@@ -456,6 +456,7 @@ test(
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       await phone.publish(
@@ -632,11 +633,13 @@ test(
       tv = await createNode({
         storage: dirTv,
         mnemonic: PHRASE_TV_OLD,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       attacker = await createNode({
         storage: dirAttacker,
         mnemonic: generateMnemonic(12),
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const oldChannel = tv.status().channel
@@ -854,6 +857,7 @@ test(
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const tvEvents = []
@@ -913,11 +917,13 @@ test(
       tv = await createNode({
         storage: dirTv,
         mnemonic: PHRASE_TV_OLD,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const oldChannel = tv.status().channel
@@ -1023,11 +1029,13 @@ test(
       tv = await createNode({
         storage: dirTv,
         mnemonic: PHRASE_TV_OLD,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const oldChannel = tv.status().channel
@@ -1116,6 +1124,7 @@ test(
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
 
@@ -1179,6 +1188,7 @@ test(
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const tvEvents = []
@@ -1281,6 +1291,7 @@ test(
       phone = await createNode({
         storage: dirPhone,
         mnemonic: PHRASE_PHONE,
+        found: true,
         bootstrap: testnet.bootstrap
       })
       const tvEvents = []
@@ -1437,7 +1448,12 @@ test(
     let node1 = null
     let node2 = null
     try {
-      node1 = await createNode({ storage: dir, mnemonic: PHRASE_TV_OLD, bootstrap: [] })
+      node1 = await createNode({
+        storage: dir,
+        mnemonic: PHRASE_TV_OLD,
+        found: true,
+        bootstrap: []
+      })
       const originalChannel = node1.status().channel
       assert.equal(node1.status().guest, false)
       assert.equal(node1.status().writable, true)

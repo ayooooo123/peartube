@@ -191,7 +191,99 @@ final class WorkerRestartTests: XCTestCase {
         await fulfillment(of: [failed], timeout: 5)
     }
 
+    // MARK: Create and restore
+
+    /// Only "Create channel" says that this device founds the channel of its words.
+    func testCreateChannelSendsTheMarkAndDropsTheWordsAfterTheStart() async throws {
+        let model = try await onboardingModel(holdsWords: true)
+        await model.beginNewChannelOnboarding()
+        XCTAssertNotNil(model.onboardingPhrase)
+
+        await model.confirmNewChannelPhraseAndStart()
+        await model.refresh()
+
+        XCTAssertEqual(starts(of: model).last, ["found": true, "words": true])
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.onboardingPhrase)
+        XCTAssertTrue(model.onboardingCompleted)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: onboardingKey))
+    }
+
+    func testCreateChannelKeepsTheWordsWhenTheEngineDoesNotHoldThem() async throws {
+        let model = try await onboardingModel(holdsWords: false)
+        await model.beginNewChannelOnboarding()
+
+        await model.confirmNewChannelPhraseAndStart()
+
+        XCTAssertNotNil(model.onboardingPhrase, "The words are the only copy")
+        XCTAssertNotNil(model.error)
+        XCTAssertFalse(model.onboardingCompleted)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+    }
+
+    /// A reopen that does not hold the channel the words resolved is not a restore: nothing may be persisted, or the
+    /// next launch shows a finished onboarding over an account the engine never opened.
+    func testRestoreWithARecoveryPhraseFailsWhenTheCanonicalReopenHoldsNoChannel() async throws {
+        let model = try await onboardingModel(script: FakeWorker.onboardingReopenFails)
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertFalse(restored, "A reopen that holds no channel is not a restore")
+        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+        let saved = try XCTUnwrap(model.storage).load("settings.json", fallback: Settings())
+        XCTAssertNotEqual(
+            saved.tracker,
+            String(repeating: "c", count: 64),
+            "settings.json must not name the channel the words resolved but the engine never opened"
+        )
+    }
+
+    /// A start that runs but resolves no channel leaves nothing to reopen: the restore fails and the welcome screen stays.
+    func testRestoreWithARecoveryPhraseFailsWhenTheEngineResolvesNoChannel() async throws {
+        let model = try await onboardingModel(holdsWords: false)
+
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertFalse(restored, "A start that resolves no channel is not a restore")
+        XCTAssertNotNil(model.pairError, "The welcome screen shows why")
+        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+    }
+
+    func testRestoreWithARecoveryPhraseSendsNoMark() async throws {
+        let model = try await onboardingModel(holdsWords: true)
+
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+        await model.refresh()
+
+        XCTAssertTrue(restored)
+        let withWords = starts(of: model).filter { $0["words"] == true }
+        XCTAssertFalse(withWords.isEmpty)
+        XCTAssertFalse(withWords.contains { $0["found"] == true })
+        XCTAssertTrue(model.onboardingCompleted)
+    }
+
     // MARK: Helpers
+
+    /// A running model that has no account yet; the test's settings are removed when it ends.
+    private func onboardingModel(holdsWords: Bool) async throws -> AppModel {
+        try await onboardingModel(script: FakeWorker.onboarding(holdsWords: holdsWords))
+    }
+
+    private func onboardingModel(script: String) async throws -> AppModel {
+        try hooks.use(script: script)
+        let model = try await runningModel()
+        let storage = try XCTUnwrap(model.storage)
+        let saved = storage.load("settings.json", fallback: Settings())
+        addTeardownBlock { try? storage.save(saved, name: "settings.json") }
+        // The simulator may hold the settings of an earlier run; the launch then marks the welcome step as done.
+        UserDefaults.standard.removeObject(forKey: onboardingKey)
+        return model
+    }
+
+    private func starts(of model: AppModel) -> [[String: Bool]] {
+        model.status["starts"] as? [[String: Bool]] ?? []
+    }
 
     private func runningModel() async throws -> AppModel {
         let model = AppModel()
@@ -328,6 +420,47 @@ enum FakeWorker {
     /// Each start asks for a sync plan. Here only a second question to the same worker gets one with work in it,
     /// and that work ends the worker.
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
+
+    static let phrase = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
+
+    /// A restore whose transient start resolves the words' channel and whose canonical reopen resolves none: the
+    /// reopen runs with the tracker of the words' channel, the transient start does not.
+    static let onboardingReopenFails = healthy
+        .replacingOccurrences(
+            of: "const results = {",
+            with: """
+            const wordsChannel = 'c'.repeat(64)
+            let channel = ''
+            const starts = []
+            const results = {
+              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
+              normalizeSettings: ({ settings }) => settings,
+              start: ({ settings, masterSeed }) => {
+                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
+                channel = masterSeed && settings.tracker !== wordsChannel ? wordsChannel : ''
+                return { channel }
+              },
+            """)
+        .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
+
+    /// A worker that makes a phrase and records each start. `holdsWords`: it opens the channel of the words.
+    static func onboarding(holdsWords: Bool) -> String {
+        healthy
+            .replacingOccurrences(of: "const results = {", with: """
+            const wordsChannel = 'c'.repeat(64)
+            let channel = ''
+            const starts = []
+            const results = {
+              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
+              normalizeSettings: ({ settings }) => settings,
+              start: ({ settings, masterSeed }) => {
+                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
+                if (masterSeed && \(holdsWords)) channel = wordsChannel
+                return { channel }
+              },
+            """)
+            .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
+    }
 
     /// A worker with these library rows. It answers a play request with the library row of that id if the id is in
     /// `reachable`, and with an error otherwise: the first request after 300 ms, each later one after 1 s.

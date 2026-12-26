@@ -21,7 +21,7 @@ import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
 import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
 import { createDevicePairing } from './node/pairing.js'
-import { createMigrator } from './node/migrate.js'
+import { createTrackedMigrator } from './node/old-stores.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
 import { createLifecycle } from './node/lifecycle.js'
 import { createGlobalSearch } from './search.js'
@@ -316,7 +316,7 @@ async function openNode(
     inWriterOrder: writerChanges.inWriterOrder
   })
   undo.push(() => ctx.pairing.close())
-  ctx.migrator = createMigrator(ctx)
+  ctx.migrator = createTrackedMigrator(ctx)
   await ctx.net.initLan(createLan)
   await ctx.blobs.startServer()
   ctx.catalog = createCatalog(ctx)

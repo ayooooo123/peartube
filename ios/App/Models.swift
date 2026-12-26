@@ -15,6 +15,17 @@ extension Dictionary where Key == String, Value == Any {
 }
 
 func bytes(_ value: Double) -> String { ByteCountFormatter.string(fromByteCount: Int64(max(0, value)), countStyle: .binary) }
+/// The storage row of the store folders that an older version left on this device. nil when there are none.
+func olderFilesText(_ value: Double) -> String? {
+    value > 0 ? "Older PearTube files, kept safe · \(bytes(value))" : nil
+}
+let olderFilesNote = "From an earlier version. PearTube does not delete them."
+/// What Clear Cache did: `cleared` cached bytes were dropped and the disk got `reclaimed` bytes back.
+func clearCacheText(cleared: Double, reclaimed: Double) -> String {
+    if reclaimed > 0 { return "Cleared the cache. Freed \(bytes(reclaimed))." }
+    if cleared > 0 { return "Cleared the cache. No space was freed yet." }
+    return "Nothing to clear. No space was freed."
+}
 func rateText(_ bps: Double) -> String {
     let clamped = max(0, bps)
     if clamped < 1024 { return "\(Int(clamped.rounded())) B/s" }

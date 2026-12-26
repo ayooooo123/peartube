@@ -2869,11 +2869,20 @@ const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
 // Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
 const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
-  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  const media = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
   let listed = 0
   for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
-  const unlisted = Math.max(0, total - listed)
-  return { total, unlisted }
+  const unlisted = Math.max(0, media - listed)
+  return { total: media + (Number(st.olderFilesBytes) || 0), unlisted }
+}
+// Store folders that an older version left on this relay. They count in Kept, and no title holds them.
+function olderFilesRows (st) {
+  const older = Number(st.olderFilesBytes) || 0
+  if (older <= 0) return []
+  return [
+    h('div', null, 'Older PearTube files, kept safe · ' + size(older)),
+    h('div', null, 'From an earlier version. PearTube does not delete them.')
+  ]
 }
 function keptText (st, entries) {
   const k = keptBytes(st, entries)
@@ -9957,12 +9966,13 @@ function renderNetworkViz () {
     const meterKey = h('div', { class: 'net-meter-key' })
     const routesEl = h('div')
     const keptEl = h('div', { class: 'meta', style: 'margin-top:8px' })
+    const olderEl = h('div', { class: 'meta' })
     const cards = h('div', { class: 'net-cards' },
       h('div', { class: 'card' }, h('div', { class: 'net-nowpair' },
         h('div', { class: 'c-down' }, h('div', { class: 'meta' }, 'Receiving'), downNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, downSpark)),
         h('div', { class: 'c-up' }, h('div', { class: 'meta' }, 'Sharing'), upNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, upSpark)))),
       h('div', { class: 'card' }, sayEl, h('div', { class: 'net-meter', 'aria-hidden': 'true' }, giveEl, takeEl), meterKey),
-      h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl))
+      h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl, olderEl))
     box.replaceChildren(head, statsPanel.el, h('div', { class: 'net-grid' }, sceneHost, cards))
     if (canvasCtrl) canvasCtrl.start()
     netActive = {
@@ -9996,6 +10006,7 @@ function renderNetworkViz () {
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
         keptEl.textContent = keptText(curSt, S.entries)
+        olderEl.replaceChildren(...olderFilesRows(curSt))
       }
     }
   }

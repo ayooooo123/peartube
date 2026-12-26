@@ -467,6 +467,7 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     buckets.cachedLruUnindexed.localBytes
   const corestoreDiskBytes = db.available ? db.totalBytes : rocksdb?.diskBytes || 0
   const blobFileBytes = db.available ? db.blobFileBytes : rocksdb?.blobBytes || 0
+  const olderFilesBytes = ctx.oldStores.measure()
   const rocksdbLiveBytes = rocksdb ? rocksdb.liveDataBytes : null
   const rocksdbDeadEstimateBytes =
     rocksdbLiveBytes !== null ? Math.max(0, corestoreDiskBytes - rocksdbLiveBytes) : null
@@ -481,7 +482,9 @@ export async function inspectStorageBreakdown(ctx, { trackersDir = null, castDir
     db,
     rocksdb,
     summary: {
+      totalBytes: corestoreDiskBytes + olderFilesBytes,
       corestoreDiskBytes,
+      olderFilesBytes,
       blobFileBytes,
       rocksdbLiveBytes,
       rocksdbDeadEstimateBytes,

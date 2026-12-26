@@ -2558,10 +2558,10 @@ impl TvReceiverApp {
     pub(crate) fn clear_cache(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker()
-                && w.clear_cache(None).await.is_ok()
+                && let Ok(done) = w.clear_cache(None).await
             {
                 let _ = this.update(cx, |this, cx| {
-                    this.set_notice("Playback cache cleared.", cx);
+                    this.set_notice(done.text(receiver_state::format_bytes), cx);
                     this.refresh_library(cx);
                 });
             }

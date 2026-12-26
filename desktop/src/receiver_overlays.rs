@@ -19,6 +19,7 @@ use peartube::external_api::{
     MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label, indexer_label,
 };
 use peartube::video_queue::{VideoQueueItem, build_library_series_queue};
+use peartube::worker::{OLDER_FILES_NOTE, older_files_text};
 use serde_json::{Value, json};
 
 use crate::TvReceiverApp;
@@ -683,6 +684,16 @@ impl TvReceiverApp {
                                     })),
                                 )),
                         ),
+                )
+                .when_some(
+                    self.status.as_ref().and_then(|s| older_files_text(s.older_files_bytes, format_bytes)),
+                    |this, text| {
+                        this.child(
+                            v_flex()
+                                .child(div().text_sm().child(text))
+                                .child(div().text_xs().text_color(rgb(DIM)).child(OLDER_FILES_NOTE)),
+                        )
+                    },
                 )
                 .child(h_flex().child(dpad_wrap(
                     content_focused && self.nav.content_idx == 9,

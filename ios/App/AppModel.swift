@@ -4519,7 +4519,7 @@ final class AppModel: ObservableObject {
     func clearCache(_ key: String? = nil) async {
         do {
             let result = try await worker?.request("clearCache", ["key": key as Any? ?? NSNull()]) as? [String: Any] ?? [:]
-            notice = "Cache compacted · \(bytes(result.number("clearedBytes"))) freed"; await refresh()
+            notice = clearCacheText(cleared: result.number("clearedBytes"), reclaimed: result.number("reclaimedBytes")); await refresh()
         } catch { self.error = error.localizedDescription }
     }
     func removeChannelEntry(_ key: String) async {

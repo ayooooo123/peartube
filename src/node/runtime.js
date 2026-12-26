@@ -113,6 +113,7 @@ export function createNodeRuntime(ctx) {
       blobBytes,
       cachedBytes,
       pinnedBytes: ctx.blobs.heldTotalBytes(),
+      olderFilesBytes: ctx.oldStores.bytes(),
       cacheMaxBytes: ctx.blobs.cacheMaxBytes,
       peers: ctx.net.swarm.connections.size,
       lanPeers: ctx.net.lanPeers.size,

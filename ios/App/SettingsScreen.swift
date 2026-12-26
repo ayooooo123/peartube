@@ -673,6 +673,17 @@ struct SettingsScreen: View {
                 )
                 .accessibilityIdentifier("settings.cacheMaxGb")
 
+                if let older = olderFilesText(model.status.number("olderFilesBytes")) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(older)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(PTColor.ink)
+                        Text(olderFilesNote)
+                            .font(.system(size: 12))
+                            .foregroundStyle(PTColor.dim)
+                    }
+                }
+
                 HStack(spacing: 10) {
                     Button {
                         Task { await model.clearCache() }

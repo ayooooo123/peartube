@@ -16,6 +16,17 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
+/** The storage row of the store folders that an older version left on this device. */
+const val OLDER_FILES_LABEL = "Older PearTube files, kept safe"
+const val OLDER_FILES_NOTE = "From an earlier version. PearTube does not delete them."
+
+/** What Clear Cache did: [cleared] cached bytes were dropped and the disk got [reclaimed] bytes back. */
+fun clearCacheText(cleared: Long, reclaimed: Long): String = when {
+    reclaimed > 0L -> "Cleared the cache. Freed ${formatBytes(reclaimed)}."
+    cleared > 0L -> "Cleared the cache. No space was freed yet."
+    else -> "Nothing to clear. No space was freed."
+}
+
 fun clock(ms: Long): String {
     val s = ms.coerceAtLeast(0L) / 1000
     return if (s >= 3600) "%d:%02d:%02d".format(Locale.ROOT, s / 3600, s / 60 % 60, s % 60)

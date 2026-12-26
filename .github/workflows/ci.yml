@@ -64,8 +64,8 @@ jobs:
           key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - run: node scripts/ci-proof.mjs
         env:
-          # A re-run replays the old event, even if the author corrected the PR description.
-          PROOF_BODY_TOKEN: ${{ github.run_attempt > 1 && github.token || '' }}
+          # The description can change after this run's event: read it live, never from the event's copy.
+          PROOF_BODY_TOKEN: ${{ github.token }}
 
   # Deterministic offline playback & chaos benchmark: fast unit tests, the PR-profile
   # multi-source suite with a committed latency baseline, and mandatory positive/negative controls.

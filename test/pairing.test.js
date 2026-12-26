@@ -219,6 +219,7 @@ test('Keet blind-pairing E2E: approve matches 4-digit SAS, transfers vault, deni
     await candidate.close()
     candidate = await createNode({
       storage: dirCand,
+      replaceAccount: true,
       masterSeed: joined.masterSeed,
       join: true,
       bootstrap: testnet.bootstrap

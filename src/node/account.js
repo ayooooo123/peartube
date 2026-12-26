@@ -265,9 +265,8 @@ export async function createAccountSync(ctx) {
 
     if (useFounder && accountBee.local.length === 0 && localSignsGenesis(accountBee) && idVault) {
       await recordCreator(accountBee)
-      await accountBee.append(
-        b4a.from(JSON.stringify({ type: 'init', owner: idVault.ownerPublicKey }))
-      )
+      const init = { type: 'init', owner: idVault.ownerPublicKey }
+      await accountBee.append(b4a.from(JSON.stringify(init)))
       await accountBee.updated()
     }
 
@@ -305,6 +304,7 @@ export async function createAccountSync(ctx) {
       })
     }
     if (!dry.changed) return { skipped: true, ok: true, changed: false, reason: 'noop' }
+    ctx.identity.markAccountUsed()
     const before = bee.local.length
     await bee.append(b4a.from(JSON.stringify(payload)), { optimistic: !bee.writable })
     await bee.updated()

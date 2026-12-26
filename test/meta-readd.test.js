@@ -25,7 +25,7 @@ async function setup(t) {
     opts: { storage: dir, worklet: false },
     life: { closing: false, suspended: false },
     undo: [],
-    identity: { idVault: null },
+    identity: { idVault: null, markAccountUsed: () => {} },
     storage: { store },
     replication: {
       registerKey: () => {},

@@ -140,12 +140,14 @@ export async function foundsAccount(ctx, store, { names, hasLocal, localHex, joi
 // Once the channel is open: record it as founded and write its init when this store signs its genesis core.
 // `founding`: opened as its founder, not by key. The active identity's genesis writer founds it, also over an
 // earlier seed's channel (first launch); an older channel whose genesis key is still in the store must not take
-// the record from the active identity.
+// the record from the active identity. A Create killed between the save of vault.enc and of identity.json opens its
+// channel by key at the next start, and still owes it the init.
 export async function settleChannelFounder(ctx, channel, { primaryKey, founding }) {
   const genesis = signsGenesis(channel)
   if (founding && genesis) await recordCreator(channel)
-  const ownsRecord = !ctx.identity.foundedKey() || ctx.identity.idVault?.channelKey === primaryKey
-  if (genesis && ownsRecord) ctx.identity.markFounded(primaryKey)
+  const ownChannel = ctx.identity.idVault?.channelKey === primaryKey
+  if (genesis && (ownChannel || !ctx.identity.foundedKey())) ctx.identity.markFounded(primaryKey)
+  ctx.identity.noteOpened(primaryKey)
   if (ctx.identity.isDirty()) {
     try {
       ctx.identity.saveIdentity()
@@ -155,7 +157,7 @@ export async function settleChannelFounder(ctx, channel, { primaryKey, founding 
       logger.warn('identity not saved at startup:', err?.message || err)
     }
   }
-  if (founding && genesis && channel.local.length === 0) {
+  if (genesis && (founding || ownChannel) && channel.local.length === 0) {
     await channel.append(
       b4a.from(
         JSON.stringify({

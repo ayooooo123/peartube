@@ -1,0 +1,135 @@
+// The account saved on this device outranks what an app's settings still say. Settings are written after the engine, so
+// a crash can leave the words or the channel key of the account before. This keeps what tells them apart: the seeds of
+// earlier accounts, so that a change can be undone, and the channels that those accounts had open.
+import { deriveIdentityFromSeed } from '../mnemonic.js'
+import { createVaultManager } from '../vault.js'
+import { parseOptionalSeed } from './seed-input.js'
+import { openIdentityFolder } from './storage-format.js'
+
+// Folders whose account changed in this process: the app may not have saved its settings since.
+const changedHere = new Set()
+
+export function channelOfSeed(seedHex) {
+  const derived = deriveIdentityFromSeed(seedHex)
+  try {
+    return derived.channelKey
+  } finally {
+    derived.zeroize()
+  }
+}
+
+// Throws when Create would refuse new words for this folder: it holds an account that somebody used, a vault, or an
+// identity that this engine cannot read. Reads only, so that an app can ask before it shows any words.
+export function assertRoomForNewAccount(storage) {
+  const vault = createVaultManager(storage)
+  const { saved } = openIdentityFolder(storage, vault)
+  const seed = String(saved.masterSeed || '')
+  const unused = seed && saved.autoAccount && saved.autoAccount === channelOfSeed(seed)
+  if (vault.isConfigured() || ((seed || saved.mnemonic) && !unused)) {
+    throw accountError('ACCOUNT_EXISTS', 'this device already has an account; nothing was changed')
+  }
+}
+
+export const accountError = (code, message) =>
+  Object.assign(new Error(`${code}: ${message}`), { code })
+
+// `openChannel`: the channel this account last opened, when it is not its own (a granted writer, a follower).
+// `leftChannels`: the channels of the accounts before it, until the app is seen to have saved newer settings.
+export function createSavedAccount(storage, { openChannel = '', leftChannels = [] } = {}) {
+  let open = openChannel
+  let left = new Set(leftChannels)
+  let seeds = new Map()
+
+  return {
+    channelFields: () => ({
+      ...(open ? { openChannel: open } : {}),
+      ...(left.size ? { leftChannels: [...left] } : {})
+    }),
+    seedFields: () => (seeds.size ? { previousSeeds: [...seeds.values()] } : {}),
+    loadSeeds(list) {
+      seeds = new Map((list || []).map((seed) => [channelOfSeed(seed), seed]))
+    },
+    previous: () => [...seeds.keys()],
+    // The account changes: the old seed is kept until it is the account again.
+    replace(oldSeed, nextSeed) {
+      const old = channelOfSeed(oldSeed)
+      const next = channelOfSeed(nextSeed)
+      seeds.set(old, oldSeed)
+      seeds.delete(next)
+      left.add(old)
+      if (open) left.add(open)
+      left.delete(next)
+      open = ''
+      changedHere.add(storage)
+    },
+    snapshot() {
+      const before = { open, left: new Set(left), seeds: new Map(seeds) }
+      return () => {
+        ;({ open, left, seeds } = before)
+      }
+    },
+    // The channel a start opens for the settings' `tracker`: the account's own one when the key was left behind by
+    // another account, else the key as it is. A relay, a follower or a granted writer names another channel on purpose.
+    isLeftover: (tracker, wordsChannel) => left.has(tracker) || tracker === wordsChannel,
+    // Settings read by a new process that name another channel were saved after the change: nothing is left behind.
+    settingsCaughtUp() {
+      if (!left.size || changedHere.has(storage)) return false
+      left.clear()
+      return true
+    },
+    opened(channel, own) {
+      const next = channel === own ? '' : channel
+      if (next === open) return false
+      open = next
+      return true
+    }
+  }
+}
+
+// What the words and the channel key in an app's settings are to the saved account. `current()`: the identity as it is
+// now, with `open` the channel of the open account and `own` the same also while its vault is locked.
+export function createSettingsAccount({ storage, account, wordsChannel, current, markDirty }) {
+  // Read back from the file: a failed first save must not cost the only copy of the words.
+  function onDisk({ dirty, vault, open }) {
+    if (dirty) return false
+    if (vault.isConfigured()) return true
+    try {
+      return channelOfSeed(parseOptionalSeed(openIdentityFolder(storage, vault).saved)) === open
+    } catch {
+      return false
+    }
+  }
+
+  // An app removes the words from its settings on 'same' and 'kept' only.
+  function wordsState(now) {
+    if (!wordsChannel) return ''
+    if (now.vault.isLocked()) return 'locked'
+    if (account.previous().includes(wordsChannel)) return 'kept'
+    if (now.open !== wordsChannel) return 'different'
+    return onDisk(now) ? 'same' : 'unsaved'
+  }
+
+  return {
+    // The channel to open for the settings' `tracker`. '' stands for none named.
+    startChannel(tracker) {
+      const key = String(tracker || '')
+        .trim()
+        .toLowerCase()
+      const { own, vault } = current()
+      if (!key || key === own || !own) return key
+      if (account.isLeftover(key, wordsChannel)) return own
+      if (account.settingsCaughtUp() && !vault.isLocked()) markDirty()
+      return key
+    },
+    noteOpened(channel) {
+      const { open } = current()
+      if (open && account.opened(channel, open)) markDirty()
+    },
+    usesWords: () => Boolean(wordsChannel) && current().open === wordsChannel,
+    // `accountChannel` differs from the open channel for a follower, and after a crash of an older app during a link.
+    accountStatus() {
+      const now = current()
+      return { settingsAccount: wordsState(now), accountChannel: now.own }
+    }
+  }
+}

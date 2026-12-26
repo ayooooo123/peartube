@@ -354,6 +354,7 @@ const methods = {
     masterSeed = null,
     useReceiverKey = false,
     guest = false,
+    replaceAccount = false,
     peerStorage = null,
     legacyExternalStorageDirs = [],
     storageDir: explicitStorageDir = null,
@@ -363,10 +364,9 @@ const methods = {
       if (peerStorage) castPeerStorage = peerStorage
       rememberLegacyDirs(extraLegacyDirs, peerStorage, legacyExternalStorageDirs)
       const nextSettings = normalizeAppSettings(settings)
-      const opts = nodeOptions(
-        { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed },
-        { trackersDir: trackersDir || '', defaultFolder: defaultFolder || '' }
-      )
+      const given = { ...nextSettings, masterSeed: masterSeed || settings?.masterSeed }
+      const dirs = { trackersDir: trackersDir || '', defaultFolder: defaultFolder || '' }
+      const opts = nodeOptions(given, dirs)
       const storageDir = resolveStartStorageDir({
         opts,
         explicitStorageDir,
@@ -391,6 +391,7 @@ const methods = {
         bestEffortVaultKey: Boolean(!vaultKey && carryVaultKey),
         join: opts.join,
         found: Boolean(settings?.found),
+        replaceAccount: replaceAccount === true,
         guest: Boolean(guest),
         sources: opts.sources,
         relayThrough: opts.relayThrough,

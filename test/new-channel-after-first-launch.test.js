@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-import { deriveIdentity } from '../src/mnemonic.js'
+import { deriveIdentity, deriveIdentityFromSeed } from '../src/mnemonic.js'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
 const { channelKey, ownerPublicKey } = deriveIdentity(PHRASE)
@@ -57,7 +57,9 @@ async function createChannelAfterFirstLaunch({ firstSave = null, use = null } = 
     bootstrap: [],
     tracker: channelKey,
     mnemonic: PHRASE,
-    found: true
+    found: true,
+    // A save makes the first launch's account a used one, which Create replaces only when the person said so.
+    replaceAccount: Boolean(firstSave)
   })
   try {
     assert.equal(created.status().channel, channelKey)
@@ -295,11 +297,12 @@ test('a store folder left behind keeps its first launch channel as an import sou
   }
 })
 
-test('opening an older channel of this store keeps the founded record of the active identity', async () => {
-  const { storage, firstChannel } = await createChannelAfterFirstLaunch()
-  const node = await createNode({ storage, bootstrap: [], tracker: firstChannel })
+test('opening another channel keeps the founded record of the active identity', async () => {
+  const { storage } = await createChannelAfterFirstLaunch()
+  const other = deriveIdentityFromSeed('5a'.repeat(32)).channelKey
+  const node = await createNode({ storage, bootstrap: [], tracker: other })
   try {
-    assert.equal(node.status().channel, firstChannel)
+    assert.equal(node.status().channel, other)
     assert.equal(
       (await node.identity()).accessUri,
       undefined,

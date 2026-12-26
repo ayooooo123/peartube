@@ -273,12 +273,19 @@ test(
   async (t) => {
     const dir = folder(t)
     const first = madeUpAccount('first')
-    const open = (a) =>
-      createNode({ storage: dir, bootstrap: [], lan: false, masterSeed: a.seed, found: true })
+    const open = (a, replaceAccount = false) =>
+      createNode({
+        storage: dir,
+        bootstrap: [],
+        lan: false,
+        masterSeed: a.seed,
+        found: true,
+        replaceAccount
+      })
     await (await open(first)).close()
     chmodSync(dir, 0o500)
     await assert.rejects(async () => {
-      const node = await open(madeUpAccount('mine'))
+      const node = await open(madeUpAccount('mine'), true)
       await node.close()
     })
     assert.equal(saved(dir).masterSeed === first.seed, true)
@@ -292,15 +299,16 @@ test(
 
 const vaultStart = (a, vaultKey) => [
   { tracker: a.channel, mnemonic: a.mnemonic, found: true },
-  { vaultKey }
+  { vaultKey, replaceAccount: true }
 ]
 
 // [the write that the kill follows or precedes, the account that the next start must open]
+// identity.json gets the founder mark before vault.enc gets the seed, so the account changes with vault.enc.
 const VAULT_KILLS = [
+  [{ file: 'identity.json', when: 'before', nth: 1 }, 'first'],
+  [{ file: 'identity.json', when: 'after', nth: 1 }, 'first'],
   [{ file: 'vault.enc', when: 'before', nth: 1 }, 'first'],
-  [{ file: 'vault.enc', when: 'after', nth: 1 }, 'mine'],
-  [{ file: 'identity.json', when: 'before', nth: 1 }, 'mine'],
-  [{ file: 'identity.json', when: 'after', nth: 1 }, 'mine']
+  [{ file: 'vault.enc', when: 'after', nth: 1 }, 'mine']
 ]
 for (const [kill, opens] of VAULT_KILLS) {
   test(

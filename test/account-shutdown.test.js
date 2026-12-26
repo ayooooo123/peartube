@@ -104,7 +104,8 @@ function accountCtx(storage) {
         throw new Error('unexpected sealPending')
       },
       onVaultLock: (fn) => lockFns.add(fn),
-      onVaultUnlock: (fn) => unlockFns.add(fn)
+      onVaultUnlock: (fn) => unlockFns.add(fn),
+      markAccountUsed: () => {}
     },
     // Same order as identity.lockVault(): listeners first, then the keys go.
     lock() {

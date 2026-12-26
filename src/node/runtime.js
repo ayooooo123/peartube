@@ -110,6 +110,7 @@ export function createNodeRuntime(ctx) {
       tracker: showPrimary ? ctx.channel.primaryKey : '',
       channel: isGuest ? '' : ctx.channel.primaryKey,
       writer: writerHex,
+      ...ctx.identity.accountStatus(),
       writable,
       // Why this device cannot publish now, '' when it can or when it only follows the channel.
       channelProblem: waitsForCopy ? 'waits-for-channel-copy' : '',

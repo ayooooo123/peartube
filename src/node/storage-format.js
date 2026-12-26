@@ -61,6 +61,10 @@ const IDENTITY_FIELDS = new Set([
   'founded',
   'formerFounded',
   'newChannel',
+  'autoAccount',
+  'openChannel',
+  'leftChannels',
+  'previousSeeds',
   'accessKeys'
 ])
 function validIdentity(val) {
@@ -82,6 +86,11 @@ function validIdentity(val) {
   if (newChannel !== undefined && !(typeof newChannel === 'string' && HEX64.test(newChannel))) {
     return false
   }
+  const { autoAccount = '', openChannel = '', leftChannels = [], previousSeeds = [] } = val
+  if (!hexOrEmpty(autoAccount) || !hexOrEmpty(openChannel)) return false
+  if (!Array.isArray(leftChannels) || !Array.isArray(previousSeeds)) return false
+  if (![...leftChannels, ...previousSeeds].every((v) => typeof v === 'string' && HEX64.test(v)))
+    return false
   if (accessKeys === undefined) return true
   if (accessKeys === null || typeof accessKeys !== 'object' || Array.isArray(accessKeys))
     return false
@@ -90,7 +99,12 @@ function validIdentity(val) {
   )
 }
 // The vault.enc payload fields this engine reads, likewise.
-export const VAULT_PAYLOAD_FIELDS = new Set(['masterSeed', 'mnemonic', 'accessKeys'])
+export const VAULT_PAYLOAD_FIELDS = new Set([
+  'masterSeed',
+  'mnemonic',
+  'previousSeeds',
+  'accessKeys'
+])
 
 // True when this engine reads the folder's own format; a folder it cannot read (a newer engine's, or an unreadable
 // marker) is logged and left as found by the caller.

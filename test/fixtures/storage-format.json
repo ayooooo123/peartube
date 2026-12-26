@@ -14,6 +14,7 @@
           "founded": "",
           "formerFounded": [],
           "newChannel": "minted",
+          "autoAccount": "minted",
           "accessKeys": {}
         },
         "format": 1

@@ -342,6 +342,7 @@ export function createDevicePairing(
     const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
     let encrypted
     try {
+      ctx.identity.markAccountUsed()
       encrypted = encryptPairPayload(sessionKey, {
         masterSeed: idVault.masterSeedHex(),
         channelKey: accountChannelKey,

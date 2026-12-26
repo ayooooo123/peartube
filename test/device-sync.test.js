@@ -73,6 +73,8 @@ test('single-Corestore Keet migration: zero-copy re-announce syncs pre-pairing f
       storage: dirB,
       tracker: channelA,
       masterSeed: SEED_A,
+      // The app sends this mark when a person links or restores another account.
+      replaceAccount: true,
       join: true,
       bootstrap: testnet.bootstrap
     })
@@ -332,6 +334,8 @@ test('vault-protected device stays unlocked across single-Corestore pairing reop
       storage: dirB,
       tracker: channelA,
       masterSeed: SEED_A,
+      // The app sends this mark when a person links or restores another account.
+      replaceAccount: true,
       vaultKey: carryVaultKey,
       bestEffortVaultKey: true,
       join: true,

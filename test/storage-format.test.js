@@ -123,7 +123,11 @@ for (const c of table.cases) {
       if (expect.channelKey === 'minted') {
         assert.match(channelKey, HEX64)
         assert.match(saved.masterSeed, HEX64)
-        const minted = { masterSeed: saved.masterSeed, newChannel: channelKey }
+        const minted = {
+          masterSeed: saved.masterSeed,
+          newChannel: channelKey,
+          autoAccount: channelKey
+        }
         assert.deepEqual(saved, { ...expect.identity, ...minted })
       } else {
         assert.equal(channelKey, expect.channelKey)

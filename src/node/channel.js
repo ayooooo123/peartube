@@ -63,7 +63,10 @@ export async function createChannel(ctx) {
   } else {
     if (ctx.identity.isVaultLocked()) {
       const meta = ctx.identity.vaultMetadata()
-      targetKey ||= ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
+      // The vault names the account this device holds now. `founded` can still name the account it held before a
+      // link, because a link writes identity.json and vault.enc one after the other. The vault wins here: opening
+      // the founded channel would show another account's channel and a write could later land in it.
+      targetKey ||= meta?.channelKey || ctx.identity.foundedKey() || meta?.founded || null
     } else if (!targetKey) {
       targetKey = ctx.identity.ensureVault().channelKey
     } else if (!joining) {
@@ -215,9 +218,9 @@ export async function createChannel(ctx) {
       }
       const activeVault = ctx.identity.idVault
       if (!existingOwner && activeVault) {
-        await channel.append(
-          b4a.from(JSON.stringify({ type: 'owner', owner: activeVault.ownerPublicKey }))
-        )
+        ctx.identity.markAccountUsed()
+        const record = { type: 'owner', owner: activeVault.ownerPublicKey }
+        await channel.append(b4a.from(JSON.stringify(record)))
         await channel.updated()
       }
     }
@@ -465,6 +468,7 @@ export async function createChannel(ctx) {
     // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
     const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
     if (skipped) return skipped
+    ctx.identity.markAccountUsed()
     if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
@@ -513,12 +517,12 @@ export async function createChannel(ctx) {
   })
 
   // True while this device may write but holds nothing of the channel yet: its first write needs the channel's first
-  // record, which any device or relay that has a copy can send.
+  // record, which any device or relay that has a copy can send. The vault names the channel this device holds; while
+  // the vault is locked its record is not open, so the sealed metadata answers for it.
+  const vaultChannelKey = () =>
+    ctx.identity.idVault?.channelKey || ctx.identity.vaultMetadata()?.channelKey || ''
   const waitsForCopy = () =>
-    !isGuest &&
-    !channel.writable &&
-    ctx.identity.idVault?.channelKey === primaryKey &&
-    isEmptyViewHead(channel)
+    !isGuest && !channel.writable && vaultChannelKey() === primaryKey && isEmptyViewHead(channel)
 
   async function close() {
     unsubUnlock?.()

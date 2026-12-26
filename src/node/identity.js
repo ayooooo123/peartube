@@ -5,7 +5,13 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { deriveIdentityFromSeed, formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
-import { createVaultManager } from '../vault.js'
+import { createVaultManager, resolveSetupSlot } from '../vault.js'
+import {
+  accountError,
+  channelOfSeed,
+  createSavedAccount,
+  createSettingsAccount
+} from './saved-account.js'
 import { parseOptionalSeed, seedHexFromMnemonic } from './seed-input.js'
 import {
   markStorageFormat,
@@ -22,6 +28,8 @@ export function createIdentity({
   vaultKey = null,
   bestEffortVaultKey = false,
   guest = false,
+  // The person asked for this account: only then does a start change the saved one.
+  replaceAccount = false,
   found = false,
   onUpdate = null
 }) {
@@ -62,14 +70,46 @@ export function createIdentity({
   // device. Saved, because a guest makes its seed in one start and founds the channel in the next. An engine that does
   // not know the field keeps it when it founds the channel.
   let newChannel = saved.newChannel === foundedKey ? '' : String(saved.newChannel || '')
+  // The channel of an account that this engine made by itself and nobody used yet: Create may replace only that one.
+  // A vault never holds it, and once cleared it never comes back.
+  let autoAccount = vault.isConfigured() ? '' : String(saved.autoAccount || '')
   const founderRecord = () => ({
     founded: foundedKey || '',
     formerFounded: [...formerFounded],
-    ...(newChannel ? { newChannel } : {})
+    ...(newChannel ? { newChannel } : {}),
+    ...(autoAccount ? { autoAccount } : {})
   })
   let dirty = false
   // The seed this folder held before the start options replaced it.
   let heldSeed = ''
+  const account = createSavedAccount(storage, vaultMeta ? vaultMeta.account : saved)
+  const sealedFields = () => ({
+    masterSeed: currentSeedHex || '',
+    ...account.seedFields(),
+    accessKeys: Object.fromEntries(accessKeys)
+  })
+  // The seed of the words in the settings; closures keep only its public channel.
+  const words = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
+  const wordsChannel = words && channelOfSeed(words)
+  const settingsAccount = createSettingsAccount({
+    storage,
+    account,
+    wordsChannel,
+    current: () => ({
+      vault,
+      dirty,
+      open: idVault?.channelKey || '',
+      own: idVault?.channelKey || vault.metadata()?.channelKey || ''
+    }),
+    markDirty: () => (dirty = true)
+  })
+  const vaultFields = () => ({
+    account: account.channelFields(),
+    channelKey: idVault?.channelKey || vault.metadata()?.channelKey || '',
+    ownerPublicKey: idVault?.ownerPublicKey || vault.metadata()?.ownerPublicKey || '',
+    founded: foundedKey || '',
+    sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
+  })
 
   if (vault.isConfigured()) {
     if (vaultKey) {
@@ -79,33 +119,20 @@ export function createIdentity({
         idVault = deriveIdentityFromSeed(currentSeedHex)
         heldSeed = currentSeedHex
         loadAccessMap(unlocked.accessKeys)
-        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-        if (unlocked.mnemonic) dirty = true
+        account.loadSeeds(unlocked.previousSeeds)
+        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`, and drop the plain copies of
+        // a vault setup that was cut off.
+        if (unlocked.mnemonic || saved.masterSeed || saved.previousSeeds) dirty = true
       } catch (err) {
         // A vault this engine cannot read is refused, never skipped like a wrong key.
         if (!bestEffortVaultKey || err.code === 'IDENTITY_UNREADABLE') throw err
       }
     }
-    if (masterSeedOpt || mnemonicOpt) {
-      const optSeed = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-      if (!vault.isLocked()) {
-        if (idVault) idVault.zeroize()
-        currentSeedHex = optSeed
-        idVault = deriveIdentityFromSeed(currentSeedHex)
-        dirty = true
-      } else if (found) {
-        // Without this, the start would answer with the channel of the new words, and the app would drop words that
-        // no file holds. A start without the mark opens locked: older settings send their words at every launch.
-        throw Object.assign(new Error('Vault is locked'), { code: 'vault_locked', status: 423 })
-      }
-    }
   } else {
     loadAccessMap(saved.accessKeys)
+    account.loadSeeds(saved.previousSeeds)
     heldSeed = parseOptionalSeed(saved, false)
-    currentSeedHex =
-      masterSeedOpt || mnemonicOpt
-        ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-        : heldSeed
+    currentSeedHex = heldSeed || words
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
     const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
     // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
@@ -113,22 +140,26 @@ export function createIdentity({
       (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
   }
-  // "Create channel" counts only for the words of this start, and only when they are new to this folder: sent again,
-  // or on a linked device, which holds the same words, it founds nothing.
-  if (found && (masterSeedOpt || mnemonicOpt) && idVault && currentSeedHex !== heldSeed) {
-    if (idVault.channelKey !== foundedKey) newChannel = idVault.channelKey
+  // Refused before anything is written: the person would hold words that open nothing.
+  const otherAccount = Boolean(words) && words !== currentSeedHex
+  const replaces = otherAccount && (found || replaceAccount)
+  if (replaces && vault.isLocked()) {
+    throw accountError('vault_locked', 'Vault is locked; nothing was changed')
+  }
+  const unused = Boolean(autoAccount) && autoAccount === idVault?.channelKey
+  if (replaces && !replaceAccount && !unused) {
+    throw accountError('ACCOUNT_EXISTS', 'this device already has an account; nothing was changed')
   }
   // The words of this start are not on disk yet: the open must save them or fail.
-  let wordsUnsaved = Boolean(
-    (masterSeedOpt || mnemonicOpt) && idVault && currentSeedHex !== heldSeed
-  )
+  let wordsUnsaved = Boolean(words) && words !== heldSeed && (replaces || !otherAccount)
+  // "Create channel" counts only for the words of this start, and only when they are new to this folder: sent again,
+  // or on a linked device, which holds the same words, it founds nothing.
+  if (found && wordsUnsaved && wordsChannel !== foundedKey) newChannel = wordsChannel
   markStorageFormat(storage, format)
-  if (wordsUnsaved && folder.noAccount) {
-    // Before any store opens: after a kill, the next start would make another account in silence. Over an account that
-    // is here already, the words wait for `settleChannelFounder`: a vault keeps the seed and the founder record in two
-    // files, and a kill between them is safe only once the store holds the creator's mark.
-    saveIdentity()
-  } else if (wordsUnsaved && folder.storeOnly) {
+  // Before any store opens: after a kill, the next start would make another account in silence.
+  if (replaces) switchMasterSeed(words)
+  else if (wordsUnsaved && folder.noAccount) saveIdentity()
+  else if (wordsUnsaved && folder.storeOnly) {
     logger.warn(
       'storage folder holds a store without an identity; the words are saved once it opens'
     )
@@ -162,25 +193,18 @@ export function createIdentity({
   function writeIdentity() {
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
-      vault.saveUnlocked(
-        { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
-        {
-          channelKey: idVault?.channelKey || vault.metadata()?.channelKey || '',
-          ownerPublicKey: idVault?.ownerPublicKey || vault.metadata()?.ownerPublicKey || '',
-          founded: foundedKey || '',
-          sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
-        }
-      )
+      // The founder record first: after a kill between the two files, a new seed without its mark founds nothing.
       writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+      vault.saveUnlocked(sealedFields(), vaultFields())
       dirty = false
       return
     }
-    const payload = {
-      masterSeed: currentSeedHex || '',
+    writePlaintextIdentity({
+      masterSeed: '',
       ...founderRecord(),
-      accessKeys: Object.fromEntries(accessKeys)
-    }
-    writePlaintextIdentity(payload)
+      ...account.channelFields(),
+      ...sealedFields()
+    })
     dirty = false
   }
 
@@ -190,40 +214,23 @@ export function createIdentity({
       currentSeedHex = seedHexFromMnemonic(generateMnemonic(12))
       idVault = deriveIdentityFromSeed(currentSeedHex)
       newChannel = idVault.channelKey
+      autoAccount = idVault.channelKey
       dirty = true
     }
     return idVault
   }
 
-  function vaultStatus() {
-    return vault.status()
-  }
-
-  function resolveSetupSlot(opts) {
-    if (opts.slot) return opts.slot
-    if (opts.passphrase) {
-      return {
-        kind: 'passphrase',
-        label: opts.slotLabel || 'Passphrase',
-        passphrase: opts.passphrase,
-        saltHex: opts.saltHex,
-        iterations: opts.iterations
-      }
-    }
-    if (opts.credentialId) {
-      return {
-        kind: 'passkey',
-        label: opts.slotLabel || 'Passkey',
-        credentialId: opts.credentialId,
-        rpId: opts.rpId || '',
-        saltHex: opts.saltHex,
-        prfOutputHex: opts.prfOutputHex
-      }
-    }
-    return {
-      kind: opts.slotKind || 'keychain',
-      label: opts.slotLabel || 'Device Keychain',
-      rawKeyHex: opts.rawKeyHex || ''
+  // Called before the first use of the account: a record, a pairing answer with the seed, a reveal of the words.
+  // Throws when the change cannot be saved, and the caller must then not go on.
+  function markAccountUsed() {
+    if (!autoAccount) return
+    const before = autoAccount
+    autoAccount = ''
+    try {
+      saveIdentity()
+    } catch (err) {
+      autoAccount = before
+      throw err
     }
   }
 
@@ -231,14 +238,10 @@ export function createIdentity({
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
+    markAccountUsed()
     const res = vault.setup({
-      payload: { masterSeed: currentSeedHex || '', accessKeys: Object.fromEntries(accessKeys) },
-      metadata: {
-        channelKey: idVault?.channelKey || '',
-        ownerPublicKey: idVault?.ownerPublicKey || '',
-        founded: foundedKey || '',
-        sealPublicKey: idVault?.sealPublicKey || ''
-      },
+      payload: sealedFields(),
+      metadata: vaultFields(),
       vmkHex: opts.vmkHex || '',
       slot
     })
@@ -261,6 +264,7 @@ export function createIdentity({
     currentSeedHex = nextSeed
     idVault = deriveIdentityFromSeed(currentSeedHex)
     loadAccessMap(payload.accessKeys)
+    account.loadSeeds(payload.previousSeeds)
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
     if (payload.mnemonic) {
       try {
@@ -295,6 +299,7 @@ export function createIdentity({
     }
     currentSeedHex = ''
     accessKeys.clear()
+    account.loadSeeds([])
     const st = vault.lock()
     onUpdate?.()
     return st
@@ -324,13 +329,17 @@ export function createIdentity({
       return idVault
     }
     const nextVault = deriveIdentityFromSeed(cleanSeed)
-    const before = { currentSeedHex, idVault }
+    const before = { currentSeedHex, idVault, autoAccount }
+    const undoAccount = account.snapshot()
+    if (currentSeedHex) account.replace(currentSeedHex, cleanSeed)
     currentSeedHex = cleanSeed
     idVault = nextVault
+    autoAccount = ''
     try {
       saveIdentity()
     } catch (err) {
-      ;({ currentSeedHex, idVault } = before)
+      ;({ currentSeedHex, idVault, autoAccount } = before)
+      undoAccount()
       nextVault.zeroize()
       throw err
     }
@@ -339,8 +348,7 @@ export function createIdentity({
   }
 
   function switchMnemonic(phrase) {
-    const seedHex = parseOptionalSeed({ mnemonic: phrase }, true)
-    return switchMasterSeed(seedHex)
+    return switchMasterSeed(parseOptionalSeed({ mnemonic: phrase }, true))
   }
 
   async function addAccessKey({ channel: chHex, epoch, key: keyHex }) {
@@ -355,6 +363,7 @@ export function createIdentity({
     if (!HEX64.test(c) || !HEX64.test(k) || !Number.isSafeInteger(ep) || ep < 1) {
       throw new Error('Invalid subscriber access key')
     }
+    markAccountUsed()
     const id = `${c}:${ep}`
     const before = accessKeys.get(id)
     accessKeys.set(id, k)
@@ -393,6 +402,8 @@ export function createIdentity({
     const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
     const prevFormerFounded = new Set(formerFounded)
+    const prevAutoAccount = autoAccount
+    const undoAccount = account.snapshot()
     let settled = false
     const cleanup = () => {
       if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
@@ -415,6 +426,8 @@ export function createIdentity({
           }
           foundedKey = prevFounded
           formerFounded = prevFormerFounded
+          autoAccount = prevAutoAccount
+          undoAccount()
           const lockedNow = vault.isLocked()
           if (lockedNow) {
             // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
@@ -475,7 +488,9 @@ export function createIdentity({
       guest: isGuest(),
       mnemonicSet: Boolean(currentSeedHex || vault.isConfigured()),
       vaultConfigured: vault.isConfigured(),
-      vaultLocked: vault.isLocked()
+      vaultLocked: vault.isLocked(),
+      previousAccounts: account.previous(),
+      ...settingsAccount.accountStatus()
     }
   }
 
@@ -484,7 +499,9 @@ export function createIdentity({
       return idVault
     },
     isGuest,
+    ...settingsAccount,
     ensureVault,
+    markAccountUsed,
     ensureVaultPersisted,
     seedIsNew: () => Boolean(newChannel) && idVault?.channelKey === newChannel,
     beginSeedSwitch,
@@ -512,7 +529,7 @@ export function createIdentity({
         ? vault.decryptPayload(envelope.nonce, envelope.ct)
         : null,
     vaultMetadata: () => vault.metadata(),
-    vaultStatus,
+    vaultStatus: () => vault.status(),
     setupVault,
     unlockVault,
     lockVault,

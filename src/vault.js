@@ -232,6 +232,35 @@ function writeAtomic0600(filePath, text) {
   renameSync(tmp, filePath)
 }
 
+// The first slot of a new vault, from the options of `vaultSetup`.
+export function resolveSetupSlot(opts) {
+  if (opts.slot) return opts.slot
+  if (opts.passphrase) {
+    return {
+      kind: 'passphrase',
+      label: opts.slotLabel || 'Passphrase',
+      passphrase: opts.passphrase,
+      saltHex: opts.saltHex,
+      iterations: opts.iterations
+    }
+  }
+  if (opts.credentialId) {
+    return {
+      kind: 'passkey',
+      label: opts.slotLabel || 'Passkey',
+      credentialId: opts.credentialId,
+      rpId: opts.rpId || '',
+      saltHex: opts.saltHex,
+      prfOutputHex: opts.prfOutputHex
+    }
+  }
+  return {
+    kind: opts.slotKind || 'keychain',
+    label: opts.slotLabel || 'Device Keychain',
+    rawKeyHex: opts.rawKeyHex || ''
+  }
+}
+
 export function createVaultManager(storage) {
   const vaultFile = join(storage, 'vault.enc')
   let envelope = null
@@ -284,7 +313,8 @@ export function createVaultManager(storage) {
       channelKey: String(envelope.channelKey || ''),
       ownerPublicKey: String(envelope.ownerPublicKey || ''),
       founded: String(envelope.founded || ''),
-      sealPublicKey: String(envelope.sealPublicKey || '')
+      sealPublicKey: String(envelope.sealPublicKey || ''),
+      account: envelope.account || {}
     }
   }
 
@@ -323,6 +353,7 @@ export function createVaultManager(storage) {
         ownerPublicKey: String(meta.ownerPublicKey || ''),
         founded: String(meta.founded || ''),
         sealPublicKey: String(meta.sealPublicKey || ''),
+        account: meta.account || {},
         nonce,
         ct,
         slots
@@ -380,7 +411,8 @@ export function createVaultManager(storage) {
             channelKey: metaPatch.channelKey ?? envelope.channelKey,
             ownerPublicKey: metaPatch.ownerPublicKey ?? envelope.ownerPublicKey,
             founded: metaPatch.founded ?? envelope.founded,
-            sealPublicKey: metaPatch.sealPublicKey ?? envelope.sealPublicKey
+            sealPublicKey: metaPatch.sealPublicKey ?? envelope.sealPublicKey,
+            account: metaPatch.account ?? envelope.account
           }
         : {}),
       nonce,

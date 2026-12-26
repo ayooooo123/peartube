@@ -107,12 +107,16 @@ test('a channel this store joined is not founded again when its words return wit
   await session(linked, { settings: { tracker: channelKey, mnemonic: PHRASE } }, assertWaits, {
     join: true
   })
-  await session(linked, { settings: { found: true }, masterSeed: other.masterSeed }, (node) => {
+  const asked = { replaceAccount: true }
+  const own = { settings: { found: true }, masterSeed: other.masterSeed }
+  const foundsOwn = (node) => {
     assert.equal(node.status().channel, other.channelKey)
     assert.equal(node.status().writer, other.channelKey, 'this device founded its own channel')
-  })
+  }
+  await session(linked, own, foundsOwn, asked)
   // The linked words come back with the mark: they must not found the channel this store only joined.
-  await session(linked, { settings: { tracker: channelKey, found: true }, masterSeed }, (node) => {
+  const back = { settings: { tracker: channelKey, found: true }, masterSeed }
+  const foundsNothing = (node) => {
     assert.equal(node.status().channel, channelKey)
     assert.notEqual(
       node.status().writer,
@@ -120,7 +124,8 @@ test('a channel this store joined is not founded again when its words return wit
       'never a second writer of a channel this store joined'
     )
     assert.equal(node.status().writable, false)
-  })
+  }
+  await session(linked, back, foundsNothing, asked)
 })
 
 test('a mark without words founds nothing', async (t) => {

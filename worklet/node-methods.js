@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { generateRecoveryPhrase } from '../src/mnemonic.js'
+import { assertRoomForNewAccount } from '../src/node/saved-account.js'
 import { purgeDirContentsSafe } from '../src/node/safe-dir-scan.js'
 import { removeEntries } from '../src/http.js'
 
@@ -166,7 +167,18 @@ export function createNodeMethods({
       (await current()).pairDeny(requestId, reason),
     pairJoin: async (params) => (await current()).pairJoin(params),
     pairAccept: async (params) => (await current()).pairAccept(params),
-    generateRecoveryPhrase: async ({ wordCount = 12 } = {}) => generateRecoveryPhrase(wordCount),
+    // `storageDir`: the folder that Create will start in. Words that it would refuse are not made, unless the person
+    // was asked and `replaceAccount` says so.
+    generateRecoveryPhrase: async ({
+      wordCount = 12,
+      storageDir = '',
+      replaceAccount = false
+    } = {}) => {
+      // A start under way may still move an old account in. None, or one that failed: the folder answers alone.
+      await current().catch(() => null)
+      if (storageDir && !replaceAccount) assertRoomForNewAccount(storageDir)
+      return generateRecoveryPhrase(wordCount)
+    },
     claimDevice: async ({ masterSeed = '', mnemonic = '', alias = '' } = {}) => {
       const n = await current()
       const res = masterSeed

@@ -95,6 +95,8 @@ async function openNode(
     join: joinOpt = false,
     // "Create channel": open the phrase's channel as its genesis writer (src/node/channel.js).
     found: foundOpt = false,
+    // The person asked to restore or link this account: the start may replace the saved one (src/node/identity.js).
+    replaceAccount = false,
     guest: guestOpt = false,
     sources: initialSources = [],
     allowedPeers = null,
@@ -200,15 +202,28 @@ async function openNode(
   // First: an identity this engine cannot read, or a folder a newer engine wrote, fails the open before any store
   // is created or opened in the folder.
   ctx.identity = createIdentity({
-    storage,
-    mnemonic: mnemonicOpt,
-    masterSeed: masterSeedOpt,
-    vaultKey,
+    ...parsedOpts,
     bestEffortVaultKey,
-    guest: Boolean(guestOpt),
-    found: Boolean(foundOpt),
+    replaceAccount: replaceAccount === true,
     onUpdate: () => ctx.update()
   })
+  const { settingsAccount } = ctx.identity.accountStatus()
+  // Words that are not the account's must not make the start a join either.
+  if (settingsAccount && !ctx.identity.usesWords()) {
+    parsedOpts.join = false
+    logger.event('warn', 'identity', 'settings words not used', { settingsAccount })
+  }
+  parsedOpts.tracker = ctx.identity.startChannel(trackerOpt) || null
+  if (trackerOpt && parsedOpts.tracker !== trackerOpt.trim().toLowerCase())
+    logger.event('warn', 'identity', 'settings channel left by another account', {
+      opened: parsedOpts.tracker
+    })
+  // This device made these words and has not founded their channel yet: it founds it now, also when an earlier start
+  // was killed. An iPhone sends the words of "Create channel" without the channel key, which looks like a join.
+  if (ctx.identity.seedIsNew()) {
+    if (joinOpt) ctx.opts.tracker ||= ctx.identity.idVault?.channelKey
+    Object.assign(ctx.opts, { join: false, found: true })
+  }
   ctx.storage = await createStorage(ctx)
   attachLogFile(storage)
   logger.event('info', 'node', 'storage open', { worklet: isWorklet, guest: Boolean(guestOpt) })

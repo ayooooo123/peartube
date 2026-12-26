@@ -67,7 +67,8 @@ test('a failed dial keeps the LAN topic of the dial beside it', async (t) => {
     identity: {
       idVault: { channelKey: 'c'.repeat(64) },
       isVaultLocked: () => false,
-      onVaultLock: () => () => {}
+      onVaultLock: () => () => {},
+      markAccountUsed: () => {}
     },
     net: {
       swarm,
@@ -119,7 +120,8 @@ test('a pairing dial leaves only the peer it named', async (t) => {
     identity: {
       idVault: { channelKey: 'c'.repeat(64) },
       isVaultLocked: () => false,
-      onVaultLock: () => () => {}
+      onVaultLock: () => () => {},
+      markAccountUsed: () => {}
     },
     net: {
       swarm,
@@ -181,7 +183,8 @@ test('pairing and cast each leave only their own join of a peer', async (t) => {
       identity: {
         idVault: { channelKey: 'c'.repeat(64) },
         isVaultLocked: () => false,
-        onVaultLock: () => () => {}
+        onVaultLock: () => () => {},
+        markAccountUsed: () => {}
       },
       net,
       channel: { primaryKey: 'c'.repeat(64), channel: { writable: false } },
@@ -315,6 +318,7 @@ function fakeDevice({ grants = null, inWriterOrder = undefined } = {}) {
     identity: {
       idVault: { channelKey: 'c'.repeat(64), masterSeedHex: () => 'd'.repeat(64) },
       isVaultLocked: () => vault.locked,
+      markAccountUsed: () => {},
       onVaultLock: (fn) => {
         vault.listeners.add(fn)
         return () => vault.listeners.delete(fn)

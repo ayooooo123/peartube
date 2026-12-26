@@ -23,8 +23,15 @@ const names = (api) =>
 
 // One app session: the worklet opens a node for the account, then the peer API on the same device folder.
 // Every session also closes in `t.after`, so a failed assertion does not leave a node open.
-async function openSession(t, storage, masterSeed) {
-  const node = await createNode({ storage, bootstrap: [], masterSeed, streamServer: false })
+// A switch to other words is a deliberate act: the app sends `replaceAccount` with them.
+async function openSession(t, storage, masterSeed, extra = {}) {
+  const node = await createNode({
+    storage,
+    bootstrap: [],
+    masterSeed,
+    streamServer: false,
+    ...extra
+  })
   let changes = 0
   const api = await openPeerApi({
     node,
@@ -53,7 +60,7 @@ test('Discover follows stay the device list across an A -> B -> A account switch
   const channelA = a1.node.status().channel
   await a1.close()
 
-  const b = await openSession(t, storage, ACCOUNT_B)
+  const b = await openSession(t, storage, ACCOUNT_B, { replaceAccount: true })
   assert.notEqual(b.node.status().channel, channelA, 'B must be a different account')
   assert.deepEqual(names(b.api), ['Creator X'], 'B opens with the device list')
   const before = b.changes()
@@ -62,7 +69,7 @@ test('Discover follows stay the device list across an A -> B -> A account switch
   assert.ok(b.changes() > before, 'a follow under B must emit a change for the UI')
   await b.close()
 
-  const a2 = await openSession(t, storage, ACCOUNT_A)
+  const a2 = await openSession(t, storage, ACCOUNT_A, { replaceAccount: true })
   assert.equal(a2.node.status().channel, channelA, 'back on account A')
   assert.deepEqual(names(a2.api), ['Creator X', 'Creator Y'], 'A sees the change made under B')
   await a2.close()

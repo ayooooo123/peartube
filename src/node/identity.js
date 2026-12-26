@@ -1,7 +1,6 @@
 import b4a from 'b4a'
-import sodium from 'sodium-native'
 import { join } from 'node:path'
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { deriveIdentityFromSeed, formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
 import { writeJsonState } from '../state-file.js'
@@ -10,6 +9,7 @@ import {
   accountError,
   channelOfSeed,
   createSavedAccount,
+  createSeedSwitch,
   createSettingsAccount,
   readSavedSeed
 } from './saved-account.js'
@@ -233,7 +233,15 @@ export function createIdentity({
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
-    markAccountUsed()
+    // Save the founding mark before vault.enc exists so a kill between them never strands a guest's seed
+    // without its mark; an existing plaintext file keeps its seed on disk until vault.enc is written.
+    if (existsSync(identityFile)) {
+      markAccountUsed()
+      if (dirty && !vault.isConfigured()) saveIdentity()
+    } else {
+      autoAccount = ''
+      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+    }
     const res = vault.setup({
       payload: sealedFields(),
       metadata: vaultFields(),
@@ -386,77 +394,38 @@ export function createIdentity({
     if (vault.isLocked()) {
       throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
     }
-    const hadFile = existsSync(identityFile)
-    const prevRawFile = hadFile ? readFileSync(identityFile) : null
-    const vaultFile = vault.vaultFile
-    const hadVaultFile = existsSync(vaultFile)
-    const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
-    const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
     const prevFounded = foundedKey
     const prevFormerFounded = new Set(formerFounded)
     const prevAutoAccount = autoAccount
     const undoAccount = account.snapshot()
-    let settled = false
-    const cleanup = () => {
-      if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
-      if (prevRawFile) sodium.sodium_memzero(prevRawFile)
-      if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
-    }
-    return {
-      commit() {
-        if (settled) return
-        settled = true
-        cleanup()
-      },
-      rollback() {
-        if (settled) return
-        settled = true
-        try {
-          if (idVault) {
-            idVault.zeroize()
-            idVault = null
-          }
-          foundedKey = prevFounded
-          formerFounded = prevFormerFounded
-          autoAccount = prevAutoAccount
-          undoAccount()
-          const lockedNow = vault.isLocked()
-          if (lockedNow) {
-            // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
-            if (hadVaultFile && prevVaultRaw) {
-              writeFileSync(vaultFile + '.tmp', prevVaultRaw, { mode: 0o600 })
-              renameSync(vaultFile + '.tmp', vaultFile)
-            } else if (!hadVaultFile) {
-              try {
-                unlinkSync(vaultFile)
-                // ast-grep-ignore: js-no-empty-catch -- vault.enc may not exist if rolled back before setup
-              } catch {}
-            }
-            vault = createVaultManager(storage)
-            currentSeedHex = ''
-            idVault = null
-            accessKeys.clear()
-          } else {
-            currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
-            idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-            if (vault.isConfigured()) saveIdentity()
-          }
-          if (hadFile && prevRawFile) {
-            writeFileSync(identityFile + '.tmp', prevRawFile, { mode: 0o600 })
-            renameSync(identityFile + '.tmp', identityFile)
-          } else if (!hadFile) {
-            try {
-              unlinkSync(identityFile)
-              // ast-grep-ignore: js-no-empty-catch -- identity.json may not exist if rolled back before write
-            } catch {}
-          }
-          dirty = false
-          onUpdate?.()
-        } finally {
-          cleanup()
+    return createSeedSwitch({
+      identityFile,
+      vaultFile: vault.vaultFile,
+      currentSeedHex,
+      restoreState({ prevSeedHex, restoreVaultFile, restoreIdentityFile }) {
+        if (idVault) {
+          idVault.zeroize()
+          idVault = null
         }
+        foundedKey = prevFounded
+        formerFounded = prevFormerFounded
+        autoAccount = prevAutoAccount
+        undoAccount()
+        if (vault.isLocked()) {
+          restoreVaultFile()
+          vault = createVaultManager(storage)
+          currentSeedHex = ''
+          accessKeys.clear()
+        } else {
+          currentSeedHex = prevSeedHex
+          idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+          if (vault.isConfigured()) saveIdentity()
+        }
+        restoreIdentityFile()
+        dirty = false
+        onUpdate?.()
       }
-    }
+    })
   }
 
   function ensureVaultPersisted() {
@@ -497,6 +466,10 @@ export function createIdentity({
     ensureVaultPersisted,
     newChannelKey: () => newChannel,
     seedIsNew: () => Boolean(newChannel) && idVault?.channelKey === newChannel,
+    dropNewChannel: () => {
+      newChannel = ''
+      dirty = true
+    },
     beginSeedSwitch,
     foundedKey: () => foundedKey,
     formerFoundedKeys: () => [...formerFounded],

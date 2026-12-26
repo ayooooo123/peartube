@@ -3,8 +3,8 @@
 // takes no more writes. Only the store can say which device created the channel; the words and the settings cannot.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -12,11 +12,14 @@ import { brotliDecompressSync } from 'node:zlib'
 import Autobee from 'autobee'
 import b4a from 'b4a'
 import Corestore from 'corestore'
+import hypercoreCrypto from 'hypercore-crypto'
+import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { deriveIdentity } from '../src/mnemonic.js'
 
 const PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
+const OTHER = 'letter advice cage absurd amount doctor acoustic avoid letter advice cage above'
 const { channelKey, accountKey, genesisKeyPair, accountKeyPair, ownerPublicKey } =
   deriveIdentity(PHRASE)
 // The stores of a creator and of a linked device, as the real v0.5.0 engine wrote them, and the linked device's log.
@@ -66,8 +69,119 @@ async function offline(opts, use) {
 }
 const writerOf = (opts) => offline(opts, (node) => node.status().writer)
 
-// What a faulty start left behind: the log opened with the creator's key pair, which also replaced the store's record
-// of this device's own log.
+async function withStore(storage, use) {
+  const columns = { columnFamilies: ['peartube/local-db'] }
+  const store = new Corestore(new CoreStorage(join(storage, 'corestore'), columns))
+  try {
+    return await use(store)
+  } finally {
+    await store.close()
+  }
+}
+// The blocks of the creator's log in this folder; reading them must not create the log.
+const creatorBlocks = (storage) =>
+  withStore(storage, async (store) => {
+    const key = b4a.from(channelKey, 'hex')
+    if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return 0
+    const core = store.get({ key })
+    await core.ready()
+    return core.length
+  })
+const save = async (node, id) => {
+  const op = await node.put({ id, title: `Film ${id}` }, Readable.from([Buffer.alloc(64, 7)]))
+  await node.append(op, { unadmittedWaitMs: 500 })
+}
+
+// Runs a start in a process of its own and kills it (SIGKILL) at one step of the open of the channel PHRASE names:
+// `core`: before the creator's log exists; `record`: that log exists, Autobee has not saved its local writer there;
+// `mark`: Autobee saved it, the engine has not marked the log as created here; `referrer`: a join named its own log,
+// and that log does not refer to the channel yet.
+const KILLED_START = `
+import fs from 'node:fs'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
+import { basename } from 'node:path'
+const Hypercore = createRequire(${JSON.stringify(import.meta.url)})('hypercore')
+const { step, channelKey, opts, setupVaultOpts } = JSON.parse(process.argv[1])
+const die = () => {
+  process.kill(process.pid, 'SIGKILL')
+  for (;;);
+}
+if (step === 'before-store' || step === 'before-vault' || step === 'after-vault') {
+  const origRename = fs.renameSync
+  fs.renameSync = (from, to) => {
+    const name = basename(String(to))
+    if (step === 'before-vault' && name === 'vault.enc') die()
+    origRename(from, to)
+    if (step === 'before-store' && name === 'identity.json') die()
+    if (step === 'after-vault' && name === 'vault.enc') die()
+  }
+  syncBuiltinESMExports()
+}
+const { createNode } = await import(${JSON.stringify(new URL('../src/index.js', import.meta.url).href)})
+const creatorLog = (key) => key?.toString('hex') === channelKey
+const { createCore } = Hypercore
+Hypercore.createCore = (storage, o) => {
+  if (step === 'core' && creatorLog(o.key)) die()
+  return createCore.call(Hypercore, storage, o)
+}
+const { setUserData } = Hypercore.prototype
+Hypercore.prototype.setUserData = function (name, ...rest) {
+  if (step === 'record' && name === 'autobee/local' && creatorLog(this.key)) die()
+  if (step === 'mark' && name === 'peartube/created' && creatorLog(this.key)) die()
+  if (step === 'referrer' && name === 'referrer' && !creatorLog(this.key)) die()
+  return setUserData.call(this, name, ...rest)
+}
+const node = await createNode({ bootstrap: [], ...opts })
+if (setupVaultOpts) node.setupVault(setupVaultOpts)
+await node.close()
+`
+function killStart(step, opts, setupVaultOpts = null) {
+  const { signal, stderr } = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      KILLED_START,
+      JSON.stringify({ step, channelKey, opts, setupVaultOpts })
+    ],
+    { encoding: 'utf8', timeout: 60_000 }
+  )
+  assert.equal(signal, 'SIGKILL', `the start dies at step ${step}: ${stderr}`)
+}
+
+async function assertCreator(storage, opts, id, note) {
+  const before = await creatorBlocks(storage)
+  await offline({ storage, ...opts }, async (node) => {
+    assert.equal(node.status().channel, channelKey, `${note}: opens the channel`)
+    assert.equal(node.status().writer, channelKey, `${note}: writes in the creator's log`)
+    assert.equal(node.status().writable, true, `${note}: may write`)
+    await save(node, id)
+    assert.equal((await node.search(id)).length, 1, `${note}: the item is in the library`)
+    assert.ok(await node.channel.view.get(b4a.from('meta/owner')), `${note}: has its owner`)
+  })
+  assert.ok((await creatorBlocks(storage)) > before, `${note}: the creator's log took the item`)
+}
+
+// `admits`: the folder holds the creator's blocks, so the claim of this device admits its own log without a network.
+async function assertLinked(storage, opts, note, admits = false) {
+  const before = await creatorBlocks(storage)
+  await offline({ storage, ...opts }, async (node) => {
+    assert.equal(node.status().channel, channelKey, `${note}: opens the channel`)
+    assert.notEqual(node.status().writer, channelKey, `${note}: has a log of its own`)
+    if (admits) {
+      await until(`${note}: the channel admits its log`, () => node.channel.writable)
+      await save(node, 'imdb:tt0920099')
+      assert.equal((await node.search('imdb:tt0920099')).length, 1, `${note}: publishes`)
+      return
+    }
+    assert.equal(node.channel.writable, false, `${note}: waits until the channel admits it`)
+    await assert.rejects(save(node, 'imdb:tt0920099'), `${note}: cannot publish yet`)
+  })
+  assert.equal(await creatorBlocks(storage), before, `${note}: the creator's log took nothing`)
+}
+
+// The log opened with the creator's key pair. That also replaces the store's record of this device's own log, so the
+// store then names the creator's log as its writer, without the mark of a creator.
 async function openAsCreator(dir, namespace, key, keyPair, use = async () => {}) {
   const store = new Corestore(dir)
   const bee = new Autobee(store.namespace(namespace), null, { keyPair, apply: async () => {} })
@@ -185,6 +299,296 @@ test('a linked device that a faulty start already opened as the creator goes bac
     }
   }
 })
+
+const CREATE = { tracker: channelKey, mnemonic: PHRASE, found: true }
+const RETRIES = {
+  'nothing sent': {},
+  'the words without the mark': { mnemonic: PHRASE },
+  'Create again': CREATE,
+  'the words as a join': { tracker: channelKey, mnemonic: PHRASE, join: true }
+}
+
+for (const step of ['core', 'record', 'mark']) {
+  test(`a first Create killed at step ${step} still founds its channel`, async () => {
+    for (const [name, opts] of Object.entries(RETRIES)) {
+      const storage = emptyStore()
+      killStart(step, { storage, ...CREATE })
+      assert.equal(await creatorBlocks(storage), 0)
+      await assertCreator(storage, opts, 'imdb:tt0920001', name)
+      await assertCreator(storage, {}, 'imdb:tt0920002', `${name}, next start`)
+    }
+  })
+
+  // A first launch has an unused auto-account, so Create replaces it, saves its words before the store opens,
+  // and records peartube/founding before creating the creator core.
+  test(`a Create over a first launch killed at step ${step} still founds its channel`, async () => {
+    for (const [name, opts] of Object.entries(RETRIES)) {
+      const storage = emptyStore()
+      await writerOf({ storage })
+      killStart(step, { storage, ...CREATE })
+      await assertCreator(storage, opts, 'imdb:tt0920003', name)
+      await assertCreator(storage, {}, 'imdb:tt0920004', `${name}, next start`)
+    }
+  })
+}
+
+// Without peartube/founding in the store, an empty creator core cannot be told from a linked device's faulty open,
+// so a saved newChannel mark alone never promotes it to creator.
+test('a Create killed by an engine without the founding record stays on its own log', async () => {
+  const storage = emptyStore()
+  writeFileSync(
+    join(storage, 'identity.json'),
+    JSON.stringify({ masterSeed: deriveIdentity(PHRASE).masterSeedHex(), newChannel: channelKey })
+  )
+  const dir = join(storage, 'corestore')
+  await openAsCreator(dir, `channel:${channelKey}`, channelKey, genesisKeyPair)
+  await assertLinked(storage, {}, 'nothing sent without peartube/founding')
+})
+
+// A guest makes its words and seals them; the next start is locked. Deferred open writes nothing while locked,
+// so unlocking in the SAME process (or on a later restart) founds the creator log. An older engine that opened
+// the channel by key without peartube/founding stays read-only on its own log.
+test('a channel made here and first opened by a locked start is founded on same-process unlock and on restart', async () => {
+  const guest = async () => {
+    const storage = emptyStore()
+    const made = await offline({ storage, guest: true }, (node) => {
+      const key = node.ensureVault().channelKey
+      const { vmkHex } = node.setupVault({ passphrase: 'made up pass', iterations: 1000 })
+      return { key, vaultKey: vmkHex }
+    })
+    return { storage, ...made }
+  }
+  const foundsOnRestart = async ({ storage, key, vaultKey }, note) => {
+    await offline({ storage, vaultKey }, async (node) => {
+      assert.equal(node.status().writer, key, `${note}: writes in the creator's log`)
+      await save(node, 'imdb:tt0920008')
+      assert.equal((await node.search('imdb:tt0920008')).length, 1)
+    })
+    await offline({ storage }, (node) => {
+      assert.equal(node.status().writer, key, `${note}: a later locked start too`)
+      assert.equal(node.channel.writable, true, `${note}: and it may write`)
+    })
+  }
+
+  // Finding 3: locked restart, then unlockVault in the SAME process without restarting.
+  const sameProcess = await guest()
+  await offline({ storage: sameProcess.storage }, async (node) => {
+    assert.equal(node.status().channel, sameProcess.key)
+    assert.equal(node.status().writer, '', 'deferred locked start writes no core')
+    assert.equal(node.status().writable, false, 'a locked start cannot sign')
+    assert.equal(node.status().channelProblem, 'waits-for-vault-unlock')
+    node.unlockVault({ vmkHex: sameProcess.vaultKey })
+    await node.whenChannelReady()
+    assert.ok(node.channel, 'node.channel becomes live after same-process unlock')
+    assert.equal(node.status().writer, sameProcess.key, 'same-process unlock writes in creator log')
+    assert.equal(node.channel.writable, true, 'same-process unlock opens creator log writable')
+    await save(node, 'imdb:tt0920008')
+    assert.equal((await node.search('imdb:tt0920008')).length, 1)
+  })
+  await offline({ storage: sameProcess.storage }, (node) => {
+    assert.equal(node.status().writer, sameProcess.key, 'a later locked start stays on creator log')
+    assert.equal(node.channel.writable, true)
+  })
+
+  // Locked restart followed by an unlocked restart also recovers.
+  const lockedRestart = await guest()
+  await offline({ storage: lockedRestart.storage }, (node) => {
+    assert.equal(node.status().channel, lockedRestart.key)
+    assert.equal(node.status().writer, '')
+    assert.equal(node.status().writable, false, 'a locked start cannot sign')
+  })
+  await foundsOnRestart(lockedRestart, 'after a locked start and restart')
+
+  // An older engine that opened the channel by key without peartube/founding stays read-only on its own log.
+  const older = await guest()
+  await withStore(older.storage, async (store) => {
+    const key = b4a.from(older.key, 'hex')
+    const bee = new Autobee(store.namespace(`channel:${older.key}`), key, { apply: async () => {} })
+    await bee.ready()
+    assert.notEqual(b4a.toString(bee.local.key, 'hex'), older.key)
+    await bee.close()
+  })
+  await offline({ storage: older.storage, vaultKey: older.vaultKey }, async (node) => {
+    assert.notEqual(node.status().writer, older.key, 'no purge without peartube/founding')
+    assert.equal(node.channel.writable, false, 'older locked open stays read-only')
+  })
+})
+
+// Finding 1: join evidence always beats a saved newChannel mark, whether left by #1086 or by a kill after saving
+// words and mark before Corestore is read (#1106 variant).
+test('join evidence always beats a saved newChannel mark (stale #1086 mark and pre-store-read kill)', async () => {
+  const other = deriveIdentity(OTHER).channelKey
+  const link = { tracker: channelKey, mnemonic: PHRASE, join: true }
+  const createOther = { tracker: other, mnemonic: OTHER, found: true, replaceAccount: true }
+
+  // Variant 1 (#1086 stale saved mark): device 2 joins A offline, creates B, has stale newChannel:A on disk, restarts.
+  const stale = emptyStore()
+  await assertLinked(stale, link, 'device 2 joins A offline')
+  assert.equal(await writerOf({ storage: stale, ...createOther }), other, 'device 2 creates B')
+  writeFileSync(
+    join(stale, 'identity.json'),
+    JSON.stringify({ masterSeed: deriveIdentity(PHRASE).masterSeedHex(), newChannel: channelKey })
+  )
+  await assertLinked(stale, {}, 'stale saved newChannel:A must not promote device 2 to creator')
+
+  // Variant 2 (#1106 pre-store-read kill): killed after saving A's words and newChannel:A, before Corestore is read.
+  const preRead = emptyStore()
+  await assertLinked(preRead, link, 'device 2 joins A offline (kill variant)')
+  assert.equal(await writerOf({ storage: preRead, ...createOther }), other, 'device 2 creates B')
+  killStart('before-store', { storage: preRead, ...CREATE, replaceAccount: true })
+  const onDisk = JSON.parse(readFileSync(join(preRead, 'identity.json'), 'utf8'))
+  assert.equal(
+    onDisk.newChannel,
+    channelKey,
+    'the killed start saved newChannel:A before store read'
+  )
+  await assertLinked(preRead, {}, 'pre-store-read kill must not promote device 2 to creator')
+})
+
+// Finding 2: a signable empty creator core with autobee/local naming a device writer (no referrer yet) is join evidence.
+test('a join killed after autobee/local and before referrer on a signable empty core stays linked', async () => {
+  const storage = emptyStore()
+  await withStore(storage, async (store) => {
+    const { publicKey } = genesisKeyPair
+    const manifest = { version: store.manifestVersion, signers: [{ publicKey }] }
+    const core = store.get({ keyPair: genesisKeyPair, manifest })
+    await core.ready()
+    assert.equal(b4a.toString(core.key, 'hex'), channelKey)
+    assert.equal(core.writable, true)
+    assert.equal(await core.getUserData('autobee/local'), null)
+  })
+  killStart('referrer', { storage, tracker: channelKey, mnemonic: PHRASE, join: true })
+  const other = deriveIdentity(OTHER).channelKey
+  assert.equal(
+    await writerOf({ storage, tracker: other, mnemonic: OTHER, found: true, replaceAccount: true }),
+    other,
+    'creates B'
+  )
+  await assertLinked(
+    storage,
+    { ...CREATE, replaceAccount: true },
+    'Finding 2: return to A with found:true stays linked'
+  )
+})
+
+// Finding 4: setupVault saves the founding mark before vault.enc exists, and never loses an existing plaintext seed.
+test('setupVault saves the founding mark before vault.enc and preserves an existing plaintext seed on kill', async () => {
+  // Guest killed right after vault.enc is written: identity.json already holds newChannel (and no plaintext seed).
+  const guestDir = emptyStore()
+  const vmkHex = 'cd'.repeat(32)
+  killStart(
+    'after-vault',
+    { storage: guestDir, guest: true },
+    { passphrase: 'made up pass', iterations: 1000, vmkHex }
+  )
+  assert.ok(existsSync(join(guestDir, 'vault.enc')), 'vault.enc was written')
+  assert.ok(
+    existsSync(join(guestDir, 'identity.json')),
+    'identity.json was written before vault.enc'
+  )
+  const idDisk = JSON.parse(readFileSync(join(guestDir, 'identity.json'), 'utf8'))
+  assert.equal(idDisk.masterSeed || '', '', 'guest setupVault does not leak plaintext seed to disk')
+  assert.ok(idDisk.newChannel, 'guest setupVault persisted newChannel before vault.enc')
+
+  await offline({ storage: guestDir }, async (node) => {
+    assert.equal(node.status().channel, idDisk.newChannel)
+    assert.equal(node.status().writer, '')
+    node.unlockVault({ vmkHex })
+    await node.whenChannelReady()
+    assert.equal(
+      node.status().writer,
+      idDisk.newChannel,
+      'recovers as creator after same-process unlock'
+    )
+    assert.equal(node.channel.writable, true)
+    await save(node, 'imdb:tt0920010')
+    assert.equal((await node.search('imdb:tt0920010')).length, 1)
+  })
+
+  // Existing plaintext account killed right before vault.enc is written: plaintext seed stays intact.
+  const plainDir = emptyStore()
+  await assertCreator(plainDir, CREATE, 'imdb:tt0920011', 'existing plaintext creator')
+  const seedBefore = JSON.parse(readFileSync(join(plainDir, 'identity.json'), 'utf8')).masterSeed
+  assert.ok(seedBefore, 'plaintext seed exists before vault setup')
+  killStart(
+    'before-vault',
+    { storage: plainDir },
+    { passphrase: 'made up pass', iterations: 1000, vmkHex }
+  )
+  assert.equal(existsSync(join(plainDir, 'vault.enc')), false, 'vault.enc was not written')
+  assert.equal(
+    JSON.parse(readFileSync(join(plainDir, 'identity.json'), 'utf8')).masterSeed,
+    seedBefore,
+    'existing plaintext seed is preserved when killed before vault.enc'
+  )
+  await assertCreator(plainDir, {}, 'imdb:tt0920012', 'plain creator still opens after kill')
+})
+
+// Autobee takes a genesis core that can sign as the local writer when the core names none.
+test("a linked device whose store can sign the creator's log, and names no writer, uses its own log", async () => {
+  const creator = emptyStore()
+  await assertCreator(creator, CREATE, 'imdb:tt0920006', 'the creator')
+  for (const copied of [false, true]) {
+    for (const [name, opts] of Object.entries(RETRIES)) {
+      if (!opts.mnemonic || opts.found) continue
+      const storage = emptyStore()
+      await withStore(storage, async (store) => {
+        const { publicKey } = genesisKeyPair
+        const manifest = { version: store.manifestVersion, signers: [{ publicKey }] }
+        const core = store.get({ keyPair: genesisKeyPair, manifest })
+        await core.ready()
+        assert.equal(b4a.toString(core.key, 'hex'), channelKey)
+        assert.equal(core.writable, true)
+        assert.equal(await core.getUserData('autobee/local'), null)
+        if (copied) await withStore(creator, (from) => copyLog(from, store, core))
+      })
+      assert.equal((await creatorBlocks(storage)) > 0, copied)
+      const note = `${name}, ${copied ? 'with' : 'without'} the creator's blocks`
+      await assertLinked(storage, opts, note, copied)
+      await assertLinked(storage, {}, `${note}, next start`, copied)
+    }
+  }
+})
+
+async function copyLog(from, to, core) {
+  const source = from.get({ key: core.key })
+  await source.ready()
+  const [a, b] = [from.replicate(true), to.replicate(false)]
+  a.on('error', () => {})
+  b.on('error', () => {})
+  a.pipe(b).pipe(a)
+  await until('the copy has every block', async () => {
+    await core.update()
+    return core.length === source.length
+  })
+  await core.download({ start: 0, end: source.length }).done()
+  a.destroy()
+  b.destroy()
+}
+
+for (const step of ['record', 'referrer', null]) {
+  const joined = step ? `a join killed at step ${step}` : 'a join'
+  test(`${joined}, then Create of another channel: the joined channel stays the creator's`, async () => {
+    const link = { tracker: channelKey, mnemonic: PHRASE, join: true }
+    for (const [name, opts] of Object.entries(RETRIES)) {
+      if (!opts.mnemonic) continue
+      const storage = emptyStore()
+      if (step) killStart(step, { storage, ...link })
+      else await assertLinked(storage, link, 'the join')
+      const other = deriveIdentity(OTHER).channelKey
+      const create = { storage, tracker: other, mnemonic: OTHER, found: true, replaceAccount: true }
+      assert.equal(await writerOf(create), other, 'this device founds its own channel')
+      await assertLinked(storage, { ...opts, replaceAccount: true }, name)
+      await offline(
+        { storage, tracker: other, mnemonic: OTHER, replaceAccount: true },
+        async (node) => {
+          assert.equal(node.status().writer, other, 'and keeps it')
+          await save(node, 'imdb:tt0920007')
+        }
+      )
+    }
+  })
+}
 
 test('words alone never make a device the creator', async () => {
   const storage = emptyStore()

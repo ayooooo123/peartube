@@ -15,6 +15,7 @@ import { nodeOptions, normalizeAppSettings } from '../src/app-settings.js'
 import { createNode } from '../src/index.js'
 import { deriveIdentity, generateRecoveryPhrase } from '../src/mnemonic.js'
 import { createIdentity } from '../src/node/identity.js'
+import { openPeerApi } from '../src/peer-api.js'
 
 const VAULT_KEY = 'ab'.repeat(32)
 const NO_SETTINGS = { tracker: '', mnemonic: '' }
@@ -567,6 +568,91 @@ test(
 
     const afterPublish = await blocksOf(device.dir, [theirs.channel])
     assert.ok(afterPublish[theirs.channel] > 0, 'the genesis log holds the published records')
+  }
+)
+
+test(
+  'a deferred locked start starts its mirror host and derives the same HiveRelay publisher key after same-process unlock',
+  { timeout: 60_000 },
+  async (t) => {
+    const { device, theirs, vaultKey } = await linkedOverVault(t, {
+      killed: true,
+      found: true
+    })
+    const lockedNode = await createNode({ storage: device.dir, bootstrap: testnet.bootstrap })
+    t.after(() => lockedNode.close().catch(() => {}))
+    assert.equal(lockedNode.channel, null, 'deferred locked start has no live channel yet')
+    assert.equal(lockedNode.status().channelProblem, 'waits-for-vault-unlock')
+
+    const api = await openPeerApi({
+      node: lockedNode,
+      storage: device.dir,
+      preferredPort: 0,
+      listen: true
+    })
+    t.after(() => api.close().catch(() => {}))
+
+    const getHiverelay = async (baseUrl) => {
+      for (let i = 0; i < 40; i++) {
+        const res = await fetch(`${baseUrl}/v1/plugins`)
+        const { plugins = [] } = await res.json()
+        const hr = plugins.find((p) => p.name === 'hiverelay-seed')
+        if (hr) return hr
+        await new Promise((r) => setTimeout(r, 50))
+      }
+      return null
+    }
+
+    const whileLocked = await getHiverelay(api.url)
+    assert.ok(whileLocked, 'mirror host starts while deferred and exposes hiverelay-seed')
+    assert.equal(
+      whileLocked.publisherPubkey,
+      '',
+      'does not fall back to store.primaryKey while deferred'
+    )
+
+    const unlockRes = await fetch(`${api.url}/v1/vault/unlock`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ vmkHex: vaultKey })
+    })
+    assert.equal(unlockRes.status, 200, 'HTTP vault unlock succeeds')
+    assert.ok(lockedNode.channel, 'node.channel getter reflects the live channel after unlock')
+    assert.equal(lockedNode.channel.writable, true, 'channel opens writable in the creator log')
+    assert.equal(lockedNode.status().writer, theirs.channel)
+
+    const afterUnlock = await getHiverelay(api.url)
+    assert.match(
+      afterUnlock.publisherPubkey,
+      /^[0-9a-f]{64}$/,
+      'publisher key derived after unlock'
+    )
+
+    await api.close()
+    await lockedNode.close()
+
+    // Normal unlocked start on the same folder must derive the exact same publisher key.
+    const unlockedNode = await createNode({
+      storage: device.dir,
+      vaultKey,
+      bootstrap: testnet.bootstrap
+    })
+    t.after(() => unlockedNode.close().catch(() => {}))
+    const unlockedApi = await openPeerApi({
+      node: unlockedNode,
+      storage: device.dir,
+      preferredPort: 0,
+      listen: true
+    })
+    t.after(() => unlockedApi.close().catch(() => {}))
+    const normal = await getHiverelay(unlockedApi.url)
+    assert.equal(
+      afterUnlock.publisherPubkey,
+      normal?.publisherPubkey,
+      'deferred-then-unlocked publisher key equals normal unlocked start key'
+    )
+    await unlockedApi.close()
+    await unlockedNode.close()
   }
 )
 

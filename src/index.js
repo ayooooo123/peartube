@@ -382,7 +382,9 @@ async function openNode(
     streamProgress: ctx.blobs.streamProgress,
     trackRead: ctx.blobs.trackRead,
     refreshBlockCount: (core) => ctx.blobs.syncBlockCounter(core),
-    channel: ctx.channel.channel,
+    get channel() {
+      return ctx.channel.channel
+    },
     swarm: ctx.net.swarm,
     peerConnections: () => ctx.net.peerConns,
     onConnection: (fn) => {

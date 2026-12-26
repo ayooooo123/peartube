@@ -354,15 +354,24 @@ export function createHiverelaySeeder({
   const enabled = () => !node.privateRouting && (targets.length > 0 || dhtDiscover)
 
   // Dedicated domain-separated Ed25519 publisher keypair so Blindspark allowlists never touch raw channel keys.
-  const seedMaterial = createHash('sha256')
-    .update('peartube/hiverelay-publisher/v1')
-    .update(node.channel.local.keyPair?.secretKey || node.store.primaryKey)
-    .digest()
-  const publisherPubkey = b4a.alloc(32)
-  const publisherSecret = b4a.alloc(64)
-  sodium.crypto_sign_seed_keypair(publisherPubkey, publisherSecret, seedMaterial)
-  const publisherKeyPair = { publicKey: publisherPubkey, secretKey: publisherSecret }
-  const publisherPubkeyHex = b4a.toString(publisherPubkey, 'hex')
+  // Derived on first use once `node.channel` is live: a deferred locked start has `node.channel === null` until unlock.
+  let publisherKeyPair = null
+  let publisherPubkeyHex = ''
+  function resolvePublisherKey() {
+    if (publisherKeyPair) return publisherKeyPair
+    const local = node.channel?.local
+    if (!local) return null
+    const seedMaterial = createHash('sha256')
+      .update('peartube/hiverelay-publisher/v1')
+      .update(local.keyPair?.secretKey || node.store.primaryKey)
+      .digest()
+    const publicKey = b4a.alloc(32)
+    const secretKey = b4a.alloc(64)
+    sodium.crypto_sign_seed_keypair(publicKey, secretKey, seedMaterial)
+    publisherKeyPair = { publicKey, secretKey }
+    publisherPubkeyHex = b4a.toString(publicKey, 'hex')
+    return publisherKeyPair
+  }
 
   let closed = false
   let activeRun = null
@@ -746,29 +755,32 @@ export function createHiverelaySeeder({
         entry.session.destroy().catch(() => {})
         entry.session = null
       }
+      const pubKey = resolvePublisherKey()
       const offers = []
-      for (const core of page) {
-        const drive = await ensureCoreBeacon(core)
-        if (!drive.session)
-          drive.session = node.swarm.join(drive.discKey, { server: true, client: true })
-        const req = {
-          appKey: drive.key,
-          discoveryKeys: [b4a.from(core.key, 'hex')],
-          replicationFactor: targetReplicas,
-          geoPreference: '[]',
-          maxStorageBytes: computeBoundBytes(
-            (core.byteLength || 0) + drive.byteLength + beaconBlobs.byteLength
-          ),
-          bountyRate: 0,
-          ttlSeconds: Math.max(1, Number(ttlDays) || 30) * 86_400,
-          publisherPubkey: publisherKeyPair.publicKey,
-          publisherSignature: b4a.alloc(64),
-          revocable: 1,
-          unseedFreezeMs: 0,
-          durability: 0
+      if (pubKey) {
+        for (const core of page) {
+          const drive = await ensureCoreBeacon(core)
+          if (!drive.session)
+            drive.session = node.swarm.join(drive.discKey, { server: true, client: true })
+          const req = {
+            appKey: drive.key,
+            discoveryKeys: [b4a.from(core.key, 'hex')],
+            replicationFactor: targetReplicas,
+            geoPreference: '[]',
+            maxStorageBytes: computeBoundBytes(
+              (core.byteLength || 0) + drive.byteLength + beaconBlobs.byteLength
+            ),
+            bountyRate: 0,
+            ttlSeconds: Math.max(1, Number(ttlDays) || 30) * 86_400,
+            publisherPubkey: pubKey.publicKey,
+            publisherSignature: b4a.alloc(64),
+            revocable: 1,
+            unseedFreezeMs: 0,
+            durability: 0
+          }
+          req.publisherSignature = signSeedRequest(req, pubKey)
+          offers.push({ coreKey: core.key, req })
         }
-        req.publisherSignature = signSeedRequest(req, publisherKeyPair)
-        offers.push({ coreKey: core.key, req })
       }
       currentSeedRequests = offers
 
@@ -825,6 +837,7 @@ export function createHiverelaySeeder({
   }
 
   function info() {
+    resolvePublisherKey()
     return {
       enabled: enabled(),
       discover: dhtDiscover,

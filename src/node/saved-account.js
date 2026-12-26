@@ -1,6 +1,9 @@
 // The account saved on this device outranks what an app's settings still say. Settings are written after the engine, so
 // a crash can leave the words or the channel key of the account before. This keeps what tells them apart: the seeds of
 // earlier accounts, so that a change can be undone, and the channels that those accounts had open.
+import b4a from 'b4a'
+import sodium from 'sodium-native'
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { deriveIdentityFromSeed } from '../mnemonic.js'
 import { readJsonState, writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
@@ -185,6 +188,57 @@ export function createSettingsAccount({ storage, account, wordsChannel, current,
     accountStatus() {
       const now = current()
       return { settingsAccount: wordsState(now), accountChannel: now.own }
+    }
+  }
+}
+
+function snapshotRawFile(file) {
+  const existed = existsSync(file)
+  return { file, existed, raw: existed ? readFileSync(file) : null }
+}
+
+function restoreRawFile({ file, existed, raw }) {
+  if (existed && raw) {
+    writeFileSync(file + '.tmp', raw, { mode: 0o600 })
+    renameSync(file + '.tmp', file)
+  } else if (!existed) {
+    try {
+      unlinkSync(file)
+      // ast-grep-ignore: js-no-empty-catch -- file may not exist if rolled back before write
+    } catch {}
+  }
+}
+
+// Captures identity.json, vault.enc, and in-memory seed state before an account switch so a failed switch
+// can restore both files and wipe every copied secret buffer on commit or rollback.
+export function createSeedSwitch({ identityFile, vaultFile, currentSeedHex, restoreState }) {
+  const idSnap = snapshotRawFile(identityFile)
+  const vaultSnap = snapshotRawFile(vaultFile)
+  const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
+  let settled = false
+  const cleanup = () => {
+    if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
+    if (idSnap.raw) sodium.sodium_memzero(idSnap.raw)
+    if (vaultSnap.raw) sodium.sodium_memzero(vaultSnap.raw)
+  }
+  return {
+    commit() {
+      if (settled) return
+      settled = true
+      cleanup()
+    },
+    rollback() {
+      if (settled) return
+      settled = true
+      try {
+        restoreState({
+          prevSeedHex: prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : '',
+          restoreVaultFile: () => restoreRawFile(vaultSnap),
+          restoreIdentityFile: () => restoreRawFile(idSnap)
+        })
+      } finally {
+        cleanup()
+      }
     }
   }
 }

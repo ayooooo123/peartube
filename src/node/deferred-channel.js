@@ -1,12 +1,6 @@
-import b4a from 'b4a'
-import hypercoreCrypto from 'hypercore-crypto'
 import { isEmptyViewHead } from './dry-run.js'
+import { holdsBlocks } from './founder.js'
 import { logger } from '#logger'
-
-// Probing a missing core must not create it: a core created by key never learns its signer.
-async function hasChannelCore(store, keyHex) {
-  return Boolean(await store.storage.hasCore(hypercoreCrypto.discoveryKey(b4a.from(keyHex, 'hex'))))
-}
 
 // True while this device may write but holds nothing of the channel yet: its first write needs the channel's first
 // record, which any device or relay that has a copy can send. The vault names the channel this device holds; while
@@ -31,7 +25,7 @@ export async function resolveLockedChannel(ctx, targetKey, openReal) {
     resolvedKey &&
     meta?.channelKey === resolvedKey &&
     ctx.identity.newChannelKey() === resolvedKey &&
-    !(await hasChannelCore(ctx.storage.store, resolvedKey))
+    !(await holdsBlocks(ctx.storage.store, resolvedKey))
   ) {
     return { deferred: createDeferredChannel(ctx, resolvedKey, openReal) }
   }

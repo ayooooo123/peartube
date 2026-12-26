@@ -167,3 +167,25 @@ test('a disposition must name a changed path with the required syntax', (t) => {
       'No proof or disposition for ios/Tests/AppTests.swift'
     )
 })
+
+test('a tests-only change to a runnable test does not exit 0', (t) => {
+  const passing = `import test from 'node:test'\nimport assert from 'node:assert'\n\ntest('value', () => assert.equal(1, 1))\n`
+  const { root, base } = setup(t, { 'test/mod.test.js': passing })
+  const headFiles = { 'test/mod.test.js': `${passing}// touched\n` }
+  write(root, headFiles)
+  const head = commit(root, 'head', Object.keys(headFiles))
+  expect(run(root, [], event(root, '', base, head)), 1, 'MISMATCH test/mod.test.js')
+  expect(
+    run(
+      root,
+      [],
+      event(
+        root,
+        'Passes-on-main: test/mod.test.js -- guards behaviour that already held',
+        base,
+        head
+      )
+    ),
+    0
+  )
+})

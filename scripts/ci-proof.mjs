@@ -336,12 +336,18 @@ async function proof(base, head, pr) {
     )
     return 1
   }
-  if (!codeChanged) {
-    console.log('No changes under src/, bin/, android/, ios/ or desktop/. Skipping proof.')
+  const all = [...files, ...kotlin]
+  // A changed test is gated even when no code changed: a test-only change must be a proof or a disposition, never
+  // a silent pass. Only a change with nothing under code or tests skips.
+  if (!codeChanged && !all.length && !unproven.length) {
+    console.log(
+      'No changes under src/, bin/, android/, ios/ or desktop/ and no changed test. Skipping proof.'
+    )
     return 0
   }
-  const all = [...files, ...kotlin]
   if (!all.length) {
+    // Only unrunnable tests changed: naming each one is its own disposition.
+    if (unproven.length) return 0
     const reason = lines.find(
       (line) => line.startsWith('No-proof:') && /[\p{L}\p{N}]/u.test(line.slice('No-proof:'.length))
     )

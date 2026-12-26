@@ -18,7 +18,9 @@ import {
   hasWholeBlob,
   readLegacyIdentity,
   readMarker,
+  readReclaimHistory,
   saveMarker,
+  saveMarkerOrHistory,
   streamCoreRange
 } from './migrate-helpers.js'
 import { readsStorageFormat } from './storage-format.js'
@@ -293,6 +295,10 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     )
   )
   const { titles } = marker
+  // A marker write that failed before this start left the same history beside the active store. Take it in: its
+  // titles were in the library, so one that the user deleted is not copied back.
+  const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
+  for (const fp of history.titles) titles.add(fp)
   const channels = new Set() // the channels of this device, whose follow can go
   const unclean = new Set() // channels with a title that stays only in the old folder
   const missing = new Map() // fingerprint -> the title that cannot be copied, and why
@@ -322,7 +328,10 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
     report.skipped = work.skipped
 
     // Saved before the first copy, so a title that the user deletes during the copy is known.
-    if (work.unsaved && plan.length > 0) saveMarker(marker)
+    if (work.unsaved && plan.length > 0) {
+      const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
+      if (err) throw err
+    }
     let left = plan.reduce((sum, { op }) => sum + (Number(op.size) || 0), 0)
     for (const { fp, op, keyHex } of plan) {
       if (ctx.life.closing) break
@@ -346,9 +355,11 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
       if (newOp) {
         existing.add(fp)
         report.copied++
-        // Only now: the library holds the title for good.
+        // Only now: the library holds the title for good. A marker the old folder refuses is kept beside the active
+        // store instead, so a later start does not copy a title the user deletes back.
         titles.add(fp)
-        saveMarker(marker)
+        const err = saveMarkerOrHistory(marker, ctx.opts.storage, { titles: [...titles] })
+        if (err) throw err
       } else {
         missing.set(fp, { id: op.id, title: op.title, reason: 'checksum' })
         report.skipped++
@@ -384,14 +395,20 @@ async function migrateLegacyDir(ctx, legacyDir, existing, migratedChannels, forc
 }
 
 // Imports the Discover follows of an old folder of this account, once: a later import would bring back a creator
-// that the user unfollowed. Marked only after `importDiscoverFollows(dir)` returned true (every follow is saved).
+// that the user unfollowed. Marked only after `importDiscoverFollows(dir)` returned true (every follow is saved),
+// and kept beside the active store when the old folder refuses that line.
 async function importFollowsOnce(ctx, dir, importDiscoverFollows) {
   if (!readsStorageFormat(dir) || !isActiveAccountDir(ctx, dir)) return
+  if (typeof importDiscoverFollows !== 'function') return
   const marker = readMarker(dir, ctx.channel.primaryKey)
   if (marker.follows) return
+  const history = readReclaimHistory(ctx.opts.storage, ctx.channel.primaryKey)
+  if (history.follows.has(dir)) return
   try {
-    marker.follows = (await importDiscoverFollows?.(dir)) === true
-    if (marker.follows) saveMarker(marker)
+    marker.follows = (await importDiscoverFollows(dir)) === true
+    if (!marker.follows) return
+    const err = saveMarkerOrHistory(marker, ctx.opts.storage, { follows: [dir] })
+    if (err) throw err
   } catch (err) {
     logger.warn('legacy discover follows import failed:', err?.message || err)
   }

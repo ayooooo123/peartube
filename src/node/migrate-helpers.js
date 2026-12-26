@@ -156,6 +156,57 @@ export function saveMarker({ path, to, result, titles, follows }) {
   )
 }
 
+// The same history as the marker, kept beside the active store. The marker lives in the old folder, which can refuse
+// the write; this copy is then what stops a later start from copying a deleted title back, or from importing a
+// folder's follows again after the user unfollowed a creator. Only written when the marker write failed.
+const RECLAIM_HISTORY_FILE = '.reclaim-history.json'
+
+export function readReclaimHistory(storageDir, to) {
+  const empty = { titles: new Set(), follows: new Set() }
+  const path = join(storageDir, RECLAIM_HISTORY_FILE)
+  let saved = null
+  try {
+    saved = readJsonState(path, { quarantine: false })
+  } catch (err) {
+    logger.warn('reclaim history read failed; ignoring it:', err?.message || err)
+    clearStateFileBlock(path)
+    return empty
+  }
+  if (saved?.version !== 1 || saved?.to !== to) return empty
+  const strings = (list) =>
+    new Set(Array.isArray(list) ? list.filter((v) => typeof v === 'string') : [])
+  return { titles: strings(saved.titles), follows: strings(saved.follows) }
+}
+
+// Writes the old folder's marker. When that folder refuses the write, keeps the same history beside the active store
+// instead, so a later start still knows which titles were in the library, and whose follows were imported.
+export function saveMarkerOrHistory(marker, storageDir, keep) {
+  try {
+    saveMarker(marker)
+    return null
+  } catch (err) {
+    const history = readReclaimHistory(storageDir, marker.to)
+    for (const fp of keep.titles || []) history.titles.add(fp)
+    for (const dir of keep.follows || []) history.follows.add(dir)
+    try {
+      writeJsonState(
+        join(storageDir, RECLAIM_HISTORY_FILE),
+        {
+          version: 1,
+          to: marker.to,
+          at: Date.now(),
+          titles: [...history.titles],
+          follows: [...history.follows]
+        },
+        { mode: 0o600 }
+      )
+    } catch (err2) {
+      logger.warn('reclaim history not saved:', err2?.message || err2)
+    }
+    return err
+  }
+}
+
 export function entryFingerprint(op) {
   return `${op.id || ''}\0${op.sha256 || ''}\0${op.size || 0}`
 }

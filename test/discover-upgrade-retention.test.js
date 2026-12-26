@@ -7,6 +7,8 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { createDiscover } from '../src/discover.js'
 import { createNode } from '../src/index.js'
 
@@ -141,6 +143,46 @@ test(
     }
     const discover = plainDiscover(nodeDir)
     await start(discover)
+    assert.deepEqual(followNames(nodeDir), { [`youtube:${CHAN_A}`]: 'Legacy A' })
+    discover.unfollowCreator(`youtube:${CHAN_A}`)
+    await start(plainDiscover(nodeDir))
+    assert.deepEqual(followNames(nodeDir), {})
+  }
+)
+
+test(
+  'a creator unfollowed after a failed follows marker does not come back at the next start',
+  { timeout: 120_000 },
+  async (t) => {
+    const { legacyDir, nodeDir, openActive, closeAll, seedLegacy } = upgradeLayout(
+      t,
+      'unfollow-marker'
+    )
+    await seedLegacy([[CHAN_A, 'Legacy A']])
+    const start = async (discover) => {
+      const node = await openActive()
+      await node.reclaimLegacyStorage({
+        legacyDirs: [legacyDir],
+        importDiscoverFollows: (dir) => discover.importLegacyFollows(dir)
+      })
+      await closeAll()
+    }
+    const discover = plainDiscover(nodeDir)
+    // The follows are imported, but the folder refuses the line that records it.
+    const real = fs.renameSync
+    fs.renameSync = (from, to) => {
+      if (String(to).includes('.migrated-to-') && JSON.parse(readFileSync(from, 'utf8')).follows) {
+        throw new Error('the marker cannot be written')
+      }
+      return real(from, to)
+    }
+    syncBuiltinESMExports()
+    try {
+      await start(discover)
+    } finally {
+      fs.renameSync = real
+      syncBuiltinESMExports()
+    }
     assert.deepEqual(followNames(nodeDir), { [`youtube:${CHAN_A}`]: 'Legacy A' })
     discover.unfollowCreator(`youtube:${CHAN_A}`)
     await start(plainDiscover(nodeDir))

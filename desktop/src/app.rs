@@ -5950,7 +5950,9 @@ impl PearTube {
     pub fn clear_cache(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if let Ok(w) = worker() {
-                let _ = w.clear_cache(key.as_deref()).await;
+                if let Err(err) = w.clear_cache(key.as_deref()).await {
+                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                }
                 refresh(&this, cx).await;
             }
         })

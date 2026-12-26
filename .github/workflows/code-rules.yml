@@ -41,16 +41,33 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+      # A declaration in the description waives a finding only for the head a review approved. The reviewer must
+      # be someone other than the author, so a declaration is never a self-approval and never a silent pass.
+      - name: Approval for the head
+        id: approval
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          approved=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" \
+            --jq "[.[] | select(.state == \"APPROVED\") | select(.commit_id == \"${{ github.event.pull_request.head.sha }}\") | .user.login] | unique | map(select(. != \"${{ github.event.pull_request.user.login }}\")) | length")
+          if [ "$approved" -gt 0 ]; then
+            echo "head=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "head=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Guard
         if: hashFiles('scripts/ci/test_guard.py') != ''
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/test_guard.py --base "$BASE"
+        run: python3 scripts/ci/test_guard.py --base "$BASE" --approved-head "${{ steps.approval.outputs.head }}"
 
   prettier:
     name: Prettier (changed JS files)

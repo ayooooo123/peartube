@@ -3,19 +3,23 @@
 
     python3 scripts/ci/test_guard.py --base <rev> [--head <rev>]
 
-The script reads only git. It reports a removed test, a removed or changed assertion, a new skip marker,
-a longer time limit, a removed `timeout-minutes`, and a change to how the tests run. It cannot tell a
-correct change from a weakening, so every finding fails, and a person decides at merge time whether the
-change is correct.
-Exit 0: no finding. Exit 1: findings. Exit 2: git failed.
+The script reads git and, optionally, the pull request description. It reports a removed test, a removed or
+changed assertion, a new skip marker, a longer time limit, a removed `timeout-minutes`, and a change to how the
+tests run. It cannot tell a correct change from a weakening, so every finding fails. A finding can be waived
+only by a declaration the author writes in the description (`Test-weakening: <path>:<line> -- <reason>`) AND a
+cross-maker review that approved the exact head: never a silent pass, never a self-approval. A declaration that
+does not parse, or that names no finding, fails the guard instead of being ignored.
+Exit 0: no finding (or every finding waived by an approved declaration). Exit 1: findings. Exit 2: git failed.
 In CI, check out the full history (`fetch-depth: 0`): the script needs the merge base of --base and --head.
 """
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 from collections import Counter, namedtuple
+from pathlib import Path
 
 TIME = r'timeout|Timeout|TIMEOUT|from_secs|from_millis|sleep|deadline|Deadline|waitFor'
 DOUBLE = r'"(?:\\.|[^"\\])*"'
@@ -213,6 +217,43 @@ def short(text, limit=110):
     """Cut a text that is too long for one message line."""
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
+# The author's declaration for a finding it cannot avoid: a line in the pull request description that names the
+# finding and why the change preserves intent. It waives the finding only when a cross-maker review approved the
+# exact head. A line that starts with the directive but does not parse is an error, never ignored.
+DISPOSITION = re.compile(
+    r'^\s*Test-weakening:\s*(?P<path>\S.*?):(?P<line>\d+)\s+--\s+(?P<reason>\S.*?)\s*$')
+
+def dispositions(text):
+    """(named, errors): named maps (path, line) -> reason for well-formed declarations; errors lists bad lines."""
+    named, errors = {}, []
+    for line in text.splitlines():
+        if not line.lstrip().startswith('Test-weakening:'):
+            continue
+        if match := DISPOSITION.match(line):
+            named[(match.group('path'), int(match.group('line')))] = match.group('reason')
+        else:
+            errors.append(line)
+    return named, errors
+
+def read_body(path):
+    """The pull request description: from a file, else from the pull request event the workflow supplies."""
+    if path:
+        return Path(path).read_text(encoding='utf-8')
+    event_path = os.environ.get('GITHUB_EVENT_PATH')
+    if not event_path or not os.path.exists(event_path):
+        return ''
+    try:
+        event = json.loads(Path(event_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ''
+    return (event.get('pull_request') or {}).get('body') or ''
+
+def resolves(ref):
+    """The commit a ref names, or None if git cannot resolve it (an empty or unknown --approved-head)."""
+    done = subprocess.run(['git', 'rev-parse', '--verify', '--end-of-options', f'{ref}^{{commit}}'],
+                          capture_output=True)
+    return done.stdout.decode('utf-8', 'replace').strip() if done.returncode == 0 else None
+
 def markers(lang, s):
     """The skip markers on a line."""
     return [m.group() for m in re.finditer(lang['skip'], s)] if 'skip' in lang else []
@@ -308,27 +349,51 @@ def scan(base, head):
             found.append(Finding(path, line, 'assertion-changed', f'removed or changed: {short(text)}'))
     return sorted(set(found))
 
-def report(findings):
-    """Print one line for each finding and one summary line."""
+def report(findings, waived=frozenset()):
+    """Print one line for each finding and one summary line; a waived finding is a notice, not an error."""
     github = os.environ.get('GITHUB_ACTIONS') == 'true'
+    open_findings = 0
     for f in findings:
+        is_waived = (f.path, f.line) in waived
+        open_findings += not is_waived
         if github:
+            level = 'notice' if is_waived else 'error'
             text = f'{f.kind}: {f.detail}'.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
-            print(f'::error file={f.path},line={f.line}::{text}')
+            print(f'::{level} file={f.path},line={f.line}::{text}')
         else:
-            print(f'{f.path}:{f.line}: {f.kind}: {f.detail}')
-    count = f'{len(findings)} finding{"" if len(findings) == 1 else "s"}'
-    print(f'test_guard: {count}.' + (' A person decides at merge time whether each change is correct.' if findings else ''))
+            note = ' (waived by an approved declaration)' if is_waived else ''
+            print(f'{f.path}:{f.line}: {f.kind}: {f.detail}{note}')
+    count = f'{open_findings} finding{"" if open_findings == 1 else "s"}'
+    print(f'test_guard: {count}.' + (' A person decides at merge time whether each change is correct.' if open_findings else ''))
 
 def main():
-    """Read the command line, scan, report, and return the exit status."""
+    """Read the command line, scan, apply approved declarations, report, and return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--base', required=True, help='the revision that the pull request starts from')
     parser.add_argument('--head', default='HEAD', help='the revision of the pull request (default HEAD)')
+    parser.add_argument('--body', help='a file holding the pull request description, where the declarations live')
+    parser.add_argument('--approved-head', help='the exact head SHA an approving cross-maker review names; a '
+                                                'declaration waives its finding only for this head')
     args = parser.parse_args()
     findings = scan(args.base, args.head)
-    report(findings)
-    return 1 if findings else 0
+    named, errors = dispositions(read_body(args.body))
+    for line in errors:
+        print(f'test_guard: malformed declaration, expected "Test-weakening: <path>:<line> -- <reason>": {line}',
+              file=sys.stderr)
+    keys = {(f.path, f.line) for f in findings}
+    for path, line in sorted(key for key in named if key not in keys):
+        print(f'test_guard: declaration names no finding: {path}:{line}', file=sys.stderr)
+    unknown = [key for key in named if key not in keys]
+    if errors or unknown:
+        report(findings)
+        return 1
+    approved = resolves(args.approved_head) == resolves(args.head)
+    if named and not approved:
+        print('test_guard: a declaration is inert without a cross-maker review that approves this exact head; '
+              'the findings below stay red.', file=sys.stderr)
+    waived = {(f.path, f.line) for f in findings if (f.path, f.line) in named and approved}
+    report(findings, waived)
+    return 1 if any((f.path, f.line) not in waived for f in findings) else 0
 
 if __name__ == '__main__':
     sys.exit(main())

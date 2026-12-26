@@ -1549,5 +1549,84 @@ class AuditGatesTest(unittest.TestCase):
             self.assertEqual(hits, [], f"{wf_path.name} contains forbidden missing-file skip guard(s): {hits}")
 
 
+class TestWeakeningDisposition(unittest.TestCase):
+    """The guard waives a finding only for a parsed declaration that names it and an approved exact head."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-guard-"))
+        repo = self.tmp / "repo"
+        git_init(repo)
+        self.base = git_commit(
+            repo,
+            {"tests/thing.rs": "fn t() {\n    assert_eq!(value(), 1);\n}\n"},
+            "base",
+            author_date="2026-12-20T00:00:00Z",
+        )
+        self.head = git_commit(
+            repo,
+            {"tests/thing.rs": "fn t() {\n    assert_eq!(unwrap(value()), 1);\n}\n"},
+            "head",
+            author_date="2026-12-20T00:10:00Z",
+        )
+        self.repo = repo
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _run_script(self, script_name: str, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return run_cmd(
+            [sys.executable, str(SCRIPTS_DIR / script_name), *args],
+            cwd=cwd,
+            env={"GITHUB_ACTIONS": "false", "GITHUB_TOKEN": ""},
+            check=False,
+        )
+
+    def _guard(self, body: str, approved: str | None = None) -> subprocess.CompletedProcess[str]:
+        body_file = self.tmp / "body.md"
+        body_file.write_text(body, encoding="utf-8")
+        args = ["--base", self.base, "--head", self.head, "--body", str(body_file)]
+        if approved is not None:
+            args += ["--approved-head", approved]
+        return self._run_script("test_guard.py", args, self.repo)
+
+    def test_finding_without_declaration_fails(self):
+        proc = self._guard("")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("assertion-changed", proc.stdout)
+
+    def test_declaration_without_approval_is_inert(self):
+        proc = self._guard("Test-weakening: tests/thing.rs:2 -- unwraps a Result; intent preserved\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("inert without a cross-maker review", proc.stderr)
+
+    def test_approved_declaration_waives_the_finding(self):
+        proc = self._guard(
+            "Test-weakening: tests/thing.rs:2 -- unwraps a Result; intent preserved\n", approved=self.head
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("waived by an approved declaration", proc.stdout)
+
+    def test_malformed_declaration_fails_even_when_approved(self):
+        for line in (
+            "Test-weakening: tests/thing.rs:2",
+            "Test-weakening: tests/thing.rs:2 reason",
+            "Test-weakening: tests/thing.rs -- no line",
+            "Test-weakening: tests/thing.rs:2 -- ",
+        ):
+            with self.subTest(line=line):
+                proc = self._guard(line + "\n", approved=self.head)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("malformed declaration", proc.stderr)
+
+    def test_declaration_naming_no_finding_fails(self):
+        proc = self._guard("Test-weakening: tests/thing.rs:99 -- no such finding\n", approved=self.head)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("names no finding", proc.stderr)
+
+    def test_stale_approval_does_not_waive(self):
+        proc = self._guard("Test-weakening: tests/thing.rs:2 -- unwraps a Result\n", approved=self.base)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

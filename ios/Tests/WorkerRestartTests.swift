@@ -422,8 +422,8 @@ enum FakeWorker {
 
     static let phrase = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
 
-    /// `holdsWords` for the first start only: the transient start of a restore resolves the words' channel and the
-    /// canonical reopen, which carries no words, resolves none.
+    /// A restore whose transient start resolves the words' channel and whose canonical reopen resolves none: the
+    /// reopen runs with the tracker of the words' channel, the transient start does not.
     static let onboardingReopenFails = healthy
         .replacingOccurrences(
             of: "const results = {",
@@ -436,7 +436,7 @@ enum FakeWorker {
               normalizeSettings: ({ settings }) => settings,
               start: ({ settings, masterSeed }) => {
                 starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
-                channel = starts.count === 1 ? wordsChannel : ''
+                channel = masterSeed && settings.tracker !== wordsChannel ? wordsChannel : ''
                 return { channel }
               },
             """)

@@ -410,17 +410,18 @@ export async function createChannel(ctx) {
 
   // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
   // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
-  function append(op, { unadmittedWaitMs = Infinity } = {}) {
+  // `guard` runs once no other announce of the file can start before this one is queued, and refuses it by throwing.
+  function append(op, { unadmittedWaitMs = Infinity, guard } = {}) {
     const refused = announceWriteError(op, ctx.opts?.fixture === true)
     if (refused) return Promise.reject(new Error(refused))
     const bounded = Number.isFinite(unadmittedWaitMs)
     // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
     const started =
       op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate
-        ? ctx.blobs.withBlobGate(op.blobs, () => {
-            if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
+        ? ctx.blobs.withBlobGate(op.blobs, async () => {
+            if (ctx.blobs.isRetiredOwned?.(op.blobs))
               throw new Error('Blob core was retired before announcement')
-            }
+            await guard?.()
             return appendUnlocked(op)
           })
         : appendUnlocked(op)

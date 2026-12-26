@@ -136,7 +136,7 @@ export function createAcquirer(
   // A write that lands after its run gave up finishes the job here; one a run still awaits is left to that run. A
   // repair (repairUnannounced) has no run, so its write is always finished here.
   const announce = joinedWrites(
-    (op) => node.append(op, UNADMITTED_WAIT),
+    (op, guard) => node.append(op, { ...UNADMITTED_WAIT, guard }),
     announceTimeout,
     (jobId) => {
       const job = jobs.find((j) => j.jobId === jobId)
@@ -383,9 +383,12 @@ export function createAcquirer(
   }
 
   let repairing = false
+  // Announces a finished save whose announce was lost. Only a save that was certainly never in the channel: a title
+  // that a person deleted, on any device, must not become public again. When that is not certain, nothing changes.
   async function repairUnannounced() {
-    if (repairing || closed || node.closing || typeof node.search !== 'function') return
+    if (repairing || closed || node.closing || typeof node.ownAnnounces !== 'function') return
     repairing = true
+    let own = null
     try {
       for (const job of jobs) {
         if (closed || node.closing) break
@@ -397,19 +400,21 @@ export function createAcquirer(
           !job.announce?.blobs
         )
           continue
-        const found = await node.search(job.announce.id).catch(() => [])
-        if (found.some((e) => e.sha256 === job.announce.sha256)) {
+        own ??= await node.ownAnnounces()
+        if (own.files.has(job.announce.blobs)) {
           job.announcedVerified = true
           save()
           continue
         }
+        if (!own.sure) continue
         const adopted = await node.adoptOwned?.(job.announce).catch(() => false)
         const held = adopted
           ? job.announce.size || 0
           : await node.heldBytes?.(job.announce).catch(() => 0)
         if (!(held >= (job.announce.size || 0))) continue
         // Joins a write still pending from an earlier pass; a failure is retried on the next unlock or kick.
-        await announce(job.jobId, job.announce).catch(() => {})
+        const guard = () => own.assertNew(job.announce.blobs)
+        await announce(job.jobId, job.announce, guard).catch(() => {})
       }
     } finally {
       repairing = false

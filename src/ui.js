@@ -5069,6 +5069,29 @@ const FIND_SHOWN = 12
 // library-rank:begin  src/search-rank.js, so the library ranks as global search does
 const { rankedFirst, catalogRanked } = (${rankKit})()
 // library-rank:end
+// catalog-search:begin  the movies-and-shows search: browse results render the moment the catalog answers, and
+// the IMDb title detail is added when it arrives. Each search carries a token, so a late detail for an older
+// query never replaces a newer query's rows.
+function catalogSearchRows (movieItems, seriesItems, words, cap, detail) {
+  const items = catalogRanked(movieItems || [], seriesItems || [], words, cap)
+  if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) items.unshift(detail)
+  return items
+}
+async function runCatalogSearch ({ movie, series, detail, words, cap, current, render, fail }) {
+  try {
+    const [m, s] = await Promise.all([movie, series])
+    if (!current()) return
+    const items = catalogSearchRows(m?.items, s?.items, words, cap, null)
+    render(items)
+    if (!detail) return
+    const d = await detail
+    if (!current()) return
+    if (d && d.imdbId && !items.some(i => i.imdbId === d.imdbId)) render([d, ...items])
+  } catch (err) {
+    if (current()) fail(err)
+  }
+}
+// catalog-search:end
 const LINK_WORDS = /^(https?|peartube|magnet):[^ ]+$/i
 const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
@@ -11426,11 +11449,16 @@ async function searchUnifiedStreams (words) {
   }
 }
 
+let catalogSearchSeq = 0
 async function searchExternalCatalog (words) {
   const wrap = $('extCatalogWrap')
   const list = $('extCatalogResults')
   if (!wrap || !list) return
+  // The token is taken before the first await: two cold searches can otherwise finish configuration in the reverse
+  // order, and the older one would then own the newer rows.
+  const seq = ++catalogSearchSeq
   await ensureExternalConfig()
+  if (seq !== catalogSearchSeq) return
   if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready) {
     wrap.hidden = true
     list.replaceChildren()
@@ -11442,23 +11470,25 @@ async function searchExternalCatalog (words) {
   wrap.hidden = false
   say('extCatalogMsg', 'Searching movies and shows…')
   list.replaceChildren()
-  try {
-    const parsed = parseUnifiedFindQuery(words)
-    const [m, s, detail] = await Promise.all([
-      api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
-    ])
-    const items = catalogRanked(m.items || [], s.items || [], words, 12)
-    if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
-      items.unshift(detail)
-    }
-    if (!items.length) { say('extCatalogMsg', 'No matching movies or shows.'); return }
-    say('extCatalogMsg', '')
-    list.replaceChildren(...items.map(renderCatalogItemRow))
-  } catch (err) {
-    say('extCatalogMsg', err.message, true)
-  }
+  const parsed = parseUnifiedFindQuery(words)
+  // The title detail waits for a full library listing, so it must never hold the browse rows back: they render
+  // when the catalog answers, and the detail is added if and when it lands, for this search only.
+  await runCatalogSearch({
+    words,
+    cap: 12,
+    movie: api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
+    series: api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
+    detail: parsed.imdbId
+      ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null)
+      : null,
+    current: () => seq === catalogSearchSeq,
+    render: (items) => {
+      if (!items.length) { say('extCatalogMsg', 'No matching movies or shows.'); return }
+      say('extCatalogMsg', '')
+      list.replaceChildren(...items.map(renderCatalogItemRow))
+    },
+    fail: (err) => say('extCatalogMsg', err.message, true)
+  })
 }
 
 function torrentEngineLabel (t) {

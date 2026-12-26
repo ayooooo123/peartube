@@ -1,6 +1,7 @@
 // Unified movie & series catalog discovery and metadata details.
 // Checks PearTube P2P metadata mesh (`node.meta`) first, then Cinemeta (zero-key default)
 // and optional TMDB enrichment, strictly honoring `p2pOnlyMetadata` and `privateRouting`.
+import process from 'node:process'
 import { CINEMETA_URL } from '../art.js'
 import { httpFetch, httpJson } from './http-client.js'
 import { createSimilarEngine } from './similar.js'
@@ -9,8 +10,21 @@ const CATALOG_TTL_MS = 10 * 60_000
 const CATALOG_PAGE_SIZE = 60
 const DETAIL_TTL_MS = 15 * 60_000
 const IMDB_RE = /^tt\d{5,10}$/
+// Library badges come from the last listing of the node's library, refreshed in the background
+// once it is this old. A listing walks every followed channel, and an unreachable one holds it up.
+const LIBRARY_INDEX_TTL_MS = 5_000
+// With no listing yet, results wait this long for the first one, then go out without badges.
+const LIBRARY_INDEX_GRACE_MS = 250
 const MAX_WRITE_THROUGH_ART_BYTES = 256 * 1024
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+// A monotonic clock: a wall-clock correction (NTP, DST, a manual change) must not stretch a grace window or a
+// cache TTL. `performance.now()` never jumps, but the Bare engine that runs this file has no `performance` at all,
+// so take the reading from `process.hrtime` there. `node:process` maps to bare-process on that runtime, so the one
+// static import works on both and there is nothing to await.
+export const monotonicNow = () =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Number(process.hrtime.bigint()) / 1e6
 
 function parseRatingX10(raw) {
   const n = Number(raw)
@@ -128,6 +142,8 @@ export function createCatalogService({
   const catalogCache = new Map()
   const detailCache = new Map()
   const artWritebackSeen = new Set()
+  let libraryIndexCache = null
+  let libraryListing = null
   const similarEngine = createSimilarEngine({
     getCinemetaUrl,
     getTmdbApiKey,
@@ -227,10 +243,52 @@ export function createCatalogService({
     }
   }
 
+  // One listing at a time per node; the index it builds serves every search after it.
+  function refreshLibraryIndex(node) {
+    if (libraryListing?.node === node) return libraryListing
+    const run = { node, startedAt: monotonicNow(), done: null }
+    run.done = Promise.resolve()
+      .then(() => node.search(null))
+      .then(
+        (entries) => {
+          const idx = libraryIndex(entries)
+          if (libraryListing === run) libraryListing = null
+          if (getNode?.() === node) libraryIndexCache = { node, at: monotonicNow(), idx }
+          return idx
+        },
+        () => {
+          // A failed listing must not erase the last good index, and must leave room for a later retry.
+          if (libraryListing === run) libraryListing = null
+          return null
+        }
+      )
+    libraryListing = run
+    return run
+  }
+
+  // Badges never hold results up: the last index answers at once (a stale one starts a refresh),
+  // and without one the results wait for the first listing until LIBRARY_INDEX_GRACE_MS after it
+  // started. A listing that is stuck past that answers every later search at once, without badges.
+  async function currentLibraryIndex(node) {
+    if (!node) return new Map()
+    if (libraryIndexCache?.node === node) {
+      if (monotonicNow() - libraryIndexCache.at >= LIBRARY_INDEX_TTL_MS) refreshLibraryIndex(node)
+      return libraryIndexCache.idx
+    }
+    const run = refreshLibraryIndex(node)
+    const left = LIBRARY_INDEX_GRACE_MS - (monotonicNow() - run.startedAt)
+    if (left <= 0) return new Map()
+    let timer
+    const grace = new Promise((resolve) => {
+      timer = setTimeout(resolve, left, null)
+    })
+    const idx = await Promise.race([run.done, grace])
+    clearTimeout(timer)
+    return idx || new Map()
+  }
+
   async function annotate(items) {
-    const node = getNode?.()
-    const entries = node ? await node.search(null).catch(() => []) : []
-    const idx = libraryIndex(entries)
+    const idx = await currentLibraryIndex(getNode?.())
     return items.map((item) => {
       const hit = idx.get(item.imdbId)
       return {

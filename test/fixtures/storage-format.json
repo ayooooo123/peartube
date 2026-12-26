@@ -407,12 +407,14 @@
     "about": "Android passes old store folders (trackers/<folder> and other top-level folders with a corestore/) to reclaimLegacyStorage even when node/ exists. A node opened with masterSeed `account` reclaims each row's folder (`files`, plus an empty corestore/). `migrated`: the folder already holds a completed migration marker (`.migrated-to-` and the first 16 hex of the node's channel key) with `migrationMarker` and `to` set to that key. No folder is ever deleted. `untouched`: the folder keeps every byte and gains no file or folder: it is not scanned or marked. `scanned`: the folder keeps every byte and gains only a finished marker. `markers`: markers in an old folder of `account` that holds one film, with `$to` the node's channel key and `$title` the film's `id`, `sha256` and `size` joined by NUL; a text marker is written as it is. `migrated`: films the reclaim copies. `finished`: the marker proves a finished copy, so it is not written again.",
     "account": "3333333333333333333333333333333333333333333333333333333333333333",
     "migrationMarker": {
-      "version": 2,
+      "version": 3,
       "at": 1,
       "copied": 0,
       "locked": 0,
-      "holdsActive": false,
-      "unmigrated": 0
+      "unmigrated": 0,
+      "missing": [],
+      "titles": [],
+      "store": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "rows": [
       {

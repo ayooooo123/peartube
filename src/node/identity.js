@@ -1,6 +1,5 @@
 import b4a from 'b4a'
 import { join } from 'node:path'
-import { existsSync } from 'node:fs'
 import { deriveIdentityFromSeed, formatAccessUri, generateMnemonic } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
 import { writeJsonState } from '../state-file.js'
@@ -47,6 +46,10 @@ export function createIdentity({
   // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
   const folder = openIdentityFolder(storage, vault)
   const { format, saved, extraFields } = folder
+  let hasPlainSeed = Boolean(saved.masterSeed?.trim() || saved.mnemonic?.trim())
+  let hasPlainExtras = Boolean(
+    saved.previousSeeds?.length || Object.keys(saved.accessKeys || {}).length
+  )
 
   const accessKeys = new Map()
   function loadAccessMap(obj) {
@@ -122,13 +125,12 @@ export function createIdentity({
         heldSeed = currentSeedHex
         loadAccessMap(unlocked.accessKeys)
         account.loadSeeds(unlocked.previousSeeds)
-        // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`, and drop the plain copies of
-        // a vault setup that was cut off.
-        if (unlocked.mnemonic || saved.masterSeed || saved.previousSeeds) dirty = true
+        if (unlocked.mnemonic) dirty = true
       } catch (err) {
         // A vault this engine cannot read is refused, never skipped like a wrong key.
         if (!bestEffortVaultKey || err.code === 'IDENTITY_UNREADABLE') throw err
       }
+      if (idVault && (hasPlainSeed || hasPlainExtras)) writeVaultMarker()
     }
   } else {
     loadAccessMap(saved.accessKeys)
@@ -173,6 +175,12 @@ export function createIdentity({
     const value = { ...payload, ...extraFields }
     replacement?.stage(identityFile, value)
     writeJsonState(identityFile, value, { mode: 0o600 })
+    hasPlainSeed = Boolean(payload.masterSeed)
+  }
+
+  function writeVaultMarker() {
+    writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+    hasPlainExtras = false
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
@@ -189,7 +197,7 @@ export function createIdentity({
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
       // The founder record first: after a kill between the two files, a new seed without its mark founds nothing.
-      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+      writeVaultMarker()
       vault.saveUnlocked(sealedFields(), vaultFields(), replacement?.stage)
       dirty = false
       return
@@ -235,12 +243,12 @@ export function createIdentity({
     const slot = resolveSetupSlot(opts)
     // Save the founding mark before vault.enc exists so a kill between them never strands a guest's seed
     // without its mark; an existing plaintext file keeps its seed on disk until vault.enc is written.
-    if (existsSync(identityFile)) {
+    if (hasPlainSeed) {
       markAccountUsed()
-      if (dirty && !vault.isConfigured()) saveIdentity()
+      if (dirty) saveIdentity()
     } else {
       autoAccount = ''
-      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+      writeVaultMarker()
     }
     const res = vault.setup({
       payload: sealedFields(),
@@ -248,7 +256,7 @@ export function createIdentity({
       vmkHex: opts.vmkHex || '',
       slot
     })
-    writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
+    writeVaultMarker()
     dirty = false
     for (const fn of setupListeners) {
       try {
@@ -263,6 +271,14 @@ export function createIdentity({
   function unlockVault(creds = {}) {
     const payload = vault.unlock(creds)
     const nextSeed = requireVaultSeed(vault, parseOptionalSeed(payload, false))
+    if (hasPlainSeed || hasPlainExtras) {
+      try {
+        writeVaultMarker()
+      } catch (err) {
+        vault.lock()
+        throw err
+      }
+    }
     if (idVault) idVault.zeroize()
     currentSeedHex = nextSeed
     idVault = deriveIdentityFromSeed(currentSeedHex)

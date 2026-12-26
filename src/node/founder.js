@@ -28,34 +28,38 @@ export const signsGenesis = (bee) => bee.local.writable && b4a.equals(bee.local.
 export async function storeSignsGenesis(store, namespaces, keyHex, unproven = async () => true) {
   const key = b4a.from(keyHex, 'hex')
   if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) {
-    const { joined, founding } = await ownLogs(store, namespaces.slice(0, 1), key)
+    // Losing the bootstrap does not erase the referrer on a v0.5.0 tracker writer.
+    const { joined, founding } = await ownLogs(store, namespaces, key)
     return { signsGenesis: false, joined: Boolean(joined) && !founding, founding }
   }
   const genesis = store.get({ key, active: false })
   try {
     await genesis.ready()
     const local = await genesis.getUserData('autobee/local')
-    // A base from before Autobee: its open reads this older record and migrates it.
-    if (!local && (await genesis.getUserData('autobase/local'))) {
-      return { signsGenesis: false, joined: false, founding: false }
-    }
+    const legacy = await genesis.getUserData('autobase/local')
+    const tracker = await genesis.getUserData('tracker/local')
     if (await genesis.getUserData(CREATED)) {
       return { signsGenesis: true, joined: false, founding: false }
     }
     const { joined, fresh, founding } = await ownLogs(store, namespaces, key)
-    const recordedOther = Boolean(local && !b4a.equals(local, key))
-    const hasJoinEvidence = Boolean(joined) || recordedOther || !genesis.writable
-    if (recordedOther || (!local && !genesis.writable)) {
+    // Autobee reads its current pointer first and migrates an older Autobase pointer on open.
+    const recorded = local || legacy
+    const other = [recorded, legacy, tracker].find((writer) => writer && !b4a.equals(writer, key))
+    const hasJoinEvidence = Boolean(joined || other) || !genesis.writable
+    if ((recorded && !b4a.equals(recorded, key)) || (!recorded && !genesis.writable)) {
       // Join evidence (a referrer, a recorded non-creator local writer, or a non-signing creator core) always
       // beats an unbacked mark; only an earlier `peartube/founding` record outranks it.
       return { signsGenesis: false, joined: hasJoinEvidence && !founding, founding }
+    }
+    if (!local && legacy && !hasJoinEvidence) {
+      return { signsGenesis: false, joined: false, founding: false }
     }
     if (founding) return { signsGenesis: true, joined: false, founding }
     // Without a record nothing here wrote the blocks of the genesis core: Autobee saves the record first.
     if (local && !hasJoinEvidence && genesis.length > 0 && (await unproven())) {
       return { signsGenesis: true, joined: false, founding }
     }
-    await genesis.setUserData('autobee/local', joined || fresh)
+    await genesis.setUserData('autobee/local', joined || other || fresh)
     logger.event('warn', 'channel', 'own log restored', { joined: Boolean(joined) })
     return { signsGenesis: false, joined: true, founding }
   } finally {

@@ -267,6 +267,30 @@ test('a stop between the copy of a title and its line in the marker makes no dou
   assert.deepEqual(await titlesOf(node), [1, 1])
 })
 
+test('a title deleted after a failed marker write does not come back', async (t) => {
+  const { dir } = await oldFolder(t)
+  const start = activeStore(t)
+  const node = await start()
+  // The old folder refuses every marker line.
+  const restore = patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-')) throw new Error('the marker cannot be written')
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  assert.equal(existsSync(markerOf(node, dir)), false, 'the marker write failed')
+  const i = (await titlesOf(node)).indexOf(1)
+  assert.equal(i, 0, 'one title reached the library before the failure')
+  await deleteFilm(node, FILMS[i])
+  assert.deepEqual(await titlesOf(node), [0, 0])
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.equal(
+    (await titlesOf(node))[i],
+    0,
+    'a title deleted after a failed marker write comes back'
+  )
+})
+
 test('a title is listed in the marker only after the library holds it', async (t) => {
   const { dir } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
   const start = activeStore(t)

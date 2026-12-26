@@ -388,6 +388,7 @@ test('a title is listed in the marker only after the library holds it', async (t
 })
 
 test('shared storeStamp fixture hash matches across engines', () => {
+  assert.ok(legacy.storeStamp)
   assert.equal(hashStoreEntries(legacy.storeStamp.entries), legacy.storeStamp.hash)
 })
 
@@ -827,7 +828,12 @@ test(
   }
 )
 
-for (const { name, marker, migrated, finished } of legacy.markers) {
+// CI overlays this test on the base revision without copying the new fixture.
+test('shared fixture includes old folder marker cases', () => {
+  assert.ok(Array.isArray(legacy.markers) && legacy.markers.length > 0)
+})
+
+for (const { name, marker, migrated, finished } of legacy.markers ?? []) {
   test(`old folder marker: ${name}`, async (t) => {
     const { dir, ops } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
     const node = await activeStore(t)()

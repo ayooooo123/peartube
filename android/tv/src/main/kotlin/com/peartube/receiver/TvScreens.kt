@@ -67,6 +67,8 @@ import com.peartube.app.CatalogEpisode
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.Entry
 import com.peartube.app.LibraryKind
+import com.peartube.app.SearchRanking
+import com.peartube.app.WatchSearchHit
 import com.peartube.app.LibraryTile
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.VideoResumeInfo
@@ -2531,6 +2533,40 @@ private fun TvSearchScreen(
     val homeRelayConfigured = extConfig?.capabilities?.homeRelayConfigured == true || catSearch.homeRelayConfigured
 
     val localTiles = remember(catalog, query) { TvStateLogic.filterLibraryTiles(catalog, query) }
+    // Films and shows rank with the catalog by relevance below; this row keeps the other library kinds.
+    val otherLibraryTiles = remember(localTiles) {
+        localTiles.filterNot { it.kind == LibraryKind.Movie || it.kind == LibraryKind.Series }
+    }
+    val watchQuery = query.trim()
+    val catalogCurrent = catSearch.query.equals(watchQuery, ignoreCase = true)
+    val catalogHits = remember(catSearch.movies, catSearch.series) {
+        (catSearch.movies + catSearch.series).distinctBy { "${it.type}:${it.imdbId}" }
+    }
+    val watchHits = remember(catalog, watchQuery, catalogHits, catalogCurrent) {
+        if (watchQuery.length < 2) {
+            emptyList()
+        } else {
+            val libraryImdbIds = catalog.videos.mapNotNullTo(HashSet()) { it.imdb?.lowercase(Locale.ROOT) }
+            SearchRanking.watchSearchHits(
+                watchQuery,
+                catalog.movies + catalog.series,
+                if (catalogCurrent) SearchRanking.rankCatalogItems(watchQuery, catalogHits, libraryImdbIds) else emptyList(),
+            )
+        }
+    }
+    val catalogStatus = if (watchQuery.length < 2 || apiUrl.isNullOrBlank()) {
+        null
+    } else {
+        SearchRanking.catalogSearchStatus(
+            query = watchQuery,
+            // Until the debounced search starts, the state still holds the previous query.
+            busy = catSearch.busy || !catalogCurrent,
+            error = catSearch.catalogError.takeIf { catalogCurrent },
+            note = catSearch.note.takeIf { catalogCurrent },
+            hasCatalogTitles = catalogCurrent && catalogHits.isNotEmpty(),
+            hasAnyTitles = watchHits.isNotEmpty(),
+        )
+    }
     val localTracks = remember(catalog, query) { TvStateLogic.filterLibraryTracks(catalog, query) }
     val directVideoMatch = remember(query) { TvStateLogic.detectDirectExternalVideoUrl(query) }
     val searchBtnFocus = remember { FocusRequester() }
@@ -2604,7 +2640,7 @@ private fun TvSearchScreen(
         if (apiUrl.isNullOrBlank()) {
             TvBanner(text = "Local engine is starting… search results will appear once ready.", isError = false)
         } else {
-            catSearch.error?.takeIf { it.isNotBlank() }?.let { err ->
+            catSearch.error?.takeIf { it.isNotBlank() && it != catSearch.catalogError }?.let { err ->
                 TvBanner(text = err, isError = true)
             }
         }
@@ -2780,12 +2816,68 @@ private fun TvSearchScreen(
                     }
                 }
             }
-            if (localTiles.isNotEmpty()) {
-                item {
-                    TvSectionHeader("In Your Library (${localTiles.size})")
+            catalogStatus?.let { status ->
+                item(key = "search_catalog_status") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(Modifier.weight(1f)) { TvBanner(text = status.text, isError = status.failed) }
+                        if (status.failed) {
+                            TvMediaChip(label = "Retry", highlight = true, onClick = { model.submitSearch(watchQuery) })
+                        }
+                    }
+                }
+            }
+            if (watchHits.isNotEmpty()) {
+                item(key = "search_watch_hits") {
+                    TvSectionHeader("Movies & TV (${watchHits.size})")
                     Spacer(Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(localTiles.take(15), key = { "sl_${it.key}" }) { tile ->
+                        items(watchHits.take(20), key = { hit ->
+                            when (hit) {
+                                is WatchSearchHit.Library -> "sl_${hit.tile.key}"
+                                is WatchSearchHit.Catalog -> "sc_${hit.item.type}_${hit.item.imdbId}"
+                            }
+                        }) { hit ->
+                            when (hit) {
+                                is WatchSearchHit.Library -> TvLibraryPosterCard(
+                                    tile = hit.tile,
+                                    apiUrl = apiUrl,
+                                    failClosed = failClosed,
+                                    onClick = { model.openLibraryTile(hit.tile) },
+                                )
+                                is WatchSearchHit.Catalog -> {
+                                    val item = hit.item
+                                    TvCatalogPosterCard(
+                                        item = item,
+                                        apiUrl = apiUrl,
+                                        failClosed = failClosed,
+                                        onClick = {
+                                            model.openTitleDetail(
+                                                imdbId = item.imdbId,
+                                                type = item.type,
+                                                fallbackTitle = item.title,
+                                                year = item.year,
+                                                posterUrl = item.poster,
+                                                backdropUrl = item.backdrop,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (otherLibraryTiles.isNotEmpty()) {
+                item {
+                    TvSectionHeader("In Your Library (${otherLibraryTiles.size})")
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(otherLibraryTiles.take(15), key = { "sl_${it.key}" }) { tile ->
                             TvLibraryPosterCard(
                                 tile = tile,
                                 apiUrl = apiUrl,
@@ -2813,33 +2905,6 @@ private fun TvSearchScreen(
                                     TvBadge("Play Track", color = TvAccent, background = TvAccentSoft)
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            val catalogHits = (catSearch.movies + catSearch.series).distinctBy { "${it.type}:${it.imdbId}" }
-            if (catalogHits.isNotEmpty()) {
-                item {
-                    TvSectionHeader("Discover Catalog (${catalogHits.size})")
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(catalogHits.take(20), key = { "sc_${it.type}_${it.imdbId}" }) { item ->
-                            TvCatalogPosterCard(
-                                item = item,
-                                apiUrl = apiUrl,
-                                failClosed = failClosed,
-                                onClick = {
-                                    model.openTitleDetail(
-                                        imdbId = item.imdbId,
-                                        type = item.type,
-                                        fallbackTitle = item.title,
-                                        year = item.year,
-                                        posterUrl = item.poster,
-                                        backdropUrl = item.backdrop,
-                                    )
-                                },
-                            )
                         }
                     }
                 }

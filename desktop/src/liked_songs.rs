@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::SuggestedSong;
 use crate::catalog::{Catalog, TrackRow, fold, is_saved, is_yt, monogram, sleeve_hash};
+use crate::personal_files::{load_file, save_file};
 use crate::worker::DATA_DIR;
 
 const MAX_RECENT_SONGS: usize = 36;
@@ -276,10 +277,7 @@ fn default_version() -> u32 {
     1
 }
 
-fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
-    let Ok(env) = serde_json::from_slice::<SongCollectionEnvelope>(bytes) else {
-        return Vec::new();
-    };
+fn decode_collection(env: SongCollectionEnvelope) -> Vec<SavedSongRecord> {
     let mut seen = HashSet::with_capacity(env.items.len());
     let mut out = Vec::with_capacity(env.items.len());
     for mut item in env.items {
@@ -313,38 +311,21 @@ fn decode_collection(bytes: &[u8]) -> Vec<SavedSongRecord> {
 }
 
 fn load_collection_at(path: &Path) -> Vec<SavedSongRecord> {
-    std::fs::read(path)
-        .ok()
-        .map(|b| decode_collection(&b))
-        .unwrap_or_default()
+    load_file(path).map(decode_collection).unwrap_or_default()
 }
 
 fn save_collection_at(path: &Path, items: &[SavedSongRecord]) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    let env = SongCollectionEnvelope {
-        version: 1,
-        items: items.to_vec(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&env)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = save_file(path, &SongCollectionEnvelope { version: 1, items: items.to_vec() });
 }
 
-pub fn load_liked_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("liked-songs.json"))
+/// The liked and the recent songs, for the start of the app. A locked vault does not change them: only these files hold
+/// them, and the next like saves the whole list.
+pub fn load_song_lists(dir: &Path) -> (Vec<SavedSongRecord>, Vec<SavedSongRecord>) {
+    (load_collection_at(&dir.join("liked-songs.json")), load_collection_at(&dir.join("recent-songs.json")))
 }
 
 pub fn save_liked_songs(items: &[SavedSongRecord]) {
     save_collection_at(&DATA_DIR.join("liked-songs.json"), items);
-}
-
-pub fn load_recent_songs() -> Vec<SavedSongRecord> {
-    load_collection_at(&DATA_DIR.join("recent-songs.json"))
 }
 
 pub fn save_recent_songs(items: &[SavedSongRecord]) {
@@ -411,6 +392,75 @@ pub fn record_recent(items: &mut Vec<SavedSongRecord>, mut record: SavedSongReco
 mod tests {
     use super::*;
     use crate::worker::Entry;
+
+    fn song(title: &str) -> SavedSongRecord {
+        SavedSongRecord {
+            id: format!("sig:{title}"),
+            title: title.into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        }
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("peartube-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp folder");
+        dir
+    }
+
+    #[test]
+    fn a_damaged_song_file_is_set_aside_and_new_likes_are_saved() {
+        let cut = br#"{"version":1,"items":[{"id":"sig:first","title":"fir"#;
+        let wrong_type = br#"{"version":1,"items":"first"}"#;
+        for (label, bytes) in [("liked-empty", &b""[..]), ("liked-cut", &cut[..]), ("liked-type", &wrong_type[..])] {
+            let dir = temp_dir(label);
+            let file = dir.join("liked-songs.json");
+            std::fs::write(&file, bytes).expect("write damaged file");
+            let (mut liked, _) = load_song_lists(&dir);
+            toggle_liked(&mut liked, song("second"));
+            save_collection_at(&file, &liked);
+            let kept = std::fs::read_dir(&dir)
+                .expect("list")
+                .flatten()
+                .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == bytes));
+            let saved = load_collection_at(&file);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(kept, "{label}: the damaged file was written over");
+            assert_eq!(saved.len(), 1, "{label}: the new like was not saved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_song_file_that_cannot_be_read_is_not_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("liked-unreadable");
+        let file = dir.join("liked-songs.json");
+        save_collection_at(&file, &[song("first")]);
+        let before = std::fs::read(&file).expect("read");
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).expect("mode");
+        mode(0o000);
+        let (mut liked, _) = load_song_lists(&dir);
+        toggle_liked(&mut liked, song("second"));
+        save_collection_at(&file, &liked);
+        mode(0o600);
+        let after = std::fs::read(&file).expect("read");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after == before, "the unreadable file was written over");
+    }
+
+    #[test]
+    fn a_like_after_a_start_with_a_locked_vault_keeps_the_earlier_likes() {
+        let dir = temp_dir("liked-start");
+        let file = dir.join("liked-songs.json");
+        save_collection_at(&file, &[song("first")]);
+        let (mut liked, _) = load_song_lists(&dir);
+        toggle_liked(&mut liked, song("second"));
+        save_collection_at(&file, &liked);
+        let titles: Vec<String> = load_collection_at(&file).into_iter().map(|s| s.title).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(titles, ["second", "first"]);
+    }
 
     fn mk_track_row(key: &str, id: &str, title: &str, artist: &str, album: &str, local: bool, size: u64) -> TrackRow {
         TrackRow {

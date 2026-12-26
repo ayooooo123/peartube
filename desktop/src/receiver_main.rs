@@ -11,6 +11,8 @@ mod qr;
 mod receiver_overlays;
 mod receiver_screens;
 mod receiver_state;
+#[cfg(test)]
+mod test_files;
 mod theme;
 mod video;
 
@@ -43,6 +45,7 @@ use peartube::playback_continuity::{
     ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_skip_credits_or_next_prompt,
     detect_skip_intro_prompt, is_persistent_notice, normalize_chapters,
 };
+use peartube::personal_files;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
@@ -50,9 +53,9 @@ use peartube::video_queue::{
     build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
-    AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
+    AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    account_storage, node_storage_dir, set_app_dir_name, worker,
+    engine_account, other_account_note, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -65,7 +68,7 @@ use crate::receiver_state::{
     TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
     TvWatchProgress, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
-    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history,
+    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
     network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings,
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
     seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, start_mode, step_overlay_index,
@@ -130,6 +133,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault: VaultStatus,
     pub(crate) account_sync: AccountSyncStatus,
     pub(crate) account_syncing: bool,
+    /// The newest Clear History, as the engine gives it for this device. A new watch entry gets a later time.
+    watch_cleared_at: u64,
     pub(crate) pair_status: PairStatus,
     pub(crate) pair_busy: bool,
     pub(crate) pair_error: Option<SharedString>,
@@ -252,7 +257,7 @@ impl Drop for TvReceiverApp {
 impl TvReceiverApp {
     fn new(name: String, open_auth: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let watch_history = load_watch_history();
+        let watch_history = load_watch_history(&DATA_DIR);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -300,7 +305,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
-            link: tv_link(&settings, account_storage(&node_storage_dir())),
+            link: tv_link(&settings, engine_account()),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -316,6 +321,7 @@ impl TvReceiverApp {
             vault: VaultStatus::default(),
             account_sync: AccountSyncStatus::default(),
             account_syncing: false,
+            watch_cleared_at: 0,
             pair_status: PairStatus::default(),
             pair_busy: false,
             pair_error: None,
@@ -435,7 +441,7 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let link = tv_link(&settings, account_storage(&node_storage_dir()));
+        let link = tv_link(&settings, engine_account());
         let started = match start_mode(&settings, link) {
             StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
                 Ok(st) => {
@@ -477,7 +483,12 @@ impl TvReceiverApp {
     }
 
     fn link_on_disk(&self) -> TvLink {
-        tv_link(&self.settings, account_storage(&node_storage_dir()))
+        tv_link(&self.settings, engine_account())
+    }
+
+    /// The headline and the explanation, if the account of this TV is not usable.
+    pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
+        self.link.notice_with(other_account_note())
     }
 
     /// The account is on the disk, but the engine cannot open it.
@@ -492,7 +503,7 @@ impl TvReceiverApp {
         if !self.link_on_disk().can_link() {
             self.link = TvLink::Unreadable;
         }
-        self.link.notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+        self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
     }
 
     /// Whether a pairing may start. If not, it says why.
@@ -1738,8 +1749,8 @@ impl TvReceiverApp {
         if dur_ms == 0 {
             return;
         }
-        let now_ms = now_epoch_ms();
         let id = if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() };
+        let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
         self.watch_history.insert(
             id.clone(),
             TvWatchProgress {
@@ -1747,10 +1758,10 @@ impl TvReceiverApp {
                 id: id.clone(),
                 position_ms: pos_ms,
                 duration_ms: dur_ms,
-                updated_at: now_ms / 1000,
+                updated_at: now_ms,
             },
         );
-        save_watch_history(&self.watch_history);
+        save_watch_history(&DATA_DIR, &self.watch_history);
         if self.link == TvLink::Linked && (!self.vault.configured || !self.vault.locked) {
             let key = entry.key.clone();
             cx.background_executor()
@@ -2037,7 +2048,7 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.set_error(detail, cx);
             return;
         }
@@ -2290,7 +2301,7 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
-        if let Some((_, detail)) = self.link.notice() {
+        if let Some((_, detail)) = self.account_notice() {
             self.vault_error = Some(detail.into());
             cx.notify();
             return;
@@ -2356,18 +2367,31 @@ impl TvReceiverApp {
         }
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
+        let sent: Value = self
+            .watch_history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "entryKey": w.entry_key, "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
             let status = w.account_sync_status().await.ok();
-            let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
-                w.account_state().await.ok()
-            } else {
-                None
-            };
+            let open = !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror);
+            let state = if open { w.account_state().await.ok() } else { None };
+            // Only the engine says which rows another device removed or cleared.
+            let plan =
+                if open { w.account_merge_plan(json!({ "watchHistory": &sent })).await.ok() } else { None };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.account_syncing = false;
                 if let Some(st) = status {
                     this.account_sync = st;
+                }
+                if let Some(plan) = plan {
+                    if remove_watched(&mut this.watch_history, &plan.watch_history.remove, &sent) {
+                        save_watch_history(&DATA_DIR, &this.watch_history);
+                    }
+                    this.watch_cleared_at = plan.watch_cleared_at;
+                    personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
                 }
                 if let Some(acc) = state {
                     this.apply_account_state(acc, window, cx);
@@ -2396,9 +2420,9 @@ impl TvReceiverApp {
             let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
             let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
             let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at * 1000) {
-                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd / 1000 });
-                save_watch_history(&self.watch_history);
+            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at) {
+                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd });
+                save_watch_history(&DATA_DIR, &self.watch_history);
             }
         }
         if changed {
@@ -2425,7 +2449,10 @@ impl TvReceiverApp {
             if let Ok(w) = worker()
                 && w.revoke_writer(&writer, false).await.is_ok()
             {
-                let _ = this.update(cx, |this, cx| this.refresh_account_meta(cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice("Removed. If someone else has this device, they may still get back in.", cx);
+                    this.refresh_account_meta(cx);
+                });
             }
         })
         .detach();
@@ -3674,6 +3701,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

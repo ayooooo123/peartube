@@ -1,4 +1,5 @@
-// Puts a film and a song into the own channel of a new node storage, for desktop/tests/ipc_media_read.rs.
+// Puts a film and a song into the own channel of a new node storage, for desktop/tests/ipc_media_read.rs. The last
+// line that it prints is that channel.
 //   node test/seed-library.mjs <storage dir> <film> <song>
 import { createReadStream } from 'node:fs'
 import createTestnet from 'hyperdht/testnet.js'
@@ -16,5 +17,7 @@ await node.publish(
   },
   createReadStream(song)
 )
+const { channel } = node.status()
 await node.close()
 await testnet.destroy()
+console.log(channel)

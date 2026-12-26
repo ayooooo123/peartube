@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.AtomicFile
 import android.util.Log
 import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
@@ -93,6 +94,8 @@ import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
 import com.peartube.shared.DiscoverAccountKeyLogic
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
 import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SimilarTitlesLogic
@@ -2261,16 +2264,19 @@ class TvModel(
      * file rules (no plaintext file once a vault is configured; cleared with watch history).
      */
     private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
-    private val _chapterFurthest = MutableStateFlow(loadChapterFurthest())
+    private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
     val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
     @Volatile private var chapterFurthestDirty = false
 
     /**
-     * With a vault the map lives sealed on this device ([SealedFurthest]). Its disk work runs on [diskIo] in order;
+     * With a vault the map lives sealed on this device ([SealedFile]). Its disk work runs on [diskIo] in order;
+     * [sealedFurthestWhole] is false while the sealed file does not open, so a save merges and never replaces it.
      * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
      */
-    private val sealedFurthestFile = File(castDir, SealedFurthest.FILE_NAME)
-    private val sealedFurthest = SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = ::writeSealedFurthest)
+    private val sealedFurthestFile = SealedFile.furthest(castDir)
+    private var sealedFurthestWhole = false
+    private val sealedFurthest =
+        SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = { sealedFurthestFile.save(it, sealedFurthestWhole) })
     @Volatile private var sealedFurthestLoaded = false
     private var sealedFurthestLoad: Job? = null
 
@@ -4089,11 +4095,8 @@ class TvModel(
                         _discoverCreators.value = res.creators
                         syncDiscoverFollowStates(res.creators)
                         val syncSource = matched?.source?.ifBlank { cleanSource } ?: cleanSource
-                        if (syncSource.isNotBlank() &&
-                            !_vaultStatus.value.locked &&
-                            _accountSyncStatus.value.open &&
-                            _accountSyncStatus.value.writable
-                        ) {
+                        // The engine keeps a write that the account cannot take yet, and sends it later.
+                        if (syncSource.isNotBlank()) {
                             val canonKey = DiscoverAccountKeyLogic.canonicalKey(
                                 syncSource,
                                 targetId,
@@ -4133,14 +4136,11 @@ class TvModel(
                             val srcName = creator.source.ifBlank { cleanSource }.ifBlank { "web" }
                             val cId = creator.id.ifBlank { creator.url }
                             val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
-                            if (accountKey.isNotBlank() &&
-                                !_vaultStatus.value.locked &&
-                                _accountSyncStatus.value.open &&
-                                _accountSyncStatus.value.writable
-                            ) {
+                            if (accountKey.isNotBlank()) {
                                 runCatching {
                                     worker.accountPut(
                                         accountKey,
+                                        // Without followedAt: that may be an old follow, and an unfollow since then would win.
                                         DiscoverAccountKeyLogic.buildAccountPayload(
                                             source = srcName,
                                             id = cId,
@@ -4148,7 +4148,6 @@ class TvModel(
                                             url = creator.url,
                                             handle = creator.handle,
                                             channelId = creator.channelId,
-                                            followedAt = creator.followedAt,
                                         ),
                                     )
                                 }
@@ -7860,9 +7859,9 @@ class TvModel(
     }
 
     /**
-     * Lock writes what is pending, then drops the map from memory. Unlock loads the sealed file, folds in any
-     * plaintext file, and seals the result; the plaintext file goes only after that write succeeds, so a failure
-     * keeps it for the next unlock.
+     * Lock writes what is pending, then drops the map from memory. Unlock seals any plaintext file and loads the
+     * sealed one; the plaintext file goes only after its own marks are written and read back, so a failure keeps it
+     * for the next unlock.
      */
     private fun followVaultForChapterFurthest(vault: VaultStatus) {
         if (!vault.configured) return
@@ -7878,9 +7877,16 @@ class TvModel(
         sealedFurthestLoad = scope.launch {
             val inMemory = _chapterFurthest.value
             val loaded = withContext(diskIo) {
-                sealedFurthest.load(readSealedFurthest())
-                for ((k, ms) in SealedFurthest.merge(loadChapterFurthest(), inMemory)) sealedFurthest.raise(k, ms)
-                if (sealedFurthest.flush()) runCatching { chapterFurthestFile.delete() }
+                val plain = readPlainFurthest()
+                // Not flush(): it also reports success for marks that only wait in memory after an earlier failure.
+                if (plain.value.isEmpty() || sealedFurthestFile.save(plain.value, whole = false)) {
+                    plain.retire(AtomicFile(chapterFurthestFile))
+                }
+                val disk = sealedFurthestFile.load()
+                sealedFurthestWhole = disk.whole
+                sealedFurthest.load(disk.value.orEmpty())
+                for ((k, ms) in inMemory) sealedFurthest.raise(k, ms)
+                sealedFurthest.flush()
                 sealedFurthest.current()
             }
             if (_vaultStatus.value.locked || loaded == null) return@launch
@@ -7891,22 +7897,9 @@ class TvModel(
         }
     }
 
-    private fun readSealedFurthest(): Map<String, Long> = runCatching {
-        if (!sealedFurthestFile.isFile) return@runCatching emptyMap()
-        SealedFurthest.open(sealedFurthestFile.readBytes(), SealedFurthest.keystoreKey()) ?: emptyMap()
-    }.getOrDefault(emptyMap())
-
-    /** True once [map] is sealed on disk (written to a temporary file, then renamed over the old one). */
-    private fun writeSealedFurthest(map: Map<String, Long>): Boolean = runCatching {
-        castDir.mkdirs()
-        val tmp = File(castDir, SealedFurthest.FILE_NAME + ".tmp")
-        tmp.writeBytes(SealedFurthest.seal(map, SealedFurthest.keystoreKey()))
-        check(tmp.renameTo(sealedFurthestFile)) { "rename failed" }
-    }.isSuccess
-
-    private fun loadChapterFurthest(): Map<String, Long> = runCatching {
-        if (!chapterFurthestFile.isFile) return@runCatching emptyMap()
-        val obj = JSONObject(chapterFurthestFile.readText())
-        buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } } }
-    }.getOrDefault(emptyMap())
+    private fun readPlainFurthest(): PlainRead<Map<String, Long>> =
+        PlainRead.of(AtomicFile(chapterFurthestFile), emptyMap()) { text, bad ->
+            val obj = JSONObject(text)
+            buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } ?: bad() } }
+        }
 }

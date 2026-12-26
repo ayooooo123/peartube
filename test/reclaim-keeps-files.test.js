@@ -291,6 +291,30 @@ test('a title deleted after a failed marker write does not come back', async (t)
   )
 })
 
+test('a title already in the library does not come back after a failed marker write', async (t) => {
+  const { dir, ops } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
+  const start = activeStore(t)
+  const node = await start()
+  // The library holds the old folder's only title before the reclaim, so there is nothing to copy.
+  await node.append(ops[0])
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [1])
+  const restore = patchFs(t, 'renameSync', (real, from, to) => {
+    if (String(to).includes('.migrated-to-')) throw new Error('the marker cannot be written')
+    return real(from, to)
+  })
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  restore()
+  assert.equal(existsSync(markerOf(node, dir)), false, 'the marker write failed')
+  await deleteFilm(node, FILMS[0])
+  assert.deepEqual(await titlesOf(node, FILMS.slice(0, 1)), [0])
+  await node.reclaimLegacyStorage({ legacyDirs: [dir] })
+  assert.equal(
+    (await titlesOf(node, FILMS.slice(0, 1)))[0],
+    0,
+    'a title already in the library comes back after a failed marker write'
+  )
+})
+
 test('a title is listed in the marker only after the library holds it', async (t) => {
   const { dir } = await oldFolder(t, { ids: FILMS.slice(0, 1) })
   const start = activeStore(t)

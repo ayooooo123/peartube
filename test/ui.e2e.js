@@ -1799,6 +1799,94 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
   }
 })
 
+// A relay updated without a token: what the page does in place of the controls that are off, and that the token it
+// offers is the only secret the owner needs afterwards.
+test(
+  'relay web UI without a token says how to set one, and works with that token',
+  { timeout: 180_000 },
+  async () => {
+    const dir = join(outDir, 'ui-audit/no-token')
+    mkdirSync(dir, { recursive: true })
+    const storage = mkdtempSync(join(tmpdir(), 'peartube-ui-no-token-'))
+    const stub = await startStub()
+    const apiPort = await freePort()
+    const env = {
+      PATH: process.env.PATH,
+      HOME: storage,
+      PEARTUBE_STORAGE: storage,
+      PEARTUBE_API_PORT: String(apiPort),
+      PEARTUBE_API_HOST: '127.0.0.1',
+      PEARTUBE_BOOTSTRAP: '127.0.0.1:1',
+      PEARTUBE_CINEMETA_URL: stub.base + '/cinemeta',
+      PEARTUBE_ALLOW_PRIVATE_URLS: '1'
+    }
+    let relay = await startRelay(env)
+    const base = 'http://127.0.0.1:' + apiPort
+    const results = async () => (await (await fetch(base + '/v1/entries')).json()).results
+    let browser = null
+    try {
+      browser = await launchBrowser()
+      const { evaluate } = browser
+      const { click, type, press, waitFor, waitApi, viewport, open, shot, tasteAudit } = drive(
+        browser,
+        base,
+        { screenshots: [] },
+        dir
+      )
+      const saved = await fetch(base + '/v1/acquire', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'clip:harbourwalk',
+          title: 'Harbour Walk',
+          source: { url: stub.base + '/media/clip30.mkv' }
+        })
+      })
+      assert.equal(saved.status, 200, 'a save needs no token')
+      const entry = await waitApi(async () => (await results())[0], 'the saved clip')
+
+      await viewport(390, 844, 'light')
+      await open('#channels')
+      const offered = await evaluate(`$('tokenHere').textContent`)
+      assert.match(offered, /PEARTUBE_API_TOKEN=[0-9a-f]{64}/, 'the line stands where linking was')
+      await tasteAudit('channels without a token')
+      await shot('channels')
+      await open('#settings')
+      await waitFor(`$('tokenCard')`, 'the steps on the settings page')
+      await tasteAudit('settings without a token')
+      await shot('settings')
+
+      // The page's own Delete control, put on this page: it stays, and says what is missing.
+      await evaluate(
+        `{ const b = deleteBtn(S.entries[0]); b.id = 'e2eDelete'; $('settingsBody').prepend(b) }`
+      )
+      await click('#e2eDelete')
+      await waitFor(`$('tokenDlg')?.open`, 'the steps in place of a removal')
+      await shot('delete')
+      await press('Escape')
+      assert.equal((await results()).length, 1, 'nothing was removed')
+
+      const token = (await evaluate(`tokenLine()`)).split('=')[1]
+      const ended = new Promise((resolve) => relay.once('exit', resolve))
+      relay.kill('SIGTERM')
+      await ended
+      relay = await startRelay({ ...env, PEARTUBE_API_TOKEN: token })
+      await open('#settings')
+      await waitFor(`!$('authForm').hidden`, 'the sign-in form')
+      await type('#tokenInput', token)
+      await press('Enter')
+      await waitFor(`S.settings && $('authForm').hidden && !$('tokenCard')`, 'the settings')
+      await open('#channels')
+      await waitFor(`!$('devicesWrap').hidden && !$('tokenHere')`, 'linking a device')
+      await evaluate(`removeEntries({ key: ${JSON.stringify(entry.key)} })`)
+      await waitApi(async () => (await results()).length === 0, 'the removal with the token')
+    } finally {
+      await browser?.close()
+      await stopRelay(relay, stub, [storage])
+    }
+  }
+)
+
 // The one library (design/unified-library.md). Each behaviour is one named check: `checks[name]` is true, or it is
 // what the page showed in place of what the design says. Every check runs, so one run names everything that is
 // missing, and the test fails once, at its end.
@@ -1813,8 +1901,8 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
   fakeUbit(binDir, stub.base)
   const apiPort = await freePort()
   const dhtPort = await freePort()
-  // No token: the page is the owner's because this machine opens it.
   const relay = await startRelay({
+    PEARTUBE_API_TOKEN: TOKEN,
     PATH: binDir + ':' + process.env.PATH,
     UBIT_BIN: join(binDir, 'ubit'),
     HOME: process.env.HOME,
@@ -1830,7 +1918,7 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
   const base = 'http://127.0.0.1:' + apiPort
   const getJson = async path => (await fetch(base + path)).json()
   const post = async (path, body) => {
-    const res = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    const res = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN }, body: JSON.stringify(body) })
     assert.equal(res.status, 200, 'POST ' + path)
     return res.json()
   }
@@ -1864,6 +1952,8 @@ test('relay web UI: one library with Home, Listen, Watch, Discover and Search', 
   try {
     await viewport(1440, 900, 'dark')
 
+    await open()
+    await evaluate(`localStorage.setItem('peartube.token', ${JSON.stringify(TOKEN)})`)
     // An empty library. A first visit opens Home, and each room says why it is empty and how to fill it.
     await open()
     await check('homeFirst', async () => same(await place(), { panel: 'home', room: 'Home', hash: '' }))

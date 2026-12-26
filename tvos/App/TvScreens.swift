@@ -1701,12 +1701,12 @@ struct TvProvidersView: View {
                 )
                 providerStatCard(
                     title: "Debrid Services",
-                    value: "\(model.relayStatus.debridCount) active",
+                    value: model.relayStatus.debridCount < 0 ? "Needs the relay's token" : "\(model.relayStatus.debridCount) active",
                     accent: TvColor.ink
                 )
                 providerStatCard(
                     title: "Indexers",
-                    value: "\(model.relayStatus.indexerCount) active",
+                    value: model.relayStatus.indexerCount < 0 ? "Needs the relay's token" : "\(model.relayStatus.indexerCount) active",
                     accent: TvColor.ink
                 )
                 providerStatCard(

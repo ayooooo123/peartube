@@ -55,6 +55,37 @@ const ownerPath = (path) =>
     !path.startsWith('/v1/discover/stream/') &&
     !path.startsWith('/v1/discover/sub/')) ||
   (path.startsWith('/v1/external') && !path.startsWith('/v1/external/stream/'))
+// Off without a token, unless the embedder says its loopback is its own (`state.loopbackOwner`: the apps' engine). A
+// proxy or a container's port forwarder can pass a stranger on as a home device, or as this machine, with nothing in the
+// request to tell them apart. So: the identity, linked devices, account, vault, diagnostics, saved keys, and what takes
+// something away from the channel's followers. A job's DELETE only stops a save or drops its row, so it stays.
+const tokenOnly = (req, path) =>
+  path === '/v1/settings' ||
+  path === '/v1/restart' ||
+  path === '/v1/diagnostics' ||
+  path.startsWith('/v1/identity') ||
+  path.startsWith('/v1/vault') ||
+  path.startsWith('/v1/account') ||
+  path.startsWith('/v1/pair') ||
+  path === '/v1/external/config' ||
+  path === '/v1/external/test' ||
+  path === '/v1/entries/remove' ||
+  path === '/v1/channel/publish' ||
+  path === '/v1/cache/clear' ||
+  (req.method === 'DELETE' && !path.startsWith('/v1/jobs/'))
+const LOOPBACK = /^(::ffff:)?127\.|^::1$/i
+// A request that carries one of these came through a proxy: its address and Host are the proxy's, not the client's.
+const PROXY_HEADERS = [
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'forwarded',
+  'via'
+]
+const viaProxy = (req) => PROXY_HEADERS.some((name) => req.headers[name] !== undefined)
+const SET_TOKEN =
+  'Set PEARTUBE_API_TOKEN to a long random text where the relay starts (Docker: -e PEARTUBE_API_TOKEN=<text>), restart it, and sign in with that text.'
 const isWrite = (req) => req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE'
 // On an open LAN relay (no token), a DNS-rebound page can send matching `Host` and `Origin` (`evil.example:8174`)
 // to `127.0.0.1` or `10.x`. Only an IP literal, `localhost` or `.local` counts as the relay's own host without a token.
@@ -417,17 +448,27 @@ export function createApi(state) {
   }
 
   const hasToken = (req) => safeEqual(req.headers.authorization, `Bearer ${state.apiToken}`)
-  const isOwner = (req) =>
-    sameOrigin(req) &&
-    (state.apiToken
-      ? hasToken(req)
-      : PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
+  const fromHome = (req) =>
+    !viaProxy(req) && PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host)
+  const isOwner = (req) => sameOrigin(req) && (state.apiToken ? hasToken(req) : fromHome(req))
+  const ownLoopback = (req) => Boolean(state.loopbackOwner) && LOOPBACK.test(remoteAddr(req))
   // The owner's routes: every write, plus settings and identity. With a token set, the token; without one, a private
-  // address whose `Host` is local (`localhost`, `.local`, or an IP literal, never a DNS-rebound public domain). Either
-  // way only from no page or the relay's own page: reads are open to players on other origins, writes never are.
-  function requireOwner(req) {
+  // address whose `Host` is local (`localhost`, `.local`, or an IP literal, never a DNS-rebound public domain), with no
+  // proxy in between, and never for `needsToken` routes (tokenOnly). Either way only from no page or the relay's own
+  // page: reads are open to players on other origins, writes never are.
+  function requireOwner(req, needsToken = false) {
     if (state.apiToken) {
       if (!hasToken(req)) throw Object.assign(new Error('Unauthorized'), { status: 401 })
+    } else if (viaProxy(req)) {
+      throw Object.assign(
+        new Error(`This relay has no token, so nobody can change it through a proxy. ${SET_TOKEN}`),
+        { status: 403 }
+      )
+    } else if (needsToken && !ownLoopback(req)) {
+      throw Object.assign(
+        new Error(`This relay has no token, so this is off over the network. ${SET_TOKEN}`),
+        { status: 403 }
+      )
     } else if (!PRIVATE_ADDR.test(remoteAddr(req))) {
       throw Object.assign(
         new Error('Set PEARTUBE_API_TOKEN to change this relay over the internet'),
@@ -448,13 +489,16 @@ export function createApi(state) {
   async function route(req, url) {
     const { node, acquirer } = state
     const path = url.pathname
-    if (isWrite(req) || ownerPath(path)) requireOwner(req)
-    // Whether this client may manage the relay without a token (the UI asks before showing settings).
-    const settingsOpen =
-      Boolean(state.apiToken) || (PRIVATE_ADDR.test(remoteAddr(req)) && localHost(req.headers.host))
+    if (isWrite(req) || ownerPath(path)) requireOwner(req, tokenOnly(req, path))
     if (req.method === 'GET' && path === '/v1/status') {
       const st = node ? { ...node.status(), ...state.extraStatus?.() } : state.fallbackStatus
-      return { ...st, tokenRequired: Boolean(state.apiToken), settingsOpen }
+      return {
+        ...st,
+        tokenRequired: Boolean(state.apiToken),
+        // Whether the settings open for this client, with the token when one is set (the UI asks before showing them).
+        settingsOpen: Boolean(state.apiToken) || (ownLoopback(req) && fromHome(req)),
+        ...(state.build && state.apiToken && isOwner(req) ? { build: state.build } : {})
+      }
     }
     if (req.method === 'GET' && path === '/v1/diagnostics') return diagnosticsReport(state)
     if (state.settings && (path === '/v1/settings' || path === '/v1/restart')) {

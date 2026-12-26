@@ -133,6 +133,7 @@ export async function openPeerApi({
   })
 
   const state = {
+    loopbackOwner: true, // this process's own app is what calls it there
     node,
     acquirer,
     mirror: null,

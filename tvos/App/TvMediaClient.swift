@@ -262,8 +262,10 @@ actor TvMediaClient {
         }
         let peers = (json["peers"] as? NSNumber)?.intValue ?? 0
         let version = (json["version"] as? String) ?? ""
-        var debridCount = 0
-        var indexerCount = 0
+        // This app sends no token, so a relay that asks for one, or is closed without one, never tells the counts.
+        let closed = json["tokenRequired"] as? Bool == true || json["settingsOpen"] as? Bool == false
+        var debridCount = closed ? -1 : 0
+        var indexerCount = closed ? -1 : 0
         if let extUrl = URL(string: "\(relay)/v1/external/config"),
            let extJson = await getJSONDict(url: extUrl, timeout: 6),
            let caps = extJson["capabilities"] as? [String: Any] {

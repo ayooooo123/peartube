@@ -233,7 +233,7 @@ test(
     assert.equal(putRes.status, 200)
 
     browser = await launchBrowser()
-    const page = await browser.openPage(relay.url)
+    const page = await browser.openPage(relay.url, { token: relay.token })
 
     await waitFor(() => page.evalJs('typeof extCfg !== "undefined" && Boolean(extCfg)'), {
       label: 'startup extCfg load'

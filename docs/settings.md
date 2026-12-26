@@ -51,7 +51,7 @@ saved in the UI or through the API overrides it until you put the env value back
 | `UBIT_CONFIG_DIR` | `<PEARTUBE_STORAGE>/ubit` | Config and scratch folder passed to `bare-ubit` / `ubit` |
 | `UBIT_BIN` | bundled `bare-ubit` | Override path or binary name for page link metadata and downloads |
 | `PEARTUBE_ALLOWED_PEERS` | none | Comma-separated 64-hex Noise public keys allowed through the swarm firewall |
-| `PEARTUBE_API_TOKEN` | none | Bearer token required for writes on `/v1/*` and to use the owner routes, such as `/v1/settings` and `/v1/identity`; see [HTTP API](http-api.md) for the exact rules |
+| `PEARTUBE_API_TOKEN` | none | Bearer token required for writes on `/v1/*` and to use the owner routes, such as `/v1/settings` and `/v1/identity`. Without one, settings, linking, restoring, the vault and removing are off, also after an update; see [HTTP API](http-api.md) for the exact rules |
 | `PEARTUBE_ALLOW_PRIVATE_URLS` | off | `1`: let direct downloads, feeds and link identification fetch from loopback and private (LAN, CGNAT, ULA) addresses. Off, those are refused at every redirect and after DNS resolution. Link-local addresses (`169.254.0.0/16`, `fe80::/10`, cloud metadata) are refused either way |
 | `PEARTUBE_CACHE_MAX_GB` | `0` | Limit of the playback cache in GB; `0` means no limit. Set it here or with `PUT /v1/settings` (`cacheMaxGb`); the web UI has no control for it |
 | `PEARTUBE_META_SOURCES` | none | Comma-separated keys of the metadata channels to follow |

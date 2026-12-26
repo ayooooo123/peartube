@@ -74,7 +74,8 @@ test('JS #1: POST /v1/cache/clear rejects malformed, oversized, and unspecified 
     acquirer: null,
     mirror: null,
     cast: null,
-    apiToken: null
+    apiToken: null,
+    loopbackOwner: true
   })
   await new Promise((resolve) => api.listen(0, '127.0.0.1', resolve))
   t.after(() => api.close())

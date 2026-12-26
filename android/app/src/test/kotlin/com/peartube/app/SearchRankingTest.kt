@@ -222,6 +222,102 @@ class SearchRankingTest {
     }
 
     @Test
+    fun stopWordsAloneNeverMatchAQueryWithAMeaningfulWord() {
+        val theTitles = listOf(
+            "Transformers: Dark of the Moon",
+            "The Godfather",
+            "The Matrix",
+            "Back to the Future",
+            "Lost in Translation",
+            "Pride and Prejudice",
+        )
+        val failures = mutableListOf<String>()
+        for (query in listOf("the waltons", "the waltns", "the office", "the bear", "weeds")) {
+            for (title in theTitles) {
+                val rel = SearchRanking.textRelevance(query, title)
+                if (rel != 0.0) failures += "\"$query\" scores $rel against \"$title\""
+            }
+        }
+        for ((query, title) in listOf(
+            "the waltons" to "The Waltons",
+            "the waltns" to "The Waltons",
+            "weeds" to "Weeds",
+            "the office" to "The Office",
+            "the bear" to "The Bear",
+            "lord of the rings" to "The Lord of the Rings: The Fellowship of the Ring",
+            "it" to "It",
+            "the the" to "The The",
+            "the" to "The The",
+        )) {
+            if (!SearchRanking.matches(query, title)) failures += "\"$query\" no longer finds \"$title\""
+        }
+        assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    private fun film(imdb: String, title: String) = LibraryTile(key = "imdb:$imdb", kind = LibraryKind.Movie, imdb = imdb, title = title)
+
+    private fun show(imdb: String, title: String, year: Int, rating: String = "7.5", type: String = "series") =
+        CatalogBrowseItem(imdbId = imdb, id = "imdb:$imdb", type = type, title = title, year = year, rating = rating)
+
+    @Test
+    fun oneWatchListRanksLibraryAndCatalogTitlesByRelevance() {
+        val merge = SearchRanking::class.java.methods.firstOrNull { it.name == "watchSearchHits" }
+        assertNotNull("SearchRanking puts library and catalog titles in one relevance-ordered list", merge)
+        fun hits(query: String, library: List<LibraryTile>, catalog: List<CatalogBrowseItem>): List<String> {
+            val ranked = SearchRanking.rankCatalogItems(query, catalog, library.mapNotNull { it.imdb }.toSet())
+            return (merge!!.invoke(SearchRanking, query, library, ranked) as List<*>).map { hit ->
+                "${hit!!.javaClass.simpleName}:${hit.javaClass.getMethod("getTitle").invoke(hit)}"
+            }
+        }
+        val library = listOf(
+            film("tt9000001", "Transformers: Dark of the Moon"),
+            film("tt9000002", "The Godfather"),
+            film("tt9000003", "The Matrix"),
+            film("tt9000004", "Back to the Future"),
+            film("tt9000005", "The Care Bears Movie"),
+            film("tt9000006", "The Italian Job"),
+            film("tt9000007", "The Lord of the Rings: The Return of the King"),
+        )
+        val waltons = show("tt9100001", "The Waltons", 1972, "7.9")
+        assertEquals(listOf("Catalog:The Waltons"), hits("the waltons", library, listOf(waltons)))
+        assertEquals(listOf("Catalog:The Waltons"), hits("the waltns", library, listOf(waltons)))
+        assertEquals(listOf("Catalog:Weeds"), hits("weeds", library, listOf(show("tt9100002", "Weeds", 2005))))
+        assertEquals(
+            listOf("Catalog:The Office", "Catalog:The Office"),
+            hits("the office", library, listOf(show("tt9100003", "The Office", 2005, "9.0"), show("tt9100004", "The Office", 2001, "8.1"))),
+        )
+        assertEquals("Catalog:The Bear", hits("the bear", library, listOf(show("tt9100005", "The Bear", 2022))).first())
+        assertEquals("Catalog:It", hits("it", library, listOf(show("tt9100006", "It", 2017, type = "movie"))).first())
+
+        // A title in both lists shows once, as the library copy.
+        val rings = hits(
+            "lord of the rings",
+            library,
+            listOf(
+                show("tt9100010", "The Lord of the Rings: The Fellowship of the Ring", 2001, "8.9", "movie"),
+                show("tt9000007", "The Lord of the Rings: The Return of the King", 2003, "9.0", "movie"),
+            ),
+        )
+        assertEquals(
+            setOf("Library:The Lord of the Rings: The Return of the King", "Catalog:The Lord of the Rings: The Fellowship of the Ring"),
+            rings.toSet(),
+        )
+        assertEquals(2, rings.size)
+
+        // On equal relevance the library copy goes first.
+        val ownWeeds = film("tt9200002", "Weeds")
+        assertEquals(
+            listOf("Library:Weeds", "Catalog:Weeds"),
+            hits("weeds", library + ownWeeds, listOf(show("tt9100002", "Weeds", 2005))),
+        )
+        // A title made only of stop words is still found, ahead of library titles that merely hold "the".
+        assertEquals(
+            "Catalog:The The",
+            hits("the the", library, listOf(show("tt9100011", "The The", 1983, type = "movie"))).first(),
+        )
+    }
+
+    @Test
     fun rankMusicResultRanksEstablishedArtistAboveZeroSubscriberStub() {
         val stub = YtmArtistSummary(
             browseId = "UCstub000000000000000001",

@@ -211,6 +211,25 @@ class TvExternalStreamingTest {
     }
 
     @Test
+    fun catalogArtHashUrlsKeepTheHashAndGetTheTitleFallback() {
+        val hash = "7".repeat(64)
+        val base = "http://127.0.0.1:8174"
+        // A catalog /v1/art/<hash> link alone would 404 when this device lacks the bytes; the title route falls back.
+        for (failClosed in listOf(false, true)) {
+            assertEquals(
+                "$base/v1/poster/tt0133093?hash=$hash",
+                TvImageCache.resolvePosterUrl("/v1/art/$hash", "tt0133093", base, failClosed),
+            )
+            assertEquals(
+                "$base/v1/backdrop/tt0133093?hash=$hash",
+                TvImageCache.resolveBackdropUrl("$base/v1/art/$hash", "imdb:tt0133093", base, failClosed),
+            )
+        }
+        // Art without an IMDb title keeps its hash URL.
+        assertEquals("$base/v1/art/$hash", TvImageCache.resolvePosterUrl("/v1/art/$hash", "mb:album-1", base, false))
+    }
+
+    @Test
     fun providerPatchAndTestBuildersMatchServerContractWithoutDoubleArrayOrKeepSentinel() {
         val existingIdx = listOf(
             ExternalIndexerConfig(

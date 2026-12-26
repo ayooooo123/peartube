@@ -1,0 +1,23 @@
+id: js-no-typeof-object-without-null
+valid:
+  - |
+    if (token && typeof token === 'object') return token.key
+  - |
+    if (typeof token === 'object' && token !== null) return token.key
+  - |
+    if (typeof token === 'object' && token) return token.key
+  - |
+    const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  - |
+    if (saved?.version === 1 && saved.checked && typeof saved.checked === 'object') return saved.checked
+  - |
+    const x = parsed?.channels && typeof parsed.channels === 'object' ? parsed.channels : {}
+  - |
+    const hasWasm = typeof WebAssembly === 'object'
+invalid:
+  - |
+    if (typeof token === 'object') return token.key
+  - |
+    if (typeof agent === 'object' && 'https' in agent) return agent.https
+  - |
+    const x = typeof item === 'object' ? item.url : ''

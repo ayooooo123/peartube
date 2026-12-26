@@ -2,6 +2,7 @@ package com.peartube.receiver
 
 import com.peartube.app.CatalogBrowseItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -342,5 +343,29 @@ class TvCinemaKitTest {
         assertEquals(3, nextEp.first().episode)
         assertEquals(0L, nextEp.first().positionMs)
         assertEquals(0L, nextEp.first().durationMs)
+    }
+
+    @Test
+    fun tvShelfShuffleForSessionIsStablePerSeedAndVariesAcrossSessions() {
+        val items = (1..16).map { idx ->
+            CatalogBrowseItem(id = "imdb:tt00001%02d".format(idx), imdbId = "tt00001%02d".format(idx), type = "movie", title = "Film $idx")
+        }
+
+        val first = TvShelfLogic.shuffleForSession(items, sessionSeed = 101L, scopeKey = "home_trending_movies")
+        val second = TvShelfLogic.shuffleForSession(items, sessionSeed = 101L, scopeKey = "home_trending_movies")
+        assertEquals(first, second)
+        assertEquals(items.toSet(), first.toSet())
+        assertNotEquals(items, first)
+
+        val differentSeed = TvShelfLogic.shuffleForSession(items, sessionSeed = 202L, scopeKey = "home_trending_movies")
+        val differentScope = TvShelfLogic.shuffleForSession(items, sessionSeed = 101L, scopeKey = "home_scifi_movies")
+        assertNotEquals(first, differentSeed)
+        assertNotEquals(first, differentScope)
+
+        val page0 = TvShelfLogic.shuffleForSession(items.take(8), sessionSeed = 101L, scopeKey = "home_trending_movies")
+        val page1 = TvShelfLogic.shuffleForSession(items.drop(6), sessionSeed = 101L, scopeKey = "home_trending_movies:skip:8")
+        val merged = TvShelfLogic.mergePageItems(page0, page1)
+        assertEquals(page0, merged.take(page0.size))
+        assertEquals(items.size, merged.size)
     }
 }

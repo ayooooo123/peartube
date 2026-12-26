@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -28,7 +28,7 @@ use crate::sleeves::{
     hero_secondary_btn, optical_hairline_color,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, contract_ids, divider, float_edge,
 };
 
 fn track_quality_info(row: &TrackRow) -> Option<(u32, &'static str)> {
@@ -81,12 +81,6 @@ fn compare_track_rows(
             // Ascending = highest quality first (matching sketch), unknown last in both directions.
             compare_opt_u64(qa, qb, !asc)
         }
-        TrackSortCol::Size => {
-            let sa = (a.entry.size > 0).then_some(a.entry.size);
-            let sb = (b.entry.size > 0).then_some(b.entry.size);
-            // Ascending = largest first (matching sketch), unknown last in both directions.
-            compare_opt_u64(sa, sb, !asc)
-        }
         TrackSortCol::Time => {
             let da = durations.get(&a.entry.key).copied().filter(|&d| d > 0);
             let db = durations.get(&b.entry.key).copied().filter(|&d| d > 0);
@@ -95,40 +89,41 @@ fn compare_track_rows(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn sort_track_rows<'a>(
-    tracks: &[&'a TrackRow],
+/// Indices of the tracks a view lists, narrowed by "Saved here" and the filter text, in view order.
+fn track_indices(
+    tracks: &[TrackRow],
+    saved_only: bool,
     query: &str,
-    sort_col: TrackSortCol,
-    asc: bool,
+    (sort_col, asc): (TrackSortCol, bool),
     durations: &HashMap<String, u64>,
-) -> Vec<&'a TrackRow> {
+) -> Vec<usize> {
     let q = query.trim().to_lowercase();
-    let mut indexed: Vec<(usize, &'a TrackRow)> = tracks
+    let mut indices: Vec<usize> = tracks
         .iter()
-        .copied()
-        .filter(|t| {
+        .enumerate()
+        .filter(|(_, t)| !saved_only || t.saved)
+        .filter(|(_, t)| {
             q.is_empty()
                 || t.track_name.to_lowercase().contains(&q)
                 || t.artist.to_lowercase().contains(&q)
                 || t.album_title.to_lowercase().contains(&q)
         })
-        .enumerate()
+        .map(|(i, _)| i)
         .collect();
-
     if sort_col == TrackSortCol::Order {
         if !asc {
-            indexed.reverse();
+            indices.reverse();
         }
-        return indexed.into_iter().map(|(_, r)| r).collect();
+    } else {
+        // Stable: equal tracks keep catalog order.
+        indices.sort_by(|&a, &b| compare_track_rows(&tracks[a], &tracks[b], sort_col, asc, durations));
     }
+    indices
+}
 
-    indexed.sort_by(|(ia, a), (ib, b)| {
-        let ord = compare_track_rows(a, b, sort_col, asc, durations);
-        if ord == Ordering::Equal { ia.cmp(ib) } else { ord }
-    });
-
-    indexed.into_iter().map(|(_, r)| r).collect()
+/// What "Shuffle all" plays: the listed tracks that can start.
+fn shuffle_pool<'a>(tracks: &'a [TrackRow], listed: &'a [usize]) -> impl Iterator<Item = &'a TrackRow> {
+    listed.iter().filter_map(|&i| tracks.get(i)).filter(|t| t.is_playable())
 }
 
 impl PearTube {
@@ -169,13 +164,13 @@ impl PearTube {
                     .bg(if is_active {
                         rgb(PEARL).into()
                     } else {
-                        hsla(0., 0., 1., 0.05)
+                        Hsla::from(rgb(CARD_ELEVATED))
                     })
                     .border_1()
                     .border_color(if is_active {
                         Hsla::from(rgb(PEARL))
                     } else {
-                        GLASS_BORDER
+                        transparent_black()
                     })
                     .text_xs()
                     .font_weight(if is_active { FontWeight::BOLD } else { FontWeight::MEDIUM })
@@ -415,24 +410,12 @@ impl PearTube {
             .collect();
         let has_unfiltered_tracks = self.catalog.tracks.iter().any(|t| !saved_only || t.saved);
         let has_query = tab == ListenTab::Tracks && !self.track_filter.read(cx).value().trim().is_empty();
-        let track_indices = if tab == ListenTab::Tracks {
-            self.filtered_track_indices(cx)
-        } else {
-            Vec::new()
-        };
-        let has_tracks = if tab == ListenTab::Tracks {
-            !track_indices.is_empty()
-        } else {
-            has_unfiltered_tracks
-        };
-
-        let count_text = match tab {
-            ListenTab::ForYou => plural(self.catalog.albums.len(), "album", "albums"),
-            ListenTab::Liked => plural(self.liked_songs.len(), "song", "songs"),
+        let listed = self.listed_track_indices(&tab, cx);
+        let count = (saved_only || has_query).then(|| match tab {
             ListenTab::Albums => plural(album_indices.len(), "album", "albums"),
             ListenTab::Artists => plural(artist_indices.len(), "artist", "artists"),
-            ListenTab::Tracks => plural(track_indices.len(), "track", "tracks"),
-        };
+            _ => plural(listed.len(), "track", "tracks"),
+        });
 
         let header = v_flex()
             .gap_3()
@@ -447,13 +430,35 @@ impl PearTube {
                     }),
             )
             .child(self.render_listen_scope_strip(&tab, cx))
-            .child(self.render_listen_header(&tab, &count_text, has_tracks, cx));
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(self.render_shuffle_all(&tab, &listed, cx))
+                            .when_some(count, |row, text| row.child(div().text_sm().text_color(rgb(DIM)).child(text))),
+                    )
+                    .child(
+                        Checkbox::new("listen-saved-only")
+                            .checked(saved_only)
+                            .label("Saved here")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.listen_saved_only = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            );
 
         let body: AnyElement = match tab {
             ListenTab::Albums => self.render_albums_grid(album_indices, window, cx).into_any_element(),
             ListenTab::Artists => self.render_artists_grid(artist_indices, window, cx).into_any_element(),
             ListenTab::Tracks => self
-                .render_tracks_table(track_indices, has_unfiltered_tracks, has_query, cx)
+                .render_tracks_table(listed, has_unfiltered_tracks, has_query, cx)
                 .into_any_element(),
             ListenTab::ForYou | ListenTab::Liked => div().into_any_element(),
         };
@@ -585,7 +590,11 @@ impl PearTube {
                                 row.child(self.render_listen_mode_switch(false, cx))
                             }),
                     )
-                    .child(self.render_listen_scope_strip(&ListenTab::ForYou, cx)),
+                    .child(self.render_listen_scope_strip(&ListenTab::ForYou, cx))
+                    .when(has_any_music, |col| {
+                        let listed = self.listed_track_indices(&ListenTab::ForYou, cx);
+                        col.child(h_flex().child(self.render_shuffle_all(&ListenTab::ForYou, &listed, cx)))
+                    }),
             )
             .when(is_read_only && !has_any_music, |col| {
                 col.child(
@@ -612,10 +621,8 @@ impl PearTube {
                     .justify_between()
                     .rounded(px(18.))
                     .bg(liked_hero_bg)
-                    .border_1()
-                    .border_color(optical_hairline_color())
                     .cursor_pointer()
-                    .hover(|s| s.border_color(hsla(256. / 360., 0.85, 0.74, 0.44)))
+                    .hover(|s| s.opacity(0.92))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_room(Room::Listen(ListenTab::Liked), cx);
                     }))
@@ -1088,16 +1095,16 @@ impl PearTube {
                             .bg(if is_playing {
                                 hsla(256. / 360., 0.85, 0.72, 0.14)
                             } else {
-                                hsla(0., 0., 1., 0.03)
+                                Hsla::from(rgb(CARD_ELEVATED))
                             })
                             .border_1()
                             .border_color(if is_playing {
                                 hsla(256. / 360., 0.85, 0.72, 0.36)
                             } else {
-                                hsla(0., 0., 1., 0.06)
+                                transparent_black()
                             })
                             .cursor_pointer()
-                            .hover(|s| s.bg(hsla(0., 0., 1., 0.07)))
+                            .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.play_saved_songs_at(
                                     &list_for_click,
@@ -1299,9 +1306,9 @@ impl PearTube {
                 .px_3()
                 .py_1()
                 .rounded(px(99.))
-                .bg(if active { rgb(PEARL).into() } else { hsla(0., 0., 1., 0.05) })
+                .bg(if active { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
                 .border_1()
-                .border_color(if active { Hsla::from(rgb(PEARL)) } else { GLASS_BORDER })
+                .border_color(if active { Hsla::from(rgb(PEARL)) } else { transparent_black() })
                 .text_xs()
                 .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
                 .text_color(if active { rgb(PEARL_INK) } else { rgb(DIM) })
@@ -1412,9 +1419,7 @@ impl PearTube {
                         .justify_between()
                         .gap_3()
                         .rounded(px(12.))
-                        .bg(hsla(228. / 360., 0.24, 0.12, 0.92))
-                        .border_1()
-                        .border_color(optical_hairline_color())
+                        .bg(rgb(CARD_ELEVATED))
                         .child(
                             div()
                                 .text_xs()
@@ -1503,7 +1508,7 @@ impl PearTube {
             } else {
                 v_flex()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .children(visible.into_iter().enumerate().map(|(idx, rec)| {
                         let is_cur = cur_id.as_deref() == Some(rec.id.as_str());
                         let local_row = rec.resolve_in_catalog(&self.catalog);
@@ -1525,7 +1530,7 @@ impl PearTube {
                             .px_3()
                             .py_2()
                             .border_b_1()
-                            .border_color(hsla(0., 0., 1., 0.05))
+                            .border_color(divider())
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(0., 0., 1., 0.04)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1617,9 +1622,7 @@ impl PearTube {
             .p_1()
             .gap_1()
             .rounded(px(99.))
-            .bg(hsla(0., 0., 1., 0.05))
-            .border_1()
-            .border_color(GLASS_BORDER)
+            .bg(rgb(CARD_ELEVATED))
             .child(
                 div()
                     .id("listen-mode-browse")
@@ -1660,98 +1663,37 @@ impl PearTube {
             )
     }
 
-    pub fn play_listen_tracks(
-        &mut self,
-        tab: ListenTab,
-        shuffle_override: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (items, label) = if tab == ListenTab::Tracks {
-            let indices = self.filtered_track_indices(cx);
-            let list: Vec<TrackItem> = indices
-                .iter()
-                .filter_map(|&i| self.catalog.tracks.get(i))
-                .map(TrackItem::from_track_row)
-                .collect();
-            (list, "Tracks".to_string())
-        } else {
-            let saved_only = self.listen_saved_only;
-            let list: Vec<TrackItem> = self
-                .catalog
-                .tracks
-                .iter()
-                .filter(|t| !saved_only || t.saved)
-                .map(TrackItem::from_track_row)
-                .collect();
-            (list, "Library".to_string())
-        };
-        self.play_music_list(items, 0, label, shuffle_override, window, cx);
+    /// The tracks behind a view. For You has no "Saved here" switch, so it always means the whole library.
+    fn listed_track_indices(&self, tab: &ListenTab, cx: &Context<Self>) -> Vec<usize> {
+        match tab {
+            ListenTab::Tracks => self.filtered_track_indices(cx),
+            ListenTab::ForYou => (0..self.catalog.tracks.len()).collect(),
+            _ => track_indices(
+                &self.catalog.tracks,
+                self.listen_saved_only,
+                "",
+                (TrackSortCol::Order, true),
+                &self.track_durations,
+            ),
+        }
     }
 
-    fn render_listen_header(
-        &self,
-        tab: &ListenTab,
-        count_text: &str,
-        has_tracks: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let saved_only = self.listen_saved_only;
-        let waiting = self.music_queue.current().is_some() && !self.music_is_playing();
-        let tab_play = tab.clone();
-        let tab_shuf = tab.clone();
+    fn shuffle_all(&mut self, tab: &ListenTab, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.listed_track_indices(tab, cx);
+        let items = shuffle_pool(&self.catalog.tracks, &listed).map(TrackItem::from_track_row).collect();
+        self.play_music_list(items, 0, "Library".to_string(), Some(true), window, cx);
+    }
 
-        h_flex()
-            .justify_between()
-            .items_center()
-            .flex_wrap()
-            .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_3()
-                    .when(has_tracks || waiting, |row| {
-                        let primary_btn = if waiting {
-                            Button::new("listen-top-play")
-                                .primary()
-                                .small()
-                                .icon(Icon::new(Lucide::Play))
-                                .label("Resume")
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_music_play(window, cx)))
-                        } else {
-                            Button::new("listen-top-play")
-                                .primary()
-                                .small()
-                                .icon(Icon::new(Lucide::Play))
-                                .label("Play all")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.play_listen_tracks(tab_play.clone(), Some(false), window, cx);
-                                }))
-                        };
-                        row.child(primary_btn).when(has_tracks, |r| {
-                            r.child(
-                                Button::new("listen-top-shuffle")
-                                    .small()
-                                    .icon(Icon::new(Lucide::Shuffle))
-                                    .label("Shuffle")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.play_listen_tracks(tab_shuf.clone(), Some(true), window, cx);
-                                    })),
-                            )
-                        })
-                    })
-                    .child(div().text_sm().text_color(rgb(DIM)).child(count_text.to_string())),
-            )
-            .child(
-                Checkbox::new("listen-saved-only")
-                    .checked(saved_only)
-                    .label("Saved here")
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.listen_saved_only = *checked;
-                        cx.notify();
-                    })),
-            )
+    /// Stays in place, dimmed, when nothing listed can play.
+    fn render_shuffle_all(&self, tab: &ListenTab, listed: &[usize], cx: &mut Context<Self>) -> Button {
+        let tab = tab.clone();
+        Button::new(contract_ids::LIBRARY_SHUFFLE_ALL)
+            .primary()
+            .rounded(px(99.))
+            .icon(Icon::new(Lucide::Shuffle))
+            .label("Shuffle all")
+            .disabled(shuffle_pool(&self.catalog.tracks, listed).next().is_none())
+            .on_click(cx.listener(move |this, _, window, cx| this.shuffle_all(&tab, window, cx)))
     }
 
     fn render_album_card(&self, album: &AlbumTile, playing_album_key: Option<&str>, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1912,39 +1854,13 @@ impl PearTube {
     }
 
     pub fn filtered_track_indices(&self, cx: &Context<Self>) -> Vec<usize> {
-        let saved_only = self.listen_saved_only;
-        let q = self.track_filter.read(cx).value().trim().to_lowercase();
-        let mut indexed: Vec<(usize, usize)> = self
-            .catalog
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !saved_only || t.saved)
-            .filter(|(_, t)| {
-                q.is_empty()
-                    || t.track_name.to_lowercase().contains(&q)
-                    || t.artist.to_lowercase().contains(&q)
-                    || t.album_title.to_lowercase().contains(&q)
-            })
-            .map(|(cat_idx, _)| cat_idx)
-            .enumerate()
-            .collect();
-
-        let (sort_col, asc) = self.track_sort;
-        if sort_col == TrackSortCol::Order {
-            if !asc {
-                indexed.reverse();
-            }
-            return indexed.into_iter().map(|(_, cat_idx)| cat_idx).collect();
-        }
-
-        let tracks = &self.catalog.tracks;
-        let durations = &self.track_durations;
-        indexed.sort_by(|&(ia, ai), &(ib, bi)| {
-            let ord = compare_track_rows(&tracks[ai], &tracks[bi], sort_col, asc, durations);
-            if ord == Ordering::Equal { ia.cmp(&ib) } else { ord }
-        });
-        indexed.into_iter().map(|(_, cat_idx)| cat_idx).collect()
+        track_indices(
+            &self.catalog.tracks,
+            self.listen_saved_only,
+            &self.track_filter.read(cx).value(),
+            self.track_sort,
+            &self.track_durations,
+        )
     }
 
     pub fn play_tracks_view_at(&mut self, entry_key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2022,13 +1938,12 @@ impl PearTube {
                         .py_2()
                         .gap_3()
                         .border_b_1()
-                        .border_color(rgb(LINE))
+                        .border_color(divider())
                         .child(div().w(px(36.)).child(sort_header("sort-order", "#", TrackSortCol::Order, true, cx)))
                         .child(div().flex_1().min_w_0().child(sort_header("sort-title", "Title", TrackSortCol::Title, false, cx)))
                         .child(div().w(px(150.)).child(sort_header("sort-artist", "Artist", TrackSortCol::Artist, false, cx)))
                         .child(div().w(px(150.)).child(sort_header("sort-album", "Album", TrackSortCol::Album, false, cx)))
                         .child(div().w(px(120.)).child(sort_header("sort-quality", "Quality", TrackSortCol::Quality, false, cx)))
-                        .child(div().w(px(74.)).child(sort_header("sort-size", "Size", TrackSortCol::Size, true, cx)))
                         .child(div().w(px(58.)).child(sort_header("sort-time", "Time", TrackSortCol::Time, true, cx)))
                         .child(div().w(px(32.)))
                         .child(div().w(px(32.))),
@@ -2082,7 +1997,6 @@ impl PearTube {
         let alb_key = row.album_key.clone();
         let w = cx.entity().downgrade();
         let quality_text = track_quality_info(row).map(|(_, q)| q).unwrap_or("");
-        let size_text = if row.entry.size > 0 { format_bytes(row.entry.size) } else { String::new() };
         let time_text = self
             .track_durations
             .get(&row.entry.key)
@@ -2099,7 +2013,7 @@ impl PearTube {
                 .py_2()
                 .gap_3()
                 .border_b_1()
-                .border_color(hsla(0., 0., 1., 0.04))
+                .border_color(divider())
                 .cursor_pointer()
                 .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2127,7 +2041,6 @@ impl PearTube {
                 .child(div().w(px(150.)).text_xs().text_color(rgb(DIM)).truncate().child(row.artist.clone()))
                 .child(div().w(px(150.)).text_xs().text_color(rgb(DIM)).truncate().child(row.album_title.clone()))
                 .child(div().w(px(120.)).text_xs().text_color(rgb(DIM)).truncate().child(quality_text))
-                .child(div().w(px(74.)).text_xs().text_color(rgb(DIM)).text_right().child(size_text))
                 .child(div().w(px(58.)).text_xs().text_color(rgb(DIM)).text_right().child(time_text))
                 .child(
                     div()
@@ -2381,7 +2294,7 @@ impl PearTube {
                 detail_column().gap_6().child(
                     v_flex()
                         .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(divider())
                     .children(tracks.iter().enumerate().map(|(idx, item)| {
                         let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
                         let is_liked = self.is_track_liked(item);
@@ -2406,7 +2319,7 @@ impl PearTube {
                             .px_3()
                             .py_2p5()
                             .border_b_1()
-                            .border_color(hsla(0., 0., 1., 0.05))
+                            .border_color(divider())
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2617,9 +2530,9 @@ impl PearTube {
                         .p_3()
                         .gap_2()
                         .rounded(px(12.))
-                        .bg(hsla(228. / 360., 0.24, 0.09, 0.94))
+                        .bg(rgb(CARD_ELEVATED))
                         .border_1()
-                        .border_color(optical_hairline_color())
+                        .border_color(float_edge())
                         .shadow_lg()
                         .child(row("Origin", origin_name))
                         .child(row(
@@ -2776,7 +2689,7 @@ impl PearTube {
                     .child(
                         v_flex()
                             .border_t_1()
-                            .border_color(rgb(LINE))
+                            .border_color(divider())
                             .children(all_tracks.iter().enumerate().take(shown_count).map(|(idx, item)| {
                                 let is_cur = current_key.as_deref() == Some(item.entry.key.as_str());
                                 let is_liked = self.is_track_liked(item);
@@ -2789,7 +2702,7 @@ impl PearTube {
                                     .px_3()
                                     .py_2()
                                     .border_b_1()
-                                    .border_color(hsla(0., 0., 1., 0.05))
+                                    .border_color(divider())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(hsla(0., 0., 1., 0.03)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2863,13 +2776,12 @@ mod tests {
 
     use peartube::worker::Entry;
 
-    use super::{TrackRow, TrackSortCol, sort_track_rows};
+    use super::{TrackRow, TrackSortCol, shuffle_pool, track_indices};
 
-    fn mk_row(key: &str, name: &str, size: u64, is_yt: bool) -> TrackRow {
+    fn mk_row(key: &str, name: &str, is_yt: bool) -> TrackRow {
         TrackRow {
             entry: Entry {
                 key: key.to_string(),
-                size,
                 ..Entry::default()
             },
             album_key: "alb:1".to_string(),
@@ -2886,31 +2798,53 @@ mod tests {
     }
 
     #[test]
-    fn unknown_quality_size_and_time_sort_last_in_both_directions() {
-        let a = mk_row("a", "Alpha", 5_000, true);
-        let b = mk_row("b", "Beta", 0, false);
-        let c = mk_row("c", "Gamma", 2_000, false);
-        let all = vec![&a, &b, &c];
-        let mut durs = HashMap::new();
-        durs.insert("a".to_string(), 240);
-        durs.insert("c".to_string(), 120);
-
-        // Size: b (0 = unknown) is always last
-        let sz_asc = sort_track_rows(&all, "", TrackSortCol::Size, true, &durs);
-        assert_eq!(sz_asc.iter().map(|r| r.entry.key.as_str()).collect::<Vec<_>>(), vec!["a", "c", "b"]);
-        let sz_desc = sort_track_rows(&all, "", TrackSortCol::Size, false, &durs);
-        assert_eq!(sz_desc.iter().map(|r| r.entry.key.as_str()).collect::<Vec<_>>(), vec!["c", "a", "b"]);
+    fn unknown_quality_and_time_sort_last_in_both_directions() {
+        let all = [mk_row("a", "Alpha", true), mk_row("b", "Beta", false), mk_row("c", "Gamma", false)];
+        let durs = HashMap::from([("a".to_string(), 240), ("c".to_string(), 120)]);
+        let sorted = |col, asc| track_indices(&all, false, "", (col, asc), &durs);
 
         // Time: b (missing) is always last
-        let tm_asc = sort_track_rows(&all, "", TrackSortCol::Time, true, &durs);
-        assert_eq!(tm_asc.iter().map(|r| r.entry.key.as_str()).collect::<Vec<_>>(), vec!["a", "c", "b"]);
-        let tm_desc = sort_track_rows(&all, "", TrackSortCol::Time, false, &durs);
-        assert_eq!(tm_desc.iter().map(|r| r.entry.key.as_str()).collect::<Vec<_>>(), vec!["c", "a", "b"]);
+        assert_eq!(sorted(TrackSortCol::Time, true), [0, 2, 1]);
+        assert_eq!(sorted(TrackSortCol::Time, false), [2, 0, 1]);
 
         // Quality: known (a) comes before unknowns (b, c) in both directions
-        let q_asc = sort_track_rows(&all, "", TrackSortCol::Quality, true, &durs);
-        assert_eq!(q_asc[0].entry.key, "a");
-        let q_desc = sort_track_rows(&all, "", TrackSortCol::Quality, false, &durs);
-        assert_eq!(q_desc[0].entry.key, "a");
+        assert_eq!(sorted(TrackSortCol::Quality, true)[0], 0);
+        assert_eq!(sorted(TrackSortCol::Quality, false)[0], 0);
+    }
+
+    #[test]
+    fn shuffle_pool_follows_the_narrowed_list_and_drops_tracks_that_cannot_play() {
+        let mut remote = mk_row("remote", "Alpha One", false);
+        remote.saved = false;
+        let mut locked = mk_row("locked", "Alpha Two", false);
+        locked.entry.locked = true;
+        let mut no_peers = mk_row("no-peers", "Alpha Three", false);
+        no_peers.entry.swarm_state = "settled".to_string();
+        no_peers.entry.playable = Some(false);
+        // Still looking for peers: the engine cannot say yet, so the track stays in.
+        remote.entry.swarm_state = "discovering".to_string();
+        remote.entry.playable = Some(false);
+        let all = [
+            mk_row("saved", "Alpha Four", false),
+            remote,
+            locked,
+            no_peers,
+            mk_row("external:no-url", "Alpha Five", false),
+            mk_row("other", "Beta", false),
+        ];
+        let pool = |saved_only, query| {
+            let listed =
+                track_indices(&all, saved_only, query, (TrackSortCol::Order, true), &HashMap::new());
+            shuffle_pool(&all, &listed).map(|t| t.entry.key.clone()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(pool(false, ""), ["saved", "remote", "other"]);
+        assert_eq!(pool(true, ""), ["saved", "other"]);
+        assert_eq!(pool(false, " ALPHA "), ["saved", "remote"]);
+        assert_eq!(pool(true, "alpha"), ["saved"]);
+        assert!(pool(false, "no such track").is_empty());
+        // Listed, but nothing in it can start: the button is off here too.
+        assert!(pool(false, "alpha two").is_empty());
+        assert!(shuffle_pool(&[], &[]).next().is_none());
     }
 }

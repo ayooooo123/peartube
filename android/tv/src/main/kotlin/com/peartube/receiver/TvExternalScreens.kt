@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -158,6 +159,8 @@ fun TvSourcesPickerOverlay(model: TvModel) {
     val externalConfig by model.externalConfig.collectAsState()
     val resolvingId by model.resolvingCandidateId.collectAsState()
     val savingId by model.savingCandidateId.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
+    val isGuest = firstRunState.accountMode.isGuestLike
     val target = searchState.target ?: return
     val result = searchState.result
     val debridCount = externalConfig?.capabilities?.debridCount ?: 0
@@ -197,8 +200,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TvBanner(text = err, isError = true)
                 TvFocusButton("Open Provider Settings", onClick = {
-                    model.closeSourcesPicker()
-                    model.selectTab(TvTab.Providers)
+                    model.openTabFromOverlay(TvTab.Providers)
                 })
             }
         }
@@ -215,9 +217,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvSurface)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -231,18 +231,16 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             )
                         }
                         TvFocusButton("Play", primary = true, onClick = {
-                            model.closeSourcesPicker()
-                            model.playLibraryEntry(entry)
+                            model.playPickerLibraryEntry(entry)
                         })
                     }
                 }
-                items(result.peartube.global, key = { "glob_${it.id}_${it.title}" }) { hit ->
+                // Two copies of one video in a blob share id and title; the engine's key names the byte range.
+                items(result.peartube.global, key = { "glob_${it.key}" }) { hit ->
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvSurface)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -270,19 +268,33 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                     }
                     Text(headerText, color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
+                if (isGuest) {
+                    item {
+                        TvGuestChannelGate(
+                            onLinkTv = {
+                                model.closeSourcesPicker()
+                                model.startLinkCandidate()
+                            },
+                            containerColor = TvSurface,
+                        )
+                    }
+                }
                 items(playable, key = { it.id }) { cand ->
                     val localTorrentOnly = cand.kind.equals("magnet", ignoreCase = true) && !cand.cached && debridCount == 0
-                    val canSaveRelay = result?.homeRelayConfigured == true && !localTorrentOnly
+                    val canSaveRelay = !isGuest && result?.homeRelayConfigured == true && !localTorrentOnly
                     TvExternalCandidateRow(
                         candidate = cand,
                         resolving = resolvingId == cand.id || searchState.resolvingCandidateId == cand.id,
                         saving = savingId == cand.id || searchState.savingCandidateId == cand.id,
                         homeRelayConfigured = canSaveRelay,
                         onPlay = { model.playExternalCandidate(cand) },
-                        onSaveLocal = { model.saveExternalCandidate(cand, target = "local") },
+                        onSaveLocal = if (isGuest) null else {
+                            { model.saveExternalCandidate(cand, target = "local") }
+                        },
                         onSaveRelay = if (canSaveRelay) {
                             { model.saveExternalCandidate(cand, target = "relay") }
                         } else null,
+                        containerColor = TvSurface,
                     )
                 }
             } else if (!searchState.busy && result != null && result.peartube.isEmpty) {
@@ -302,8 +314,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                             fontSize = 13.sp,
                         )
                         TvFocusButton("Configure Providers", primary = true, onClick = {
-                            model.closeSourcesPicker()
-                            model.selectTab(TvTab.Providers)
+                            model.openTabFromOverlay(TvTab.Providers)
                         })
                     }
                 }
@@ -321,9 +332,7 @@ fun TvSourcesPickerOverlay(model: TvModel) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(TvSurface)
-                                .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                                .tvPanel(RoundedCornerShape(12.dp), TvSurface)
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -364,18 +373,18 @@ fun TvExternalCandidateRow(
     saving: Boolean,
     homeRelayConfigured: Boolean,
     onPlay: () -> Unit,
-    onSaveLocal: () -> Unit,
+    onSaveLocal: (() -> Unit)?,
     onSaveRelay: (() -> Unit)?,
+    containerColor: Color = TvCardElevated,
 ) {
     val qualityTag = candidate.resolution.ifBlank { candidate.quality }.ifBlank {
         if (candidate.isP2pMagnet) "P2P" else "HD"
     }
+    val innerTone = if (containerColor == TvSurface) TvBg.copy(alpha = 0.55f) else TvSurface
     Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(TvCardElevated.copy(alpha = 0.84f))
-            .border(1.dp, TvWhite.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .tvPanel(RoundedCornerShape(14.dp), containerColor)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -384,9 +393,10 @@ fun TvExternalCandidateRow(
         Column(
             modifier = Modifier
                 .width(74.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (candidate.cached) TvBrandSoft.copy(alpha = 0.90f) else TvSurface)
-                .border(1.dp, if (candidate.cached) TvBrand.copy(alpha = 0.55f) else TvLine, RoundedCornerShape(10.dp))
+                .tvPanel(
+                    RoundedCornerShape(10.dp),
+                    if (candidate.cached) TvBrandSoft.copy(alpha = 0.90f) else innerTone,
+                )
                 .padding(horizontal = 8.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -429,10 +439,10 @@ fun TvExternalCandidateRow(
                     }
                 }
                 candidate.badges.take(4).forEach { badge ->
-                    TvMediaChip(label = badge)
+                    TvMediaChip(label = badge, restColor = innerTone)
                 }
                 candidate.fileIdx?.let { idx ->
-                    TvMediaChip(label = "File #$idx")
+                    TvMediaChip(label = "File #$idx", restColor = innerTone)
                 }
             }
             val displayIndexers = if (candidate.isP2pMagnet) {
@@ -455,7 +465,9 @@ fun TvExternalCandidateRow(
             if (homeRelayConfigured && onSaveRelay != null) {
                 TvFocusButton("Save Relay", busy = saving, onClick = onSaveRelay)
             }
-            TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
+            if (onSaveLocal != null) {
+                TvFocusButton("Save", busy = saving, onClick = onSaveLocal)
+            }
         }
     }
 }
@@ -572,9 +584,7 @@ fun TvProvidersScreen(model: TvModel) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(16.dp))
+                    .tvPanel(RoundedCornerShape(16.dp))
                     .padding(16.dp)
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -607,9 +617,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -643,9 +651,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -661,9 +667,7 @@ fun TvProvidersScreen(model: TvModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                            .tvPanel(RoundedCornerShape(12.dp), TvSurface)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -703,7 +707,7 @@ fun TvProvidersScreen(model: TvModel) {
                     ) {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             DebridProviderType.entries.forEach { t ->
-                                TvFilterChip(t.label, selected = debridType == t, onClick = { debridType = t })
+                                TvFilterChip(t.label, selected = debridType == t, onClick = { debridType = t }, restColor = TvCardElevated)
                             }
                         }
                         TvTextField(debridName, { debridName = it }, "Display name (optional)")
@@ -745,9 +749,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -763,9 +765,7 @@ fun TvProvidersScreen(model: TvModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                            .tvPanel(RoundedCornerShape(12.dp), TvSurface)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -794,7 +794,7 @@ fun TvProvidersScreen(model: TvModel) {
                     ) {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             IndexerProviderType.entries.forEach { t ->
-                                TvFilterChip(t.label, selected = indexerType == t, onClick = { indexerType = t })
+                                TvFilterChip(t.label, selected = indexerType == t, onClick = { indexerType = t }, restColor = TvCardElevated)
                             }
                         }
                         TvTextField(indexerName, { indexerName = it }, "Name (optional)")
@@ -835,9 +835,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -853,9 +851,7 @@ fun TvProvidersScreen(model: TvModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(TvSurface)
-                            .border(1.dp, TvLine, RoundedCornerShape(12.dp))
+                            .tvPanel(RoundedCornerShape(12.dp), TvSurface)
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -881,7 +877,7 @@ fun TvProvidersScreen(model: TvModel) {
                         TvTextField(nntpHost, { nntpHost = it }, "NNTP Host (e.g. news.provider.com)")
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             TvTextField(nntpPort, { nntpPort = it }, "Port (563)", keyboardType = KeyboardType.Number, modifier = Modifier.width(150.dp))
-                            TvSwitchRow("TLS", checked = nntpTls, onToggle = { nntpTls = it }, modifier = Modifier.weight(1f))
+                            TvSwitchRow("TLS", checked = nntpTls, onToggle = { nntpTls = it }, modifier = Modifier.weight(1f), containerColor = TvBg.copy(alpha = 0.50f))
                         }
                         TvTextField(nntpUser, { nntpUser = it }, "Username")
                         TvTextField(nntpPass, { nntpPass = it }, "Password", secret = true)
@@ -954,9 +950,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1039,15 +1033,14 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 TvSectionHeader("Home Relay Handoff", "Hand off external saves directly to your always-on PearTube relay.")
                 TvSwitchRow("Enable Home Relay Handoff", checked = relayEnabled, onToggle = { relayEnabled = it })
                 TvTextField(relayUrl, { relayUrl = it }, "Relay URL (e.g. https://relay.example.com:8443)")
+                Text("With a URL set, this device also connects directly to that relay when both are at home.", color = TvDim, fontSize = 13.sp)
                 TvTextField(relayToken, { relayToken = it }, "Relay Owner Token (leave blank to keep existing)", secret = true)
                 val patchObj = ExternalHomeRelayConfig(
                     enabled = relayEnabled,
@@ -1076,9 +1069,7 @@ fun TvProvidersScreen(model: TvModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard)
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                    .tvPanel(RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {

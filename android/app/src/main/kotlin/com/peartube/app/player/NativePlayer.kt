@@ -2,6 +2,22 @@ package com.peartube.app.player
 
 import android.view.Surface
 import org.json.JSONObject
+import java.nio.ByteBuffer
+
+/**
+ * Host-supplied random-access byte stream invoked directly by `libpeartube.so`
+ * on `peartube-media`'s background read-ahead thread (never main).
+ */
+interface ByteSourceCallback {
+    /** Reads up to [len] bytes at [offset] into [dest]. Returns >0 bytes, 0 EOF, -2 cancel, -1 error. */
+    fun readAt(offset: Long, dest: ByteBuffer, len: Int): Int
+
+    /** Aborts any in-flight [readAt] promptly. Safe to call from any thread. */
+    fun cancel()
+
+    /** Releases native/IPC resources once read-ahead stops. */
+    fun release()
+}
 
 /** libpeartube.so (android/native): peartube-media's player, MediaCodec and AAudio. */
 object NativePlayer {
@@ -15,6 +31,17 @@ object NativePlayer {
         audioMode: String?,
         frameRateMode: String?,
         preferFel12Bit: Boolean,
+        isBitTorrent: Boolean = false,
+    ): Long
+
+    @JvmStatic external fun openWithSource(
+        knownSize: Long,
+        extensionHint: String?,
+        soundfont: String?,
+        audioMode: String?,
+        frameRateMode: String?,
+        preferFel12Bit: Boolean,
+        source: ByteSourceCallback,
     ): Long
     @JvmStatic external fun close(handle: Long)
     @JvmStatic external fun play(handle: Long)
@@ -28,6 +55,7 @@ object NativePlayer {
     @JvmStatic external fun selectSubtitle(handle: Long, stream: Int)
     @JvmStatic external fun suspend(handle: Long)
     @JvmStatic external fun resume(handle: Long)
+    @JvmStatic external fun resumePaused(handle: Long)
     @JvmStatic external fun setBackgroundAudio(handle: Long, enabled: Boolean)
     @JvmStatic external fun state(handle: Long): String
 
@@ -85,6 +113,10 @@ data class PlayerState(
     val videoChroma: String? = null,
     val audioOutput: String? = null,
     val droppedFrames: Long = 0,
+    val presentedFrames: Long = 0,
+    val presentedSeekGeneration: Long = 0,
+    val requestedSeekGeneration: Long = 0,
+    val lastPresentedPtsMs: Long? = null,
     /** One pixel's width over its height when not square (anamorphic video). */
     val videoPixelAspect: Pair<Int, Int>? = null,
 ) {
@@ -135,6 +167,14 @@ data class PlayerState(
                 videoChroma = json.optText("videoChroma"),
                 audioOutput = json.optText("audioOutput"),
                 droppedFrames = json.optLong("droppedFrames", 0L),
+                presentedFrames = json.optLong("presentedFrames", 0L),
+                presentedSeekGeneration = json.optLong("presentedSeekGeneration", 0L),
+                requestedSeekGeneration = json.optLong("requestedSeekGeneration", 0L),
+                lastPresentedPtsMs = if (!json.has("lastPresentedPtsMs") || json.isNull("lastPresentedPtsMs")) {
+                    null
+                } else {
+                    json.optLong("lastPresentedPtsMs")
+                },
                 videoPixelAspect = json.optJSONArray("videoPixelAspect")?.let { it.getInt(0) to it.getInt(1) },
             )
         }

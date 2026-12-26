@@ -52,10 +52,56 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22.x
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
       - run: node scripts/ci-proof.mjs
         env:
           # A re-run replays the old event, even if the author corrected the PR description.
           PROOF_BODY_TOKEN: ${{ github.run_attempt > 1 && github.token || '' }}
+
+  # Deterministic offline playback & chaos benchmark: fast unit tests, the PR-profile
+  # multi-source suite with a committed latency baseline, and mandatory positive/negative controls.
+  playback-chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Playback harness unit tests
+        run: python3 -m unittest discover -s bench -p 'test_playback.py' -v
+      - name: Offline playback & chaos PR gate + baseline regression check
+        run: |
+          python3 bench/run.py playback-run \
+            --profile playback-pr \
+            --out "$RUNNER_TEMP/playback-pr" \
+            --baseline bench/baselines/playback_pr_baseline.json
+      - name: Verify BENCH.v1 playback record
+        run: python3 bench/run.py verify "$RUNNER_TEMP/playback-pr/BENCH.v1.json"
+      - name: Positive and negative controls
+        run: python3 bench/run.py playback-controls --out "$RUNNER_TEMP/playback-controls"
+      - name: Upload playback PR artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playback-pr
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/playback-pr/BENCH.v1.json
+            ${{ runner.temp }}/playback-pr/summary.md
+            ${{ runner.temp }}/playback-pr/reference_frames.json
+            ${{ runner.temp }}/playback-pr/cases/
+            ${{ runner.temp }}/playback-controls/controls.json
+            ${{ runner.temp }}/playback-controls/controls.md
 
   cast:
     runs-on: ubuntu-latest
@@ -80,8 +126,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
-      # The generated wire codecs must be what spec/build.mjs writes from the committed schema.
+      # The generated wire codecs and design tokens must stay in sync with spec/ and design/.
       - run: npm run schema && test -z "$(git status --porcelain spec/)"
+      # The local IPC codecs, their Swift packages and the hex vectors that Rust and Kotlin test against.
+      - run: npm run schema:ipc && test -z "$(git status --porcelain spec/ ios/Packages/PearTubeIPC/)"
+      - run: npm run tokens:check
 
   # The browsing design of the relay page (the "one library" test in test/ui.e2e.js): every room and page at
   # 1440 and 390, light and dark, with the interaction checks that fail on the old page. Writes its result and
@@ -102,7 +151,9 @@ jobs:
       - run: node --test --test-name-pattern='one library' test/ui.e2e.js
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
+      # The test closes every handle itself; a hang is a bug, so it fails the step in minutes, not at the job timeout.
       - run: node test/ui-craft.e2e.js
+        timeout-minutes: 5
         env:
           PUPPETEER_EXECUTABLE_PATH: ${{ steps.chrome.outputs.chrome-path }}
       - uses: actions/upload-artifact@v4
@@ -113,8 +164,28 @@ jobs:
             desktop/target/e2e/ui-design-result.json
             desktop/target/e2e/ui-audit/design
           if-no-files-found: ignore
+  # The browser engine: web/'s Rust unit tests, and the committed web/assets/peartube_web.wasm driven over its C ABI
+  # on ffmpeg-made files (test/web-player.e2e.js). npm test runs neither; both broke on main unseen.
+  web-engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: web
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo test --locked --manifest-path web/Cargo.toml --lib
+      - run: node --test test/web-player.e2e.js
 
-  # Lists contract files changed since native.lock's jsRef: needs history, not file contents, so a blobless clone.
+
+  # Keeps the Rust engine in step with the app: a PR that changes a contract file fails unless native.lock pairs it
+  # with its peartube-native port (a matching jsRef, or a `pending` port whose JS_REF has these files); each push to
+  # main fails on any drift since jsRef that no pending port covers. Needs history, not file contents: a blobless clone.
   contract:
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -123,7 +194,10 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      - run: python3 sync-native.py check
+      - if: github.event_name == 'pull_request'
+        run: python3 sync-native.py check --pr ${{ github.event.pull_request.base.sha }}
+      - if: github.event_name == 'push'
+        run: python3 sync-native.py check --main
 
   image-build:
     # Builds linux/amd64 and linux/arm64 on native runners (no QEMU: bare-tls's BoringSSL SIGILLs and hangs under qemu-aarch64).
@@ -191,20 +265,14 @@ jobs:
           retention-days: 1
 
   image:
-    # Joins the native amd64 and arm64 digests into the multi-arch :main, :latest, :<engine> and :sha-<commit> tags.
+    # Joins the native amd64 and arm64 digests into the multi-arch :sha-<commit> tag. Relays follow the shared tags
+    # (:latest, :main, :<engine>), so a push never moves those: promote-relay.yml does, when a person starts it.
     if: github.event_name == 'push'
     needs: [test, cast, lint, contract, image-build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: native.lock
-          sparse-checkout-cone-mode: false
       - id: meta
-        run: |
-          eng=$(node -p 'JSON.parse(fs.readFileSync("./native.lock", "utf8")).engine.relay || "js"')
-          echo "engine=$eng" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/peartube-relay" >> "$GITHUB_OUTPUT"
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/peartube-relay" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: digests
@@ -224,8 +292,5 @@ jobs:
             sources="$sources ${{ steps.meta.outputs.image }}@$(cat "$f")"
           done
           docker buildx imagetools create \
-            -t "${{ steps.meta.outputs.image }}:${{ github.ref_name }}" \
-            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.engine }}" \
-            -t "${{ steps.meta.outputs.image }}:latest" \
             -t "${{ steps.meta.outputs.image }}:sha-${{ github.sha }}" \
             $sources

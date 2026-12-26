@@ -1,25 +1,22 @@
 //! Pure state machine, 10-foot D-pad navigation math, Play Cascade / Save
-//! helpers, Cast isolation rules, watch-history persistence, and music audio
-//! state for `PearTubeReceiver`.
+//! helpers, Cast isolation rules, and watch-history persistence for
+//! `PearTubeReceiver`.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::{ImageFormat, SharedString};
-use peartube::catalog::{AlbumTile, TrackRow, track_name, track_no};
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
-use peartube::playback::CODECS;
+use peartube::personal_files::{load_file, normalize_ts_ms, save_file, unchanged};
 use peartube::settings::Settings;
-use peartube::soundfont;
-use peartube::worker::{DATA_DIR, Entry};
-use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
+pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
+use peartube::worker::{AccountStorage, Entry, IdentityInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -318,8 +315,90 @@ pub fn prepare_post_pair_settings(current: &Settings, joined_channel: &str) -> S
     next
 }
 
-pub fn has_tv_account(settings: &Settings, has_linked_storage: bool) -> bool {
-    settings.has_sources() || settings.is_onboarded() || has_linked_storage
+/// Whether the account of this TV is really here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvLink {
+    /// Never linked.
+    Unlinked,
+    Linked,
+    /// Linked once, but the engine folder with the account is gone.
+    Lost,
+    /// The account may still be there, but it cannot be read.
+    Unreadable,
+}
+
+impl TvLink {
+    /// The headline and the explanation for a TV whose account is not usable.
+    pub fn notice(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            TvLink::Unlinked | TvLink::Linked => None,
+            TvLink::Lost => Some((
+                "This TV must be linked again",
+                "This TV must be linked again. Its account data is no longer on this Mac.",
+            )),
+            TvLink::Unreadable => Some((
+                "The account data on this Mac can't be read",
+                "The account data on this Mac can't be read. PearTube changes nothing until it can be read again.",
+            )),
+        }
+    }
+
+    /// The same, with the other account that is on this Mac (`other_account_note`) if this one cannot be read.
+    pub fn notice_with(self, other_account: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+        let (headline, detail) = self.notice()?;
+        Some((headline, other_account.filter(|_| self == TvLink::Unreadable).unwrap_or(detail)))
+    }
+
+    /// Linking writes an account, so it is off while an unreadable one may be there.
+    pub fn can_link(self) -> bool {
+        self != TvLink::Unreadable
+    }
+}
+
+/// The identity to show. Without a usable account, whatever the engine reports is not this TV's account.
+pub fn shown_identity(link: TvLink, identity: Option<&IdentityInfo>) -> Option<&IdentityInfo> {
+    identity.filter(|_| link.notice().is_none())
+}
+
+pub fn tv_link(settings: &Settings, storage: AccountStorage) -> TvLink {
+    match storage {
+        AccountStorage::Present => TvLink::Linked,
+        AccountStorage::Unreadable => TvLink::Unreadable,
+        AccountStorage::Absent if settings.onboarding_completed => TvLink::Lost,
+        AccountStorage::Absent => TvLink::Unlinked,
+    }
+}
+
+/// How the receiver starts its engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartMode {
+    /// In the account folder.
+    Account,
+    /// In the receiver's own folder: a TV that was never linked and follows nothing.
+    Standalone,
+    /// Without an account and without writing one.
+    Guest,
+    /// Not at all.
+    Blocked,
+}
+
+pub fn start_mode(settings: &Settings, link: TvLink) -> StartMode {
+    match link {
+        TvLink::Linked => StartMode::Account,
+        TvLink::Unlinked if settings.has_sources() => StartMode::Account,
+        TvLink::Unlinked => StartMode::Standalone,
+        TvLink::Lost => StartMode::Guest,
+        TvLink::Unreadable => StartMode::Blocked,
+    }
+}
+
+/// The settings of a guest start, without the old channel: the engine writes a new identity as soon as it opens a
+/// channel, and the TV would look linked again.
+pub fn guest_settings(settings: &Settings) -> Settings {
+    let mut guest = settings.clone();
+    guest.tracker.clear();
+    guest.mnemonic.clear();
+    guest
 }
 
 pub fn standalone_restart_required_for_settings(
@@ -602,22 +681,22 @@ pub struct TvWatchProgress {
     pub updated_at: u64,
 }
 
-pub fn load_watch_history() -> HashMap<String, TvWatchProgress> {
-    std::fs::read(DATA_DIR.join("watch-history.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+pub fn load_watch_history(dir: &Path) -> HashMap<String, TvWatchProgress> {
+    let mut history: HashMap<String, TvWatchProgress> = load_file(&dir.join("watch-history.json")).unwrap_or_default();
+    // Older versions wrote seconds.
+    history.values_mut().for_each(|w| w.updated_at = normalize_ts_ms(w.updated_at));
+    history
 }
 
-pub fn save_watch_history(map: &HashMap<String, TvWatchProgress>) {
-    let file = DATA_DIR.join("watch-history.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec(map)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+/// Takes out the rows that the merge plan removes. `sent` is the history that the plan was made for.
+pub fn remove_watched(history: &mut HashMap<String, TvWatchProgress>, removed: &[String], sent: &Value) -> bool {
+    let before = history.len();
+    history.retain(|_, w| !removed.contains(&w.entry_key) || !unchanged(sent, &w.entry_key, w.updated_at));
+    history.len() != before
+}
+
+pub fn save_watch_history(dir: &Path, map: &HashMap<String, TvWatchProgress>) {
+    let _ = save_file(&dir.join("watch-history.json"), map);
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -702,162 +781,38 @@ pub fn matches_query_words(haystack: &str, query: &str) -> bool {
     !words.is_empty() && words.iter().all(|w| lower.contains(w.as_str()))
 }
 
-#[derive(Clone, Debug)]
-pub struct TvTrackItem {
-    pub entry: Entry,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub track_no: String,
-}
-
-impl TvTrackItem {
-    pub fn from_album(album: &AlbumTile) -> Vec<TvTrackItem> {
-        album
-            .items
-            .iter()
-            .map(|item| {
-                let artist = item
-                    .entry
-                    .music
-                    .as_ref()
-                    .and_then(|m| m.artist.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| album.artist.clone());
-                TvTrackItem {
-                    entry: item.entry.clone(),
-                    title: track_name(&item.entry),
-                    artist,
-                    album: album.album.clone(),
-                    track_no: track_no(&item.entry),
-                }
-            })
-            .collect()
-    }
-
-    pub fn from_track_row(row: &TrackRow) -> TvTrackItem {
-        TvTrackItem {
-            entry: row.entry.clone(),
-            title: row.track_name.clone(),
-            artist: row.artist.clone(),
-            album: row.album_title.clone(),
-            track_no: row.track_no.clone(),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct TvMusicPlayer {
-    pub queue: Vec<TvTrackItem>,
-    pub index: usize,
-    pub player: Option<Arc<Player>>,
-    pub state: State,
-    pub paused_for_video: bool,
-}
-
-impl Drop for TvMusicPlayer {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl TvMusicPlayer {
-    pub fn current(&self) -> Option<&TvTrackItem> {
-        self.queue.get(self.index)
-    }
-
-    pub fn open_queue(&mut self, queue: Vec<TvTrackItem>, start_idx: usize) -> Option<UnboundedReceiver<Event>> {
-        if queue.is_empty() {
-            return None;
-        }
-        self.close_audio();
-        self.queue = queue;
-        self.index = start_idx.min(self.queue.len() - 1);
-        self.paused_for_video = false;
-        self.open_current()
-    }
-
-    pub fn open_current(&mut self) -> Option<UnboundedReceiver<Event>> {
-        let track = self.queue.get(self.index)?.clone();
-        self.close_audio();
-        let (tx, rx) = unbounded::<Event>();
-        let options = PlayerOptions {
-            soundfont: soundfont::path(),
-            audio_mode: AudioOutputMode::Auto,
-            steep_dsd_filter: true,
-            ..PlayerOptions::default()
-        };
-        let backend = AppleBackend::new();
-        let player = Player::open(&track.entry.stream_url, backend, CODECS.clone(), options, move |event| {
-            let _ = tx.unbounded_send(event);
-        });
-        self.player = Some(Arc::new(player));
-        Some(rx)
-    }
-
-    pub fn toggle_play(&mut self) {
-        self.paused_for_video = false;
-        if let Some(p) = &self.player {
-            if p.state().playing {
-                p.pause();
-            } else {
-                p.play();
-            }
-        }
-    }
-
-    pub fn pause_for_video(&mut self) {
-        if let Some(p) = &self.player
-            && p.state().playing
-        {
-            p.pause();
-            self.paused_for_video = true;
-        }
-    }
-
-    pub fn advance(&mut self, delta: isize) -> Option<UnboundedReceiver<Event>> {
-        if self.queue.is_empty() {
-            return None;
-        }
-        let next = self.index as isize + delta;
-        if next < 0 || next >= self.queue.len() as isize {
-            return None;
-        }
-        self.index = next as usize;
-        self.paused_for_video = false;
-        self.open_current()
-    }
-
-    pub fn poll_state(&mut self) {
-        if let Some(p) = &self.player {
-            self.state = p.state();
-        }
-    }
-
-    pub fn close_audio(&mut self) {
-        if let Some(old) = self.player.take() {
-            std::thread::spawn(move || {
-                drop(old);
-                peartube::worker::release_unused_memory();
-            });
-        }
-        self.state = State::default();
-    }
-
-    pub fn stop(&mut self) {
-        self.close_audio();
-        self.queue.clear();
-        self.index = 0;
-        self.paused_for_video = false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use peartube::worker::ReceiverInfo;
     use serde_json::json;
+
+    #[test]
+    fn a_removal_takes_out_only_the_rows_that_the_plan_knew() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        let dir = crate::test_files::TestDir::with("watch-history.json", v050);
+        let mut history = load_watch_history(&dir.0);
+        let sent: Value = history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let removed: Vec<String> = history.values().map(|w| w.entry_key.clone()).collect();
+        history.get_mut("old-film").expect("row").updated_at += 1;
+
+        assert!(remove_watched(&mut history, &removed, &sent));
+        save_watch_history(&dir.0, &history);
+
+        assert_eq!(load_watch_history(&dir.0).into_keys().collect::<Vec<_>>(), ["old-film"]);
+    }
+
+    #[test]
+    fn a_history_file_that_fails_to_load_is_kept() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/watch-history.json");
+        crate::test_files::check_failed_loads("watch-history.json", v050, |dir| {
+            save_watch_history(dir, &load_watch_history(dir));
+        });
+    }
 
     #[test]
     fn receiver_info_deserializes_with_and_without_api_url() {
@@ -1048,23 +1003,64 @@ mod tests {
     }
 
     #[test]
-    fn phrase_link_restart_resolves_linked_default_folder() {
+    fn phrase_link_restart_keeps_canonical_account_state() {
         let phrase_settings = prepare_post_pair_settings(&Settings::default(), "");
-        assert!(has_tv_account(&phrase_settings, true));
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&phrase_settings, None, true),
-            "linked"
-        );
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&phrase_settings, None, false),
-            "default"
-        );
+        let mode = |storage| start_mode(&phrase_settings, tv_link(&phrase_settings, storage));
+        assert!(mode(AccountStorage::Present) == StartMode::Account);
+        assert!(mode(AccountStorage::Absent) != StartMode::Account);
+        assert!(peartube::worker::node_storage_dir().ends_with("node"));
+    }
 
-        let invite_settings = prepare_post_pair_settings(&Settings::default(), "0123abcd");
-        assert_eq!(
-            peartube::worker::resolve_default_folder(&invite_settings, None, true),
-            "default"
-        );
+    #[test]
+    fn a_tv_is_linked_only_while_its_account_storage_exists() {
+        use AccountStorage::{Absent, Present, Unreadable};
+        let fresh = Settings::default();
+        let follows = Settings { tracker: "cafe".into(), ..Settings::default() };
+        let by_phrase = prepare_post_pair_settings(&Settings::default(), "");
+        let by_invite = prepare_post_pair_settings(&Settings::default(), "deadbeef");
+        // settings, storage, link, start, shows a notice, may link
+        let rows = [
+            ("fresh TV", &fresh, Absent, TvLink::Unlinked, StartMode::Standalone, false, true),
+            ("follows a channel, never linked", &follows, Absent, TvLink::Unlinked, StartMode::Account, false, true),
+            ("linked by phrase", &by_phrase, Present, TvLink::Linked, StartMode::Account, false, true),
+            ("linked by invite", &by_invite, Present, TvLink::Linked, StartMode::Account, false, true),
+            ("phrase, storage gone", &by_phrase, Absent, TvLink::Lost, StartMode::Guest, true, true),
+            ("invite, storage gone", &by_invite, Absent, TvLink::Lost, StartMode::Guest, true, true),
+            ("storage unreadable", &by_invite, Unreadable, TvLink::Unreadable, StartMode::Blocked, true, false),
+            ("never linked, storage unreadable", &fresh, Unreadable, TvLink::Unreadable, StartMode::Blocked, true, false),
+        ];
+        for (name, settings, storage, link, start, notice, may_link) in rows {
+            assert_eq!(tv_link(settings, storage), link, "{name}");
+            assert_eq!(start_mode(settings, link), start, "{name}");
+            assert_eq!(link.notice().is_some(), notice, "{name}");
+            assert_eq!(link.can_link(), may_link, "{name}");
+        }
+        for (link, says) in [(TvLink::Lost, "must be linked again"), (TvLink::Unreadable, "can't be read")] {
+            let (headline, detail) = link.notice().expect("a notice");
+            assert!(headline.contains(says) && detail.contains(says), "{link:?}: {headline} / {detail}");
+            let shown = link.notice_with(Some("both folders"));
+            let expected = if link == TvLink::Unreadable { "both folders" } else { detail };
+            assert_eq!(shown, Some((headline, expected)), "{link:?}");
+            assert_eq!(link.notice_with(None), link.notice(), "{link:?}");
+        }
+        assert_eq!(TvLink::Linked.notice_with(Some("both folders")), None);
+    }
+
+    #[test]
+    fn a_guest_opens_neither_the_old_channel_nor_the_old_phrase() {
+        let settings = Settings { tracker: "deadbeef".into(), mnemonic: "one two".into(), ..Settings::default() };
+        let guest = guest_settings(&settings);
+        assert_eq!((guest.tracker.as_str(), guest.mnemonic.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn only_a_usable_account_is_shown() {
+        let identity = IdentityInfo::default();
+        for (link, shown) in
+            [(TvLink::Linked, true), (TvLink::Unlinked, true), (TvLink::Lost, false), (TvLink::Unreadable, false)]
+        {
+            assert_eq!(shown_identity(link, Some(&identity)).is_some(), shown, "{link:?}");
+        }
     }
 
     #[test]

@@ -322,6 +322,8 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
     var error: String?
     var note: String?
     var retryable: Bool = false
+    /// The files are saved: the job only waits for its import, so a Retry cannot start it again.
+    var saved: Bool = false
     var created: Double
 
     var id: String { jobId }
@@ -337,6 +339,17 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 
     var isFailed: Bool { status.lowercased() == "failed" }
     var isDone: Bool { status.lowercased() == "done" }
+
+    var canRetry: Bool {
+        isFailed && !saved && (retryable || plugin.lowercased() == "soulseek")
+    }
+
+    /// Why a Retry reply did not start the job again, or nil when it runs again.
+    var retryRefusal: String? {
+        if isActive { return nil }
+        if let error, !error.isEmpty { return error }
+        return "This download cannot be retried."
+    }
 
     var progress: Double? {
         if let total, total > 0 {
@@ -381,7 +394,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case job, jobId, id, title, plugin, source, status, phase, bytes, total, speed
-        case peer, queuePlace, file, fileIndex, fileCount, error, note, retryable, created
+        case peer, queuePlace, file, fileIndex, fileCount, error, note, retryable, saved, created
     }
 
     init(
@@ -403,6 +416,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         error: String? = nil,
         note: String? = nil,
         retryable: Bool = false,
+        saved: Bool = false,
         created: Double = 0
     ) {
         self.jobId = jobId
@@ -423,6 +437,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         self.error = error
         self.note = note
         self.retryable = retryable
+        self.saved = saved
         self.created = created
     }
 
@@ -449,6 +464,7 @@ struct AcquireJob: Identifiable, Decodable, Hashable {
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
         self.note = try? c.decodeIfPresent(String.self, forKey: .note)
         self.retryable = (try? c.decodeIfPresent(Bool.self, forKey: .retryable)) ?? false
+        self.saved = try c.decodeIfPresent(Bool.self, forKey: .saved) ?? false
         self.created = (try? c.decodeIfPresent(FlexibleDouble.self, forKey: .created))?.value ?? 0
     }
 }
@@ -1338,6 +1354,42 @@ struct DiscoverVideoChapter: Equatable, Hashable {
     let endSec: Double?
 }
 
+/// Sprite sheets of small frames at a fixed interval (YouTube storyboards). `sheets` are loopback
+/// `/v1/discover/thumb/:token` paths, so frames take the same private route as Discover thumbnails.
+struct DiscoverStoryboard: Equatable, Hashable {
+    let width: Int
+    let height: Int
+    let cols: Int
+    let rows: Int
+    let count: Int
+    let intervalMs: Double
+    let sheets: [String]
+
+    init?(json: [String: Any]?) {
+        guard let json else { return nil }
+        let int = { (key: String) in (json[key] as? NSNumber)?.intValue ?? 0 }
+        width = int("width")
+        height = int("height")
+        cols = int("cols")
+        rows = int("rows")
+        count = int("count")
+        intervalMs = (json["intervalMs"] as? NSNumber)?.doubleValue ?? 0
+        sheets = (json["sheets"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard width > 0, height > 0, cols > 0, rows > 0, count > 0, intervalMs > 0,
+              !sheets.isEmpty, !sheets.contains(where: \.isEmpty) else { return nil }
+    }
+
+    init(width: Int, height: Int, cols: Int, rows: Int, count: Int, intervalMs: Double, sheets: [String]) {
+        self.width = width
+        self.height = height
+        self.cols = cols
+        self.rows = rows
+        self.count = count
+        self.intervalMs = intervalMs
+        self.sheets = sheets
+    }
+}
+
 struct DiscoverRelatedItem: Identifiable, Equatable, Hashable {
     let id: String
     let source: String
@@ -1359,6 +1411,7 @@ struct DiscoverWatchPayload: Equatable {
     let durationSec: Double?
     let chapters: [DiscoverVideoChapter]
     let related: [DiscoverRelatedItem]
+    var storyboard: DiscoverStoryboard? = nil
 }
 
 struct DiscoverFollowResponse: Codable, Hashable {
@@ -1467,10 +1520,16 @@ enum InlineSaveState: Equatable {
 struct LoopbackApi {
     let baseURL: URL
     private let session: URLSession
+    private let transportProvider: () -> WorkerRPCTransport?
 
-    init(baseURL: URL, session: URLSession = .shared) {
+    init(
+        baseURL: URL,
+        session: URLSession = .shared,
+        transportProvider: @escaping () -> WorkerRPCTransport? = { WorkerRPCTransport.current }
+    ) {
         self.baseURL = baseURL
         self.session = session
+        self.transportProvider = transportProvider
     }
 
     func identify(url: String) async throws -> IdentifyResult {
@@ -1690,6 +1749,15 @@ struct LoopbackApi {
         return try await postJSON("v1/discover/browse", body: payload, timeout: 45)
     }
 
+    /// Chapter frames for a YouTube title, fetched after the watch reply so playback never waits for them.
+    /// The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
+    func discoverStoryboard(url: String) async throws -> DiscoverStoryboard? {
+        let payload: [String: Any] = ["url": url, "storyboardOnly": true]
+        let data = try await requestRaw(method: "POST", path: "v1/discover/watch", body: payload, timeout: 20)
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return DiscoverStoryboard(json: obj?["storyboard"] as? [String: Any])
+    }
+
     func watchDiscover(
         url: String,
         source: String,
@@ -1773,7 +1841,8 @@ struct LoopbackApi {
             thumbnail: thumbnail,
             durationSec: durationSec,
             chapters: chapters,
-            related: related
+            related: related,
+            storyboard: DiscoverStoryboard(json: obj["storyboard"] as? [String: Any])
         )
     }
 
@@ -1837,7 +1906,22 @@ struct LoopbackApi {
         body: [String: Any]?,
         timeout: TimeInterval
     ) async throws -> Data {
+        if session === URLSession.shared,
+           let transport = transportProvider(),
+           let ipcResult = try await Self.dispatchViaHRPC(
+               transport: transport,
+               method: method,
+               path: path,
+               queryItems: queryItems,
+               percentEncodedTail: percentEncodedTail,
+               body: body
+           ) {
+            return ipcResult
+        }
         let url = try makeURL(path: path, queryItems: queryItems, percentEncodedTail: percentEncodedTail)
+        if session === URLSession.shared, url.host?.lowercased() == "peartube.ipc" {
+            throw WorkerError(message: "The P2P worker is closed.")
+        }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -1855,4 +1939,217 @@ struct LoopbackApi {
         }
         return data
     }
+
+    private static func dispatchViaHRPC(
+        transport: WorkerRPCTransport,
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem],
+        percentEncodedTail: String?,
+        body: [String: Any]?
+    ) async throws -> Data? {
+        let normalized = normalizeLoopbackPath(path, percentEncodedTail: percentEncodedTail)
+        if method.uppercased() == "POST" && normalized == "/v1/search/sources" {
+            do {
+                let stream = try await transport.controlStream("search.sources", params: body ?? [:])
+                var doneData: Any?
+                for try await chunk in stream {
+                    if let frame = (try? JSONSerialization.jsonObject(with: chunk)) as? [String: Any],
+                       (frame["event"] as? String) == "done",
+                       let dataObj = frame["data"] {
+                        doneData = dataObj
+                    }
+                }
+                guard let doneData else {
+                    throw AppFailure("Source search ended without summary.")
+                }
+                return try JSONSerialization.data(withJSONObject: doneData)
+            } catch let err as AppFailure {
+                throw err
+            } catch {
+                throw AppFailure(error.localizedDescription)
+            }
+        }
+        guard let mapped = mapLoopbackRouteToHRPC(
+            method: method,
+            path: path,
+            queryItems: queryItems,
+            percentEncodedTail: percentEncodedTail,
+            body: body
+        ) else {
+            return nil
+        }
+        do {
+            return try await transport.controlCallRaw(mapped.method, params: mapped.params)
+        } catch {
+            throw AppFailure(error.localizedDescription)
+        }
+    }
+}
+
+func normalizeLoopbackPath(_ path: String, percentEncodedTail: String? = nil) -> String {
+    var out = path.hasPrefix("/") ? path : "/\(path)"
+    if let tail = percentEncodedTail, !tail.isEmpty {
+        if !out.hasSuffix("/") { out += "/" }
+        out += tail
+    }
+    return out
+}
+
+private func queryItemsToParams(_ queryItems: [URLQueryItem]) -> [String: Any] {
+    var out: [String: Any] = [:]
+    for item in queryItems {
+        let val = item.value ?? ""
+        if item.name == "refresh" {
+            out[item.name] = (val == "1" || val.lowercased() == "true")
+        } else if (item.name == "limit" || item.name == "skip"), let n = Int(val) {
+            out[item.name] = n
+        } else {
+            out[item.name] = val
+        }
+    }
+    return out
+}
+
+/// Pure route mapper translating `/v1/*` local peer routes onto HRPC `controlCall` methods.
+func mapLoopbackRouteToHRPC(
+    method: String,
+    path: String,
+    queryItems: [URLQueryItem] = [],
+    percentEncodedTail: String? = nil,
+    body: [String: Any]? = nil
+) -> (method: String, params: [String: Any])? {
+    let verb = method.uppercased()
+    let fullPath = normalizeLoopbackPath(path, percentEncodedTail: percentEncodedTail)
+    let payload = body ?? [:]
+
+    switch (verb, fullPath) {
+    case ("GET", "/v1/settings"): return ("settings.get", [:])
+    case ("PUT", "/v1/settings"): return ("settings.update", payload)
+    case ("POST", "/v1/identify"): return ("identify", payload)
+    case ("POST", "/v1/acquire"): return ("acquire", payload)
+    case ("GET", "/v1/jobs"): return ("jobs.list", [:])
+    case ("POST", "/v1/jobs/resume"): return ("jobs.resume", [:])
+    case ("GET", "/v1/plugins"): return ("plugins.list", [:])
+    case ("POST", "/v1/mirror"): return ("mirror.run", payload)
+    case ("GET", "/v1/discover/creators"): return ("discover.creators.list", [:])
+    case ("POST", "/v1/discover/creators"): return ("discover.creators.add", payload)
+    case ("GET", "/v1/discover/feed"): return ("discover.feed", queryItemsToParams(queryItems))
+    case ("POST", "/v1/discover/browse"): return ("discover.browse", payload)
+    case ("POST", "/v1/discover/watch"): return ("discover.watch", payload)
+    case ("POST", "/v1/discover/channel"): return ("discover.channel", payload)
+    case ("GET", "/v1/external/config"): return ("external.config.get", [:])
+    case ("PUT", "/v1/external/config"): return ("external.config.put", payload)
+    case ("POST", "/v1/external/test"): return ("external.test", payload)
+    case ("POST", "/v1/external/search"): return ("external.search", payload)
+    case ("POST", "/v1/external/resolve"): return ("external.resolve", payload)
+    case ("POST", "/v1/external/refresh"): return ("external.refresh", payload)
+    case ("POST", "/v1/external/play"): return ("external.play", payload)
+    case ("POST", "/v1/external/prewarm"): return ("external.prewarm", payload)
+    case ("POST", "/v1/external/save"): return ("external.save", payload)
+    case ("GET", "/v1/catalog/browse"): return ("catalog.browse", queryItemsToParams(queryItems))
+    case ("GET", "/v1/meta/sources"): return ("meta.sources.list", [:])
+    case ("POST", "/v1/meta/sources"): return ("meta.sources.add", payload)
+    case ("GET", "/v1/meta/search"): return ("meta.search", queryItemsToParams(queryItems))
+    case ("POST", "/v1/meta/cache"): return ("meta.cache", payload)
+    case ("GET", "/v1/chromecast/devices"): return ("chromecast.devices", [:])
+    case ("POST", "/v1/chromecast/discover"): return ("chromecast.discover", payload)
+    case ("GET", "/v1/chromecast/status"): return ("chromecast.status", [:])
+    case ("POST", "/v1/chromecast/play"): return ("chromecast.play", payload)
+    case ("POST", "/v1/chromecast/control"): return ("chromecast.control", payload)
+    case ("POST", "/v1/chromecast/stop"): return ("chromecast.stop", [:])
+    default: break
+    }
+
+    if verb == "DELETE", fullPath.hasPrefix("/v1/jobs/") {
+        let rawId = String(fullPath.dropFirst("/v1/jobs/".count))
+        if !rawId.isEmpty {
+            return ("jobs.delete", ["id": rawId.removingPercentEncoding ?? rawId])
+        }
+    }
+    if verb == "POST", fullPath.hasPrefix("/v1/jobs/"), fullPath.hasSuffix("/retry") {
+        let trimmed = String(fullPath.dropFirst("/v1/jobs/".count).dropLast("/retry".count))
+        if !trimmed.isEmpty {
+            return ("jobs.retry", ["id": trimmed.removingPercentEncoding ?? trimmed])
+        }
+    }
+    if verb == "POST", fullPath.hasPrefix("/v1/plugins/"), fullPath.hasSuffix("/run") {
+        let name = String(fullPath.dropFirst("/v1/plugins/".count).dropLast("/run".count))
+        if !name.isEmpty {
+            return ("plugins.run", ["name": name.removingPercentEncoding ?? name, "params": payload])
+        }
+    }
+    if verb == "POST", fullPath.hasPrefix("/v1/providers/") {
+        let rest = String(fullPath.dropFirst("/v1/providers/".count))
+        if let slash = rest.firstIndex(of: "/") {
+            let name = String(rest[..<slash])
+            let op = String(rest[rest.index(after: slash)...])
+            let rpcMethod: String?
+            switch op {
+            case "search": rpcMethod = "providers.search"
+            case "browse": rpcMethod = "providers.browse"
+            case "mirror": rpcMethod = "providers.mirror"
+            default: rpcMethod = nil
+            }
+            if let rpcMethod, !name.isEmpty {
+                var merged = payload
+                merged["name"] = name.removingPercentEncoding ?? name
+                return (rpcMethod, merged)
+            }
+        }
+    }
+    if verb == "DELETE", fullPath.hasPrefix("/v1/discover/creators/") {
+        let rawId = String(fullPath.dropFirst("/v1/discover/creators/".count))
+        if !rawId.isEmpty {
+            return ("discover.creators.delete", ["id": rawId.removingPercentEncoding ?? rawId])
+        }
+    }
+    if verb == "GET", fullPath.hasPrefix("/v1/catalog/title/") {
+        let rawId = String(fullPath.dropFirst("/v1/catalog/title/".count))
+        if !rawId.isEmpty {
+            var params = queryItemsToParams(queryItems)
+            params["id"] = rawId.removingPercentEncoding ?? rawId
+            return ("catalog.title", params)
+        }
+    }
+    if verb == "GET", fullPath.hasPrefix("/v1/catalog/similar/") {
+        let rawId = String(fullPath.dropFirst("/v1/catalog/similar/".count))
+        if !rawId.isEmpty {
+            var params = queryItemsToParams(queryItems)
+            params["id"] = rawId.removingPercentEncoding ?? rawId
+            return ("catalog.similar", params)
+        }
+    }
+    if verb == "DELETE", fullPath.hasPrefix("/v1/meta/sources/") {
+        let rawKey = String(fullPath.dropFirst("/v1/meta/sources/".count))
+        if !rawKey.isEmpty {
+            return ("meta.sources.delete", ["key": rawKey.removingPercentEncoding ?? rawKey])
+        }
+    }
+    if verb == "GET", fullPath.hasPrefix("/v1/meta/card/") {
+        let rawId = String(fullPath.dropFirst("/v1/meta/card/".count))
+        if !rawId.isEmpty {
+            return ("meta.card", ["id": rawId.removingPercentEncoding ?? rawId])
+        }
+    }
+    if verb == "GET", fullPath.hasPrefix("/v1/meta/detail/") {
+        let rawId = String(fullPath.dropFirst("/v1/meta/detail/".count))
+        if !rawId.isEmpty {
+            return ("meta.detail", ["id": rawId.removingPercentEncoding ?? rawId])
+        }
+    }
+    if verb == "GET", fullPath.hasPrefix("/v1/meta/list/") {
+        let rest = String(fullPath.dropFirst("/v1/meta/list/".count))
+        if let slash = rest.firstIndex(of: "/") {
+            let kind = String(rest[..<slash])
+            let slug = String(rest[rest.index(after: slash)...])
+            if !kind.isEmpty, !slug.isEmpty {
+                return ("meta.list", [
+                    "kind": kind.removingPercentEncoding ?? kind,
+                    "slug": slug.removingPercentEncoding ?? slug
+                ])
+            }
+        }
+    }
+    return nil
 }

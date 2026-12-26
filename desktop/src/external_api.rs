@@ -468,6 +468,8 @@ impl ExternalLibraryEntry {
             year: self.year,
             download_url: self.download_url,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         }
     }
 }
@@ -550,6 +552,8 @@ impl ExternalPearTubeHit {
             year: self.year,
             download_url: self.download_url,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         }
     }
 }
@@ -667,7 +671,8 @@ fn peartube_entry_into_playable(
         lib_entry.stream_url = fallback_stream_url.to_string();
     }
     let entry = lib_entry.into_entry(client);
-    if entry.stream_url.trim().is_empty() {
+    // The engine sends no stream URL for its own entries: they play over IPC, by their key.
+    if entry.stream_url.trim().is_empty() && !crate::media_source::is_p2p_entry(&entry) {
         return Err("PearTube entry has no playable stream URL".into());
     }
     Ok((entry, None))
@@ -760,6 +765,8 @@ impl ExternalPlayResult {
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         };
         Ok((entry, None))
     }
@@ -826,6 +833,8 @@ impl ExternalPlayResult {
             year: meta.year.map(|y| y.to_string()),
             download_url: None,
             music: None,
+            swarm_state: String::new(),
+            playable: None,
         };
 
         let ctx = ExternalPlayContext {
@@ -1205,6 +1214,48 @@ impl ApiClient {
         serde_json::from_value(val).map_err(|e| format!("Parse catalog browse reply: {e}"))
     }
 
+    pub fn catalog_similar_path(
+        imdb_id: &str,
+        media_type: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> String {
+        let clean = imdb_id.trim().trim_start_matches("imdb:");
+        let enc = percent_encode_component(clean);
+        let mut params: Vec<String> = Vec::new();
+        if let Some(t) = media_type.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = if t.eq_ignore_ascii_case("series") {
+                "series"
+            } else {
+                "movie"
+            };
+            params.push(format!("type={norm}"));
+        }
+        if skip > 0 {
+            params.push(format!("skip={skip}"));
+        }
+        if limit > 0 && limit != 24 {
+            params.push(format!("limit={limit}"));
+        }
+        if params.is_empty() {
+            format!("/v1/catalog/similar/{enc}")
+        } else {
+            format!("/v1/catalog/similar/{enc}?{}", params.join("&"))
+        }
+    }
+
+    pub fn catalog_similar(
+        &self,
+        imdb_id: &str,
+        media_type: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> Result<CatalogBrowseResult, String> {
+        let path = Self::catalog_similar_path(imdb_id, media_type, skip, limit);
+        let val = self.get_with_timeout(&path, LONG_TIMEOUT)?;
+        serde_json::from_value(val).map_err(|e| format!("Parse catalog similar reply: {e}"))
+    }
+
     pub fn catalog_title(
         &self,
         imdb_id: &str,
@@ -1389,6 +1440,14 @@ mod tests {
         assert_eq!(
             ApiClient::catalog_browse_path("series", "top", Some("Sci-Fi"), Some("dune"), 20),
             "/v1/catalog/browse?type=series&list=top&genre=Sci-Fi&q=dune&skip=20"
+        );
+        assert_eq!(
+            ApiClient::catalog_similar_path("imdb:tt0103359", Some("series"), 0, 24),
+            "/v1/catalog/similar/tt0103359?type=series"
+        );
+        assert_eq!(
+            ApiClient::catalog_similar_path("tt0103359", Some("series"), 24, 24),
+            "/v1/catalog/similar/tt0103359?type=series&skip=24"
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1714,6 +1773,34 @@ mod tests {
             "fileIdx": u64::from(u32::MAX) + 1
         }));
         assert!(overflow.is_err());
+    }
+
+    #[test]
+    fn peartube_film_without_a_stream_url_plays_by_its_key() {
+        let client = ApiClient::new("http://peartube.ipc");
+        let meta = PlayTargetMeta {
+            id: "imdb:tt0000001".into(),
+            title: "Demo Film".into(),
+            year: None,
+            season: None,
+            episode: None,
+        };
+        let reply = |source: &str, key: &str| -> ExternalPlayResult {
+            serde_json::from_value(json!({
+                "mode": "peartube",
+                "kind": "peartube",
+                "source": source,
+                "streamUrl": "",
+                "entry": { "key": key, "id": "imdb:tt0000001", "title": "Demo Film", "size": 1000, "streamUrl": "" }
+            }))
+            .expect("parse play reply")
+        };
+        // The film sits on another peer: in a followed channel, or found by global search.
+        for source in ["library", "global"] {
+            let played = reply(source, "aa/imdb:tt0000001").into_playable(&meta, &client);
+            assert_eq!(played.map(|(e, ctx)| (e.key, ctx.is_none())), Ok(("aa/imdb:tt0000001".into(), true)));
+        }
+        assert!(reply("library", "").into_playable(&meta, &client).is_err());
     }
 
     #[test]

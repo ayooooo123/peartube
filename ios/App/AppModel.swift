@@ -208,7 +208,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var downBpsHistory: [Double] = []
     @Published private(set) var upBpsHistory: [Double] = []
     @Published var identity: [String: Any] = [:]
-    @Published var vault = VaultStatus()
+    @Published var vault = VaultStatus() {
+        didSet {
+            let wasLocked = oldValue.configured && oldValue.locked
+            if vault.configured && vault.locked && !wasLocked { music.onVaultLock() }
+        }
+    }
     var vaultStatus: VaultStatus { vault }
     @Published var vaultBusy = false
     @Published var vaultError: String?
@@ -232,6 +237,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var catalog = LibraryCatalog.empty
     @Published var history: [String: WatchProgress] = [:]
     @Published var cast: [String: Any] = [:]
+    let lanTvCast = LanTvCastClient()
+    /// The TV that opens a title for this phone now; the player here stays until that TV plays.
+    @Published private(set) var lanTvStarting: LanTvCastDevice?
+    @Published private(set) var lanTvOrigin: LanTvOrigin?
+    /// How long a TV may take to find a title on its own node and show it.
+    var lanTvStartTimeout: TimeInterval = 45
+    @Published var castDismissCounter: Int = 0
     @Published var selectedReceiver: String?
     @Published var pendingCast: MediaEntry?
     @Published var pendingCastPosition: Double = 0
@@ -295,7 +307,8 @@ final class AppModel: ObservableObject {
     @Published var externalSourcesResult: ExternalSearchResult?
     @Published var externalSourcesBusy = false
     @Published var externalSourcesError: String?
-    @Published var externalPlayBusy = false
+    /// True while the current play request waits for its answer.
+    @Published private(set) var externalPlayBusy = false
     @Published var activeExternalPlayback: ActiveExternalPlayback?
     @Published var activeExternalSaveBusy = false
     @Published var activeExternalSaved = false
@@ -350,6 +363,10 @@ final class AppModel: ObservableObject {
     @Published var pendingAutoAdvanceItem: VideoQueueItem?
     @Published var pendingAutoAdvanceSeconds = 0
     @Published var activeDiscoverChapters: [DiscoverVideoChapter] = []
+    @Published var activeDiscoverStoryboard: DiscoverStoryboard?
+    /// Furthest positions by entry key (library, ext:, and disc: keys). Chapter watched marks read them;
+    /// resume never does. Saved beside watch history and under the same vault rules.
+    @Published var furthestPositions: [String: FurthestPosition] = [:]
     private var watchedDiscoverUrls: Set<String> = []
     private var seriesQueueHydrationTask: Task<Void, Never>?
     @Published var showMusicPlayer = false
@@ -371,8 +388,12 @@ final class AppModel: ObservableObject {
     let music = MusicController()
     private(set) var storage: AppStorage?
     private var worker: Worker?
-    /// The worklet's one-time `init`; `runStart` awaits it so it reaches the worklet first.
+    /// The worklet's one-time `init`; `openWorkerIfClosed` awaits it so it reaches the worklet first.
     private var workerInit: Task<Void, Never>?
+    /// How many more times a closed worker may reopen, so a worker that dies on every start does not loop.
+    private var workerRestartsLeft = AppModel.workerRestartLimit
+    private static let workerRestartLimit = 3
+    private var workerOpenedAt = Date.distantPast
     /// The node's lifecycle. A second start while one runs waits for it instead of reopening the node.
     private enum NodePhase { case idle, starting(Task<Void, Never>), running }
     private var node = NodePhase.idle {
@@ -381,6 +402,7 @@ final class AppModel: ObservableObject {
     private var running: Bool { if case .running = node { return true } else { return false } }
     private var background = false
     private var workerSuspendedInModel = false
+    private var backgroundTimeExpired = false
     private static let vaultAutoLockGraceSeconds: TimeInterval = 600
     private var backgroundedAt: Date?
     private var pendingVaultLock = false
@@ -399,6 +421,9 @@ final class AppModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private static let onboardingDefaultsKey = "peartube.onboarding.completed"
     private var historySaved = Date.distantPast
+    private var furthestSaved = Date.distantPast
+    /// Seals furthest positions at rest while a vault is set up; present only between a biometric unlock and a lock.
+    private var furthestSealKey: SymmetricKey?
     private var evidenceSaved = Date.distantPast
     private var tickCount = 0
     private var applyingRemoteAccountSync = false
@@ -410,11 +435,17 @@ final class AppModel: ObservableObject {
     private var lastAppliedNetworkSignature = ""
     private var appliedAccessKeyIDs: Set<String> = []
     private var vaultMigrationCompleted = false
-    private var videoQueuePlayToken = UUID()
+    /// Changes with each Play of the user or the queue, and when playback closes. The answer of a request counts only
+    /// while this is still the identity that `beginPlayRequest` gave it.
+    private var playRequest = UUID()
     private var videoQueueLoadTask: Task<Void, Never>?
     private var autoAdvanceTask: Task<Void, Never>?
     private var lastEndedEntryKey: String?
     private var lastPrewarmedSignature: String?
+    let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
+    private var similarTitlesCache: [String: [CatalogItem]] = [:]
+    private var similarTitlesCacheOrder: [String] = []
+    private static let similarTitlesCacheLimit = 64
     private var homeCatalogLoadTask: Task<Void, Never>?
     private var watchMovieShelvesTask: Task<Void, Never>?
     private var watchSeriesShelvesTask: Task<Void, Never>?
@@ -428,7 +459,7 @@ final class AppModel: ObservableObject {
     private var watchCatalogGridType = "movie"
     private var watchCatalogGridGeneration = 0
     private var shelfBrowseGeneration = 0
-    private var shelfBrowseMeta: (id: String, type: String, list: String, genre: String, nextSkip: Int) = ("", "movie", "top", "", 0)
+    private var shelfBrowseMeta: (id: String, type: String, list: String, genre: String, seedImdb: String, nextSkip: Int) = ("", "movie", "top", "", "", 0)
     private var recentWatchesSaved = Date.distantPast
     private var activeRecentWatchContext: RecentWatchItem?
     private var genreEnrichmentInFlight: Set<String> = []
@@ -464,6 +495,8 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
+        furthestSealKey = nil
         if vault.configured {
             storage?.remove("recent-watches.json")
         }
@@ -514,6 +547,7 @@ final class AppModel: ObservableObject {
                 }
             }
             history = storage.load("watch-history.json", fallback: [String: WatchProgress]())
+            furthestPositions = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
             recentWatches = storage.load("recent-watches.json", fallback: [RecentWatchItem]())
             let prefs = storage.load("ui-state.json", fallback: UIPreferences())
             room = prefs.lastRoom
@@ -552,6 +586,9 @@ final class AppModel: ObservableObject {
             }
 
             if isAutomatedLaunch && args.contains("-peartube-ui-seed-music") {
+                let seedAudioUrl = ProcessInfo.processInfo.environment["PEARTUBE_E2E_AUDIO_URL"]
+                    .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+                    ?? "http://127.0.0.1:1/seed-track-1.flac"
                 let seedEntries = [
                     MediaEntry(
                         key: "seed-track-1",
@@ -559,7 +596,7 @@ final class AppModel: ObservableObject {
                         title: "Lunar Tides · Nocturne",
                         size: 24_000_000,
                         local: true,
-                        streamURL: "http://127.0.0.1:1/seed-track-1.flac",
+                        streamURL: seedAudioUrl,
                         seasonNumber: 1,
                         episodeNumber: 1,
                         seriesKey: "album:seed-nocturne",
@@ -584,10 +621,7 @@ final class AppModel: ObservableObject {
 
             let worker = try Worker(); self.worker = worker
             worker.onEvent = { [weak self] event in self?.receive(event) }
-            // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
-            // phone send it the moment their worker exists). `runStart` waits for this before `start`.
-            let castStorage = self.castStorage
-            workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
+            workerOpened(worker)
             if onboardingCompleted {
                 Task { await start() }
             }
@@ -610,6 +644,28 @@ final class AppModel: ObservableObject {
                 }
             }
         } catch { self.error = error.localizedDescription; showSettings = true }
+    }
+
+    private func workerOpened(_ worker: Worker) {
+        workerOpenedAt = Date()
+        // The worklet takes its cast storage once, before any other method reaches it (the Mac and the
+        // phone send it the moment their worker exists). `openWorkerIfClosed` waits for this.
+        let castStorage = self.castStorage
+        workerInit = Task { _ = try? await worker.request("init", ["castStorage": castStorage]) }
+        if workerSuspendedInModel { worker.suspend() }
+    }
+
+    /// Returns once the worker is open and initialized. Reopens it as often as `workerRestartsLeft` allows.
+    private func openWorkerIfClosed(_ worker: Worker) async throws {
+        if let reason = worker.closeReason {
+            guard workerRestartsLeft > 0 else { throw WorkerError(message: reason) }
+            workerRestartsLeft -= 1
+            try await worker.reopen {
+                workerOpened(worker)
+                if error == reason { error = nil }
+            }
+        }
+        _ = await workerInit?.value
     }
 
     func normalizeSettings(_ raw: [String: Any], requireChannel: Bool = false) async throws -> Settings {
@@ -641,7 +697,7 @@ final class AppModel: ObservableObject {
         launchArgumentsApplied = true
     }
     func start(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
-        if case .starting(let current) = node {
+        while case .starting(let current) = node {
             await current.value
             if masterSeed == nil && transientMnemonic == nil { return }
         }
@@ -652,36 +708,44 @@ final class AppModel: ObservableObject {
     private func runStart(masterSeed: String? = nil, transientMnemonic: String? = nil) async {
         defer { writeEvidence(force: true) }
         guard let worker, let storage else { node = .idle; return }
-        do {
-            _ = await workerInit?.value
-            try await applyLaunchArguments()
-            var startSettings = settings.json
-            if let transientMnemonic, !transientMnemonic.isEmpty {
-                startSettings["mnemonic"] = transientMnemonic
-            }
-            status = try await worker.start(
-                trackersDir: storage.trackers.path,
-                defaultFolder: "default",
-                settings: startSettings,
-                masterSeed: masterSeed
-            )
-            recordNetworkSample()
-            node = .running
-            await refreshCast()
-            await refresh()
-            await refreshJobs(silent: true)
-            await loadSoulseekSettings()
-            await loadExternalConfig()
-            await refreshPairStatus()
-            if vault.configured && vault.locked {
-                clearInMemoryPersonalState()
-            } else {
-                if vault.configured {
-                    await migrateLocalStateToAccountStoreIfNeeded()
+        while true {
+            do {
+                try await openWorkerIfClosed(worker)
+                try await applyLaunchArguments()
+                var startSettings = settings.json
+                if let transientMnemonic, !transientMnemonic.isEmpty {
+                    startSettings["mnemonic"] = transientMnemonic
                 }
-                await pullAccountSync()
+                status = try await worker.start(
+                    storageDir: storage.node.path,
+                    settings: startSettings,
+                    masterSeed: masterSeed
+                )
+                if let reason = worker.closeReason { throw WorkerError(message: reason) }
+                break
+            } catch {
+                if worker.isClosed && workerRestartsLeft > 0 { continue }
+                node = .idle
+                self.error = worker.closeReason ?? error.localizedDescription
+                return
             }
-        } catch { node = .idle; self.error = error.localizedDescription }
+        }
+        recordNetworkSample()
+        node = .running
+        await refreshCast()
+        await refresh()
+        await refreshJobs(silent: true)
+        await loadSoulseekSettings()
+        await loadExternalConfig()
+        await refreshPairStatus()
+        if vault.configured && vault.locked {
+            clearInMemoryPersonalState()
+        } else {
+            if vault.configured {
+                await migrateLocalStateToAccountStoreIfNeeded()
+            }
+            await pullAccountSync()
+        }
     }
     func save(_ next: Settings) async {
         guard !busy else { return }
@@ -693,6 +757,7 @@ final class AppModel: ObservableObject {
             recordProgress(force: true); clearVideoQueueState(); clearActiveExternalPlayback(); player.close(); music.stop()
             settings = sanitized; entries = []; status = [:]; downBpsHistory = []; upBpsHistory = []; sourceFilter = ""; showSettings = false
             if sanitized.configured || sanitized.hasSources { markOnboardingCompleted() }
+            workerRestartsLeft = Self.workerRestartLimit
             await start()
             if !applyingRemoteAccountSync,
                sanitized.privateRouting != previous.privateRouting ||
@@ -739,7 +804,18 @@ final class AppModel: ObservableObject {
             settings.sources = event.objects("sources").map(SourceSpec.init)
             do { try saveSettingsToDisk(settings) } catch { self.error = error.localizedDescription }
             Task { await refresh() }
-        case "fatal": error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
+        case "fatal":
+            error = event.string("error").isEmpty ? "The embedded P2P worker stopped." : event.string("error")
+            if worker?.isClosed == true {
+                status = [:]
+                // Only a worker that dies soon after it opened uses up the tries.
+                if Date().timeIntervalSince(workerOpenedAt) > 60 { workerRestartsLeft = Self.workerRestartLimit }
+                // While the node is starting, `runStart` handles the closed worker.
+                if running {
+                    node = .idle
+                    if onboardingCompleted && !background { Task { await start() } }
+                }
+            }
         default: break
         }
         writeEvidence(force: true)
@@ -782,7 +858,16 @@ final class AppModel: ObservableObject {
     }
     var apiBaseURL: URL? {
         let raw = status.string("apiUrl")
-        return raw.isEmpty ? nil : URL(string: raw)
+        if !raw.isEmpty, let url = URL(string: raw) {
+            if url.host?.lowercased() == "peartube.ipc" && WorkerRPCTransport.current == nil {
+                return nil
+            }
+            return url
+        }
+        if running && WorkerRPCTransport.current != nil {
+            return URL(string: "http://peartube.ipc")
+        }
+        return nil
     }
     var loopback: LoopbackApi? { apiBaseURL.map { LoopbackApi(baseURL: $0) } }
     var activeJobs: [AcquireJob] { jobs.filter(\.isActive) }
@@ -954,12 +1039,32 @@ final class AppModel: ObservableObject {
         playEntryInternal(entry, at: position, localOnly: localOnly, preserveQueue: false)
     }
 
+    private func beginPlayRequest() -> UUID {
+        supersedePlayRequest()
+        externalPlayBusy = true
+        return playRequest
+    }
+
+    private func endPlayRequest(_ request: UUID) {
+        if playRequest == request { externalPlayBusy = false }
+    }
+
+    private func supersedePlayRequest() {
+        videoQueueLoadTask?.cancel()
+        videoQueueLoadTask = nil
+        playRequest = UUID()
+        externalPlayBusy = false
+    }
+
+    /// `resolved`: the worker already chose this entry for a play request, so do not ask it again.
     private func playEntryInternal(
         _ entry: MediaEntry,
         at position: Double? = nil,
         localOnly: Bool = false,
+        resolved: Bool = false,
         preserveQueue: Bool
     ) {
+        if !resolved { supersedePlayRequest() }
         if entry.locked {
             error = "Subscriber pass needed: paste this channel's peartube://access/… pass to unlock."
             return
@@ -985,8 +1090,6 @@ final class AppModel: ObservableObject {
         if !preserveQueue {
             if isEpisode, let s = entrySeason, let e = entryEpisode {
                 let initial = buildLocalSeriesQueue(for: entry, season: s, episode: e)
-                videoQueueLoadTask?.cancel()
-                videoQueueLoadTask = nil
                 seriesQueueHydrationTask?.cancel()
                 seriesQueueHydrationTask = nil
                 lastPrewarmedSignature = nil
@@ -1007,7 +1110,7 @@ final class AppModel: ObservableObject {
             Task { await castPlay(receiver: receiver, entry: entry, position: start) }; return
         }
         let heldLocally = entry.local || (entry.size > 0 && entry.cachedBytes >= entry.size)
-        if !localOnly && !heldLocally {
+        if !localOnly && !resolved && !heldLocally {
             let parts = entry.mediaID.split(separator: ":")
             let imdb = parts.count >= 2 && parts[0].lowercased() == "imdb" && parts[1].lowercased().hasPrefix("tt")
                 ? String(parts[1]).lowercased()
@@ -1017,6 +1120,7 @@ final class AppModel: ObservableObject {
                 let title = entry.baseTitle.isEmpty ? entry.title : entry.baseTitle
                 let yearInt = entry.year.flatMap { Int($0.prefix(4)) }
                 let type = isSeries ? "series" : "movie"
+                let request = beginPlayRequest()
                 Task {
                     await self.playAnyTitle(
                         id: entry.mediaID,
@@ -1025,7 +1129,10 @@ final class AppModel: ObservableObject {
                         title: title,
                         year: yearInt,
                         season: entry.seasonNumber,
-                        episode: entry.episodeNumber
+                        episode: entry.episodeNumber,
+                        preserveQueue: preserveQueue,
+                        startPosition: position,
+                        request: request
                     )
                 }
                 return
@@ -1068,6 +1175,7 @@ final class AppModel: ObservableObject {
     }
 
     func closePlayback() {
+        supersedePlayRequest()
         cancelVideoAutoAdvance(resetEndedKey: true)
         if videoQueueIndex != nil {
             clearVideoQueueState()
@@ -1098,6 +1206,7 @@ final class AppModel: ObservableObject {
         activeExternalSaveBusy = false
         activeExternalSaved = false
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
     }
 
     // MARK: - Unified Video Playback Queue
@@ -1130,11 +1239,9 @@ final class AppModel: ObservableObject {
 
     func clearVideoQueueState() {
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
+        supersedePlayRequest()
         seriesQueueHydrationTask?.cancel()
         seriesQueueHydrationTask = nil
-        videoQueuePlayToken = UUID()
         lastPrewarmedSignature = nil
         videoQueue = []
         videoQueueIndex = nil
@@ -1360,11 +1467,11 @@ final class AppModel: ObservableObject {
     }
 
     func startCatalogSeriesQueue(imdbId: String, title: String, year: Int? = nil, shuffle: Bool = false) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let detail = try await loadCatalogTitleDetail(imdbId: imdbId, type: "series")
-            externalPlayBusy = false
+            guard playRequest == request else { return }
             let ordered = PlaybackContinuity.orderedSeriesEpisodes(
                 detail.episodes,
                 startingSeason: nil,
@@ -1386,8 +1493,7 @@ final class AppModel: ObservableObject {
             let items = ordered.map { VideoQueueItem.fromCatalogEpisode(detail: detail, episode: $0) }
             startVideoQueue(items, startIndex: 0, shuffle: shuffle, label: detail.title)
         } catch {
-            externalPlayBusy = false
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -1399,8 +1505,6 @@ final class AppModel: ObservableObject {
     ) {
         guard !items.isEmpty else { return }
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
         lastPrewarmedSignature = nil
         if shuffle {
             let shuffledItems = items.shuffled()
@@ -1630,15 +1734,10 @@ final class AppModel: ObservableObject {
     private func playVideoQueueAt(index: Int, startPosition: Double?) {
         guard videoQueue.indices.contains(index) else { return }
         cancelVideoAutoAdvance(resetEndedKey: true)
-        videoQueueLoadTask?.cancel()
-        videoQueueLoadTask = nil
-        let token = UUID()
-        videoQueuePlayToken = token
         videoQueueIndex = index
         let item = videoQueue[index]
 
         if let entry = item.entry {
-            externalPlayBusy = false
             playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: true)
             return
         }
@@ -1647,15 +1746,10 @@ final class AppModel: ObservableObject {
             if player.entry != nil && player.state.playing {
                 player.pause()
             }
-            externalPlayBusy = true
+            let request = beginPlayRequest()
             videoQueueLoadTask = Task { [weak self] in
                 guard let self else { return }
-                defer {
-                    if self.videoQueuePlayToken == token {
-                        self.externalPlayBusy = false
-                        self.videoQueueLoadTask = nil
-                    }
-                }
+                defer { self.endPlayRequest(request) }
                 let srcKind: MediaSourceKind = {
                     switch (item.discoverSource ?? "").lowercased() {
                     case "rumble": return .rumble
@@ -1672,7 +1766,7 @@ final class AppModel: ObservableObject {
                     fallbackThumbnail: item.discoverThumbnail ?? item.posterUrl ?? "",
                     preserveDiscoverQueue: true,
                     startPosition: startPosition,
-                    expectedToken: token
+                    request: request
                 )
             }
             return
@@ -1681,18 +1775,13 @@ final class AppModel: ObservableObject {
         if player.entry != nil && player.state.playing {
             player.pause()
         }
-        externalPlayBusy = true
+        let request = beginPlayRequest()
         videoQueueLoadTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.videoQueuePlayToken == token {
-                    self.externalPlayBusy = false
-                    self.videoQueueLoadTask = nil
-                }
-            }
+            defer { self.endPlayRequest(request) }
             do {
                 let api = try await self.ensureLoopback()
-                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                guard self.playRequest == request else { return }
                 let res = try await api.playExternal(
                     id: item.id.isEmpty ? nil : item.id,
                     imdbId: item.imdbId,
@@ -1702,7 +1791,7 @@ final class AppModel: ObservableObject {
                     season: item.season,
                     episode: item.episode
                 )
-                guard !Task.isCancelled, self.videoQueuePlayToken == token else { return }
+                guard self.playRequest == request else { return }
                 self.openExternalPlayResult(
                     res,
                     canonicalId: self.canonicalMediaId(
@@ -1719,9 +1808,7 @@ final class AppModel: ObservableObject {
                     startPosition: startPosition
                 )
             } catch {
-                if !Task.isCancelled && self.videoQueuePlayToken == token {
-                    self.error = error.localizedDescription
-                }
+                if self.playRequest == request { self.error = error.localizedDescription }
             }
         }
     }
@@ -1731,6 +1818,7 @@ final class AppModel: ObservableObject {
         let mediaID = player.entry?.mediaID ?? session.object("state").object("entry").string("id")
         let playback = player.entry == nil ? remoteState : player.state
         guard !key.isEmpty, playback.positionMs > 0 else { return }
+        furthestPositions = ChapterNav.recordFurthest(furthestPositions, key: key, positionMs: playback.positionMs, now: Date().timeIntervalSince1970 * 1000)
 
         // Keep library watch-history.json strictly for library entry keys (never ext: / disc:).
         if !key.hasPrefix("ext:") && !key.hasPrefix("disc:") {
@@ -1745,6 +1833,7 @@ final class AppModel: ObservableObject {
                 do { try storage?.save(history, name: "watch-history.json"); historySaved = Date() } catch { self.error = error.localizedDescription }
             }
         }
+        persistFurthest(force: force)
 
         // Update unified Recently Watched across library, external catalog, and Discover videos.
         let posMs = Int64(max(0, playback.positionMs))
@@ -1768,6 +1857,49 @@ final class AppModel: ObservableObject {
             }
         }
     }
+
+    /// Without a vault, furthest positions go to a plain file like watch history. With one, they go to a file sealed
+    /// under a key derived from the vault master key; while that key is absent (locked) nothing is written.
+    private func persistFurthest(force: Bool) {
+        guard let storage, force || Date().timeIntervalSince(furthestSaved) > 5 else { return }
+        if !vault.configured {
+            try? storage.save(furthestPositions, name: "furthest-positions.json")
+        } else if let key = furthestSealKey, !vault.locked {
+            try? writeSealedFurthest(SealedFurthest.seal(furthestPositions, key: key), storage: storage)
+        } else {
+            return
+        }
+        furthestSaved = Date()
+    }
+
+    private func writeSealedFurthest(_ sealed: Data, storage: AppStorage) throws {
+        try sealed.write(
+            to: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName),
+            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+    }
+
+    /// Called after a biometric unlock: merge the sealed records into memory (the further position wins per key).
+    private func loadSealedFurthest() {
+        guard let storage, let key = furthestSealKey,
+              let data = try? Data(contentsOf: storage.privateFiles.appendingPathComponent(SealedFurthest.fileName)),
+              let sealed = SealedFurthest.open(data, key: key) else { return }
+        furthestPositions = SealedFurthest.merge(furthestPositions, sealed)
+    }
+
+    /// Moves a plaintext furthest-positions file under the vault-derived key. The plaintext file goes only after
+    /// its sealed replacement is on disk; with no key yet, or after a failed write, it stays for the next unlock.
+    private func sealPlaintextFurthestIfNeeded() {
+        guard let storage, vault.configured, !vault.locked,
+              FileManager.default.fileExists(atPath: storage.privateFiles.appendingPathComponent("furthest-positions.json").path)
+        else { return }
+        let plaintext = storage.load("furthest-positions.json", fallback: [String: FurthestPosition]())
+        let result = SealedFurthest.migrate(furthestPositions, plaintext: plaintext, key: furthestSealKey) { data in
+            try writeSealedFurthest(data, storage: storage)
+        }
+        furthestPositions = result.store
+        if result.sealed { storage.remove("furthest-positions.json") }
+    }
     func clearHistory() {
         let keys = Array(history.keys)
         history = [:]
@@ -1777,6 +1909,9 @@ final class AppModel: ObservableObject {
         genreEnrichmentInFlight = []
         genreEnrichmentAttempted = []
         becauseYouWatchedTask?.cancel()
+        furthestPositions = [:]
+        storage?.remove("furthest-positions.json")
+        storage?.remove(SealedFurthest.fileName)
         if vault.configured {
             storage?.remove("watch-history.json")
             storage?.remove("recent-watches.json")
@@ -1994,6 +2129,10 @@ final class AppModel: ObservableObject {
             let job = try await api.retryJob(jobId: jobId)
             upsertJob(job)
             await refreshJobs(silent: true)
+            if let refusal = job.retryRefusal {
+                self.error = refusal
+                return
+            }
             notice = "Resuming \(job.title)…"
         } catch {
             self.error = error.localizedDescription
@@ -2319,12 +2458,13 @@ final class AppModel: ObservableObject {
             self.error = "No playable URL available for \(candidate.title)."
             return
         }
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         if audioOnly || source == .soundcloud {
-            externalPlayBusy = true
-            defer { externalPlayBusy = false }
             do {
                 let api = try await ensureLoopback()
                 let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: audioOnly)
+                guard playRequest == request else { return }
                 let displayTitle = resolved.title.isEmpty ? candidate.title : resolved.title
                 let entry = MediaEntry(
                     key: "disc:\(source.rawValue):\(candidate.id)",
@@ -2358,13 +2498,11 @@ final class AppModel: ObservableObject {
                 music.playTrackList([row], startIndex: 0, sourceLabel: source.label, shuffleOn: false)
                 showMusicPlayer = true
             } catch {
-                self.error = error.localizedDescription
+                if playRequest == request { self.error = error.localizedDescription }
             }
             return
         }
 
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
         await playDiscoverVideoInternal(
             targetURL: targetURL,
             source: source,
@@ -2374,7 +2512,7 @@ final class AppModel: ObservableObject {
             fallbackThumbnail: candidate.thumbnail ?? "",
             preserveDiscoverQueue: false,
             startPosition: nil,
-            expectedToken: nil
+            request: request
         )
     }
 
@@ -2387,13 +2525,13 @@ final class AppModel: ObservableObject {
         fallbackThumbnail: String,
         preserveDiscoverQueue: Bool,
         startPosition: Double?,
-        expectedToken: UUID?
+        request: UUID
     ) async {
         do {
             let api = try await ensureLoopback()
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+            guard playRequest == request else { return }
             let resolved = try await api.watchDiscover(url: targetURL, source: source.rawValue, audioOnly: false)
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
+            guard playRequest == request else { return }
 
             let displayTitle = resolved.title.isEmpty ? fallbackTitle : resolved.title
             let creatorName = resolved.creatorName.isEmpty ? fallbackCreator : resolved.creatorName
@@ -2461,6 +2599,7 @@ final class AppModel: ObservableObject {
             activeExternalSaveBusy = false
             activeExternalSaved = false
             activeDiscoverChapters = resolved.chapters
+            activeDiscoverStoryboard = resolved.storyboard
 
             let recentId = "disc:\(sourceName):\(itemKeySuffix)"
             let resumeMs: Int64 = {
@@ -2498,10 +2637,17 @@ final class AppModel: ObservableObject {
             upsertRecentWatch(recentItem, forcePersist: true)
             let sf2 = soundfontPresent ? storage?.soundfont.path : nil
             player.open(entry, at: Double(resumeMs), soundfont: sf2)
+            if resolved.storyboard == nil, sourceName.lowercased() == "youtube", !webpageUrl.isEmpty {
+                let key = entry.key
+                Task { [weak self] in
+                    guard let found = try? await api.discoverStoryboard(url: webpageUrl) else { return }
+                    guard let self, self.player.entry?.key == key, self.activeDiscoverStoryboard == nil else { return }
+                    self.activeDiscoverStoryboard = found
+                }
+            }
             showSettings = false
         } catch {
-            if let expectedToken, Task.isCancelled || self.videoQueuePlayToken != expectedToken { return }
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -3031,7 +3177,11 @@ final class AppModel: ObservableObject {
                     if Task.isCancelled { return }
                     for (id, res) in results {
                         if let res {
-                            collected[id] = res.items
+                            collected[id] = CatalogShelfLogic.shuffleForSession(
+                                res.items,
+                                sessionSeed: self.catalogSessionSeed,
+                                scopeKey: "\(id):p0"
+                            )
                             if firstError == nil, let err = res.error, !err.isEmpty {
                                 firstError = err
                             }
@@ -3121,7 +3271,11 @@ final class AppModel: ObservableObject {
                     }
                     if Task.isCancelled { return }
                     for (id, items) in results {
-                        collected[id] = items
+                        collected[id] = CatalogShelfLogic.shuffleForSession(
+                            items,
+                            sessionSeed: self.catalogSessionSeed,
+                            scopeKey: "\(id):p0"
+                        )
                     }
 
                     let rawShelves = specs.compactMap { spec -> CatalogShelf? in
@@ -3164,6 +3318,29 @@ final class AppModel: ObservableObject {
         await task.value
     }
 
+    private static func fetchShelfPage(
+        api: LoopbackApi,
+        type: String,
+        list: String,
+        genre: String,
+        seedImdb: String,
+        skip: Int
+    ) async throws -> CatalogBrowseResult {
+        let cleanSeed = seedImdb.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSeed.isEmpty {
+            if let sim = try? await api.similarCatalog(imdbId: cleanSeed, type: type, skip: skip),
+               !sim.items.isEmpty || skip > 0 || genre.isEmpty {
+                return sim
+            }
+        }
+        return try await api.browseCatalog(
+            type: type,
+            list: list,
+            genre: genre.isEmpty ? nil : genre,
+            skip: skip
+        )
+    }
+
     func refreshBecauseYouWatchedShelves(force: Bool = false) async {
         let specs = BecauseYouWatchedLogic.buildSpecs(recent: recentWatches, typeFilter: nil, maxShelves: 3)
         guard !specs.isEmpty else {
@@ -3184,10 +3361,12 @@ final class AppModel: ObservableObject {
                 let results = await withTaskGroup(of: (String, [CatalogItem]).self) { group in
                     for spec in specs {
                         group.addTask {
-                            let res = try? await api.browseCatalog(
+                            let res = try? await Self.fetchShelfPage(
+                                api: api,
                                 type: spec.type,
                                 list: spec.list,
-                                genre: spec.genre.isEmpty ? nil : spec.genre,
+                                genre: spec.genre,
+                                seedImdb: spec.seedImdb,
                                 skip: 0
                             )
                             return (spec.id, res?.items ?? [])
@@ -3200,7 +3379,16 @@ final class AppModel: ObservableObject {
                     return batch
                 }
                 if Task.isCancelled { return }
-                let byId = Dictionary(uniqueKeysWithValues: results)
+                let specById = Dictionary(uniqueKeysWithValues: specs.map { ($0.id, $0) })
+                let byId: [String: [CatalogItem]] = Dictionary(uniqueKeysWithValues: results.map { id, items in
+                    let hasSeed = !(specById[id]?.seedImdb.isEmpty ?? true)
+                    let ordered = hasSeed ? items : CatalogShelfLogic.shuffleForSession(
+                        items,
+                        sessionSeed: self.catalogSessionSeed,
+                        scopeKey: "\(id):p0"
+                    )
+                    return (id, ordered)
+                })
                 let raw = specs.compactMap { spec -> CatalogShelf? in
                     guard let items = byId[spec.id], !items.isEmpty else { return nil }
                     return CatalogShelf(
@@ -3211,7 +3399,8 @@ final class AppModel: ObservableObject {
                         genre: spec.genre,
                         items: items,
                         hasMore: items.count >= 20,
-                        nextSkip: items.count
+                        nextSkip: items.count,
+                        seedImdb: spec.seedImdb
                     )
                 }
                 let deduped = CatalogShelfLogic.deduplicateShelves(raw, excludedIds: watchedIds).filter { !$0.items.isEmpty }
@@ -3249,9 +3438,14 @@ final class AppModel: ObservableObject {
                         .filter { $0.id != shelfId }
                         .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
                 )
+                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
+                )
                 let merged = CatalogShelfLogic.mergePageItems(
                     existing: self.homeCatalogShelves[curIdx].items,
-                    incoming: res.items,
+                    incoming: shuffledIncoming,
                     globalExcludedIds: otherIds
                 )
                 let previousCount = self.homeCatalogShelves[curIdx].items.count
@@ -3301,9 +3495,14 @@ final class AppModel: ObservableObject {
                         .flatMap { $0.items.map(CatalogShelfLogic.normalizedKey) }
                 )
                 let previousCount = current[curIdx].items.count
+                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
+                )
                 let merged = CatalogShelfLogic.mergePageItems(
                     existing: current[curIdx].items,
-                    incoming: res.items,
+                    incoming: shuffledIncoming,
                     globalExcludedIds: otherIds
                 )
                 current[curIdx].items = merged
@@ -3338,10 +3537,12 @@ final class AppModel: ObservableObject {
             defer { self.loadingBywShelfIds.remove(shelfId) }
             do {
                 let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(
+                let res = try await Self.fetchShelfPage(
+                    api: api,
                     type: shelf.type,
                     list: shelf.list,
-                    genre: shelf.genre.isEmpty ? nil : shelf.genre,
+                    genre: shelf.genre,
+                    seedImdb: shelf.seedImdb,
                     skip: shelf.nextSkip
                 )
                 guard let curIdx = self.becauseYouWatchedShelves.firstIndex(where: { $0.id == shelfId }) else { return }
@@ -3352,9 +3553,14 @@ final class AppModel: ObservableObject {
                     }
                 }
                 let previousCount = self.becauseYouWatchedShelves[curIdx].items.count
+                let incoming = !shelf.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
+                )
                 let merged = CatalogShelfLogic.mergePageItems(
                     existing: self.becauseYouWatchedShelves[curIdx].items,
-                    incoming: res.items,
+                    incoming: incoming,
                     globalExcludedIds: excluded
                 )
                 self.becauseYouWatchedShelves[curIdx].items = merged
@@ -3400,7 +3606,12 @@ final class AppModel: ObservableObject {
                 let api = try await self.ensureLoopback()
                 let res = try await api.browseCatalog(type: cleanType, list: "top", genre: cleanGenre, skip: 0)
                 guard !Task.isCancelled, self.watchCatalogGridGeneration == gen else { return }
-                let merged = CatalogShelfLogic.mergePageItems(existing: [], incoming: res.items)
+                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "grid:\(cleanType):\(cleanGenre):skip:0"
+                )
+                let merged = CatalogShelfLogic.mergePageItems(existing: [], incoming: shuffledIncoming)
                 self.watchCatalogGridItems = merged
                 self.watchCatalogGridSkip = res.items.count
                 self.watchCatalogGridHasMore = res.items.count >= 20
@@ -3431,7 +3642,12 @@ final class AppModel: ObservableObject {
                 let res = try await api.browseCatalog(type: cleanType, list: "top", genre: genre, skip: skip)
                 guard self.watchCatalogGridGeneration == gen else { return }
                 let previousCount = self.watchCatalogGridItems.count
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: res.items)
+                let shuffledIncoming = CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "grid:\(cleanType):\(genre):skip:\(skip)"
+                )
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.watchCatalogGridItems, incoming: shuffledIncoming)
                 self.watchCatalogGridItems = merged
                 self.watchCatalogGridSkip = skip + res.items.count
                 self.watchCatalogGridHasMore = !res.items.isEmpty && merged.count > previousCount
@@ -3454,7 +3670,7 @@ final class AppModel: ObservableObject {
         shelfBrowseBusy = shelf.items.isEmpty
         shelfBrowseLoadingMore = false
         shelfBrowseHasMore = true
-        shelfBrowseMeta = (shelf.id, shelf.type, sortList, shelf.genre, shelf.nextSkip)
+        shelfBrowseMeta = (shelf.id, shelf.type, sortList, shelf.genre, shelf.seedImdb, shelf.nextSkip)
         if shelf.items.count < 40 {
             loadMoreCatalogShelfBrowse()
         }
@@ -3509,15 +3725,22 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             do {
                 let api = try await self.ensureLoopback()
-                let res = try await api.browseCatalog(
+                let res = try await Self.fetchShelfPage(
+                    api: api,
                     type: meta.type,
                     list: meta.list,
-                    genre: meta.genre.isEmpty ? nil : meta.genre,
+                    genre: meta.genre,
+                    seedImdb: meta.seedImdb,
                     skip: meta.nextSkip
                 )
                 guard !Task.isCancelled, self.shelfBrowseGeneration == gen else { return }
                 let previousCount = self.shelfBrowseItems.count
-                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: res.items)
+                let incoming = !meta.seedImdb.isEmpty ? res.items : CatalogShelfLogic.shuffleForSession(
+                    res.items,
+                    sessionSeed: self.catalogSessionSeed,
+                    scopeKey: "browse:\(meta.id):\(meta.list):skip:\(meta.nextSkip)"
+                )
+                let merged = CatalogShelfLogic.mergePageItems(existing: self.shelfBrowseItems, incoming: incoming)
                 self.shelfBrowseItems = merged
                 self.shelfBrowseMeta.nextSkip = meta.nextSkip + res.items.count
                 self.shelfBrowseHasMore = !res.items.isEmpty && merged.count > previousCount
@@ -3533,7 +3756,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - Recently Watched & Genre Enrichment
 
-    private func cachedCatalogItem(forImdbId imdbId: String) -> CatalogItem? {
+    func cachedCatalogItem(forImdbId imdbId: String) -> CatalogItem? {
         let clean = RecentWatchLogic.normalizeImdbId(imdbId)
         guard !clean.isEmpty else { return nil }
         let pools: [[CatalogItem]] = [
@@ -3778,7 +4001,7 @@ final class AppModel: ObservableObject {
                     combined.append(item)
                 }
             }
-            catalogSearchItems = Array(combined.prefix(24))
+            catalogSearchItems = Array(SearchRanking.rankCatalogItems(query: q, items: combined).prefix(24))
         } catch {
             if catalogSearchQuery == q {
                 catalogSearchItems = []
@@ -3791,6 +4014,85 @@ final class AppModel: ObservableObject {
         return try await api.catalogTitleDetail(imdbId: imdbId, type: type.isEmpty ? nil : type)
     }
 
+    func loadSimilarTitles(
+        imdbId: String,
+        mediaType: String,
+        title: String,
+        genres: [String],
+        year: Int?,
+        limit: Int = 18
+    ) async -> [CatalogItem] {
+        guard !settings.privateRouting else { return [] }
+        let normType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series"
+            ? "series"
+            : "movie"
+        let normImdb = RecentWatchLogic.normalizeImdbId(imdbId)
+        let cacheKey = "\(normType):\(normImdb)"
+        if !normImdb.isEmpty, let cached = similarTitlesCache[cacheKey] {
+            return Array(cached.prefix(max(0, limit)))
+        }
+        guard let api = try? await ensureLoopback() else { return [] }
+        // Keep a list only after a final engine answer (nil: engine not reached). A provisional
+        // list or a fallback built after a relay failure is shown but asked for again next open.
+        var engineProvisional: Bool?
+        if !normImdb.isEmpty,
+           let sim = try? await api.similarCatalog(imdbId: normImdb, type: normType, limit: max(limit, 18)) {
+            engineProvisional = sim.provisional
+            if !sim.items.isEmpty {
+                if SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: sim.provisional) {
+                    storeSimilarTitles(sim.items, forKey: cacheKey)
+                }
+                return Array(sim.items.prefix(max(0, limit)))
+            }
+        }
+        let specs = SimilarTitlesLogic.buildQuerySpecs(mediaType: normType, genres: genres)
+        let batches: [(Int, [CatalogItem])] = await withTaskGroup(of: (Int, [CatalogItem]).self) { group in
+            for (idx, spec) in specs.enumerated() {
+                group.addTask {
+                    let res = try? await api.browseCatalog(
+                        type: spec.type,
+                        list: spec.list,
+                        genre: spec.genre.isEmpty ? nil : spec.genre,
+                        skip: 0
+                    )
+                    return (idx, res?.items ?? [])
+                }
+            }
+            var out: [(Int, [CatalogItem])] = []
+            for await pair in group {
+                out.append(pair)
+            }
+            return out.sorted { $0.0 < $1.0 }
+        }
+        let candidates = batches.flatMap(\.1)
+        let ranked = SimilarTitlesLogic.rankSimilar(
+            targetImdbId: normImdb,
+            targetTitle: title,
+            targetType: normType,
+            targetGenres: genres,
+            targetYear: year,
+            candidates: candidates,
+            sessionSeed: catalogSessionSeed,
+            limit: max(limit, 18)
+        )
+        if !normImdb.isEmpty && !ranked.isEmpty &&
+            SimilarTitlesLogic.canPinSimilar(hasImdb: true, engineProvisional: engineProvisional) {
+            storeSimilarTitles(ranked, forKey: cacheKey)
+        }
+        return Array(ranked.prefix(max(0, limit)))
+    }
+
+    private func storeSimilarTitles(_ items: [CatalogItem], forKey cacheKey: String) {
+        if similarTitlesCache[cacheKey] == nil {
+            similarTitlesCacheOrder.append(cacheKey)
+            while similarTitlesCacheOrder.count > Self.similarTitlesCacheLimit {
+                let evicted = similarTitlesCacheOrder.removeFirst()
+                similarTitlesCache.removeValue(forKey: evicted)
+            }
+        }
+        similarTitlesCache[cacheKey] = items
+    }
+
     func playAnyTitle(
         id: String? = nil,
         imdbId: String? = nil,
@@ -3800,13 +4102,16 @@ final class AppModel: ObservableObject {
         season: Int? = nil,
         episode: Int? = nil,
         query: String? = nil,
-        preferExternal: Bool = false
+        preferExternal: Bool = false,
+        preserveQueue: Bool = false,
+        startPosition: Double? = nil,
+        request: UUID? = nil
     ) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
+        let request = request ?? beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let api = try await ensureLoopback()
+            guard playRequest == request else { return }
             let res = try await api.playExternal(
                 id: id,
                 imdbId: imdbId,
@@ -3818,16 +4123,19 @@ final class AppModel: ObservableObject {
                 query: query,
                 preferExternal: preferExternal
             )
+            guard playRequest == request else { return }
             openExternalPlayResult(
                 res,
                 canonicalId: canonicalMediaId(id: id, imdbId: imdbId, season: season, episode: episode),
                 title: title,
                 year: year,
                 season: season,
-                episode: episode
+                episode: episode,
+                preserveQueue: preserveQueue,
+                startPosition: startPosition
             )
         } catch {
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -3919,12 +4227,12 @@ final class AppModel: ObservableObject {
     }
 
     func playExternalCandidate(_ candidate: ExternalStreamCandidate, meta: ExternalSourcesRequest) async {
-        guard !externalPlayBusy else { return }
-        externalPlayBusy = true
-        defer { externalPlayBusy = false }
+        let request = beginPlayRequest()
+        defer { endPlayRequest(request) }
         do {
             let api = try await ensureLoopback()
             let res = try await api.resolveExternalCandidate(candidateId: candidate.id)
+            guard playRequest == request else { return }
             openExternalPlayResult(
                 res,
                 canonicalId: canonicalMediaId(id: meta.mediaId, imdbId: meta.imdbId, season: meta.season, episode: meta.episode),
@@ -3934,7 +4242,7 @@ final class AppModel: ObservableObject {
                 episode: meta.episode
             )
         } catch {
-            self.error = error.localizedDescription
+            if playRequest == request { self.error = error.localizedDescription }
         }
     }
 
@@ -4017,7 +4325,11 @@ final class AppModel: ObservableObject {
         externalSourcesTarget = nil
         if result.isPearTube, var entry = result.entry {
             if entry.streamURL.isEmpty { entry.streamURL = result.streamUrl }
-            playEntryInternal(entry, at: startPosition, localOnly: false, preserveQueue: preserveQueue)
+            guard entry.playable || entry.locked else {
+                self.error = "PearTube entry has no playable stream URL"
+                return
+            }
+            playEntryInternal(entry, at: startPosition, resolved: true, preserveQueue: preserveQueue)
             return
         }
         guard !result.streamUrl.isEmpty else {
@@ -4048,14 +4360,13 @@ final class AppModel: ObservableObject {
         )
         cancelVideoAutoAdvance(resetEndedKey: true)
         activeDiscoverChapters = []
+        activeDiscoverStoryboard = nil
         let rawImdbForQueue = CatalogText.matchIMDb(canonicalId)?.imdb ?? RecentWatchLogic.normalizeImdbId(canonicalId)
         let queueImdb = rawImdbForQueue.hasPrefix("tt") ? rawImdbForQueue : ""
         let isSeriesEpisode = season != nil && episode != nil
         var shouldHydrateSeriesQueue = false
         if !preserveQueue {
             if isSeriesEpisode, let s = season, let e = episode {
-                videoQueueLoadTask?.cancel()
-                videoQueueLoadTask = nil
                 seriesQueueHydrationTask?.cancel()
                 seriesQueueHydrationTask = nil
                 lastPrewarmedSignature = nil
@@ -4234,6 +4545,7 @@ final class AppModel: ObservableObject {
     func revokeLinkedWriter(_ writerKey: String) async {
         do {
             _ = try await worker?.request("revokeWriter", ["writer": writerKey, "purgeEntries": false])
+            notice = "Removed. If someone else has this device, they may still get back in."
             await refresh()
         } catch { self.error = error.localizedDescription }
     }
@@ -4279,6 +4591,8 @@ final class AppModel: ObservableObject {
                     "slotLabel": "\(UIDevice.current.name) (\(VaultKeychain.biometryLabel))"
                 ])
                 vault = VaultStatus(res.object("status"))
+                furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+                sealPlaintextFurthestIfNeeded()
             } catch {
                 VaultKeychain.deleteKey()
                 throw error
@@ -4314,6 +4628,9 @@ final class AppModel: ObservableObject {
             let res = try await worker.vaultUnlock(["vmkHex": vmkHex])
             pendingVaultLock = false
             vault = VaultStatus(res.object("status"))
+            furthestSealKey = SealedFurthest.key(vmkHex: vmkHex)
+            loadSealedFurthest()
+            sealPlaintextFurthestIfNeeded()
             let pendingCount = res.objects("pending").count
             await migrateLocalStateToAccountStoreIfNeeded()
             await pullAccountSync()
@@ -4415,6 +4732,9 @@ final class AppModel: ObservableObject {
 
         storage.remove("watch-history.json")
         storage.remove("recent-watches.json")
+        // Furthest positions never sync, so the account store has no record for them; they stay on this device,
+        // sealed under the vault-derived key.
+        sealPlaintextFurthestIfNeeded()
         storage.remove("visited-shelves.json")
         storage.remove("music-state.json")
         settings.mnemonic = ""
@@ -4445,7 +4765,7 @@ final class AppModel: ObservableObject {
         defer { onboardingBusy = false }
         do {
             guard let worker else { throw AppFailure("The embedded worker is unavailable.") }
-            _ = await workerInit?.value
+            try await openWorkerIfClosed(worker)
             onboardingPhrase = try await worker.generateRecoveryPhrase(wordCount: 12)
         } catch {
             self.error = error.localizedDescription
@@ -5026,7 +5346,7 @@ final class AppModel: ObservableObject {
         pairError = nil
         defer { pairBusy = false }
         do {
-            _ = await workerInit?.value
+            if let worker { try await openWorkerIfClosed(worker) }
             var raw = settings.json
             raw["mnemonic"] = phrase
             let normalized = try await normalizeSettings(raw, requireChannel: false)
@@ -5136,7 +5456,7 @@ final class AppModel: ObservableObject {
         } else if !mnemonic.isEmpty {
             // Disaster recovery from 12/24-word phrase: open transiently with join semantics
             // (never persisting `mnemonic` to `settings.json`) to resolve the deterministic channel key,
-            // then reopen cleanly in `<trackersDir>/<channelKey>` with `masterSeed` only.
+            // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
             await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
             resolvedChannelKey = status.string("channel")
             if !resolvedChannelKey.isEmpty {
@@ -5144,10 +5464,6 @@ final class AppModel: ObservableObject {
                 settings.mnemonic = ""
                 try saveSettingsToDisk(settings)
                 await start(masterSeed: resolvedSeed)
-                if let linkedDir = storage?.trackers.appendingPathComponent("linked", isDirectory: true),
-                   FileManager.default.fileExists(atPath: linkedDir.path) {
-                    try? FileManager.default.removeItem(at: linkedDir)
-                }
             }
         } else {
             await start(masterSeed: resolvedSeed)
@@ -5246,18 +5562,283 @@ final class AppModel: ObservableObject {
     func refreshCast() async {
         do { _ = try await castRequest("castStatus") } catch { self.error = error.localizedDescription }
     }
+    private static let musicCastPrefixes = ["music:", "audio:", "album:", "mb:", "discogs:", "track:", "ytmusic:", "soundcloud:"]
+
+    private static func isAudioCastEntry(_ entry: MediaEntry) -> Bool {
+        if entry.music != nil { return true }
+        let idLower = entry.mediaID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if musicCastPrefixes.contains(where: { idLower.hasPrefix($0) }) { return true }
+        let path = (entry.title + " " + entry.streamURL).lowercased()
+        return [".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".alac", ".aiff"].contains { path.contains($0) }
+    }
+
+    private static func musicCastId(rawId: String, key: String) -> String {
+        let clean = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = clean.lowercased()
+        if !clean.isEmpty && musicCastPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return String(clean.prefix(128))
+        }
+        let fallback = clean.isEmpty ? (key.isEmpty ? "track" : key) : clean
+        return String("music:\(fallback)".prefix(128))
+    }
+
+    private static func musicCastTitle(title: String, artist: String) -> String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = cleanTitle.isEmpty ? "Music" : cleanTitle
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanArtist.isEmpty || base.localizedCaseInsensitiveContains(cleanArtist) {
+            return String(base.prefix(80))
+        }
+        return String("\(base) — \(cleanArtist)".prefix(80))
+    }
+
     func chooseCast(_ entry: MediaEntry? = nil) {
         worker?.refreshDiscovery()
-        pendingCast = entry ?? player.entry
-        pendingCastPosition = player.entry?.key == pendingCast?.key ? player.state.positionMs : pendingCast.map(resumePosition) ?? 0
+        if let entry {
+            pendingCast = entry
+            pendingCastPosition = player.entry?.key == entry.key ? player.state.positionMs : resumePosition(entry)
+        } else if let videoEntry = player.entry {
+            pendingCast = videoEntry
+            pendingCastPosition = player.state.positionMs
+        } else if music.isPlaying, let track = music.currentTrack {
+            pendingCast = musicCastEntry(for: track)
+            pendingCastPosition = music.positionMs
+        } else {
+            pendingCast = nil
+            pendingCastPosition = 0
+        }
         showCast = true
+        lanTvCast.startDiscovery()
         Task { await refreshCast() }
+    }
+
+    func chooseCastMusic(_ track: TrackRow? = nil, presentFromRoot: Bool = true) {
+        worker?.refreshDiscovery()
+        let activeTrack = track ?? music.currentTrack
+        if let activeTrack {
+            pendingCast = musicCastEntry(for: activeTrack)
+            pendingCastPosition = (track == nil || track?.entry.key == music.currentTrack?.entry.key) ? music.positionMs : 0
+        } else {
+            pendingCast = nil
+            pendingCastPosition = 0
+        }
+        if presentFromRoot {
+            showCast = true
+        }
+        lanTvCast.startDiscovery()
+        Task { await refreshCast() }
+    }
+
+    private func musicCastEntry(for track: TrackRow) -> MediaEntry {
+        var entry = track.entry
+        entry.mediaID = Self.musicCastId(rawId: entry.mediaID, key: entry.key)
+        entry.title = Self.musicCastTitle(title: track.title, artist: track.artist)
+        if entry.music == nil {
+            entry.music = MusicMeta(title: track.title, artist: track.artist)
+        }
+        return entry
+    }
+
+    func castToLanTv(_ device: LanTvCastDevice) async {
+        let target: MediaEntry? = pendingCast
+            ?? player.entry
+            ?? (music.currentTrack.map { musicCastEntry(for: $0) })
+        guard let target, lanTvStarting == nil else { return }
+        let isAudio = Self.isAudioCastEntry(target)
+        let posMs = pendingCast != nil ? pendingCastPosition : (isAudio ? music.positionMs : player.state.positionMs)
+        lanTvStarting = device
+        defer { lanTvStarting = nil }
+        if let problem = await startOnLanTv(device, target, isAudio: isAudio, position: posMs) { self.error = problem }
+    }
+
+    /// Sends `target` to `device` and waits until it really plays there; only then does the player on this phone
+    /// close. Returns what went wrong, in words for the user, or nil.
+    private func startOnLanTv(_ device: LanTvCastDevice, _ target: MediaEntry, isAudio: Bool, position: Double) async -> String? {
+        // Read now, not from the last poll: the TV app may have been updated or replaced since.
+        guard let before = await lanTvCast.readState(device) else { return "Can’t reach \(device.name)." }
+        let title = lanTvTitle(target, isAudio: isAudio, position: position)
+        if let problem = LanTvLoad.problem(before, title, isPrivate: LanTvLoad.isPrivate(target)) { return problem }
+        if !title.watchLink.isEmpty, target.local || target.cachedBytes > 0, let worker {
+            // This phone holds the title: with its file open here, the TV can fetch it from this phone.
+            Task {
+                do { _ = try await worker.request("warm", ["key": target.key]) } catch {
+                    print("Cast could not open the title here: \(error.localizedDescription)")
+                }
+            }
+        }
+        let (queue, queueIndex) = lanTvQueue(around: title, isAudio: isAudio)
+        let loadId = UUID().uuidString
+        do {
+            try await lanTvCast.load(device: device, title: title, loadId: loadId, queue: queue, queueIndex: queueIndex)
+        } catch { return error.localizedDescription }
+        var watch = LanTvStartWatch(loadId: loadId)
+        let deadline = Date().addingTimeInterval(lanTvStartTimeout)
+        while Date() < deadline {
+            // A cancelled wait returns at once, so it must end here too.
+            do { try await Task.sleep(nanoseconds: 700_000_000) } catch { break }
+            guard let state = await lanTvCast.readState(device) else { continue }
+            switch watch.read(state) {
+            case .waiting: continue
+            case .failed(let reason):
+                let detail = reason.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                return "\(device.name) can’t play this." + (detail.isEmpty ? "" : " \(detail).") + LanTvLoad.pairHint(device, title)
+            case .playing:
+                lanTvPlays(LanTvOrigin(deviceId: device.id, loadId: loadId, entry: target, isAudio: isAudio), state)
+                return nil
+            }
+        }
+        // Still open there: it must not start later, with nobody waiting for it.
+        await lanTvCast.stop(device)
+        return "\(device.name) did not start playing in time." + LanTvLoad.pairHint(device, title)
+    }
+
+    private func lanTvPlays(_ origin: LanTvOrigin, _ state: LanTvCastSession) {
+        // This phone may have played on while the TV opened the title; the TV takes over from where it is now.
+        var here: Double?
+        if origin.isAudio {
+            if music.isPlaying, music.currentTrack?.entry.key == origin.entry.key { here = music.positionMs }
+            music.pause()
+        } else if player.entry != nil {
+            if player.entry?.key == origin.entry.key { here = player.state.positionMs }
+            recordProgress(force: true)
+            player.close(deactivateAudioSession: !music.isPlaying)
+        }
+        lanTvCast.show(state)
+        lanTvOrigin = origin
+        pendingCast = nil
+        showCast = false
+        castDismissCounter += 1
+        notice = "Playing on \(state.device.name)"
+        if let here, here - state.positionMs > 3_000 {
+            Task { await controlLanTv("seek", positionMs: here) }
+        }
+    }
+
+    private func lanTvTitle(_ target: MediaEntry, isAudio: Bool, position: Double) -> LanTvTitle {
+        let link = LanTvLoad.watchLink(target)
+        let stream = target.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let track = music.currentTrack.flatMap { $0.entry.key == target.key ? $0 : nil }
+        return LanTvTitle(
+            title: target.music?.title ?? target.title,
+            streamUrl: link.isEmpty && LanTvLoad.isReachable(stream) ? stream : "",
+            watchLink: link,
+            artist: target.music?.artist ?? "",
+            album: track?.albumTitle ?? "",
+            artUrl: track?.artURL ?? "",
+            entryKey: target.key,
+            entryId: isAudio ? Self.musicCastId(rawId: target.mediaID, key: target.key) : target.mediaID,
+            mediaKind: isAudio ? "music" : "video",
+            startPositionMs: position
+        )
+    }
+
+    /// The library tracks of this phone's queue around the track that `title` is, and its place among them. Tracks
+    /// from the internet stay out: this phone finds their address at play time, and it is not there to do so.
+    private func lanTvQueue(around title: LanTvTitle, isAudio: Bool) -> ([LanTvTitle], Int) {
+        guard isAudio, !title.watchLink.isEmpty, music.currentTrack?.entry.key == title.entryKey else { return ([], 0) }
+        var titles: [LanTvTitle] = []
+        var place = 0
+        for (i, slot) in music.order.enumerated() where music.queue.indices.contains(slot) {
+            if i == music.index {
+                place = titles.count
+                titles.append(title)
+                continue
+            }
+            let track = music.queue[slot]
+            let entry = entries.first { $0.key == track.entry.key } ?? track.entry
+            let link = LanTvLoad.watchLink(entry)
+            if link.isEmpty || LanTvLoad.isPrivate(entry) { continue }
+            titles.append(LanTvTitle(
+                title: track.title, watchLink: link, artist: track.artist, album: track.albumTitle, artUrl: track.artURL,
+                entryKey: entry.key, entryId: Self.musicCastId(rawId: entry.mediaID, key: entry.key), mediaKind: "music"
+            ))
+        }
+        return (titles, place)
+    }
+
+    /// Before a stop: this phone's place in the title, or in the music queue, moves to where the TV is.
+    private func keepLanTvPosition() {
+        guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
+        lanTvOrigin = nil
+        guard session.positionMs > 0 else { return }
+        if origin.isAudio {
+            guard !music.isPlaying else { return }
+            let key = session.entryKey.isEmpty ? origin.entry.key : session.entryKey
+            if music.currentTrack?.entry.key == key {
+                music.seek(session.positionMs)
+            } else if let place = music.order.firstIndex(where: { music.queue.indices.contains($0) && music.queue[$0].entry.key == key }) {
+                music.place(atOrderIndex: place, ms: session.positionMs)
+            }
+            return
+        }
+        let progress = WatchProgress(
+            positionMs: session.positionMs, durationMs: session.durationMs, updatedAt: Date().timeIntervalSince1970 * 1000
+        )
+        history[origin.entry.key] = progress
+        scheduleWatchProgressSync(key: origin.entry.key, mediaID: origin.entry.mediaID, progress: progress, immediate: true)
+        guard !vault.configured else { return }
+        do { try storage?.save(history, name: "watch-history.json") } catch { self.error = error.localizedDescription }
+    }
+
+    /// Stops the cast that this phone started on the connected TV and plays on here from the TV's position.
+    func returnLanTvToPhone() async {
+        guard let origin = lanTvOrigin, let session = lanTvCast.session, origin.plays(in: session) else { return }
+        await controlLanTv("stop")
+        disconnectLanTv()
+        showCast = false
+        castDismissCounter += 1
+        if origin.isAudio {
+            music.resume()
+        } else {
+            music.pauseForVideo()
+            player.open(origin.entry, at: session.positionMs, paused: false, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
+        }
+    }
+
+    func connectToLanTv(_ device: LanTvCastDevice) async {
+        await lanTvCast.connect(to: device)
+    }
+
+    func disconnectLanTv() {
+        lanTvCast.disconnect()
+    }
+
+    func controlLanTv(
+        _ action: String,
+        positionMs: Double? = nil,
+        deltaMs: Double? = nil,
+        value: String? = nil,
+        query: String? = nil,
+        stream: Int? = nil,
+        volume: Double? = nil,
+        muted: Bool? = nil
+    ) async {
+        if action == "stop" { keepLanTvPosition() }
+        do {
+            try await lanTvCast.command(
+                action: action,
+                positionMs: positionMs,
+                deltaMs: deltaMs,
+                value: value,
+                query: query,
+                stream: stream,
+                volume: volume,
+                muted: muted
+            )
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
     func selectReceiver(_ receiver: CastReceiver) async {
         guard receiver.paired || receiver.openAuth else { error = "Enter this TV's six-character code or scan its QR code first."; return }
         selectedReceiver = receiver.id
         if let pendingCast { await castPlay(receiver: receiver.id, entry: pendingCast, position: pendingCastPosition) }
         else {
+            if let lanMatch = lanTvCast.matchingDevice(forReceiverId: receiver.id, name: receiver.name) {
+                await connectToLanTv(lanMatch)
+                _ = try? await castRequest("castAttach", ["receiverId": receiver.id])
+                return
+            }
             do { _ = try await castRequest("castAttach", ["receiverId": receiver.id]); showCast = false; notice = "Ready on \(receiver.name)" } catch { self.error = error.localizedDescription }
         }
     }
@@ -5286,16 +5867,23 @@ final class AppModel: ObservableObject {
     }
     func castPlay(receiver: String, entry: MediaEntry, position: Double) async {
         do {
+            let isAudio = Self.isAudioCastEntry(entry)
             var payload: [String: Any] = ["receiverId": receiver, "key": entry.key, "preferMode": "auto", "startPositionMs": position]
             let streamURL = entry.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if !streamURL.isEmpty && !entries.contains(where: { $0.key == entry.key }) {
                 payload["streamUrl"] = streamURL
-                payload["title"] = entry.title
-                payload["id"] = entry.mediaID
+                payload["title"] = isAudio ? Self.musicCastTitle(title: entry.music?.title ?? entry.title, artist: entry.music?.artist ?? "") : entry.title
+                payload["id"] = isAudio ? Self.musicCastId(rawId: entry.mediaID, key: entry.key) : entry.mediaID
                 if entry.size > 0 { payload["size"] = entry.size }
             }
             _ = try await castRequest("castPlay", payload)
-            recordProgress(force: true); player.close(deactivateAudioSession: !music.isPlaying); pendingCast = nil; showCast = false; selectedReceiver = receiver
+            recordProgress(force: true)
+            if isAudio {
+                music.pause()
+            } else {
+                player.close(deactivateAudioSession: !music.isPlaying)
+            }
+            pendingCast = nil; showCast = false; castDismissCounter += 1; selectedReceiver = receiver
         } catch { self.error = error.localizedDescription }
     }
     func control(_ action: String, _ params: [String: Any] = [:]) async {
@@ -5307,10 +5895,41 @@ final class AppModel: ObservableObject {
     }
     func transferBack() async {
         let meta = session.object("state").object("entry")
-        guard let entry = entries.first(where: { $0.key == meta.string("key") }) else { error = "This cast entry is not available in your current sources."; return }
         let position = remoteState.positionMs; let paused = !remoteState.playing
+        let castID = meta.string("id").lowercased()
+        let isMusic = Self.musicCastPrefixes.contains(where: { castID.hasPrefix($0) }) ||
+            (music.currentTrack?.entry.key == meta.string("key") && !meta.string("key").isEmpty)
+        if isMusic, music.currentTrack?.entry.key == meta.string("key") {
+            do {
+                _ = try await castRequest("castStop", ["stopPlayback": true]); selectedReceiver = nil; showRemote = false
+                if paused { music.seek(position) } else { music.resume(at: position) }
+            } catch { self.error = error.localizedDescription }
+            return
+        }
+        guard let entry = entries.first(where: { $0.key == meta.string("key") }) else { error = "This cast entry is not available in your current sources."; return }
         do {
             _ = try await castRequest("castStop", ["stopPlayback": true]); selectedReceiver = nil; showRemote = false
+            if Self.isAudioCastEntry(entry) {
+                let row = TrackRow(
+                    entry: entry,
+                    albumKey: "album:\(entry.seriesKey.isEmpty ? entry.mediaID : entry.seriesKey)",
+                    albumTitle: entry.title,
+                    artist: entry.music?.artist ?? "",
+                    title: entry.music?.title ?? entry.title,
+                    number: "",
+                    disc: entry.seasonNumber ?? 1,
+                    track: entry.episodeNumber ?? 1,
+                    hue: 258,
+                    seed: 7,
+                    monogramText: String(entry.title.prefix(2)).uppercased(),
+                    copies: 1,
+                    alts: []
+                )
+                music.playTrackList([row], startIndex: 0, sourceLabel: entry.title)
+                if position > 0 { music.seek(position) }
+                if paused { music.pause() }
+                return
+            }
             music.pauseForVideo()
             player.open(entry, at: position, paused: paused, soundfont: soundfontPresent ? storage?.soundfont.path : nil)
         } catch { self.error = error.localizedDescription }
@@ -5390,6 +6009,7 @@ final class AppModel: ObservableObject {
             vaultGraceTask = nil
             backgroundedAt = nil
             background = false
+            backgroundTimeExpired = false
             endTransferBackgroundTask()
             if shouldLockVault && running && vault.configured {
                 vault.locked = true
@@ -5402,6 +6022,10 @@ final class AppModel: ObservableObject {
             worker?.refreshDiscovery()
             player.resume()
             Task {
+                if worker?.isClosed == true {
+                    workerRestartsLeft = Self.workerRestartLimit
+                    if onboardingCompleted { await start() }
+                }
                 if shouldLockVault && running && vault.configured, let activeWorker = worker {
                     if let st = try? await activeWorker.vaultLock() {
                         vault = VaultStatus(st)
@@ -5421,36 +6045,64 @@ final class AppModel: ObservableObject {
     }
     private func reconcileBackground() {
         let keepAwake = !session.isEmpty || !downloads.isEmpty || hasActiveJobs || music.isPlaying
-        if background && !keepAwake {
-            endTransferBackgroundTask()
-            workerSuspendedInModel = true
-            worker?.suspend()
+        if background && !(keepAwake && !backgroundTimeExpired && holdBackgroundTime()) {
+            suspendWorkerInBackground()
         } else {
             workerSuspendedInModel = false
             worker?.resume()
-            if background && (hasActiveJobs || !downloads.isEmpty) && transferBgTask == .invalid {
-                transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.endTransferBackgroundTask()
-                    }
-                }
-            } else if !background || (!hasActiveJobs && downloads.isEmpty) {
-                endTransferBackgroundTask()
-            }
+            if !background { endTransferBackgroundTask() }
         }
     }
+    /// iOS freezes the app once it holds no background task, and a worker frozen without `suspend` comes back
+    /// without peers. So in the background the worker is either covered by this task or suspended.
+    private func suspendWorkerInBackground() {
+        workerSuspendedInModel = true
+        worker?.suspend()
+        endTransferBackgroundTask()
+    }
+    /// Music and cast need this too: the app has no background mode that would keep them running. If one ever
+    /// does, iOS does not expire the task, so work that is really still running is not suspended.
+    private func holdBackgroundTime() -> Bool {
+        if transferBgTask == .invalid {
+            transferBgTask = UIApplication.shared.beginBackgroundTask(withName: "PearTubeTransfer") { [weak self] in
+                // UIKit calls this on the main thread, shortly before it freezes the app.
+                MainActor.assumeIsolated {
+                    self?.backgroundTimeExpired = true
+                    self?.suspendWorkerInBackground()
+                }
+            }
+        }
+        return transferBgTask != .invalid
+    }
     func download(_ entry: MediaEntry) {
-        guard downloadTasks[entry.key] == nil, let url = URL(string: entry.downloadURL.isEmpty ? entry.streamURL : entry.downloadURL) else { return }
+        let useIpc = isP2PEntry(entry) && WorkerRPCTransport.current != nil
+        let httpURL = URL(string: entry.downloadURL.isEmpty ? entry.streamURL : entry.downloadURL)
+        guard downloadTasks[entry.key] == nil, useIpc || httpURL != nil else { return }
         downloads[entry.key] = 0
         notice = "Downloading \(entry.title) to Files…"
         let key = entry.key
         let rawTitle = entry.episode.map { entry.title.localizedCaseInsensitiveContains($0) ? entry.title : "\(entry.title) \($0)" } ?? entry.title
+        let transport = useIpc ? WorkerRPCTransport.current : nil
         downloadTasks[key] = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.worker?.request("warm", ["key": key])
             do {
-                let savedName = try await Self.streamToDocuments(url: url, fallbackTitle: rawTitle, expectedSize: Int64(entry.size)) { written in
-                    await MainActor.run { self.downloads[key] = Double(written) }
+                let savedName: String
+                if let transport {
+                    savedName = try await Self.streamIpcToDocuments(
+                        transport: transport,
+                        entryKey: key,
+                        fallbackTitle: rawTitle,
+                        expectedSize: Int64(entry.size)
+                    ) { written in
+                        await MainActor.run { self.downloads[key] = Double(written) }
+                    }
+                } else if let url = httpURL {
+                    savedName = try await Self.streamToDocuments(url: url, fallbackTitle: rawTitle, expectedSize: Int64(entry.size)) { written in
+                        await MainActor.run { self.downloads[key] = Double(written) }
+                    }
+                } else {
+                    throw AppFailure("No downloadable stream for \(entry.title)")
                 }
                 self.notice = "Saved \(savedName) to Files"
             } catch is CancellationError {
@@ -5492,8 +6144,14 @@ final class AppModel: ObservableObject {
         }
         return nil
     }
+    private static let browserUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     nonisolated private static func streamToDocuments(url: URL, fallbackTitle: String, expectedSize: Int64, onProgress: @Sendable @escaping (Int64) async -> Void) async throws -> String {
-        let (bytes, response) = try await URLSession.shared.bytes(from: url)
+        // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
+        var uaRequest = URLRequest(url: url)
+        uaRequest.setValue(Self.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        let (bytes, response) = try await URLSession.shared.bytes(for: uaRequest)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 && http.statusCode != 206 {
             throw AppFailure("Stream answered HTTP \(http.statusCode)")
         }
@@ -5546,6 +6204,71 @@ final class AppModel: ObservableObject {
             try FileManager.default.moveItem(at: partURL, to: finalURL)
             return fileName
         } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: partURL)
+            throw error
+        }
+    }
+    nonisolated private static func streamIpcToDocuments(
+        transport: WorkerRPCTransport,
+        entryKey: String,
+        fallbackTitle: String,
+        expectedSize: Int64,
+        onProgress: @Sendable @escaping (Int64) async -> Void
+    ) async throws -> String {
+        let opened = try await transport.mediaOpen(kind: "p2p", key: entryKey, purpose: "download")
+        defer {
+            Task.detached(priority: .utility) {
+                try? await transport.mediaClose(handle: opened.handle)
+            }
+        }
+        let targetSize = opened.size > 0 ? Int64(opened.size) : expectedSize
+        let cleanFallback = fallbackTitle.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let ext = opened.ext.isEmpty ? "mkv" : opened.ext
+        let fallback = cleanFallback.isEmpty ? "PearTube Video.\(ext)" : (cleanFallback.contains(".") ? cleanFallback : "\(cleanFallback).\(ext)")
+        let rawName = opened.suggestedFilename.isEmpty ? fallback : opened.suggestedFilename
+        let fileName = rawName.replacingOccurrences(of: "[/\\\\:*?\"<>|\\x00-\\x1f]+", with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard let docDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw AppFailure("Documents directory unavailable")
+        }
+        let docs = docDir.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let finalURL = docs.appendingPathComponent(fileName)
+        let partURL = docs.appendingPathComponent(".\(fileName).part")
+        try? FileManager.default.removeItem(at: partURL)
+        FileManager.default.createFile(atPath: partURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: partURL)
+        var written: Int64 = 0
+        let readLen: UInt = targetSize > 0 ? UInt(targetSize) : UInt.max
+        let stream = try await transport.mediaRead(handle: opened.handle, offset: 0, length: readLen)
+        do {
+            var lastUpdate = Date.distantPast
+            for try await chunk in stream {
+                if Task.isCancelled {
+                    await stream.destroy()
+                    throw CancellationError()
+                }
+                if !chunk.isEmpty {
+                    try handle.write(contentsOf: chunk)
+                    written += Int64(chunk.count)
+                    if Date().timeIntervalSince(lastUpdate) >= 0.2 {
+                        lastUpdate = Date()
+                        await onProgress(written)
+                    }
+                }
+            }
+            try handle.synchronize()
+            try handle.close()
+            if targetSize > 0 && written != targetSize {
+                throw AppFailure("Incomplete download (\(written) of \(targetSize) bytes)")
+            }
+            if FileManager.default.fileExists(atPath: finalURL.path) { try FileManager.default.removeItem(at: finalURL) }
+            try FileManager.default.moveItem(at: partURL, to: finalURL)
+            return fileName
+        } catch {
+            await stream.destroy()
             try? handle.close()
             try? FileManager.default.removeItem(at: partURL)
             throw error

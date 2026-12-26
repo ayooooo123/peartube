@@ -46,21 +46,25 @@ struct TvTopNavBar: View {
     let peerCount: Int
     let onSelectTab: (TvTab) -> Void
     @ObservedObject var clock: TvClockTicker
+    var musicState: TvMusicPlayerState = TvMusicPlayerState()
+    var onOpenMusicPlayer: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 24) {
-            HStack(spacing: 12) {
+        HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 Circle()
                     .fill(TvColor.brand)
                     .frame(width: 14, height: 14)
                 Text("peartube")
-                    .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(TvTab.allCases) { tab in
                     TvTopNavPill(
                         label: tab.label,
@@ -69,32 +73,41 @@ struct TvTopNavBar: View {
                     )
                 }
             }
-            .padding(8)
+            .padding(6)
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
+                if musicState.isActive && !musicState.expanded {
+                    TvMusicTopNavPill(
+                        state: musicState,
+                        onOpenPlayer: onOpenMusicPlayer
+                    )
+                }
+
                 HStack(spacing: 8) {
                     Circle()
                         .fill(relayConnected ? TvColor.ok : TvColor.dim)
                         .frame(width: 10, height: 10)
                     Text(relayConnected ? (peerCount > 0 ? "\(peerCount) peers" : "Relay") : "Catalog")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(TvColor.ink.opacity(0.85))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(TvColor.surface.opacity(0.65), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .background(TvColor.raised.opacity(0.76), in: Capsule())
 
                 Text(clock.wallClockText)
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(TvColor.ink.opacity(0.92))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .padding(.horizontal, 80)
+        .padding(.horizontal, 60)
         .padding(.top, 26)
         .padding(.bottom, 12)
         .focusSection()
@@ -110,10 +123,12 @@ private struct TvTopNavPill: View {
     var body: some View {
         Button(action: onSelect) {
             Text(label)
-                .font(.system(size: 22, weight: (isFocused || selected) ? .bold : .medium))
+                .font(.system(size: 20, weight: (isFocused || selected) ? .bold : .medium))
                 .foregroundStyle(isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.76)))
-                .padding(.horizontal, 22)
-                .padding(.vertical, 10)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
                 .background(
                     isFocused ? TvColor.pearl : (selected ? Color.white.opacity(0.16) : Color.clear),
                     in: Capsule()
@@ -330,7 +345,7 @@ struct TvPosterCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.10), lineWidth: isFocused ? 4 : 1)
+                            .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                     )
 
                     if item.libraryCopies > 0 {
@@ -450,7 +465,7 @@ struct TvRecentWatchCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.12), lineWidth: isFocused ? 4 : 1)
+                        .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                 )
                 .shadow(color: Color.black.opacity(isFocused ? 0.65 : 0.25), radius: isFocused ? 22 : 8, y: isFocused ? 10 : 4)
 
@@ -507,10 +522,10 @@ struct TvSeeAllPosterCard: View {
                     .padding(.horizontal, 14)
             }
             .frame(width: width, height: width * 1.5)
-            .background(isFocused ? TvColor.pearl : TvColor.surface.opacity(0.74), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: isFocused ? 4 : 1)
+                    .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
             )
         }
         .buttonStyle(TvPlainCardButtonStyle())
@@ -538,10 +553,10 @@ struct TvWatchHistorySeeAllCard: View {
                         .foregroundStyle(isFocused ? TvColor.pearlInk.opacity(0.75) : TvColor.dim)
                 }
                 .frame(width: width, height: width * 9.0 / 16.0)
-                .background(isFocused ? TvColor.pearl : TvColor.surface.opacity(0.74), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(isFocused ? TvColor.pearl : TvColor.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: isFocused ? 4 : 1)
+                        .strokeBorder(isFocused ? Color.white : .clear, lineWidth: isFocused ? TvStroke.tvFocus : 0)
                 )
 
                 Text("See Full History")
@@ -568,8 +583,7 @@ struct TvPositionCounter: View {
             .foregroundStyle(TvColor.ink)
             .padding(.horizontal, 18)
             .padding(.vertical, 8)
-            .background(TvColor.surface.opacity(0.84), in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+            .background(TvColor.raised.opacity(0.88), in: Capsule())
     }
 }
 
@@ -616,8 +630,7 @@ struct TvQuickActionOverlay: View {
             }
             .padding(40)
             .frame(maxWidth: 740)
-            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+            .tvPanel(cornerRadius: 28)
         }
         .onExitCommand(perform: onDismiss)
     }

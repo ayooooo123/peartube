@@ -1,0 +1,236 @@
+name: Compile gates
+
+# Each app surface compiles when its files or shared core files change, and on every push to main.
+# Required check names (ios, tvos, desktop, android-unit) are thin ubuntu-latest gate jobs that always
+# report success/failure so skipped platform builds never stall PRs at Expected.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: compile-gates-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ios: ${{ steps.filter.outputs.ios }}
+      tvos: ${{ steps.filter.outputs.tvos }}
+      desktop: ${{ steps.filter.outputs.desktop }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "ios=true" >> "$GITHUB_OUTPUT"
+            echo "tvos=true" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FILES=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files:"
+          echo "$FILES"
+
+          has_match() {
+            echo "$FILES" | grep -Eq "$1"
+          }
+
+          # spec/ and packages/ (local file: deps such as peartube-torrent-bare) are bundled with src/.
+          SHARED='^(worklet/|src/|spec/|packages/|package\.json$|package-lock\.json$|native\.lock$|\.github/workflows/compile-gates\.yml$)'
+
+          if has_match "^ios/" || has_match "$SHARED"; then echo "ios=true" >> "$GITHUB_OUTPUT"; else echo "ios=false" >> "$GITHUB_OUTPUT"; fi
+          # tvOS compiles ../ios/App/GeneratedTokens.swift (tvos/project.mjs).
+          if has_match "^tvos/" || has_match "^ios/App/GeneratedTokens\.swift$" || has_match "^\.github/workflows/compile-gates\.yml$"; then echo "tvos=true" >> "$GITHUB_OUTPUT"; else echo "tvos=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match "^desktop/" || has_match "$SHARED"; then echo "desktop=true" >> "$GITHUB_OUTPUT"; else echo "desktop=false" >> "$GITHUB_OUTPUT"; fi
+          if has_match "^android/" || has_match "$SHARED"; then echo "android=true" >> "$GITHUB_OUTPUT"; else echo "android=false" >> "$GITHUB_OUTPUT"; fi
+
+  # ios/prepare.mjs, run by the target's pre-build script, builds bare-kit (once per cache key), packs the worklet
+  # and builds the Rust player (ios/native) for the simulator.
+  ios-build:
+    needs: changes
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci
+      - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
+      - run: |
+          rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ios/native -> ../build/cargo
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/peartube
+          key: bare-kit-ios-sim-${{ hashFiles('worklet/bare-kit.sh', 'worklet/patches/*') }}
+      # XcodeGen writes the Info.plist files that the project reads from ios/build (gitignored).
+      - run: brew install xcodegen
+      - run: node ios/project.mjs
+      # prepare.mjs builds ios/native for aarch64-apple-ios-sim only, so link arm64 only (the generic simulator
+      # destination also asks for x86_64).
+      - name: Build PearTube for the iOS simulator, unsigned
+        run: >-
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+      # The step above does not build the test targets. This one adds only them; it does not run the tests.
+      - name: Build the iOS test targets
+        run: >-
+          xcodebuild -project ios/PearTube.xcodeproj -scheme PearTube -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build/derived
+          ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build-for-testing
+
+  ios:
+    needs: [changes, ios-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.ios-build.result }}" != "success" ] && [ "${{ needs.ios-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "ios gate: ${{ needs.ios-build.result }}"
+
+  # Pure SwiftUI: no bare-kit, no Rust.
+  tvos-build:
+    needs: changes
+    if: needs.changes.outputs.tvos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # XcodeGen writes tvos/build/Info.plist (gitignored), which the project reads.
+      - run: brew install xcodegen
+      - run: node tvos/project.mjs
+      - name: Build PearTubeTV for the tvOS simulator, unsigned
+        run: >-
+          xcodebuild -project tvos/PearTubeTV.xcodeproj -scheme PearTubeTV -configuration Debug
+          -destination 'generic/platform=tvOS Simulator' -derivedDataPath tvos/build/derived
+          CODE_SIGNING_ALLOWED=NO build
+
+  tvos:
+    needs: [changes, tvos-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.tvos-build.result }}" != "success" ] && [ "${{ needs.tvos-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "tvos gate: ${{ needs.tvos-build.result }}"
+
+  # The same bundle steps as release.yml's macos job, for the JS engine, without the zip.
+  desktop-build:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - run: npm ci
+      - run: npm install --global cmake-runtime@4.3.1 ninja-runtime@1.13.2
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/peartube
+          key: bare-kit-darwin-${{ hashFiles('worklet/bare-kit.sh', 'worklet/patches/*') }}
+      - run: sh worklet/bare-kit.sh darwin
+      - run: sh desktop/bundle.sh --engine js
+      - run: sh desktop/bundle.sh --receiver --engine js
+      - name: Run every desktop test (library, app, receiver, and the worklet's real IPC)
+        run: cargo test --manifest-path desktop/Cargo.toml --lib --bins --test ipc_media_read
+      - name: Run the Mac updater tests (its worklet against a local testnet)
+        run: "cargo test --manifest-path desktop/Cargo.toml --lib --features updater update::"
+
+  desktop:
+    needs: [changes, desktop-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.desktop-build.result }}" != "success" ] && [ "${{ needs.desktop-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "desktop gate: ${{ needs.desktop-build.result }}"
+
+  # Every Kotlin unit test of the phone app. Gradle's task graph for :app:testDebugUnitTest has no cargo, NDK or
+  # worklet task, so this job needs neither Rust nor bare-kit.
+  android-unit-build:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-unit-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: buildSrc Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain -p buildSrc test
+      - name: Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain :app:testDebugUnitTest
+      - name: TV Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --console=plain :tv:testDebugUnitTest
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-unit-test-report
+          path: |
+            android/buildSrc/build/reports/tests/test
+            android/app/build/reports/tests/testDebugUnitTest
+            android/tv/build/reports/tests/testDebugUnitTest
+
+  android-unit:
+    needs: [changes, android-unit-build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.android-unit-build.result }}" != "success" ] && [ "${{ needs.android-unit-build.result }}" != "skipped" ]; then exit 1; fi
+          echo "android-unit gate: ${{ needs.android-unit-build.result }}"

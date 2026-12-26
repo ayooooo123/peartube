@@ -20,7 +20,7 @@ use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 pub(crate) use peartube::playback::clock;
-use peartube::playback::{track_label, CODECS, FULLSCREEN_COOLDOWN, SKIP};
+use peartube::playback::{track_label, FULLSCREEN_COOLDOWN, SKIP};
 use peartube::soundfont;
 use peartube::worker::Entry;
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
@@ -29,10 +29,10 @@ use crate::api::VideoChapter;
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
 use crate::playback_continuity::{
-    NormalizedChapter, SkipPrompt, detect_skip_credits_or_next_prompt, detect_skip_intro_prompt,
-    normalize_chapters,
+    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_skip_credits_or_next_prompt,
+    detect_skip_intro_prompt, normalize_chapters,
 };
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, LINE};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, float_edge, over_video_edge};
 use crate::video::VideoView;
 use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
@@ -400,9 +400,14 @@ impl PlayScreen {
                     steep_dsd_filter: true,
                     ..PlayerOptions::default()
                 };
-                let player = Player::open(&entry.stream_url, video.backend(), CODECS.clone(), options, move |event| {
-                    let _ = tx.unbounded_send(event);
-                });
+                let player = peartube::media_source::open_player_for_entry(
+                    &entry,
+                    video.backend(),
+                    options,
+                    move |event| {
+                        let _ = tx.unbounded_send(event);
+                    },
+                );
                 (Some(Arc::new(player)), Some(video), None)
             }
             Err(err) => (None, None, Some(err)),
@@ -554,9 +559,14 @@ impl PlayScreen {
             steep_dsd_filter: true,
             ..PlayerOptions::default()
         };
-        let player = Player::open(&self.entry.stream_url, video.backend(), CODECS.clone(), options, move |event| {
-            let _ = tx.unbounded_send(event);
-        });
+        let player = peartube::media_source::open_player_for_entry(
+            &self.entry,
+            video.backend(),
+            options,
+            move |event| {
+                let _ = tx.unbounded_send(event);
+            },
+        );
         self.player = Some(Arc::new(player));
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
         self.ended_emitted = false;
@@ -929,7 +939,7 @@ impl PlayScreen {
             .rounded(px(20.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.14))
+            .border_color(float_edge())
             .shadow_xl()
             .p_5()
             .gap_4()
@@ -974,8 +984,6 @@ impl PlayScreen {
                                 .py_1()
                                 .rounded(px(8.))
                                 .bg(hsla(0., 0., 1., 0.07))
-                                .border_1()
-                                .border_color(hsla(0., 0., 1., 0.10))
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(col))
@@ -989,8 +997,6 @@ impl PlayScreen {
                     .gap_2()
                     .rounded(px(14.))
                     .bg(hsla(0., 0., 0., 0.36))
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .child(spec_row("Video", picture_spec))
                     .child(spec_row("Dynamic Range", dynamic_spec))
                     .child(spec_row("Decoder", decoder_spec))
@@ -1361,9 +1367,31 @@ impl PlayScreen {
                                     .on_click(cx.listener(|this, _, window, _| this.toggle_fullscreen_smooth(window))),
                             ),
                     )
-                    .child(div().h(px(20.)).flex().items_center().children(self.seek.as_ref().map(|(seek, _)| {
-                        Slider::new(seek).bg(rgb(BRAND)).text_color(white())
-                    }))),
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(20.))
+                            .flex()
+                            .items_center()
+                            .children(self.seek.as_ref().map(|(seek, _)| Slider::new(seek).bg(rgb(BRAND)).text_color(white())))
+                            // Chapter gaps over the track; the slider keeps all pointer input.
+                            .children(
+                                chapter_gap_fractions(
+                                    &self.normalized_chapters(),
+                                    self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0),
+                                )
+                                .into_iter()
+                                .map(|frac| {
+                                    div()
+                                        .absolute()
+                                        .top(px(6.))
+                                        .left(relative(frac))
+                                        .w(px(3.))
+                                        .h(px(8.))
+                                        .bg(hsla(0., 0., 0., 0.9))
+                                }),
+                            ),
+                    ),
             )
     }
 
@@ -1537,7 +1565,7 @@ impl PlayScreen {
             .rounded(px(20.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.14))
+            .border_color(float_edge())
             .shadow_xl()
             .p_5()
             .gap_3()
@@ -1716,7 +1744,7 @@ impl PlayScreen {
             .rounded(px(14.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.2))
+            .border_color(over_video_edge())
             .shadow_xl()
             .text_color(white())
             .when_some(next_caption, |pill, caption| {

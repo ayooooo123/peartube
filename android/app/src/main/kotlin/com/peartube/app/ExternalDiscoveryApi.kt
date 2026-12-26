@@ -10,28 +10,54 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.ArtGetReq
+import com.peartube.shared.engineArtReq
+import com.peartube.shared.parseIpcArtUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 enum class DiscoverTab(val label: String) {
     All("Everything"),
@@ -157,8 +183,17 @@ data class ExternalVideoPick(
 const val YT_VISIONOS_USER_AGENT =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+const val YT_ANDROID_USER_AGENT =
+    "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
+
 const val YT_IOS_USER_AGENT =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+
+const val YT_ANDROID_VR_USER_AGENT =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
+const val YT_TV_EMBEDDED_USER_AGENT =
+    "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"
 
 data class ResolvedAudioStream(
     val videoId: String,
@@ -166,6 +201,18 @@ data class ResolvedAudioStream(
     val durationMs: Long,
     val userAgent: String,
     val watchUrl: String,
+    val source: String = AudioStreamSource.YOUTUBE.id,
+    val isHls: Boolean = false,
+    val contentType: String = "audio/mp4",
+    val contentLength: Long = -1L,
+    /** Identity of the chosen YouTube format: itag, audio track id and xtags. */
+    val youTubeFormat: String = "",
+)
+
+data class AudioStreamResolveOutcome(
+    val stream: ResolvedAudioStream? = null,
+    val errorMessage: String? = null,
+    val networkBlocked: Boolean = false,
 )
 
 data class RadioTrackSuggestion(
@@ -426,14 +473,14 @@ class MusicPreviewPlayer(
     }
 }
 
-private val IMDB_TT_RE = Regex("^tt[0-9]+$")
-private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::.*)?$")
+private val IMDB_TT_RE = Regex("^(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
+private val IMDB_ENTRY_RE = Regex("^imdb:(tt[0-9]+)(?::[a-zA-Z0-9_-]+)*$", RegexOption.IGNORE_CASE)
 
 fun extractImdbId(raw: String?): String? {
     val trimmed = raw?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
-    if (IMDB_TT_RE.matches(trimmed)) return trimmed
-    return IMDB_ENTRY_RE.matchEntire(trimmed)?.groupValues?.getOrNull(1)
+    val match = IMDB_TT_RE.matchEntire(trimmed) ?: IMDB_ENTRY_RE.matchEntire(trimmed)
+    return match?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)
 }
 
 fun imdbPosterUrl(imdb: String?): String? {
@@ -472,6 +519,27 @@ fun imdbLogoUrl(imdb: String?): String? {
 }
 
 /**
+ * Ordered, deduplicated artwork URLs for cinema hero banners so titles whose
+ * high-res IMDb backdrop 404s automatically fall back to the standard backdrop
+ * or poster instead of rendering an empty black box.
+ */
+fun resolveCinemaHeroImageCandidates(
+    imdbId: String?,
+    explicitBackdrop: String = "",
+    explicitPoster: String = "",
+): List<String> = buildList {
+    fun addCandidate(url: String?) {
+        val clean = url?.trim().orEmpty()
+        if (clean.isNotEmpty() && clean !in this) add(clean)
+    }
+    addCandidate(explicitBackdrop)
+    addCandidate(imdbHeroBackdropUrl(imdbId))
+    addCandidate(imdbBackdropUrl(imdbId))
+    addCandidate(explicitPoster)
+    addCandidate(imdbPosterUrl(imdbId))
+}
+
+/**
  * 2-tier (in-memory LRU + persistent disk) cache and allowlisted HTTPS bitmap fetcher for
  * movie/series posters, backdrops, creator avatars, and album covers.
  */
@@ -497,10 +565,33 @@ object ExternalImageCache {
         }
     }
 
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Loaded?>>()
+
+    /** Test hook: runs with the cache URL before each disk cache read. */
+    @Volatile internal var diskReadHook: ((String) -> Unit)? = null
+
+    /** Test hook: overrides [HttpURLConnection] creation for testing mid-flight disconnects against local sockets. */
+    @Volatile internal var connectionFactoryForTesting: ((String) -> HttpURLConnection)? = null
+
+    private class ClearnetAttempt(val conn: HttpURLConnection, val abortJob: Job) {
+        @Volatile var canceled: Boolean = false
+        val sockets = LinkedHashSet<Socket>()
+    }
+
+    private val clearnetLock = Any()
+    private val activeClearnetAttempts = LinkedHashSet<ClearnetAttempt>()
+    private val activeProxiedJobs = LinkedHashSet<Job>()
+    private val clearnetAbortScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var failClosedEnforced = false
+    private val legacyOriginsLock = Any()
+    private val rememberedLoopbackOrigins = LinkedHashSet<String>()
+    private val defaultLegacyLoopbackOrigins = listOf("http://127.0.0.1:8174", "http://127.0.0.1:8176")
+    private const val MAX_LEGACY_LOOPBACK_ORIGINS = 8
+
     private val failedUrls = ConcurrentHashMap<String, Long>()
     private val diskWriteCounter = AtomicInteger(0)
     private const val NEGATIVE_TTL_MS = 10 * 60_000L
+    private const val SHORT_NEGATIVE_TTL_MS = 15_000L
     private const val MAX_DISK_FILES = 260
     private const val PRUNE_EVERY_N_WRITES = 32
     private const val DEFAULT_MAX_WIDTH_PX = 640
@@ -542,9 +633,72 @@ object ExternalImageCache {
         val dir = File(context.cacheDir, "lumen-art")
         runCatching { dir.mkdirs() }
         diskCacheDir = dir
+        loadPersistedLoopbackOrigins(dir)
     }
 
     internal fun diskDirectory(): File? = diskCacheDir
+
+    internal fun setDiskDirectoryForTesting(dir: File?) {
+        diskCacheDir = dir
+        synchronized(legacyOriginsLock) {
+            rememberedLoopbackOrigins.clear()
+        }
+        if (dir != null) {
+            loadPersistedLoopbackOrigins(dir)
+        }
+    }
+
+    private fun extractLoopbackOrigin(rawUrl: String?): String? {
+        val clean = rawUrl?.trim()?.trimEnd('/').orEmpty()
+        if (clean.isEmpty() || !isLoopbackUrl(clean) || isVirtualIpcUrl(clean)) return null
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val port = uri.port
+        return if (port > 0) "$scheme://$host:$port" else "$scheme://$host"
+    }
+
+    private fun loadPersistedLoopbackOrigins(dir: File) {
+        val file = File(dir, "loopback-origins.txt")
+        if (!file.isFile) return
+        val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
+        synchronized(legacyOriginsLock) {
+            for (line in lines) {
+                extractLoopbackOrigin(line)?.let { rememberedLoopbackOrigins.add(it) }
+            }
+        }
+    }
+
+    /**
+     * Records a non-IPC loopback origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`,
+     * `http://[::1]:<port>`) so pre-upgrade raw-key disk cache entries for relative `/v1/...` watch
+     * records remain recoverable after restarts or upgrades onto `http://peartube.ipc`.
+     */
+    fun rememberLoopbackOrigin(rawUrl: String?) {
+        val origin = extractLoopbackOrigin(rawUrl) ?: return
+        val snapshot: List<String>
+        synchronized(legacyOriginsLock) {
+            if (rememberedLoopbackOrigins.contains(origin)) return
+            rememberedLoopbackOrigins.add(origin)
+            while (rememberedLoopbackOrigins.size > MAX_LEGACY_LOOPBACK_ORIGINS) {
+                val oldest = rememberedLoopbackOrigins.firstOrNull() ?: break
+                rememberedLoopbackOrigins.remove(oldest)
+            }
+            snapshot = rememberedLoopbackOrigins.toList()
+        }
+        val dir = diskCacheDir ?: return
+        val content = (snapshot.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8)
+        writeDiskAtomic(File(dir, "loopback-origins.txt"), content)
+    }
+
+    fun knownLegacyLoopbackOrigins(): List<String> {
+        val out = LinkedHashSet<String>()
+        synchronized(legacyOriginsLock) {
+            out.addAll(rememberedLoopbackOrigins)
+        }
+        out.addAll(defaultLegacyLoopbackOrigins)
+        return out.toList()
+    }
 
     fun isLoopbackUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
@@ -552,7 +706,229 @@ object ExternalImageCache {
             return false
         }
         val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || host == "peartube.ipc"
+    }
+
+    internal fun isVirtualIpcUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        return runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() == "peartube.ipc"
+    }
+
+    /**
+     * Local artwork routes (`/v1/discover/thumb/...`, `/v1/providers/.../thumb/...`) whose engine handlers
+     * proxy uncached misses to clearnet. In fail-closed mode, already-cached local disk entries remain
+     * readable, but live uncached fetches to the engine are suppressed so neither JS nor pinned Rust leaks.
+     */
+    internal fun isClearnetProxiedLocalArt(rawUrl: String): Boolean {
+        val req = parseIpcArtUrl(rawUrl) ?: return false
+        return req.kind == "discover-thumb" || req.kind == "provider-thumb"
+    }
+
+    internal fun updateFailClosedPolicy(failClosed: Boolean) {
+        val attemptsToAbort: List<ClearnetAttempt>
+        val jobsToCancel: List<Job>
+        synchronized(clearnetLock) {
+            failClosedEnforced = failClosed
+            if (failClosed) {
+                attemptsToAbort = if (activeClearnetAttempts.isNotEmpty()) {
+                    activeClearnetAttempts.toList().also { list ->
+                        for (attempt in list) attempt.canceled = true
+                        activeClearnetAttempts.clear()
+                    }
+                } else {
+                    emptyList()
+                }
+                jobsToCancel = if (activeProxiedJobs.isNotEmpty()) {
+                    activeProxiedJobs.toList().also { activeProxiedJobs.clear() }
+                } else {
+                    emptyList()
+                }
+            } else {
+                attemptsToAbort = emptyList()
+                jobsToCancel = emptyList()
+            }
+        }
+        for (job in jobsToCancel) {
+            job.cancel(CancellationException("Clearnet-proxied artwork canceled by fail-closed policy"))
+        }
+        for (attempt in attemptsToAbort) {
+            abortClearnetAttempt(attempt)
+        }
+    }
+
+    private fun abortClearnetAttempt(attempt: ClearnetAttempt) {
+        val socketsToClose: List<Socket>
+        synchronized(clearnetLock) {
+            attempt.canceled = true
+            socketsToClose = attempt.sockets.toList()
+            attempt.sockets.clear()
+        }
+        attempt.abortJob.cancel(CancellationException("Clearnet connection aborted by fail-closed policy"))
+        for (sock in socketsToClose) {
+            runCatching { sock.close() }
+        }
+        if (socketsToClose.isNotEmpty()) {
+            runCatching { attempt.conn.disconnect() }
+        } else {
+            // Plain HttpURLConnection.disconnect() on OpenJDK acquires MeteredStream.readLock,
+            // which can block until readTimeout if another thread is inside input.read().
+            clearnetAbortScope.launch { runCatching { attempt.conn.disconnect() } }
+        }
+    }
+
+    private fun registerClearnetAttempt(conn: HttpURLConnection, parentJob: Job?): ClearnetAttempt? {
+        synchronized(clearnetLock) {
+            if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
+                runCatching { conn.disconnect() }
+                return null
+            }
+            val attempt = ClearnetAttempt(conn, Job(parentJob))
+            activeClearnetAttempts.add(attempt)
+            return attempt
+        }
+    }
+
+    private fun unregisterClearnetAttempt(attempt: ClearnetAttempt?) {
+        if (attempt == null) return
+        synchronized(clearnetLock) {
+            activeClearnetAttempts.remove(attempt)
+            attempt.sockets.clear()
+        }
+    }
+
+    private suspend fun <T> runAbortableForAttempt(
+        attempt: ClearnetAttempt?,
+        block: () -> T,
+    ): T? {
+        if (attempt == null) return block()
+        val deferred = CompletableDeferred<Result<T>>()
+        clearnetAbortScope.launch {
+            val res = try {
+                Result.success(block())
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            deferred.complete(res)
+        }
+        return try {
+            val outcome = withContext(attempt.abortJob) { deferred.await() }
+            outcome.getOrThrow()
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            null
+        }
+    }
+
+    private fun failClosedSocketFactoryFor(
+        delegate: SSLSocketFactory,
+        attempt: ClearnetAttempt,
+    ): SSLSocketFactory = object : SSLSocketFactory() {
+        private fun checkAllowed() {
+            val blocked = synchronized(clearnetLock) {
+                failClosedEnforced || ExternalDiscoveryApi.isFailClosed() || attempt.canceled
+            }
+            if (blocked) {
+                throw IOException("Clearnet connection blocked by fail-closed policy")
+            }
+        }
+
+        private fun trackSocket(sock: Socket): Socket {
+            val blocked = synchronized(clearnetLock) {
+                if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed() || attempt.canceled) {
+                    true
+                } else {
+                    attempt.sockets.add(sock)
+                    false
+                }
+            }
+            if (blocked) {
+                runCatching { sock.close() }
+                throw IOException("Clearnet connection aborted by fail-closed policy")
+            }
+            return sock
+        }
+
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket())
+        }
+
+        override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(s, host, port, autoClose))
+        }
+
+        override fun createSocket(host: String, port: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port))
+        }
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port, localHost, localPort))
+        }
+
+        override fun createSocket(host: InetAddress, port: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(host, port))
+        }
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket {
+            checkAllowed()
+            return trackSocket(delegate.createSocket(address, port, localAddress, localPort))
+        }
+    }
+
+    private fun registerProxiedJob(job: Job): Boolean {
+        synchronized(clearnetLock) {
+            if (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) {
+                return false
+            }
+            activeProxiedJobs.add(job)
+            return true
+        }
+    }
+
+    private fun unregisterProxiedJob(job: Job) {
+        synchronized(clearnetLock) {
+            activeProxiedJobs.remove(job)
+        }
+    }
+
+    internal fun isCompatibleLegacyLoopbackUrl(url: String, legacyUrl: String): Boolean {
+        val cleanUrl = url.trim()
+        val cleanLegacy = legacyUrl.trim()
+        if (cleanLegacy.isEmpty() || !isLoopbackUrl(cleanUrl) || !isLoopbackUrl(cleanLegacy)) return false
+        if (diskCacheKey(cleanLegacy) == diskCacheKey(cleanUrl)) return true
+        val legacyReq = parseIpcArtUrl(cleanLegacy)
+        val curReq = parseIpcArtUrl(cleanUrl)
+        if (legacyReq != null && curReq != null && legacyReq.kind == "p2p" && legacyReq.id.length == 64) {
+            val curHash = curReq.id.substringAfter(':', "")
+            if (curHash.equals(legacyReq.id, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    /**
+     * Canonical disk-cache key for [url]. Local loopback URLs (`127.0.0.1:<port>`, `localhost:<port>`,
+     * `[::1]:<port>`, and `peartube.ipc`) collapse to a single host-independent origin so cached artwork
+     * survives ephemeral loopback port changes and JS-HTTP <-> Rust-IPC upgrades.
+     */
+    internal fun diskCacheKey(url: String): String {
+        val trimmed = url.trim()
+        if (!isLoopbackUrl(trimmed)) return trimmed
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return trimmed
+        val path = uri.rawPath.orEmpty()
+        if (path.isEmpty()) return trimmed
+        val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+        return "http://peartube.ipc$path$query"
     }
 
     fun isAllowedUrl(rawUrl: String): Boolean {
@@ -562,6 +938,7 @@ object ExternalImageCache {
             return path.startsWith("/v1/art/") ||
                 path.startsWith("/v1/poster/") ||
                 path.startsWith("/v1/backdrop/") ||
+                path.startsWith("/v1/logo/") ||
                 path.startsWith("/v1/discover/thumb/") ||
                 path.startsWith("/v1/providers/")
         }
@@ -570,8 +947,43 @@ object ExternalImageCache {
         return allowedDomains.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
+    /**
+     * The clearnet copy of a title's art, for a `/v1/<kind>/<tt>` request that the engine has no P2P bytes for.
+     * The request id is `<tt>` or `<tt>:<hash>`.
+     */
+    internal fun clearnetArtUrl(req: ArtGetReq): String? {
+        val tt = req.id.substringBefore(':')
+        return when (req.kind) {
+            "poster" -> "https://images.metahub.space/poster/medium/$tt/img"
+            "backdrop" -> "https://images.metahub.space/background/medium/$tt/img"
+            "logo" -> "https://images.metahub.space/logo/medium/$tt/img"
+            else -> null
+        }
+    }
+
     private fun cacheKey(url: String, maxWidthPx: Int, maxHeightPx: Int): String =
         "$url|$maxWidthPx|$maxHeightPx"
+
+    /**
+     * URL whose cache entry holds the bytes fetched for [requestUrl] that arrived from [servedUrl]. Clearnet bytes
+     * that stand in for a local P2P art URL are kept under the clearnet URL, so they never hide P2P art for that
+     * title when it arrives later.
+     */
+    internal fun diskCacheUrl(requestUrl: String, servedUrl: String): String =
+        if (isStandIn(requestUrl, servedUrl)) servedUrl else requestUrl
+
+    private fun isStandIn(requestUrl: String, servedUrl: String): Boolean =
+        isLoopbackUrl(requestUrl) && servedUrl.isNotEmpty() && !isLoopbackUrl(servedUrl)
+
+    /** A decoded image, and whether clearnet bytes stand in for a local P2P art URL. */
+    private class Fetched(val bitmap: Bitmap, val standIn: Boolean)
+
+    /** A loaded image as shared with concurrent callers of [load]. */
+    private class Loaded(val image: ImageBitmap, val standIn: Boolean)
+
+    // Privacy modes can turn on while a load runs: a clearnet stand-in reaches a caller only if they still allow it.
+    private fun publishable(loaded: Loaded?): ImageBitmap? =
+        loaded?.takeUnless { it.standIn && ExternalDiscoveryApi.isFailClosed() }?.image
 
     internal fun computeInSampleSize(
         srcWidth: Int,
@@ -651,6 +1063,39 @@ object ExternalImageCache {
         failedUrls.clear()
     }
 
+    /** Clears cached artwork images on disk and in memory while keeping loopback-origins.txt. */
+    fun clearDiskCache(): Long {
+        failedUrls.clear()
+        runCatching { synchronized(cache) { cache.evictAll() } }
+            .onFailure { err ->
+                try {
+                    android.util.Log.w("ExternalImageCache", "clearDiskCache evictAll failed", err)
+                } catch (_: RuntimeException) {
+                    // JVM unit tests without android.util.Log stub
+                }
+            }
+        return SafeDirScanner.purgeDirFiles(diskCacheDir, keepNames = setOf("loopback-origins.txt"))
+    }
+
+    internal fun clearNegativeEntry(rawUrl: String) {
+        val norm = normalizeImageUrl(rawUrl)
+        if (norm.isNotEmpty()) {
+            failedUrls.remove(norm)
+        }
+    }
+
+    internal fun negativeTtlMsFor(url: String): Long {
+        if (isClearnetProxiedLocalArt(url)) return SHORT_NEGATIVE_TTL_MS
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+        if (host == "ytimg.com" || host.endsWith(".ytimg.com") ||
+            host == "ggpht.com" || host.endsWith(".ggpht.com") ||
+            host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
+        ) {
+            return SHORT_NEGATIVE_TTL_MS
+        }
+        return NEGATIVE_TTL_MS
+    }
+
     fun put(
         url: String,
         bitmap: ImageBitmap,
@@ -674,6 +1119,7 @@ object ExternalImageCache {
         maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
         opaque: Boolean = true,
+        legacyCacheUrls: List<String> = emptyList(),
     ): ImageBitmap? {
         val url = normalizeImageUrl(rawUrl)
         if (!isAllowedUrl(url)) return null
@@ -681,16 +1127,19 @@ object ExternalImageCache {
         val key = cacheKey(url, maxWidthPx, maxHeightPx)
         runCatching { synchronized(cache) { cache.get(key) } }.getOrNull()?.let { return it }
 
-        val deferred = CompletableDeferred<ImageBitmap?>()
+        val deferred = CompletableDeferred<Loaded?>()
         val existing = inFlight.putIfAbsent(key, deferred)
         if (existing != null) {
-            return existing.await()
+            return publishable(existing.await())
         }
-        var result: ImageBitmap? = null
+        var result: Loaded? = null
         try {
-            val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque)
-            result = if (bmp != null) putAndroidBitmap(key, bmp) else null
-            return result
+            val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls)
+            // A clearnet stand-in stays out of the memory cache, so P2P art that arrives later replaces it.
+            result = fetched?.let {
+                if (it.standIn) Loaded(it.bitmap.asImageBitmap(), true) else Loaded(putAndroidBitmap(key, it.bitmap), false)
+            }
+            return publishable(result)
         } finally {
             inFlight.remove(key, deferred)
             deferred.complete(result)
@@ -702,15 +1151,130 @@ object ExternalImageCache {
         maxWidthPx: Int = DEFAULT_MAX_WIDTH_PX,
         maxHeightPx: Int = DEFAULT_MAX_HEIGHT_PX,
         opaque: Boolean = true,
+        legacyCacheUrls: List<String> = emptyList(),
     ): Bitmap? {
         val url = normalizeImageUrl(rawUrl)
         if (!isAllowedUrl(url)) return null
         if (ExternalDiscoveryApi.isFailClosed() && !isLoopbackUrl(url)) return null
         getCachedBitmap(url, maxWidthPx, maxHeightPx)?.let { return it }
-        val bmp = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque) ?: return null
-        val key = cacheKey(url, maxWidthPx, maxHeightPx)
-        putAndroidBitmap(key, bmp)
-        return bmp
+        val fetched = fetchAndDecodeBitmap(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls) ?: return null
+        if (fetched.standIn) return fetched.bitmap.takeUnless { ExternalDiscoveryApi.isFailClosed() }
+        putAndroidBitmap(cacheKey(url, maxWidthPx, maxHeightPx), fetched.bitmap)
+        return fetched.bitmap
+    }
+
+    private fun buildLegacyDiskCandidates(
+        dir: File,
+        trimmed: String,
+        canonical: File,
+        legacyCacheUrls: List<String>,
+    ): LinkedHashMap<String, Pair<File, Boolean>> {
+        val candidates = LinkedHashMap<String, Pair<File, Boolean>>()
+        candidates[canonical.name] = canonical to false
+        if (diskCacheKey(trimmed) != trimmed) {
+            val legacySelf = File(dir, "${sha256Hex(trimmed)}.img")
+            candidates.putIfAbsent(legacySelf.name, legacySelf to true)
+        }
+        for (rawLegacy in legacyCacheUrls) {
+            val cleanLegacy = normalizeImageUrl(rawLegacy)
+            if (isCompatibleLegacyLoopbackUrl(trimmed, cleanLegacy)) {
+                val legacyFile = File(dir, "${sha256Hex(cleanLegacy)}.img")
+                candidates.putIfAbsent(legacyFile.name, legacyFile to true)
+            }
+        }
+        if (isLoopbackUrl(trimmed)) {
+            val uri = runCatching { URI(trimmed) }.getOrNull()
+            val path = uri?.rawPath.orEmpty()
+            if (path.isNotEmpty()) {
+                val query = uri?.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                for (origin in knownLegacyLoopbackOrigins()) {
+                    val candidateUrl = "$origin$path$query"
+                    val legacyFile = File(dir, "${sha256Hex(candidateUrl)}.img")
+                    candidates.putIfAbsent(legacyFile.name, legacyFile to true)
+                }
+            }
+        }
+        return candidates
+    }
+
+    internal fun readDiskBytes(url: String, legacyCacheUrls: List<String> = emptyList()): ByteArray? {
+        diskReadHook?.invoke(url)
+        val dir = diskCacheDir ?: return null
+        val canonical = diskFileFor(url) ?: return null
+        val trimmed = url.trim()
+        val candidates = buildLegacyDiskCandidates(dir, trimmed, canonical, legacyCacheUrls)
+        for ((file, needsMigration) in candidates.values) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                if (needsMigration) {
+                    writeDiskAtomic(canonical, bytes)
+                }
+                return bytes
+            }
+        }
+        return null
+    }
+
+    private fun readDisk(
+        url: String,
+        maxWidthPx: Int,
+        maxHeightPx: Int,
+        opaque: Boolean,
+        legacyCacheUrls: List<String> = emptyList(),
+    ): Bitmap? {
+        diskReadHook?.invoke(url)
+        val dir = diskCacheDir ?: return null
+        val canonical = diskFileFor(url) ?: return null
+        val trimmed = url.trim()
+        val candidates = buildLegacyDiskCandidates(dir, trimmed, canonical, legacyCacheUrls)
+        for ((file, needsMigration) in candidates.values) {
+            if (!file.isFile || file.length() <= 0L) continue
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
+            val bmp = if (bytes.isNotEmpty()) {
+                runCatching { decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+            } else {
+                null
+            }
+            if (bmp != null) {
+                if (needsMigration) {
+                    writeDiskAtomic(canonical, bytes)
+                }
+                return bmp
+            }
+            runCatching { file.delete() }
+        }
+        return null
+    }
+
+    // Privacy modes can turn on while a fetch runs, so every network hop reads them live.
+    private fun blockedNow(url: String): Boolean =
+        (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) && !isLoopbackUrl(url)
+
+    private fun blockedProxiedArtNow(url: String): Boolean =
+        (failClosedEnforced || ExternalDiscoveryApi.isFailClosed()) && isClearnetProxiedLocalArt(url)
+
+    private fun failClosedActiveLocked(): Boolean = synchronized(clearnetLock) {
+        failClosedEnforced || ExternalDiscoveryApi.isFailClosed()
+    }
+
+    private fun resolveEngineArtRequest(ipcArtReq: ArtGetReq, supportsTitleArt: Boolean): ArtGetReq {
+        val baseReq = engineArtReq(ipcArtReq, supportsTitleArt)
+        if (supportsTitleArt || baseReq.kind == "p2p") return baseReq
+        if (ipcArtReq.kind != "poster" && ipcArtReq.kind != "backdrop") return baseReq
+        val tt = ipcArtReq.id.substringBefore(':')
+        val cachedUrl = when (ipcArtReq.kind) {
+            "poster" -> ExternalDiscoveryApi.cachedImdbPosterUrl(tt)
+            "backdrop" -> ExternalDiscoveryApi.cachedImdbBackdropUrl(tt)
+            else -> null
+        } ?: return baseReq
+        val parsed = parseIpcArtUrl(cachedUrl) ?: return baseReq
+        val hash = when {
+            parsed.kind == "p2p" && parsed.id.length == 64 -> parsed.id
+            parsed.id.contains(':') -> parsed.id.substringAfter(':').takeIf { it.length == 64 }
+            else -> null
+        } ?: return baseReq
+        return ArtGetReq("p2p", hash, "")
     }
 
     private suspend fun fetchAndDecodeBitmap(
@@ -718,67 +1282,188 @@ object ExternalImageCache {
         maxWidthPx: Int,
         maxHeightPx: Int,
         opaque: Boolean,
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        val failClosed = ExternalDiscoveryApi.isFailClosed()
-        if (failClosed && !isLoopbackUrl(url)) return@withContext null
+        legacyCacheUrls: List<String> = emptyList(),
+    ): Fetched? = withContext(Dispatchers.IO) {
+        if (blockedNow(url)) return@withContext null
 
         val failedAt = failedUrls[url]
-        if (failedAt != null && System.currentTimeMillis() - failedAt < NEGATIVE_TTL_MS) {
+        if (failedAt != null && System.currentTimeMillis() - failedAt < negativeTtlMsFor(url)) {
             return@withContext null
         }
 
-        // Tier 2: Persistent disk cache
+        // Tier 2: Persistent disk cache (including pre-upgrade raw-origin loopback entries)
         val diskFile = diskFileFor(url)
-        if (diskFile != null && diskFile.isFile && diskFile.length() > 0L) {
-            val fromDisk = runCatching {
-                decodeSampledBitmap(diskFile.path, maxWidthPx, maxHeightPx, opaque)
-            }.getOrNull()
-            if (fromDisk != null) {
-                return@withContext fromDisk
+        readDisk(url, maxWidthPx, maxHeightPx, opaque, legacyCacheUrls)?.let {
+            return@withContext Fetched(it, standIn = false)
+        }
+
+        // In fail-closed mode, never ask the engine to fetch uncached clearnet-proxied discover/provider thumbs.
+        if (blockedProxiedArtNow(url)) {
+            return@withContext null
+        }
+
+        // Tier 2.5: Direct HRPC binary artwork fetch for local peer URLs (zero loopback HTTP).
+        // When this device holds no P2P bytes for a title's art (`/v1/poster/<tt>` and the like), the clearnet
+        // copy loads instead unless privacy modes block it.
+        var networkUrl = url
+        val ipcArtReq = parseIpcArtUrl(url)
+        val isVirtualIpc = isVirtualIpcUrl(url)
+        val activeBridge = if (ipcArtReq != null) ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc } else null
+        val waitingForIpcBridge = isVirtualIpc && (activeBridge == null || !ActiveEngineBridge.isApiReady())
+        if (ipcArtReq != null && activeBridge != null) {
+            val isProxiedEngineFetch = isClearnetProxiedLocalArt(url)
+            val ipcBytes = if (isProxiedEngineFetch) {
+                val proxyJob = Job(coroutineContext[Job])
+                if (!registerProxiedJob(proxyJob)) {
+                    proxyJob.cancel()
+                    return@withContext null
+                }
+                try {
+                    withContext(proxyJob) {
+                        val req = resolveEngineArtRequest(ipcArtReq, activeBridge.supportsTitleArt)
+                        activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
+                    }
+                } catch (e: CancellationException) {
+                    if (!coroutineContext.isActive) throw e
+                    return@withContext null
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    unregisterProxiedJob(proxyJob)
+                    proxyJob.cancel()
+                }
             } else {
-                runCatching { diskFile.delete() }
+                try {
+                    val req = resolveEngineArtRequest(ipcArtReq, activeBridge.supportsTitleArt)
+                    activeBridge.artGet(req).takeIf { it.found && it.bytes.isNotEmpty() && it.bytes.size <= 5 * 1024 * 1024 }?.bytes
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
+            if (ipcBytes != null) {
+                // Re-check fail-closed after an in-flight engine proxy discover/provider fetch completes
+                // so a privacy toggle mid-flight never writes or returns proxied clearnet bytes.
+                if (blockedProxiedArtNow(url)) {
+                    return@withContext null
+                }
+                val decoded = runCatching { decodeSampledBitmap(ipcBytes, maxWidthPx, maxHeightPx, opaque) }.getOrNull()
+                if (blockedProxiedArtNow(url)) {
+                    return@withContext null
+                }
+                if (decoded != null) {
+                    failedUrls.remove(url)
+                    writeDiskAtomic(diskFile, ipcBytes)
+                } else {
+                    failedUrls[url] = System.currentTimeMillis()
+                }
+                return@withContext decoded?.let { Fetched(it, standIn = false) }
+            }
+            val fallback = clearnetArtUrl(ipcArtReq)?.takeUnless { blockedNow(it) }
+            if (fallback == null) {
+                if (!waitingForIpcBridge) {
+                    failedUrls[url] = System.currentTimeMillis()
+                }
+                return@withContext null
+            }
+            networkUrl = fallback
+        } else if (waitingForIpcBridge) {
+            // `peartube.ipc` is a virtual non-DNS host; never open an HTTP socket to it when the HRPC bridge
+            // is not attached (cold-start race or ABI v1 fallback). Fall back to clearnet title art if allowed,
+            // otherwise return null without poisoning the 10-minute negative cache.
+            val fallback = ipcArtReq?.let(::clearnetArtUrl)?.takeUnless { blockedNow(it) }
+                ?: return@withContext null
+            networkUrl = fallback
         }
 
         // Network fetch with explicit hop-by-hop redirect enforcement
-        var currentUrl = url
+        var currentUrl = networkUrl
         var conn: HttpURLConnection? = null
+        var registeredClearnetAttempt: ClearnetAttempt? = null
         try {
             var redirects = 0
             while (true) {
                 if (!isAllowedUrl(currentUrl)) return@withContext null
-                if (failClosed && !isLoopbackUrl(currentUrl)) return@withContext null
+                if (blockedNow(currentUrl)) return@withContext null
+                if (blockedProxiedArtNow(url) || blockedProxiedArtNow(currentUrl)) {
+                    return@withContext null
+                }
+                // A clearnet stand-in that loaded before comes from its own disk entry. Privacy modes can turn on
+                // during that read, so check them again before the image is returned or a request starts.
+                if (isStandIn(url, currentUrl)) {
+                    val cached = readDisk(currentUrl, maxWidthPx, maxHeightPx, opaque)
+                    if (blockedNow(currentUrl)) return@withContext null
+                    if (cached != null) return@withContext Fetched(cached, standIn = true)
+                }
+                unregisterClearnetAttempt(registeredClearnetAttempt)
+                registeredClearnetAttempt?.abortJob?.cancel()
+                registeredClearnetAttempt = null
                 conn?.let { runCatching { it.disconnect() } }
-                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                val opened = (connectionFactoryForTesting?.invoke(currentUrl)
+                    ?: (URL(currentUrl).openConnection() as HttpURLConnection)).apply {
                     requestMethod = "GET"
                     connectTimeout = 5_000
                     readTimeout = 8_000
                     instanceFollowRedirects = false
                     setRequestProperty(
                         "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
                     )
                     setRequestProperty("Accept", "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8")
                 }
-                val code = conn.responseCode
+                conn = opened
+                val isClearnetHop = !isLoopbackUrl(currentUrl)
+                val requiresFailClosedAbort = isClearnetHop ||
+                    isClearnetProxiedLocalArt(url) ||
+                    isClearnetProxiedLocalArt(currentUrl)
+                if (requiresFailClosedAbort) {
+                    val attempt = registerClearnetAttempt(opened, coroutineContext[Job]) ?: return@withContext null
+                    registeredClearnetAttempt = attempt
+                    if (opened is HttpsURLConnection) {
+                        opened.sslSocketFactory = failClosedSocketFactoryFor(opened.sslSocketFactory, attempt)
+                    }
+                    if (isClearnetHop) {
+                        ExternalDiscoveryApi.clearnetRequestHook?.invoke(currentUrl)
+                    }
+                    if (attempt.canceled || failClosedActiveLocked()) {
+                        abortClearnetAttempt(attempt)
+                        return@withContext null
+                    }
+                    // Explicitly connect and re-check policy immediately before responseCode sends HTTP headers;
+                    // for HTTPS, failClosedSocketFactoryFor also blocks/closes sockets atomically under clearnetLock.
+                    runAbortableForAttempt(attempt) { opened.connect() } ?: return@withContext null
+                    if (attempt.canceled || failClosedActiveLocked()) {
+                        abortClearnetAttempt(attempt)
+                        return@withContext null
+                    }
+                } else if (blockedNow(currentUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(currentUrl)) {
+                    return@withContext null
+                }
+                val code = runAbortableForAttempt(registeredClearnetAttempt) { opened.responseCode }
+                    ?: return@withContext null
+                if (requiresFailClosedAbort && (registeredClearnetAttempt?.canceled == true || failClosedActiveLocked())) {
+                    registeredClearnetAttempt?.let(::abortClearnetAttempt) ?: runCatching { opened.disconnect() }
+                    return@withContext null
+                }
                 if (code in 300..399) {
-                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    val location = opened.getHeaderField("Location")?.trim().orEmpty()
                     if (location.isEmpty() || redirects >= 5) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     val resolvedNext = runCatching { URL(URL(currentUrl), location).toString() }.getOrNull()
                     if (resolvedNext.isNullOrBlank()) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     val nextUrl = normalizeImageUrl(resolvedNext)
-                    if (failClosed && !isLoopbackUrl(nextUrl)) {
-                        failedUrls[url] = System.currentTimeMillis()
+                    if (blockedNow(nextUrl)) {
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     if (!isAllowedUrl(nextUrl)) {
-                        failedUrls[url] = System.currentTimeMillis()
+                        if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                         return@withContext null
                     }
                     currentUrl = nextUrl
@@ -786,65 +1471,107 @@ object ExternalImageCache {
                     continue
                 }
                 if (code !in 200..299) {
-                    failedUrls[url] = System.currentTimeMillis()
+                    if (!waitingForIpcBridge) failedUrls[url] = System.currentTimeMillis()
                     return@withContext null
                 }
                 break
             }
             val activeConn = conn ?: return@withContext null
-            val finalUrl = activeConn.url?.toString().orEmpty()
-            if (finalUrl.isNotEmpty()) {
-                if (!isAllowedUrl(finalUrl)) return@withContext null
-                if (failClosed && !isLoopbackUrl(finalUrl)) return@withContext null
+            val finalUrl = if (connectionFactoryForTesting != null) {
+                currentUrl
+            } else {
+                activeConn.url?.toString().orEmpty().ifEmpty { currentUrl }
             }
-            val bytes = activeConn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var total = 0
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > 5 * 1024 * 1024) return@withContext null
-                    out.write(buf, 0, n)
+            if (!isAllowedUrl(finalUrl)) return@withContext null
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
+            }
+            val bytes = runAbortableForAttempt(registeredClearnetAttempt) {
+                activeConn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (registeredClearnetAttempt?.canceled == true ||
+                            blockedNow(finalUrl) ||
+                            blockedProxiedArtNow(url) ||
+                            blockedProxiedArtNow(finalUrl)
+                        ) {
+                            return@runAbortableForAttempt null
+                        }
+                        total += n
+                        if (total > 5 * 1024 * 1024) return@runAbortableForAttempt null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
                 }
-                out.toByteArray()
+            } ?: return@withContext null
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
             }
             val decoded = decodeSampledBitmap(bytes, maxWidthPx, maxHeightPx, opaque)
+            if (blockedNow(finalUrl) || blockedProxiedArtNow(url) || blockedProxiedArtNow(finalUrl)) {
+                return@withContext null
+            }
             if (decoded != null) {
                 failedUrls.remove(url)
-                writeDiskAtomic(diskFile, bytes)
-            } else {
+                writeDiskAtomic(diskFileFor(diskCacheUrl(url, finalUrl)), bytes)
+                if (!blockedNow(finalUrl) && !isLoopbackUrl(finalUrl)) {
+                    ExternalDiscoveryApi.writeThroughArtBytes(finalUrl, bytes, decoded)
+                }
+            } else if (!waitingForIpcBridge) {
                 failedUrls[url] = System.currentTimeMillis()
             }
-            decoded
+            decoded?.let { Fetched(it, standIn = isStandIn(url, finalUrl)) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             null
         } finally {
-            runCatching { conn?.disconnect() }
+            val attemptToClean = registeredClearnetAttempt
+            unregisterClearnetAttempt(attemptToClean)
+            attemptToClean?.abortJob?.cancel()
+            if (attemptToClean?.canceled != true) {
+                runCatching { conn?.disconnect() }
+            }
         }
     }
 
-    private fun diskFileFor(url: String): File? {
+    internal fun diskFileFor(url: String): File? {
         val dir = diskCacheDir ?: return null
-        return File(dir, "${sha256Hex(url)}.img")
+        return File(dir, "${sha256Hex(diskCacheKey(url))}.img")
     }
 
-    private fun writeDiskAtomic(target: File?, bytes: ByteArray) {
-        val file = target ?: return
-        val dir = file.parentFile ?: return
+    /** Writes [bytes] to [target] through a unique temp file beside it. Returns true when the rename succeeds. */
+    internal fun writeDiskAtomic(target: File?, bytes: ByteArray): Boolean {
+        val file = target ?: return false
+        val dir = file.parentFile ?: return false
+        var tmp: File? = null
+        var written = false
         runCatching {
             if (!dir.exists()) dir.mkdirs()
-            val tmp = File(dir, "${file.name}.tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(file)) {
-                tmp.delete()
+            val created = File.createTempFile("${file.name}.", ".tmp", dir)
+            tmp = created
+            created.writeBytes(bytes)
+            written = created.renameTo(file)
+            if (!written) {
+                runCatching { created.delete() }
             }
             if (diskWriteCounter.incrementAndGet() % PRUNE_EVERY_N_WRITES == 0) {
                 pruneDiskCacheIfNeeded(dir)
             }
+        }.onFailure {
+            tmp?.let { runCatching { it.delete() } }
         }
+        return written
     }
 
     private fun pruneDiskCacheIfNeeded(dir: File) {
@@ -882,8 +1609,25 @@ object ExternalImageCache {
 object ExternalDiscoveryApi {
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 7_000
-    private const val USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    internal const val RESOLVE_AUDIO_TIMEOUT_MS = 15_000L
+    private const val VISITOR_DATA_CONNECT_TIMEOUT_MS = 3_000
+    private const val VISITOR_DATA_READ_TIMEOUT_MS = 3_500
+    private const val AUDIO_PLAYER_CONNECT_TIMEOUT_MS = 4_000
+    private const val AUDIO_PLAYER_READ_TIMEOUT_MS = 4_500
+    internal const val MAX_HTTP_THREADS = 12
+    private val httpExecutor = ThreadPoolExecutor(
+        MAX_HTTP_THREADS,
+        MAX_HTTP_THREADS,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { runnable ->
+        Thread(runnable, "PearTubeDiscoverHttp").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+    const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private const val YT_CONSENT_COOKIE = "CONSENT=YES+cb.20210328-17-p0.en+FX+417"
     private val HANDLE_RE = Regex("^[A-Za-z0-9._-]{2,40}$")
     private val ARTWORK_SIZE_RE = Regex("/\\d+x\\d+bb(\\.[a-zA-Z0-9]+)$")
@@ -897,6 +1641,7 @@ object ExternalDiscoveryApi {
     private val TITLE_STRIP_PAREN_YEAR_RE = Regex("\\s+\\((19|20)[0-9]{2}\\)$")
     private val albumArtUrlCache = ConcurrentHashMap<String, String>()
     private val albumArtNegativeCache = ConcurrentHashMap<String, Long>()
+    private val albumArtInFlight = ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val trackAlbumMetaCache = ConcurrentHashMap<String, Pair<Long, ResolvedTrackAlbumMeta>>()
     private val titleImdbCache = ConcurrentHashMap<String, String>()
     private val titleMetaCache = ConcurrentHashMap<String, CinemaTitleMeta>()
@@ -913,10 +1658,11 @@ object ExternalDiscoveryApi {
     private val ytmArtistReleasesCache = ConcurrentHashMap<String, Pair<Long, List<YtmAlbumSummary>>>()
     private val ytmAlbumCache = ConcurrentHashMap<String, Pair<Long, YtmAlbumPage>>()
     private val VISITOR_DATA_RE = Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"")
-    private val SW_VISITOR_DATA_RE = Regex("\"(Cgt[A-Za-z0-9_-]{10,})\"")
+    private val SW_VISITOR_DATA_RE = Regex("\"(Cg[A-Za-z0-9_%=-]{100,})\"")
     private val YT_THUMB_SIZE_RE = Regex("=w\\d+-h\\d+[^&\\s]*$")
     private val DURATION_MMSS_RE = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
     @Volatile private var cachedVisitorData: Pair<Long, String>? = null
+    private val swVisitorDataInFlight = AtomicReference<CompletableDeferred<String>?>(null)
     @Volatile private var cachedFeaturedCreators: List<CreatorSuggestion>? = null
     @Volatile private var localApiBaseUrl: String? = null
     @Volatile private var failClosedMeta: Boolean = false
@@ -924,15 +1670,69 @@ object ExternalDiscoveryApi {
     private val _localMetaEpoch = MutableStateFlow(0)
     val localMetaEpoch: StateFlow<Int> = _localMetaEpoch.asStateFlow()
     private val localMetaClient = LoopbackApi { localApiBaseUrl }
+    private val metaWritebackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val metaWritebackChannel = Channel<JSONObject>(capacity = 64)
+    private val metaWritebackSeen = ConcurrentHashMap.newKeySet<String>()
+    private val METAHUB_ART_URL_RE = Regex(
+        "^https://images\\.metahub\\.space/(poster|background)/[^/]+/(tt[0-9]{5,10})/img(?:\\?.*)?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private const val MAX_META_WRITEBACK_ART_BYTES = 256 * 1024
+
+    init {
+        metaWritebackScope.launch {
+            for (payload in metaWritebackChannel) {
+                runCatching { localMetaClient.postMetaCache(payload) }
+            }
+        }
+    }
     private const val CINEMA_DISCOVER_DISK_TTL_MS = 30 * 60_000L
     private const val EXTERNAL_VIDEOS_TTL_MS = 15 * 60_000L
     private const val RESOLVED_AUDIO_TTL_MS = 30 * 60_000L
+
+    /** The late-range probe reads this many bytes near [LATE_PROBE_MEDIA_MS] of media. */
+    private const val LATE_PROBE_BYTES = 1024L
+    private const val LATE_PROBE_MEDIA_MS = 90_000L
+    private const val LATE_PROBE_TIMEOUT_MS = 5_000
+    /** Fresh visitors tried when googlevideo cuts a reply after about a minute. */
+    private const val LATE_PROBE_FRESH_VISITORS = 3
+
+    /** Text-search audio sources that the engine's `discover.audio` must never use for a track. */
+    private val TEXT_SEARCH_AUDIO_SOURCES = setOf(
+        AudioStreamSource.BANDCAMP,
+        AudioStreamSource.SOUNDCLOUD,
+        AudioStreamSource.AUDIUS,
+        AudioStreamSource.ODYSEE,
+    )
     private const val RADIO_NEXT_TTL_MS = 15 * 60_000L
     private const val YTM_CACHE_TTL_MS = 15 * 60_000L
     private const val YTM_SEARCH_SONGS_PARAMS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
     private const val YTM_SEARCH_ARTISTS_PARAMS = "EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D"
     private const val VISITOR_DATA_TTL_MS = 15 * 60_000L
     private const val P2P_MISS_TTL_MS = 2 * 60_000L
+
+    private fun rebaseP2pArtHashCache(
+        cache: ConcurrentHashMap<String, String>,
+        kind: String,
+        newBase: String?,
+    ) {
+        val preserved = HashMap<String, String>()
+        for ((tt, existingUrl) in cache.entries) {
+            val req = parseIpcArtUrl(existingUrl) ?: continue
+            val hash = when {
+                req.kind == "p2p" && req.id.length == 64 -> req.id
+                req.id.contains(':') -> req.id.substringAfter(':').takeIf { it.length == 64 }
+                else -> null
+            } ?: continue
+            preserved[tt] = if (newBase.isNullOrEmpty()) {
+                "/v1/$kind/$tt?hash=$hash"
+            } else {
+                "$newBase/v1/$kind/$tt?hash=$hash"
+            }
+        }
+        cache.clear()
+        cache.putAll(preserved)
+    }
 
     /**
      * Thread-safe runtime configuration for P2P-first metadata & fail-closed privacy mode.
@@ -943,12 +1743,19 @@ object ExternalDiscoveryApi {
         val changed = localApiBaseUrl != normalized || failClosedMeta != failClosed
         localApiBaseUrl = normalized
         failClosedMeta = failClosed
+        ExternalImageCache.updateFailClosedPolicy(failClosed)
+        ActiveEngineBridge.setApiReady(normalized != null)
+        if (normalized != null) {
+            ExternalImageCache.rememberLoopbackOrigin(normalized)
+        }
         if (changed) {
             titleMetaCache.clear()
             cinemaDiscoverCache.clear()
             titleImdbCache.clear()
-            imdbPosterUrlCache.clear()
-            imdbBackdropUrlCache.clear()
+            // Preserve verified 64-hex P2P art hashes across origin, null-restart, and privacy transitions so pinned
+            // Rust ABI v2 can still resolve locally held P2P artwork in private mode, while dropping clearnet URLs.
+            rebaseP2pArtHashCache(imdbPosterUrlCache, "poster", normalized)
+            rebaseP2pArtHashCache(imdbBackdropUrlCache, "backdrop", normalized)
             imdbP2pMissCache.clear()
             albumArtNegativeCache.clear()
             ytmSearchCache.clear()
@@ -957,18 +1764,33 @@ object ExternalDiscoveryApi {
             ytmArtistReleasesCache.clear()
             ytmAlbumCache.clear()
             trackAlbumMetaCache.clear()
+            metaWritebackSeen.clear()
             ExternalImageCache.clearNegativeCache()
             _localMetaEpoch.value = _localMetaEpoch.value + 1
         }
+    }
+
+    internal fun clearImdbArtUrlCachesForTesting() {
+        imdbPosterUrlCache.clear()
+        imdbBackdropUrlCache.clear()
     }
 
     fun isFailClosed(): Boolean = failClosedMeta
 
     fun currentLocalApiBaseUrl(): String? = localApiBaseUrl
 
-    fun cachedImdbPosterUrl(tt: String): String? = imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }
+    private fun resolveCachedImdbArtUrl(raw: String?): String? {
+        val clean = raw?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        if (!clean.startsWith("/")) return clean
+        val base = localApiBaseUrl
+            ?: if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else return null
+        return "$base$clean"
+    }
 
-    fun cachedImdbBackdropUrl(tt: String): String? = imdbBackdropUrlCache[tt]?.takeIf { it.isNotEmpty() }
+    fun cachedImdbPosterUrl(tt: String): String? = resolveCachedImdbArtUrl(imdbPosterUrlCache[tt])
+
+    fun cachedImdbBackdropUrl(tt: String): String? = resolveCachedImdbArtUrl(imdbBackdropUrlCache[tt])
 
     internal fun localLegacyArtUrl(tt: String, isBackdrop: Boolean): String? =
         localLegacyArtUrl(tt, kind = if (isBackdrop) "backdrop" else "poster")
@@ -979,7 +1801,8 @@ object ExternalDiscoveryApi {
     }
 
     private fun resolveLocalArtUrl(rawPath: String?, hashFallback: String = ""): String {
-        val base = localApiBaseUrl ?: return ""
+        val base = localApiBaseUrl
+            ?: if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else return ""
         val path = rawPath?.trim().orEmpty().ifBlank {
             if (hashFallback.length == 64) "/v1/art/$hashFallback" else ""
         }
@@ -1004,13 +1827,158 @@ object ExternalDiscoveryApi {
         }
     }
 
+    private fun canWriteThroughLocalMeta(): Boolean {
+        if (failClosedMeta) return false
+        return localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true
+    }
+
+    private fun enqueueMetaWriteback(dedupKey: String, payload: JSONObject) {
+        if (!canWriteThroughLocalMeta()) return
+        if (metaWritebackSeen.contains(dedupKey)) return
+        if (metaWritebackChannel.trySend(payload).isSuccess) {
+            if (metaWritebackSeen.size >= 1024) metaWritebackSeen.clear()
+            metaWritebackSeen.add(dedupKey)
+        }
+    }
+
+    internal fun parseMetahubArtUrl(url: String): Pair<String, Boolean>? {
+        val m = METAHUB_ART_URL_RE.matchEntire(url.trim()) ?: return null
+        val slot = m.groupValues[1].lowercase(Locale.ROOT)
+        val tt = m.groupValues[2].lowercase(Locale.ROOT)
+        return tt to (slot == "background")
+    }
+
+    private fun parseMetaYear(raw: String): Int =
+        YEAR_FOUR_RE.find(raw)?.value?.toIntOrNull() ?: 0
+
+    private fun parseMetaRatingX10(raw: String): Int {
+        val v = raw.trim().toDoubleOrNull() ?: return 0
+        if (!v.isFinite() || v <= 0.0) return 0
+        return Math.round(v * 10.0).toInt().coerceIn(1, 100)
+    }
+
+    private fun parseMetaRuntimeMin(raw: String): Int {
+        val m = Regex("(\\d+)").find(raw) ?: return 0
+        val n = m.groupValues[1].toIntOrNull() ?: return 0
+        return n.coerceIn(0, 0xffff)
+    }
+
+    internal fun buildMetaCardCachePayload(item: CinemaDiscoverItem): JSONObject? {
+        val tt = extractImdbId(item.imdbId) ?: return null
+        val title = item.title.trim()
+        if (title.isEmpty()) return null
+        return JSONObject().apply {
+            put("id", "imdb:$tt")
+            put("kind", if (item.kind.equals("series", ignoreCase = true)) "series" else "movie")
+            put("title", title)
+            val year = parseMetaYear(item.year)
+            if (year > 0) put("year", year)
+            val ratingX10 = parseMetaRatingX10(item.rating)
+            if (ratingX10 > 0) put("ratingX10", ratingX10)
+            val runtimeMin = parseMetaRuntimeMin(item.runtime)
+            if (runtimeMin > 0) put("runtimeMin", runtimeMin)
+            if (item.genres.isNotEmpty()) put("genres", JSONArray(item.genres.take(16)))
+        }
+    }
+
+    internal fun buildMetaDetailCachePayload(meta: CinemaTitleMeta): JSONObject? {
+        val tt = extractImdbId(meta.imdbId) ?: return null
+        val title = meta.title.trim()
+        if (title.isEmpty()) return null
+        val itemsArr = JSONArray()
+        meta.episodes.values
+            .sortedWith(compareBy<CinemaEpisodeMeta> { it.season }.thenBy { it.episode })
+            .take(512)
+            .forEach { ep ->
+                if (ep.season >= 0 && ep.episode > 0) {
+                    val sPad = ep.season.toString().padStart(2, '0')
+                    val ePad = ep.episode.toString().padStart(2, '0')
+                    itemsArr.put(
+                        JSONObject().apply {
+                            put("label", ep.name.ifBlank { "Episode ${ep.episode}" })
+                            put("subId", "imdb:$tt:s${sPad}e${ePad}")
+                            put("season", ep.season)
+                            put("number", ep.episode)
+                            put("runtimeMin", 0)
+                        },
+                    )
+                }
+            }
+        val detailObj = JSONObject().apply {
+            put("synopsis", meta.description)
+            put("cast", JSONArray(meta.cast.take(64)))
+            put("directors", JSONArray())
+            put("tags", JSONArray(meta.genres.take(32)))
+            put("items", itemsArr)
+            put(
+                "externalIds",
+                JSONArray().put(
+                    JSONObject().put("key", "imdb").put("value", tt),
+                ),
+            )
+        }
+        return JSONObject().apply {
+            put("id", "imdb:$tt")
+            put("kind", if (meta.kind.equals("series", ignoreCase = true)) "series" else "movie")
+            put("title", title)
+            val year = parseMetaYear(meta.year)
+            if (year > 0) put("year", year)
+            val ratingX10 = parseMetaRatingX10(meta.rating)
+            if (ratingX10 > 0) put("ratingX10", ratingX10)
+            val runtimeMin = parseMetaRuntimeMin(meta.runtime)
+            if (runtimeMin > 0) put("runtimeMin", runtimeMin)
+            if (meta.genres.isNotEmpty()) put("genres", JSONArray(meta.genres.take(16)))
+            put("detail", detailObj)
+        }
+    }
+
+    internal fun writeThroughTitleMeta(meta: CinemaTitleMeta) {
+        if (!canWriteThroughLocalMeta()) return
+        val payload = buildMetaDetailCachePayload(meta) ?: return
+        val tt = extractImdbId(meta.imdbId) ?: return
+        enqueueMetaWriteback("detail:$tt", payload)
+    }
+
+    internal fun writeThroughDiscoverItems(items: List<CinemaDiscoverItem>) {
+        if (!canWriteThroughLocalMeta()) return
+        for (item in items.take(40)) {
+            val tt = extractImdbId(item.imdbId) ?: continue
+            val payload = buildMetaCardCachePayload(item) ?: continue
+            enqueueMetaWriteback("card:$tt", payload)
+        }
+    }
+
+    internal fun writeThroughArtBytes(url: String, rawBytes: ByteArray, decoded: Bitmap) {
+        if (!canWriteThroughLocalMeta()) return
+        val (tt, isBackdrop) = parseMetahubArtUrl(url) ?: return
+        val slot = if (isBackdrop) "backdrop" else "poster"
+        val dedupKey = "art:$tt:$slot"
+        if (metaWritebackSeen.contains(dedupKey)) return
+        val outBytes = if (rawBytes.size in 1..MAX_META_WRITEBACK_ART_BYTES) {
+            rawBytes
+        } else {
+            val baos = ByteArrayOutputStream()
+            val ok = runCatching { decoded.compress(Bitmap.CompressFormat.JPEG, 82, baos) }.getOrDefault(false)
+            if (!ok) return
+            val compressed = baos.toByteArray()
+            if (compressed.isEmpty() || compressed.size > MAX_META_WRITEBACK_ART_BYTES) return
+            compressed
+        }
+        val b64 = Base64.getEncoder().encodeToString(outBytes)
+        val payload = JSONObject().apply {
+            put("id", "imdb:$tt")
+            put(if (isBackdrop) "backdropBase64" else "posterBase64", b64)
+        }
+        enqueueMetaWriteback(dedupKey, payload)
+    }
+
     /**
      * Resolves an IMDb poster URL P2P-first (populating cached ThumbHash + local `/v1/art/:hash`),
      * honoring fail-closed privacy mode.
      */
     suspend fun resolveImdbPosterUrl(imdb: String?): String? = withContext(Dispatchers.IO) {
         val tt = extractImdbId(imdb) ?: return@withContext null
-        imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
+        cachedImdbPosterUrl(tt)?.let { return@withContext it }
         if (localApiBaseUrl != null) {
             val missedAt = imdbP2pMissCache[tt]
             if (missedAt == null || System.currentTimeMillis() - missedAt >= P2P_MISS_TTL_MS) {
@@ -1036,8 +2004,8 @@ object ExternalDiscoveryApi {
      */
     suspend fun resolveImdbArtUrls(imdb: String?): Pair<String?, String?> = withContext(Dispatchers.IO) {
         val tt = extractImdbId(imdb) ?: return@withContext (null to null)
-        val cachedBackdrop = imdbBackdropUrlCache[tt]?.takeIf { it.isNotEmpty() }
-        val cachedPoster = imdbPosterUrlCache[tt]?.takeIf { it.isNotEmpty() }
+        val cachedBackdrop = cachedImdbBackdropUrl(tt)
+        val cachedPoster = cachedImdbPosterUrl(tt)
         if (cachedBackdrop != null || cachedPoster != null) {
             return@withContext (cachedBackdrop to cachedPoster)
         }
@@ -1199,6 +2167,7 @@ object ExternalDiscoveryApi {
             val fromDisk = savedText?.let { parseCinemetaTitleMeta(it, tt, kind) }
             if (fromDisk != null) {
                 titleMetaCache[cacheKey] = fromDisk
+                writeThroughTitleMeta(fromDisk)
                 return@withContext fromDisk
             } else {
                 runCatching { metaFile.delete() }
@@ -1212,6 +2181,7 @@ object ExternalDiscoveryApi {
 
         val parsed = parseCinemetaTitleMeta(body, tt, kind) ?: return@withContext null
         titleMetaCache[cacheKey] = parsed
+        writeThroughTitleMeta(parsed)
         if (metaFile != null) {
             runCatching {
                 metaFile.parentFile?.mkdirs()
@@ -1342,6 +2312,8 @@ object ExternalDiscoveryApi {
         val data = CinemaDiscoverData(genre = normGenre, movies = movies, series = series)
         if (movies.isNotEmpty() || series.isNotEmpty()) {
             cinemaDiscoverCache[normGenre] = data
+            writeThroughDiscoverItems(movies)
+            writeThroughDiscoverItems(series)
             if (movieFile != null && !moviesBody.isNullOrBlank()) {
                 runCatching {
                     movieFile.parentFile?.mkdirs()
@@ -1434,91 +2406,567 @@ object ExternalDiscoveryApi {
         parsed
     }
 
-    suspend fun resolveYouTubeAudioStream(videoId: String): ResolvedAudioStream? = withContext(Dispatchers.IO) {
-        if (failClosedMeta) return@withContext null
+    private data class YtAudioClientProfile(
+        val nameId: String,
+        val clientName: String,
+        val clientVersion: String,
+        val userAgent: String,
+        val extraFields: Map<String, Any> = emptyMap(),
+    )
+
+    private val ytAudioClientLadder = listOf(
+        YtAudioClientProfile(
+            nameId = "101",
+            clientName = "VISIONOS",
+            clientVersion = "1.02",
+            userAgent = YT_VISIONOS_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "RealityDevice17,1",
+                "osName" to "visionOS",
+                "osVersion" to "26.5.23O471",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "3",
+            clientName = "ANDROID",
+            clientVersion = "20.10.38",
+            userAgent = YT_ANDROID_USER_AGENT,
+            extraFields = mapOf(
+                "androidSdkVersion" to 35,
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "5",
+            clientName = "IOS",
+            clientVersion = "20.10.4",
+            userAgent = YT_IOS_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Apple",
+                "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone",
+                "osVersion" to "18.3.2.22D82",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "28",
+            clientName = "ANDROID_VR",
+            clientVersion = "1.65.10",
+            userAgent = YT_ANDROID_VR_USER_AGENT,
+            extraFields = mapOf(
+                "deviceMake" to "Oculus",
+                "deviceModel" to "Quest 3",
+                "osName" to "Android",
+                "osVersion" to "12L",
+                "androidSdkVersion" to 32,
+            ),
+        ),
+        // Embedded/TV players run inside trusted host apps and rarely see the
+        // visitor sign-in wall, so they extend the ladder on flagged routes.
+        YtAudioClientProfile(
+            nameId = "85",
+            clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            clientVersion = "2.0",
+            userAgent = YT_TV_EMBEDDED_USER_AGENT,
+            extraFields = mapOf(
+                "clientScreen" to "EMBED",
+            ),
+        ),
+        YtAudioClientProfile(
+            nameId = "56",
+            clientName = "WEB_EMBEDDED_PLAYER",
+            clientVersion = "1.20250310.01.00",
+            userAgent = YT_TV_EMBEDDED_USER_AGENT,
+            extraFields = mapOf(
+                "clientScreen" to "EMBED",
+            ),
+        ),
+    )
+
+    private suspend fun postYouTubePlayer(
+        cleanId: String,
+        profile: YtAudioClientProfile,
+        visitor: String,
+    ): String? {
+        val clientObj = JSONObject()
+            .put("clientName", profile.clientName)
+            .put("clientVersion", profile.clientVersion)
+            .put("hl", "en")
+            .put("gl", "US")
+            .apply {
+                for ((k, v) in profile.extraFields) {
+                    put(k, v)
+                }
+                if (visitor.isNotEmpty()) put("visitorData", visitor)
+            }
+        val payload = JSONObject()
+            .put("videoId", cleanId)
+            .put("contentCheckOk", true)
+            .put("racyCheckOk", true)
+            .put("context", JSONObject().put("client", clientObj))
+        val headers = LinkedHashMap<String, String>().apply {
+            put("Content-Type", "application/json")
+            put("User-Agent", profile.userAgent)
+            put("X-YouTube-Client-Name", profile.nameId)
+            put("X-YouTube-Client-Version", profile.clientVersion)
+            if (visitor.isNotEmpty()) put("X-Goog-Visitor-Id", visitor)
+        }
+        return httpPostText(
+            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            body = payload.toString(),
+            headers = headers,
+            connectTimeoutMs = AUDIO_PLAYER_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = AUDIO_PLAYER_READ_TIMEOUT_MS,
+        )
+    }
+
+    private data class YouTubeStreamOrigin(
+        val videoId: String,
+        val profile: YtAudioClientProfile,
+        val format: String,
+    )
+
+    /** Which video and client signed each recently resolved googlevideo URL. */
+    private val youTubeStreamOrigins = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, YouTubeStreamOrigin>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, YouTubeStreamOrigin>) = size > 64
+        },
+    )
+
+    private fun itagOf(url: String): String? = Regex("""[?&]itag=(\d+)""").find(url)?.groupValues?.get(1)
+
+    /**
+     * A new signed URL for the format behind [refusedUrl] once googlevideo starts refusing it:
+     * the same video, client and user agent, and the same itag and audio track. Null when
+     * [refusedUrl] was not resolved here, or the player no longer offers that exact format.
+     */
+    internal suspend fun refreshYouTubeAudioUrl(refusedUrl: String): String? = withContext(Dispatchers.IO) {
+        val origin = youTubeStreamOrigins[refusedUrl] ?: return@withContext null
+        var lastUrl: String? = null
+        for (attempt in 0..LATE_PROBE_FRESH_VISITORS) {
+            val visitor = fetchYouTubeVisitorData(origin.videoId, forceFresh = attempt > 0)
+            if (attempt > 0 && visitor.isEmpty()) break
+            val body = postYouTubePlayer(origin.videoId, origin.profile, visitor) ?: return@withContext lastUrl
+            val streamingData = runCatching { JSONObject(body).optJSONObject("streamingData") }.getOrNull()
+                ?: return@withContext lastUrl
+            val same = youTubeAudioCandidates(streamingData).filter { it.formatId == origin.format }
+            val best = pickYouTubeAudio(same) ?: return@withContext lastUrl
+            youTubeStreamOrigins[best.url] = origin
+            lastUrl = best.url
+            if (!isLateRangeRefused(best.url, best.contentLength, best.durationMs, origin.profile.userAgent)) {
+                if (attempt > 0) cachedVisitorData = System.currentTimeMillis() to visitor
+                return@withContext best.url
+            }
+            // googlevideo cuts this visitor's URLs after about a minute: never mint with it again.
+            // The sw.js_data fallback caches even fresh visitors, so clear after every refusal.
+            cachedVisitorData = null
+        }
+        lastUrl
+    }
+
+    /**
+     * Whether googlevideo refuses a range near the one-minute mark of [url]. Replies minted for
+     * a flagged visitor serve only about the first minute of media, then answer 403.
+     * HLS, non-googlevideo hosts and unknown sizes are never reported refused.
+     */
+    private fun isLateRangeRefused(
+        url: String,
+        contentLength: Long,
+        durationMs: Long,
+        userAgent: String,
+        isHls: Boolean = false,
+    ): Boolean {
+        if (isHls || contentLength <= LATE_PROBE_BYTES || durationMs <= 0L) return false
+        val host = runCatching { URL(url).host.lowercase() }.getOrNull() ?: return false
+        if (host != "googlevideo.com" && !host.endsWith(".googlevideo.com")) return false
+        val start = minOf(
+            contentLength - LATE_PROBE_BYTES,
+            contentLength * minOf(LATE_PROBE_MEDIA_MS, durationMs) / durationMs,
+        )
+        val probeUrl = url + (if ('?' in url) "&" else "?") + "range=$start-${start + LATE_PROBE_BYTES - 1}"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = FreshSessionNetwork.openFreshSessionConnection(URL(probeUrl)).apply {
+                requestMethod = "GET"
+                connectTimeout = LATE_PROBE_TIMEOUT_MS
+                readTimeout = LATE_PROBE_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+            }
+            val code = conn.responseCode
+            if (code == 403) {
+                logDiscoverWarn("googlevideo refused the late range at byte $start (HTTP 403)")
+                true
+            } else {
+                if (code !in 200..299) logDiscoverWarn("late range probe at byte $start -> HTTP $code")
+                false
+            }
+        } catch (e: Exception) {
+            logDiscoverWarn("late range probe failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun isLateRangeRefused(stream: ResolvedAudioStream): Boolean =
+        isLateRangeRefused(stream.streamUrl, stream.contentLength, stream.durationMs, stream.userAgent, stream.isHls)
+
+    private class AudioCand(
+        val url: String,
+        val formatId: String,
+        val isWebm: Boolean,
+        val isMp4: Boolean,
+        val contentType: String,
+        val bitrate: Long,
+        val durationMs: Long,
+        val contentLength: Long,
+    )
+
+    /** Playable audio formats: adaptive audio, or progressive formats when there is none. */
+    private fun youTubeAudioCandidates(streamingData: JSONObject): List<AudioCand> {
+        fun read(list: String, accept: (String) -> Boolean): List<AudioCand> {
+            val formats = streamingData.optJSONArray(list) ?: return emptyList()
+            val out = ArrayList<AudioCand>()
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val url = f.optString("url").trim()
+                val mime = f.optString("mimeType").trim()
+                if (url.isEmpty() || !accept(mime)) continue
+                val baseMime = mime.substringBefore(';').trim().lowercase(Locale.ROOT)
+                val approxDur = f.optString("approxDurationMs").toLongOrNull()
+                    ?: f.optLong("approxDurationMs", 0L)
+                val contentLen = (
+                    f.optString("contentLength").toLongOrNull()
+                        ?: f.optLong("contentLength", -1L)
+                    ).takeIf { it > 0L } ?: -1L
+                val itag = f.optString("itag").ifEmpty { itagOf(url).orEmpty() }
+                val track = f.optJSONObject("audioTrack")?.optString("id").orEmpty()
+                out.add(
+                    AudioCand(
+                        url = url,
+                        formatId = "$itag|$track|${f.optString("xtags")}",
+                        isWebm = baseMime == "audio/webm",
+                        isMp4 = baseMime == "audio/mp4" || baseMime == "video/mp4",
+                        contentType = baseMime.ifBlank { "audio/mp4" },
+                        bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L),
+                        durationMs = approxDur.coerceAtLeast(0L),
+                        contentLength = contentLen,
+                    ),
+                )
+            }
+            return out
+        }
+        return read("adaptiveFormats") { it.startsWith("audio/", ignoreCase = true) }
+            .ifEmpty { read("formats") { true } }
+    }
+
+    private fun pickYouTubeAudio(candidates: List<AudioCand>): AudioCand? {
+        // Prefer WebM/Opus (itag 251): EBML Info + Tracks + Cues sit in the first ~1 KiB, so
+        // oxideav-mkv opens on the first read (~300 ms) instead of oxideav-mp4 walking every
+        // DASH moof fragment to EOF across serial Range chunks (~4–20 s).
+        val webmPool = candidates.filter { it.isWebm }
+        val mp4Pool = candidates.filter { it.isMp4 }
+        val chosenPool = when {
+            webmPool.isNotEmpty() -> webmPool
+            mp4Pool.isNotEmpty() -> mp4Pool
+            else -> candidates
+        }
+        return chosenPool.maxByOrNull { it.bitrate }
+    }
+
+    private suspend fun tryYouTubeAudioPlayerLadder(
+        cleanId: String,
+        initialVisitor: String,
+    ): Pair<AudioStreamResolveOutcome, String> {
+        var activeVisitor = initialVisitor
+        var lastFailure: AudioStreamResolveOutcome? = null
+        for (profile in ytAudioClientLadder) {
+            currentCoroutineContext().ensureActive()
+            val body = postYouTubePlayer(cleanId, profile, activeVisitor) ?: continue
+            val nextVisitor = runCatching {
+                JSONObject(body)
+                    .optJSONObject("responseContext")
+                    ?.optString("visitorData")
+                    .orEmpty()
+                    .trim()
+            }.getOrDefault("")
+            if (nextVisitor.isNotEmpty()) {
+                activeVisitor = nextVisitor
+            }
+            val outcome = parseYouTubeAudioStreamOutcome(body, cleanId, profile.userAgent)
+            if (outcome.stream != null) {
+                youTubeStreamOrigins[outcome.stream.streamUrl] =
+                    YouTubeStreamOrigin(cleanId, profile, outcome.stream.youTubeFormat)
+                return outcome to activeVisitor
+            }
+            if (!outcome.errorMessage.isNullOrBlank()) {
+                lastFailure = outcome
+            }
+            if (outcome.networkBlocked) {
+                // Egress-level bot check: stop hammering remaining InnerTube client profiles
+                // so we do not amplify rate-limiting on this IP.
+                break
+            }
+        }
+        return (lastFailure ?: AudioStreamResolveOutcome()) to activeVisitor
+    }
+
+    internal fun extractAudioStreamFromDiscoverWatch(
+        watch: DiscoverWatchResult,
+        videoId: String,
+        source: String = AudioStreamSource.HOME_RELAY.id,
+    ): ResolvedAudioStream? {
+        val audioQuality = watch.qualities.firstOrNull {
+            it.id.equals("audio", ignoreCase = true) && it.streamUrl.isNotBlank()
+        }
+        val rawUrl = audioQuality?.streamUrl?.trim() ?: return null
+        val absoluteUrl = if (rawUrl.startsWith("/")) {
+            val base = localApiBaseUrl?.trimEnd('/') ?: return null
+            "$base$rawUrl"
+        } else {
+            rawUrl
+        }
+        if (!absoluteUrl.startsWith("http://", ignoreCase = true) &&
+            !absoluteUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        val durMs = (watch.duration ?: 0L).coerceAtLeast(0L) * 1000L
+        return ResolvedAudioStream(
+            videoId = videoId,
+            streamUrl = absoluteUrl,
+            durationMs = durMs,
+            userAgent = "",
+            watchUrl = "https://www.youtube.com/watch?v=$videoId",
+            source = source,
+        )
+    }
+
+    private suspend fun resolveYouTubeAudioViaEngineWatch(
+        cleanId: String,
+        preferHomeRelay: Boolean = false,
+    ): ResolvedAudioStream? {
+        if (localApiBaseUrl == null && ActiveEngineBridge.current()?.isBinaryRpc != true) return null
+        val watch = localMetaClient.discoverWatch(
+            url = "https://www.youtube.com/watch?v=$cleanId",
+            source = "youtube",
+            quality = "audio",
+            audioOnly = true,
+            preferHomeRelay = preferHomeRelay,
+        ).getOrNull() ?: return null
+        return extractAudioStreamFromDiscoverWatch(
+            watch = watch,
+            videoId = cleanId,
+            source = if (preferHomeRelay) AudioStreamSource.HOME_RELAY.id else AudioStreamSource.YOUTUBE.id,
+        )
+    }
+
+    suspend fun resolveYouTubeAudioStream(
+        videoId: String,
+        totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
+    ): ResolvedAudioStream? = resolveYouTubeAudioStreamOutcome(videoId, totalTimeoutMs).stream
+
+    suspend fun resolveYouTubeAudioStreamOutcome(
+        videoId: String,
+        totalTimeoutMs: Long = RESOLVE_AUDIO_TIMEOUT_MS,
+        excludeSources: Set<AudioStreamSource> = emptySet(),
+    ): AudioStreamResolveOutcome = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext AudioStreamResolveOutcome()
         val cleanId = videoId.trim()
-        if (cleanId.isEmpty()) return@withContext null
+        if (cleanId.isEmpty()) return@withContext AudioStreamResolveOutcome()
         val now = System.currentTimeMillis()
         resolvedAudioCache[cleanId]?.let { (ts, cached) ->
-            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
+            val src = AudioStreamSource.fromId(cached.source)
+            if (now - ts < RESOLVED_AUDIO_TTL_MS && (src == null || src !in excludeSources)) {
+                return@withContext AudioStreamResolveOutcome(stream = cached)
+            }
         }
-        // Match ubit's primary client: VISIONOS 1.02 + watch-page VISITOR_DATA requires no GVS PO token
-        // so full-track Range requests succeed from start to tail without 403s past 1 MiB.
-        val visitorData = fetchYouTubeVisitorData(cleanId)
+        withTimeoutOrNull(totalTimeoutMs.coerceAtLeast(1L)) {
+            var outcome = AudioStreamResolveOutcome()
+            val ytAllowed = AudioStreamSource.YOUTUBE !in excludeSources &&
+                AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)
+
+            if (ytAllowed) {
+                val hadCachedVisitor = cachedVisitorData?.let { (ts, vd) ->
+                    now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()
+                } == true
+                val visitorData = fetchYouTubeVisitorData(cleanId)
+                currentCoroutineContext().ensureActive()
+
+                val firstAttempt = tryYouTubeAudioPlayerLadder(cleanId, visitorData)
+                outcome = firstAttempt.first
+                var nextVisitor = firstAttempt.second
+                if (outcome.networkBlocked) {
+                    AudioStreamBalancer.recordBotBlocked(
+                        source = AudioStreamSource.YOUTUBE,
+                        reason = outcome.errorMessage,
+                    )
+                    // Fresh-session retry: the active route just saw a visitor
+                    // check, so present a brand-new session (fresh visitorData,
+                    // new sockets, rotated source address) instead of hammering
+                    // the same warmed-up connection.
+                    FreshSessionNetwork.rotateSourceAddress()
+                    val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                    val freshToUse = freshVisitor.ifEmpty { visitorData }
+                    val (freshOutcome, freshVisitorOut) = tryYouTubeAudioPlayerLadder(cleanId, freshToUse)
+                    if (freshOutcome.stream != null) {
+                        outcome = freshOutcome
+                        nextVisitor = freshVisitorOut
+                    } else if (freshOutcome.networkBlocked) {
+                        outcome = freshOutcome
+                    }
+                    // Otherwise keep the original blocked outcome so the balancer
+                    // cooldown still applies.
+                } else if (outcome.stream == null && hadCachedVisitor) {
+                    // Retry once with a fresh visitor_id only when the failure is not an egress bot-check.
+                    val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                    if (freshVisitor.isNotEmpty() && freshVisitor != visitorData) {
+                        val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                        if (retryOutcome.stream != null) {
+                            outcome = retryOutcome
+                            nextVisitor = retryVisitor
+                        } else if (retryOutcome.networkBlocked) {
+                            outcome = retryOutcome
+                            AudioStreamBalancer.recordBotBlocked(
+                                source = AudioStreamSource.YOUTUBE,
+                                reason = retryOutcome.errorMessage,
+                            )
+                        }
+                    }
+                }
+                val firstStream = outcome.stream
+                if (firstStream != null) {
+                    AudioStreamBalancer.recordSuccess(AudioStreamSource.YOUTUBE)
+                    var resolvedStream: ResolvedAudioStream = firstStream
+                    var refused = isLateRangeRefused(resolvedStream)
+                    if (refused) {
+                        // googlevideo cuts this visitor's replies after about a minute of media:
+                        // drop it and mint again with fresh visitors.
+                        cachedVisitorData = null
+                        for (attempt in 1..LATE_PROBE_FRESH_VISITORS) {
+                            currentCoroutineContext().ensureActive()
+                            val freshVisitor = fetchYouTubeVisitorData(cleanId, forceFresh = true)
+                            if (freshVisitor.isEmpty()) break
+                            val (retryOutcome, retryVisitor) = tryYouTubeAudioPlayerLadder(cleanId, freshVisitor)
+                            val retryStream = retryOutcome.stream ?: break
+                            outcome = retryOutcome
+                            nextVisitor = retryVisitor
+                            resolvedStream = retryStream
+                            refused = isLateRangeRefused(retryStream)
+                            if (!refused) break
+                        }
+                    }
+                    if (!refused) {
+                        if (nextVisitor.isNotEmpty()) {
+                            cachedVisitorData = System.currentTimeMillis() to nextVisitor
+                        }
+                        resolvedAudioCache[cleanId] = System.currentTimeMillis() to resolvedStream
+                    } else {
+                        // The sw.js_data fallback caches even fresh visitors: drop the cut one.
+                        cachedVisitorData = null
+                    }
+                    return@withTimeoutOrNull outcome
+                }
+            } else if (AudioStreamBalancer.isYouTubeBotBlocked()) {
+                outcome = AudioStreamResolveOutcome(
+                    stream = null,
+                    errorMessage = "YouTube is blocking streaming from this network (bot check).",
+                    networkBlocked = true,
+                )
+            }
+
+            // Fallback through the configured Home Relay via engine discover.watch HRPC.
+            // Pass preferHomeRelay = true when direct YouTube is bot-blocked so the local engine
+            // does not re-hammer YouTube from this same blocked IP.
+            val homeRelayAllowed = AudioStreamSource.HOME_RELAY !in excludeSources &&
+                AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY)
+            if (homeRelayAllowed) {
+                currentCoroutineContext().ensureActive()
+                val preferRelayOnly = outcome.networkBlocked || AudioStreamBalancer.isYouTubeBotBlocked()
+                val engineStream = resolveYouTubeAudioViaEngineWatch(cleanId, preferHomeRelay = preferRelayOnly)
+                if (engineStream != null) {
+                    AudioStreamBalancer.recordSuccess(AudioStreamSource.HOME_RELAY)
+                    resolvedAudioCache[cleanId] = System.currentTimeMillis() to engineStream
+                    return@withTimeoutOrNull AudioStreamResolveOutcome(stream = engineStream)
+                } else if (preferRelayOnly) {
+                    AudioStreamBalancer.recordFailure(
+                        source = AudioStreamSource.HOME_RELAY,
+                        reason = "Home Relay unavailable",
+                    )
+                }
+            }
+
+            if (!outcome.errorMessage.isNullOrBlank()) {
+                logDiscoverWarn("YouTube audio resolve refused for $cleanId: ${outcome.errorMessage}")
+            }
+            outcome
+        } ?: AudioStreamResolveOutcome()
+    }
+
+    /** Pre-warms YouTube VISITOR_DATA so Track 0 stream resolution skips a round-trip. */
+    suspend fun warmYouTubeVisitorData(): String = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext ""
+        fetchYouTubeVisitorData(videoId = "")
+    }
+
+    internal fun clearVisitorDataCacheForTesting() {
+        cachedVisitorData = null
+        swVisitorDataInFlight.getAndSet(null)?.cancel()
+    }
+
+    private suspend fun fetchYouTubeVisitorIdFromEndpoint(): String {
         val visionClient = JSONObject()
             .put("clientName", "VISIONOS")
             .put("clientVersion", "1.02")
-            .put("hl", "en")
-            .put("gl", "US")
-            .put("userAgent", YT_VISIONOS_USER_AGENT)
             .put("deviceMake", "Apple")
             .put("deviceModel", "RealityDevice17,1")
             .put("osName", "visionOS")
             .put("osVersion", "26.5.23O471")
-            .apply {
-                if (visitorData.isNotEmpty()) put("visitorData", visitorData)
-            }
-        val visionPayload = JSONObject()
-            .put("videoId", cleanId)
-            .put("contentCheckOk", true)
-            .put("racyCheckOk", true)
-            .put("context", JSONObject().put("client", visionClient))
-        val visionHeaders = LinkedHashMap<String, String>().apply {
-            put("Content-Type", "application/json")
-            put("User-Agent", YT_VISIONOS_USER_AGENT)
-            put("X-YouTube-Client-Name", "101")
-            put("X-YouTube-Client-Version", "1.02")
-            put("Origin", "https://www.youtube.com")
-            if (visitorData.isNotEmpty()) put("X-Goog-Visitor-Id", visitorData)
-        }
-        val visionBody = httpPostText(
-            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            body = visionPayload.toString(),
-            headers = visionHeaders,
-        )
-        val visionResolved = visionBody?.let { parseYouTubeAudioStream(it, cleanId, YT_VISIONOS_USER_AGENT) }
-        if (visionResolved != null) {
-            resolvedAudioCache[cleanId] = System.currentTimeMillis() to visionResolved
-            return@withContext visionResolved
-        }
-
-        // Fallback to IOS if VISIONOS is unavailable for a specific video.
-        val iosPayload = JSONObject()
-            .put("videoId", cleanId)
-            .put("contentCheckOk", true)
-            .put("racyCheckOk", true)
-            .put(
-                "context",
-                JSONObject().put(
-                    "client",
-                    JSONObject()
-                        .put("clientName", "IOS")
-                        .put("clientVersion", "20.10.4")
-                        .put("hl", "en")
-                        .put("gl", "US")
-                        .apply {
-                            if (visitorData.isNotEmpty()) put("visitorData", visitorData)
-                        },
-                ),
-            )
-        val iosBody = httpPostText(
-            url = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-            body = iosPayload.toString(),
+            .put("hl", "en")
+            .put("gl", "US")
+        val body = httpPostText(
+            url = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            body = JSONObject().put("context", JSONObject().put("client", visionClient)).toString(),
             headers = mapOf(
                 "Content-Type" to "application/json",
-                "User-Agent" to YT_IOS_USER_AGENT,
+                "User-Agent" to YT_VISIONOS_USER_AGENT,
+                "X-YouTube-Client-Name" to "101",
+                "X-YouTube-Client-Version" to "1.02",
             ),
-        ) ?: return@withContext null
-        val iosResolved = parseYouTubeAudioStream(iosBody, cleanId, YT_IOS_USER_AGENT) ?: return@withContext null
-        resolvedAudioCache[cleanId] = System.currentTimeMillis() to iosResolved
-        iosResolved
+            connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
+        ) ?: return ""
+        return runCatching {
+            JSONObject(body)
+                .optJSONObject("responseContext")
+                ?.optString("visitorData")
+                .orEmpty()
+                .trim()
+        }.getOrDefault("")
     }
 
-    private fun fetchYouTubeVisitorData(videoId: String): String {
+    private suspend fun fetchYouTubeVisitorData(videoId: String, forceFresh: Boolean = false): String {
         val now = System.currentTimeMillis()
-        cachedVisitorData?.let { (ts, vd) ->
-            if (now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()) return vd
+        if (!forceFresh) {
+            cachedVisitorData?.let { (ts, vd) ->
+                if (now - ts < VISITOR_DATA_TTL_MS && vd.isNotEmpty()) return vd
+            }
         }
+        val fromVisitorId = fetchYouTubeVisitorIdFromEndpoint()
+        if (fromVisitorId.isNotEmpty()) {
+            if (!forceFresh) {
+                cachedVisitorData = System.currentTimeMillis() to fromVisitorId
+            }
+            return fromVisitorId
+        }
+        // Fallback to lightweight sw.js_data (~few KB) over downloading full watch-page HTML.
+        val fromSw = fetchSwVisitorDataDeduplicated()
+        if (fromSw.isNotEmpty()) {
+            return fromSw
+        }
+        if (videoId.isBlank()) return ""
+        currentCoroutineContext().ensureActive()
         val watchHtml = httpGetText(
             url = "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1",
             headers = mapOf(
@@ -1526,61 +2974,404 @@ object ExternalDiscoveryApi {
                 "Accept-Language" to "en-US,en;q=0.9",
                 "Cookie" to YT_CONSENT_COOKIE,
             ),
+            connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
         )
         val fromWatch = watchHtml?.let { extractVisitorData(it) }.orEmpty()
-        if (fromWatch.isNotEmpty()) {
-            cachedVisitorData = now to fromWatch
-            return fromWatch
+        if (fromWatch.isNotEmpty() && !forceFresh) {
+            cachedVisitorData = System.currentTimeMillis() to fromWatch
         }
-        val sw = httpGetText(
-            url = "https://www.youtube.com/sw.js_data",
-            headers = mapOf("User-Agent" to USER_AGENT),
-        )
-        val fromSw = sw?.let { SW_VISITOR_DATA_RE.find(it)?.groupValues?.getOrNull(1) }.orEmpty()
-        if (fromSw.isNotEmpty()) {
-            cachedVisitorData = now to fromSw
+        return fromWatch
+    }
+
+    private suspend fun fetchSwVisitorDataDeduplicated(): String {
+        val mine = CompletableDeferred<String>()
+        if (!swVisitorDataInFlight.compareAndSet(null, mine)) {
+            val existing = swVisitorDataInFlight.get()
+            if (existing != null) {
+                return try {
+                    existing.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    ""
+                }
+            }
         }
-        return fromSw
+        var result = ""
+        try {
+            val sw = httpGetText(
+                url = "https://www.youtube.com/sw.js_data",
+                headers = mapOf("User-Agent" to USER_AGENT),
+                connectTimeoutMs = VISITOR_DATA_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = VISITOR_DATA_READ_TIMEOUT_MS,
+            )
+            result = sw?.let { extractSwVisitorData(it) }.orEmpty()
+            if (result.isNotEmpty()) {
+                cachedVisitorData = System.currentTimeMillis() to result
+            }
+            mine.complete(result)
+            return result
+        } catch (e: CancellationException) {
+            mine.cancel(e)
+            throw e
+        } catch (_: Exception) {
+            mine.complete("")
+            return ""
+        } finally {
+            swVisitorDataInFlight.compareAndSet(mine, null)
+        }
+    }
+
+    internal fun extractSwVisitorData(body: String): String {
+        return SW_VISITOR_DATA_RE.find(body)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
     internal fun extractVisitorData(html: String): String {
         return VISITOR_DATA_RE.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
     }
 
-    suspend fun resolveFullSongStream(artist: String, title: String): ResolvedAudioStream? = withContext(Dispatchers.IO) {
-        if (failClosedMeta) return@withContext null
+    suspend fun resolveFullSongStream(artist: String, title: String): ResolvedAudioStream? =
+        resolveFullSongStreamOutcome(artist, title).stream
+
+    suspend fun resolveFullSongStreamOutcome(
+        artist: String,
+        title: String,
+        expectedDurationSec: Int = 0,
+        excludeSources: Set<AudioStreamSource> = emptySet(),
+    ): AudioStreamResolveOutcome = resolveBestAudioStreamOutcome(
+        videoId = "",
+        artist = artist,
+        title = title,
+        expectedDurationSec = expectedDurationSec,
+        excludeSources = excludeSources,
+    )
+
+    internal fun parseDiscoverAudioOutcome(json: JSONObject, fallbackVideoId: String = ""): AudioStreamResolveOutcome {
+        val streamUrl = json.optString("streamUrl").trim()
+        val networkBlocked = json.optBoolean("networkBlocked", false)
+        val errMsg = json.optString("error").trim().takeIf { it.isNotEmpty() }
+        if (networkBlocked) {
+            AudioStreamBalancer.recordBotBlocked(AudioStreamSource.YOUTUBE, reason = errMsg)
+        }
+        if (streamUrl.startsWith("http://", ignoreCase = true) ||
+            streamUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            val sourceId = json.optString("source").trim().ifEmpty { AudioStreamSource.YOUTUBE.id }
+            AudioStreamSource.fromId(sourceId)?.let { AudioStreamBalancer.recordSuccess(it) }
+            val resolvedVid = json.optString("videoId").trim().ifEmpty { fallbackVideoId }
+            val isHls = json.optBoolean("isHls", false)
+            val resolvedWatchUrl = json.optString("watchUrl").trim().ifEmpty {
+                if (resolvedVid.isNotEmpty()) {
+                    "https://www.youtube.com/watch?v=$resolvedVid"
+                } else if (!isHls) {
+                    streamUrl
+                } else {
+                    ""
+                }
+            }
+            val explicitContentType = json.optString("contentType").trim()
+            val resolved = ResolvedAudioStream(
+                videoId = resolvedVid,
+                streamUrl = streamUrl,
+                durationMs = json.optLong("durationMs", 0L).coerceAtLeast(0L),
+                userAgent = json.optString("userAgent").trim(),
+                watchUrl = resolvedWatchUrl,
+                source = sourceId,
+                isHls = isHls,
+                contentType = explicitContentType.ifEmpty { "audio/mp4" },
+                contentLength = if (explicitContentType.isNotEmpty()) {
+                    json.optLong("contentLength", -1L).takeIf { it > 0L } ?: -1L
+                } else {
+                    -1L
+                },
+            )
+            return AudioStreamResolveOutcome(stream = resolved)
+        }
+        return AudioStreamResolveOutcome(
+            stream = null,
+            errorMessage = errMsg,
+            networkBlocked = networkBlocked,
+        )
+    }
+
+    internal suspend fun raceFirstAudioStream(
+        tasks: List<suspend () -> ResolvedAudioStream?>,
+    ): ResolvedAudioStream? {
+        if (tasks.isEmpty()) return null
+        if (tasks.size == 1) return runCatching { tasks[0]() }.getOrNull()
+        return coroutineScope {
+            val channel = Channel<ResolvedAudioStream?>(tasks.size)
+            val jobs = tasks.map { task ->
+                launch(Dispatchers.IO) {
+                    val result = try {
+                        task()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    channel.trySend(result)
+                }
+            }
+            var winner: ResolvedAudioStream? = null
+            try {
+                for (i in 0 until tasks.size) {
+                    val item = channel.receive()
+                    if (item != null) {
+                        winner = item
+                        break
+                    }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                channel.close()
+            }
+            winner
+        }
+    }
+
+    /**
+     * Audio resolver with automatic bot-check circuit breaking. It plays only authentic YouTube audio:
+     * 1. Primary path: Rust `peartube-native` + `ubit` (`discover.audio` HRPC).
+     * 2. Fallback path (when the engine has no `discover.audio`): direct YouTube, then the configured
+     *    Home Relay. A metadata-only track first resolves to a strongly matching YouTube video.
+     * It never falls back to a Bandcamp, SoundCloud, Audius, or Odysee text search: those matches
+     * played live recordings, covers, and remixes under the original song's title and artwork.
+     */
+    suspend fun resolveBestAudioStreamOutcome(
+        videoId: String = "",
+        artist: String = "",
+        title: String = "",
+        expectedDurationSec: Int = 0,
+        excludeSources: Set<AudioStreamSource> = emptySet(),
+    ): AudioStreamResolveOutcome = withContext(Dispatchers.IO) {
+        if (failClosedMeta) return@withContext AudioStreamResolveOutcome()
+        val cleanVid = videoId.trim()
         val cleanArtist = artist.trim()
         val cleanTitle = title.trim()
-        if (cleanArtist.isEmpty() && cleanTitle.isEmpty()) return@withContext null
-        val cacheKey = "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}"
+        if (cleanVid.isEmpty() && cleanArtist.isEmpty() && cleanTitle.isEmpty()) {
+            return@withContext AudioStreamResolveOutcome()
+        }
+
+        val cacheKey = if (cleanVid.isNotEmpty()) {
+            cleanVid
+        } else {
+            "${cleanArtist.lowercase(Locale.ROOT)}|${cleanTitle.lowercase(Locale.ROOT)}"
+        }
         val now = System.currentTimeMillis()
         resolvedAudioCache[cacheKey]?.let { (ts, cached) ->
-            if (now - ts < RESOLVED_AUDIO_TTL_MS) return@withContext cached
+            val src = AudioStreamSource.fromId(cached.source)
+            if (now - ts < RESOLVED_AUDIO_TTL_MS && (src == null || src !in excludeSources)) {
+                return@withContext AudioStreamResolveOutcome(stream = cached)
+            }
         }
-        val baseQuery = listOf(cleanArtist, cleanTitle).filter { it.isNotEmpty() }.joinToString(" ")
-        // Prefer YouTube Music's JSON InnerTube search for official album audio tracks;
-        // fall back to YouTube web video search only if YTM returns no song matches.
-        val ytmSongs = searchYouTubeMusic(baseQuery).songs
-        val targetTitle = fold(cleanTitle)
-        val targetArtist = fold(cleanArtist)
+
+        // Primary unified path: delegate to `peartube-native` (`discover.audio` over HRPC, powered
+        // by in-process `ubit` extractors + parallel source racing).
+        if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
+            val engineJson = localMetaClient.discoverAudio(
+                videoId = cleanVid,
+                artist = cleanArtist,
+                title = cleanTitle,
+                durationSec = expectedDurationSec,
+                // Engines older than peartube-native #114 still race these text searches unless excluded.
+                excludeSources = (excludeSources + TEXT_SEARCH_AUDIO_SOURCES).mapTo(HashSet()) { it.id },
+                preferWebm = true,
+            ).getOrNull()
+            if (engineJson != null) {
+                val engineOutcome = parseDiscoverAudioOutcome(engineJson, fallbackVideoId = cleanVid)
+                val engineStream = engineOutcome.stream
+                if (engineStream != null) {
+                    resolvedAudioCache[cacheKey] = System.currentTimeMillis() to engineStream
+                    return@withContext engineOutcome
+                }
+                if (!engineOutcome.errorMessage.isNullOrBlank()) {
+                    return@withContext engineOutcome
+                }
+            }
+        }
+
+        var lastOutcome = AudioStreamResolveOutcome()
+        var winner: ResolvedAudioStream? = null
+        val ytOrRelayEligible = (AudioStreamSource.YOUTUBE !in excludeSources &&
+            AudioStreamBalancer.isAvailable(AudioStreamSource.YOUTUBE)) ||
+            (AudioStreamSource.HOME_RELAY !in excludeSources &&
+                AudioStreamBalancer.isAvailable(AudioStreamSource.HOME_RELAY))
+        if (ytOrRelayEligible) {
+            val resolvedVid = cleanVid.ifEmpty {
+                findMatchingYouTubeVideoId(cleanArtist, cleanTitle, expectedDurationSec)
+            }
+            if (resolvedVid.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val ytOutcome = resolveYouTubeAudioStreamOutcome(
+                    videoId = resolvedVid,
+                    excludeSources = excludeSources,
+                )
+                if (ytOutcome.stream != null) {
+                    winner = ytOutcome.stream
+                } else {
+                    lastOutcome = ytOutcome
+                }
+            }
+        } else if (AudioStreamBalancer.isYouTubeBotBlocked()) {
+            lastOutcome = AudioStreamResolveOutcome(
+                stream = null,
+                errorMessage = "YouTube is blocking streaming from this network (bot check).",
+                networkBlocked = true,
+            )
+        }
+
+        if (winner != null) {
+            AudioStreamSource.fromId(winner.source)?.let { AudioStreamBalancer.recordSuccess(it) }
+            resolvedAudioCache[cacheKey] = System.currentTimeMillis() to winner
+            return@withContext AudioStreamResolveOutcome(stream = winner)
+        }
+
+        val finalMessage = when {
+            lastOutcome.networkBlocked || AudioStreamBalancer.isYouTubeBotBlocked() ->
+                "YouTube is bot-checking this network and no Home Relay stream is available — try Find Lossless on Soulseek."
+            cleanVid.isEmpty() ->
+                "Not available to stream right now — try Find Lossless on Soulseek."
+            !lastOutcome.errorMessage.isNullOrBlank() ->
+                lastOutcome.errorMessage
+            else ->
+                "Track stream is not available right now — try Find Lossless on Soulseek."
+        }
+        AudioStreamResolveOutcome(
+            stream = null,
+            errorMessage = finalMessage,
+            networkBlocked = lastOutcome.networkBlocked,
+        )
+    }
+
+    private suspend fun findMatchingYouTubeVideoId(
+        cleanArtist: String,
+        cleanTitle: String,
+        expectedDurationSec: Int,
+    ): String {
+        val cleanedTitle = TrackMatchVerifier.cleanTitleForQuery(cleanTitle).ifBlank { cleanTitle }
+        val baseQuery = listOf(cleanArtist, cleanedTitle).filter { it.isNotEmpty() }.joinToString(" ")
+        if (baseQuery.length < 2) return ""
+        val ytmSongs = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
+        currentCoroutineContext().ensureActive()
         val ytmPick = ytmSongs.firstOrNull { song ->
             song.videoId.isNotBlank() &&
-                (targetTitle.isEmpty() || fold(song.title).contains(targetTitle) || targetTitle.contains(fold(song.title))) &&
-                (targetArtist.isEmpty() || fold(song.artist).contains(targetArtist) || targetArtist.contains(fold(song.artist)))
-        } ?: ytmSongs.firstOrNull { it.videoId.isNotBlank() }
-
-        val videoId = ytmPick?.videoId?.takeIf { it.isNotBlank() } ?: run {
-            val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
-                discoverYouTubeVideos(baseQuery)
-            }
-            val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) >= 60 }
-                ?: candidates.firstOrNull()
-                ?: return@withContext null
-            pick.videoId
+                TrackMatchVerifier.isStrongMatch(
+                    targetArtist = cleanArtist,
+                    targetTitle = cleanTitle,
+                    candArtist = song.artist,
+                    candTitle = song.title,
+                    candDurationSec = song.durationSecs,
+                    expectedDurationSec = expectedDurationSec,
+                )
         }
-        val resolved = resolveYouTubeAudioStream(videoId) ?: return@withContext null
-        resolvedAudioCache[cacheKey] = System.currentTimeMillis() to resolved
-        resolved
+        if (ytmPick != null) return ytmPick.videoId
+
+        val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+            currentCoroutineContext().ensureActive()
+            discoverYouTubeVideos(baseQuery)
+        }
+        val ytPick = candidates.firstOrNull { cand ->
+            cand.videoId.isNotBlank() &&
+                TrackMatchVerifier.isStrongMatch(
+                    targetArtist = cleanArtist,
+                    targetTitle = cleanTitle,
+                    candArtist = cand.channelName,
+                    candTitle = cand.title,
+                    candDurationSec = parseDurationTextSeconds(cand.durationText) ?: 0,
+                    expectedDurationSec = expectedDurationSec,
+                )
+        }
+        return ytPick?.videoId.orEmpty()
+    }
+
+    private val BANDCAMP_TRALBUM_RE = Regex("""data-tralbum="([^"]+)"""")
+
+    internal fun parseBandcampTralbumStream(
+        pageHtml: String,
+        targetArtist: String,
+        targetTitle: String,
+        expectedDurationSec: Int = 0,
+        pageUrl: String = "",
+        fallbackVideoId: String = "",
+    ): ResolvedAudioStream? {
+        val encodedJson = BANDCAMP_TRALBUM_RE.find(pageHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (encodedJson.isEmpty()) return null
+        val jsonText = unescapeHtmlEntities(encodedJson)
+        val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+        // optString turns a JSON null into "null"; read the artist names as strings only.
+        val artistName = (root.opt("artist") as? String).orEmpty().trim()
+        val trackInfo = root.optJSONArray("trackinfo") ?: return null
+        val remixerNamedTokens = TrackMatchVerifier.meaningfulTokens(targetTitle).toSet()
+
+        for (i in 0 until trackInfo.length()) {
+            val item = trackInfo.optJSONObject(i) ?: continue
+            val candTitle = item.optString("title").trim()
+            // Split releases and compilations name each track's own artist; it wins over the album's.
+            val ownArtist = (item.opt("artist") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            val durSec = item.optDouble("duration", 0.0).toInt().coerceAtLeast(0)
+            val fileObj = item.optJSONObject("file") ?: continue
+            val rawUrl = ((fileObj.opt("mp3-128") as? String)
+                ?: fileObj.keys().asSequence().firstNotNullOfOrNull { fileObj.opt(it) as? String })
+                .orEmpty()
+                .trim()
+            if (rawUrl.isEmpty()) continue
+            fun matches(candArtist: String) = TrackMatchVerifier.isStrongMatch(
+                targetArtist = targetArtist,
+                targetTitle = targetTitle,
+                candArtist = candArtist,
+                candTitle = candTitle,
+                candDurationSec = durSec,
+                expectedDurationSec = expectedDurationSec,
+                strictArtistField = true,
+            )
+            // Remix releases name the remixer as the track artist. When the target title names that
+            // remixer, the album artist must match instead.
+            val remixerNamed = ownArtist != null && TrackMatchVerifier.meaningfulTokens(ownArtist).let { toks ->
+                toks.isNotEmpty() && toks.all { it in remixerNamedTokens }
+            }
+            if (!(matches(ownArtist ?: artistName) || (remixerNamed && matches(artistName)))) continue
+            val streamUrl = when {
+                rawUrl.startsWith("//") -> "https:$rawUrl"
+                rawUrl.startsWith("https://") -> rawUrl
+                else -> continue
+            }
+            return resolvedBandcampStream(item, streamUrl, pageUrl, fallbackVideoId)
+        }
+        return null
+    }
+
+    private fun resolvedBandcampStream(
+        picked: JSONObject,
+        streamUrl: String,
+        pageUrl: String,
+        fallbackVideoId: String,
+    ): ResolvedAudioStream {
+        val durMs = (picked.optDouble("duration", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        return ResolvedAudioStream(
+            videoId = fallbackVideoId,
+            streamUrl = streamUrl,
+            durationMs = durMs,
+            userAgent = USER_AGENT,
+            watchUrl = pageUrl.ifBlank {
+                if (fallbackVideoId.isNotBlank()) "https://www.youtube.com/watch?v=$fallbackVideoId" else ""
+            },
+            source = AudioStreamSource.BANDCAMP.id,
+            isHls = false,
+            contentType = "audio/mpeg",
+        )
+    }
+
+    private fun unescapeHtmlEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        return raw
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
     }
 
     /**
@@ -1598,9 +3389,13 @@ object ExternalDiscoveryApi {
         val seedId = seedVideoId?.trim()?.takeIf { it.length == 11 } ?: run {
             val baseQuery = listOf(artist.trim(), title.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (baseQuery.length < 2) return@withContext emptyList()
-            val ytmSeed = searchYouTubeMusic(baseQuery).songs.firstOrNull { it.videoId.length == 11 }?.videoId
+            val ytmSeed = searchYouTubeMusic(baseQuery, skipLocalMeta = true).songs
+                .firstOrNull { it.videoId.length == 11 }
+                ?.videoId
             ytmSeed ?: run {
+                currentCoroutineContext().ensureActive()
                 val candidates = discoverYouTubeVideos("$baseQuery official audio").ifEmpty {
+                    currentCoroutineContext().ensureActive()
                     discoverYouTubeVideos(baseQuery)
                 }
                 val pick = candidates.firstOrNull { (parseDurationTextSeconds(it.durationText) ?: 0) in 60..900 }
@@ -1609,6 +3404,7 @@ object ExternalDiscoveryApi {
             }
         }
         if (seedId.length != 11) return@withContext emptyList()
+        currentCoroutineContext().ensureActive()
 
         val now = System.currentTimeMillis()
         val rawList = radioNextCache[seedId]?.takeIf { now - it.first < RADIO_NEXT_TTL_MS }?.second ?: run {
@@ -1763,7 +3559,12 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private fun ytmPost(endpoint: String, payload: JSONObject): String? {
+    private suspend fun ytmPost(
+        endpoint: String,
+        payload: JSONObject,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
         val clientVersion = "1.20261101.01.00"
         payload.put(
             "context",
@@ -1789,6 +3590,8 @@ object ExternalDiscoveryApi {
                 "X-YouTube-Client-Version" to clientVersion,
                 "Cookie" to YT_CONSENT_COOKIE,
             ),
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
         )
     }
 
@@ -1928,7 +3731,7 @@ object ExternalDiscoveryApi {
                         url = "https://musicbrainz.org/ws/2/recording?query=$mbQ&fmt=json&limit=8",
                         headers = mapOf(
                             "Accept" to "application/json",
-                            "User-Agent" to "PearTube/0.5.0 (https://github.com/ayooooo123/peartube)",
+                            "User-Agent" to USER_AGENT,
                         ),
                     )
                     fromMb = mbBody?.let { parseMusicBrainzTrackAlbumMeta(it, cleanArtist, cleanTitle) }
@@ -2314,17 +4117,22 @@ object ExternalDiscoveryApi {
         }
     }
 
-    suspend fun searchYouTubeMusic(query: String): YtmSearchResult = withContext(Dispatchers.IO) {
+    suspend fun searchYouTubeMusic(
+        query: String,
+        skipLocalMeta: Boolean = false,
+    ): YtmSearchResult = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.length < 2) return@withContext YtmSearchResult(query = clean)
-        val cacheKey = clean.lowercase(Locale.ROOT)
+        val baseKey = clean.lowercase(Locale.ROOT)
+        val cacheKey = if (skipLocalMeta) "ytm:$baseKey" else baseKey
         val now = System.currentTimeMillis()
         ytmSearchCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
         // Step 1: Query local P2P metadata first whenever loopback API is configured
-        if (localApiBaseUrl != null) {
-            val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
+        // (skipped by callers that strictly require YouTube videoId / YTM browseId).
+        if (!skipLocalMeta && localApiBaseUrl != null) {
+            val metaTimeoutMs = if (failClosedMeta) 8_000 else 800
             val (albumHits, artistHits) = coroutineScope {
                 val a = async { localMetaClient.searchMeta(kind = "album", query = clean, limit = 12, readTimeoutMs = metaTimeoutMs) }
                 val ar = async { localMetaClient.searchMeta(kind = "artist", query = clean, limit = 8, readTimeoutMs = metaTimeoutMs) }
@@ -2366,12 +4174,13 @@ object ExternalDiscoveryApi {
             }
             val res = YtmSearchResult(query = clean, artists = artists, songs = emptyList(), albums = albums)
             if (!res.isEmpty) {
-                ytmSearchCache[cacheKey] = System.currentTimeMillis() to res
+                ytmSearchCache[baseKey] = System.currentTimeMillis() to res
                 return@withContext res
             }
         }
         // Step 2: Fail closed with zero clearnet calls
         if (failClosedMeta) return@withContext YtmSearchResult(query = clean)
+        currentCoroutineContext().ensureActive()
         val (topBody, songsBody, artistsBody) = coroutineScope {
             val top = async { ytmPost("search", JSONObject().put("query", clean)) }
             val songs = async {
@@ -2389,9 +4198,18 @@ object ExternalDiscoveryApi {
             Triple(top.await(), songs.await(), artists.await())
         }
         val parsed = mergeYtmSearchResponses(clean, topBody, songsBody, artistsBody)
-        val finalResult = if (!parsed.isEmpty) parsed else searchItunesMusicCatalog(clean)
+        val finalResult = if (!parsed.isEmpty) {
+            parsed
+        } else {
+            currentCoroutineContext().ensureActive()
+            searchItunesMusicCatalog(clean)
+        }
         if (!finalResult.isEmpty) {
-            ytmSearchCache[cacheKey] = System.currentTimeMillis() to finalResult
+            val cachedAt = System.currentTimeMillis()
+            ytmSearchCache["ytm:$baseKey"] = cachedAt to finalResult
+            if (!skipLocalMeta) {
+                ytmSearchCache[baseKey] = cachedAt to finalResult
+            }
         }
         finalResult
     }
@@ -2440,7 +4258,7 @@ object ExternalDiscoveryApi {
         return "$mins:${rem.toString().padStart(2, '0')}"
     }
 
-    internal fun searchItunesMusicCatalog(query: String): YtmSearchResult {
+    internal suspend fun searchItunesMusicCatalog(query: String): YtmSearchResult {
         val rows = fetchItunesSongs(query, 28)
         if (rows.isEmpty()) return YtmSearchResult(query = query)
         val disc = parseItunesDiscovery("featured", query, rows)
@@ -2478,7 +4296,7 @@ object ExternalDiscoveryApi {
         return YtmSearchResult(query = query, artists = artists, songs = songs, albums = albums)
     }
 
-    private fun loadItunesArtistPage(artistName: String, browseId: String): YtmArtistPage? {
+    private suspend fun loadItunesArtistPage(artistName: String, browseId: String): YtmArtistPage? {
         val clean = artistName.trim().ifBlank { browseId.removePrefix("itunes:artist:").trim() }
         if (clean.length < 2) return null
         val rows = fetchItunesSongs(clean, 36)
@@ -2516,7 +4334,7 @@ object ExternalDiscoveryApi {
         )
     }
 
-    private fun loadItunesAlbumPage(artist: String, albumTitle: String, browseId: String): YtmAlbumPage? {
+    private suspend fun loadItunesAlbumPage(artist: String, albumTitle: String, browseId: String): YtmAlbumPage? {
         val rawSpec = browseId.removePrefix("itunes:album:")
         val cleanArtist = artist.trim().ifBlank { rawSpec.substringBefore('|', "").trim() }
         val cleanAlbum = albumTitle.trim().ifBlank { rawSpec.substringAfter('|', "").trim() }
@@ -2547,18 +4365,29 @@ object ExternalDiscoveryApi {
         )
     }
 
+    internal fun isYtmArtistBrowseId(rawId: String): Boolean {
+        val clean = rawId.trim()
+        if (clean.isEmpty() || clean.contains(':')) return false
+        return clean.startsWith("UC") || clean.startsWith("MPAD") || clean.startsWith("FE")
+    }
+
+    internal fun isYtmAlbumBrowseId(rawId: String): Boolean {
+        val clean = rawId.trim()
+        if (clean.isEmpty() || clean.contains(':')) return false
+        return clean.startsWith("MPREb_") || clean.startsWith("OLAK5uy_") || clean.startsWith("FE")
+    }
+
     suspend fun loadYtmArtist(browseId: String?, artistName: String = ""): YtmArtistPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
         val rawId = browseId?.trim().orEmpty()
-        val isItunesId = rawId.startsWith("itunes:")
         val resolvedName = artistName.trim().ifBlank { rawId.removePrefix("itunes:artist:").trim() }
-        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
+        val resolvedId = rawId.takeIf { isYtmArtistBrowseId(it) } ?: run {
             if (resolvedName.length < 2) return@withContext null
-            val res = searchYouTubeMusic(resolvedName)
+            val res = searchYouTubeMusic(resolvedName, skipLocalMeta = true)
             val targetFold = fold(resolvedName)
-            res.artists.firstOrNull { !it.browseId.startsWith("itunes:") && fold(it.name) == targetFold }?.browseId
-                ?: res.artists.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
-                ?: res.songs.firstOrNull { it.artistBrowseId.isNotBlank() && !it.artistBrowseId.startsWith("itunes:") }?.artistBrowseId
+            res.artists.firstOrNull { isYtmArtistBrowseId(it.browseId) && fold(it.name) == targetFold }?.browseId
+                ?: res.artists.firstOrNull { isYtmArtistBrowseId(it.browseId) }?.browseId
+                ?: res.songs.firstOrNull { isYtmArtistBrowseId(it.artistBrowseId) }?.artistBrowseId
                 .orEmpty()
         }
         val cacheKey = resolvedId.ifEmpty { "itunes:artist:$resolvedName" }
@@ -2566,13 +4395,17 @@ object ExternalDiscoveryApi {
         ytmArtistCache[cacheKey]?.let { (ts, cached) ->
             if (now - ts < YTM_CACHE_TTL_MS) return@withContext cached
         }
+        currentCoroutineContext().ensureActive()
         val ytmParsed = if (resolvedId.isNotEmpty()) {
             ytmPost("browse", JSONObject().put("browseId", resolvedId))
                 ?.let { parseYtmArtistPage(it, resolvedId, fallbackName = resolvedName) }
         } else {
             null
         }
-        val parsed = ytmParsed ?: loadItunesArtistPage(resolvedName, cacheKey) ?: return@withContext null
+        val parsed = ytmParsed ?: run {
+            currentCoroutineContext().ensureActive()
+            loadItunesArtistPage(resolvedName, cacheKey)
+        } ?: return@withContext null
         ytmArtistCache[cacheKey] = System.currentTimeMillis() to parsed
         parsed
     }
@@ -2584,15 +4417,14 @@ object ExternalDiscoveryApi {
     ): YtmAlbumPage? = withContext(Dispatchers.IO) {
         if (failClosedMeta) return@withContext null
         val rawId = browseId?.trim().orEmpty()
-        val isItunesId = rawId.startsWith("itunes:")
-        val resolvedId = rawId.takeIf { it.isNotEmpty() && !isItunesId } ?: run {
+        val resolvedId = rawId.takeIf { isYtmAlbumBrowseId(it) } ?: run {
             val query = listOf(artist.trim(), albumTitle.trim()).filter { it.isNotEmpty() }.joinToString(" ")
             if (query.length < 2) return@withContext null
-            val res = searchYouTubeMusic(query)
+            val res = searchYouTubeMusic(query, skipLocalMeta = true)
             val targetAlbum = fold(albumTitle)
-            res.albums.firstOrNull { !it.browseId.startsWith("itunes:") && targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
-                ?: res.albums.firstOrNull { !it.browseId.startsWith("itunes:") }?.browseId
-                ?: res.songs.firstOrNull { it.albumBrowseId.isNotBlank() && !it.albumBrowseId.startsWith("itunes:") }?.albumBrowseId
+            res.albums.firstOrNull { isYtmAlbumBrowseId(it.browseId) && targetAlbum.isNotEmpty() && fold(it.title).contains(targetAlbum) }?.browseId
+                ?: res.albums.firstOrNull { isYtmAlbumBrowseId(it.browseId) }?.browseId
+                ?: res.songs.firstOrNull { isYtmAlbumBrowseId(it.albumBrowseId) }?.albumBrowseId
                 .orEmpty()
         }
         val cacheKey = resolvedId.ifEmpty { rawId.ifBlank { "itunes:album:${artist.trim()}|${albumTitle.trim()}" } }
@@ -3146,6 +4978,9 @@ object ExternalDiscoveryApi {
                 }
             }
             walk(root)
+            if (hdr == null && topSongs.isEmpty() && albums.isEmpty() && singles.isEmpty() && related.isEmpty()) {
+                return null
+            }
             YtmArtistPage(
                 browseId = browseId,
                 name = name,
@@ -3494,34 +5329,40 @@ object ExternalDiscoveryApi {
         body: String,
         videoId: String,
         userAgent: String = YT_VISIONOS_USER_AGENT,
-    ): ResolvedAudioStream? {
+    ): ResolvedAudioStream? = parseYouTubeAudioStreamOutcome(body, videoId, userAgent).stream
+
+    internal fun parseYouTubeAudioStreamOutcome(
+        body: String,
+        videoId: String,
+        userAgent: String = YT_VISIONOS_USER_AGENT,
+    ): AudioStreamResolveOutcome {
         return try {
             val root = JSONObject(body)
-            val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
-            if (status != "OK") return null
-            val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats") ?: return null
-            data class AudioCand(val url: String, val isMp4: Boolean, val bitrate: Long, val durationMs: Long)
-            val allAudio = ArrayList<AudioCand>()
-            for (i in 0 until formats.length()) {
-                val f = formats.optJSONObject(i) ?: continue
-                val mime = f.optString("mimeType").trim()
-                val url = f.optString("url").trim()
-                if (url.isEmpty() || !mime.startsWith("audio/", ignoreCase = true)) continue
-                val bitrate = f.optLong("bitrate", 0L).coerceAtLeast(0L)
-                val approxDur = f.optString("approxDurationMs").toLongOrNull()
-                    ?: f.optLong("approxDurationMs", 0L)
-                allAudio.add(
-                    AudioCand(
-                        url = url,
-                        isMp4 = mime.startsWith("audio/mp4", ignoreCase = true),
-                        bitrate = bitrate,
-                        durationMs = approxDur.coerceAtLeast(0L),
-                    ),
+            val playability = root.optJSONObject("playabilityStatus")
+            val status = playability?.optString("status").orEmpty().trim()
+            if (status != "OK") {
+                val reason = playability?.optString("reason").orEmpty().trim()
+                val isBotCheck = reason.contains("not a bot", ignoreCase = true)
+                val message = when {
+                    isBotCheck ->
+                        "YouTube is blocking streaming from this network (bot check). Switch VPN or network, or play from your library."
+                    status == "LOGIN_REQUIRED" && reason.isNotBlank() ->
+                        "YouTube refused this track ($reason)."
+                    status == "LOGIN_REQUIRED" ->
+                        "YouTube requires sign-in for this track."
+                    reason.isNotBlank() ->
+                        "YouTube could not play this track: $reason"
+                    else -> null
+                }
+                return AudioStreamResolveOutcome(
+                    stream = null,
+                    errorMessage = message,
+                    networkBlocked = isBotCheck,
                 )
             }
-            if (allAudio.isEmpty()) return null
-            val mp4Pool = allAudio.filter { it.isMp4 }
-            val best = (if (mp4Pool.isNotEmpty()) mp4Pool else allAudio).maxByOrNull { it.bitrate } ?: return null
+            val streamingData = root.optJSONObject("streamingData")
+                ?: return AudioStreamResolveOutcome()
+            val best = pickYouTubeAudio(youTubeAudioCandidates(streamingData)) ?: return AudioStreamResolveOutcome()
             val fallbackDurMs = root.optJSONObject("videoDetails")
                 ?.optString("lengthSeconds")
                 ?.toLongOrNull()
@@ -3529,16 +5370,21 @@ object ExternalDiscoveryApi {
                 ?.times(1000L)
                 ?: 0L
             val durMs = if (best.durationMs > 0L) best.durationMs else fallbackDurMs
-            ResolvedAudioStream(
-                videoId = videoId,
-                streamUrl = best.url,
-                durationMs = durMs,
-                userAgent = userAgent,
-                watchUrl = "https://www.youtube.com/watch?v=$videoId",
+            AudioStreamResolveOutcome(
+                stream = ResolvedAudioStream(
+                    videoId = videoId,
+                    streamUrl = best.url,
+                    durationMs = durMs,
+                    userAgent = userAgent,
+                    watchUrl = "https://www.youtube.com/watch?v=$videoId",
+                    contentType = best.contentType,
+                    contentLength = best.contentLength,
+                    youTubeFormat = best.formatId,
+                ),
             )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            null
+            AudioStreamResolveOutcome()
         }
     }
 
@@ -3747,9 +5593,13 @@ object ExternalDiscoveryApi {
         return "art:$a::$b"
     }
 
-    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true) {
+    /**
+     * Remembers [artUrl] as the art of [album]. Returns false when the URL is empty or not allowed, when there is no
+     * art cache folder, or when a write to that folder fails.
+     */
+    fun rememberAlbumArtUrl(artist: String, album: String, artUrl: String, notifySync: Boolean = true): Boolean {
         val cleanUrl = artUrl.trim()
-        if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return
+        if (cleanUrl.isEmpty() || !ExternalImageCache.isAllowedUrl(cleanUrl)) return false
         val keys = LinkedHashSet<String>(2)
         albumArtCacheKey(artist, album)?.let { keys.add(it) }
         val primary = extractPrimaryArtist(artist)
@@ -3757,22 +5607,33 @@ object ExternalDiscoveryApi {
             albumArtCacheKey(primary, album)?.let { keys.add(it) }
         }
         val diskDir = ExternalImageCache.diskDirectory()
+        var onDisk = diskDir != null
         for (key in keys) {
             albumArtUrlCache[key] = cleanUrl
             albumArtNegativeCache.remove(key)
             if (diskDir != null) {
-                runCatching {
+                val written = runCatching {
                     diskDir.mkdirs()
-                    val metaFile = File(diskDir, "alb_${ExternalImageCache.sha256Hex(key)}.url")
-                    val tmp = File(diskDir, "${metaFile.name}.tmp")
-                    tmp.writeText(cleanUrl, Charsets.UTF_8)
-                    if (!tmp.renameTo(metaFile)) tmp.delete()
-                }
+                    // Each write gets its own temp file: the account merge writes here from an IO thread
+                    // while players write from the main thread.
+                    ExternalImageCache.writeDiskAtomic(
+                        File(diskDir, "alb_${ExternalImageCache.sha256Hex(key)}.url"),
+                        cleanUrl.toByteArray(Charsets.UTF_8),
+                    )
+                }.getOrDefault(false)
+                if (!written) onDisk = false
             }
         }
         if (notifySync && cleanUrl.startsWith("https://", ignoreCase = true)) {
             onAlbumArtRemembered?.invoke(artist, album, cleanUrl)
         }
+        return onDisk
+    }
+
+    internal fun clearAlbumArtMemoryCacheForTesting() {
+        albumArtUrlCache.clear()
+        albumArtNegativeCache.clear()
+        albumArtInFlight.clear()
     }
 
     fun cachedAlbumArtUrl(artist: String, album: String): String? {
@@ -3787,53 +5648,8 @@ object ExternalDiscoveryApi {
         return null
     }
 
-    suspend fun resolveAlbumArtUrl(artist: String, album: String): String? = withContext(Dispatchers.IO) {
-        val key = albumArtCacheKey(artist, album) ?: return@withContext null
-        cachedAlbumArtUrl(artist, album)?.let { cached ->
-            if (!failClosedMeta || ExternalImageCache.isLoopbackUrl(cached)) {
-                return@withContext cached
-            }
-        }
-
-        val failedAt = albumArtNegativeCache[key]
-        if (failedAt != null && System.currentTimeMillis() - failedAt < 10 * 60_000L) {
-            return@withContext null
-        }
-
-        val cleanArtist = extractPrimaryArtist(artist)
-        val cleanAlbum = stripAlbumEditionTags(album).ifBlank { album.trim() }
-        val term = listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
-        if (term.length < 2) return@withContext null
-
-        // Step 1: Check local P2P metadata search for album artwork first
-        if (localApiBaseUrl != null) {
-            val hits = localMetaClient.searchMeta(kind = "album", query = term, limit = 6)
-            val targetAlbum = fold(cleanAlbum)
-            val targetArtist = fold(cleanArtist)
-            val matched = hits.firstOrNull { hit ->
-                val fTitle = fold(hit.title)
-                val fSub = fold(hit.subtitle)
-                (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
-                    (targetArtist.isEmpty() || fSub.isEmpty() || fSub.contains(targetArtist) || targetArtist.contains(fSub)) &&
-                    (!hit.posterUrl.isNullOrBlank() || hit.posterHash.length == 64 || hit.thumbHash.isNotBlank())
-            }
-            if (matched != null) {
-                val p2pUrl = resolveLocalArtUrl(matched.posterUrl, matched.posterHash)
-                if (matched.thumbHash.isNotBlank()) {
-                    ThumbHash.rememberThumbHash("alb:$key", matched.thumbHash)
-                    if (p2pUrl.isNotBlank()) ThumbHash.rememberThumbHash(p2pUrl, matched.thumbHash)
-                }
-                if (p2pUrl.isNotBlank()) {
-                    rememberAlbumArtUrl(artist, album, p2pUrl)
-                    return@withContext p2pUrl
-                }
-            }
-        }
-
-        // Step 2: Fail closed when Private Routing or P2P-only metadata is active
-        if (failClosedMeta) return@withContext null
-
-        val diskDir = ExternalImageCache.diskDirectory()
+    private fun readDiskCachedAlbumArtUrl(artist: String, album: String, key: String): String? {
+        val diskDir = ExternalImageCache.diskDirectory() ?: return null
         val candidateKeys = buildList {
             add(key)
             val primary = extractPrimaryArtist(artist)
@@ -3842,95 +5658,183 @@ object ExternalDiscoveryApi {
             }
         }
         for (ck in candidateKeys) {
-            val metaFile = diskDir?.let { File(it, "alb_${ExternalImageCache.sha256Hex(ck)}.url") }
-            if (metaFile != null && metaFile.isFile) {
+            val metaFile = File(diskDir, "alb_${ExternalImageCache.sha256Hex(ck)}.url")
+            if (metaFile.isFile) {
                 val saved = runCatching { metaFile.readText(Charsets.UTF_8).trim() }.getOrNull().orEmpty()
                 if (saved.isNotEmpty() && ExternalImageCache.isAllowedUrl(saved)) {
-                    albumArtUrlCache[key] = saved
-                    return@withContext saved
+                    if (!failClosedMeta || ExternalImageCache.isLoopbackUrl(saved)) {
+                        return saved
+                    }
                 }
             }
         }
+        return null
+    }
 
-        val encoded = URLEncoder.encode(term, "UTF-8")
-        val body = httpGetText(
-            url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=album&limit=8",
-            headers = mapOf("Accept" to "application/json"),
-        )
-        var resolved = body?.let { pickBestItunesAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
-
-        // Fall back to Deezer public catalog when iTunes misses studio albums (e.g. Mezmerize, Toxicity).
-        if (resolved.isEmpty()) {
-            val dzBody = httpGetText(
-                url = "https://api.deezer.com/search/album?q=$encoded&limit=6",
-                headers = mapOf("Accept" to "application/json"),
-            )
-            resolved = dzBody?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+    suspend fun resolveAlbumArtUrl(artist: String, album: String): String? = withContext(Dispatchers.IO) {
+        val key = albumArtCacheKey(artist, album) ?: return@withContext null
+        cachedAlbumArtUrl(artist, album)?.let { cached ->
+            if (!failClosedMeta || ExternalImageCache.isLoopbackUrl(cached)) {
+                return@withContext cached
+            }
         }
 
-        // Fall back to Deezer track search for singles / EPs / SoundCloud-sourced tracks.
-        if (resolved.isEmpty()) {
-            val dzTrackBody = httpGetText(
-                url = "https://api.deezer.com/search/track?q=$encoded&limit=6",
-                headers = mapOf("Accept" to "application/json"),
-            )
-            resolved = dzTrackBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanAlbum)?.artUrl }.orEmpty()
+        // Step 0: Instant disk URL cache hit BEFORE any P2P meta.search IPC or network call.
+        readDiskCachedAlbumArtUrl(artist, album, key)?.let { saved ->
+            albumArtUrlCache[key] = saved
+            val primary = extractPrimaryArtist(artist)
+            if (primary.isNotBlank() && !primary.equals(artist.trim(), ignoreCase = true)) {
+                albumArtCacheKey(primary, album)?.let { pk -> albumArtUrlCache[pk] = saved }
+            }
+            return@withContext saved
         }
 
-        // Fall back to MusicBrainz release-group -> Cover Art Archive for indie/archive releases.
-        if (resolved.isEmpty() && cleanAlbum.isNotEmpty()) {
-            val mbQ = if (cleanArtist.isEmpty()) {
-                "releasegroup:\"$cleanAlbum\""
+        val failedAt = albumArtNegativeCache[key]
+        if (failedAt != null && System.currentTimeMillis() - failedAt < 30_000L) {
+            return@withContext null
+        }
+
+        // Deduplicate concurrent lookups for the same album (e.g. 14 track rows rendering at once).
+        val deferred = CompletableDeferred<String?>()
+        val existing = albumArtInFlight.putIfAbsent(key, deferred)
+        if (existing != null) {
+            val awaited = existing.await()
+            return@withContext awaited?.takeIf { !failClosedMeta || ExternalImageCache.isLoopbackUrl(it) }
+        }
+
+        var result: String? = null
+        try {
+            val cleanArtist = extractPrimaryArtist(artist)
+            val cleanAlbum = stripAlbumEditionTags(album).ifBlank { album.trim() }
+            val term = if (cleanArtist.equals(cleanAlbum, ignoreCase = true)) {
+                cleanArtist
             } else {
-                "releasegroup:\"$cleanAlbum\" AND artist:\"$cleanArtist\""
+                listOf(cleanArtist, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
             }
-            val mbBody = httpGetText(
-                url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
-                headers = mapOf(
-                    "Accept" to "application/json",
-                    "User-Agent" to "PearTube/0.5 (https://github.com/ayooooo123/peartube)",
-                ),
-            )
-            resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
-        }
+            if (term.length < 2) return@withContext null
 
-        // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
-        if (resolved.isEmpty()) {
-            val ytm = searchYouTubeMusic(term)
-            val targetAlbum = fold(cleanAlbum)
-            val targetArtist = fold(cleanArtist)
-            val matchedAlbum = ytm.albums.firstOrNull { alb ->
-                val fTitle = fold(alb.title)
-                val fArt = fold(alb.artist)
-                (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
-                    (targetArtist.isEmpty() || fArt.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
-                    alb.artUrl.isNotBlank()
-            } ?: ytm.albums.firstOrNull { alb ->
-                val fTitle = fold(alb.title)
-                targetAlbum.isNotEmpty() && (fTitle == targetAlbum || fTitle.contains(targetAlbum)) && alb.artUrl.isNotBlank()
-            }
-            val matchedSong = if (matchedAlbum == null) {
-                ytm.songs.firstOrNull { s ->
-                    val fArt = fold(s.artist)
-                    val fTitle = fold(s.title)
-                    s.artUrl.isNotBlank() &&
-                        (targetArtist.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
-                        (targetAlbum.isEmpty() || fold(s.album).contains(targetAlbum) || fTitle.contains(targetAlbum))
+            // Step 1: Check local P2P metadata search for album artwork on disk miss
+            if (localApiBaseUrl != null || ActiveEngineBridge.current()?.isBinaryRpc == true) {
+                val hits = localMetaClient.searchMeta(kind = "album", query = term, limit = 6)
+                val targetAlbum = fold(cleanAlbum)
+                val targetArtist = fold(cleanArtist)
+                val matched = hits.firstOrNull { hit ->
+                    val fTitle = fold(hit.title)
+                    val fSub = fold(hit.subtitle)
+                    (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
+                        (targetArtist.isEmpty() || fSub.isEmpty() || fSub.contains(targetArtist) || targetArtist.contains(fSub)) &&
+                        (!hit.posterUrl.isNullOrBlank() || hit.posterHash.length == 64 || hit.thumbHash.isNotBlank())
                 }
-            } else {
-                null
+                if (matched != null) {
+                    val p2pUrl = resolveLocalArtUrl(matched.posterUrl, matched.posterHash)
+                    if (matched.thumbHash.isNotBlank()) {
+                        ThumbHash.rememberThumbHash("alb:$key", matched.thumbHash)
+                        if (p2pUrl.isNotBlank()) ThumbHash.rememberThumbHash(p2pUrl, matched.thumbHash)
+                    }
+                    if (p2pUrl.isNotBlank()) {
+                        rememberAlbumArtUrl(artist, album, p2pUrl)
+                        result = p2pUrl
+                        return@withContext p2pUrl
+                    }
+                }
             }
-            resolved = (matchedAlbum?.artUrl ?: matchedSong?.artUrl).orEmpty()
-                .takeIf { ExternalImageCache.isAllowedUrl(it) }
-                .orEmpty()
-        }
 
-        if (resolved.isNotEmpty()) {
-            rememberAlbumArtUrl(artist, album, resolved)
-            return@withContext resolved
+            // Step 2: Fail closed when Private Routing or P2P-only metadata is active
+            if (failClosedMeta) return@withContext null
+
+            val encoded = URLEncoder.encode(term, "UTF-8")
+            // Query iTunes and Deezer album catalogs concurrently so albums missed by iTunes
+            // (e.g. Mezmerize, Toxicity) resolve in one round-trip instead of two sequential waits.
+            var resolved = coroutineScope {
+                val itunesJob = async {
+                    httpGetText(
+                        url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=album&limit=8",
+                        headers = mapOf("Accept" to "application/json"),
+                    )?.let { pickBestItunesAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+                }
+                val deezerJob = async {
+                    httpGetText(
+                        url = "https://api.deezer.com/search/album?q=$encoded&limit=6",
+                        headers = mapOf("Accept" to "application/json"),
+                    )?.let { pickBestDeezerAlbumArt(it, cleanArtist, cleanAlbum) }.orEmpty()
+                }
+                val itunesArt = itunesJob.await()
+                if (itunesArt.isNotEmpty()) {
+                    deezerJob.cancel()
+                    itunesArt
+                } else {
+                    deezerJob.await()
+                }
+            }
+
+            // Fall back to Deezer track search for singles / EPs / SoundCloud-sourced tracks.
+            if (resolved.isEmpty()) {
+                val dzTrackBody = httpGetText(
+                    url = "https://api.deezer.com/search/track?q=$encoded&limit=6",
+                    headers = mapOf("Accept" to "application/json"),
+                )
+                resolved = dzTrackBody?.let { parseDeezerTrackAlbumMeta(it, cleanArtist, cleanAlbum)?.artUrl }.orEmpty()
+            }
+
+            // Fall back to MusicBrainz release-group -> Cover Art Archive for indie/archive releases.
+            if (resolved.isEmpty() && cleanAlbum.isNotEmpty()) {
+                val mbQ = if (cleanArtist.isEmpty()) {
+                    "releasegroup:\"$cleanAlbum\""
+                } else {
+                    "releasegroup:\"$cleanAlbum\" AND artist:\"$cleanArtist\""
+                }
+                val mbBody = httpGetText(
+                    url = "https://musicbrainz.org/ws/2/release-group/?query=${URLEncoder.encode(mbQ, "UTF-8")}&fmt=json&limit=5",
+                    headers = mapOf(
+                        "Accept" to "application/json",
+                        "User-Agent" to USER_AGENT,
+                    ),
+                )
+                resolved = mbBody?.let { pickBestMusicBrainzReleaseGroupCover(it, cleanArtist, cleanAlbum) }.orEmpty()
+            }
+
+            // Fall back to YouTube Music album/song search when iTunes & Deezer miss.
+            if (resolved.isEmpty()) {
+                val ytm = searchYouTubeMusic(term)
+                val targetAlbum = fold(cleanAlbum)
+                val targetArtist = fold(cleanArtist)
+                val matchedAlbum = ytm.albums.firstOrNull { alb ->
+                    val fTitle = fold(alb.title)
+                    val fArt = fold(alb.artist)
+                    (targetAlbum.isEmpty() || fTitle == targetAlbum || fTitle.contains(targetAlbum) || targetAlbum.contains(fTitle)) &&
+                        (targetArtist.isEmpty() || fArt.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
+                        alb.artUrl.isNotBlank()
+                } ?: ytm.albums.firstOrNull { alb ->
+                    val fTitle = fold(alb.title)
+                    targetAlbum.isNotEmpty() && (fTitle == targetAlbum || fTitle.contains(targetAlbum)) && alb.artUrl.isNotBlank()
+                }
+                val matchedSong = if (matchedAlbum == null) {
+                    ytm.songs.firstOrNull { s ->
+                        val fArt = fold(s.artist)
+                        val fTitle = fold(s.title)
+                        s.artUrl.isNotBlank() &&
+                            (targetArtist.isEmpty() || fArt.contains(targetArtist) || targetArtist.contains(fArt)) &&
+                            (targetAlbum.isEmpty() || fold(s.album).contains(targetAlbum) || fTitle.contains(targetAlbum))
+                    }
+                } else {
+                    null
+                }
+                resolved = (matchedAlbum?.artUrl ?: matchedSong?.artUrl).orEmpty()
+                    .takeIf { ExternalImageCache.isAllowedUrl(it) }
+                    .orEmpty()
+            }
+
+            if (resolved.isNotEmpty()) {
+                rememberAlbumArtUrl(artist, album, resolved)
+                result = resolved
+                return@withContext resolved
+            }
+            albumArtNegativeCache[key] = System.currentTimeMillis()
+            null
+        } finally {
+            albumArtInFlight.remove(key, deferred)
+            deferred.complete(result)
         }
-        albumArtNegativeCache[key] = System.currentTimeMillis()
-        null
     }
 
     internal fun stripAlbumEditionTags(raw: String): String {
@@ -4226,7 +6130,7 @@ object ExternalDiscoveryApi {
             val artists = ArrayList<SuggestedArtist>()
             val seenArtists = HashSet<String>()
             if (cleanQuery.isNotEmpty()) {
-                val metaTimeoutMs = if (failClosedMeta) 8_000 else 1_500
+                val metaTimeoutMs = if (failClosedMeta) 8_000 else 800
                 val hits = localMetaClient.searchMeta(kind = "album", query = cleanQuery, limit = 20, readTimeoutMs = metaTimeoutMs)
                 for (hit in hits) {
                     if (hit.title.isBlank()) continue
@@ -4253,8 +6157,13 @@ object ExternalDiscoveryApi {
                     }
                 }
             } else {
-                val list = localMetaClient.getMetaList("album", normalizedMood)
-                    ?: if (normalizedMood != "featured") localMetaClient.getMetaList("album", "featured") else null
+                val listTimeoutMs = if (failClosedMeta) 8_000 else 1_200
+                val list = localMetaClient.getMetaList("album", normalizedMood, readTimeoutMs = listTimeoutMs)
+                    ?: if (normalizedMood != "featured") {
+                        localMetaClient.getMetaList("album", "featured", readTimeoutMs = listTimeoutMs)
+                    } else {
+                        null
+                    }
                 for (card in list?.cards.orEmpty()) {
                     if (card.title.isBlank()) continue
                     val artUrl = resolveLocalArtUrl(card.posterUrl, card.posterHash)
@@ -4375,7 +6284,7 @@ object ExternalDiscoveryApi {
         parseItunesDiscovery(normalizedMood, cleanQuery, interleaved)
     }
 
-    private fun fetchDirectYouTubeHandle(handle: String): CreatorSuggestion? {
+    private suspend fun fetchDirectYouTubeHandle(handle: String): CreatorSuggestion? {
         val encoded = URLEncoder.encode(handle, "UTF-8").replace("+", "%20")
         val html = httpGetText(
             url = "https://www.youtube.com/@$encoded",
@@ -4389,7 +6298,7 @@ object ExternalDiscoveryApi {
         return parseDirectYouTubeChannel(json, handle)
     }
 
-    private fun fetchYouTubeChannelSearch(query: String): List<CreatorSuggestion> {
+    private suspend fun fetchYouTubeChannelSearch(query: String): List<CreatorSuggestion> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val html = httpGetText(
             url = "https://www.youtube.com/results?search_query=$encoded&sp=EgIQAg%3D%3D",
@@ -4403,7 +6312,7 @@ object ExternalDiscoveryApi {
         return parseYouTubeChannelSearch(json)
     }
 
-    private fun fetchItunesSongs(term: String, limit: Int): List<JSONObject> {
+    private suspend fun fetchItunesSongs(term: String, limit: Int): List<JSONObject> {
         val encoded = URLEncoder.encode(term, "UTF-8")
         val body = httpGetText(
             url = "https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=$limit",
@@ -4422,101 +6331,173 @@ object ExternalDiscoveryApi {
         runCatching { android.util.Log.w("PearTubeDiscover", msg) }
     }
 
-    private fun httpPostText(url: String, body: String, headers: Map<String, String>): String? {
+    internal suspend fun httpPostText(
+        url: String,
+        body: String,
+        headers: Map<String, String>,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
         if (!ExternalImageCache.isLoopbackUrl(url)) {
             if (failClosedMeta) return null
             clearnetRequestHook?.invoke(url)
         }
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
-                doOutput = true
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-            }
-            val payloadBytes = body.toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(payloadBytes) }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                logDiscoverWarn("POST $url -> HTTP $code")
-                return null
-            }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                val sb = StringBuilder()
-                val buf = CharArray(8192)
-                var total = 0
-                while (true) {
-                    val n = reader.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > 2_500_000) break
-                    sb.append(buf, 0, n)
-                }
-                sb.toString()
-            }
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
-        }
-    }
-
-    private fun httpGetText(url: String, headers: Map<String, String>): String? {
-        if (!ExternalImageCache.isLoopbackUrl(url)) {
-            if (failClosedMeta) return null
-            clearnetRequestHook?.invoke(url)
-        }
-        var currentUrl = url
-        for (hop in 0..3) {
+        currentCoroutineContext().ensureActive()
+        return executeCancellableHttp { activeConn, isCancelled ->
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = CONNECT_TIMEOUT_MS
-                    readTimeout = READ_TIMEOUT_MS
-                    instanceFollowRedirects = false
+                if (isCancelled()) return@executeCancellableHttp null
+                conn = FreshSessionNetwork.openFreshSessionConnection(URL(url)).apply {
+                    requestMethod = "POST"
+                    connectTimeout = connectTimeoutMs.coerceAtLeast(1)
+                    readTimeout = readTimeoutMs.coerceAtLeast(1)
+                    instanceFollowRedirects = true
+                    doOutput = true
+                    setRequestProperty("User-Agent", USER_AGENT)
                     headers.forEach { (k, v) -> setRequestProperty(k, v) }
                 }
+                activeConn.set(conn)
+                if (isCancelled()) return@executeCancellableHttp null
+                val payloadBytes = body.toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { it.write(payloadBytes) }
                 val code = conn.responseCode
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                    val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                    if (loc.isEmpty() || hop == 3) return null
-                    val next = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull() ?: return null
-                    if (!next.startsWith("https://", ignoreCase = true)) return null
-                    currentUrl = next
-                    continue
-                }
                 if (code !in 200..299) {
-                    logDiscoverWarn("GET $currentUrl -> HTTP $code")
-                    return null
+                    logDiscoverWarn("POST $url -> HTTP $code")
+                    return@executeCancellableHttp null
                 }
-                return conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
                     var total = 0
-                    while (true) {
+                    while (!isCancelled()) {
                         val n = reader.read(buf)
                         if (n < 0) break
                         total += n
                         if (total > 2_500_000) break
                         sb.append(buf, 0, n)
                     }
-                    sb.toString()
+                    if (isCancelled()) null else sb.toString()
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
-                return null
+                if (!isCancelled()) {
+                    logDiscoverWarn("POST $url failed: ${e.javaClass.simpleName}: ${e.message}")
+                }
+                null
             } finally {
+                activeConn.compareAndSet(conn, null)
                 runCatching { conn?.disconnect() }
             }
         }
-        return null
+    }
+
+    internal suspend fun httpGetText(
+        url: String,
+        headers: Map<String, String>,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): String? {
+        if (!ExternalImageCache.isLoopbackUrl(url)) {
+            if (failClosedMeta) return null
+            clearnetRequestHook?.invoke(url)
+        }
+        currentCoroutineContext().ensureActive()
+        return executeCancellableHttp { activeConn, isCancelled ->
+            var currentUrl = url
+            for (hop in 0..3) {
+                if (isCancelled()) return@executeCancellableHttp null
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = FreshSessionNetwork.openFreshSessionConnection(URL(currentUrl)).apply {
+                        requestMethod = "GET"
+                        connectTimeout = connectTimeoutMs.coerceAtLeast(1)
+                        readTimeout = readTimeoutMs.coerceAtLeast(1)
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", USER_AGENT)
+                        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                    }
+                    activeConn.set(conn)
+                    if (isCancelled()) return@executeCancellableHttp null
+                    val code = conn.responseCode
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        if (loc.isEmpty() || hop == 3) return@executeCancellableHttp null
+                        val next = runCatching { URL(URL(currentUrl), loc).toString() }.getOrNull()
+                            ?: return@executeCancellableHttp null
+                        if (!next.startsWith("https://", ignoreCase = true)) return@executeCancellableHttp null
+                        currentUrl = next
+                        continue
+                    }
+                    if (code !in 200..299) {
+                        logDiscoverWarn("GET $currentUrl -> HTTP $code")
+                        return@executeCancellableHttp null
+                    }
+                    return@executeCancellableHttp conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(8192)
+                        var total = 0
+                        while (!isCancelled()) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 2_500_000) break
+                            sb.append(buf, 0, n)
+                        }
+                        if (isCancelled()) null else sb.toString()
+                    }
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    if (!isCancelled()) {
+                        logDiscoverWarn("GET $currentUrl failed: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    return@executeCancellableHttp null
+                } finally {
+                    activeConn.compareAndSet(conn, null)
+                    runCatching { conn?.disconnect() }
+                }
+            }
+            null
+        }
+    }
+
+    private suspend fun executeCancellableHttp(
+        block: (activeConn: AtomicReference<HttpURLConnection?>, isCancelled: () -> Boolean) -> String?,
+    ): String? = suspendCancellableCoroutine { cont ->
+        val cancelled = AtomicBoolean(false)
+        val resumed = AtomicBoolean(false)
+        val activeConn = AtomicReference<HttpURLConnection?>(null)
+        val future = try {
+            httpExecutor.submit {
+                if (cancelled.get()) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(null)
+                    }
+                    return@submit
+                }
+                var result: String? = null
+                try {
+                    result = block(activeConn) { cancelled.get() || Thread.currentThread().isInterrupted }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    result = null
+                } finally {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(result)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                cont.resume(null)
+            }
+            return@suspendCancellableCoroutine
+        }
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+            resumed.set(true)
+            activeConn.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+            future.cancel(true)
+        }
     }
 
     internal fun extractPrimaryArtist(rawArtist: String): String {

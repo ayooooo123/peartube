@@ -333,7 +333,12 @@ test('a receiver known only by its link is paired, cast to, controlled and re-at
   }
 })
 
-test('a native receiver reads ahead one bounded window, not to the end of the film, and streams exact bytes', { timeout: 240_000 }, async t => {
+// QUARANTINED (flaky). File: test/cast.e2e.js. Rate: 3 of 76 main CI runs (regression review, 2026-12-05); it is in
+// 3 of the last 100 failed CI runs. Reason: the paused player's cache settles at 49.5 to 63 MiB, over the 48 MiB bound
+// (line 'cache bounded to about one window'). Cause not found yet: read-ahead window sizing or cachedBytes accounting.
+// Run on demand: npm run test:quarantine (or the Quarantined tests workflow).
+// Tracking and exit criteria: https://github.com/ayooooo123/peartube/issues/738
+test('a native receiver reads ahead one bounded window, not to the end of the film, and streams exact bytes', { timeout: 240_000, skip: process.env.PEARTUBE_QUARANTINE !== '1' && 'quarantined: flaky, see the note above the test' }, async t => {
   const testnet = await createTestnet(3)
   const relay = await createNode({ storage: tmp('window-relay'), bootstrap: testnet.bootstrap })
   const receiverNode = await createNode({ storage: tmp('window-tv-node'), bootstrap: testnet.bootstrap })

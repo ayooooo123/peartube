@@ -19,7 +19,8 @@ import { API_PORT } from './protocol.js'
 import { createSettings } from './settings.js'
 import { privateUrlsAllowed } from './ssrf.js'
 
-const metahub = (kind, size) => async imdb => `https://images.metahub.space/${kind}/${size}/${imdb}/img`
+const metahub = (kind, size) => async (imdb) =>
+  `https://images.metahub.space/${kind}/${size}/${imdb}/img`
 
 const MIRROR_LIVE_KEYS = new Set([
   'feeds',
@@ -33,9 +34,11 @@ const MIRROR_LIVE_KEYS = new Set([
   'slskServer'
 ])
 
-function listenLoopback (srv, preferredPort) {
-  return new Promise(resolve => {
-    const tryBind = port => {
+export const VIRTUAL_IPC_API_URL = 'http://peartube.ipc'
+
+function listenHost(srv, preferredPort, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const tryBind = (port) => {
       const onError = () => {
         srv.removeListener('listening', onListen)
         if (port !== 0) tryBind(0)
@@ -44,20 +47,24 @@ function listenLoopback (srv, preferredPort) {
       const onListen = () => {
         srv.removeListener('error', onError)
         const addr = srv.address()
-        resolve(addr?.port ? `http://127.0.0.1:${addr.port}` : null)
+        const urlHost = host === '0.0.0.0' ? '127.0.0.1' : host
+        resolve(addr?.port ? `http://${urlHost}:${addr.port}` : null)
       }
       srv.once('error', onError)
       srv.once('listening', onListen)
-      srv.listen(port, '127.0.0.1')
+      srv.listen(port, host)
     }
     tryBind(preferredPort)
   })
 }
 
-export async function openPeerApi ({
+export async function openPeerApi({
   node,
   storage,
+  externalStorage = storage,
+  legacyExternalStorageDirs = [],
   preferredPort = API_PORT,
+  listen = true,
   getCast = () => null,
   extraStatus = null,
   onSourcesChanged = null,
@@ -67,10 +74,13 @@ export async function openPeerApi ({
   const ubitConfigDir = join(storage, 'ubit')
   const jobsFile = join(storage, 'jobs.json')
   const settings = createSettings(storage, {})
-  const cfg = key => settings.get(key)
+  const cfg = (key) => settings.get(key)
   let server = null
+  let serverBoundAll = false
+  let bridgeInit = null
   let url = null
   let mirrorHost = null
+  let suspended = false
 
   const notify = (event = 'update') => {
     server?.notify(event)
@@ -108,7 +118,8 @@ export async function openPeerApi ({
       uploadMbps: Math.max(0, Number(cfg('hiverelayUploadMbps')) || 0)
     }
   }
-  const searchServe = () => (cfg('globalSearch') ? { isMedia: key => Boolean(state.mirror?.isMedia(key)) } : null)
+  const searchServe = () =>
+    cfg('globalSearch') ? { isMedia: (key) => Boolean(state.mirror?.isMedia(key)) } : null
 
   const acquirer = createAcquirer(node, jobsFile, {
     concurrency: Math.max(1, Math.min(32, Number(cfg('acquireConcurrency')) || 2)),
@@ -126,19 +137,30 @@ export async function openPeerApi ({
     settings,
     discover: null,
     external: null,
-    identify: link => identify(link, { cinemetaUrl: cfg('cinemetaUrl') || CINEMETA_URL, configDir: ubitConfigDir }),
+    identify: (link) =>
+      identify(link, { cinemetaUrl: cfg('cinemetaUrl') || CINEMETA_URL, configDir: ubitConfigDir }),
     posterUrl: metahub('poster', 'medium'),
     backdropUrl: metahub('background', 'large'),
     logoUrl: metahub('logo', 'medium'),
     p2pOnlyMetadata: () => Boolean(node.meta?.isP2pOnly?.() || cfg('p2pOnlyMetadata')),
-    get cast () { return getCast() },
-    extraStatus: () => (extraStatus ? extraStatus(url) : {}),
-    onSourcesChanged,
-    onMetaSourcesChanged: list => {
-      try { settings.update({ metaSources: list.map(s => s.key) }) } catch (err) { void err }
+    get cast() {
+      return getCast()
     },
-    async applySettings (changed) {
-      const has = key => changed.includes(key)
+    extraStatus: () => (extraStatus ? extraStatus(url) : {}),
+    notify: (event = 'update') => {
+      notify(event)
+      if (event === 'update') onchange?.()
+    },
+    onSourcesChanged,
+    onMetaSourcesChanged: (list) => {
+      try {
+        settings.update({ metaSources: list.map((s) => s.key) })
+      } catch (err) {
+        void err
+      }
+    },
+    async applySettings(changed) {
+      const has = (key) => changed.includes(key)
       if (has('allowedPeers')) {
         const peers = cfg('allowedPeers')
         node.setAllowedPeers?.(peers.length ? peers : null)
@@ -148,7 +170,9 @@ export async function openPeerApi ({
       }
       if (has('cacheMaxGb')) {
         node.setCacheMaxBytes?.(Math.max(0, Number(cfg('cacheMaxGb')) || 0) * 1e9)
-        state.external?.applyNodeState?.().catch(err => { void err })
+        state.external?.applyNodeState?.().catch((err) => {
+          void err
+        })
       }
       if (has('globalSearch')) node.serveSearch?.(searchServe())
       if (has('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(Boolean(cfg('p2pOnlyMetadata')))
@@ -162,9 +186,11 @@ export async function openPeerApi ({
       }
       if (has('rechunk') && cfg('rechunk')) {
         await mirrorStarting
-        state.mirror?.run('blob-rechunk').catch(err => { void err })
+        state.mirror?.run('blob-rechunk').catch((err) => {
+          void err
+        })
       }
-      if (changed.some(k => MIRROR_LIVE_KEYS.has(k))) {
+      if (changed.some((k) => MIRROR_LIVE_KEYS.has(k))) {
         await mirrorStarting
         state.mirror?.configure(mirrorConfig())
       }
@@ -176,18 +202,21 @@ export async function openPeerApi ({
   if (cfg('p2pOnlyMetadata')) node.meta?.setP2pOnly?.(true)
   if (cfg('seedFullMetadata')) node.meta?.setSeedFull?.(true)
   for (const key of cfg('metaSources')) {
-    await node.meta?.addSource?.(key).catch(err => { void err })
+    await node.meta?.addSource?.(key).catch((err) => {
+      void err
+    })
   }
 
-  const fetchBytes = (targetUrl, opts = {}) => fetchArt(targetUrl, {
-    method: opts.method || 'GET',
-    body: opts.body ?? null,
-    binary: true,
-    timeoutMs: opts.timeoutMs || 12_000,
-    maxBytes: opts.maxBytes || 4 * 1024 * 1024,
-    headers: opts.headers || {},
-    allowPrivate: allowPrivateUrls
-  })
+  const fetchBytes = (targetUrl, opts = {}) =>
+    fetchArt(targetUrl, {
+      method: opts.method || 'GET',
+      body: opts.body ?? null,
+      binary: true,
+      timeoutMs: opts.timeoutMs || 12_000,
+      maxBytes: opts.maxBytes || 4 * 1024 * 1024,
+      headers: opts.headers || {},
+      allowPrivate: allowPrivateUrls
+    })
 
   state.discover = createDiscover({
     storage,
@@ -197,11 +226,16 @@ export async function openPeerApi ({
     getEntries: () => state.node?.search(null) ?? [],
     allowPrivateUrls,
     isVaultConfigured: () => Boolean(node.vaultStatus?.().configured),
+    isVaultLocked: () => Boolean(node.vaultStatus?.().locked),
+    encryptAtRest: node.encryptAtRest,
+    decryptAtRest: node.decryptAtRest,
     onchange: emitUpdate
   })
 
   state.external = createExternalStreaming({
     storage,
+    configStorage: externalStorage || storage,
+    legacyConfigStorageDirs: legacyExternalStorageDirs,
     getNode: () => state.node,
     getAcquirer: () => state.acquirer,
     getCinemetaUrl: () => cfg('cinemetaUrl') || CINEMETA_URL,
@@ -210,8 +244,21 @@ export async function openPeerApi ({
     allowPrivateUrls,
     onchange: emitUpdate
   })
-  const unsubAcqUnlock = node.onVaultUnlock?.(() => { acquirer.kick?.() })
-  node.onAccountChange?.(() => { state.external?.syncFromAccount().catch(() => {}) })
+  const unsubAcqUnlock = node.onVaultUnlock?.(() => {
+    state.discover?.reloadFromVault?.()
+    acquirer.kick?.()
+  })
+  const unsubDiscoverLock = node.onVaultLock?.(() => {
+    state.discover?.clearForVaultLock?.()
+  })
+  const unsubDiscoverSetup = node.onVaultSetup?.(() => {
+    state.discover?.reloadFromVault?.()
+  })
+  const unsubPairChange = node.onPairChange?.(() => notify('pair'))
+  const unsubPairEvent = node.onPairEvent?.(() => notify('pair'))
+  node.onAccountChange?.(() => {
+    state.external?.syncFromAccount().catch(() => {})
+  })
   await state.external.applyNodeState().catch(() => {})
   state.external.syncFromAccount().catch(() => {})
 
@@ -228,11 +275,13 @@ export async function openPeerApi ({
     getApiPort: () => server?.address()?.port || 0,
     getDiscover: () => state.discover,
     ubitInfo: (u, opts) => ubitInfo(u, { configDir: ubitConfigDir, ...opts }),
-    probeMedia: u => server?.probeMedia?.(u),
+    probeMedia: (u) => server?.probeMedia?.(u),
     onchange: () => notify('chromecast')
   })
 
-  server = createApi(state)
+  if (listen) {
+    server = createApi(state)
+  }
 
   const mirrorStarting = createMirrorHost({
     node,
@@ -249,7 +298,8 @@ export async function openPeerApi ({
     soulseekOpts: { persistJobs: true },
     youtube: {
       info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts }),
-      download: (pageUrl, dir, opts) => downloadPage(pageUrl, dir, { configDir: ubitConfigDir, ...opts })
+      download: (pageUrl, dir, opts) =>
+        downloadPage(pageUrl, dir, { configDir: ubitConfigDir, ...opts })
     },
     rumble: {
       info: (query, opts) => ubitInfo(query, { configDir: ubitConfigDir, ...opts })
@@ -257,26 +307,72 @@ export async function openPeerApi ({
     pluginsDir: null,
     pollIntervalMs: 0,
     onchange: emitUpdate,
-    onstarting: host => { mirrorHost = host }
-  }).then(mirror => {
-    state.mirror = mirror
-    return mirror
-  }, err => {
-    console.error('peer-api mirror failed to start:', err?.message || String(err))
-    return null
-  })
+    onstarting: (host) => {
+      mirrorHost = host
+    }
+  }).then(
+    (mirror) => {
+      state.mirror = mirror
+      return mirror
+    },
+    (err) => {
+      console.error('peer-api mirror failed to start:', err?.message || String(err))
+      return null
+    }
+  )
 
-  url = await listenLoopback(server, preferredPort)
-  if (!url) {
-    server.closeAllConnections()
-    server = null
+  if (listen) {
+    url = await listenHost(server, preferredPort, '127.0.0.1')
+    if (!url) {
+      server.closeAllConnections()
+      server = null
+    }
+  } else {
+    url = VIRTUAL_IPC_API_URL
   }
 
-  async function close () {
+  async function ensureHttpBridge({ bindAll = false, needBlobServer = false } = {}) {
+    if (needBlobServer) {
+      await node.ensureStreamServer?.()
+    }
+    if (server && (!bindAll || serverBoundAll)) {
+      return { url, port: server.address()?.port || 0 }
+    }
+    if (bridgeInit) {
+      await bridgeInit
+      if (server && (!bindAll || serverBoundAll)) {
+        return { url, port: server.address()?.port || 0 }
+      }
+    }
+    bridgeInit = (async () => {
+      const next = createApi(state)
+      const bound = await listenHost(next, 0, bindAll ? '0.0.0.0' : '127.0.0.1')
+      if (!bound) {
+        next.closeAllConnections()
+        throw new Error('Failed to bind local HTTP bridge')
+      }
+      const prev = server
+      server = next
+      serverBoundAll = Boolean(bindAll)
+      url = bound
+      if (prev) {
+        await new Promise((resolve) => {
+          prev.close(() => resolve())
+          prev.closeAllConnections()
+        })
+      }
+      return { url: bound, port: next.address()?.port || 0 }
+    })().finally(() => {
+      bridgeInit = null
+    })
+    return await bridgeInit
+  }
+
+  async function close() {
     const openServer = server
     server = null
     if (openServer) {
-      await new Promise(resolve => {
+      await new Promise((resolve) => {
         openServer.close(() => resolve())
         openServer.closeAllConnections()
       })
@@ -290,6 +386,10 @@ export async function openPeerApi ({
     state.mirror = null
     mirrorHost = null
     unsubAcqUnlock?.()
+    unsubDiscoverLock?.()
+    unsubDiscoverSetup?.()
+    unsubPairChange?.()
+    unsubPairEvent?.()
     acquirer.close()
     state.acquirer = null
     try {
@@ -306,15 +406,36 @@ export async function openPeerApi ({
     state.node = null
   }
 
+  function suspend() {
+    suspended = true
+    server?.closeIdleConnections?.()
+  }
+
+  function resume() {
+    suspended = false
+  }
+
   return {
-    url,
-    server,
+    get url() {
+      return url
+    },
+    get server() {
+      return server
+    },
+    get suspended() {
+      return suspended
+    },
+    state,
+    storage,
     settings,
     acquirer,
     discover: state.discover,
     external: state.external,
     ready: mirrorStarting,
+    ensureHttpBridge,
     notify,
+    suspend,
+    resume,
     close
   }
 }

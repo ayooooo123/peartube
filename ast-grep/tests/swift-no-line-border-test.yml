@@ -1,0 +1,19 @@
+id: swift-no-line-border
+valid:
+  - |
+    let v = RoundedRectangle(cornerRadius: 14).strokeBorder(selected ? PTColor.brand : Color.clear, lineWidth: 2)
+  - |
+    let v = RoundedRectangle(cornerRadius: 10).strokeBorder(Color(hex: PTGeneratedTokens.fieldEdgeHex), lineWidth: 1)
+  - |
+    let v = Rectangle().fill(PTColor.line).frame(height: 1)
+invalid:
+  - |
+    let v = RoundedRectangle(cornerRadius: 14).strokeBorder(PTColor.line, lineWidth: 1)
+  - |
+    let v = Capsule().stroke(PTColor.line.opacity(0.6), lineWidth: 0.75)
+  - |
+    let v = RoundedRectangle(cornerRadius: 18).strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: 2)
+  - |
+    let v = Capsule().strokeBorder(TvColor.line, lineWidth: 1)
+  - |
+    let v = Circle().strokeBorder(Color(hex: 0xFFFFFF, alpha: 0.22), lineWidth: 1)

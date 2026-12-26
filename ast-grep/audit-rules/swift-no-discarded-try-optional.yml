@@ -1,0 +1,16 @@
+id: swift-no-discarded-try-optional
+language: swift
+severity: error
+message: try? discards the thrown error without handling it (outside the Task.sleep allowlist).
+note: |
+  Use do/try/catch to handle or log the error explicitly, or propagate with try.
+files:
+  - ios/**/*.swift
+  - tvos/**/*.swift
+rule:
+  kind: try_expression
+  has:
+    kind: try_operator
+    regex: ^try\?$
+  not:
+    regex: Task\.sleep

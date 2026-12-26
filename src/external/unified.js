@@ -1,105 +1,26 @@
-// Unified PearTube + P2P magnet index + external indexer search & response helpers.
-import b4a from 'b4a'
+// Unified PearTube + P2P magnet index + external indexer search: every source starts at once and
+// the merged ranking is available as each answers.
 import { checkDebridCache } from './debrid.js'
 import { parseCanonicalId } from './ids.js'
-import { searchIndexers } from './indexers.js'
+import { activeIndexers, dedupeCandidates, indexerMatchSpec, searchIndexer } from './indexers.js'
 import { extractInfoHash, parseRelease, rankCandidates } from './release-parser.js'
+import {
+  clipUtf8,
+  collectCleanTrackers,
+  formatPearTubeHits,
+  hasMagnetQuery,
+  normalizeSearchRequest,
+  searchPearTube
+} from './search-request.js'
 
 const HEX40 = /^[0-9a-f]{40}$/
 const ZERO_HASH = '0'.repeat(40)
-const TRACKER_SCHEMES = new Set(['http:', 'https:', 'udp:'])
-const IMDB_QUERY = /^(?:imdb:)?(tt\d{5,10})(?::s(\d{1,2})e(\d{1,3})|:(\d{1,2}):(\d{1,3}))?$/i
-const ACCENT_BASE = /[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF\u0370-\u03FF\u1F00-\u1FFF]/
 
-function foldText (s) {
-  return String(s || '').toLowerCase().normalize('NFKD')
-    .replace(/(.)[\u0300-\u036F]+/g, (all, base) => ACCENT_BASE.test(base) ? base : all)
-    .replace(/ı/g, 'i')
-    .replace(/ς/g, 'σ')
-}
-
-export function clipUtf8 (s, maxBytes) {
-  const text = String(s || '')
-  if (b4a.byteLength(text) <= maxBytes) return text
-  let out = ''
-  let bytes = 0
-  for (const ch of text) {
-    const len = b4a.byteLength(ch)
-    if (bytes + len > maxBytes) break
-    out += ch
-    bytes += len
-  }
-  return out
-}
-
-export function normalizeSearchRequest (req = {}) {
-  const rawType = String(req.type || req.mediaType || '').trim().toLowerCase()
-  let explicitType = ''
-  if (rawType === 'series' || rawType === 'show' || rawType === 'tv') explicitType = 'series'
-  else if (rawType === 'movie') explicitType = 'movie'
-  const queryText = String(req.query ?? req.q ?? req.title ?? '').trim()
-  const out = { ...req, query: String(req.query ?? req.q ?? '').trim() }
-  if (explicitType) out.type = explicitType
-  if (!out.id && !out.imdbId && IMDB_QUERY.test(queryText)) {
-    out.id = queryText
-  }
-  return { req: out, explicitType, queryText }
-}
-
-export function wordsForMagnet (q) {
-  return foldText(q)
-    .slice(0, 120)
-    .split(/[^a-z0-9\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]+/i)
-    .filter(w => w.length >= 2)
-    .slice(0, 8)
-}
-
-export function hasMagnetQuery (parsed, queryText) {
-  return Boolean(parsed?.imdbId) || wordsForMagnet(queryText).length > 0
-}
-
-export function sanitizeTrackerUrl (raw) {
-  if (typeof raw !== 'string') return ''
-  const s = raw.replace(/^tracker:/i, '').trim()
-  if (!s || /\s/.test(s) || b4a.byteLength(s) > 256) return ''
-  if (s.includes('@') || s.includes('?') || s.includes('#')) return ''
-  try {
-    const u = new URL(s)
-    if (!TRACKER_SCHEMES.has(u.protocol) || !u.hostname) return ''
-    if (u.username || u.password || u.search || u.hash) return ''
-    return b4a.byteLength(u.href) <= 256 ? u.href : ''
-  } catch (err) {
-    void err
-    return ''
-  }
-}
-
-function collectCleanTrackers (candidate) {
-  const rawList = [...(Array.isArray(candidate.trackers) ? candidate.trackers : [])]
-  if (typeof candidate.magnet === 'string' && candidate.magnet.startsWith('magnet:?')) {
-    try {
-      for (const tr of new URLSearchParams(candidate.magnet.slice(8)).getAll('tr')) {
-        rawList.push(tr)
-      }
-    } catch (err) {
-      void err
-    }
-  }
-  const seen = new Set()
-  const clean = []
-  for (const raw of rawList) {
-    const valid = sanitizeTrackerUrl(raw)
-    if (!valid || seen.has(valid)) continue
-    seen.add(valid)
-    clean.push(valid)
-    if (clean.length >= 8) break
-  }
-  return clean
-}
-
-export function buildPublishRecords (candidates, parsed, req = {}) {
+export function buildPublishRecords(candidates, parsed, req = {}) {
   const records = []
-  const reqTitle = String(req.title || '').trim()
+  // The requested title names a release only for an IMDb lookup; a free-text search's words would
+  // label every hit (`weeds` on `Tumbleweeds`) in the shared index.
+  const reqTitle = parsed?.imdbId ? String(req.title || '').trim() : ''
   for (const c of candidates || []) {
     if (!c || c.kind !== 'magnet' || c.rejected) continue
     const infoHash = extractInfoHash(c.infoHash) || extractInfoHash(c.magnet)
@@ -107,10 +28,12 @@ export function buildPublishRecords (candidates, parsed, req = {}) {
     const releaseRaw = String(c.filename || c.releaseName || c.title || '').trim()
     const titleRaw = reqTitle || String(c.displayTitle || c.title || releaseRaw).trim()
     if (!titleRaw && !releaseRaw) continue
-    const fileIdx = Number.isInteger(c.fileIdx) && c.fileIdx >= 0 && c.fileIdx <= 4095 ? c.fileIdx : -1
+    const fileIdx =
+      Number.isInteger(c.fileIdx) && c.fileIdx >= 0 && c.fileIdx <= 4095 ? c.fileIdx : -1
     let mediaType = ''
     if (parsed?.imdbId) mediaType = parsed.type === 'series' ? 'series' : 'movie'
-    const quality = c.parsed?.resolution || c.quality || parseRelease(releaseRaw || titleRaw).resolution || ''
+    const quality =
+      c.parsed?.resolution || c.quality || parseRelease(releaseRaw || titleRaw).resolution || ''
     records.push({
       infoHash,
       fileIdx,
@@ -129,12 +52,12 @@ export function buildPublishRecords (candidates, parsed, req = {}) {
   return records
 }
 
-function normalizeFileIdx (val) {
+function normalizeFileIdx(val) {
   if (val === -1) return null
   return Number.isInteger(val) ? val : null
 }
 
-function candidateDedupeKey (item) {
+function candidateDedupeKey(item) {
   const hash = extractInfoHash(item.infoHash) || extractInfoHash(item.magnet)
   if (hash) {
     const idx = normalizeFileIdx(item.fileIdx)
@@ -144,14 +67,14 @@ function candidateDedupeKey (item) {
   return `url:${item.directUrl || item.id}`
 }
 
-function providerTypeOf (item) {
+function providerTypeOf(item) {
   if (item.providerType) return item.providerType
   if (item.kind === 'nzb') return 'usenet'
   if (item.kind === 'direct') return 'direct'
   return 'torrent'
 }
 
-function normalizeP2pHit (hit) {
+function normalizeP2pHit(hit) {
   const title = clipUtf8(hit.title || hit.displayTitle || hit.releaseName || '', 240)
   return {
     ...hit,
@@ -162,11 +85,12 @@ function normalizeP2pHit (hit) {
     playable: true,
     relays: Number(hit.relays) || 0,
     trackers: collectCleanTrackers(hit),
-    indexers: Array.isArray(hit.indexers) && hit.indexers.length ? [...hit.indexers] : ['PearTube P2P']
+    indexers:
+      Array.isArray(hit.indexers) && hit.indexers.length ? [...hit.indexers] : ['PearTube P2P']
   }
 }
 
-function normalizeExternalHit (hit) {
+function normalizeExternalHit(hit) {
   return {
     ...hit,
     fileIdx: normalizeFileIdx(hit.fileIdx),
@@ -179,7 +103,7 @@ function normalizeExternalHit (hit) {
   }
 }
 
-function mergeTwoCandidates (prev, next) {
+function mergeTwoCandidates(prev, next) {
   const indexers = [...prev.indexers]
   for (const ix of next.indexers || []) {
     if (ix && !indexers.includes(ix)) indexers.push(ix)
@@ -192,9 +116,13 @@ function mergeTwoCandidates (prev, next) {
   for (const cp of next.cachedProviders || []) {
     if (cp && !cachedProviders.includes(cp)) cachedProviders.push(cp)
   }
-  const sourceKind = prev.sourceKind === 'external-indexer' || next.sourceKind === 'external-indexer'
-    ? 'external-indexer'
-    : 'p2p-magnet'
+  const sourceKind =
+    prev.sourceKind === 'external-indexer' || next.sourceKind === 'external-indexer'
+      ? 'external-indexer'
+      : 'p2p-magnet'
+  let mergedHeaders
+  if (prev.headers && Object.keys(prev.headers).length) mergedHeaders = { ...prev.headers }
+  else if (next.headers && Object.keys(next.headers).length) mergedHeaders = { ...next.headers }
   return {
     ...prev,
     fileIdx: normalizeFileIdx(prev.fileIdx ?? next.fileIdx),
@@ -210,6 +138,7 @@ function mergeTwoCandidates (prev, next) {
     cached: Boolean(prev.cached || next.cached),
     cachedHint: Boolean(prev.cachedHint || next.cachedHint),
     directUrl: prev.directUrl || next.directUrl || '',
+    ...(mergedHeaders ? { headers: mergedHeaders } : {}),
     magnet: prev.magnet || next.magnet || '',
     magnetUrl: prev.magnetUrl || next.magnetUrl || '',
     imdbId: prev.imdbId || next.imdbId || '',
@@ -218,7 +147,7 @@ function mergeTwoCandidates (prev, next) {
   }
 }
 
-export function mergeCandidateSources (p2pHits = [], externalHits = []) {
+export function mergeCandidateSources(p2pHits = [], externalHits = []) {
   const map = new Map()
   for (const hit of externalHits) {
     const norm = normalizeExternalHit(hit)
@@ -235,7 +164,7 @@ export function mergeCandidateSources (p2pHits = [], externalHits = []) {
   return [...map.values()]
 }
 
-export function sanitizePublicCandidate (candidate) {
+export function sanitizePublicCandidate(candidate) {
   const { magnet, magnetUrl, directUrl, torrentUrl, nzbUrl, headers, ...pub } = candidate
   void magnet
   void magnetUrl
@@ -254,13 +183,7 @@ export function sanitizePublicCandidate (candidate) {
   }
 }
 
-export function formatPearTubeHits (library = [], global = []) {
-  const lib = library.map(e => ({ ...e, sourceKind: 'peartube-library' }))
-  const glob = global.map(e => ({ ...e, sourceKind: 'peartube-global' }))
-  return [...lib, ...glob]
-}
-
-export function formatSearchResponse ({
+export function formatSearchResponse({
   parsed,
   query,
   library = [],
@@ -269,10 +192,12 @@ export function formatSearchResponse ({
   externalCount = 0,
   candidates = [],
   errors = [],
-  homeRelayConfigured = false
+  homeRelayConfigured = false,
+  pending = [],
+  version = 0
 }) {
   const warnings = (errors || [])
-    .map(e => e?.error ? `${e.indexer || 'Indexer'}: ${e.error}` : String(e || ''))
+    .map((e) => (e?.error ? `${e.indexer || 'Indexer'}: ${e.error}` : String(e || '')))
     .filter(Boolean)
   return {
     id: parsed.id,
@@ -291,111 +216,281 @@ export function formatSearchResponse ({
     },
     errors,
     warnings,
-    homeRelayConfigured
+    homeRelayConfigured,
+    // Sources still answering; a `partial` search's caller asks again until `complete`.
+    pending,
+    complete: pending.length === 0,
+    version
   }
 }
 
-export function formatPlayResponse (res) {
-  if (!res || typeof res !== 'object') return res
-  if (res.mode === 'peartube') {
-    return {
-      ...res,
-      kind: 'peartube',
-      canSave: Boolean(res.canSaveToPearTube)
-    }
-  }
-  return {
-    ...res,
-    kind: 'stream',
-    streamToken: res.token,
-    canSave: Boolean(res.canSaveToPearTube)
-  }
+export const SEARCH_TIMEOUTS = { peerMs: 4_000, indexerMs: 6_000, cacheMs: 4_000 }
+
+function withTimeout(promise, ms, fallback) {
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms)
+      timer.unref?.()
+    })
+  ]).finally(() => clearTimeout(timer))
 }
 
-export async function searchPearTube (node, parsed, queryText) {
-  if (!node) return { library: [], global: [] }
-  const library = parsed.id ? await node.search(parsed.id).catch(() => []) : []
-  let global = []
-  if (!node.privateRouting && (parsed.id || queryText)) {
-    const gRes = await node.searchGlobal({ id: parsed.id || null, query: queryText || '' }).catch(() => null)
-    if (Array.isArray(gRes?.hits)) global = gRes.hits
-    else if (Array.isArray(gRes)) global = gRes
-  }
-  return { library, global }
+// Rejects after `ms` with "timed out": a provider that never settles must still leave the search.
+function withDeadline(promise, ms) {
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms)
+      timer.unref?.()
+    })
+  ]).finally(() => clearTimeout(timer))
 }
 
-export async function executeUnifiedSearch ({
+// How long past its own HTTP timeout an indexer may take before the search stops waiting for it.
+const INDEXER_GRACE_MS = 250
+
+function hashKey(c) {
+  return (extractInfoHash(c.infoHash) || extractInfoHash(c.magnet) || '').toLowerCase()
+}
+
+// Starts every source at once (PearTube, P2P magnet index, each indexer on its own deadline) and
+// a debrid cache check for each source's hashes as soon as that source answers. `snapshot()` ranks
+// what has arrived; `waitFor(version, ms)` resolves on the next change; `done` once every source
+// and cache check has settled, at most max(peerMs, indexerMs + 250) after the start: a cache check
+// gets only the time left in that budget. No source waits for another.
+export function startUnifiedSearch({
   rawReq = {},
   includePearTube = true,
   node,
   cfg,
-  allowPrivateUrls = false
+  allowPrivateUrls = false,
+  getCachedCandidatesForId = null,
+  timeouts = SEARCH_TIMEOUTS
 }) {
+  const { peerMs, indexerMs, cacheMs } = { ...SEARCH_TIMEOUTS, ...timeouts }
+  const endsAt = Date.now() + Math.max(peerMs, indexerMs + INDEXER_GRACE_MS)
   const { req, explicitType, queryText } = normalizeSearchRequest(rawReq)
   const parsed = parseCanonicalId(req)
   const priv = Boolean(node?.privateRouting)
   const canAskExternal = !(priv && !cfg.allowExternalOverClearnet)
-  const canUseP2p = !priv && !rawReq._skipP2pMagnets && cfg.shareMagnetIndex !== false && typeof node?.searchMagnets === 'function'
-  const hasIndexers = canAskExternal && cfg.indexers.some(i => i.enabled)
-
-  const [pt, p2pHits, ixRes] = await Promise.all([
-    includePearTube ? searchPearTube(node, parsed, queryText) : Promise.resolve({ library: [], global: [] }),
-    canUseP2p && hasMagnetQuery(parsed, queryText)
-      ? node.searchMagnets({
-          query: queryText,
-          title: req.title || '',
-          id: parsed.id || null,
-          imdbId: parsed.imdbId,
-          mediaType: explicitType || (parsed.season !== null ? 'series' : ''),
-          season: parsed.season ?? 0,
-          episode: parsed.episode ?? 0
-        }).catch(() => [])
-      : Promise.resolve([]),
-    hasIndexers
-      ? searchIndexers(cfg.indexers, {
-          imdbId: parsed.imdbId,
-          type: parsed.type,
-          title: req.title || '',
-          query: queryText,
-          year: req.year || null,
-          season: parsed.season,
-          episode: parsed.episode
-        }, { timeoutMs: 8_000, allowPrivate: allowPrivateUrls })
-      : Promise.resolve({ candidates: [], errors: [] })
-  ])
-
-  const merged = mergeCandidateSources(p2pHits, ixRes.candidates)
-  const withCache = canAskExternal && merged.length
-    ? await checkDebridCache(cfg.debrid, merged, { timeoutMs: 4_000, allowPrivate: allowPrivateUrls })
-    : merged
-  const ranked = rankCandidates(withCache, cfg.ranking)
+  const canUseP2p =
+    !priv &&
+    !rawReq._skipP2pMagnets &&
+    cfg.shareMagnetIndex !== false &&
+    typeof node?.searchMagnets === 'function'
+  const ixReq = {
+    imdbId: parsed.imdbId,
+    type: parsed.type,
+    title: req.title || '',
+    query: queryText,
+    year: req.year || null,
+    season: parsed.season,
+    episode: parsed.episode
+  }
+  const match = indexerMatchSpec(ixReq)
   const meta = { ...parsed, title: req.title || queryText, year: req.year || null }
 
-  if (!priv && cfg.shareMagnetIndex !== false && typeof node?.publishMagnets === 'function') {
-    const toPublish = buildPublishRecords(
-      ranked.filter(c => c.sourceKind === 'external-indexer' && !c.rejected),
-      parsed,
-      req
+  let pt = { library: [], global: [] }
+  let p2pHits = []
+  const extRows = []
+  const errors = []
+  const cachedBy = new Map()
+  const checked = new Set()
+  const pending = new Map()
+  let version = 0
+  let waiters = []
+  let memo = null
+  let resolveDone = null
+  const done = new Promise((resolve) => {
+    resolveDone = resolve
+  })
+
+  function changed() {
+    version++
+    memo = null
+    const w = waiters
+    waiters = []
+    for (const fn of w) fn()
+    if (!pending.size) resolveDone()
+  }
+
+  function track(label, promise, apply, onError = null) {
+    pending.set(label, (pending.get(label) || 0) + 1)
+    Promise.resolve(promise)
+      .then(apply, (err) => onError?.(err))
+      .finally(() => {
+        const n = pending.get(label) - 1
+        if (n > 0) pending.set(label, n)
+        else pending.delete(label)
+        changed()
+      })
+  }
+
+  function checkCache(rows) {
+    if (!canAskExternal || !cfg.debrid?.length) return
+    const fresh = []
+    for (const r of rows) {
+      const h = hashKey(r)
+      if (!h || checked.has(h)) continue
+      checked.add(h)
+      fresh.push({ ...r, infoHash: h })
+    }
+    const ms = Math.min(cacheMs, endsAt - Date.now())
+    if (!fresh.length || ms <= 0) return
+    track(
+      'Debrid cache',
+      withTimeout(
+        checkDebridCache(cfg.debrid, fresh, { timeoutMs: ms, allowPrivate: allowPrivateUrls }),
+        ms,
+        []
+      ),
+      (out) => {
+        for (const c of out) {
+          if (c.cached && c.cachedProviders) cachedBy.set(c.infoHash, c.cachedProviders)
+        }
+      }
     )
-    if (toPublish.length) {
-      await node.publishMagnets(toPublish, { strict: false }).catch(err => { void err })
+  }
+
+  if (includePearTube) {
+    track(
+      'PearTube',
+      withTimeout(searchPearTube(node, parsed, queryText, rawReq._prewarm === true), peerMs, null),
+      (v) => {
+        if (v) pt = v
+      }
+    )
+  }
+  if (canUseP2p && hasMagnetQuery(parsed, queryText)) {
+    track(
+      'PearTube P2P',
+      withTimeout(
+        node
+          .searchMagnets({
+            query: queryText,
+            title: req.title || '',
+            id: parsed.id || null,
+            imdbId: parsed.imdbId,
+            mediaType: explicitType || (parsed.season !== null ? 'series' : ''),
+            season: parsed.season ?? 0,
+            episode: parsed.episode ?? 0
+          })
+          .catch(() => []),
+        peerMs,
+        []
+      ),
+      (hits) => {
+        p2pHits = Array.isArray(hits) ? hits : []
+        checkCache(p2pHits)
+      }
+    )
+  }
+  if (canAskExternal) {
+    const opts = { timeoutMs: indexerMs, allowPrivate: allowPrivateUrls, allowLan: true }
+    for (const ix of activeIndexers(cfg.indexers)) {
+      track(
+        ix.name,
+        withDeadline(searchIndexer(ix, ixReq, opts, match), indexerMs + INDEXER_GRACE_MS),
+        (rows) => {
+          extRows.push(...rows)
+          checkCache(rows)
+        },
+        (err) =>
+          errors.push({ indexer: ix.name, type: ix.type, error: err?.message || String(err) })
+      )
+    }
+  }
+  if (!pending.size) resolveDone()
+
+  if (!priv && cfg.shareMagnetIndex !== false && typeof node?.publishMagnets === 'function') {
+    done.then(() => {
+      const toPublish = buildPublishRecords(
+        snapshot().ranked.filter((c) => c.sourceKind === 'external-indexer' && !c.rejected),
+        parsed,
+        req
+      )
+      // Shared with the P2P index in the background; the search answer never waits for it.
+      if (toPublish.length) node.publishMagnets(toPublish, { strict: false }).catch(() => {})
+    })
+  }
+
+  function snapshot() {
+    if (memo) return memo
+    let extCandidates = dedupeCandidates(extRows)
+    if (
+      !extCandidates.length &&
+      errors.length &&
+      parsed.id &&
+      typeof getCachedCandidatesForId === 'function'
+    ) {
+      const fallback = getCachedCandidatesForId(parsed.id)
+      if (fallback.length) extCandidates = fallback
+    }
+    const merged = mergeCandidateSources(p2pHits, extCandidates).map((c) => {
+      const providers = cachedBy.get(hashKey(c))
+      if (!providers) return c
+      return { ...c, cached: true, cachedProviders: providers, providerHint: providers[0] }
+    })
+    const ranked = rankCandidates(merged, cfg.ranking, match)
+    memo = {
+      ranked,
+      meta,
+      response: formatSearchResponse({
+        parsed,
+        query: queryText || parsed.id || '',
+        library: pt.library,
+        global: pt.global,
+        p2pCount: p2pHits.length,
+        externalCount: extCandidates.length,
+        candidates: ranked,
+        errors: [...errors],
+        homeRelayConfigured: Boolean(cfg.homeRelay.enabled && cfg.homeRelay.url),
+        pending: [...pending.keys()],
+        version
+      })
+    }
+    return memo
+  }
+
+  function waitFor(since, ms) {
+    if (version > since || !pending.size) return Promise.resolve()
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms)
+      timer.unref?.()
+      waiters.push(() => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+
+  // Resolves once anything can be shown (a PearTube hit or a candidate) or every source is done.
+  async function firstResults() {
+    for (;;) {
+      const snap = snapshot()
+      const r = snap.response
+      if (!pending.size || r.candidates.length || r.peartubeHits.length) return snap
+      await waitFor(version, 60_000)
     }
   }
 
   return {
-    ranked,
-    meta,
-    response: formatSearchResponse({
-      parsed,
-      query: queryText || parsed.id || '',
-      library: pt.library,
-      global: pt.global,
-      p2pCount: p2pHits.length,
-      externalCount: ixRes.candidates.length,
-      candidates: ranked,
-      errors: ixRes.errors,
-      homeRelayConfigured: Boolean(cfg.homeRelay.enabled && cfg.homeRelay.url)
-    })
+    done,
+    snapshot,
+    waitFor,
+    firstResults,
+    get version() {
+      return version
+    }
   }
 }
 
+// Every source answered (or timed out): the full ranked result.
+export async function executeUnifiedSearch(opts) {
+  const job = startUnifiedSearch(opts)
+  await job.done
+  return job.snapshot()
+}

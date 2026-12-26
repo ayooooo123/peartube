@@ -14,6 +14,40 @@ struct TvLibraryEntry: Identifiable, Hashable {
     let streamUrl: String
     let sizeBytes: Int64
     let isAudio: Bool
+    let trackTitle: String
+    let artist: String
+    let album: String
+    let artUrl: String
+
+    init(
+        key: String,
+        mediaId: String,
+        title: String,
+        year: String,
+        season: Int?,
+        episode: Int?,
+        streamUrl: String,
+        sizeBytes: Int64,
+        isAudio: Bool,
+        trackTitle: String = "",
+        artist: String = "",
+        album: String = "",
+        artUrl: String = ""
+    ) {
+        self.key = key
+        self.mediaId = mediaId
+        self.title = title
+        self.year = year
+        self.season = season
+        self.episode = episode
+        self.streamUrl = streamUrl
+        self.sizeBytes = sizeBytes
+        self.isAudio = isAudio
+        self.trackTitle = trackTitle
+        self.artist = artist
+        self.album = album
+        self.artUrl = artUrl
+    }
 
     var id: String { key }
     var isSeries: Bool { season != nil || episode != nil }
@@ -78,7 +112,7 @@ final class TvArtworkCache {
         let task = Task<UIImage?, Never> {
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 12)
             req.assumesHTTP3Capable = false
-            req.setValue("PearTubeTV/1.0", forHTTPHeaderField: "User-Agent")
+            req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
             guard let (data, response) = try? await URLSession.shared.data(for: req),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
@@ -156,6 +190,9 @@ final class TvRelayDiscovery: NSObject, ObservableObject, NetServiceBrowserDeleg
 
 // MARK: - Unified Relay + Cinemeta Media Client
 
+let tvBrowserUserAgent =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
 actor TvMediaClient {
     private let session: URLSession
     private let cinemetaBase = "https://v3-cinemeta.strem.io"
@@ -165,6 +202,10 @@ actor TvMediaClient {
         config.timeoutIntervalForRequest = 14
         config.timeoutIntervalForResource = 25
         config.waitsForConnectivity = false
+        // Without an explicit user agent CFNetwork sends the bundle name; send a normal browser one.
+        config.httpAdditionalHeaders = [
+            "User-Agent": tvBrowserUserAgent
+        ]
         self.session = URLSession(configuration: config)
     }
 
@@ -194,6 +235,19 @@ actor TvMediaClient {
             return detail
         }
         return await fetchCinemetaDetail(imdbId: cleanImdb, type: type)
+    }
+
+    /// Relay Similar list. `provisional` is true when the engine's list is not final (film-series
+    /// lookup pending, sources degraded); nil means the relay was not reached.
+    func fetchSimilarCatalog(
+        relayUrl: String?,
+        imdbId: String,
+        type: String,
+        limit: Int = 18
+    ) async -> (items: [TvCatalogItem], provisional: Bool)? {
+        let cleanImdb = TvArtworkURL.extractImdbId(imdbId) ?? imdbId
+        guard !cleanImdb.isEmpty, let relay = cleanBase(relayUrl) else { return nil }
+        return await fetchRelaySimilar(relay: relay, imdbId: cleanImdb, type: type, limit: limit)
     }
 
     // MARK: Relay Endpoints
@@ -253,7 +307,11 @@ actor TvMediaClient {
             let rawStream = (row["streamUrl"] as? String) ?? "/v1/blob?key=\(key)"
             let resolvedStream = TvArtworkURL.resolveLoopbackURL(rawStream, relayUrl: relay)
             let size = (row["size"] as? NSNumber)?.int64Value ?? 0
-            let music = row["music"] != nil
+            let musicObj = row["music"] as? [String: Any]
+            let music = musicObj != nil
+            let trackTitle = (musicObj?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artist = (musicObj?["artist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let artUrl = (musicObj?["artUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return TvLibraryEntry(
                 key: key,
                 mediaId: mediaId,
@@ -263,7 +321,11 @@ actor TvMediaClient {
                 episode: episode,
                 streamUrl: resolvedStream,
                 sizeBytes: size,
-                isAudio: music
+                isAudio: music,
+                trackTitle: trackTitle,
+                artist: artist,
+                album: music ? title : "",
+                artUrl: artUrl
             )
         }
     }
@@ -371,6 +433,25 @@ actor TvMediaClient {
             return nil
         }
         return rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+    }
+
+    private func fetchRelaySimilar(
+        relay: String,
+        imdbId: String,
+        type: String,
+        limit: Int
+    ) async -> (items: [TvCatalogItem], provisional: Bool)? {
+        guard var comps = URLComponents(string: "\(relay)/v1/catalog/similar/\(imdbId)") else { return nil }
+        var items = [URLQueryItem(name: "type", value: type)]
+        if limit > 0 { items.append(URLQueryItem(name: "limit", value: String(limit))) }
+        comps.queryItems = items
+        guard let url = comps.url,
+              let json = await getJSONDict(url: url, timeout: 15),
+              let rows = json["items"] as? [[String: Any]] else {
+            return nil
+        }
+        let parsed = rows.compactMap { parseCatalogItem($0, fallbackType: type, relayUrl: relay) }
+        return (parsed, (json["provisional"] as? Bool) ?? false)
     }
 
     private func fetchRelayDetail(relay: String, imdbId: String, type: String) async -> TvCatalogDetail? {
@@ -569,7 +650,7 @@ actor TvMediaClient {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.assumesHTTP3Capable = false
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("PearTubeTV/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue(tvBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {

@@ -10,17 +10,68 @@ publish = false
 name = "peartube_web"
 crate-type = ["cdylib"]
 
+[features]
+default = ["full"]
+# Full browser engine: all 70+ peartube-media containers, software video/audio/subtitle decoders.
+full = ["lite", "software", "dep:codecs", "dep:oxideav-pixfmt"]
+# Software video output path (YUV/RGBA frame emission + colour conversion); enabled by `full`
+# and the on-demand video codec packs below.
+software = []
+# Instant-start browser core: primary streaming containers (MKV/WebM, MP4/M4V, MPEG-TS),
+# cinema/music audio decoders (AAC, AC-3/E-AC-3, TrueHD, DTS, Opus, MP3, FLAC, LPCM),
+# text & bitmap subtitles, and fMP4/WebM remuxer. Exotic containers or software video
+# decoders upgrade seamlessly on demand to the full module.
+lite = [
+    "dep:oxideav-mkv",
+    "dep:oxideav-mp4",
+    "dep:oxideav-mpegts",
+    "dep:oxideav-aac",
+    "dep:oxideav-ac3",
+    "dep:oxideav-opus",
+    "dep:oxideav-mp3",
+    "dep:oxideav-flac",
+    "dep:codec-mlp",
+    "dep:codec-dca",
+    "dep:codec-lpcm",
+    "dep:subs-text",
+    "dep:subs-bitmap",
+]
+# On-demand software video codec packs: `lite` plus one common decoder family, so a
+# software-decode upgrade downloads ~3 MB instead of the ~9 MB full engine. The full
+# engine still handles legacy codecs and exotic containers.
+video-h264 = ["lite", "software", "dep:oxideav-pixfmt"]
+video-h265 = ["lite", "software", "dep:oxideav-pixfmt"]
+video-vp9 = ["lite", "software", "dep:oxideav-pixfmt", "dep:oxideav-vp8", "dep:oxideav-vp9"]
+video-av1 = ["lite", "software", "dep:oxideav-pixfmt", "dep:oxideav-av1"]
+
 [dependencies]
-serde_json = "1"
 talc = { version = "4.4", default-features = false, features = ["lock_api"] }
-oxideav-core = "*"
-oxideav-pixfmt = "*"
+oxideav-core = { version = "*", features = ["decode-only"] }
+oxideav-pixfmt = { version = "*", features = ["decode-only"], optional = true }
 # The decode-order demux wrapper reads picture order counts straight from the
 # bitstream, so the browser muxes display times instead of decode times.
 oxideav-h264 = "*"
 oxideav-h265 = "*"
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
-audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
+# Core containers, audio decoders, and subtitles for instant-start `lite` tier + lazy `full` fast-path.
+oxideav-mkv = { version = "*", optional = true }
+oxideav-mp4 = { version = "*", optional = true }
+oxideav-mpegts = { version = "*", optional = true }
+oxideav-aac = { version = "*", optional = true }
+oxideav-ac3 = { version = "*", optional = true }
+oxideav-opus = { version = "*", optional = true }
+oxideav-mp3 = { version = "*", optional = true }
+oxideav-flac = { version = "*", optional = true }
+oxideav-vp8 = { version = "*", optional = true }
+oxideav-vp9 = { version = "*", optional = true }
+oxideav-av1 = { version = "*", default-features = false, features = ["decoder", "registry"], optional = true }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+audio-trim = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
+hevc-packets = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
+codec-mlp = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+codec-dca = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+codec-lpcm = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+subs-text = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
+subs-bitmap = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", optional = true }
 
 [lints.clippy]
 todo = "deny"
@@ -32,12 +83,68 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+opt-level = "z"
+
+# Size-optimize every cold crate with LLVM minsize (`"z"`), keeping core runtime + hot decoders at O3.
+[profile.release.package."*"]
+opt-level = "z"
+[profile.release.package.oxideav-core]
 opt-level = 3
+[profile.release.package.talc]
+opt-level = 3
+[profile.release.package.oxideav-h264]
+opt-level = 3
+[profile.release.package.oxideav-h265]
+opt-level = 3
+[profile.release.package.oxideav-mpeg4video]
+opt-level = 3
+[profile.release.package.oxideav-mpeg12video]
+opt-level = 3
+[profile.release.package.codec-wmv]
+opt-level = 3
+[profile.release.package.codec-mlp]
+opt-level = 3
+[profile.release.package.oxideav-aac]
+opt-level = 3
+[profile.release.package.oxideav-ac3]
+opt-level = 3
+[profile.release.package.oxideav-mp3]
+opt-level = 3
+[profile.release.package.oxideav-av1]
+opt-level = "s"
+[profile.release.package.oxideav-vp9]
+opt-level = "s"
+
+# Dedicated minsize profile for `peartube_web_lite.wasm`: cold crates stay at opt-level = "z"
+# while hot audio decoders, core runtime, and the talc allocator run at opt-level = 2.
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+[profile.release-lite.package."*"]
+opt-level = "z"
+[profile.release-lite.package.oxideav-core]
+opt-level = "z"
+[profile.release-lite.package.talc]
+opt-level = 2
+[profile.release-lite.package.oxideav-h264]
+opt-level = "z"
+[profile.release-lite.package.oxideav-h265]
+opt-level = "z"
+[profile.release-lite.package.codec-mlp]
+opt-level = 2
+[profile.release-lite.package.codec-dca]
+opt-level = "z"
+[profile.release-lite.package.oxideav-aac]
+opt-level = "z"
+[profile.release-lite.package.oxideav-ac3]
+opt-level = "s"
+[profile.release-lite.package.oxideav-mp3]
+opt-level = "z"
 
 # BEGIN pin-oxideav
 [patch.crates-io]
 oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aaf6f78f3759ff70b6a4ffd3a2e1c93f35f2" }
-oxideav-ac3 = { git = "https://github.com/OxideAV/oxideav-ac3", rev = "e427c5c0e8d0da184826721065a4abff56efd3a2" }
+oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
 oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }
@@ -64,7 +171,7 @@ oxideav-mp2 = { git = "https://github.com/OxideAV/oxideav-mp2", rev = "9ffa87e91
 oxideav-mp3 = { git = "https://github.com/ayooooo123/oxideav-mp3", rev = "13a559afa158446acba15fa6740d9c07ca068f43" }
 oxideav-mp4 = { git = "https://github.com/ayooooo123/oxideav-mp4", rev = "2c71792cf43838d0d035cdf6f695c861de6967b4" }
 oxideav-mpeg12video = { git = "https://github.com/ayooooo123/oxideav-mpeg12video", rev = "68b0da6efd5f2adf5dd316e7ac686fbb83c79243" }
-oxideav-mpeg4video = { git = "https://github.com/OxideAV/oxideav-mpeg4video", rev = "29af812c7b4e33346b82b0fa53788c87526bc5ea" }
+oxideav-mpeg4video = { git = "https://github.com/ayooooo123/oxideav-mpeg4video", rev = "bec5faf607789276529e115c4fc32c5a50f15c8a" }
 oxideav-mpegts = { git = "https://github.com/ayooooo123/oxideav-mpegts", rev = "73957be6ea8481498817b4b4d0ea16ef0cb282d4" }
 oxideav-ogg = { git = "https://github.com/ayooooo123/oxideav-ogg", rev = "b69dc2d0dcf8707b3312ddd8b927b2312bb24fb0" }
 oxideav-opus = { git = "https://github.com/OxideAV/oxideav-opus", rev = "21b95834607862c92a65854b25d72ca5e5ae0f96" }

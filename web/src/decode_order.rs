@@ -44,8 +44,8 @@ fn packet_charge(packet: &Packet, metadata: &PacketMetadata) -> usize {
 
 /// Wraps a demuxer so H.264/HEVC video packets stamped in decode order leave it
 /// stamped with their presentation times. Every other packet passes through as read.
-pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
-    let mut streams = HashMap::new();
+pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<DecodeOrderDemuxer> {
+    let mut streams = Vec::new();
     for s in inner.streams() {
         if s.params.media_type == MediaType::Video {
             let codec_kind = match s.params.codec_id.as_str() {
@@ -73,23 +73,25 @@ pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
                     }
                 }
 
-                streams.insert(
-                    s.index,
-                    StreamState {
-                        codec,
-                        framing,
-                        reorder: Reorder::new(),
-                        next_packet_id: 0,
-                        hevc_sps,
-                        hevc_pps,
-                        h264_sps,
-                        h264_pps,
-                        held_packets: VecDeque::new(),
-                        first_pic_since_reset: true,
-                        hevc_poc_state: oxideav_h265::poc::PocState::new(),
-                        h264_poc_state: oxideav_h264::poc::PocState::default(),
-                    },
-                );
+                let state = StreamState {
+                    codec,
+                    framing,
+                    reorder: Reorder::new(),
+                    next_packet_id: 0,
+                    hevc_sps,
+                    hevc_pps,
+                    h264_sps,
+                    h264_pps,
+                    held_packets: VecDeque::new(),
+                    first_pic_since_reset: true,
+                    hevc_poc_state: oxideav_h265::poc::PocState::new(),
+                    h264_poc_state: oxideav_h264::poc::PocState::default(),
+                };
+                if let Some((_, existing)) = streams.iter_mut().find(|(i, _)| *i == s.index) {
+                    *existing = state;
+                } else {
+                    streams.push((s.index, state));
+                }
             }
         }
     }
@@ -98,6 +100,7 @@ pub(crate) fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
         inner,
         streams,
         ready_queue: VecDeque::new(),
+        raw_replay: VecDeque::new(),
         last_metadata: PacketMetadata::default(),
         eof: false,
     })
@@ -589,12 +592,79 @@ impl StreamState {
     }
 }
 
-struct DecodeOrderDemuxer {
+pub(crate) struct DecodeOrderDemuxer {
     inner: Box<dyn Demuxer>,
-    streams: HashMap<u32, StreamState>,
+    streams: Vec<(u32, StreamState)>,
     ready_queue: VecDeque<(Packet, PacketMetadata)>,
+    raw_replay: VecDeque<(Packet, PacketMetadata)>,
     last_metadata: PacketMetadata,
     eof: bool,
+}
+
+impl DecodeOrderDemuxer {
+    /// Peeks raw packets directly from `inner` until the first keyframe for `video_idx` arrives,
+    /// storing them in `raw_replay` so subsequent `next_packet()` calls feed them through normal
+    /// decode-order tracking without stalling `pt_open` for `reorder_n` B-frames.
+    pub(crate) fn peek_raw_first_keyframe(&mut self, video_idx: u32, max_packets: usize) -> Option<&[u8]> {
+        for _ in 0..max_packets {
+            let Ok(pkt) = self.inner.next_packet() else {
+                break;
+            };
+            let meta = self.inner.packet_metadata();
+            let is_vkf = pkt.stream_index == video_idx && pkt.flags.keyframe;
+            self.raw_replay.push_back((pkt, meta));
+            if is_vkf {
+                return self.raw_replay.back().map(|(p, _)| p.data.as_slice());
+            }
+        }
+        None
+    }
+    /// Carries already-decided `Mode::Trust` stream states into a replacement demuxer
+    /// (such as the deferred-Cues standby MKV demuxer) so the first seek skips redundant
+    /// NAL/POC re-detection and reorder buffering.
+    pub(crate) fn copy_trust_from(&mut self, other: &Self) {
+        for (idx, src) in &other.streams {
+            if src.reorder.mode == Mode::Trust
+                && let Some((_, dst)) = self.streams.iter_mut().find(|(i, _)| i == idx)
+            {
+                let mut releases = Vec::new();
+                dst.reorder.become_trust(&mut releases);
+                dst.dispatch_releases(&releases, &mut self.ready_queue);
+            }
+        }
+    }
+
+    /// Returns the SPS-declared picture reorder depth (`max_num_reorder_pics` for HEVC,
+    /// `max_num_reorder_frames` for H.264) for `stream_index`, or `0` if unavailable.
+    pub(crate) fn reorder_depth(&self, stream_index: u32) -> usize {
+        let Some((_, st)) = self.streams.iter().find(|(i, _)| *i == stream_index) else {
+            return 0;
+        };
+        match st.codec {
+            CodecKind::Hevc => st
+                .hevc_sps
+                .values()
+                .filter_map(|sps| {
+                    let idx = sps.max_sub_layers_minus1 as usize;
+                    sps.sub_layer_ordering_info
+                        .get(idx)
+                        .map(|info| info.max_num_reorder_pics as usize)
+                })
+                .max()
+                .unwrap_or(0),
+            CodecKind::H264 => st
+                .h264_sps
+                .values()
+                .filter_map(|sps| {
+                    sps.vui
+                        .as_ref()
+                        .and_then(|v| v.bitstream_restriction.as_ref())
+                        .map(|b| b.max_num_reorder_frames as usize)
+                })
+                .max()
+                .unwrap_or(0),
+        }
+    }
 }
 
 impl Demuxer for DecodeOrderDemuxer {
@@ -617,10 +687,16 @@ impl Demuxer for DecodeOrderDemuxer {
                 return Err(Error::Eof);
             }
 
-            match self.inner.next_packet() {
-                Ok(packet) => {
-                    let metadata = self.inner.packet_metadata();
-                    if let Some(stream_state) = self.streams.get_mut(&packet.stream_index) {
+            let next = if let Some((packet, metadata)) = self.raw_replay.pop_front() {
+                Ok((packet, metadata))
+            } else {
+                self.inner.next_packet().map(|p| (p, self.inner.packet_metadata()))
+            };
+            match next {
+                Ok((packet, metadata)) => {
+                    if let Some((_, stream_state)) =
+                        self.streams.iter_mut().find(|(i, _)| *i == packet.stream_index)
+                    {
                         stream_state.process_packet(packet, metadata, &mut self.ready_queue);
                     } else {
                         self.last_metadata = metadata;
@@ -629,7 +705,7 @@ impl Demuxer for DecodeOrderDemuxer {
                 }
                 Err(Error::Eof) => {
                     self.eof = true;
-                    for stream in self.streams.values_mut() {
+                    for (_, stream) in &mut self.streams {
                         stream.handle_eof(&mut self.ready_queue);
                     }
                 }
@@ -643,8 +719,8 @@ impl Demuxer for DecodeOrderDemuxer {
     }
 
     fn set_active_streams(&mut self, indices: &[u32]) {
-        for (&idx, stream) in self.streams.iter_mut() {
-            if !indices.contains(&idx) {
+        for (idx, stream) in &mut self.streams {
+            if !indices.contains(idx) {
                 stream.reset_for_seek();
             }
         }
@@ -653,9 +729,10 @@ impl Demuxer for DecodeOrderDemuxer {
 
     fn seek_to(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
         self.ready_queue.clear();
+        self.raw_replay.clear();
         self.last_metadata = PacketMetadata::default();
         self.eof = false;
-        for stream in self.streams.values_mut() {
+        for (_, stream) in &mut self.streams {
             stream.reset_for_seek();
         }
         self.inner.seek_to(stream_index, pts)
@@ -1496,9 +1573,11 @@ mod tests {
         let mut reorder = Reorder::new();
         let mut releases = Vec::new();
 
-        // 4 pictures with N = 4 (none released by bumping), each charging 10 MiB.
-        // Sum = 40 MiB > 32 MiB VIDEO_MAX_BYTES.
-        let large_bytes = 10 * 1024 * 1024;
+        // 4 pictures with N = 4 (none released by bumping), each charging just over a
+        // quarter of VIDEO_MAX_BYTES, so the fourth takes the held total past the budget
+        // whatever the budget is (this test came from the native engine while its budget was
+        // 32 MiB; this crate's has always been 64 MiB).
+        let large_bytes = super::VIDEO_MAX_BYTES / 4 + 1;
         for i in 0..4 {
             reorder.push(
                 i,

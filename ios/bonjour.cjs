@@ -2,9 +2,14 @@ const EventEmitter = require('bare-events')
 
 // iOS resolves the two declared service types through the system Bonjour daemon.
 // This implements the BonjourAdapter dependency without a multicast entitlement.
+// worklet/hrpc-server.js listens on Bare's 'workerEvent' bus so Bonjour messages
+// travel through the active HRPC (or NDJSON) protocol bridge instead of writing
+// raw bytes onto Bare.IPC and corrupting binary HRPC framing.
 let next = 0
 const handles = new Map()
-const send = msg => Bare.IPC.write(JSON.stringify({ event: 'bonjour', ...msg }) + '\n')
+const send = (msg) => {
+  Bare.emit('workerEvent', { event: 'bonjour', ...msg })
+}
 Bare.on('appEvent', msg => {
   if (msg.event !== 'bonjour') return
   const handle = handles.get(msg.handle)

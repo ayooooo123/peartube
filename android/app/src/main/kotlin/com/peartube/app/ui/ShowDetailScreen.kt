@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
@@ -189,6 +191,23 @@ internal fun ShowDetailScreen(
         ?: fullMeta?.cast?.takeIf { it.isNotEmpty() }
         ?: item.cast
 
+    val similarState by produceState(
+        initialValue = emptyList<CatalogBrowseItem>() to true,
+        key1 = "${item.imdbId}:$isSeries",
+        key2 = genres,
+        key3 = yearInt,
+    ) {
+        value = value.first to true
+        val loaded = model.loadSimilarTitles(
+            imdbId = item.imdbId,
+            mediaType = if (isSeries) "series" else "movie",
+            title = item.title,
+            genres = genres,
+            year = yearInt,
+        )
+        value = loaded to false
+    }
+
     val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) {
         val fromApi = catalogDetail?.episodes.orEmpty()
         val metaEps = fullMeta?.episodes.orEmpty()
@@ -300,7 +319,12 @@ internal fun ShowDetailScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(canvasColor),
+            .background(canvasColor)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            ),
     ) {
         LazyColumn(
             state = listState,
@@ -359,6 +383,7 @@ internal fun ShowDetailScreen(
                             .padding(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        WatchKindPill(if (isSeries) "Show" else "Film")
                         val resolvedLogo = logoBitmap
                         if (resolvedLogo != null) {
                             Image(
@@ -587,9 +612,7 @@ internal fun ShowDetailScreen(
                         val seasonLabel = if (selectedSeason == 0) "Specials" else "Season $selectedSeason"
                         Row(
                             modifier = Modifier
-                                .clip(PillShape)
-                                .background(CardBg)
-                                .opticalFrame(PillShape)
+                                .cardSurface(PillShape)
                                 .then(
                                     if (seasons.size > 1) Modifier.tactilePress { showSeasonSheet = true }
                                     else Modifier,
@@ -642,7 +665,7 @@ internal fun ShowDetailScreen(
                             )
                         }
                         }
-                        HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
+                        HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     }
                 }
 
@@ -669,7 +692,7 @@ internal fun ShowDetailScreen(
                     }
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
                         if (idx > 0) {
-                            HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.35f))
+                            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                         }
                         ScreeningRoomEpisodeCard(
                             ep = ep,
@@ -694,6 +717,17 @@ internal fun ShowDetailScreen(
                             },
                         )
                     }
+                }
+            }
+
+            if (similarState.second || similarState.first.isNotEmpty()) {
+                item(key = "show-similar-titles") {
+                    SimilarTitlesShelf(
+                        items = similarState.first,
+                        loading = similarState.second,
+                        onOpenItem = { sim -> model.openCinemaDetail(sim.toCinemaDiscoverItem()) },
+                        modifier = Modifier.padding(top = 18.dp),
+                    )
                 }
             }
         }
@@ -860,9 +894,7 @@ private fun UpNextSpotlightCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(CardBg)
-            .opticalFrame(shape)
+            .cardSurface(shape)
             .tactilePress(onClick = onPlay)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -873,7 +905,8 @@ private fun UpNextSpotlightCard(
                 .width(108.dp)
                 .height(62.dp)
                 .clip(RoundedCornerShape(9.dp))
-                .background(CardElevated),
+                .background(CardBg)
+                .opticalFrame(RoundedCornerShape(9.dp)),
             contentAlignment = Alignment.Center,
         ) {
             val art = thumbBitmap ?: fallbackBackdrop
@@ -919,7 +952,7 @@ private fun UpNextSpotlightCard(
         Box(
             modifier = Modifier
                 .clip(PillShape)
-                .background(CardElevated)
+                .background(CardBg)
                 .tactilePress(onClick = onSources)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {

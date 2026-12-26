@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -406,9 +407,7 @@ fun ExternalSourcesSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(CardShape)
-                            .background(CardBg)
-                            .opticalFrame(CardShape)
+                            .cardSurface(CardShape)
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -512,9 +511,7 @@ internal fun PearTubeLibrarySourceRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .opticalFrame(CardShape)
+            .cardSurface(CardShape)
             .tactilePress(onClick = onPlay)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -549,9 +546,7 @@ internal fun PearTubeGlobalSourceRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .opticalFrame(CardShape)
+            .cardSurface(CardShape)
             .tactilePress(enabled = hit.magnetUrl.isNotBlank(), onClick = onPlay)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -628,11 +623,10 @@ internal fun ExternalCandidateRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(if (recommended) CardElevated else CardBg)
+            .cardSurface(shape)
             .then(
                 if (recommended) Modifier.border(1.dp, Pearl.copy(alpha = 0.35f), shape)
-                else Modifier.opticalFrame(shape),
+                else Modifier,
             )
             .drawBehind {
                 if (recommended) {
@@ -668,7 +662,10 @@ internal fun ExternalCandidateRow(
                     .size(54.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Bg)
-                    .border(0.75.dp, if (resShort == "4K") Pearl.copy(alpha = 0.28f) else Line, RoundedCornerShape(12.dp)),
+                    .then(
+                        if (resShort == "4K") Modifier.border(0.75.dp, Pearl.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                        else Modifier,
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
@@ -744,7 +741,7 @@ internal fun ExternalCandidateRow(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(if (recommended) Pearl else CardElevated),
+                        .background(if (recommended) Pearl else CardBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (resolving) {
@@ -774,7 +771,7 @@ internal fun ExternalCandidateRow(
         }
 
         if (showRawActions) {
-            HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.5f))
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -927,9 +924,7 @@ fun ExternalStreamingSettingsSection(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(CardBg)
-                        .opticalFrame(CardShape)
+                        .cardSurface(CardShape)
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -952,7 +947,7 @@ fun ExternalStreamingSettingsSection(
                         icon = AddIcon,
                         shape = PillShape,
                         onClick = { activeTray = StreamingTrayState.PickDebrid },
-                        modifier = Modifier.fillMaxWidth().height(42.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                     )
                 }
             } else {
@@ -1003,9 +998,7 @@ fun ExternalStreamingSettingsSection(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(CardShape)
-                    .background(CardBg)
-                    .opticalFrame(CardShape)
+                    .cardSurface(CardShape)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1039,24 +1032,20 @@ fun ExternalStreamingSettingsSection(
                     Row(
                         modifier = Modifier
                             .weight(1f)
-                            .height(44.dp)
-                            .clip(PillShape)
-                            .background(CardBg)
-                            .opticalFrame(PillShape)
+                            .heightIn(min = 44.dp)
+                            .cardSurface(PillShape)
                             .tactilePress { activeTray = StreamingTrayState.PickIndexer }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     ) {
                         Icon(AddIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                        Text("Add Indexer", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Add Indexer", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     Row(
                         modifier = Modifier
-                            .height(44.dp)
-                            .clip(PillShape)
-                            .background(CardBg)
-                            .opticalFrame(PillShape)
+                            .heightIn(min = 44.dp)
+                            .cardSurface(PillShape)
                             .tactilePress(enabled = !busy) {
                                 val hasNyaa = current.indexers.any { it.type.equals(IndexerProviderType.Nyaa.id, ignoreCase = true) }
                                 if (!hasNyaa) {
@@ -1070,12 +1059,12 @@ fun ExternalStreamingSettingsSection(
                                     saveIndexerList(current.indexers + nextItem, msg = "Enabled Nyaa indexer.")
                                 }
                             }
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
-                        Text("Nyaa · 1-Tap", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text("Nyaa · 1-Tap", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             } else {
@@ -1125,9 +1114,7 @@ fun ExternalStreamingSettingsSection(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(CardShape)
-                        .background(CardBg)
-                        .opticalFrame(CardShape)
+                        .cardSurface(CardShape)
                         .tactilePress { activeTray = StreamingTrayState.BitTorrent }
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1165,9 +1152,7 @@ fun ExternalStreamingSettingsSection(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(CardShape)
-                        .background(CardBg)
-                        .opticalFrame(CardShape)
+                        .cardSurface(CardShape)
                         .tactilePress { activeTray = StreamingTrayState.Usenet }
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1207,9 +1192,7 @@ fun ExternalStreamingSettingsSection(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(CardShape)
-                    .background(CardBg)
-                    .opticalFrame(CardShape)
+                    .cardSurface(CardShape)
                     .tactilePress { activeTray = StreamingTrayState.HomeRelay }
                     .padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1261,9 +1244,7 @@ fun ExternalStreamingSettingsSection(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(CardShape)
-                    .background(CardBg)
-                    .opticalFrame(CardShape)
+                    .cardSurface(CardShape)
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             ) {
                 HardwareToggleLine(
@@ -1274,7 +1255,7 @@ fun ExternalStreamingSettingsSection(
                         model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferCached = next).toPatchJson()), null)
                     },
                 )
-                HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 HardwareToggleLine(
                     title = "Prefer HDR / Dolby Vision",
                     checked = current.ranking.preferHdr,
@@ -1283,7 +1264,7 @@ fun ExternalStreamingSettingsSection(
                         model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferHdr = next).toPatchJson()), null)
                     },
                 )
-                HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.5f))
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 HardwareToggleLine(
                     title = "Exclude CAM / TS releases",
                     checked = current.ranking.excludeCam,
@@ -1293,7 +1274,7 @@ fun ExternalStreamingSettingsSection(
                     },
                 )
                 if (privateRouting || current.allowExternalOverClearnet) {
-                    HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.5f))
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     HardwareToggleLine(
                         title = "Allow external providers on Private Routing",
                         checked = current.allowExternalOverClearnet,
@@ -1779,7 +1760,7 @@ fun ExternalStreamingSettingsSection(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(ControlShape)
-                                .background(CardElevated)
+                                .background(CardBg)
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1876,6 +1857,9 @@ fun ExternalStreamingSettingsSection(
                     singleLine = true,
                     label = { Text("Home Relay URL") },
                     placeholder = { Text("http://192.168.1.20:8174") },
+                    supportingText = {
+                        Text("With a URL set, this device also connects directly to that relay when both are at home.")
+                    },
                     shape = CardShape,
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
@@ -1961,7 +1945,7 @@ private fun CompactGlassPill(
     Row(
         modifier = Modifier
             .clip(PillShape)
-            .background(CardElevated)
+            .background(CardBg)
             .tactilePress(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

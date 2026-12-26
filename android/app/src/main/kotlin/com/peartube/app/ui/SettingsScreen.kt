@@ -2,28 +2,31 @@ package com.peartube.app.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,10 +54,13 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -64,23 +70,60 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AppModel
+import com.peartube.app.Diagnostics
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MainActivity
 import com.peartube.app.PodcastImportFormat
 import com.peartube.app.RelayPeerSettings
 import com.peartube.app.ShareImportMode
+import com.peartube.app.StorageDirUsage
+import com.peartube.app.appBuildProvenance
+import com.peartube.app.clampCacheMaxGb
 import com.peartube.app.findFragmentActivity
-import com.peartube.shared.formatBytes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-private enum class SettingsWorkspace(val label: String) {
-    Streaming("Streaming"),
-    Account("Account"),
-    Network("Network"),
-    Media("Media"),
+private enum class SettingsWorkspace(val label: String, val hint: String, val icon: ImageVector) {
+    Playback("Playback", "Bottom bar and MIDI sound", MusicNoteIcon),
+    Media("Storage", "Saved media and cache", DownloadIcon),
+    Streaming("Sources", "Where PearTube looks for things", SearchIcon),
+    Account("Sharing", "Your devices and your library", TvIcon),
+    Network("Relays", "Advanced. Routing and privacy", SettingsIcon),
+    Support("About & support", "Build details and diagnostics", InfoIcon),
+}
+
+@Composable
+private fun SettingsSection(
+    section: SettingsWorkspace,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClick = onToggle)
+            .heightIn(min = 60.dp)
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(section.icon, null, tint = Ink, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(section.label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(section.hint, color = Dim, fontSize = 13.sp)
+        }
+        Icon(if (expanded) ChevronUpIcon else MinimizeIcon, null, tint = Dim, modifier = Modifier.size(18.dp))
+    }
+    if (expanded) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            content()
+        }
+    }
+    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 }
 
 private enum class SettingsTray {
@@ -91,6 +134,36 @@ private enum class SettingsTray {
     RelayMode,
 }
 
+private const val MEDIA_GB = 1_000_000_000L
+
+private fun mediaSize(bytes: Long): String = when {
+    bytes >= MEDIA_GB -> "%.1f GB".format(Locale.ROOT, bytes.toDouble() / MEDIA_GB)
+    bytes >= 1_000_000L -> "%.1f MB".format(Locale.ROOT, bytes / 1_000_000.0)
+    bytes >= 1_000L -> "${(bytes + 500) / 1_000} KB"
+    else -> "${bytes.coerceAtLeast(0L)} B"
+}
+
+@Composable
+private fun StorageFolders(label: String, folders: List<StorageDirUsage>) {
+    if (folders.none { it.bytes > 0 }) return
+    Text(label, color = Dim, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+    for (folder in folders) {
+        if (folder.bytes <= 0) continue
+        Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                folder.name,
+                modifier = Modifier.weight(1f),
+                color = Ink,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(mediaSize(folder.bytes), color = Ink, fontSize = 12.sp, style = TabularNumStyle)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(model: AppModel) {
     val settings by model.settings.collectAsState()
@@ -98,19 +171,20 @@ fun SettingsScreen(model: AppModel) {
     val shareImportMode by model.shareImportMode.collectAsState()
     val podcastImportFormat by model.podcastImportFormat.collectAsState()
 
-    var workspaceName by rememberSaveable { mutableStateOf(SettingsWorkspace.Streaming.name) }
+    val workspaceName by model.settingsWorkspaceName.collectAsState()
     val workspace = remember(workspaceName) {
         SettingsWorkspace.entries.firstOrNull { it.name == workspaceName } ?: SettingsWorkspace.Streaming
     }
+    var expanded by rememberSaveable(workspace) { mutableStateOf(listOf(workspace)) }
+    val scroll = rememberScrollState()
     var activeTray by remember { mutableStateOf<SettingsTray?>(null) }
 
-    var tracker by rememberSaveable { mutableStateOf(settings.tracker) }
     var sources by rememberSaveable { mutableStateOf(settings.sources.joinToString("\n") { it.key }) }
     var relays by rememberSaveable { mutableStateOf(settings.relayThrough.joinToString(", ")) }
     var bootstrap by rememberSaveable { mutableStateOf(settings.bootstrap.joinToString(", ")) }
     var lan by rememberSaveable { mutableStateOf(settings.lanDiscovery) }
     var privateRouting by rememberSaveable { mutableStateOf(settings.privateRouting) }
-    var cacheMaxGb by rememberSaveable { mutableStateOf(settings.cacheMaxGb) }
+    var cacheMaxGb by rememberSaveable { mutableStateOf(clampCacheMaxGb(settings.cacheMaxGb)) }
     var problem by remember { mutableStateOf<String?>(null) }
 
     var relayDraft by remember { mutableStateOf(RelayPeerSettings()) }
@@ -119,8 +193,9 @@ fun SettingsScreen(model: AppModel) {
     val relayScope = rememberCoroutineScope()
     val apiBase = status?.apiUrl?.trim().orEmpty()
 
-    LaunchedEffect(activeTray, workspace, apiBase) {
-        if ((activeTray != SettingsTray.RelayMode && workspace != SettingsWorkspace.Network) || apiBase.isEmpty()) return@LaunchedEffect
+    val showingNetwork = SettingsWorkspace.Network in expanded
+    LaunchedEffect(activeTray, showingNetwork, apiBase) {
+        if ((activeTray != SettingsTray.RelayMode && !showingNetwork) || apiBase.isEmpty()) return@LaunchedEffect
         relayBusy = true
         LoopbackApi { apiBase }.getRelaySettings()
             .onSuccess { relayDraft = it }
@@ -131,7 +206,14 @@ fun SettingsScreen(model: AppModel) {
     val bankSelected by model.soundFontSelected.collectAsState()
     val bankBusy by model.soundFontBusy.collectAsState()
     val bankError by model.soundFontError.collectAsState()
+    val storageBreakdown by model.storageBreakdown.collectAsState()
+    val storageBreakdownBusy by model.storageBreakdownBusy.collectAsState()
+    val storageBreakdownError by model.storageBreakdownError.collectAsState()
+    val pinnedItems by model.pinnedItems.collectAsState()
+    val stagedCopies by model.stagedCopies.collectAsState()
     val identity by model.identity.collectAsState()
+    val revokingWriterKey by model.revokingWriterKey.collectAsState()
+    val linkedDeviceError by model.linkedDeviceError.collectAsState()
     val accountSync by model.accountSyncStatus.collectAsState()
     val pairBusy by model.pairBusy.collectAsState()
     val vault by model.vaultStatus.collectAsState()
@@ -175,14 +257,13 @@ fun SettingsScreen(model: AppModel) {
     val savedSourcesText = remember(settings.sources) { settings.sources.joinToString("\n") { it.key } }
     val savedRelaysText = remember(settings.relayThrough) { settings.relayThrough.joinToString(", ") }
     val savedBootstrapText = remember(settings.bootstrap) { settings.bootstrap.joinToString(", ") }
-    val hasPendingNodeChanges = tracker.trim() != settings.tracker.trim() ||
-        sources.trim() != savedSourcesText.trim() ||
+    val hasPendingNodeChanges = sources.trim() != savedSourcesText.trim() ||
         relays.trim() != savedRelaysText.trim() ||
         bootstrap.trim() != savedBootstrapText.trim() ||
         lan != settings.lanDiscovery ||
         privateRouting != settings.privateRouting
 
-    fun saveSettings() {
+    fun saveSettings(clearLegacyTracker: Boolean = false) {
         scope.launch {
             problem = try {
                 val currentMetaSources = if (metaState.sources.isNotEmpty()) {
@@ -193,7 +274,7 @@ fun SettingsScreen(model: AppModel) {
                 val currentP2pOnly = metaState.p2pOnlyMetadata
                 val currentSeedFull = metaState.seedFullMetadata
                 val raw = JSONObject()
-                    .put("tracker", tracker)
+                    .put("tracker", if (clearLegacyTracker) "" else settings.tracker)
                     .put("sources", sources)
                     .put("relayThrough", relays)
                     .put("bootstrap", bootstrap)
@@ -210,7 +291,6 @@ fun SettingsScreen(model: AppModel) {
                     seedFullMetadata = normalized.seedFullMetadata || currentSeedFull,
                 )
                 model.save(merged)
-                tracker = merged.tracker
                 sources = merged.sources.joinToString("\n") { it.key }
                 relays = merged.relayThrough.joinToString(", ")
                 bootstrap = merged.bootstrap.joinToString(", ")
@@ -233,39 +313,19 @@ fun SettingsScreen(model: AppModel) {
             .navigationBarsPadding(),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Clean Minimal Header: Circular Back + Settings + Subtle Status/Bar Pill
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 6.dp, end = 20.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .semantics { contentDescription = "Back" }
-                        .tactilePress { model.popScreen() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
-                }
-                Text(
-                    text = "Settings",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp,
-                    color = Ink,
-                    modifier = Modifier.weight(1f),
-                )
+                CinemaIcon(ChevronLeftIcon, "Back", Ink) { model.popScreen() }
                 Row(
                     modifier = Modifier
                         .clip(PillShape)
                         .background(CardBg)
                         .tactilePress {
-                            workspaceName = if (peers > 0L) SettingsWorkspace.Network.name else SettingsWorkspace.Media.name
+                            expanded = listOf(if (peers > 0L) SettingsWorkspace.Network else SettingsWorkspace.Playback)
+                            scope.launch { scroll.scrollTo(0) }
                         }
                         .padding(horizontal = 11.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -288,31 +348,21 @@ fun SettingsScreen(model: AppModel) {
                 }
             }
 
-            // Gliding 4-Workspace Rail (sole bright Pearl rail on the screen)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 16.dp),
-            ) {
-                val workspaces = SettingsWorkspace.entries
-                GlidingSegmentedRail(
-                    labels = workspaces.map { it.label },
-                    selectedIndex = workspaces.indexOf(workspace).coerceAtLeast(0),
-                    onSelect = { workspaceName = workspaces[it].name },
-                    height = 42.dp,
-                )
-            }
-
-            // Airy Workspace Canvas (20dp margins, 28dp section cadence directly on OLED Bg)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll)
                     .padding(horizontal = 20.dp)
                     .padding(top = 6.dp, bottom = if (hasPendingNodeChanges) 96.dp else 36.dp),
-                verticalArrangement = Arrangement.spacedBy(28.dp),
             ) {
+                Text(
+                    text = "Settings",
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                    color = Ink,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
                 problem?.let { err ->
                     Text(
                         text = err,
@@ -326,18 +376,49 @@ fun SettingsScreen(model: AppModel) {
                     )
                 }
 
-                AnimatedContent(
-                    targetState = workspace,
-                    transitionSpec = { fadeIn() togetherWith fadeOut() },
-                    label = "settingsWorkspace",
-                ) { currentTab ->
-                    Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                for (currentTab in SettingsWorkspace.entries) {
+                    val open = currentTab in expanded
+                    SettingsSection(currentTab, open, onToggle = {
+                        expanded = if (open) expanded - currentTab else expanded + currentTab
+                    }) {
                         when (currentTab) {
                             SettingsWorkspace.Streaming -> {
-                                ExternalStreamingSettingsSection(model = model)
+                                SourceSettings(model, onAdded = {
+                                    if (SettingsWorkspace.Account !in expanded) expanded = expanded + SettingsWorkspace.Account
+                                }) {
+                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
+                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
+                                    Column(Modifier.fillMaxWidth().cardSurface(CardShape)) {
+                                        GroupedTrayRow(
+                                            title = "Channel Keys",
+                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed" else "Followed channel links",
+                                            statusDot = if (settings.sources.isNotEmpty()) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.ChannelKeys },
+                                        )
+                                        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = 0.5.dp, color = ListDivider)
+                                        GroupedTrayRow(
+                                            title = "Soulseek Network",
+                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
+                                            statusDot = if (isSlskConnected) Accent else Line,
+                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                        )
+                                    }
+                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
+                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    ExternalStreamingSettingsSection(model = model)
+                                }
                             }
 
                             SettingsWorkspace.Account -> {
+                                Column(Modifier.padding(start = 32.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (identity == null) Text("Device list unavailable", color = Dim, fontSize = 13.sp)
+                                    QuietActionButton(
+                                        text = if (pairBusy) "Preparing…" else "Link a device",
+                                        icon = AddIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.startAddDevice() },
+                                    )
+                                }
                                 // 01 · VAULT SECURITY PLATE (Mullvad / Opal architectural plate)
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     val vaultAccent = when {
@@ -358,9 +439,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape)
+                                            .cardSurface(CardShape)
                                             .drawBehind {
                                                 drawRect(vaultAccent, Offset.Zero, Size(size.width, 2.5.dp.toPx()))
                                             }
@@ -414,12 +493,12 @@ fun SettingsScreen(model: AppModel) {
                                         when {
                                             !vault.configured || (!vault.locked && !model.vaultKeychain.hasStoredKey()) -> {
                                                 HeroPrimaryButton(
-                                                    text = if (vaultBusy) "Protecting…" else "Protect Vault with Biometrics / PIN",
+                                                    text = if (vaultBusy) "Protecting…" else "Protect with Biometrics / PIN",
                                                     icon = LockIcon,
                                                     enabled = !vaultBusy && activity != null,
                                                     shape = PillShape,
                                                     onClick = { activity?.let(model::enableBiometricVault) },
-                                                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                                                 )
                                             }
                                             vault.locked -> {
@@ -436,6 +515,7 @@ fun SettingsScreen(model: AppModel) {
                                                     text = if (vaultBusy) "Locking…" else "Lock Vault Now",
                                                     icon = LockIcon,
                                                     enabled = !vaultBusy,
+                                                    containerColor = CardBg,
                                                     onClick = model::lockVaultNow,
                                                     modifier = Modifier.fillMaxWidth(),
                                                 )
@@ -484,12 +564,14 @@ fun SettingsScreen(model: AppModel) {
                                     val ownerCount = remember(linkedWriters) {
                                         linkedWriters.count { it.role.equals("owner", ignoreCase = true) }
                                     }
+                                    val hasAccountAdmin = identity?.role.equals("owner", ignoreCase = true) ||
+                                        (vault.configured && !vault.locked)
                                     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
                                         linkedWriters.forEachIndexed { idx, writer ->
-                                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = Line.copy(alpha = 0.45f))
+                                            if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                                             val customAlias = writer.alias.takeIf { it.isNotBlank() && !it.equals("primary", ignoreCase = true) }
                                             val label = customAlias ?: if (writer.selfDevice) "This device" else "Device ${writer.key.take(6)}"
-                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1)
+                                            val canRemove = !writer.selfDevice && (!writer.role.equals("owner", ignoreCase = true) || ownerCount > 1 || hasAccountAdmin)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -526,21 +608,34 @@ fun SettingsScreen(model: AppModel) {
                                                         }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                                 ) {
-                                                    Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                                    Text("Rename", color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                                                 }
                                                 if (canRemove) {
+                                                    val isRevoking = revokingWriterKey == writer.key
                                                     Box(
                                                         modifier = Modifier
                                                             .clip(PillShape)
-                                                            .background(Danger.copy(alpha = 0.14f))
-                                                            .tactilePress { model.revokeLinkedWriter(writer.key) }
+                                                            .background(Danger.copy(alpha = if (isRevoking) 0.08f else 0.14f))
+                                                            .tactilePress(enabled = revokingWriterKey == null) {
+                                                                model.revokeLinkedWriter(writer.key)
+                                                            }
                                                             .padding(horizontal = 10.dp, vertical = 6.dp),
                                                     ) {
-                                                        Text("Revoke", color = Danger, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                                        Text(
+                                                            text = if (isRevoking) "Removing…" else "Remove",
+                                                            color = Danger,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
                                                     }
                                                 }
                                             }
                                         }
+                                    }
+                                    linkedDeviceError?.let {
+                                        Text(it, color = Danger, fontSize = 12.5.sp)
                                     }
                                     renameTarget?.let { (targetKey, currentLabel) ->
                                         AlertDialog(
@@ -553,6 +648,7 @@ fun SettingsScreen(model: AppModel) {
                                                     onValueChange = { renameDraft = it },
                                                     singleLine = true,
                                                     placeholder = { Text(currentLabel, color = Dim) },
+                                                    colors = fieldColors(),
                                                     modifier = Modifier.fillMaxWidth(),
                                                 )
                                             },
@@ -570,77 +666,52 @@ fun SettingsScreen(model: AppModel) {
                                             },
                                         )
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        HeroPrimaryButton(
-                                            text = if (pairBusy) "Preparing…" else "Link Device",
-                                            icon = DevicesIcon,
-                                            enabled = !pairBusy,
-                                            shape = PillShape,
-                                            onClick = { model.startAddDevice() },
-                                            modifier = Modifier.weight(1f).height(44.dp),
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .height(44.dp)
-                                                .clip(PillShape)
-                                                .background(CardBg)
-                                                .opticalFrame(PillShape)
-                                                .tactilePress(enabled = !pairBusy) { model.openLinkDeviceSheet() },
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            ) {
-                                                Icon(QrCodeScannerIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                                                Text("Join Device", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                            }
-                                        }
-                                    }
+                                    PrimaryBrandButton(
+                                        text = "Link a TV",
+                                        icon = QrCodeScannerIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.openLinkTvSheet() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    QuietActionButton(
+                                        text = "Join Device",
+                                        icon = QrCodeScannerIcon,
+                                        enabled = !pairBusy,
+                                        onClick = { model.openLinkDeviceSheet() },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
                                 }
 
-                                // 03 · CHANNELS & SOULSEEK (Single Unified Hairline Plate)
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    EngravedSectionHeader(
-                                        index = "03",
-                                        title = "Channels & Music",
-                                        statusText = if (settings.sources.isNotEmpty()) "${settings.sources.size} FOLLOWED" else null,
-                                        statusColor = Accent,
-                                    )
-                                    val connectedUser = slskPlugin?.user?.takeIf { it.isNotBlank() } ?: soulseek.username
-                                    val isSlskConnected = (slskPlugin?.connected == true || soulseek.isConfigured) && connectedUser.isNotBlank()
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
-                                    ) {
-                                        GroupedTrayRow(
-                                            title = "Channel Keys",
-                                            subtitle = if (settings.sources.isNotEmpty()) "${settings.sources.size} followed · Primary channel" else "Primary channel & followed links",
-                                            statusDot = if (settings.sources.isNotEmpty() || tracker.isNotBlank()) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.ChannelKeys },
-                                        )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
-                                        )
-                                        GroupedTrayRow(
-                                            title = "Soulseek Network",
-                                            subtitle = if (isSlskConnected) "Connected as $connectedUser" else "Offline · Tap to sign in",
-                                            statusDot = if (isSlskConnected) Accent else Line,
-                                            onClick = { activeTray = SettingsTray.Soulseek },
+                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = ShareImportMode.entries.map { it.label },
+                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
+                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
+                                            subtle = true,
                                         )
                                     }
-                                    soulseekError?.let { Text(it, color = Danger, fontSize = 12.5.sp) }
-                                    soulseekMessage?.let { Text(it, color = Accent, fontSize = 12.5.sp) }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                                        GlidingSegmentedRail(
+                                            labels = PodcastImportFormat.entries.map { it.label },
+                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
+                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
+                                            subtle = true,
+                                        )
+                                    }
                                 }
                             }
 
                             SettingsWorkspace.Network -> {
+                                QuietActionButton(
+                                    text = "Add a relay",
+                                    icon = AddIcon,
+                                    onClick = { activeTray = SettingsTray.RelaysBootstrap },
+                                    modifier = Modifier.padding(start = 32.dp),
+                                )
                                 // 01 · MULLVAD / WARP DIRECT-CONTROL ROUTING MATRIX
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     EngravedSectionHeader(
@@ -659,11 +730,10 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(114.dp)
-                                                .clip(lanShape)
-                                                .background(if (lan) CardElevated else CardBg)
+                                                .cardSurface(lanShape)
                                                 .then(
                                                     if (lan) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), lanShape)
-                                                    else Modifier.opticalFrame(lanShape),
+                                                    else Modifier,
                                                 )
                                                 .tactilePress { lan = !lan }
                                                 .padding(14.dp),
@@ -689,11 +759,10 @@ fun SettingsScreen(model: AppModel) {
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .height(114.dp)
-                                                .clip(privShape)
-                                                .background(if (privateRouting) CardElevated else CardBg)
+                                                .cardSurface(privShape)
                                                 .then(
                                                     if (privateRouting) Modifier.border(0.75.dp, Warn.copy(alpha = 0.55f), privShape)
-                                                    else Modifier.opticalFrame(privShape),
+                                                    else Modifier,
                                                 )
                                                 .tactilePress { privateRouting = !privateRouting }
                                                 .padding(14.dp),
@@ -748,9 +817,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
+                                            .cardSurface(CardShape),
                                     ) {
                                         GroupedTrayRow(
                                             title = "P2P Metadata Sources",
@@ -761,7 +828,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
@@ -775,7 +842,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                             HardwareToggleLine(
@@ -797,9 +864,7 @@ fun SettingsScreen(model: AppModel) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape),
+                                            .cardSurface(CardShape),
                                     ) {
                                         GroupedTrayRow(
                                             title = "Blind Relays & Bootstrap",
@@ -810,7 +875,7 @@ fun SettingsScreen(model: AppModel) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             thickness = 0.5.dp,
-                                            color = Line.copy(alpha = 0.55f),
+                                            color = ListDivider,
                                         )
                                         GroupedTrayRow(
                                             title = "Full Relay Mode",
@@ -823,7 +888,316 @@ fun SettingsScreen(model: AppModel) {
                             }
 
                             SettingsWorkspace.Media -> {
-                                // 01 · BOTTOM BAR LAB (Live 3-Style Switcher for Optical Loupe, Hi-Fi Monolith & Kinetic Pendulum)
+                                // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    LaunchedEffect(Unit) {
+                                        model.refreshPins()
+                                        model.refreshStagedCopies()
+                                    }
+                                    val choices = listOf(5, 10, 25, 50, 100, 0)
+                                    val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
+                                    val cachedBytes = status?.cachedBytes ?: 0L
+                                    val ownedBytes = (status?.blobBytes ?: 0L).coerceAtLeast(0L)
+                                    // The engine reports the union of pinned and kept copies, excluding owned media.
+                                    val heldBytes = (status?.pinnedBytes ?: 0L).coerceAtLeast(0L)
+                                    val savedBytes = ownedBytes + heldBytes.coerceAtMost(Long.MAX_VALUE - ownedBytes)
+                                    val progress = if (cacheMaxGb > 0) {
+                                        (cachedBytes.toFloat() / (cacheMaxGb * MEDIA_GB)).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                    EngravedSectionHeader(
+                                        index = "02",
+                                        title = "Storage & Cache",
+                                        statusText = if (cacheMaxGb == 0) "UNLIMITED" else "$cacheMaxGb GB CAP",
+                                        statusColor = Pearl,
+                                    )
+                                    Text(
+                                        text = "SAVED ON DEVICE",
+                                        color = Dim,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = mediaSize(savedBytes),
+                                            color = Ink,
+                                            fontSize = 24.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-0.6).sp,
+                                            style = TabularNumStyle,
+                                        )
+                                        Text(
+                                            text = "KEPT UNTIL YOU REMOVE IT",
+                                            color = Dim,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(bottom = 4.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = "Your channel: ${mediaSize(ownedBytes)} · Pinned and kept: ${mediaSize(heldBytes)}",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                    )
+                                    if (pinnedItems.isNotEmpty()) {
+                                        val shownPins = pinnedItems.sortedByDescending { it.at }.take(30)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .cardSurface(CardShape)
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            shownPins.forEach { pin ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Text(
+                                                            text = pin.title.ifBlank { pin.id.ifBlank { pin.key } },
+                                                            color = Ink,
+                                                            fontSize = 13.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        Text(
+                                                            text = if (pin.size > 0L && pin.localBytes < pin.size) {
+                                                                "${mediaSize(pin.localBytes)} of ${mediaSize(pin.size)} · Downloading…"
+                                                            } else {
+                                                                mediaSize(pin.size.coerceAtLeast(pin.localBytes))
+                                                            },
+                                                            color = Dim,
+                                                            fontSize = 11.sp,
+                                                            fontFamily = FontFamily.Monospace,
+                                                            maxLines = 1,
+                                                        )
+                                                    }
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .cardSurface(PillShape)
+                                                            .tactilePress { model.unpinKey(pin.key) }
+                                                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                                                    ) {
+                                                        Text(
+                                                            text = "Remove",
+                                                            color = Warn,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (pinnedItems.size > shownPins.size) {
+                                                Text(
+                                                    text = "+${pinnedItems.size - shownPins.size} more",
+                                                    color = Dim,
+                                                    fontSize = 11.5.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "VOLUNTEER CACHE",
+                                        color = Dim,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.Bottom,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = mediaSize(cachedBytes),
+                                            color = Ink,
+                                            fontSize = 36.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = (-1.1).sp,
+                                            style = TabularNumStyle,
+                                        )
+                                        Text(
+                                            text = if (cacheMaxGb == 0) "OF UNLIMITED" else "OF $cacheMaxGb GB",
+                                            color = Dim,
+                                            fontSize = 11.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(bottom = 6.dp),
+                                        )
+                                    }
+                                    DiscreteLedBar(
+                                        fraction = progress,
+                                        segments = 24,
+                                        modifier = if (cacheMaxGb > 0) Modifier.progressSemantics(progress) else Modifier,
+                                        activeColor = BrandHover,
+                                        warnColor = Warn,
+                                        barHeight = 8.dp,
+                                    )
+                                    GlidingSegmentedRail(
+                                        labels = choiceLabels,
+                                        selectedIndex = choices.indexOf(cacheMaxGb).coerceAtLeast(0),
+                                        onSelect = { idx ->
+                                            val gb = choices[idx]
+                                            cacheMaxGb = gb
+                                            model.setCacheLimit(gb)
+                                        },
+                                        subtle = true,
+                                        modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
+                                    )
+                                    Text(
+                                        text = "Space you lend to the network. Downloads don't count toward it.",
+                                        color = Dim,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.5.sp,
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        if (model.supportsStorageBreakdown) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .cardSurface(PillShape)
+                                                    .tactilePress(enabled = !storageBreakdownBusy) {
+                                                        model.inspectStorageBreakdown()
+                                                    }
+                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (storageBreakdownBusy) "Inspecting…" else "Inspect Storage",
+                                                    color = Ink,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .cardSurface(PillShape)
+                                                .tactilePress(enabled = !storageBreakdownBusy) {
+                                                    model.clearCache(null)
+                                                }
+                                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                                        ) {
+                                            Text(
+                                                text = "Clear Cache",
+                                                color = Warn,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                        if (storageBreakdown != null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .cardSurface(PillShape)
+                                                    .tactilePress {
+                                                        // Copy the totals that the model holds at the tap: a clear can drop
+                                                        // the shown ones before this screen draws again.
+                                                        val report = model.storageBreakdown.value ?: return@tactilePress
+                                                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("PearTube Storage Breakdown", report.rawJson))
+                                                        model.notice.value = "Copied storage breakdown JSON"
+                                                    }
+                                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                                            ) {
+                                                Text(
+                                                    text = "Copy JSON",
+                                                    color = Dim,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "Clear Cache frees the volunteer cache. It never removes downloads.",
+                                        color = Dim,
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                    )
+                                    stagedCopies?.takeIf { it.files > 0 }?.let { staged ->
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = "Downloaded files · ${mediaSize(staged.bytes)}",
+                                                color = Ink,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                style = TabularNumStyle,
+                                            )
+                                            if (staged.copyBytes > 0L) {
+                                                StagedFilesRow(
+                                                    text = "${mediaSize(staged.copyBytes)} also stored in full in your library.",
+                                                    action = "Delete Copies",
+                                                    onClick = { model.dropStagedCopies() },
+                                                )
+                                            }
+                                            val kept = staged.bytes - staged.copyBytes
+                                            if (kept > 0L) {
+                                                Text(
+                                                    text = "${mediaSize(kept)} kept because no complete library copy was found on this device.",
+                                                    color = Dim,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 16.sp,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    storageBreakdownError?.let {
+                                        Text(it, color = Danger, fontSize = 12.sp)
+                                    }
+                                    storageBreakdown?.let { report ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .cardSurface(CardShape)
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "CORESTORE DISK (${report.activeStorageFolder.ifBlank { "active" }})",
+                                                color = Dim,
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            Text(
+                                                text = "DB ${mediaSize(report.corestoreDiskBytes)} · .blob ${mediaSize(report.blobFileBytes)} (${report.blobFileCount}) · .sst ${mediaSize(report.sstBytes)} · WAL ${mediaSize(report.walBytes)}",
+                                                color = Ink,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            if (report.rocksdbLiveBytes != null && report.rocksdbDeadEstimateBytes != null) {
+                                                Text(
+                                                    text = "RocksDB live ${mediaSize(report.rocksdbLiveBytes)} · dead est ${mediaSize(report.rocksdbDeadEstimateBytes)}",
+                                                    color = Dim,
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                )
+                                            }
+                                            Text(
+                                                text = "CORES (${report.totalCores}): owned ${mediaSize(report.owned.localBytes)} (${report.owned.nonEmptyCount}) · catalog ${mediaSize(report.cachedCatalog.localBytes)} (${report.cachedCatalog.nonEmptyCount}) · kept ${mediaSize(report.kept.localBytes)} · pinned ${mediaSize(report.pinned.localBytes)} (${report.pinned.nonEmptyCount})",
+                                                color = Ink,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            val unavailSuffix = if (report.unavailableCount > 0) " · ${report.unavailableCount} unreadable" else ""
+                                            Text(
+                                                text = "LRU unindexed ${mediaSize(report.cachedLruUnindexed.localBytes)} (${report.cachedLruUnindexed.nonEmptyCount}) · system ${mediaSize(report.channelOrSystem.localBytes)} (${report.channelOrSystem.count}) · unclassified ${mediaSize(report.unclassified.localBytes)} (${report.unclassified.nonEmptyCount})$unavailSuffix",
+                                                color = if (report.unclassified.localBytes > 0L || report.cachedLruUnindexed.localBytes > 0L || report.unavailableCount > 0) Warn else Dim,
+                                                fontSize = 11.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                            )
+                                            StorageFolders("STORAGE FOLDERS", report.storageSubdirs)
+                                            StorageFolders("APP DIRS", report.androidDirs)
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsWorkspace.Playback -> {
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     val styles = NavbarStyle.entries
                                     val activeStyle = NavbarLabState.style
@@ -844,12 +1218,7 @@ fun SettingsScreen(model: AppModel) {
                                         height = 42.dp,
                                         subtle = true,
                                     )
-                                    Text(
-                                        text = activeStyle.summary,
-                                        color = Dim,
-                                        fontSize = 12.5.sp,
-                                        lineHeight = 17.5.sp,
-                                    )
+                                    Text(activeStyle.summary, color = Dim, fontSize = 12.5.sp, lineHeight = 17.5.sp)
                                     if (activeStyle == NavbarStyle.KineticPendulum) {
                                         HardwareToggleLine(
                                             title = "Anchor Pendulum on right thumb",
@@ -861,90 +1230,9 @@ fun SettingsScreen(model: AppModel) {
                                         )
                                     }
                                 }
-
-                                // 02 · TEENAGE ENGINEERING 24-SEGMENT STORAGE RULER
-                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    val choices = listOf(5, 10, 25, 50, 100, 0)
-                                    val choiceLabels = listOf("5G", "10G", "25G", "50G", "100G", "∞")
-                                    val cachedBytes = status?.cachedBytes ?: 0L
-                                    val progress = if (cacheMaxGb > 0) {
-                                        (cachedBytes.toFloat() / (cacheMaxGb.toLong() * 1_000_000_000L).toFloat()).coerceIn(0f, 1f)
-                                    } else {
-                                        0f
-                                    }
-                                    EngravedSectionHeader(
-                                        index = "02",
-                                        title = "Storage & Cache",
-                                        statusText = if (cacheMaxGb == 0) "UNLIMITED" else "$cacheMaxGb GB CAP",
-                                        statusColor = Pearl,
-                                    )
-                                    Row(
-                                        verticalAlignment = Alignment.Bottom,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Text(
-                                            text = if (cachedBytes > 0L) formatBytes(cachedBytes) else "0 B",
-                                            color = Ink,
-                                            fontSize = 36.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = (-1.1).sp,
-                                            style = TabularNumStyle,
-                                        )
-                                        Text(
-                                            text = if (cacheMaxGb == 0) "OF UNLIMITED" else "OF $cacheMaxGb GB",
-                                            color = Dim,
-                                            fontSize = 11.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.padding(bottom = 6.dp),
-                                        )
-                                    }
-                                    DiscreteLedBar(
-                                        fraction = progress,
-                                        segments = 24,
-                                        activeColor = BrandHover,
-                                        warnColor = Warn,
-                                        barHeight = 8.dp,
-                                    )
-                                    GlidingSegmentedRail(
-                                        labels = choiceLabels,
-                                        selectedIndex = choices.indexOf(cacheMaxGb).coerceAtLeast(0),
-                                        onSelect = { idx ->
-                                            val gb = choices[idx]
-                                            cacheMaxGb = gb
-                                            model.setCacheLimit(gb)
-                                        },
-                                        subtle = true,
-                                        modifier = Modifier.testTag(ContractIds.settingsCacheMaxGb),
-                                    )
-                                }
-
-                                // 03 · SMART SHARING & IMPORTS
-                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                    EngravedSectionHeader(index = "03", title = "Smart Sharing")
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Shared links", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = ShareImportMode.entries.map { it.label },
-                                            selectedIndex = ShareImportMode.entries.indexOf(shareImportMode).coerceAtLeast(0),
-                                            onSelect = { model.setShareImportMode(ShareImportMode.entries[it]) },
-                                            subtle = true,
-                                        )
-                                    }
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text("Podcasts & long talks", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
-                                        GlidingSegmentedRail(
-                                            labels = PodcastImportFormat.entries.map { it.label },
-                                            selectedIndex = PodcastImportFormat.entries.indexOf(podcastImportFormat).coerceAtLeast(0),
-                                            onSelect = { model.setPodcastImportFormat(PodcastImportFormat.entries[it]) },
-                                            subtle = true,
-                                        )
-                                    }
-                                }
-
-                                // 04 · PLAYBACK & MIDI SOUNDFONT CARTRIDGE
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     EngravedSectionHeader(
-                                        index = "04",
+                                        index = "02",
                                         title = "Playback & MIDI",
                                         statusText = if (bankSelected) "SF2 LOADED" else "DEFAULT SYNTH",
                                         statusColor = if (bankSelected) Accent else Dim,
@@ -953,9 +1241,7 @@ fun SettingsScreen(model: AppModel) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(CardShape)
-                                            .background(CardBg)
-                                            .opticalFrame(CardShape)
+                                            .cardSurface(CardShape)
                                             .padding(14.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -978,7 +1264,7 @@ fun SettingsScreen(model: AppModel) {
                                             Box(
                                                 modifier = Modifier
                                                     .clip(PillShape)
-                                                    .background(CardElevated)
+                                                    .background(Danger.copy(alpha = 0.14f))
                                                     .tactilePress(enabled = !bankBusy) { model.clearSoundFont() }
                                                     .padding(horizontal = 11.dp, vertical = 7.dp),
                                             ) {
@@ -987,6 +1273,10 @@ fun SettingsScreen(model: AppModel) {
                                         }
                                     }
                                 }
+                            }
+                            SettingsWorkspace.Support -> {
+                                AboutThisBuildRow()
+                                DiagnosticsRow(model)
                             }
                         }
                     }
@@ -1010,7 +1300,7 @@ fun SettingsScreen(model: AppModel) {
                 onClick = { saveSettings() },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag(ContractIds.settingsSave),
             )
         }
@@ -1024,9 +1314,6 @@ fun SettingsScreen(model: AppModel) {
                 title = "Channel Keys",
                 onDismiss = { activeTray = null },
             ) {
-                Field("Primary channel key (optional)", "64-character channel key to connect directly.") {
-                    KeyField(tracker, singleLine = true) { tracker = it }
-                }
                 Field("Follow channels", "One peartube://channel/… link per line.") {
                     KeyField(sources, singleLine = false) { sources = it }
                 }
@@ -1035,10 +1322,10 @@ fun SettingsScreen(model: AppModel) {
                     text = "Save Channels",
                     shape = PillShape,
                     onClick = {
-                        saveSettings()
+                        saveSettings(clearLegacyTracker = true)
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1083,7 +1370,7 @@ fun SettingsScreen(model: AppModel) {
                         slskPass = ""
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1144,7 +1431,7 @@ fun SettingsScreen(model: AppModel) {
                         metaInput = ""
                         model.addMetaSource(toAdd)
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1168,7 +1455,7 @@ fun SettingsScreen(model: AppModel) {
                         saveSettings()
                         activeTray = null
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
@@ -1215,12 +1502,92 @@ fun SettingsScreen(model: AppModel) {
                             relayBusy = false
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }
 
         null -> Unit
+    }
+}
+
+/** Which build this is: version, source commit, engine and build type. A tap copies it as one line for bug reports. */
+@Composable
+private fun AboutThisBuildRow() {
+    val build = remember { appBuildProvenance() }
+    val copyText = rememberCopyText()
+    var copied by remember { mutableStateOf(false) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .cardSurface(CardShape)
+            .tactilePress {
+                copyText(build.summary)
+                copied = true
+            }
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("About this build", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        build.rows.forEach { (label, value) ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(label, color = Dim, fontSize = 12.sp, modifier = Modifier.width(64.dp))
+                Text(value, color = Ink, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
+        Text(if (copied) "Copied" else "Tap to copy for a bug report", color = Dim, fontSize = 11.5.sp)
+    }
+}
+
+/** Copy / Share diagnostics: a redacted log for bug reports that still works when the engine is stuck. */
+@Composable
+private fun DiagnosticsRow(model: AppModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val copyText = rememberCopyText()
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun export(then: (String) -> Unit) {
+        busy = true
+        note = null
+        scope.launch {
+            try {
+                then(model.diagnosticsExport())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                note = "PearTube couldn't build the diagnostics."
+            } finally {
+                busy = false
+            }
+        }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("Diagnostics", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            note ?: "The engine log, the last crash and this build, for a bug report. No keys, phrases or addresses.",
+            color = Dim,
+            fontSize = 11.5.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                "Copy diagnostics" to { text: String -> copyText(text); note = "Copied" },
+                "Share diagnostics" to { text: String -> note = Diagnostics.share(context, text) },
+            ).forEach { (label, then) ->
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(Pearl)
+                        .tactilePress(enabled = !busy) { export(then) }
+                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                ) {
+                    Text(if (busy) "…" else label, color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
     }
 }
 
@@ -1272,4 +1639,23 @@ private fun KeyField(value: String, singleLine: Boolean, onChange: (String) -> U
         colors = fieldColors(),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+@Composable
+private fun StagedFilesRow(text: String, action: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, color = Dim, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .cardSurface(PillShape)
+                .tactilePress(onClick = onClick)
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+        ) {
+            Text(action, color = Warn, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+    }
 }

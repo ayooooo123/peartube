@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -45,6 +46,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -527,6 +530,12 @@ object TvShelfLogic {
         }
         return out
     }
+
+    fun <T> shuffleForSession(
+        items: List<T>,
+        sessionSeed: Long,
+        scopeKey: String,
+    ): List<T> = com.peartube.shared.CatalogShelfLogic.shuffleForSession(items, sessionSeed, scopeKey)
 }
 
 /**
@@ -979,8 +988,7 @@ fun TvNavRail(
                 modifier = Modifier
                     .size(28.dp)
                     .clip(CircleShape)
-                    .background(TvBrandSoft)
-                    .border(1.5.dp, TvBrand, CircleShape),
+                    .background(TvBrandSoft),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(Modifier.size(10.dp).clip(CircleShape).background(TvBrand))
@@ -1137,6 +1145,10 @@ fun TvTopNavBar(
     onOpenQueue: () -> Unit,
     onOpenCastQr: () -> Unit,
     downTarget: FocusRequester? = null,
+    musicState: TvMusicPlayerState = TvMusicPlayerState(),
+    onOpenMusicPlayer: () -> Unit = {},
+    showLinkTv: Boolean = false,
+    onLinkTv: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val clock = LocalTvClock.current
@@ -1166,8 +1178,7 @@ fun TvTopNavBar(
                             0f to TvBrandHover,
                             1f to TvBrand,
                         ),
-                    )
-                    .tvOpticalFrame(RoundedCornerShape(8.dp)),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 TvGlyphIcon(TvGlyph.Play, tint = TvWhite, size = 14.dp)
@@ -1189,12 +1200,11 @@ fun TvTopNavBar(
             }
         }
 
-        // Floating translucent glass pill capsule with optical top-highlight hairline
+        // Floating translucent glass pill capsule
         Row(
             modifier = Modifier
                 .clip(CircleShape)
                 .background(TvSurface.copy(alpha = 0.82f))
-                .tvOpticalFrame(CircleShape)
                 .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1211,12 +1221,30 @@ fun TvTopNavBar(
             }
         }
 
-        // Right ambient cluster: Queue (when active), Cast icon button, live peer dot, Wall Clock
+        // Right ambient cluster: Now Playing music pill (when active), Queue (when active), Cast icon button, Wall Clock
+        val showMusicPill = musicState.isActive && !musicState.expanded
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (queuedCount > 0) {
+            if (showLinkTv) {
+                TvTopNavPillItem(
+                    label = "Link TV",
+                    selected = true,
+                    onClick = onLinkTv,
+                    modifier = downMod.semantics {
+                        contentDescription = "Link this TV to your phone"
+                    },
+                )
+            }
+            if (showMusicPill) {
+                TvMusicTopNavPill(
+                    state = musicState,
+                    onClick = onOpenMusicPlayer,
+                    modifier = downMod,
+                )
+            }
+            if (queuedCount > 0 && !showMusicPill) {
                 TvTopNavIconPill(
                     glyph = TvGlyph.Queue,
                     label = "Queue ($queuedCount)",
@@ -1225,19 +1253,23 @@ fun TvTopNavBar(
                     modifier = downMod,
                 )
             }
-            TvTopNavIconPill(
-                glyph = TvGlyph.Cast,
-                label = if (castActive) "Casting" else "Cast",
-                tint = if (castActive) TvAccent else TvInk.copy(alpha = 0.86f),
-                statusDot = if (castActive) TvAccent else if (peerCount > 0L) TvBrand else null,
-                onClick = onOpenCastQr,
-                modifier = downMod,
-            )
+            if (!showMusicPill || !musicState.isCast) {
+                TvTopNavIconPill(
+                    glyph = TvGlyph.Cast,
+                    label = if (castActive) "Casting" else "Cast",
+                    tint = if (castActive) TvAccent else TvInk.copy(alpha = 0.86f),
+                    statusDot = if (castActive) TvAccent else if (peerCount > 0L) TvBrand else null,
+                    onClick = onOpenCastQr,
+                    modifier = downMod,
+                )
+            }
             Text(
                 text = clock.wallClockText,
                 color = TvWhite.copy(alpha = 0.92f),
-                fontSize = 16.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
@@ -1283,6 +1315,7 @@ private fun TvTopNavPillItem(
             fontSize = 14.sp,
             fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
         )
     }
 }
@@ -1308,7 +1341,7 @@ private fun TvTopNavIconPill(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(1.dp, if (focused) TvBrandRing else TvWhite.copy(alpha = 0.14f), CircleShape)
+            .border(if (focused) TvStrokeFocus else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -1352,15 +1385,17 @@ fun TvFullBleedBackdrop(
     seed: Long,
     modifier: Modifier = Modifier,
     fallbackPosterUrl: String = "",
+    legacyCacheUrls: List<String> = emptyList(),
     bottomScrimAlpha: Float = 0.96f,
 ) {
+    val metaEpoch by com.peartube.app.ExternalDiscoveryApi.localMetaEpoch.collectAsState()
     Box(modifier = modifier.fillMaxSize().background(TvBg)) {
         Crossfade(
             targetState = Triple(backdropUrl, fallbackPosterUrl, seed),
             animationSpec = tween(durationMillis = 320),
             label = "tvBackdropFade",
         ) { (url, posterFallback, curSeed) ->
-            var loadedBackdrop by remember(url) {
+            var loadedBackdrop by remember(url, metaEpoch) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
                     if (url.isNotBlank()) {
                         com.peartube.app.ExternalImageCache.get(url, TvImageCache.BACKDROP_MAX_W, TvImageCache.BACKDROP_MAX_H)
@@ -1369,7 +1404,7 @@ fun TvFullBleedBackdrop(
                     },
                 )
             }
-            var loadedFallback by remember(posterFallback) {
+            var loadedFallback by remember(posterFallback, metaEpoch) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(
                     if (posterFallback.isNotBlank()) {
                         com.peartube.app.ExternalImageCache.get(posterFallback, TvImageCache.POSTER_MAX_W, TvImageCache.POSTER_MAX_H)
@@ -1378,24 +1413,27 @@ fun TvFullBleedBackdrop(
                     },
                 )
             }
-            LaunchedEffect(url, posterFallback) {
-                loadedBackdrop = if (url.isNotBlank()) {
-                    com.peartube.app.ExternalImageCache.load(
-                        rawUrl = url,
-                        maxWidthPx = TvImageCache.BACKDROP_MAX_W,
-                        maxHeightPx = TvImageCache.BACKDROP_MAX_H,
-                        opaque = true,
-                    )
-                } else {
-                    null
-                }
-                if (loadedBackdrop == null && posterFallback.isNotBlank()) {
-                    loadedFallback = com.peartube.app.ExternalImageCache.load(
-                        rawUrl = posterFallback,
-                        maxWidthPx = TvImageCache.POSTER_MAX_W,
-                        maxHeightPx = TvImageCache.POSTER_MAX_H,
-                        opaque = true,
-                    )
+            LaunchedEffect(url, posterFallback, legacyCacheUrls, metaEpoch) {
+                TvImageCache.loadImageResolvingBridgeAttach(
+                    primaryUrl = url,
+                    fallbackUrl = posterFallback,
+                    legacyCacheUrls = legacyCacheUrls,
+                    maxWidthPx = TvImageCache.BACKDROP_MAX_W,
+                    maxHeightPx = TvImageCache.BACKDROP_MAX_H,
+                    opaque = true,
+                    loader = { u, legacy ->
+                        val isFallback = u == posterFallback && u != url
+                        com.peartube.app.ExternalImageCache.load(
+                            rawUrl = u,
+                            maxWidthPx = if (isFallback) TvImageCache.POSTER_MAX_W else TvImageCache.BACKDROP_MAX_W,
+                            maxHeightPx = if (isFallback) TvImageCache.POSTER_MAX_H else TvImageCache.BACKDROP_MAX_H,
+                            opaque = true,
+                            legacyCacheUrls = legacy,
+                        )
+                    },
+                ) { loaded ->
+                    loadedBackdrop = loaded
+                    if (loaded != null) loadedFallback = null
                 }
             }
             val bmp = loadedBackdrop ?: loadedFallback
@@ -1513,6 +1551,7 @@ data class TvStagePreview(
     val description: String = "",
     val backdropUrl: String = "",
     val fallbackPosterUrl: String = "",
+    val legacyCacheUrls: List<String> = emptyList(),
     val logoUrl: String = "",
     val seed: Long = 0L,
     val badge: String = "",
@@ -1690,7 +1729,7 @@ fun <T> TvInlineTabStrip(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(TvWhite.copy(alpha = 0.10f)),
+                    .background(TvDivider),
             )
         }
     }
@@ -1706,17 +1745,18 @@ fun TvMediaChip(
     highlight: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
+    restColor: Color = TvCardElevated.copy(alpha = 0.85f),
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
         focused -> TvPearl
         highlight -> TvBrandSoft.copy(alpha = 0.85f)
-        else -> TvSurface.copy(alpha = 0.82f)
+        else -> restColor
     }
     val borderColor = when {
         focused -> TvBrandRing
         highlight -> TvBrand.copy(alpha = 0.65f)
-        else -> TvLine
+        else -> Color.Transparent
     }
     val textColor = when {
         focused -> TvPearlInk
@@ -1726,7 +1766,7 @@ fun TvMediaChip(
     val base = modifier
         .clip(RoundedCornerShape(8.dp))
         .background(bg)
-        .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(8.dp))
+        .border(if (focused) TvStrokeFocus else if (highlight) TvStrokeHairline else 0.dp, borderColor, RoundedCornerShape(8.dp))
     Box(
         modifier = if (onClick != null) {
             base.tvClickable(onFocusChange = { focused = it }, onLongClick = onLongClick, onClick = onClick)
@@ -1768,12 +1808,12 @@ fun TvCircleActionButton(
             }
             .clip(CircleShape)
             .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.86f))
-            .border(if (focused) 2.5.dp else 1.dp, if (focused) TvBrandRing else TvLine, CircleShape)
+            .border(if (focused) 2.5.dp else 0.dp, if (focused) TvBrandRing else Color.Transparent, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
             )
-            .padding(horizontal = if (focused) 16.dp else 13.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -1848,10 +1888,10 @@ fun TvSeeAllPosterCard(
             }
             .aspectRatio(2f / 3f)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.74f))
+            .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.86f))
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvWhite else TvWhite.copy(alpha = 0.14f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvWhite else Color.Transparent,
                 shape = RoundedCornerShape(8.dp),
             )
             .tvClickable(
@@ -1974,7 +2014,7 @@ fun TvAlphabetScrubber(
                 Text(
                     text = ch.toString(),
                     color = when {
-                        focused -> TvWhite
+                        focused -> TvBrandOn
                         isActive -> TvBrandHover
                         enabled -> TvDim
                         else -> TvMuted.copy(alpha = 0.35f)
@@ -2000,9 +2040,7 @@ fun TvPositionCounter(
     val displayIdx = (currentIndex + 1).coerceIn(1, totalCount)
     Box(
         modifier = modifier
-            .clip(CircleShape)
-            .background(TvBg.copy(alpha = 0.82f))
-            .border(1.dp, TvLine, CircleShape)
+            .tvPanel(CircleShape, TvCardElevated.copy(alpha = 0.86f))
             .padding(horizontal = 12.dp, vertical = 4.dp),
     ) {
         Text(

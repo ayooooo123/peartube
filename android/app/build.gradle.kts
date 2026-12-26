@@ -1,7 +1,9 @@
 import peartube.buildlogic.NativeEngineTask
+import peartube.buildlogic.nativeEngineCommit
 import peartube.buildlogic.registerNativeEngine
 import peartube.buildlogic.releaseSigning
 import peartube.buildlogic.resolveCargo
+import peartube.buildlogic.sourceRevision
 import javax.inject.Inject
 
 plugins {
@@ -23,6 +25,15 @@ val engine = providers.gradleProperty("peartube.engine").orNull ?: lockEngine
 require(engine == "js" || engine == "rust") { "peartube.engine must be js or rust, not $engine" }
 val nativeLocal = providers.gradleProperty("peartube.nativeLocal").orNull
 val nativePrebuilt = providers.gradleProperty("peartube.nativePrebuilt").orNull
+val nativeStack = providers.gradleProperty("peartube.nativeStack").orNull
+val nativeMerged = engine == "rust" && !nativeStack.isNullOrBlank()
+// Settings > About this build: the commit and engine this APK was built from.
+val buildSource = sourceRevision(checkout)
+val nativeCommit = nativeEngineCommit(
+    engine,
+    nativeLock,
+    localNative = listOf(nativeLocal, nativePrebuilt, nativeStack).any { !it.isNullOrBlank() },
+)
 
 /** Packs the P2P worklet and gathers the native libraries it loads (android/worklet.mjs). */
 abstract class WorkletTask @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
@@ -52,7 +63,8 @@ val workletTask = tasks.register<WorkletTask>("worklet") {
     repo.set(checkout)
     sources.from(
         File(checkout, "android/worklet.mjs"),
-        File(worklet, "worker.js"), File(worklet, "helpers.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        File(worklet, "worker.js"), File(worklet, "hrpc-server.js"), File(worklet, "helpers.js"), File(worklet, "addons.js"), File(worklet, "build.mjs"), File(worklet, "pack.cjs"), File(worklet, "imports.json"), fileTree(File(worklet, "crypto")),
+        fileTree(File(checkout, "spec")),
         fileTree(File(worklet, "vendor/bare-kit/android/arm64-v8a")),
         File(checkout, "packages/peartube-torrent-bare/package.json"),
         File(checkout, "packages/peartube-torrent-bare/binding.js"),
@@ -74,6 +86,14 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
     @get:Input
     abstract val profile: Property<String>
 
+    /** Optional peartube-native-stack root for merged single-libpeartube.so builds. */
+    @get:Input
+    abstract val nativeStackDir: Property<String>
+
+    /** Optional explicit peartube-native checkout directory (e.g. a worktree inside nativeStackDir). */
+    @get:Input
+    abstract val nativeLocalDir: Property<String>
+
     @get:Internal
     abstract val crate: DirectoryProperty
 
@@ -85,22 +105,86 @@ abstract class CargoTask @Inject constructor(private val exec: ExecOperations) :
 
     @TaskAction
     fun run() {
-        val bin = ndk.get().asFile.resolve("toolchains/llvm/prebuilt").listFiles()!!.single().resolve("bin")
+        val prebuiltDir = requireNotNull(ndk.get().asFile.resolve("toolchains/llvm/prebuilt").listFiles()) {
+            "NDK prebuilt toolchain directory not found"
+        }.single()
+        val bin = prebuiltDir.resolve("bin")
         val clang = bin.resolve("aarch64-linux-android29-clang").path
         val cargo = resolveCargo()
-        val manifest = crate.get().asFile.resolve("Cargo.toml")
+        val crateDir = crate.get().asFile
+        val stackPath = nativeStackDir.get().trim()
+        val merged = stackPath.isNotEmpty()
+        val manifest = if (merged) {
+            val outManifestDir = crateDir.resolve("target/static-manifest")
+            val nativeDirOverride = nativeLocalDir.get().trim()
+            exec.exec {
+                commandLine(
+                    buildList {
+                        add("python3")
+                        add(crateDir.resolve("static-manifest.py").path)
+                        add(stackPath)
+                        add(outManifestDir.path)
+                        if (nativeDirOverride.isNotEmpty()) {
+                            add("--native-dir")
+                            add(nativeDirOverride)
+                        }
+                    },
+                )
+            }
+            outManifestDir.resolve("Cargo.toml")
+        } else {
+            crateDir.resolve("Cargo.toml")
+        }
+        val targetDir = if (merged) crateDir.resolve("target/static") else crateDir.resolve("target")
+        val home = System.getProperty("user.home")
+        val rustflags = buildList {
+            add("-Cllvm-args=-vectorize-loops")
+            add("-Cllvm-args=-vectorize-slp")
+            if (merged) {
+                add("--cfg")
+                add("chacha20_force_neon")
+                // rustc passes -nodefaultlibs (making clang/clang++ ignore -static-libstdc++), so link NDK's static C++ runtime explicitly.
+                add("-Clink-arg=-Wl,-Bstatic,-lc++_static,-lc++abi,-Bdynamic")
+                add("-Clink-arg=-Wl,--exclude-libs,libc++_static.a,--exclude-libs,libc++abi.a")
+            }
+            add("-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--no-undefined,--strip-all")
+            add("--remap-path-prefix=$home/.cargo/git/checkouts/=")
+            add("--remap-path-prefix=$home/.cargo/registry/src/=")
+            add("--remap-path-prefix=$home/projects/=")
+            add("--remap-path-prefix=$home=~")
+        }
         exec.exec {
-            commandLine(cargo, "build", "--manifest-path", manifest.path, "--target", "aarch64-linux-android", "--profile", profile.get())
-            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
+            commandLine(
+                buildList {
+                    add(cargo); add(if (merged) "rustc" else "build")
+                    add("--manifest-path"); add(manifest.path)
+                    add("--target-dir"); add(targetDir.path)
+                    add("--target"); add("aarch64-linux-android")
+                    add("--profile"); add(profile.get())
+                    if (merged) {
+                        add("--features"); add("engine-rust-static")
+                        add("--")
+                        // Apply version script only to libpeartube.so, not dependency cdylibs (peartube-native-ffi).
+                        add("-Clink-arg=-Wl,--version-script=${crateDir.resolve("exports.map").path}")
+                    }
+                },
+            )
+            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "$clang++")
             environment("CC_aarch64_linux_android", clang)
             environment("CXX_aarch64_linux_android", "$clang++")
             environment("AR_aarch64_linux_android", bin.resolve("llvm-ar").path)
+            if (merged) {
+                // Static C++ runtime: libpeartube.so is the sole .so in merged Rust-engine APKs,
+                // eliminating the 1.37 MB libc++_shared.so copy.
+                environment("CXXSTDLIB_aarch64_linux_android", "")
+                environment("CFLAGS_aarch64_linux_android", "--target=aarch64-linux-android29 -ffile-prefix-map=$home=~")
+                environment("CXXFLAGS_aarch64_linux_android", "--target=aarch64-linux-android29 -fno-rtti -ffile-prefix-map=$home=~")
+            }
             // Android 15+ devices with 16 KiB pages need aligned ELF load segments. The remap
             // keeps this machine's home directory out of the panic messages in the library.
-            val home = System.getProperty("user.home")
-            environment("CARGO_ENCODED_RUSTFLAGS", listOf("-Cllvm-args=-vectorize-loops", "-Cllvm-args=-vectorize-slp", "-Clink-arg=-Wl,-z,max-page-size=16384,--icf=all,--gc-sections,--pack-dyn-relocs=relr,--strip-all", "--remap-path-prefix=$home/.cargo/git/checkouts/=", "--remap-path-prefix=$home/.cargo/registry/src/=", "--remap-path-prefix=$home/projects/=", "--remap-path-prefix=$home=~").joinToString("\u001f"))
+            environment("CARGO_ENCODED_RUSTFLAGS", rustflags.joinToString("\u001f"))
         }
-        val built = crate.get().asFile.resolve("target/aarch64-linux-android/${if (profile.get() == "dev") "debug" else "release"}/libpeartube.so")
+        val built = targetDir.resolve("aarch64-linux-android/${if (profile.get() == "dev") "debug" else "release"}/libpeartube.so")
         val out = libsDir.get().asFile.resolve("arm64-v8a").apply { deleteRecursively(); mkdirs() }
         built.copyTo(out.resolve("libpeartube.so"))
     }
@@ -126,6 +210,9 @@ android {
         versionName = appVersion
         ndk { abiFilters += "arm64-v8a" }
         buildConfigField("String", "ENGINE", "\"$engine\"")
+        buildConfigField("String", "SOURCE_COMMIT", "\"${buildSource.commit}\"")
+        buildConfigField("boolean", "SOURCE_MODIFIED", "${buildSource.modified}")
+        buildConfigField("String", "NATIVE_COMMIT", "\"$nativeCommit\"")
     }
     // The version CI installs; worklet/bare-kit.sh builds against the newest one.
     ndkVersion = "29.0.14206865"
@@ -146,7 +233,7 @@ android {
             // The clean-install test must not use the normal dev app's data.
             val e2e = providers.gradleProperty("peartube.e2e").isPresent
             applicationIdSuffix = if (e2e) ".dev.firstrun" else ".dev"
-            if (e2e) manifestPlaceholders["appLabel"] = "PearTube test"
+            manifestPlaceholders["appLabel"] = if (e2e) "PearTube test" else "PearTube dev"
             versionNameSuffix = "-dev"
         }
         release {
@@ -158,6 +245,7 @@ android {
             // its size and speed in place of a debug build, beside the release app.
             if (providers.gradleProperty("peartube.dev").isPresent) {
                 applicationIdSuffix = ".dev"
+                manifestPlaceholders["appLabel"] = "PearTube dev"
                 versionNameSuffix = "-dev"
                 signingConfig = signingConfigs.getByName("debug")
             }
@@ -192,14 +280,16 @@ androidComponents {
         if (engine == "js") {
             variant.sources.assets?.addGeneratedSourceDirectory(workletTask, WorkletTask::assetsDir)
             variant.sources.jniLibs?.addGeneratedSourceDirectory(workletTask, WorkletTask::libsDir)
-        } else {
+        } else if (!nativeMerged) {
             val native = registerNativeEngine(variant.name, variant.buildType, nativeLocal, androidComponents.sdkComponents.ndkDirectory, prebuilt = nativePrebuilt)
             variant.sources.jniLibs?.addGeneratedSourceDirectory(native, NativeEngineTask::libsDir)
         }
         val cargo = tasks.register<CargoTask>("cargo${variant.name.replaceFirstChar { it.uppercase() }}") {
             crate.set(nativeCrate)
-            sources.from(fileTree(nativeCrate.resolve("src")), nativeCrate.resolve("Cargo.toml"), nativeCrate.resolve("Cargo.lock"), checkout.parentFile.resolve("peartube-media/crates").takeIf { it.isDirectory }?.let { fileTree(it) } ?: files())
+            sources.from(fileTree(nativeCrate.resolve("src")), nativeCrate.resolve("Cargo.toml"), nativeCrate.resolve("Cargo.lock"), nativeCrate.resolve("exports.map"), nativeCrate.resolve("static-manifest.py"), checkout.parentFile.resolve("peartube-media/crates").takeIf { it.isDirectory }?.let { fileTree(it) } ?: files())
             profile.set(if (variant.buildType == "release") "release" else "dev")
+            nativeStackDir.set(if (nativeMerged) nativeStack.orEmpty() else "")
+            nativeLocalDir.set(if (nativeMerged) nativeLocal.orEmpty() else "")
             ndk.set(androidComponents.sdkComponents.ndkDirectory)
             libsDir.set(layout.buildDirectory.dir("cargo/${variant.name}"))
         }
@@ -207,7 +297,21 @@ androidComponents {
     }
 }
 
+// Resolve the API 29 test image through Gradle, as in the TV module.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+tasks.withType<Test>().configureEach {
+    // Each Robolectric setup keeps its own Android framework in this one process: Gradle's 512 MB is not enough.
+    maxHeapSize = "1g"
+    inputs.files(robolectricSdk).withPropertyName("robolectricSdk").withPathSensitivity(PathSensitivity.NAME_ONLY)
+    jvmArgumentProviders += CommandLineArgumentProvider {
+        listOf("-Drobolectric.dependency.dir=${robolectricSdk.singleFile.parent}")
+    }
+}
+
 dependencies {
+    robolectricSdk("org.robolectric:android-all-instrumented:10-robolectric-5803371-i7")
+    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     val compose = platform("androidx.compose:compose-bom:2025.08.01")
     implementation(compose)
     implementation("androidx.compose.ui:ui")

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Loopback-only cleartext for the embedded peer HTTP API on 127.0.0.1 / localhost. -->
+    <!-- Loopback-only cleartext retained for Android's custom-UA HTTPS LocalStreamProxy
+         and the lazy ephemeral HTTP bridge used by external/Discover proxy streams.
+         P2P playback and peer commands run over binary HRPC with zero TCP ports. -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>

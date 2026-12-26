@@ -1,0 +1,45 @@
+id: js-no-swallow-catch-arrow
+language: javascript
+severity: error
+message: Promise .catch() silently swallows rejections with an empty or constant fallback.
+note: |
+  Log the error (for example, .catch((err) => log.warn('...', err))), handle it explicitly,
+  or let the rejection propagate to the caller.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  any:
+    - pattern: $P.catch(() => {})
+    - pattern: $P.catch(($E) => {})
+    - pattern: $P.catch($E => {})
+    - pattern: $P.catch(() => null)
+    - pattern: $P.catch(($E) => null)
+    - pattern: $P.catch($E => null)
+    - pattern: $P.catch(() => undefined)
+    - pattern: $P.catch(($E) => undefined)
+    - pattern: $P.catch($E => undefined)
+    - pattern: $P.catch(() => ({}))
+    - pattern: $P.catch(($E) => ({}))
+    - pattern: $P.catch($E => ({}))
+    - pattern: $P.catch(() => [])
+    - pattern: $P.catch(($E) => [])
+    - pattern: $P.catch($E => [])
+    - pattern: $P.catch(() => false)
+    - pattern: $P.catch(($E) => false)
+    - pattern: $P.catch($E => false)
+    - pattern: $P.catch(() => '')
+    - pattern: $P.catch(($E) => '')
+    - pattern: $P.catch($E => '')
+    - pattern: $P.catch(() => "")
+    - pattern: $P.catch(($E) => "")
+    - pattern: $P.catch($E => "")
+    - pattern: $P.catch(() => { return })
+    - pattern: $P.catch(($E) => { return })
+    - pattern: $P.catch($E => { return })
+    - pattern: $P.catch(() => { return null })
+    - pattern: $P.catch(($E) => { return null })
+    - pattern: $P.catch($E => { return null })
+    - pattern: $P.catch(function () {})
+    - pattern: $P.catch(function ($E) {})

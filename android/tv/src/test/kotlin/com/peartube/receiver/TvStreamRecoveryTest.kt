@@ -111,4 +111,40 @@ class TvStreamRecoveryTest {
         val emptySession = ActiveExternalPlayback()
         assertFalse(emptySession.hasSearchTarget)
     }
+
+    @Test
+    fun tvTorboxBufferingStallImmediatelyMigratesToAlternateOrSmallerCandidate() {
+        val torboxBig = ExternalCandidate(
+            id = "tb-big",
+            title = "Superman 2160p REMUX",
+            kind = "magnet",
+            sizeBytes = 40_000_000_000L,
+            cachedProviders = listOf("torbox"),
+        )
+        val torboxWebDl = ExternalCandidate(
+            id = "tb-webdl",
+            title = "Superman 1080p WEB-DL",
+            kind = "magnet",
+            sizeBytes = 6_500_000_000L,
+            cachedProviders = listOf("torbox"),
+        )
+        val action = nextStreamRecoveryAction(
+            error = "Repeated buffering stall (3 stalls in 60s)",
+            isExternal = true,
+            retryAttempt = 0,
+            fallbackAttempt = 0,
+            fallbackCandidates = listOf(torboxBig, torboxWebDl),
+            triedCandidateIds = setOf("tb-0"),
+            searchedForFallbacks = true,
+            hasSearchTarget = true,
+            maxFallbackStreams = 5,
+            stalledProvider = "torbox",
+            stalledSizeBytes = 38_000_000_000L,
+        )
+        assertTrue(action is StreamRecoveryAction.FallbackCandidate)
+        val fb = action as StreamRecoveryAction.FallbackCandidate
+        assertEquals("tb-webdl", fb.candidate.id)
+        assertEquals(1, fb.fallbackIndex)
+        assertEquals(5, fb.maxFallbacks)
+    }
 }

@@ -5,11 +5,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
-use peartube::playback::CODECS;
+use peartube::personal_files::{load_file, save_file};
 use peartube::soundfont;
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
@@ -119,6 +120,18 @@ impl TrackItem {
         }
     }
 
+    /// Why this track cannot open, or `None` when it can. The engine sends no stream URL for library
+    /// tracks: they play over IPC, by their key.
+    pub fn open_error(&self) -> Option<&'static str> {
+        if self.entry.locked {
+            Some("Subscriber pass needed: paste this channel's peartube://access/… pass in Add to library.")
+        } else if self.entry.stream_url.is_empty() && !peartube::media_source::is_p2p_entry(&self.entry) {
+            Some("This track has no local stream URL yet.")
+        } else {
+            None
+        }
+    }
+
     pub fn from_entry(entry: &Entry) -> TrackItem {
         let title = track_name(entry);
         let artist = entry
@@ -220,6 +233,11 @@ pub struct MusicQueue {
     pub finished: bool,
     #[serde(skip)]
     pub pending_remote: Option<AccountMusicStatePlan>,
+    #[serde(skip)]
+    failed_skips: u8,
+    /// The user tapped the current track, so it shows its own error instead of giving way.
+    #[serde(skip)]
+    tapped: bool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -281,6 +299,9 @@ fn default_seed() -> u64 {
         .unwrap_or(0x9e37_79b9_7f4a_7c15)
 }
 
+/// Failed tracks that shuffle skips in a row before it stops on the error, as Android's MAX_SHUFFLE_SKIPS.
+const MAX_FAILED_SKIPS: u8 = 5;
+
 fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
     if slice.len() <= 1 {
         return;
@@ -301,10 +322,11 @@ fn shuffle_slice(slice: &mut [usize], mut seed: u64) {
 
 impl MusicQueue {
     pub fn load() -> Self {
-        let mut loaded: Self = std::fs::read(DATA_DIR.join("music-state.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        Self::load_from(&DATA_DIR)
+    }
+
+    fn load_from(dir: &Path) -> Self {
+        let mut loaded: Self = load_file(&dir.join("music-state.json")).unwrap_or_default();
         // Ephemeral /v1/discover/stream/ tokens never survive a relay restart; drop them on load
         // so reopening the app never shows a dead 404 player.
         let before = loaded.queue.len();
@@ -316,19 +338,19 @@ impl MusicQueue {
             loaded.index = 0;
             loaded.saved_position_ms = 0;
         }
+        // Rewrite any persisted ephemeral blob-server port to the stable /v1/blob origin
+        // carried on downloadUrl so Play works immediately even before the first catalog poll.
+        loaded.refresh_entries(&[], None);
         loaded.sanitize();
         loaded
     }
 
     pub fn save(&self) {
-        let file = DATA_DIR.join("music-state.json");
-        let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::create_dir_all(&*DATA_DIR);
-        if let Ok(bytes) = serde_json::to_vec(self)
-            && std::fs::write(&tmp, bytes).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &file);
-        }
+        self.save_in(&DATA_DIR);
+    }
+
+    fn save_in(&self, dir: &Path) {
+        let _ = save_file(&dir.join("music-state.json"), self);
     }
 
     fn sanitize(&mut self) {
@@ -387,6 +409,8 @@ impl MusicQueue {
             .collect()
     }
 
+    /// `Some(true)` is a Shuffle button: every track is mixed and any of them can come first, so
+    /// `start_index` is not used. With `None` a tapped row keeps its place in front.
     pub fn play_list(
         &mut self,
         items: Vec<TrackItem>,
@@ -417,23 +441,47 @@ impl MusicQueue {
         self.paused_for_video = false;
         self.finished = false;
         self.pending_remote = None;
+        self.failed_skips = 0;
+        self.tapped = shuffle_override != Some(true);
         self.saved_position_ms = 0;
         self.saved_duration_ms = 0;
         self.updated_at = now_epoch_ms();
 
-        if self.shuffle {
-            let mut rest: Vec<usize> = (0..self.queue.len()).filter(|&i| i != start).collect();
-            shuffle_slice(&mut rest, seed);
-            let mut order = Vec::with_capacity(self.queue.len());
-            order.push(start);
-            order.extend(rest);
-            self.order = order;
-            self.index = 0;
+        self.order = (0..self.queue.len()).collect();
+        self.index = 0;
+        if shuffle_override == Some(true) {
+            shuffle_slice(&mut self.order, seed);
+        } else if self.shuffle {
+            self.order.swap(0, start);
+            shuffle_slice(&mut self.order[1..], seed);
         } else {
-            self.order = (0..self.queue.len()).collect();
             self.index = start;
         }
         self.current()
+    }
+
+    /// `skip_failed` for a track that the player has open. A track that plays resets the count.
+    pub fn skip_failed_track(&mut self, state: &State) -> bool {
+        if state.error.is_some() {
+            return self.skip_failed();
+        }
+        if !state.position.is_zero() {
+            self.failed_skips = 0;
+        }
+        false
+    }
+
+    /// Moves on when the current track failed while shuffle is on. Returns `true` if the next
+    /// track must open. After `MAX_FAILED_SKIPS` in a row it stays on the failed track, so being
+    /// offline never runs through the whole library.
+    pub fn skip_failed(&mut self) -> bool {
+        let has_next = self.index + 1 < self.order.len()
+            || (self.repeat == RepeatMode::All && self.order.len() > 1);
+        if !self.shuffle || self.tapped || !has_next || self.failed_skips >= MAX_FAILED_SKIPS {
+            return false;
+        }
+        self.failed_skips += 1;
+        self.next(false).is_some()
     }
 
     /// Inserts `items` right after the currently playing track.
@@ -482,6 +530,7 @@ impl MusicQueue {
         if !self.has_list() {
             return None;
         }
+        self.tapped = false;
         self.paused_for_video = false;
         self.pending_remote = None;
         self.updated_at = now_epoch_ms();
@@ -538,6 +587,7 @@ impl MusicQueue {
             return None;
         }
         self.index = order_idx;
+        self.tapped = true;
         self.paused_for_video = false;
         self.finished = false;
         self.pending_remote = None;
@@ -750,6 +800,105 @@ impl MusicQueue {
         };
         self.apply_remote_music_state(&pending, entries)
     }
+
+    /// Rebinds persisted queue entries against live catalog entries so ephemeral
+    /// loopback blob-server ports from an earlier process never fail with
+    /// `Connection refused` after a restart. Falls back to rewriting stale
+    /// loopback blob URLs to `{api_base}/v1/blob?...` when `entries` has not
+    /// loaded yet. Returns `true` if any queued entry changed.
+    pub fn refresh_entries(&mut self, entries: &[Entry], api_base: Option<&str>) -> bool {
+        let by_key: HashMap<&str, &Entry> = entries
+            .iter()
+            .filter(|e| !e.key.is_empty())
+            .map(|e| (e.key.as_str(), e))
+            .collect();
+        let fallback_base = api_base.map(str::trim).filter(|s| !s.is_empty());
+        let mut changed = false;
+        for track in &mut self.queue {
+            if let Some(live) = by_key.get(track.entry.key.as_str()) {
+                if track.entry.stream_url != live.stream_url
+                    || track.entry.download_url != live.download_url
+                    || track.entry.locked != live.locked
+                    || track.entry.local != live.local
+                    || track.entry.cached_bytes != live.cached_bytes
+                {
+                    track.entry.stream_url = live.stream_url.clone();
+                    track.entry.download_url = live.download_url.clone();
+                    track.entry.locked = live.locked;
+                    track.entry.local = live.local;
+                    track.entry.cached_bytes = live.cached_bytes;
+                    changed = true;
+                }
+            } else {
+                let derived_base = fallback_base.or_else(|| {
+                    track
+                        .entry
+                        .download_url
+                        .as_deref()
+                        .and_then(loopback_blob_origin)
+                });
+                if let Some(base) = derived_base
+                    && let Some(rewritten) =
+                        rewrite_stale_loopback_blob_url(&track.entry.stream_url, base)
+                {
+                    track.entry.stream_url = rewritten;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
+fn parse_loopback_http(url: &str) -> Option<(&str, &str)> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (h, p) = after_open.split_once("]:")?;
+        (h, p)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let is_loopback = host == "127.0.0.1"
+        || host == "::1"
+        || host.eq_ignore_ascii_case("localhost");
+    if !is_loopback || port_str.parse::<u16>().is_err() {
+        return None;
+    }
+    let origin = &url.trim()[.."http://".len() + authority.len()];
+    Some((origin, path_and_query))
+}
+
+fn loopback_blob_origin(url: &str) -> Option<&str> {
+    let (origin, path_and_query) = parse_loopback_http(url)?;
+    path_and_query.starts_with("/v1/blob?").then_some(origin)
+}
+
+/// Rewrites an ephemeral loopback blob-server URL (`http://127.0.0.1:<port>/?key=...`)
+/// or a loopback `/v1/blob?...` URL pointing at a different port to `{api_base}/v1/blob?...`.
+pub fn rewrite_stale_loopback_blob_url(url: &str, api_base: &str) -> Option<String> {
+    let base = api_base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let (origin, path_and_query) = parse_loopback_http(url)?;
+    let query = if let Some(q) = path_and_query.strip_prefix("/?") {
+        q
+    } else if let Some(q) = path_and_query.strip_prefix("/v1/blob?") {
+        if origin.eq_ignore_ascii_case(base) {
+            return None;
+        }
+        q
+    } else {
+        return None;
+    };
+    if !query.contains("key=") && !query.contains("blob=") {
+        return None;
+    }
+    Some(format!("{base}/v1/blob?{query}"))
 }
 
 /// Live audio player handle backed by `player::AppleBackend::new()` with no
@@ -787,9 +936,14 @@ impl MusicAudio {
             ..PlayerOptions::default()
         };
         let backend = AppleBackend::new();
-        let player = Player::open(&track.entry.stream_url, backend, CODECS.clone(), options, move |event| {
-            let _ = tx.unbounded_send(event);
-        });
+        let player = peartube::media_source::open_player_for_entry(
+            &track.entry,
+            backend,
+            options,
+            move |event| {
+                let _ = tx.unbounded_send(event);
+            },
+        );
         self.player = Some(Arc::new(player));
         self.current_key = Some(track.entry.key.clone());
         self.pending_seek_ms = (start_pos_ms > 0).then_some(start_pos_ms);
@@ -844,6 +998,21 @@ impl MusicAudio {
 mod tests {
     use super::*;
 
+    const V050: &[u8] = include_bytes!("../tests/fixtures/v0.5.0/music-state.json");
+
+    #[test]
+    fn a_queue_file_that_fails_to_load_is_kept() {
+        crate::test_files::check_failed_loads("music-state.json", V050, |dir| MusicQueue::load_from(dir).save_in(dir));
+    }
+
+    #[test]
+    fn the_queue_of_v050_outlives_a_load_and_a_save() {
+        let dir = crate::test_files::TestDir::with("music-state.json", V050);
+        MusicQueue::load_from(&dir.0).save_in(&dir.0);
+        let titles: Vec<String> = MusicQueue::load_from(&dir.0).queue.into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["Old Song"]);
+    }
+
     fn track(n: usize) -> TrackItem {
         TrackItem {
             entry: Entry {
@@ -862,6 +1031,52 @@ mod tests {
             monogram: "AL".to_string(),
             track_no: format!("{n:02}"),
         }
+    }
+
+    fn ipc_track(n: usize) -> TrackItem {
+        let mut t = track(n);
+        t.entry.stream_url.clear();
+        t
+    }
+
+    #[test]
+    fn library_tracks_open_without_a_stream_url_through_the_whole_queue() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=3).map(ipc_track).collect(), 0, "Album", Some(false), 1);
+        assert_eq!(q.current().unwrap().open_error(), None);
+        assert_eq!(q.next(true).unwrap().open_error(), None);
+        assert_eq!(q.next(false).unwrap().open_error(), None);
+        assert_eq!(q.previous(0), PreviousAction::Track);
+        assert_eq!(q.current().unwrap().open_error(), None);
+
+        // The queue file brings the same track back after a restart.
+        let saved = serde_json::to_vec(&q).unwrap();
+        let restored: MusicQueue = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.current().unwrap().title, "Track 2");
+        assert_eq!(restored.current().unwrap().open_error(), None);
+    }
+
+    #[test]
+    fn locked_and_sourceless_tracks_do_not_open() {
+        let mut locked = ipc_track(1);
+        locked.entry.locked = true;
+        assert!(locked.open_error().unwrap().starts_with("Subscriber pass needed"));
+        for key in ["external:1", "discover-song:1", ""] {
+            let mut t = ipc_track(1);
+            t.entry.key = key.to_string();
+            assert!(t.open_error().is_some(), "{key:?} has nothing to play from");
+        }
+    }
+
+    #[test]
+    fn a_queued_track_unlocks_when_its_library_entry_has_no_stream_url() {
+        let mut locked = track(1);
+        locked.entry.locked = true;
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed(vec![locked], 0, "Album", Some(false), 1);
+        assert!(q.refresh_entries(&[ipc_track(1).entry], None));
+        assert_eq!(q.current().unwrap().open_error(), None);
+        assert!(!q.refresh_entries(&[ipc_track(1).entry], None));
     }
 
     #[test]
@@ -896,6 +1111,133 @@ mod tests {
         assert_eq!(q.current().unwrap().title, "Track 2");
         assert_eq!(q.order, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(q.index, 1);
+    }
+
+    #[test]
+    fn shuffle_button_starts_on_a_random_track_and_keeps_every_track() {
+        let mut firsts = HashSet::new();
+        let mut orders = HashSet::new();
+        for seed in 1..=40 {
+            let mut q = MusicQueue::default();
+            q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), seed);
+            assert!(q.shuffle);
+            assert_eq!(q.index, 0);
+            let mut sorted = q.order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+            firsts.insert(q.current().unwrap().title.clone());
+            orders.insert(q.order);
+        }
+        assert_eq!(firsts.len(), 5, "every track can come first, got {firsts:?}");
+        assert!(orders.len() > 20, "a new seed mixes again");
+    }
+
+    #[test]
+    fn second_shuffle_replaces_the_queue_with_a_new_mix() {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 1);
+        let first = q.order.clone();
+        q.next(false);
+        q.play_list_with_seed((1..=5).map(track).collect(), 0, "Library", Some(true), 3);
+        assert_ne!(q.order, first);
+        assert_ne!(q.order[0], first[0], "seeds 1 and 3 start on different tracks");
+        assert_eq!(q.index, 0);
+        assert_eq!(q.queue.len(), 5);
+    }
+
+    #[test]
+    fn shuffling_one_track_plays_it_and_an_empty_list_changes_nothing() {
+        let mut q = MusicQueue::default();
+        assert!(q.play_list_with_seed(vec![], 0, "Library", Some(true), 1).is_none());
+        assert!(!q.shuffle);
+        assert!(!q.has_list());
+        assert_eq!(
+            q.play_list_with_seed(vec![track(1)], 0, "Library", Some(true), 1).unwrap().title,
+            "Track 1"
+        );
+    }
+
+    fn failed() -> State {
+        State { error: Some("no route to the source".to_string()), ..State::default() }
+    }
+
+    fn shuffled(len: usize) -> MusicQueue {
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed((1..=len).map(track).collect(), 0, "Library", Some(true), 1);
+        q
+    }
+
+    #[test]
+    fn a_failed_track_is_skipped_while_shuffling() {
+        let mut q = shuffled(5);
+        q.repeat = RepeatMode::One;
+        assert!(q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 1);
+
+        // Without shuffle the failed track stays, with its error.
+        q.toggle_shuffle_with_seed(1);
+        let at = q.index;
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.index, at);
+    }
+
+    #[test]
+    fn failures_in_a_row_stop_after_the_limit_and_a_playing_track_resets_it() {
+        let mut q = shuffled(50);
+        q.repeat = RepeatMode::All;
+        let skips = (0..200).filter(|_| q.skip_failed_track(&failed())).count();
+        assert_eq!(skips, 5);
+        assert_eq!(q.index, 5);
+        assert!(!q.finished);
+
+        // Opening the next track is not playing it yet.
+        q.next(false);
+        assert!(!q.skip_failed_track(&State::default()));
+        assert!(!q.skip_failed_track(&failed()));
+
+        let playing = State { position: Duration::from_millis(250), playing: true, ..State::default() };
+        assert!(!q.skip_failed_track(&playing));
+        assert!(q.skip_failed_track(&failed()));
+    }
+
+    #[test]
+    fn a_tapped_track_shows_its_own_error_while_shuffle_is_on() {
+        let mut q = shuffled(5);
+        q.jump_to_order(2);
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 2);
+        // The next track was not tapped, so it gives way.
+        q.next(true);
+        assert!(q.skip_failed());
+        assert_eq!(q.index, 4);
+
+        q.play_list_with_seed((1..=5).map(track).collect(), 3, "Tracks", None, 1);
+        assert!(!q.skip_failed_track(&failed()));
+        assert_eq!(q.current().unwrap().title, "Track 4");
+    }
+
+    #[test]
+    fn a_failed_last_track_keeps_its_error() {
+        let mut q = shuffled(2);
+        q.next(false);
+        assert!(!q.skip_failed_track(&failed()));
+        assert!(!q.finished);
+        q.repeat = RepeatMode::All;
+        assert!(q.skip_failed_track(&failed()));
+        assert_eq!(q.index, 0);
+
+        let mut one = shuffled(1);
+        one.repeat = RepeatMode::All;
+        assert!(!one.skip_failed_track(&failed()));
+    }
+
+    #[test]
+    fn a_tapped_row_plays_first_while_shuffle_stays_on() {
+        let mut q = MusicQueue { shuffle: true, ..MusicQueue::default() };
+        for seed in 1..=10 {
+            q.play_list_with_seed((1..=5).map(track).collect(), 3, "Tracks", None, seed);
+            assert_eq!(q.current().unwrap().title, "Track 4");
+        }
     }
 
     #[test]
@@ -962,7 +1304,7 @@ mod tests {
     #[test]
     fn to_account_music_state_emits_all_11_fields_and_tracks_finished_and_updated_at() {
         let mut q = MusicQueue::default();
-        q.play_list_with_seed(vec![track(1), track(2)], 0, "Blue Train", Some(true), 7);
+        q.play_list_with_seed(vec![track(1), track(2)], 0, "Blue Train", Some(true), 3);
         q.cycle_repeat();
         q.pause_for_video(12_345, 90_000);
 
@@ -1061,5 +1403,54 @@ mod tests {
         assert_eq!(q.current().unwrap().entry.key, "k2");
         assert_eq!(q.repeat, RepeatMode::All);
         assert_eq!(q.saved_position_ms, 8_000);
+    }
+
+    #[test]
+    fn refresh_entries_rebinds_stale_ephemeral_blob_port_from_live_entries_and_api_fallback() {
+        let mut stale = track(1);
+        stale.entry.stream_url =
+            "http://127.0.0.1:49343/?key=abc&blob=def&type=application%2Foctet-stream".to_string();
+        stale.entry.download_url = Some(
+            "http://127.0.0.1:8174/v1/blob?key=abc&blob=def&type=application%2Foctet-stream&download=X"
+                .to_string(),
+        );
+        let mut external = track(2);
+        external.entry.stream_url = "https://cdn.example.com/audio.flac".to_string();
+
+        let mut q = MusicQueue::default();
+        q.play_list_with_seed(vec![stale, external], 0, "Toxicity", Some(false), 1);
+
+        // Before live entries arrive, stale ephemeral loopback URL falls back to downloadUrl's /v1/blob origin
+        assert!(q.refresh_entries(&[], None));
+        assert_eq!(
+            q.queue[0].entry.stream_url,
+            "http://127.0.0.1:8174/v1/blob?key=abc&blob=def&type=application%2Foctet-stream"
+        );
+        // External URL untouched
+        assert_eq!(q.queue[1].entry.stream_url, "https://cdn.example.com/audio.flac");
+        // Idempotent when already rewritten
+        assert!(!q.refresh_entries(&[], Some("http://127.0.0.1:8174")));
+
+        // Once live entries load, rebinds to the current process's fresh blob-server port
+        let mut live = track(1).entry;
+        live.stream_url =
+            "http://127.0.0.1:51234/?key=abc&blob=def&type=application%2Foctet-stream".to_string();
+        assert!(q.refresh_entries(&[live], Some("http://127.0.0.1:8174")));
+        assert_eq!(
+            q.queue[0].entry.stream_url,
+            "http://127.0.0.1:51234/?key=abc&blob=def&type=application%2Foctet-stream"
+        );
+        assert!(
+            rewrite_stale_loopback_blob_url("https://example.com/?key=abc", "http://127.0.0.1:8174")
+                .is_none()
+        );
+        assert_eq!(
+            rewrite_stale_loopback_blob_url(
+                "http://127.0.0.1:8174/v1/blob?key=abc",
+                "http://127.0.0.1:9000"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:9000/v1/blob?key=abc")
+        );
     }
 }

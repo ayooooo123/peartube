@@ -175,6 +175,9 @@ struct RelaySettingsScreen: View {
                     TextField("Add RSS / Atom / OPDS feed URL", text: $newFeedUrl)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     Button("Add") {
                         let trimmed = newFeedUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
@@ -197,11 +200,17 @@ struct RelaySettingsScreen: View {
                 TextField("Cinemeta URL", text: $draft.cinemetaUrl)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .ptFieldChrome(fill: PTColor.bg)
                     .accessibilityIdentifier("settings.relay.cinemetaUrl")
                 TextField("Metadata channel keys (64-hex, one per line)", text: $metaSourcesText, axis: .vertical)
                     .lineLimit(2...5)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .ptFieldChrome(fill: PTColor.bg)
                     .accessibilityIdentifier("settings.relay.metaSources")
             } header: {
                 Text("Metadata Mesh")
@@ -214,6 +223,9 @@ struct RelaySettingsScreen: View {
                     .lineLimit(2...4)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .ptFieldChrome(fill: PTColor.bg)
                     .accessibilityIdentifier("settings.relay.allowedPeers")
                 Toggle("Discover HiveRelay backup peers", isOn: $draft.hiverelayDiscover)
                 ForEach(draft.hiverelays) { relay in
@@ -233,6 +245,9 @@ struct RelaySettingsScreen: View {
                     TextField("Add HiveRelay URL", text: $newHiveUrl)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .ptFieldChrome(fill: PTColor.bg)
                     Button("Add") {
                         let trimmed = newHiveUrl.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
@@ -244,6 +259,9 @@ struct RelaySettingsScreen: View {
                 SecureField(draft.hiverelayApiKeySet ? "HiveRelay API key (saved)" : "HiveRelay API key", text: $hiveApiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .ptFieldChrome(fill: PTColor.bg)
                 Stepper("HiveRelay replicas: \(draft.hiverelayReplicas)", value: $draft.hiverelayReplicas, in: 1...32)
                 Stepper("HiveRelay upload cap: \(draft.hiverelayUploadMbps) Mbps", value: $draft.hiverelayUploadMbps, in: 0...1000, step: 10)
             } header: {
@@ -254,6 +272,9 @@ struct RelaySettingsScreen: View {
                 TextField("Soulseek server (host:port)", text: $draft.slskServer)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .ptFieldChrome(fill: PTColor.bg)
                 Stepper("Listen port: \(draft.slskListenPort)", value: $draft.slskListenPort, in: 0...65535, step: 1)
                 Stepper("Max shared files: \(draft.slskShareMaxFiles)", value: $draft.slskShareMaxFiles, in: 100...100000, step: 500)
             } header: {

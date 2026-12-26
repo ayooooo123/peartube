@@ -9,12 +9,12 @@ const MAX_CACHED_CANDIDATES = 512
 const MAX_ACTIVE_TOKENS = 128
 const MAX_PREWARM_ENTRIES = 32
 
-export function createStreamSessions ({ onRelease = null } = {}) {
+export function createStreamSessions({ onRelease = null } = {}) {
   const candidateCache = new Map()
   const streamTokens = new Map()
   const prewarmCache = new Map()
 
-  function rememberCandidate (c, meta) {
+  function rememberCandidate(c, meta) {
     const now = Date.now()
     if (candidateCache.size >= MAX_CACHED_CANDIDATES) {
       for (const [k, v] of candidateCache) {
@@ -27,11 +27,23 @@ export function createStreamSessions ({ onRelease = null } = {}) {
     candidateCache.set(c.id, { candidate: c, meta, at: now })
   }
 
-  function getCandidate (candidateId) {
+  function getCandidate(candidateId) {
     return candidateCache.get(candidateId) || null
   }
 
-  function registerToken (resolved, meta) {
+  function getCachedCandidatesForId(mediaId) {
+    if (!mediaId) return []
+    const now = Date.now()
+    const out = []
+    for (const v of candidateCache.values()) {
+      if (now - v.at <= CANDIDATE_TTL_MS && v.meta?.id === mediaId) {
+        out.push(v.candidate)
+      }
+    }
+    return out
+  }
+
+  function registerToken(resolved, meta) {
     const now = Date.now()
     if (streamTokens.size >= MAX_ACTIVE_TOKENS) {
       for (const [k, v] of streamTokens) {
@@ -47,7 +59,7 @@ export function createStreamSessions ({ onRelease = null } = {}) {
     return token
   }
 
-  function getActiveToken (token) {
+  function getActiveToken(token) {
     const entry = streamTokens.get(token)
     if (!entry) return null
     if (Date.now() - entry.at > STREAM_TOKEN_TTL_MS) {
@@ -59,7 +71,7 @@ export function createStreamSessions ({ onRelease = null } = {}) {
     return entry
   }
 
-  function getPrewarmed (key) {
+  function getPrewarmed(key) {
     if (!key) return null
     const hit = prewarmCache.get(key)
     if (!hit) return null
@@ -74,7 +86,7 @@ export function createStreamSessions ({ onRelease = null } = {}) {
     return hit.result
   }
 
-  function rememberPrewarmed (key, result) {
+  function rememberPrewarmed(key, result) {
     if (!key || !result) return
     if (prewarmCache.size >= MAX_PREWARM_ENTRIES) {
       prewarmCache.delete(prewarmCache.keys().next().value)
@@ -82,22 +94,22 @@ export function createStreamSessions ({ onRelease = null } = {}) {
     prewarmCache.set(key, { result, at: Date.now() })
   }
 
-  function deletePrewarm (key) {
+  function deletePrewarm(key) {
     if (key) prewarmCache.delete(key)
   }
 
-  function invalidatePrewarmForToken (token) {
+  function invalidatePrewarmForToken(token) {
     if (!token) return
     for (const [k, v] of prewarmCache) {
       if (v?.result?.token === token) prewarmCache.delete(k)
     }
   }
 
-  function clearPrewarm () {
+  function clearPrewarm() {
     prewarmCache.clear()
   }
 
-  function clearAll () {
+  function clearAll() {
     for (const entry of streamTokens.values()) onRelease?.(entry)
     streamTokens.clear()
     prewarmCache.clear()
@@ -107,6 +119,7 @@ export function createStreamSessions ({ onRelease = null } = {}) {
   return {
     rememberCandidate,
     getCandidate,
+    getCachedCandidatesForId,
     registerToken,
     getActiveToken,
     getPrewarmed,

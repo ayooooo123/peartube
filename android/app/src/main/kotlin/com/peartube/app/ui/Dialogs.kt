@@ -69,11 +69,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.AcquireJob
 import com.peartube.app.AppModel
+import com.peartube.app.BottomCompanion
 import com.peartube.app.DetectedMediaKind
 import com.peartube.app.ShareImportMode
 import com.peartube.app.classifyLinkAcquisition
@@ -86,6 +88,7 @@ import com.peartube.shared.formatBytes
 @Composable
 fun UnderTheHoodSheet(
     model: AppModel,
+    companion: BottomCompanion,
     onClose: () -> Unit,
     onOpenNetwork: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -102,9 +105,6 @@ fun UnderTheHoodSheet(
     val settings by model.settings.collectAsState()
     val networkHistory by model.networkHistory.collectAsState()
     val identity by model.identity.collectAsState()
-    val cast by model.cast.collectAsState()
-    val castReconnecting by model.castReconnecting.collectAsState()
-    val lastCastSession by model.lastCastSession.collectAsState()
     val acquireJobs by model.acquireJobs.collectAsState()
     val downloads by model.downloads.collectAsState()
     val copyText = rememberCopyText()
@@ -128,8 +128,7 @@ fun UnderTheHoodSheet(
     val upBps = status?.upBps ?: 0L
     val rttMs = status?.rtt ?: 0L
     val ratio = status?.reciprocity?.ratio ?: 0.0
-    val activeCast = cast.session ?: lastCastSession.takeIf { castReconnecting }
-    val casting = activeCast != null
+    val activeCast = companion as? BottomCompanion.Cast
     val channel = status?.channel.orEmpty()
     val passUri = identity?.accessUri.orEmpty()
     val savedCache = status?.cachedBytes ?: 0L
@@ -223,7 +222,7 @@ fun UnderTheHoodSheet(
                         Icon(CloseIcon, "Close PearTube Node", tint = Ink, modifier = Modifier.size(16.dp))
                     }
                 }
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             }
 
             // 2. ASYMMETRIC TELEMETRY FACEPLATE (tap anywhere to open 3D Network & Swarm Globe)
@@ -231,9 +230,7 @@ fun UnderTheHoodSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(panelShape)
-                    .background(CardBg)
-                    .opticalFrame(panelShape)
+                    .cardSurface(panelShape)
                     .tactilePress(onClick = onOpenNetwork),
             ) {
                 // Top Split 54% / 46%: Hero Peer Numeral + 3-Channel Route LEDs | Real 18-Bar Oscilloscope
@@ -279,7 +276,7 @@ fun UnderTheHoodSheet(
                         }
                     }
 
-                    Box(Modifier.width(0.5.dp).height(70.dp).background(Line))
+                    Box(Modifier.width(0.5.dp).height(70.dp).background(ListDivider))
 
                     Column(
                         modifier = Modifier.weight(0.95f),
@@ -316,7 +313,7 @@ fun UnderTheHoodSheet(
                     }
                 }
 
-                HorizontalDivider(thickness = 0.5.dp, color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
 
                 // Bottom Meter Rail: 16-Segment Cache Fuel Gauge | Ratio or Active Transfers + 3D Globe cue
                 Row(
@@ -355,11 +352,12 @@ fun UnderTheHoodSheet(
                             segments = 16,
                             activeColor = BrandHover,
                             warnColor = Warn,
+                            trackColor = CardBg,
                             barHeight = 5.dp,
                         )
                     }
 
-                    Box(Modifier.width(0.5.dp).height(26.dp).background(Line))
+                    Box(Modifier.width(0.5.dp).height(26.dp).background(ListDivider))
 
                     Column(
                         modifier = Modifier.weight(0.75f),
@@ -407,9 +405,7 @@ fun UnderTheHoodSheet(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(panelShape)
-                            .background(CardElevated)
-                            .opticalFrame(panelShape),
+                            .cardSurface(panelShape),
                     ) {
                         Row(
                             modifier = Modifier
@@ -472,7 +468,7 @@ fun UnderTheHoodSheet(
                         }
 
                         if (channel.isNotBlank() || passUri.isNotBlank()) {
-                            HorizontalDivider(thickness = 0.5.dp, color = Line)
+                            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                             Row(
                                 modifier = Modifier.fillMaxWidth().height(44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -491,7 +487,7 @@ fun UnderTheHoodSheet(
                                     }
                                 }
                                 if (channel.isNotBlank() && passUri.isNotBlank()) {
-                                    Box(Modifier.width(0.5.dp).height(24.dp).background(Line))
+                                    Box(Modifier.width(0.5.dp).height(24.dp).background(ListDivider))
                                 }
                                 if (passUri.isNotBlank()) {
                                     Row(
@@ -517,9 +513,7 @@ fun UnderTheHoodSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(panelShape)
-                            .background(CardElevated)
-                            .opticalFrame(panelShape)
+                            .cardSurface(panelShape)
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -589,9 +583,9 @@ fun UnderTheHoodSheet(
                 NodeKeycapTile(
                     icon = TvIcon,
                     label = "Cast",
-                    sublabel = if (casting) (activeCast?.receiverName?.ifBlank { "Active" } ?: "Active") else "TVs",
-                    tint = if (casting) Accent else Ink,
-                    ringColor = if (casting) Accent.copy(alpha = 0.45f) else null,
+                    sublabel = activeCast?.receiverName?.ifBlank { "Active" } ?: "TVs",
+                    tint = if (activeCast != null) Accent else Ink,
+                    ringColor = if (activeCast != null) Accent.copy(alpha = 0.45f) else null,
                     onClick = onOpenTvs,
                     modifier = Modifier.weight(1f),
                 )
@@ -714,11 +708,10 @@ private fun NodeKeycapTile(
     val shape = RoundedCornerShape(16.dp)
     Column(
         modifier = modifier
-            .clip(shape)
-            .background(CardBg)
+            .cardSurface(shape)
             .then(
                 if (ringColor != null) Modifier.border(0.75.dp, ringColor, shape)
-                else Modifier.opticalFrame(shape),
+                else Modifier,
             )
             .tactilePress(onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 12.dp),
@@ -744,6 +737,26 @@ private fun NodeKeycapTile(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+@Composable
+internal fun EntrySheetHandle() {
+    Box(Modifier.padding(top = 12.dp).size(width = 40.dp, height = 5.dp).clip(PillShape).background(Line))
+}
+
+@Composable
+internal fun EntrySheetHeader(title: String, closeLabel: String, onClose: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            title.uppercase(Locale.ROOT),
+            modifier = Modifier.weight(1f),
+            color = Dim,
+            fontSize = 13.sp,
+            letterSpacing = 1.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        CinemaIcon(CloseIcon, closeLabel, Ink, onClick = onClose)
     }
 }
 
@@ -794,9 +807,11 @@ fun AddToLibrarySheet(
 
     ModalBottomSheet(
         onDismissRequest = ::requestClose,
-        containerColor = CardBg,
+        containerColor = CardElevated,
+        shape = RoundedCornerShape(26.dp),
+        dragHandle = { EntrySheetHandle() },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        modifier = Modifier.statusBarsPadding(),
+        modifier = Modifier.statusBarsPadding().padding(horizontal = 10.dp).padding(bottom = 10.dp),
     ) {
         if (scanner) {
             QrScannerView(
@@ -821,21 +836,19 @@ fun AddToLibrarySheet(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Add to library", color = Ink, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    CinemaIcon(CloseIcon, "Close", Ink, onClick = ::requestClose)
-                }
-                Text("Paste a SoundCloud, YouTube, Rumble, media URL, or peartube:// link", color = Dim, fontSize = 13.sp)
+                EntrySheetHeader("Add a link", "Close", ::requestClose)
                 OutlinedTextField(
                     value = sheet.rawInput,
                     onValueChange = model::updateAddInput,
                     singleLine = true,
-                    placeholder = { Text("https://… or peartube://channel/…", fontSize = 14.sp) },
+                    label = { Text("Link", color = Ink) },
+                    placeholder = { Text("https://", fontSize = 14.sp) },
                     keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
                         capitalization = KeyboardCapitalization.None,
                         autoCorrectEnabled = false,
                         imeAction = ImeAction.Done,
@@ -845,25 +858,27 @@ fun AddToLibrarySheet(
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    PrimaryLightButton(
-                        text = when {
-                            isWebUrl && sheet.identifying -> "Identifying…"
-                            isWebUrl && sheet.identified == null -> "Identify"
-                            isWebUrl && sheet.submitting -> "Saving…"
-                            isWebUrl -> "Save to library"
-                            else -> "Add"
-                        },
-                        onClick = ::submit,
-                        enabled = trimmed.isNotBlank() && !sheet.identifying && !sheet.submitting,
-                        modifier = Modifier.weight(1f),
-                    )
-                    QuietActionButton(
-                        text = "Scan QR",
-                        icon = QrCodeScannerIcon,
-                        onClick = { scanner = true },
-                    )
-                }
+                Text("YouTube, SoundCloud, Rumble, media URLs or peartube:// links", color = Dim, fontSize = 13.sp)
+                HeroPrimaryButton(
+                    shape = ControlShape,
+                    text = when {
+                        isWebUrl && sheet.identifying -> "Identifying…"
+                        isWebUrl && sheet.identified == null -> "Identify"
+                        isWebUrl && sheet.submitting -> "Saving…"
+                        isWebUrl -> "Save to library"
+                        else -> "Add"
+                    },
+                    onClick = ::submit,
+                    enabled = trimmed.isNotBlank() && !sheet.identifying && !sheet.submitting,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                QuietActionButton(
+                    text = "Scan QR",
+                    icon = QrCodeScannerIcon,
+                    containerColor = CardBg,
+                    onClick = { scanner = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
                 if (sheet.identifying) {
                     Row(
@@ -931,13 +946,12 @@ fun AddToLibrarySheet(
                             val (kindBg, kindFg) = when (detected) {
                                 DetectedMediaKind.Music -> Accent.copy(alpha = 0.16f) to Accent
                                 DetectedMediaKind.Podcast -> Warn.copy(alpha = 0.16f) to Warn
-                                DetectedMediaKind.Video -> GlassBg to Ink
+                                DetectedMediaKind.Video -> CardBg to Ink
                             }
                             Box(
                                 Modifier
                                     .clip(PillShape)
                                     .background(kindBg)
-                                    .border(0.75.dp, GlassBorder, PillShape)
                                     .padding(horizontal = 9.dp, vertical = 3.dp),
                             ) {
                                 Text(detected.label, color = kindFg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -1060,7 +1074,7 @@ fun AddToLibrarySheet(
                 }
 
                 if (jobs.isNotEmpty()) {
-                    HorizontalDivider(color = Line)
+                    HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Adding", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                         val active = jobs.count { it.isActive }
@@ -1072,7 +1086,7 @@ fun AddToLibrarySheet(
                         AcquireJobCard(
                             job = job,
                             onAction = { model.cancelOrDismissJob(job.jobId) },
-                            onRetry = if (job.isFailed && (job.retryable || job.plugin.equals("soulseek", ignoreCase = true))) {
+                            onRetry = if (job.canRetry) {
                                 { model.retryJob(job.jobId) }
                             } else {
                                 null
@@ -1081,7 +1095,7 @@ fun AddToLibrarySheet(
                     }
                 }
 
-                HorizontalDivider(color = Line)
+                HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -1137,9 +1151,7 @@ private fun AcquireJobCard(
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardElevated)
-            .border(1.dp, Line, CardShape)
+            .cardSurface(CardShape)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {

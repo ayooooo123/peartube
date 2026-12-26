@@ -1,13 +1,33 @@
 import { readFileSync } from 'node:fs'
+import { rankKit } from './search-rank.js'
 
 const ASSET_VER = (() => {
   try {
-    const lock = readFileSync(new URL('../web/assets/peartube_web.lock.sha256', import.meta.url), 'utf8').trim()
+    const lock = readFileSync(new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url), 'utf8').trim()
     const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
     let h = 0x811c9dc5
     for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
+    for (const rel of [
+    '../web/assets/peartube_web.wasm',
+    '../web/assets/peartube_web_lite.wasm',
+    '../web/assets/peartube_web_h264.wasm',
+    '../web/assets/peartube_web_h265.wasm',
+    '../web/assets/peartube_web_vp9.wasm',
+    '../web/assets/peartube_web_av1.wasm'
+  ]) {
+      try {
+        const b = readFileSync(new URL(rel, import.meta.url))
+        h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
+        const step = Math.max(1, (b.length / 1024) | 0)
+        for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
+      } catch (err) {
+        void err
+      }
+    }
     return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
-  } catch {}
+  } catch (err) {
+    void err
+  }
   return ''
 })()
 
@@ -24,23 +44,27 @@ export const page = `<!doctype html>
 <style>
   /* design/tokens.json (LUMEN Cinema v2), kept inline because the relay ships without a build step
      and checked in CI by npm run tokens:check. */
-  :root { color-scheme: dark; --bg:#06070a; --surface:#0e1017; --raised:#161923; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
+  :root { color-scheme: dark; --bg:#06070a; --surface:#11141c; --raised:#1c2030; --line:#222634; --text:#f4f5f7; --dim:#959cb0;
     --pearl:#eae6dd; --pearl-ink:#0b0c10;
-    --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#fff;
+    --brand:#9b7bff; --brand-hover:#b096ff; --brand-soft:rgba(155,123,255,.16); --ring:#c2adff; --on-brand:#0b0c10;
     --ok:#45d08a; --warn:#e8b45c; --bad:#ff7d7d; --focus:var(--ring);
-    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3);
-    --hairline: color-mix(in srgb, var(--text) 8%, transparent);
+    --divider:rgba(244,245,247,.10); --field-edge:#666c80; --art-edge:rgba(140,145,160,.18); --float-edge:rgba(255,255,255,.12); --over-video-edge:rgba(255,255,255,.20);
+    --on-media:#f7f8fb; --on-media-dim:rgba(247,248,251,.74); --on-media-line:rgba(255,255,255,.3); --on-media-accent:#c2adff;
     --wash: color-mix(in srgb, var(--text) 5%, transparent);
     --wash-hover: color-mix(in srgb, var(--text) 10%, transparent);
     --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
     --r-control:10px; --r-card:14px; --r-panel:18px; --r-pill:999px;
     --t-fast:120ms; --t-base:160ms; --ease:cubic-bezier(.2,.8,.2,1); }
-  html[data-theme='light'] { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
-    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed;
-    --ok:#127a48; --warn:#8a5200; --bad:#b3261e; }
-  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f7f8fa; --surface:#fff; --raised:#eef1f6; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
-    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed;
-    --ok:#127a48; --warn:#8a5200; --bad:#b3261e; } }
+  html[data-theme='light'] { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
+    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
+    --ok:#107846; --warn:#8a5200; --bad:#b3261e;
+    --divider:rgba(13,16,22,.12); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { color-scheme: light; --bg:#f1f3f6; --surface:#fff; --raised:#e7ebf1; --line:#e3e7ee; --text:#0d1016; --dim:#5b6475;
+    --brand:#7c3aed; --brand-hover:#6d28d9; --brand-soft:rgba(124,58,237,.12); --ring:#7c3aed; --on-brand:#fff;
+    --ok:#107846; --warn:#8a5200; --bad:#b3261e;
+    --divider:rgba(13,16,22,.12); --field-edge:#7d8597; --art-edge:rgba(13,16,22,.10); --float-edge:rgba(13,16,22,.12); --over-video-edge:rgba(255,255,255,.20);
+    --elevation-card:0 1px 2px rgba(13,16,22,.06), 0 2px 8px rgba(13,16,22,.04); } }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.5 Inter, -apple-system, system-ui, 'Segoe UI', sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased; background: var(--bg); color: var(--text); }
@@ -52,11 +76,11 @@ export const page = `<!doctype html>
      pages into More, 1099 px drops the words of PearTube and Add and tightens spacing so the search field stays
      visible and usable down to 701 px, and 700 px moves the rooms to the bottom. ==== */
   :root { --nav-h: 0px; }
-  .top { position: sticky; top: 0; z-index: 20; background: var(--bg); border-bottom: 1px solid var(--hairline); }
+  .top { position: sticky; top: 0; z-index: 20; background: var(--bg); }
   @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px); } }
   .bar { max-width: 1440px; margin: 0 auto; padding: 0 28px; min-height: 60px; display: flex; align-items: center; gap: 14px; }
   .brand { flex: none; display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16.5px; letter-spacing: -0.025em; color: var(--text); text-decoration: none; }
-  .brand svg { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, var(--brand-hover), var(--brand)); border: 1px solid rgba(255,255,255,.22); box-shadow: 0 2px 10px rgba(155,123,255,.28); transition: transform var(--t-fast) var(--ease), filter var(--t-fast) var(--ease); }
+  .brand svg { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, var(--brand-hover), var(--brand)); border: 1px solid transparent; box-shadow: 0 2px 10px rgba(155,123,255,.28); transition: transform var(--t-fast) var(--ease), filter var(--t-fast) var(--ease); }
   .brand:hover svg { filter: brightness(1.08); }
   .brand svg rect { fill: transparent; }
   .brand svg path { fill: #fff; }
@@ -74,9 +98,9 @@ export const page = `<!doctype html>
   .ti { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 380px; margin-left: auto; }
   .find-box svg { position: absolute; left: 13px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
-  .find-box input[type=search] { min-height: 36px; padding-left: 36px; border-radius: var(--r-pill); background: var(--wash); border: 1px solid transparent; font-size: 14px; }
+  .find-box input[type=search] { min-height: 36px; padding-left: 36px; border-radius: var(--r-pill); background: var(--wash); font-size: 14px; }
   .find-box input[type=search]:hover { background: var(--wash-hover); }
-  .find-box input[type=search]:focus-visible { background: var(--surface); border-color: var(--hairline); }
+  .find-box input[type=search]:focus-visible { background: var(--surface); }
   .net-pill { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 11px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--wash); color: var(--dim); text-decoration: none; font-size: 12.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
   .net-pill:hover { color: var(--text); background: var(--wash-hover); }
   .net-pill[aria-current='page'] { color: var(--text); background: var(--wash-hover); }
@@ -115,28 +139,28 @@ export const page = `<!doctype html>
     .add-link span, .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   }
   @media (max-width: 1099px) and (min-width: 701px) {
-    .bar { padding: 0 16px; gap: 8px; flex-wrap: nowrap; }
+    .bar { padding: 0 14px; gap: 7px; flex-wrap: nowrap; }
     .bar:has(.pills:not(:empty)) { flex-wrap: wrap; padding-top: 12px; padding-bottom: 10px; row-gap: 8px; }
     .rooms { margin-left: 4px; gap: 2px; }
-    .rooms a { padding: 0 10px; font-size: 14px; }
+    .rooms a { padding: 0 8px; font-size: 13.5px; }
     .find-box { flex: 1 1 0; min-width: 120px; }
     .bar-right { display: contents; }
     .bar .pills { order: 10; flex: 0 0 100%; justify-content: center; flex-wrap: wrap; }
     .bar .pills:empty { display: none; }
-    .net-pill, .bar .add-link, #tvBtn, .bar .more-wrap { flex: none; }
+    .net-pill, .bar .add-link, #tvBtn, #settingsBtn, .bar .more-wrap { flex: none; }
     .net-pill { padding: 0 10px; gap: 6px; font-size: 12.5px; }
     .bar .more-btn { padding: 0 9px; }
   }
   @media (max-width: 860px) and (min-width: 701px) {
-    .bar { padding: 0 10px; gap: 5px; }
-    .rooms { margin-left: 2px; gap: 1px; }
-    .rooms a { padding: 0 6px; font-size: 13px; }
+    .bar { padding: 0 8px; gap: 4px; }
+    .rooms { margin-left: 2px; gap: 0; }
+    .rooms a { padding: 0 5px; font-size: 12.5px; }
     .find-box { flex: 1 1 0; min-width: 120px; }
-    .find-box svg { left: 11px; }
-    .find-box input[type=search] { padding-left: 34px; font-size: 13.5px; }
-    .net-pill { padding: 0 7px; gap: 4px; font-size: 12px; }
-    .bar .add-link, #tvBtn { width: 36px; }
-    .bar .more-btn { padding: 0 7px; font-size: 13px; }
+    .find-box svg { left: 10px; }
+    .find-box input[type=search] { padding-left: 31px; font-size: 13px; }
+    .net-pill { padding: 0 6px; gap: 4px; font-size: 11.5px; }
+    .bar .add-link, #tvBtn, #settingsBtn { width: 32px; }
+    .bar .more-btn { padding: 0 6px; font-size: 12.5px; }
   }
   .pill { font-size: 12px; font-weight: 500; padding: 4px 10px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; }
   .pill b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -166,10 +190,10 @@ export const page = `<!doctype html>
   .find-idle { color: var(--dim); margin: 8px 0 0; }
   #findLib > h2:first-child { margin-top: 8px; }
   .find-group { margin-bottom: 28px; }
-  .find-link { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px; margin-bottom: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); }
+  .find-link { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px; margin-bottom: 20px; background: var(--card-fill); box-shadow: var(--elevation-card, none); border-radius: var(--r-card); }
   .find-link span { flex: 1; min-width: 0; }
   .find-tracks { display: flex; flex-direction: column; }
-  .find-track { display: flex; align-items: baseline; gap: 12px; min-height: 44px; padding: 10px; border: 0; border-bottom: 1px solid var(--line); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+  .find-track { display: flex; align-items: baseline; gap: 12px; min-height: 44px; padding: 10px; border: 0; border-bottom: 1px solid var(--divider); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
   .find-track:hover { background: var(--surface); }
   .ft-name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ft-of { flex: 0 1 50%; min-width: 0; margin-left: auto; color: var(--dim); font-size: 13px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -183,17 +207,28 @@ export const page = `<!doctype html>
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
   h2 .count { color: var(--dim); font-weight: 500; font-size: 13px; font-variant-numeric: tabular-nums; }
   h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
-  .card { background: var(--surface); border: 1px solid var(--hairline); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
+  /* Lifted surfaces (cards, panels, sheets, menus) have no resting border (design/ui-contract.json "borders").
+     In dark they sit one tone up, on --raised; in light they stay white --surface and add --elevation-card.
+     --card-step is the next tone up, for hover. Inside a lifted surface, --surface and --raised move up one tone
+     too, so rows, tags, tiles and hovers keep the contrast they had on the old --surface fill.
+     A lifted surface nested inside another one gets the same fill; no shipped DOM nests them.
+     --hero-end is the last stop of the hero scrim: --raised in dark, so the hero bottom reads on --bg; light keeps the dark scrim.
+     --hero-lip is the top hero scrim layer: in dark it fades to --raised over the bottom fifth, so the left scrim does not hide the bottom edge; light has none. */
+  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); --hero-lip: linear-gradient(180deg, transparent 80%, var(--raised) 100%); }
+  html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; }
+  @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; } }
+  .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .guide, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
+  .card { background: var(--card-fill); border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .grow { flex: 1; min-width: 0; }
   .label, label { font-weight: 600; font-size: 14px; }
   .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
   .hint { color: var(--dim); font-size: 12.5px; }
-  input[type=text], input[type=url], input[type=number], input[type=password], input[type=search], select { min-height: 40px; width: 100%; background: var(--wash); color: var(--text); border: 1px solid var(--hairline); border-radius: var(--r-control); padding: 8px 12px; font: inherit; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  input[type=text], input[type=url], input[type=number], input[type=password], input[type=search], select { min-height: 40px; width: 100%; background: var(--wash); color: var(--text); border: 1px solid var(--field-edge); border-radius: var(--r-control); padding: 8px 12px; font: inherit; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
   input::placeholder { color: var(--dim); }
   input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  .btn { min-height: 36px; padding: 0 14px; border-radius: var(--r-control); border: 1px solid var(--hairline); background: var(--wash); color: var(--text); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
-  .btn:hover:not(:disabled) { background: var(--wash-hover); border-color: color-mix(in srgb, var(--text) 16%, transparent); }
+  .btn { min-height: 36px; padding: 0 14px; border-radius: var(--r-control); border: 1px solid transparent; background: var(--wash); color: var(--text); font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .btn:hover:not(:disabled) { background: var(--wash-hover); }
   .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
@@ -207,8 +242,8 @@ export const page = `<!doctype html>
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
   .chip { min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--wash); color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
   .chip:hover { color: var(--text); background: var(--wash-hover); }
-  .chip[aria-expanded='true'] { background: var(--wash-hover); color: var(--text); border-color: var(--hairline); }
-  .panel { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--hairline); }
+  .chip[aria-expanded='true'] { background: var(--wash-hover); color: var(--text); }
+  .panel { margin-top: 14px; padding-top: 14px; }
   .list { display: flex; flex-direction: column; gap: 6px; }
   /* Jobs are ephemeral: keep them from pushing the library below the fold. */
   #jobs { max-height: 268px; overflow-y: auto; scrollbar-width: thin; padding-right: 4px; }
@@ -243,7 +278,7 @@ export const page = `<!doctype html>
   .keep { display: grid; grid-template-columns: minmax(0, 620px) minmax(0, 1fr); gap: 24px; align-items: start; }
   .keep.alone { grid-template-columns: minmax(0, 620px); }
   .keep-big { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-  .keep-face { display: block; padding: 0; border: 0; background: none; cursor: pointer; border-radius: var(--r-panel); overflow: hidden; box-shadow: 0 0 0 1px var(--line); transition: box-shadow var(--t-base) var(--ease); }
+  .keep-face { display: block; padding: 0; border: 0; background: none; cursor: pointer; border-radius: var(--r-panel); overflow: hidden; box-shadow: 0 0 0 1px var(--art-edge); transition: box-shadow var(--t-base) var(--ease); }
   .keep-face:hover { box-shadow: 0 22px 44px rgba(0,0,0,.45), 0 0 0 1px color-mix(in srgb, var(--ring) 40%, transparent); }
   .keep-art { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; background: var(--raised); }
   .keep-art.square { aspect-ratio: 1; }
@@ -254,8 +289,8 @@ export const page = `<!doctype html>
   .keep-sub { color: var(--dim); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .keep-rows { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .keep-row { display: flex; align-items: center; gap: 12px; padding: 8px; border: 1px solid transparent; border-radius: var(--r-card); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-  .keep-row:hover { background: var(--surface); border-color: var(--line); }
-  .keep-row:active { background: var(--raised); border-color: var(--line); }
+  .keep-row:hover { background: var(--raised); }
+  .keep-row:active { background: var(--brand-soft); }
   .keep-row .keep-art { flex: none; width: 128px; border-radius: 10px; }
   .keep-row .keep-art.square { width: 72px; }
   .keep-row .sleeve-mono { font-size: 24px; }
@@ -294,16 +329,16 @@ export const page = `<!doctype html>
   .tile.wide:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; border-radius: var(--r-card); }
   .tile.wide:focus-visible .wide-art { transform: translateY(-4px); }
   a.tile { color: inherit; text-decoration: none; }
-  #ytSave { width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
+  #ytSave { width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: var(--r-panel); background: var(--card-fill); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
   #ytSave::backdrop { background: color-mix(in srgb, #05060a 72%, transparent); backdrop-filter: blur(6px); }
-  /* The TVs dialog: quiet cinema surface with hairline separation. */
-  dialog.sheet { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 1px solid var(--hairline); border-radius: 20px; background: var(--surface); color: var(--text); box-shadow: 0 32px 80px rgba(0,0,0,.68); }
+  /* The TVs dialog and the other sheets: a lifted surface over a dimmed, blurred page, with no edge. */
+  dialog.sheet { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: 20px; background: var(--card-fill); color: var(--text); box-shadow: 0 32px 80px rgba(0,0,0,.68); }
   dialog.sheet::backdrop { background: color-mix(in srgb, #05060a 76%, transparent); backdrop-filter: blur(8px); }
   .sheet-body { position: relative; padding: 22px; }
   .sheet-body h3 { font-size: 18px; font-weight: 700; letter-spacing: -0.015em; margin: 0 72px 16px 0; }
   .sheet-body h3:focus { outline: none; }
   .sheet-close { position: absolute; top: 14px; right: 14px; }
-  .tv-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--hairline); min-height: 44px; }
+  .tv-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--divider); min-height: 44px; }
   .tv-row:first-child { border-top: 0; }
   .tv-row .text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .tv-row strong { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -311,7 +346,7 @@ export const page = `<!doctype html>
   .tv-state { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--dim); flex: none; box-sizing: border-box; }
   .tv-state.ready { background: var(--ok); border-color: var(--ok); }
   .tv-state.playing { background: var(--brand); border-color: var(--brand); }
-  #castNow { padding: 16px; border-radius: 16px; background: var(--bg); border: 1px solid var(--hairline); margin-bottom: 14px; display: flex; flex-direction: column; gap: 14px; }
+  #castNow { padding: 16px; border-radius: 16px; background: var(--bg); margin-bottom: 14px; display: flex; flex-direction: column; gap: 14px; }
   .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .cast-head-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .cast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
@@ -335,12 +370,12 @@ export const page = `<!doctype html>
   .cast-play-disc:hover { background: #fff; transform: scale(1.04); }
   .cast-play-disc:active { transform: scale(.95); }
   .cast-play-disc svg { width: 19px; height: 19px; }
-  #pairForm { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #pairForm { margin-top: 14px; padding-top: 14px; }
   #pairForm .field { margin: 0; }
-  .cc-sec { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .cc-sec { margin-top: 16px; padding-top: 14px; }
   .cc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
   .cc-head h4 { margin: 0; font-size: 14px; }
-  .cc-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); background: var(--raised); color: var(--dim); margin-left: 6px; vertical-align: middle; }
+  .cc-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; background: var(--raised); color: var(--dim); margin-left: 6px; vertical-align: middle; }
   #ccNow { padding: 12px; border-radius: var(--r-card); background: var(--raised); margin-bottom: 10px; }
   .cc-bar { height: 4px; border-radius: 999px; background: var(--line); overflow: hidden; margin-top: 8px; }
   .cc-bar > i { display: block; height: 100%; background: var(--brand); }
@@ -352,12 +387,12 @@ export const page = `<!doctype html>
   .disc-top .page-title { margin: 0; }
   .disc-top-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .disc-top .btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; margin-right: 7px; }
-  .disc-follow-wrap { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }
+  .disc-follow-wrap { margin-top: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); }
   .disc-follow-wrap[hidden] { display: none; }
   .disc-follow-wrap .msg:empty { display: none; }
-  .disc-topics { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .disc-topics { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; padding-bottom: 16px; }
   .disc-topics-label { color: var(--dim); font-size: 12.5px; font-weight: 650; margin-right: 2px; }
-  .disc-sec { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+  .disc-sec { margin-top: 28px; padding-top: 24px; }
   .disc-sec > h2 { margin: 0 0 14px; font-size: 18px; letter-spacing: -.01em; }
   .disc-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
   .disc-sec-head h2 { margin: 0; font-size: 18px; letter-spacing: -.01em; }
@@ -366,8 +401,8 @@ export const page = `<!doctype html>
   #extBrowseList .item { background: var(--surface); border-radius: var(--r-card); padding: 12px 14px; }
   .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 12px; }
   .people > p.meta { grid-column: 1 / -1; white-space: normal; margin: 0; }
-  .person { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 12px 14px; border: 0; box-shadow: var(--frame-optical); border-radius: var(--r-card); background: var(--surface); color: var(--text); text-decoration: none; min-width: 0; transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
-  .person:hover { background: var(--raised); transform: translateY(-2px); }
+  .person { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 12px 14px; border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-card); background: var(--card-fill); color: var(--text); text-decoration: none; min-width: 0; transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
+  .person:hover { background: var(--card-step); transform: translateY(-2px); }
   .person .who { width: 44px; height: 44px; border-radius: 50%; flex: none; display: grid; place-items: center; font-weight: 700; color: #fff; background: hsl(var(--hue, 260) 42% 40%); }
   .person .text { display: flex; flex-direction: column; min-width: 0; }
   .person strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -377,7 +412,7 @@ export const page = `<!doctype html>
   .disc-controls { display: flex; flex-direction: column; gap: 10px; margin: 14px 0 8px; }
   .disc-controls:empty { display: none; }
   .disc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .disc-creator { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding: 3px 6px 3px 4px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); color: var(--text); font-size: 13px; max-width: 100%; }
+  .disc-creator { display: inline-flex; align-items: center; gap: 4px; min-height: 34px; padding: 3px 6px 3px 4px; border-radius: var(--r-pill); border: 1px solid transparent; background: var(--raised); color: var(--text); font-size: 13px; max-width: 100%; }
   .disc-creator[data-active='true'] { background: var(--text); color: var(--bg); border-color: var(--text); }
   .disc-creator-btn { display: inline-flex; align-items: center; gap: 7px; border: 0; background: transparent; color: inherit; font: inherit; font-weight: 600; padding: 0 4px 0 0; cursor: pointer; min-height: 26px; min-width: 0; max-width: 240px; }
   .disc-creator-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -389,7 +424,7 @@ export const page = `<!doctype html>
   .disc-browse-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0 10px; }
   .disc-browse-head h3 { margin: 0; font-size: 16px; }
   .disc-browse-creators { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-  .disc-bcreator { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; box-shadow: var(--frame-optical); border-radius: var(--r-card); background: var(--surface); min-width: 0; max-width: 300px; }
+  .disc-bcreator { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-card); background: var(--card-fill); min-width: 0; max-width: 300px; }
   .disc-bcreator .disc-ava { width: 32px; height: 32px; font-size: 13px; }
   .disc-bcreator .info { flex: 1; min-width: 0; }
   .disc-bcreator .name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -397,23 +432,25 @@ export const page = `<!doctype html>
   .disc-errs { margin: 10px 0; padding: 10px 12px; border-radius: var(--r-control); background: var(--raised); border-left: 3px solid var(--warn); color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
   .disc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(272px, 100%), 1fr)); gap: 22px 16px; margin-top: 14px; }
   .disc-card { display: flex; flex-direction: column; background: transparent; border: 0; min-width: 0; }
-  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r-card); background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); overflow: hidden; display: flex; align-items: center; justify-content: center; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
+  .disc-thumb { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--r-card); background: linear-gradient(160deg, var(--raised), var(--line)); box-shadow: var(--frame-optical); overflow: hidden; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: transform var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease); }
   .disc-card:hover .disc-thumb { transform: translateY(-2px); box-shadow: var(--frame-optical), 0 0 0 1px color-mix(in srgb, var(--ring) 42%, transparent); }
   .disc-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
   .disc-badge-src { position: absolute; z-index: 2; top: 8px; left: 8px; padding: 2px 8px; border-radius: var(--r-pill); background: rgba(8,9,12,.76); color: var(--on-media); font-size: 11px; font-weight: 600; letter-spacing: .01em; }
   .disc-badge-dur { position: absolute; z-index: 2; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 5px; background: rgba(8,9,12,.78); color: var(--on-media); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .disc-body { display: flex; flex-direction: column; gap: 3px; padding: 10px 2px 0; flex: 1; min-width: 0; }
-  .disc-title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+  .disc-title { font-weight: 600; font-size: 14.5px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; cursor: pointer; }
+  .disc-title:hover { text-decoration: underline; }
   .disc-meta { color: var(--dim); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .disc-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 2px 0; }
   .disc-acts .btn { min-height: 34px; padding: 0 12px; font-size: 13px; }
-  .disc-acts .btn.in-lib { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); background: transparent; opacity: .88; }
+  .disc-acts .btn.in-lib { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); background: transparent; cursor: pointer; }
+  .disc-acts .btn.in-lib:hover { background: color-mix(in srgb, var(--ok) 12%, transparent); }
   .disc-empty { color: var(--dim); font-size: 13.5px; padding: 12px 0 0; margin: 0; }
   .rows { display: flex; flex-direction: column; }
-  .row-item { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
+  .row-item { display: flex; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid var(--divider); }
   #detail .meta, #ytSave .meta { white-space: normal; font-size: 13px; line-height: 1.5; }
-  .file-info { display: grid; gap: 6px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.5; }
-  .rows .file-info { margin-top: 0; padding: 0 0 12px; border-top: 0; }
+  .file-info { display: grid; gap: 6px; margin-top: 16px; padding-top: 12px; font-size: 13px; line-height: 1.5; }
+  .rows .file-info { margin-top: 0; padding: 0 0 12px; }
   .info-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
   .info-row > :first-child { color: var(--dim); }
   .info-row > :last-child { overflow-wrap: anywhere; }
@@ -429,17 +466,17 @@ export const page = `<!doctype html>
   .msg { margin-top: 10px; font-size: 14px; min-height: 1px; }
   .empty { color: var(--dim); padding: 24px 0; text-align: center; }
   .switch { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; min-height: 40px; }
-  .switch input { appearance: none; width: 44px; height: 26px; border-radius: 13px; background: var(--line); position: relative; cursor: pointer; flex: none; margin: 0; transition: background .2s; }
+  .switch input { appearance: none; width: 44px; height: 26px; border-radius: 13px; background: var(--wash-hover); position: relative; cursor: pointer; flex: none; margin: 0; transition: background .2s; }
   .switch input::after { content: ''; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--on-media); transition: transform .2s; box-shadow: 0 1px 2px #0004; }
   .switch input:checked { background: var(--brand); }
-  .switch input:checked::after { transform: translateX(18px); }
+  /* The checked knob is content on the brand track: --on-media there is 2.96:1 on the dark brand, --on-brand 6.21:1. */
+  .switch input:checked::after { transform: translateX(18px); background: var(--on-brand); }
   .switch input:disabled { opacity: .5; cursor: default; }
   .switch input:hover:not(:disabled) { box-shadow: 0 0 0 4px var(--brand-soft); }
   .switch input:active:not(:disabled)::after { transform: scale(.85); }
   .switch input:checked:active:not(:disabled)::after { transform: translateX(18px) scale(.85); }
-  .setting { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 0; border-top: 1px solid var(--hairline); flex-wrap: wrap; }
+  .setting { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 0; border-top: 1px solid var(--divider); flex-wrap: wrap; }
   #tab-settings { max-width: 880px; }
-  #tab-settings .card { box-shadow: var(--frame-optical); border-color: var(--hairline); }
   .setting:first-of-type { border-top: 0; }
   .setting .what { display: flex; flex-direction: column; gap: 4px; min-width: 200px; flex: 1; }
   .setting .control { flex: 1; min-width: 220px; max-width: 420px; }
@@ -450,30 +487,30 @@ export const page = `<!doctype html>
   .stat .v { font-size: 18px; font-weight: 700; }
   .stat .k { color: var(--dim); font-size: 13px; }
   .banner { background: var(--raised); border-left: 4px solid var(--warn); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
-  #offlineBar { max-width: 1440px; margin: 12px auto 0; padding: 10px 16px; border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 10px; background: var(--raised); color: var(--warn); font-size: 13.5px; }
+  #offlineBar { max-width: 1440px; margin: 12px auto 0; padding: 10px 16px; border-left: 4px solid var(--warn); border-radius: 10px; background: var(--raised); color: var(--warn); font-size: 13.5px; }
   .cands { display: flex; flex-direction: column; gap: 6px; border: 0; padding: 0; margin: 12px 0; }
   .cands legend { font-weight: 600; font-size: 14px; margin-bottom: 6px; padding: 0; }
-  .cand { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; font-weight: 500; }
+  .cand { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid transparent; border-radius: 10px; background: var(--raised); cursor: pointer; font-weight: 500; }
   .cand:has(input:checked) { border-color: var(--brand); background: var(--raised); }
   .cand .poster { width: 32px; height: 48px; font-size: 14px; }
   .qr { width: 160px; height: 160px; background: #fff; border-radius: 8px; padding: 8px; }
   /* A menu is a modal dialog beside its control (placeMenu); on a narrow screen it is a sheet at the bottom. */
   html.has-overlay { overflow: hidden; }
-  dialog.menu { position: fixed; inset: auto; margin: 0; width: 260px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: 0 18px 50px rgb(0 0 0 / .45); }
+  dialog.menu { position: fixed; inset: auto; margin: 0; width: 260px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; background: var(--card-fill); color: var(--text); border: 1px solid var(--float-edge); border-radius: var(--r-card); box-shadow: 0 18px 50px rgb(0 0 0 / .45); }
   dialog.menu::backdrop { background: transparent; }
   dialog.menu[open] { display: flex; flex-direction: column; }
   .menu .btn, .menu .mi { display: flex; align-items: center; justify-content: flex-start; gap: 12px; width: 100%; min-height: 44px; padding: 0 12px; border-radius: 9px; border: 1px solid transparent; background: transparent; color: var(--text); font: inherit; font-size: 15px; font-weight: 600; text-align: left; text-decoration: none; cursor: pointer; }
   .menu .btn:hover, .menu .mi:hover { background: var(--raised); }
-  .menu .btn:active, .menu .mi:active { background: var(--line); }
+  .menu .btn:active, .menu .mi:active { background: color-mix(in srgb, var(--text) 2%, var(--raised)); }
   .menu .mi[aria-current='page'] { color: var(--ring); }
-  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 6px 0; }
-  .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; position: sticky; bottom: 0; background: var(--raised); border-top: 1px solid var(--line); font-weight: 650; }
+  .menu hr { border: 0; border-top: 1px solid var(--divider); margin: 6px 0; }
+  .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; position: sticky; bottom: 0; background: var(--raised); font-weight: 650; }
   .ask span { flex: 1 1 160px; }
   @media (max-width: 700px) {
-    dialog.menu { left: 0; right: 0; top: auto; bottom: 0; width: 100%; max-width: none; max-height: calc(100dvh - 28px); border-radius: 20px 20px 0 0; border-width: 1px 0 0; padding: 8px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
+    dialog.menu { left: 0; right: 0; top: auto; bottom: 0; width: 100%; max-width: none; max-height: calc(100dvh - 28px); border-radius: 20px 20px 0 0; border: 0; padding: 8px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
     dialog.menu::backdrop { background: rgb(0 0 0 / .5); }
   }
-  #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(18px); border: 1px solid var(--hairline); border-radius: 14px; padding: 8px 10px 8px 14px; box-shadow: 0 12px 36px rgba(0,0,0,.48); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
+  #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: color-mix(in srgb, var(--card-fill) 92%, transparent); backdrop-filter: blur(18px); border: 1px solid var(--float-edge); border-radius: 14px; padding: 8px 10px 8px 14px; box-shadow: 0 12px 36px rgba(0,0,0,.48); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
   #castBar .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + var(--nav-h)); z-index: 50; display: inline-flex; align-items: center; gap: 10px; background: var(--text); color: var(--bg); padding: 10px 14px 10px 16px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 24px); cursor: pointer; }
   #toast[hidden] { display: none; }
@@ -502,7 +539,7 @@ export const page = `<!doctype html>
     body.at-search .bar-right { display: contents; }
     body.at-search .pills { order: 10; flex: 0 0 100%; justify-content: center; overflow-x: visible; }
     body.at-search .pills:empty, body.at-search .place-name, body.at-search .add-link, body.at-search #tvBtn, body.at-search #settingsBtn, body.at-search #netPill { display: none; }
-    .rooms { position: fixed; left: 0; right: 0; bottom: 0; z-index: 29; margin: 0; gap: 0; align-items: stretch; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--line); }
+    .rooms { position: fixed; left: 0; right: 0; bottom: 0; z-index: 29; margin: 0; gap: 0; align-items: stretch; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--float-edge); }
     .rooms a { flex: 1; min-height: 56px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; line-height: 14px; }
     .rooms a[aria-current='page']::after { display: none; }
     .rooms .ti { display: block; width: 22px; height: 22px; }
@@ -538,30 +575,39 @@ export const page = `<!doctype html>
   #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-raised:#171a22; --p-line:#232733; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
-  #playerModal .btn { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.10); color: var(--p-text); min-height: 34px; padding: 0 12px; backdrop-filter: blur(12px); }
-  #playerModal .btn:hover:not(:disabled) { border-color: rgba(255,255,255,.22); background: rgba(255,255,255,.15); }
+  body.player-fs-active > header.top, body.player-fs-active > main, body.player-fs-active > #np, body.player-fs-active > #castBar, body.player-fs-active > #offlineBar { display: none !important; }
+  #playerModal .btn { background: rgba(255,255,255,.08); border-color: var(--over-video-edge); color: var(--p-text); min-height: 34px; padding: 0 12px; backdrop-filter: blur(12px); }
+  #playerModal .btn:hover:not(:disabled) { background: rgba(255,255,255,.15); }
   #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   #playerModal .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
-  #playerModal select { background: rgba(23,26,34,.85); color: var(--p-text); border-color: rgba(255,255,255,.12); min-height: 36px; width: auto; backdrop-filter: blur(12px); }
+  #playerModal select { appearance: none; -webkit-appearance: none; background: rgba(23,26,34,.88) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23e5e7eb' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center; color: var(--p-text); border-color: var(--over-video-edge); min-height: 34px; width: auto; max-width: 220px; padding: 0 28px 0 12px; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; cursor: pointer; }
+  #playerModal select[hidden] { display: none; }
+  #playerModal select:hover:not(:disabled) { background-color: rgba(34,39,52,.94); }
   .p-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 22px 32px; background: linear-gradient(180deg,rgba(0,0,0,.82),transparent); transition: opacity .2s; }
   .p-head { min-width: 0; flex: 1; }
   .p-title { font-size: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-subline { display: flex; align-items: center; gap: 7px; margin-top: 2px; font-size: 12.5px; color: var(--p-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-subline[hidden] { display: none; }
+  .p-subline .p-src-badge { padding: 1px 7px; border-radius: var(--r-pill); background: rgba(255,255,255,.11); color: var(--p-text); font-size: 11px; font-weight: 600; flex: none; }
   .p-file-info { width: fit-content; font-size: 12px; color: var(--p-dim); font-variant-numeric: tabular-nums; }
   .p-file-info summary { cursor: pointer; }
   .p-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; cursor: pointer; }
   #pBackdrop { position: absolute; inset: -32px; background: center / cover no-repeat; filter: blur(28px) brightness(.36); transform: scale(1.06); opacity: 0; transition: opacity .35s ease; pointer-events: none; }
   #pBackdrop.vis { opacity: 1; }
   #pVideo, #pGlCanvas, #pCanvas { position: relative; z-index: 1; max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
+  #pDoviCanvas, #pDoviHdrCanvas { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; pointer-events: none; }
   #pSubCanvas { position: absolute; z-index: 2; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   #pSubText { position: absolute; z-index: 2; left: 8%; right: 8%; bottom: 13%; text-align: center; font-size: clamp(16px, 2.2vw, 28px); font-weight: 600; color: var(--on-media); text-shadow: 0 2px 6px #000, 0 0 3px #000, 1px 1px 0 #000, -1px -1px 0 #000; white-space: pre-wrap; pointer-events: none; }
   @keyframes pSpin { to { transform: rotate(360deg); } }
-  #pStatus { position: absolute; z-index: 3; display: inline-flex; align-items: center; gap: 10px; padding: 10px 18px; border-radius: 999px; background: rgba(16,18,24,.84); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.14); box-shadow: 0 12px 32px rgba(0,0,0,.55); font-size: 13px; font-weight: 500; color: var(--p-text); pointer-events: none; }
-  #pStatus:not(.err)::before { content: ''; width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.22); border-top-color: var(--brand); animation: pSpin .7s linear infinite; flex-shrink: 0; }
+  #pStatus { position: absolute; z-index: 3; display: inline-flex; align-items: center; gap: 10px; padding: 10px 18px; border-radius: 999px; background: rgba(16,18,24,.84); backdrop-filter: blur(14px); border: 1px solid var(--over-video-edge); box-shadow: 0 12px 32px rgba(0,0,0,.55); font-size: 13px; font-weight: 500; color: var(--p-text); pointer-events: none; }
+  #pStatus:not(.err)::before { content: ''; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--over-video-edge); border-top-color: var(--brand); animation: pSpin .7s linear infinite; flex-shrink: 0; }
   #pStatus.err { border-color: rgba(255,95,95,.45); border-radius: var(--r-control); }
-  #pSkipPrompt, #pUpNext { position: absolute; right: 22px; bottom: 108px; display: inline-flex; align-items: center; pointer-events: auto; backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,.18); box-shadow: 0 12px 32px rgba(0,0,0,.58); color: var(--p-text); transition: bottom .2s ease; }
+  #pSkipPrompt, #pUpNext { position: absolute; right: 22px; bottom: 108px; display: inline-flex; align-items: center; pointer-events: auto; backdrop-filter: blur(14px); border: 1px solid var(--over-video-edge); box-shadow: 0 12px 32px rgba(0,0,0,.58); color: var(--p-text); transition: bottom .2s ease; }
   #pSkipPrompt { z-index: 4; gap: 6px; padding: 5px 6px 5px 7px; border-radius: 999px; background: rgba(16,18,24,.88); }
   #pUpNext { z-index: 5; gap: 10px; max-width: min(520px, calc(100% - 44px)); padding: 10px 14px; border-radius: 14px; background: rgba(16,18,24,.92); font-size: 13.5px; font-weight: 500; }
   #pSkipPrompt[hidden], #pUpNext[hidden] { display: none; }
+  #pAudioUnlockBtn { position: absolute; z-index: 4; top: 72px; left: 50%; transform: translateX(-50%); border-radius: 999px; box-shadow: 0 12px 32px rgba(0,0,0,.58); pointer-events: auto; }
+  #pAudioUnlockBtn[hidden] { display: none; }
   #playerModal.chrome-hidden #pSkipPrompt { bottom: 28px; }
   .p-up-next-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #pSkipPrompt .btn, #pUpNext .btn { min-height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap; }
@@ -571,11 +617,46 @@ export const page = `<!doctype html>
   .p-bar .row { justify-content: space-between; }
   .p-bar .row .row { justify-content: flex-start; }
   #pSeek { width: 100%; accent-color: var(--brand); padding: 0; cursor: pointer; }
+  /* Chapters: gaps cut the seek bar at chapter starts; Now card, filmstrip, and See all sheet sit above it. */
+  .p-seek-wrap { position: relative; }
+  .p-seek-segs { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  .p-seek-segs span { position: absolute; top: 50%; width: 2px; height: 5px; margin: -2.5px 0 0 -1px; background: rgba(0,0,0,.62); border-radius: 1px; }
+  .p-chapters { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: var(--s3); margin-bottom: var(--s3); color: var(--on-media); }
+  .p-ch-now { display: grid; grid-template-columns: 112px minmax(0,1fr) auto; gap: var(--s2) var(--s3); align-items: center; padding: var(--s2); border-radius: var(--r-card); background: color-mix(in srgb, var(--p-surface) 78%, transparent); border: 1px solid var(--over-video-edge); }
+  .p-ch-pill { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; padding: 2px 8px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); }
+  .p-ch-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .p-ch-sub { font-size: 12px; color: var(--on-media-dim); font-variant-numeric: tabular-nums; }
+  .p-ch-next { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 12px; color: var(--on-media-dim); background: none; border: 0; cursor: pointer; }
+  .p-ch-next b { color: var(--on-media); font-variant-numeric: tabular-nums; }
+  .p-ch-prog { height: 3px; border-radius: 2px; background: var(--on-media-line); overflow: hidden; }
+  .p-ch-prog i { display: block; height: 100%; background: var(--brand); }
+  .p-ch-strip { display: flex; gap: var(--s2); overflow-x: auto; scrollbar-width: thin; padding-bottom: 2px; align-items: stretch; }
+  .p-ch-card { flex: 0 0 148px; display: flex; flex-direction: column; gap: 4px; padding: 0; border: 0; background: none; color: inherit; text-align: left; cursor: pointer; border-radius: var(--r-control); }
+  .p-ch-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .p-ch-card.cur .p-ch-frame { box-shadow: 0 0 0 2px var(--pearl); }
+  .p-ch-card.done { opacity: .62; }
+  .p-ch-card .p-ch-title { font-size: 12px; }
+  .p-ch-frame { position: relative; aspect-ratio: 16 / 9; border-radius: var(--r-control); overflow: hidden; background: color-mix(in srgb, var(--brand) 22%, var(--surface)); background-repeat: no-repeat; }
+  .p-ch-frame .p-ch-num { position: absolute; inset: 0; display: grid; place-items: center; font-size: 22px; font-weight: 800; color: var(--on-media-dim); }
+  .p-ch-frame .p-ch-at { position: absolute; left: 4px; bottom: 4px; font-size: 11px; font-weight: 600; padding: 1px 5px; border-radius: 6px; background: rgba(0,0,0,.72); font-variant-numeric: tabular-nums; }
+  .p-ch-frame .p-ch-check { position: absolute; right: 4px; top: 4px; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; background: var(--ok); color: var(--pearl-ink); }
+  .p-ch-tag { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: var(--r-pill); border: 1px solid var(--over-video-edge); color: var(--on-media-dim); margin-left: 4px; }
+  .p-ch-all { align-self: center; }
+  .p-chapter-sheet { position: absolute; z-index: 4; top: 0; right: 0; bottom: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4); background: color-mix(in srgb, var(--p-surface) 96%, transparent); border-left: 1px solid var(--over-video-edge); color: var(--on-media); overflow-y: auto; }
+  .p-chapter-sheet header { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); }
+  .p-chapter-sheet h3 { margin: 0; font-size: 15px; }
+  .p-cs-row { display: grid; grid-template-columns: 96px minmax(0,1fr); gap: var(--s3); align-items: center; padding: var(--s2); border-radius: var(--r-card); border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
+  .p-cs-row:hover { background: rgba(255,255,255,.06); }
+  .p-cs-row.cur { background: var(--brand-soft); box-shadow: inset 0 0 0 1px var(--brand); }
+  .p-cs-row.done { opacity: .62; }
+  .p-cs-len { height: 3px; margin-top: 4px; border-radius: 2px; background: var(--on-media-line); }
+  .p-cs-len i { display: block; height: 100%; border-radius: 2px; background: var(--on-media-dim); }
+  .p-cs-fold { display: flex; justify-content: space-between; align-items: center; padding: var(--s2); border-radius: var(--r-card); border: 1px dashed var(--over-video-edge); font-size: 13px; color: var(--on-media-dim); }
   .clock { font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--p-dim); min-width: 96px; }
   #playerModal.chrome-hidden .p-top, #playerModal.chrome-hidden .p-bar { opacity: 0; pointer-events: none; }
   /* Music: a dock above the room links and a full view of the same track and list. */
   :root { --np-h: 72px; --np-band: 22px; }
-  .np { position: fixed; inset: auto 0 var(--nav-h); height: calc(var(--np-h) + var(--np-band)); z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 16px; padding: calc(6px + var(--np-band)) clamp(16px,3vw,48px) 4px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(20px); border-top: 1px solid var(--hairline); box-shadow: 0 -10px 36px rgba(0,0,0,.42); }
+  .np { position: fixed; inset: auto 0 var(--nav-h); height: calc(var(--np-h) + var(--np-band)); z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 16px; padding: calc(6px + var(--np-band)) clamp(16px,3vw,48px) 4px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(20px); border-top: 1px solid var(--float-edge); box-shadow: 0 -10px 36px rgba(0,0,0,.42); }
   body.np-on main { padding-bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 36px); }
   body.np-on #toast, body.np-on #castBar { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
   body.np-on #playerModal.mini { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
@@ -635,7 +716,7 @@ export const page = `<!doctype html>
   .nq-head { margin: 20px 0 6px; gap: 8px; flex-wrap: wrap; }
   .nq-head h3 { margin: 0 auto 0 0; }
   .nq-list { list-style: none; margin: 0; padding: 0; }
-  .nq-list li { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+  .nq-list li { display: flex; align-items: center; border-bottom: 1px solid var(--divider); }
   .nq-list li.now { background: var(--raised); }
   .nq-list li.now .nq-name { color: var(--ring); font-weight: 650; }
   .nq-list li.done { color: var(--dim); }
@@ -677,7 +758,11 @@ export const page = `<!doctype html>
   .rooms a:hover { color: var(--text); background: var(--raised); }
   .row-item.now .label { color: var(--ring); }
   .tag.now { color: var(--ring); background: transparent; border: 1px solid currentColor; margin-left: 8px; vertical-align: 1px; }
-  .track-play { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: transparent; color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  /* Light --ring (the brand violet) on the brand-soft row over the page renders at 4.49:1, below 4.5, so the light theme uses the darker violet
+     for the playing row's label, its tag, and its play button with the song title inside it. */
+  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now, html[data-theme='light'] .rows.tracks .row-item.now .track-play { color: var(--brand-hover); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html[data-theme='system'] .rows.tracks .row-item.now .track-play, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now, html:not([data-theme]) .rows.tracks .row-item.now .track-play { color: var(--brand-hover); } }
+  .track-play { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid transparent; background: var(--wash); color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .track-play svg { width: 14px; height: 14px; }
   .track-play:hover { border-color: var(--brand); }
   .row-item.now .track-play { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
@@ -685,12 +770,12 @@ export const page = `<!doctype html>
   @keyframes npPulse { 50% { opacity: .25; } }
   @media (prefers-reduced-motion: reduce) { .pill.busy::before { animation: none; } }
 .p-mini-controls, #pMiniRestore { display: none; }
-  #playerModal.mini { inset: auto 18px 18px auto; width: min(380px, calc(100vw - 24px)); height: 280px; border-radius: 16px;
-    border: 1px solid rgba(255,255,255,.18); box-shadow: 0 18px 65px rgba(0,0,0,.7); }
+  #playerModal.mini { inset: auto 18px 18px auto; width: min(380px, calc(100vw - 24px)); height: 248px; border-radius: 16px; background: #000; overflow: hidden;
+    border: 1px solid var(--float-edge); box-shadow: 0 20px 64px rgba(0,0,0,.78); }
   #playerModal.mini .p-stage { flex: 1; }
-  #playerModal.mini .p-top { padding: 10px 12px 26px; }
-  #playerModal.mini .p-title { font-size: 14px; }
-  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > #pSeek, #playerModal.mini .p-bar > .row { display: none; }
+  #playerModal.mini .p-top { padding: 10px 12px 24px; background: linear-gradient(180deg,rgba(0,0,0,.72),transparent); }
+  #playerModal.mini .p-title { font-size: 13.5px; }
+  #playerModal.mini .p-file-info, #playerModal.mini #pRawLink, #playerModal.mini #pFsBtn, #playerModal.mini #pMiniBtn, #playerModal.mini .p-bar > .p-seek-wrap, #playerModal.mini .p-bar > .row, #playerModal.mini .p-chapters, #playerModal.mini .p-chapter-sheet, #playerModal.mini .p-seek-segs { display: none; }
   #playerModal.mini #pMiniRestore, #playerModal.mini .p-mini-controls { display: flex; }
   #playerModal.mini .p-bar { padding: 24px 12px 10px; }
   #playerModal.mini .p-mini-controls { flex-direction: column; gap: 3px; }
@@ -700,6 +785,7 @@ export const page = `<!doctype html>
   #pMiniSeek { width: 100%; accent-color: var(--brand); cursor: pointer; }
   #playerModal.mini #pSubText { bottom: 25%; font-size: 13px; }
   #playerModal.mini #pSkipPrompt { display: none; }
+  #playerModal.mini #pAudioUnlockBtn { top: 44px; font-size: 12px; min-height: 28px; padding: 0 10px; }
   #playerModal.mini #pUpNext { left: 10px; right: 10px; bottom: 56px; padding: 6px 10px; gap: 6px; font-size: 12px; }
   @media (max-width: 650px) {
     #playerModal:not(.mini) .p-top { padding: 10px 12px 25px; }
@@ -708,6 +794,8 @@ export const page = `<!doctype html>
     #playerModal:not(.mini) #pRawLink, #playerModal:not(.mini) #pDownloadBtn, #playerModal:not(.mini) #pVol { display: none; }
     #playerModal:not(.mini) .p-bar > .row { flex-wrap: wrap; }
     #playerModal:not(.mini) .p-bar select { max-width: 42vw; }
+    .p-chapters { grid-template-columns: minmax(0, 1fr); }
+    .p-ch-card { flex-basis: 120px; }
     #playerModal.mini { right: 12px; bottom: calc(12px + var(--nav-h)); }
   }
   /* ==== Music: sleeves, the album grid, artists and track rows ==== */
@@ -834,15 +922,15 @@ export const page = `<!doctype html>
   .slsk-head .grow { flex: 1; min-width: 0; }
   .slsk-browse input[type=search] { margin-bottom: 10px; }
   .slsk-wait { display: flex; gap: 10px; align-items: center; color: var(--dim); font-size: 14px; padding: 18px 0; }
-  .slsk-spin { width: 16px; height: 16px; flex: none; border: 2px solid var(--line); border-top-color: var(--brand); border-radius: 50%; animation: slskSpin .8s linear infinite; }
+  .slsk-spin { width: 16px; height: 16px; flex: none; border: 2px solid var(--wash-hover); border-top-color: var(--brand); border-radius: 50%; animation: slskSpin .8s linear infinite; }
   @keyframes slskSpin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .slsk-spin { animation-duration: 3s; } }
   .item.slsk-folder { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; }
   .item.slsk-folder.focus { border-color: var(--brand); }
   .slsk-row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
   .slsk-row .info { flex: 1 1 240px; min-width: 0; }
-  .slsk-files { margin-top: 10px; border-top: 1px solid var(--line); }
-  .slsk-file { display: flex; gap: 10px; align-items: center; padding: 8px 2px; border-bottom: 1px solid var(--line); font-size: 13.5px; cursor: pointer; min-width: 0; }
+  .slsk-files { margin-top: 10px; border-top: 1px solid var(--divider); }
+  .slsk-file { display: flex; gap: 10px; align-items: center; padding: 8px 2px; border-bottom: 1px solid var(--divider); font-size: 13.5px; cursor: pointer; min-width: 0; }
   .slsk-file:last-child { border-bottom: 0; }
   .slsk-file input { width: 18px; height: 18px; flex: none; margin: 0; accent-color: var(--brand); }
   .slsk-file .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -891,7 +979,7 @@ export const page = `<!doctype html>
   .yt-thumb.sm .yt-ph { border-left-width: 9px; border-top-width: 6px; border-bottom-width: 6px; }
   .yt-thumb img { z-index: 1; }
   .yt-dur { position: absolute; z-index: 2; right: 4px; bottom: 4px; padding: 1px 5px; border-radius: 4px; background: rgba(0,0,0,.72); color: var(--on-media); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .yt-pick { position: sticky; bottom: calc(12px + var(--nav-h)); z-index: 5; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 12px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+  .yt-pick { position: sticky; bottom: calc(12px + var(--nav-h)); z-index: 5; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 12px; padding: 10px 12px; background: var(--card-fill); border: 1px solid var(--float-edge); border-radius: var(--r-card); box-shadow: 0 10px 30px rgba(0,0,0,.25); }
   body.np-on .yt-pick { bottom: calc(var(--np-h) + var(--np-band) + 12px + var(--nav-h)); }
   .yt-pick .grow { flex: 1 1 140px; min-width: 0; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
   #ytSaveClose { position: absolute; top: 14px; right: 14px; }
@@ -911,14 +999,14 @@ export const page = `<!doctype html>
   .yt-tracks li > input { flex: 1 1 200px; width: auto; min-width: 0; }
   .yt-tracks .dur { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; min-width: 36px; }
   .yt-tracks .mv { display: inline-flex; gap: 4px; }
-  .ic-btn { width: 32px; height: 32px; padding: 0; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .ic-btn { width: 32px; height: 32px; padding: 0; border-radius: 8px; border: 1px solid transparent; background: var(--wash); color: var(--text); font: inherit; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
   .ic-btn[aria-disabled='true'] { opacity: .4; cursor: default; }
   .yt-tracks .yt-dup { flex-basis: 100%; margin-left: 30px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; font-size: 13px; color: var(--dim); }
   .yt-tracks .yt-dup[hidden] { display: none; }
   .yt-dup label { display: inline-flex; gap: 6px; align-items: center; color: var(--text); cursor: pointer; }
   .why summary { cursor: pointer; width: max-content; max-width: 100%; }
   .why > div { margin-top: 4px; overflow-wrap: anywhere; }
-  .yt-save-acts { position: sticky; bottom: 0; z-index: 2; margin: 12px -22px -22px; padding: 12px 22px 22px; background: var(--surface); border-top: 1px solid var(--line); }
+  .yt-save-acts { position: sticky; bottom: 0; z-index: 2; margin: 12px -22px -22px; padding: 12px 22px 22px; background: var(--surface); }
   .track-alt-del { display: inline-block; margin-top: 2px; padding: 2px 0; border: 0; background: transparent; color: var(--dim); font: inherit; font-size: 12.5px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
   .track-alt-del:hover { color: var(--text); }
   .track-alt-del.armed { color: var(--bad); }
@@ -966,7 +1054,7 @@ export const page = `<!doctype html>
   .view-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin-bottom: 20px; }
   .view-head h2.view-title { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
   .view-head .view-end { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: 10px; overflow: hidden; isolation: isolate; color: #f4f5f7; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 20% 18%), hsl(var(--h, 258) 18% 9%)); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: 10px; overflow: hidden; isolation: isolate; color: #f4f5f7; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 20% 18%), hsl(var(--h, 258) 18% 9%)); }
   .poster.gen::before { display: none; }
   .poster.gen.v0::before { inset: -18% -42% 44% 22%; border-radius: 50%; background: hsl(calc(var(--h, 258) + 170) 78% 62% / .62); }
   .poster.gen.v1::before { inset: 0; background: repeating-linear-gradient(118deg, transparent 0 16px, hsl(0 0% 100% / .09) 16px 18px); }
@@ -984,7 +1072,7 @@ export const page = `<!doctype html>
   .poster.gen.wide.long .poster-title { font-size: 7cqi; }
   .home-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 28px; }
   .home-pair.single { grid-template-columns: 1fr; }
-  .home-hero, .watch-hero, .tonight-card { position: relative; overflow: hidden; isolation: isolate; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; min-height: 256px; padding: 26px 28px; border: 1px solid var(--hairline); border-radius: 18px; color: #fff; background: linear-gradient(135deg, #15171e 0%, #090a0e 100%); }
+  .home-hero, .watch-hero, .tonight-card { position: relative; overflow: hidden; isolation: isolate; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; min-height: 256px; padding: 26px 28px; border-radius: 18px; color: #fff; background: linear-gradient(135deg, #15171e 0%, #090a0e 100%); }
   .watch-hero { min-height: 316px; margin-bottom: 22px; }
   .tonight-card { min-height: 240px; padding: 22px 24px; border-radius: 16px; }
   .home-hero::before, .watch-hero::before, .tonight-card::before { display: none; }
@@ -999,8 +1087,8 @@ export const page = `<!doctype html>
   .cinema-stage-facts strong { color: #fff; font-weight: 700; }
   .cinema-stage-desc { margin: 2px 0 0; font-size: 14px; line-height: 1.48; color: rgba(244,245,247,.74); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 52ch; }
   .cinema-stage-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 8px; }
-  .cinema-stage-acts .btn { min-height: 40px; padding: 0 18px; border-radius: 999px; background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.14); color: #fff; backdrop-filter: blur(10px); }
-  .cinema-stage-acts .btn:hover { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.28); }
+  .cinema-stage-acts .btn { min-height: 40px; padding: 0 18px; border-radius: 999px; background: rgba(255,255,255,.10); border: 1px solid var(--over-video-edge); color: #fff; backdrop-filter: blur(10px); }
+  .cinema-stage-acts .btn:hover { background: rgba(255,255,255,.18); }
   .cinema-stage-acts .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; font-weight: 700; }
   .cinema-stage-acts .btn.primary:hover { background: #fff; }
   .cinema-shelf { margin-bottom: 22px; }
@@ -1028,28 +1116,47 @@ export const page = `<!doctype html>
   .cat-desc { font-size: 14px; line-height: 1.55; color: var(--dim); margin: 0 0 14px; }
   .cat-cast { font-size: 12.5px; color: var(--dim); margin: 0 0 16px; }
   .cat-cast strong { color: var(--text); font-weight: 600; }
+  .page-similar { grid-column: 1 / -1; width: 100%; min-width: 0; margin-top: 28px; }
+  .cat-similar { margin-top: 22px; padding-top: 16px; width: 100%; min-width: 0; }
+  .page-similar .cat-similar { margin-top: 0; padding-top: 22px; }
+  .cat-similar-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 12px; }
+  .cat-similar-head h3, .cat-similar-head h4 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -.015em; color: var(--text); }
+  dialog.sheet .cat-similar-head h4 { font-size: 14px; }
+  .similar-all-btn { min-height: 34px; padding: 0 14px; font-size: 13px; font-weight: 600; border-radius: var(--r-pill); flex: none; }
+  .cat-similar .cinema-card, .cat-similar .cinema-skel { flex: 0 0 132px; width: 132px; min-width: 132px; max-width: 132px; }
+  .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 156px; width: 156px; min-width: 156px; max-width: 156px; }
   .shelf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 18px 14px; margin-top: 12px; }
   .shelf-grid .cinema-card { flex: none; width: 100%; min-width: 0; max-width: none; }
+  .similar-page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin: 4px 0 18px; }
+  .similar-grid { grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 22px 16px; margin-top: 8px; }
+  .similar-grid .cinema-skel { flex: none; width: 100%; min-width: 0; max-width: none; }
+  .similar-footer { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 0 12px; }
+  .similar-status { color: var(--dim); font-size: 13.5px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 10px; }
+  .similar-sentinel { width: 100%; height: 2px; pointer-events: none; }
   @media (max-width: 700px) {
     .cinema-stage { min-height: 290px; padding: 22px 20px 20px; border-radius: 16px; }
-    .cinema-card, .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+    .cinema-card, .cinema-skel, .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+    .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
   }
   .home-hero.music::before { display: none; }
-  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 82%, transparent), transparent 68%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.38) 54%, rgba(6,7,10,.74) 80%, rgba(6,7,10,.96) 100%); }
+  .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.92) 0%, rgba(6,7,10,.84) 36%, rgba(6,7,10,.46) 62%, transparent 86%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.58) 58%, rgba(6,7,10,.86) 82%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
+  .hero-logo.dark-ink { filter: brightness(0) invert(1) drop-shadow(0 2px 14px rgba(0,0,0,.72)); }
   .home-hero .eyebrow, .watch-hero .eyebrow, .tonight-card .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: .13em; text-transform: uppercase; color: color-mix(in srgb, var(--pearl) 84%, transparent); }
   .home-hero .hero-title, .watch-hero .hero-title { margin: 0; font-size: clamp(30px, 4.2vw, 56px); font-weight: 800; line-height: .95; letter-spacing: -.03em; text-transform: uppercase; max-width: 15ch; text-wrap: balance; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
   .home-hero .hero-title.long, .watch-hero .hero-title.long { font-size: clamp(22px, 2.8vw, 36px); max-width: 24ch; }
   .tonight-card h3 { margin: 0; font-size: clamp(22px, 2.4vw, 30px); font-weight: 800; line-height: 1.02; letter-spacing: -.025em; text-transform: uppercase; max-width: 18ch; }
   .home-hero .hero-facts, .watch-hero .hero-facts, .tonight-card .hero-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: rgb(255 255 255 / .9); font-size: 14.5px; font-weight: 600; }
+  .home-hero .meta, .watch-hero .meta, .tonight-card .meta { color: var(--on-media-dim); }
   .hero-saved-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--ok); flex: none; }
   .hero-saved-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
   .home-hero .hero-prog, .watch-hero .hero-prog, .tonight-card .hero-prog { display: block; width: min(380px, 80%); height: 4px; border-radius: 99px; background: rgb(255 255 255 / .28); overflow: hidden; }
-  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--brand-hover); }
+  .home-hero .hero-prog > i, .watch-hero .hero-prog > i, .tonight-card .hero-prog > i { display: block; height: 100%; background: var(--on-media-accent); }
+  .home-hero :focus-visible, .watch-hero :focus-visible, .tonight-card :focus-visible { outline-color: var(--on-media-accent); }
   .home-hero .hero-acts, .watch-hero .hero-acts, .tonight-card .hero-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
-  .home-hero .btn, .watch-hero .btn, .tonight-card .btn { min-height: 44px; padding: 0 20px; border-radius: 12px; background: rgb(255 255 255 / .16); border-color: rgb(255 255 255 / .28); color: #fff; backdrop-filter: blur(6px); font-weight: 650; }
-  .home-hero .btn:hover:not(:disabled), .watch-hero .btn:hover:not(:disabled), .tonight-card .btn:hover:not(:disabled) { background: rgb(255 255 255 / .26); border-color: rgb(255 255 255 / .4); }
+  .home-hero .btn, .watch-hero .btn, .tonight-card .btn { min-height: 44px; padding: 0 20px; border-radius: 12px; background: rgb(255 255 255 / .16); border-color: var(--over-video-edge); color: #fff; backdrop-filter: blur(6px); font-weight: 650; }
+  .home-hero .btn:hover:not(:disabled), .watch-hero .btn:hover:not(:disabled), .tonight-card .btn:hover:not(:disabled) { background: rgb(255 255 255 / .26); }
   .home-hero .btn.primary, .watch-hero .btn.primary, .tonight-card .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
   .home-hero .btn.primary:hover:not(:disabled), .watch-hero .btn.primary:hover:not(:disabled), .tonight-card .btn.primary:hover:not(:disabled) { background: #fff; }
   .btn .h-ic { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
@@ -1057,10 +1164,18 @@ export const page = `<!doctype html>
   .home-collage .sleeve, .home-collage img { width: 84px; height: 84px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 22px rgb(0 0 0 / .42); }
   .top-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
-  .tracks-tbl { border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); overflow: hidden; }
-  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 84px 66px 36px 40px; align-items: center; gap: 8px; padding: 0 12px; }
-  .tracks-thead { min-height: 40px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
-  .tracks-trow { position: relative; min-height: 48px; border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
+  .listen-row { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
+  .listen-row .count { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #shuffleAll { min-height: 44px; padding: 0 22px; border-radius: var(--r-pill); }
+  @media (max-width: 599.98px) {
+    #shuffleAll { flex: 1; min-height: 48px; }
+    /* Room for a five-digit count, so the pill keeps its width while the filter changes the number. */
+    .listen-row .count { min-width: 90px; text-align: right; }
+  }
+  .tracks-tbl { border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); overflow: hidden; }
+  .tracks-thead, .tracks-trow { display: grid; grid-template-columns: 44px minmax(180px, 2.2fr) minmax(120px, 1.3fr) minmax(120px, 1.3fr) minmax(110px, 1fr) 66px 36px 40px; align-items: center; gap: 8px; padding: 0 12px; }
+  .tracks-thead { min-height: 40px; border-bottom: 1px solid var(--divider); color: var(--dim); font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+  .tracks-trow { position: relative; min-height: 48px; border-bottom: 1px solid var(--divider); }
   .tracks-trow > :not(.row-hit) { position: relative; z-index: 1; pointer-events: none; }
   .tracks-trow a, .tracks-trow button:not(.row-hit) { pointer-events: auto; }
   .tracks-trow:last-child { border-bottom: 0; }
@@ -1090,7 +1205,7 @@ export const page = `<!doctype html>
   .shelf-row h2 { margin: 0 0 10px; font-size: 18px; }
   .shelf-wrap { overflow-x: auto; padding: 14px 14px 12px; border-bottom: 10px solid color-mix(in srgb, var(--text) 13%, var(--bg)); border-radius: 0 0 6px 6px; box-shadow: 0 16px 22px -14px rgb(0 0 0 / .55); }
   .spine-shelf { display: flex; align-items: flex-end; gap: 5px; min-height: 224px; }
-  .spine { position: relative; flex: none; width: var(--w, 40px); height: calc(196px + var(--tall, 0) * 1px); padding: 10px 4px 8px; border: 0; border-radius: 5px 5px 2px 2px; background: linear-gradient(90deg, hsl(var(--h, 258) 52% 24%), hsl(var(--h, 258) 60% 42%) 22%, hsl(var(--h, 258) 58% 34%) 78%, hsl(var(--h, 258) 50% 20%)); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: transform var(--t-fast) var(--ease); transform-origin: 50% 100%; }
+  .spine { position: relative; flex: none; width: var(--w, 40px); height: calc(196px + var(--tall, 0) * 1px); padding: 10px 4px 8px; border: 0; border-radius: 5px 5px 2px 2px; background: linear-gradient(90deg, hsl(var(--h, 258) 52% 24%), hsl(var(--h, 258) 60% 42%) 22%, hsl(var(--h, 258) 58% 34%) 78%, hsl(var(--h, 258) 50% 20%)); box-shadow: var(--frame-optical); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: transform var(--t-fast) var(--ease); transform-origin: 50% 100%; }
   .spine:hover, .spine:focus-visible { transform: translateY(-12px); }
   .spine.mark::after { content: ''; position: absolute; top: 0; right: 5px; width: 8px; height: 20px; background: var(--brand-hover); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
   .spine-top { font-size: 10px; font-weight: 800; opacity: .85; }
@@ -1099,13 +1214,13 @@ export const page = `<!doctype html>
   .spine-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
   .cover-card { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 10px; }
   .onnow-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
-  .guide { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); }
+  .guide { overflow-x: auto; border-radius: var(--r-panel); background: var(--card-fill); box-shadow: var(--elevation-card, none); }
   .guide-in { position: relative; width: max-content; min-width: 100%; padding-bottom: 6px; }
   .guide-times, .guide-row { display: flex; align-items: stretch; }
-  .guide-times { border-bottom: 1px solid var(--line); color: var(--dim); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; padding: 8px 0; }
-  .guide-row { border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); height: 64px; }
+  .guide-times { border-bottom: 1px solid var(--divider); color: var(--dim); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; padding: 8px 0; }
+  .guide-row { border-bottom: 1px solid var(--divider); height: 64px; }
   .guide-row:last-child { border-bottom: 0; }
-  .guide-ch { position: sticky; left: 0; z-index: 2; flex: none; width: 112px; padding: 6px 12px; background: var(--surface); display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; border-right: 1px solid var(--line); }
+  .guide-ch { position: sticky; left: 0; z-index: 2; flex: none; width: 112px; padding: 6px 12px; background: var(--raised); display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
   .guide-block { flex: none; margin: 6px 2px; padding: 0 10px; border: 0; border-radius: 10px; background: linear-gradient(120deg, hsl(var(--h, 258) 52% 32%), hsl(calc(var(--h, 258) + 40) 56% 20%)); color: #fff; text-align: left; cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 2px; overflow: hidden; }
   .guide-block.now { box-shadow: inset 0 0 0 2px #fff; }
   .guide-block strong, .guide-block small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1116,31 +1231,29 @@ export const page = `<!doctype html>
   .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
   .net-head-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .net-sub { margin-top: 3px; font-size: 13px; color: var(--dim); font-weight: 500; }
-  .net-peers-badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--surface); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .net-peers-badge { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-pill); background: var(--raised); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
   .net-peers-badge .state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
   .net-peers-badge[data-peers='0'] .state-dot { background: var(--dim); }
-  .p2p-panel { margin-bottom: 18px; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); overflow: hidden; }
+  .p2p-panel { margin-bottom: 18px; border-radius: var(--r-panel); background: var(--card-fill); box-shadow: var(--elevation-card, none); overflow: hidden; }
   .p2p-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .p2p-kpi { padding: 14px 18px; min-width: 0; }
-  .p2p-kpi + .p2p-kpi { border-left: 1px solid var(--line); }
   .p2p-k { font-size: 12px; font-weight: 650; color: var(--dim); letter-spacing: .01em; }
   .p2p-v { font-size: 24px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin: 4px 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .p2p-note { font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
-  .p2p-mid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); border-top: 1px solid var(--line); }
+  .p2p-mid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
   .p2p-block { padding: 14px 18px; min-width: 0; }
-  .p2p-block + .p2p-block { border-left: 1px solid var(--line); }
   .p2p-row-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; font-size: 12.5px; font-weight: 700; color: var(--dim); }
   .p2p-legends { display: inline-flex; align-items: center; gap: 12px; font-weight: 600; }
   .p2p-leg { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
   .p2p-leg i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .p2p-spark { width: 100%; height: 60px; display: block; overflow: visible; }
-  .p2p-spark .grid { stroke: var(--line); stroke-width: 1; }
+  .p2p-spark .grid { stroke: var(--raised); stroke-width: 1; }
   .p2p-spark .grid.mid { stroke-dasharray: 3 4; }
   .p2p-spark path.line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .p2p-spark path.area { stroke: none; opacity: .14; }
   .p2p-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .p2p-ratio { font-size: 12px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: var(--r-pill); background: var(--raised); }
-  .p2p-bands { padding: 14px 18px 16px; border-top: 1px solid var(--line); }
+  .p2p-bands { padding: 14px 18px 16px; }
   .p2p-band-list { display: grid; gap: 8px; }
   .p2p-band { display: grid; grid-template-columns: 10px 180px minmax(64px, 1fr) 70px 172px 156px; align-items: center; gap: 6px 12px; min-height: 30px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
   .p2p-band.off { color: var(--dim); }
@@ -1152,7 +1265,7 @@ export const page = `<!doctype html>
   .p2p-band-peers { font-weight: 700; text-align: right; white-space: nowrap; }
   .p2p-band-rate, .p2p-band-bytes { font-size: 12.5px; color: var(--dim); text-align: right; white-space: nowrap; }
   .net-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 20px; align-items: start; }
-  .net-scene { position: relative; min-height: 360px; border: 1px solid var(--line); border-radius: 22px; background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--brand) 16%, var(--surface)), var(--surface) 62%); overflow: hidden; }
+  .net-scene { position: relative; min-height: 360px; border-radius: 22px; background: radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--brand) 16%, var(--card-fill)), var(--card-fill) 62%); box-shadow: var(--elevation-card, none); overflow: hidden; }
   .net-canvas, .net-flow { width: 100%; aspect-ratio: 4 / 3; min-height: 360px; display: block; }
   .net-flow text { fill: var(--text); font-size: 14px; font-family: inherit; font-weight: 600; }
   .net-flow text.lbl { fill: var(--dim); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
@@ -1186,7 +1299,6 @@ export const page = `<!doctype html>
   @media (max-width: 1100px) { .net-grid { grid-template-columns: 1fr; } }
   @media (max-width: 820px) {
     .p2p-kpis, .p2p-mid { grid-template-columns: 1fr; }
-    .p2p-kpi + .p2p-kpi, .p2p-block + .p2p-block { border-left: 0; border-top: 1px solid var(--line); }
     .p2p-band { grid-template-columns: 10px minmax(0, 1fr) auto; }
     .p2p-band-bar, .p2p-band-bytes { display: none; }
     .p2p-band-rate { grid-column: 2 / -1; text-align: left; }
@@ -1194,6 +1306,7 @@ export const page = `<!doctype html>
   @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
   @media (max-width: 700px) {
     .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
+    .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
     .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
     .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
     .tracks-thead { display: none; }
@@ -1203,25 +1316,12 @@ export const page = `<!doctype html>
   }
   /* ==== end Sketch sync ==== */
   /* ==== Socratic Craft: Optical Frame (Law 1), Liked Songs & Hearts, Calm Provenance, The Porch, Signal-Weave Scrubber ==== */
-  :root {
-    --frame-edge: rgba(140, 145, 160, 0.18);
-    --frame-optical: inset 0 0 0 1px rgba(140, 145, 160, 0.18), inset 0 1px 0 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 0 rgba(235, 235, 235, 0.05);
-  }
-  html[data-theme='light'] {
-    --frame-edge: rgba(13, 16, 22, 0.10);
-    --frame-optical: inset 0 0 0 1px rgba(13, 16, 22, 0.10);
-  }
-  @media (prefers-color-scheme: light) {
-    html[data-theme='system'], html:not([data-theme]) {
-      --frame-edge: rgba(13, 16, 22, 0.10);
-      --frame-optical: inset 0 0 0 1px rgba(13, 16, 22, 0.10);
-    }
-  }
-  /* Crisp 1px bidirectional optical hairline rendered above full-bleed artwork images. */
+  :root { --frame-optical: inset 0 0 0 1px var(--art-edge); }
+  /* Artwork edge: a 1px var(--art-edge) ring drawn above full-bleed artwork images, in dark and light. */
   .sleeve::after, .wide-art::after, .np-art::after, .fp-art::after, .porch-art::after, .liked-pin-art::after {
     content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2; box-shadow: var(--frame-optical);
   }
-  img.poster { outline: 1px solid var(--frame-edge); outline-offset: -1px; }
+  img.poster { outline: 1px solid var(--art-edge); outline-offset: -1px; }
   .poster.gen { box-shadow: var(--frame-optical); }
   .title-page .page-art .poster { box-shadow: var(--frame-optical); }
   /* 1-tap tactile Heart button everywhere */
@@ -1243,13 +1343,15 @@ export const page = `<!doctype html>
   .fp-title-row .heart-btn { width: 40px; height: 40px; margin-top: 2px; }
   /* Non-blocking Undo toast */
   #toast.has-act { display: inline-flex; align-items: center; gap: 12px; }
-  .toast-act { border: 0; background: transparent; color: var(--brand-hover); font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
+  /* The toast inverts the theme (its background is var(--text)), so its action needs a violet that reads on that background. */
+  .toast-act { border: 0; background: transparent; color: #6d28d9; font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
   html[data-theme='light'] .toast-act { color: #c4b5fd; }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .toast-act, html:not([data-theme]) .toast-act { color: #c4b5fd; } }
   .toast-act:hover { text-decoration: underline; }
   /* Pinned Liked Songs tile on Home */
   .home-pinned { margin-bottom: 32px; }
-  .liked-pin { display: flex; align-items: center; gap: 14px; max-width: 440px; padding: 10px 14px 10px 10px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease); }
-  .liked-pin:hover { border-color: color-mix(in srgb, var(--brand) 48%, var(--line)); background: var(--raised); }
+  .liked-pin { display: flex; align-items: center; gap: 14px; max-width: 440px; padding: 10px 14px 10px 10px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); transition: background var(--t-fast) var(--ease); }
+  .liked-pin:hover { background: var(--card-step); }
   .liked-pin-link { flex: 1; min-width: 0; display: flex; align-items: center; gap: 14px; color: inherit; text-decoration: none; }
   .liked-pin-art { position: relative; flex: none; width: 52px; height: 52px; border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: linear-gradient(145deg, color-mix(in srgb, var(--brand) 88%, #fff 12%), color-mix(in srgb, var(--brand) 42%, #0a0b12)); color: #fff; }
   .liked-pin-art svg { width: 24px; height: 24px; fill: currentColor; }
@@ -1266,15 +1368,15 @@ export const page = `<!doctype html>
   .prov-trigger:hover { color: var(--text); }
   .prov-chev { display: inline-block; font-size: 11px; transition: transform var(--t-fast) var(--ease); opacity: .78; }
   .prov-trigger[aria-expanded='true'] .prov-chev { transform: rotate(180deg); }
-  .prov-panel { margin: 2px 0 8px; padding: 10px 14px; border-radius: var(--r-control); background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; max-width: 520px; }
+  .prov-panel { margin: 2px 0 8px; padding: 10px 14px; border-radius: var(--r-control); background: var(--card-fill); box-shadow: var(--elevation-card, none); display: flex; flex-direction: column; gap: 6px; max-width: 520px; }
   .prov-row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; font-size: 12.5px; line-height: 1.4; }
   .prov-row .pk { color: var(--dim); flex: none; }
   .prov-row .pv { color: var(--text); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   /* The Porch: From people you follow (Wave 2 #4) */
   .home-porch { margin-bottom: 36px; }
   .porch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
-  .porch-slot { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--surface); border: 1px solid var(--line); color: inherit; text-decoration: none; min-width: 0; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
-  .porch-slot:hover { border-color: color-mix(in srgb, var(--dim) 45%, var(--line)); background: var(--raised); transform: translateY(-2px); }
+  .porch-slot { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); color: inherit; text-decoration: none; min-width: 0; transition: background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .porch-slot:hover { background: var(--card-step); transform: translateY(-2px); }
   .porch-slot:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   .porch-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .porch-who { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 700; color: var(--dim); letter-spacing: .01em; }
@@ -1292,8 +1394,10 @@ export const page = `<!doctype html>
   }
   /* Signal-Weave Scrubber & Floating Time Loupe (Wave 1 #2) */
   .np-progress { --played: 0; --buffered: 0; }
-  .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.28); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
-  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.16); }
+  /* The buffered part must differ from the unbuffered --line rail by 3:1 (non-text): 3.37:1 dark, 3.38:1 light. */
+  .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.42); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
+  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); }
+  @media (prefers-color-scheme: light) { html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); } }
   .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
   .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
   .fp-progress::after { background: var(--brand); transform: scaleX(var(--played, 0)); transform-origin: left; }
@@ -1306,7 +1410,7 @@ export const page = `<!doctype html>
   .scrub-loupe { position: absolute; bottom: calc(100% + 4px); left: var(--loupe-x, 50%); transform: translateX(-50%); z-index: 40; padding: 5px 10px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .01em; white-space: nowrap; pointer-events: none; box-shadow: 0 6px 18px rgba(0,0,0,.38); }
   .scrub-loupe.fine { background: var(--brand); color: var(--on-brand); }
   /* Overcast Seek-Undo pill & explicit dock close */
-  .seek-undo { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 42; min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.42); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+  .seek-undo { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 42; min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid var(--float-edge); background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.42); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
   .seek-undo:hover { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
   .seek-undo:active { transform: translateX(-50%) scale(.96); }
   .np-btn.np-close { font-size: 20px; line-height: 1; color: var(--dim); }
@@ -1343,6 +1447,24 @@ export const page = `<!doctype html>
     .page.title-page.has-backdrop { padding-top: 84px; }
     .cinema-hero { height: 210px; }
   }
+  /* Touch targets reach 44 px on phones and coarse pointers without altering fine-pointer desktop sizing. */
+  @media (max-width: 700px), (pointer: coarse) {
+    .btn, .seg-btn, .bar .btn, .bar .add-link, .bar .icon-btn, .bar .more-btn, .bar .theme-toggle, .disc-bcreator .btn, .disc-acts .btn, .src-note .btn, .cinema-stage-acts .btn, .similar-all-btn, .top-acts .btn, #playerModal .btn, #playerModal #pSkipPrompt .btn, #playerModal #pUpNext .btn, #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pAudioUnlockBtn { min-height: 44px; }
+    #playerModal #pSkipPrompt .p-skip-dismiss { width: 44px; min-width: 44px; }
+    #playerModal.mini .p-mini-controls .btn, #playerModal.mini #pMiniRestore, #playerModal.mini #pCloseBtn, #playerModal.mini #pCastBtn { min-width: 44px; }
+    #playerModal.mini #pAudioUnlockBtn { top: 50%; transform: translate(-50%, -50%); }
+    #playerModal.mini #pUpNext { bottom: 80px; }
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini):not(.chrome-hidden) #pUpNext { bottom: max(120px, calc(var(--p-bar-h, 108px) + 12px)); }
+  }
+  @media (max-width: 700px), (pointer: coarse) and (max-width: 911px) {
+    #playerModal:not(.mini):not(.chrome-hidden) #pSkipPrompt, #playerModal:not(.mini):not(.chrome-hidden) #pUpNext { bottom: max(156px, calc(var(--p-bar-h, 144px) + 12px)); }
+  }
+  @media (pointer: coarse) and (min-width: 701px) {
+    .bar .add-link, .bar .icon-btn, .bar .theme-toggle, .btn.dots { min-width: 44px; }
+  }
+  @media (pointer: coarse) and (min-width: 701px) and (max-width: 860px) {
+    .find-box { flex: 1 1 0; min-width: 96px; }
+  }
   /* ==== end Socratic Craft ==== */
 </style>
 </head>
@@ -1356,7 +1478,7 @@ export const page = `<!doctype html>
       <a href="#listen" data-tab="listen"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>Listen</a>
       <a href="#watch" data-tab="watch"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10.5 9.5v5l4-2.5z"/></svg>Watch</a>
       <a href="#discover" data-tab="discover"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>Discover</a>
-      <a href="#search" data-tab="search" class="narrow-only"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Search</a>
+      <a href="#search" data-tab="search"><svg class="ti" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>Sources</a>
     </nav>
     <div class="find-box">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
@@ -1410,13 +1532,16 @@ export const page = `<!doctype html>
   <section id="tab-listen" data-panel="listen" hidden>
     <div class="view-head" id="listenCtl" hidden>
       <h2 class="view-title">Listen</h2>
-      <div class="top-acts" id="listenActs"></div>
       <div class="view-end">
-        <span class="count" id="musicCount"></span>
         <button class="chip" type="button" id="listenLiked" aria-pressed="false">Liked</button>
         <button class="chip" type="button" id="listenSaved" aria-pressed="false">Saved here</button>
         <div class="seg" id="listenSeg" role="group" aria-label="Show"></div>
       </div>
+    </div>
+    <div class="listen-row" id="listenRow" hidden>
+      <button class="btn primary" type="button" id="shuffleAll" data-testid="library.shuffleAll">Shuffle all</button>
+      <div class="top-acts" id="listenActs" hidden></div>
+      <span class="count" id="musicCount" hidden></span>
     </div>
     <div class="field filter" id="trackFilterWrap" hidden>
       <label for="trackFilter">Filter tracks</label>
@@ -1534,6 +1659,23 @@ export const page = `<!doctype html>
     <div class="card slsk-browse" id="slskBrowse"></div>
   </section>
 
+  <!-- ==== Similar titles: full-width infinite-scroll grid ==== -->
+  <section id="tab-similar" data-panel="similar" aria-labelledby="similarHeading" hidden>
+    <div class="page-bar"><button class="btn quiet" id="similarBack" type="button">Back</button></div>
+    <div class="similar-page-head">
+      <div>
+        <div class="eyebrow" id="similarEyebrow">Similar</div>
+        <h2 class="page-title big" id="similarHeading">Similar titles</h2>
+        <div class="facts" id="similarMeta"></div>
+      </div>
+    </div>
+    <div class="shelf-grid similar-grid" id="similarGrid"></div>
+    <div class="similar-footer" id="similarFooter">
+      <div class="similar-status" id="similarStatus" role="status"></div>
+      <div class="similar-sentinel" id="similarSentinel" aria-hidden="true"></div>
+    </div>
+  </section>
+
   <!-- ==== Add to library: links, pages, folders, catalogs and channels ==== -->
   <section id="tab-add" data-panel="add" hidden>
     <h2 class="page-title">Add to library</h2>
@@ -1582,7 +1724,7 @@ export const page = `<!doctype html>
       <div id="pairCard" class="card" style="margin-bottom:12px">
         <div class="field">
           <label>Add a device (Keet-style pairing)</label>
-          <span class="hint" id="pairSummary">Start a 5-minute invite QR &amp; code to link a phone, desktop, or another relay as an owner device.</span>
+          <span class="hint" id="pairSummary">Start a 5-minute QR or code to link another device.</span>
         </div>
         <div id="pairActive" hidden style="margin-top:10px">
           <div id="pairQr" style="max-width:220px;background:#fff;padding:10px;border-radius:12px;margin-bottom:8px"></div>
@@ -1627,7 +1769,7 @@ export const page = `<!doctype html>
         <div class="field">
           <label for="recoverInput">Restore from 12-word recovery phrase</label>
           <input id="recoverInput" type="text" spellcheck="false" placeholder="abandon ability able about above absent absorb abstract absurd abuse access accident">
-          <span class="hint">Disaster recovery: links this relay from a written 12-word phrase, then discards the words and keeps only the derived vault seed. Recovery phrases are never stored or shown again.</span>
+          <span class="hint">Links this relay from a 12-word phrase; words are never stored.</span>
         </div>
         <div class="row">
           <button class="btn primary" type="submit">Restore channel</button>
@@ -1826,6 +1968,7 @@ export const page = `<!doctype html>
   <div class="p-top">
     <div class="p-head">
       <div class="p-title" id="pTitle"></div>
+      <div class="p-subline" id="pSubline" hidden></div>
       <details class="p-file-info" id="pFileInfo"><summary>File info</summary><div id="pBadge">Loading player…</div></details>
     </div>
     <div class="row">
@@ -1841,11 +1984,14 @@ export const page = `<!doctype html>
   <div class="p-stage" id="pStage">
     <div id="pBackdrop"></div>
     <video id="pVideo" muted playsinline></video>
+    <canvas id="pDoviCanvas"></canvas>
+    <canvas id="pDoviHdrCanvas"></canvas>
     <canvas id="pGlCanvas"></canvas>
     <canvas id="pCanvas"></canvas>
     <canvas id="pSubCanvas"></canvas>
     <div id="pSubText"></div>
     <div id="pStatus"></div>
+    <button class="btn primary p-audio-unlock" id="pAudioUnlockBtn" type="button" hidden>Click to enable audio</button>
     <div id="pSkipPrompt" class="p-skip-prompt" role="region" aria-label="Skip prompt" hidden>
       <button class="btn primary p-skip-act" id="pSkipActBtn" type="button"></button>
       <button class="btn quiet p-skip-dismiss" id="pSkipDismissBtn" type="button" aria-label="Dismiss" title="Dismiss">×</button>
@@ -1856,8 +2002,10 @@ export const page = `<!doctype html>
       <button class="btn quiet p-up-next-cancel" id="pUpNextCancelBtn" type="button">Cancel</button>
     </div>
   </div>
+  <section class="p-chapter-sheet" id="pChapterSheet" aria-label="All chapters" hidden></section>
   <div class="p-bar">
-    <input type="range" id="pSeek" min="0" max="1000" value="0" step="1" aria-label="Position">
+    <div class="p-chapters" id="pChapters" hidden></div>
+    <div class="p-seek-wrap"><input type="range" id="pSeek" min="0" max="1000" value="0" step="1" aria-label="Position"><div class="p-seek-segs" id="pSeekSegs" aria-hidden="true"></div></div>
     <div class="row">
       <div class="row">
         <button class="btn" id="pBackBtn" type="button" aria-label="Back 10 seconds">↶ 10</button>
@@ -1865,9 +2013,11 @@ export const page = `<!doctype html>
         <button class="btn" id="pFwdBtn" type="button" aria-label="Forward 10 seconds">10 ↷</button>
         <button class="btn" id="pNextBtn" type="button" aria-label="Next in queue" hidden>Next ⏭</button>
         <button class="btn quiet" id="pQueueBtn" type="button" aria-haspopup="dialog" hidden>Up next</button>
+        <button class="btn quiet" id="pChaptersBtn" type="button" aria-expanded="false" aria-controls="pChapters" hidden>Chapters</button>
         <span class="clock" id="pClock">0:00 / 0:00</span>
       </div>
       <div class="row">
+        <select id="pQualSel" aria-label="Quality" hidden></select>
         <select id="pAudioSel" aria-label="Audio"></select>
         <select id="pSubSel" aria-label="Subtitles"></select>
         <a class="btn" id="pDownloadBtn" href="#" download>Download</a>
@@ -1876,7 +2026,7 @@ export const page = `<!doctype html>
       </div>
     </div>
     <div class="p-mini-controls">
-      <input type="range" id="pMiniSeek" min="0" max="1000" value="0" step="1" aria-label="Mini player position">
+      <div class="p-seek-wrap"><input type="range" id="pMiniSeek" min="0" max="1000" value="0" step="1" aria-label="Mini player position"><div class="p-seek-segs" id="pMiniSeekSegs" aria-hidden="true"></div></div>
       <div class="row">
         <button class="btn" id="pMiniBack" type="button" aria-label="Back 10 seconds">↶ 10</button>
         <button class="btn primary" id="pMiniPlay" type="button" aria-label="Pause">Pause</button>
@@ -2086,16 +2236,17 @@ const sval = key => setting(key) ? setting(key).value : undefined
 // or title, a person's shelf, Search, Add to library and the relay's own pages. An old link keeps working: #library is
 // Home, #music is Listen, #find is Search, and #tv opens the TVs dialog over the room this browser was in last. With
 // no place in the address the page opens the room this browser was in last, and Home on a first visit.
-const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
+const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', similar: 'Similar', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
 const OLD_PLACES = { library: 'home', music: 'listen', find: 'search', network: 'sharing' }
 const ROOMS = ['home', 'listen', 'watch', 'discover']
 // A page of its own belongs to a room: the room stays lit in the bar, and leaving the page returns to it.
 const DETAIL_ROOM = { album: 'listen', artist: 'listen', title: 'watch' }
-const PAGE_ROOM = { shelf: 'discover', playing: 'listen' }
+const PAGE_ROOM = { shelf: 'discover', playing: 'listen', similar: 'watch' }
 const ROOM_KEY = 'peartube-room'
 let tab = 'home'
 let placeArg = ''
 let cameFrom = ''
+let savedListenDetail = false
 function lastRoom () {
   let last = ''
   try { last = localStorage.getItem(ROOM_KEY) || '' } catch {}
@@ -2143,9 +2294,23 @@ function goPlace (hash, then) {
 }
 function showTab () {
   const place = readPlace()
+  const fromSavedListen = savedMusicView()
   cameFrom = tab
   tab = place.name
+  // At hashchange history.state already belongs to the destination. Carry
+  // the previous detail's origin separately for album ↔ artist links.
+  if (tab === 'album' || tab === 'artist') {
+    savedListenDetail = history.state?.savedListen ?? fromSavedListen
+    if (history.state?.savedListen == null) history.replaceState({ ...history.state, savedListen: savedListenDetail }, '')
+  } else savedListenDetail = false
   placeArg = place.arg
+  if (tab === 'watch') {
+    watchSaved = history.state?.savedWatch ?? watchSaved
+    if (history.state?.savedWatch == null) history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  }
+  if (tab === 'title' && history.state?.savedWatch == null) {
+    history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
+  }
   // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
@@ -2159,9 +2324,11 @@ function showTab () {
   // A page says how well the files it lists stream here, and asks again every 3 s while it is open. Leaving it
   // stops the asking: nothing polls a page nobody is looking at.
   if (DETAIL_ROOM[tab]) { if (!infoTimer) infoTimer = setInterval(pollInfo, 3000) }
-  else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear() }
+  else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear(); detailRenderSig = ''; detailPlaceKey = '' }
   if (tab === 'settings') renderSettings()
   if (tab === 'shelf') showShelf(place.arg)
+  if (tab === 'similar') showSimilarPage(place.arg)
+  else stopSimilarPage()
   if (tab !== 'sharing' && typeof stopNetScene === 'function') stopNetScene()
   render()
   paintBar()
@@ -2369,6 +2536,7 @@ async function refresh () {
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    if (videoQueue.length) updateVideoQueueControls()
     if (typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
@@ -2459,7 +2627,7 @@ function renderPills () {
     btn.onclick = () => goPlace('#search', () => $('srcJobs').scrollIntoView({ block: 'center' }))
     pills.push(btn)
   }
-  const restart = S.settings ? S.settings.restartNeeded.length : 0
+  const restart = S.settings ? (S.settings.restartNeeded || []).filter(k => k !== 'channel').length : 0
   if (restart) {
     const btn = h('button', { class: 'pill warn', type: 'button' }, 'Restart to apply ' + plural(restart, 'change', 'changes'))
     btn.onclick = () => act(btn, restartRelay)
@@ -2550,7 +2718,7 @@ function generatedPoster (title, cls, kind) {
 function posterBox (src, title, cls, kind) {
   const box = generatedPoster(title, cls, kind)
   if (src) {
-    const img = h('img', { class: 'poster' + (cls ? ' ' + cls : ''), alt: '', loading: 'lazy', src })
+    const img = h('img', { class: 'poster' + (cls ? ' ' + cls : ''), alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', src })
     img.onerror = () => img.replaceWith(box)
     return img
   }
@@ -2671,7 +2839,7 @@ function jobItem (j) {
     h('div', { class: 'info' },
       h('div', { class: 'name' }, j.title || 'Untitled'),
       h('div', { class: 'meta' }, h('span', { class: tagClass }, status), j.status === 'done' && j.size ? ' ' + size(j.size) : ''),
-      j.error && j.status === 'failed' ? h('div', { class: 'meta err wrap' }, j.error) : null,
+      j.error && (j.status === 'failed' || j.status === 'announcing') ? h('div', { class: 'meta err wrap' }, j.error) : null,
       moving ? h('div', { class: 'bar-track' }, h('div', { style: 'width:' + (pct == null ? 100 : pct) + '%' })) : null),
     h('div', { class: 'acts' }, h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }) }, active ? 'Cancel' : 'Dismiss')))
 }
@@ -2687,6 +2855,33 @@ function renderJobs () {
 // numbered from the id, since their titles are usually just the show's name.
 // A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
+// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
+// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
+// second publisher's copy holds bytes of both).
+const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
+// A row holds its own file and the other copies merged into it (an album track saved from two releases).
+const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
+// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
+// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
+// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
+// named apart instead of hiding inside it.
+const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
+// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
+const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
+function keptBytes (st, entries) {
+  const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
+  let listed = 0
+  for (const e of entries) listed += e.listedBytes ?? heldBytes(e)
+  const unlisted = Math.max(0, total - listed)
+  return { total, unlisted }
+}
+function keptText (st, entries) {
+  const k = keptBytes(st, entries)
+  const maxB = Number(st.cacheMaxBytes) || 0
+  return 'Kept ' + size(k.total) +
+    (maxB > 0 ? ' · cache ' + size(Number(st.cachedBytes) || 0) + ' of ' + size(maxB) : '') +
+    (k.unlisted ? ' · ' + size(k.unlisted) + ' in no title' : '')
+}
 const playable = e => Boolean(e?.streamUrl && !e.locked)
 const readableHere = e => playable(e) && !e.private && saved(e)
 const where = e => saved(e) ? 'Saved here' : e.cachedBytes ? 'Partly saved' : 'On the network'
@@ -2723,7 +2918,7 @@ function buildTiles () {
     if (t.kind === 'album') continue
     t.items.sort((a, b) => (a.season - b.season) || (a.episode - b.episode) || (b.e.size - a.e.size))
     t.saved = t.items.filter(i => saved(i.e)).length
-    t.partial = t.items.some(i => !saved(i.e) && i.e.cachedBytes)
+    t.partial = partlyHere(t.items)
   }
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
@@ -2800,7 +2995,7 @@ function mergeAlbums (tiles) {
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
-      partial: rows.some(i => !saved(i.e) && i.e.cachedBytes),
+      partial: partlyHere(rows),
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
@@ -2971,7 +3166,7 @@ const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQua
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
-  if (tileOf(queue[queueIndex])?.key === t.key) musicToggle()
+  if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
 // One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
@@ -3145,9 +3340,12 @@ const WATCH_KEY = 'peartube-watch'
 let watchStore = {}
 try { watchStore = JSON.parse(localStorage.getItem(WATCH_KEY) || '{}') || {} } catch {}
 const watchId = e => e.sha256 ? 's:' + e.sha256 : 'i:' + e.id
-function saveResume (entry, at, dur) {
+function saveResume (entry, at, dur, far = at) {
   if (!entry || !(dur > 0) || !isFinite(at)) return
-  watchStore[watchId(entry)] = { at: Math.max(0, at), dur, t: Date.now() }
+  const id = watchId(entry)
+  // far is the furthest position ever reached; chapter watched marks read it, resume never does. An old
+  // record without far starts from its resume point.
+  watchStore[id] = { at: Math.max(0, at), dur, t: Date.now(), far: Math.max(storedFurthest(watchStore[id]), Number(far) || 0, at) }
   const ids = Object.keys(watchStore)
   if (ids.length > 300) ids.sort((a, b) => watchStore[a].t - watchStore[b].t).slice(0, ids.length - 300).forEach(i => delete watchStore[i])
   try { localStorage.setItem(WATCH_KEY, JSON.stringify(watchStore)) } catch {}
@@ -3166,7 +3364,7 @@ function resumeTiles (tiles) {
   return out.sort((a, b) => b.w.t - a.w.t).slice(0, 6)
 }
 function artImg (t, kind, cls) {
-  const img = h('img', { class: cls || '', alt: '', loading: 'lazy' })
+  const img = h('img', { class: cls || '', alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low' })
   if (!t.imdb) { img.style.display = 'none'; return img }
   img.src = '/v1/' + kind + '/' + t.imdb
   img.onerror = () => {
@@ -3186,7 +3384,7 @@ function timeLeft (secs) {
 function wideArt (t) {
   const fallback = generatedPoster(t.title, 'wide', t.kind)
   if (!t.imdb) return h('span', { class: 'wide-art' }, fallback)
-  const img = h('img', { alt: '', loading: 'lazy', src: '/v1/backdrop/' + t.imdb })
+  const img = h('img', { alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', src: '/v1/backdrop/' + t.imdb })
   img.onerror = () => {
     img.onerror = () => img.replaceWith(fallback)
     img.src = '/v1/poster/' + t.imdb
@@ -3323,12 +3521,29 @@ function heroBackdropEl (imdb) {
   img.onerror = () => img.remove()
   return img
 }
+function checkDarkInkLogo (img) {
+  try {
+    const c = document.createElement('canvas')
+    c.width = 48; c.height = 24
+    const ctx = c.getContext('2d', { willReadFrequently: true })
+    if (!ctx) return
+    ctx.drawImage(img, 0, 0, 48, 24)
+    const d = ctx.getImageData(0, 0, 48, 24).data
+    let lumSum = 0; let count = 0
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 48) continue
+      lumSum += (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255
+      count++
+    }
+    if (count > 8 && (lumSum / count) < 0.24) img.classList.add('dark-ink')
+  } catch {}
+}
 function heroTitleEl (imdb, title, isLong) {
   const heading = h('h2', { class: 'hero-title' + (isLong ? ' long' : '') }, title)
   if (!imdb) return heading
   const wrap = h('div', { class: 'hero-title-wrap' }, heading)
   const logo = h('img', { class: 'hero-logo', alt: title, loading: 'eager', hidden: true, src: '/v1/logo/' + imdb + '?optional=1' })
-  logo.onload = () => { heading.hidden = true; logo.hidden = false }
+  logo.onload = () => { checkDarkInkLogo(logo); heading.hidden = true; logo.hidden = false }
   logo.onerror = () => logo.remove()
   wrap.appendChild(logo)
   return wrap
@@ -3357,8 +3572,460 @@ const CURATED_SHELVES = [
   { id: 'home_animation_movies', title: 'Animation & Family', type: 'movie', list: 'top', genre: 'Animation' }
 ]
 const curatedCache = new Map()
+const similarTitlesCache = new Map()
+const shelfSessionSeed = ((Math.floor(Math.random() * 0x7fffffff) ^ (Date.now() & 0x7fffffff)) >>> 0) || 1
 let curatedStageItem = null
 let curatedObserver = null
+let catSheetSeq = 0
+
+function hashScope32 (text) {
+  let hVal = 0x811c9dc5
+  const s = String(text || '')
+  for (let i = 0; i < s.length; i++) {
+    hVal ^= s.charCodeAt(i)
+    hVal = Math.imul(hVal, 0x01000193) >>> 0
+  }
+  return hVal >>> 0
+}
+function nextSeededUnit (state) {
+  state.v = (state.v + 0x6d2b79f5) >>> 0
+  let t = state.v
+  t = Math.imul(t ^ (t >>> 15), t | 1)
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+}
+function shuffleForSession (items, scopeKey) {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items.slice() : []
+  const out = items.slice()
+  const rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(nextSeededUnit(rng) * (i + 1))
+    const tmp = out[i]
+    out[i] = out[j]
+    out[j] = tmp
+  }
+  return out
+}
+const CANONICAL_SIMILAR_GENRES = {
+  action: 'Action',
+  'action & adventure': 'Action',
+  adventure: 'Adventure',
+  animation: 'Animation',
+  biography: 'Biography',
+  comedy: 'Comedy',
+  crime: 'Crime',
+  documentary: 'Documentary',
+  drama: 'Drama',
+  family: 'Family',
+  fantasy: 'Fantasy',
+  history: 'History',
+  horror: 'Horror',
+  music: 'Music',
+  mystery: 'Mystery',
+  romance: 'Romance',
+  'sci-fi': 'Sci-Fi',
+  'science fiction': 'Sci-Fi',
+  'sci-fi & fantasy': 'Sci-Fi',
+  thriller: 'Thriller',
+  war: 'War',
+  western: 'Western'
+}
+function canonicalSimilarGenre (raw) {
+  const key = String(raw || '').trim().toLowerCase()
+  return CANONICAL_SIMILAR_GENRES[key] || ''
+}
+function similarQuerySpecs (mediaType, genres) {
+  const mt = mediaType === 'series' ? 'series' : 'movie'
+  const picked = []
+  for (const g of Array.isArray(genres) ? genres : []) {
+    const canon = canonicalSimilarGenre(g)
+    if (canon && !picked.includes(canon)) picked.push(canon)
+    if (picked.length >= 2) break
+  }
+  if (picked.length >= 2) {
+    return [
+      { type: mt, list: 'top', genre: picked[0] },
+      { type: mt, list: 'imdbRating', genre: picked[0] },
+      { type: mt, list: 'top', genre: picked[1] }
+    ]
+  }
+  if (picked.length === 1) {
+    return [
+      { type: mt, list: 'top', genre: picked[0] },
+      { type: mt, list: 'imdbRating', genre: picked[0] }
+    ]
+  }
+  return [
+    { type: mt, list: 'top', genre: '' },
+    { type: mt, list: 'imdbRating', genre: '' }
+  ]
+}
+function rankSimilarTitles (target, candidates, limit) {
+  const maxItems = limit || 18
+  const targetImdb = normCatalogId(target)
+  const targetType = target && target.type === 'series' ? 'series' : 'movie'
+  const targetTitleNorm = String((target && target.title) || '').trim().toLowerCase()
+  const targetYear = Number(target && target.year) || 0
+  const targetGenres = []
+  for (const g of Array.isArray(target && target.genres) ? target.genres : []) {
+    const canon = canonicalSimilarGenre(g)
+    if (canon && !targetGenres.includes(canon)) targetGenres.push(canon)
+  }
+  const targetGenreSet = new Set(targetGenres)
+  const primaryGenre = targetGenres[0] || ''
+  const dedup = new Map()
+  for (const it of Array.isArray(candidates) ? candidates : []) {
+    const id = normCatalogId(it)
+    if (!id) continue
+    if (targetImdb && id === targetImdb) continue
+    const candTitleNorm = String(it.title || '').trim().toLowerCase()
+    const candType = it.type === 'series' ? 'series' : 'movie'
+    if (targetTitleNorm && candTitleNorm === targetTitleNorm && candType === targetType) continue
+    const prev = dedup.get(id)
+    const prevRich = prev ? ((Array.isArray(prev.genres) ? prev.genres.length : 0) + (prev.rating ? 1 : 0)) : -1
+    const nextRich = (Array.isArray(it.genres) ? it.genres.length : 0) + (it.rating ? 1 : 0)
+    if (!prev || nextRich > prevRich) dedup.set(id, it)
+  }
+  const scored = []
+  for (const [id, it] of dedup.entries()) {
+    const candGenres = new Set()
+    for (const g of Array.isArray(it.genres) ? it.genres : []) {
+      const canon = canonicalSimilarGenre(g)
+      if (canon) candGenres.add(canon)
+    }
+    let shared = 0
+    for (const g of candGenres) {
+      if (targetGenreSet.has(g)) shared += 1
+    }
+    const unionSize = targetGenreSet.size + candGenres.size - shared
+    let score = unionSize > 0 ? (shared / unionSize) * 5.0 : 0
+    if (primaryGenre && candGenres.has(primaryGenre)) score += 1.5
+    if (shared >= 2) score += 1.2
+    const candYear = Number(it.year) || 0
+    if (targetYear > 0 && candYear > 0) {
+      const diff = Math.abs(targetYear - candYear)
+      if (diff <= 3) score += 1.0
+      else if (diff <= 8) score += 0.6
+      else if (diff <= 15) score += 0.25
+    }
+    const ratingVal = parseFloat(String(it.rating || ''))
+    if (Number.isFinite(ratingVal) && ratingVal > 0) {
+      score += Math.max(0, Math.min(4.5, ratingVal - 5.5)) * 0.35
+    }
+    const jitterRng = { v: ((shelfSessionSeed ^ hashScope32('sim:' + (targetImdb || targetTitleNorm) + ':' + id)) >>> 0) || 1 }
+    score += nextSeededUnit(jitterRng) * 0.45
+    scored.push({ id, item: it, score })
+  }
+  scored.sort((a, b) => (b.score - a.score) || a.id.localeCompare(b.id))
+  return scored.slice(0, maxItems).map(x => x.item)
+}
+async function loadSimilarTitles (target) {
+  if (S.status && S.status.privateRouting) return []
+  const mt = target && target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  const cacheKey = mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
+  if (similarTitlesCache.has(cacheKey)) return similarTitlesCache.get(cacheKey)
+  // Pin a list only when the engine gave a final answer. A provisional engine list (series
+  // lookup still pending, sources degraded) or a fallback built after a relay failure is shown
+  // but not kept, so the next open asks the engine again.
+  let final = !imdb
+  if (imdb) {
+    const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
+    const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
+    final = Boolean(simRes) && !simRes.provisional
+    if (simItems.length) {
+      if (final) {
+        if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+        similarTitlesCache.set(cacheKey, simItems)
+      }
+      return simItems
+    }
+  }
+  const specs = similarQuerySpecs(mt, target && target.genres)
+  const results = await Promise.all(specs.map(spec => {
+    const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
+    return api(url).then(r => (r && Array.isArray(r.items)) ? r.items : [], () => [])
+  }))
+  const flat = []
+  for (const list of results) {
+    for (const item of list) flat.push(item)
+  }
+  const ranked = rankSimilarTitles(target, flat, 18)
+  // An empty list usually means the genre rows failed too: never pin it.
+  if (final && ranked.length) {
+    if (similarTitlesCache.size > 48) similarTitlesCache.clear()
+    similarTitlesCache.set(cacheKey, ranked)
+  }
+  return ranked
+}
+function similarCacheKey (target) {
+  const mt = target && target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  return mt + ':' + (imdb || String((target && target.title) || '').trim().toLowerCase())
+}
+function renderSimilarSection (items, mediaType, headingTag, target) {
+  if (!Array.isArray(items) || !items.length) return null
+  const mt = mediaType === 'series' ? 'series' : 'movie'
+  const label = mt === 'series' ? 'Similar Shows' : 'Similar Movies'
+  const simTarget = target ? { ...target, type: mt } : null
+  const viewAllBtn = simTarget && (normCatalogId(simTarget) || simTarget.title)
+    ? h('button', {
+      class: 'btn quiet similar-all-btn',
+      type: 'button',
+      'data-view-all-similar': '1',
+      onclick: () => openSimilarPage(simTarget, items)
+    }, 'View all similar')
+    : null
+  return h('section', { class: 'cat-similar' },
+    h('div', { class: 'cat-similar-head' },
+      h(headingTag || 'h4', null, label),
+      viewAllBtn),
+    h('div', { class: 'cinema-rail' }, ...items.map(it => catalogPosterCard(it, null))))
+}
+const similarPageSeeds = new Map()
+let similarSeq = 0
+let similarState = null
+let similarObserver = null
+function openSimilarPage (target, initialItems) {
+  if (!target) return
+  if (overlay) closeOverlay('ui')
+  const mt = target.type === 'series' ? 'series' : 'movie'
+  const imdb = normCatalogId(target)
+  const slug = imdb || ('title:' + String(target.title || '').trim())
+  const key = mt + '/' + slug
+  if (similarPageSeeds.size > 32) similarPageSeeds.clear()
+  similarPageSeeds.set(key, {
+    target: { imdbId: imdb, title: target.title || '', type: mt, year: target.year || null, genres: Array.isArray(target.genres) ? target.genres.slice() : [] },
+    initialItems: Array.isArray(initialItems) ? initialItems.slice() : []
+  })
+  location.hash = '#similar/' + encodeURIComponent(mt) + '/' + encodeURIComponent(slug)
+}
+function parseSimilarArg (arg) {
+  const raw = String(arg || '').trim()
+  const slash = raw.indexOf('/')
+  const mt = slash > 0 && raw.slice(0, slash) === 'series' ? 'series' : 'movie'
+  let rest = slash > 0 ? raw.slice(slash + 1) : raw
+  try { rest = decodeURIComponent(rest) } catch {}
+  const isTitle = rest.startsWith('title:')
+  const seedTitle = isTitle ? rest.slice(6).trim() : ''
+  const seedImdb = isTitle ? '' : rest.toLowerCase().replace(/^imdb:/, '').split(':')[0]
+  const slug = isTitle ? ('title:' + seedTitle) : seedImdb
+  return { mt, seedImdb, seedTitle, key: mt + '/' + slug }
+}
+function stopSimilarPage () {
+  if (similarObserver) { similarObserver.disconnect(); similarObserver = null }
+  similarSeq++
+}
+function updateSimilarHeader (st) {
+  const kindWord = st.mediaType === 'series' ? 'Similar Shows' : 'Similar Movies'
+  const heading = st.seedTitle ? ('Similar to ' + st.seedTitle) : kindWord
+  $('similarEyebrow').textContent = kindWord
+  $('similarHeading').textContent = heading
+  $('placeName').textContent = heading
+  const countWord = st.items.length ? plural(st.items.length, 'title', 'titles') : (st.loading ? 'Loading…' : 'No titles found')
+  $('similarMeta').textContent = [st.mediaType === 'series' ? 'Series' : 'Movies', countWord].filter(Boolean).join(' · ')
+}
+function paintSimilarStatus (st) {
+  const statusEl = $('similarStatus')
+  if (!statusEl || !st || st.seq !== similarSeq) return
+  if (st.loading) {
+    statusEl.replaceChildren(document.createTextNode(st.items.length ? 'Loading more similar titles…' : 'Loading similar titles…'))
+  } else if (st.error) {
+    statusEl.replaceChildren(
+      document.createTextNode(st.error + ' '),
+      h('button', { class: 'btn quiet', type: 'button', onclick: () => { st.error = ''; loadMoreSimilarPage(st) } }, 'Try again'))
+  } else if (st.done) {
+    statusEl.replaceChildren(document.createTextNode(st.items.length ? 'Showing all ' + plural(st.items.length, 'similar title', 'similar titles') + '.' : 'No similar titles found yet.'))
+  } else {
+    statusEl.replaceChildren()
+  }
+}
+function appendSimilarCards (st, newItems) {
+  const grid = $('similarGrid')
+  if (!grid || !newItems.length) return
+  const frag = document.createDocumentFragment()
+  for (const it of newItems) frag.appendChild(catalogPosterCard(it, null))
+  grid.appendChild(frag)
+}
+function clearSimilarSkeletons () {
+  const grid = $('similarGrid')
+  if (!grid) return
+  for (const sk of [...grid.querySelectorAll('.similar-skel')]) sk.remove()
+}
+function addSimilarSkeletons (count) {
+  const grid = $('similarGrid')
+  if (!grid) return
+  clearSimilarSkeletons()
+  const frag = document.createDocumentFragment()
+  for (let i = 0; i < count; i++) frag.appendChild(h('div', { class: 'cinema-skel similar-skel', 'aria-hidden': 'true' }))
+  grid.appendChild(frag)
+}
+function collectUniqueSimilar (st, rawItems) {
+  const added = []
+  for (const it of rawItems || []) {
+    const id = normCatalogId(it)
+    const fallbackKey = id || String((it && it.title) || '').trim().toLowerCase()
+    if (!fallbackKey || st.seen.has(fallbackKey)) continue
+    st.seen.add(fallbackKey)
+    st.items.push(it)
+    added.push(it)
+    if (id && !st.expandedSeeds.has(id) && st.seedQueue.length < 240) st.seedQueue.push(id)
+  }
+  return added
+}
+async function loadMoreSimilarPage (st) {
+  if (!st || st.loading || st.done || tab !== 'similar' || st.seq !== similarSeq) return
+  if (S.status && S.status.privateRouting) {
+    st.done = true
+    updateSimilarHeader(st)
+    paintSimilarStatus(st)
+    return
+  }
+  st.loading = true
+  st.error = ''
+  updateSimilarHeader(st)
+  paintSimilarStatus(st)
+  if (!st.items.length) addSimilarSkeletons(12)
+  let added = []
+  try {
+    if (st.seedImdb && !st.primaryDone) {
+      const r = await api('/v1/catalog/similar/' + encodeURIComponent(st.seedImdb) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=' + st.primarySkip)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      st.primarySkip += got.length
+      if (!got.length || !r || r.hasMore === false) st.primaryDone = true
+      added = collectUniqueSimilar(st, got)
+    }
+    let hops = 0
+    while (!added.length && st.primaryDone && st.seedQueue.length > 0 && hops < 3) {
+      const nextSeed = st.seedQueue.shift()
+      if (!nextSeed || st.expandedSeeds.has(nextSeed)) continue
+      st.expandedSeeds.add(nextSeed)
+      hops++
+      const r = await api('/v1/catalog/similar/' + encodeURIComponent(nextSeed) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=0').catch(() => null)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      added = collectUniqueSimilar(st, got)
+    }
+    while (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx < st.browseSpecs.length) {
+      const spec = st.browseSpecs[st.browseIdx]
+      const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + st.browseSkip
+      const r = await api(url).catch(() => null)
+      if (st.seq !== similarSeq || tab !== 'similar') return
+      const got = (r && Array.isArray(r.items)) ? r.items : []
+      if (!got.length) {
+        st.browseIdx++
+        st.browseSkip = 0
+      } else {
+        st.browseSkip += got.length
+        added = collectUniqueSimilar(st, got)
+        if (!added.length && st.browseSkip > 200) {
+          st.browseIdx++
+          st.browseSkip = 0
+        }
+      }
+    }
+    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) {
+      st.done = true
+    }
+  } catch (err) {
+    if (st.seq !== similarSeq || tab !== 'similar') return
+    st.error = (err && err.message) ? err.message : 'Could not load more similar titles.'
+  } finally {
+    if (st.seq === similarSeq) {
+      clearSimilarSkeletons()
+      st.loading = false
+      if (added.length) appendSimilarCards(st, added)
+      updateSimilarHeader(st)
+      paintSimilarStatus(st)
+      const sent = $('similarSentinel')
+      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240) {
+        const rect = sent.getBoundingClientRect()
+        if (rect.top <= window.innerHeight + 480) {
+          requestAnimationFrame(() => loadMoreSimilarPage(st))
+        }
+      }
+    }
+  }
+}
+function showSimilarPage (arg) {
+  stopSimilarPage()
+  const seq = ++similarSeq
+  const parsed = parseSimilarArg(arg)
+  const seeded = similarPageSeeds.get(parsed.key) || null
+  const libTile = parsed.seedImdb ? findLibraryTileByImdb(parsed.seedImdb) : null
+  const target = (seeded && seeded.target) || {
+    imdbId: parsed.seedImdb,
+    title: parsed.seedTitle || (libTile && libTile.title) || '',
+    type: parsed.mt,
+    year: (libTile && libTile.year) || null,
+    genres: []
+  }
+  const st = {
+    seq,
+    key: parsed.key,
+    mediaType: parsed.mt,
+    seedImdb: parsed.seedImdb || normCatalogId(target),
+    seedTitle: target.title || '',
+    genres: Array.isArray(target.genres) ? target.genres.slice() : [],
+    seen: new Set(),
+    items: [],
+    primarySkip: 0,
+    primaryDone: !(parsed.seedImdb || normCatalogId(target)),
+    seedQueue: [],
+    expandedSeeds: new Set(),
+    browseSpecs: similarQuerySpecs(parsed.mt, target.genres),
+    browseIdx: 0,
+    browseSkip: 0,
+    loading: false,
+    done: false,
+    error: ''
+  }
+  if (st.seedImdb) {
+    st.seen.add(st.seedImdb)
+    st.expandedSeeds.add(st.seedImdb)
+  }
+  similarState = st
+  const grid = $('similarGrid')
+  if (grid) grid.replaceChildren()
+  const initial = (seeded && Array.isArray(seeded.initialItems)) ? seeded.initialItems : []
+  if (initial.length) {
+    const added = collectUniqueSimilar(st, initial)
+    st.primarySkip = initial.length
+    appendSimilarCards(st, added)
+  }
+  updateSimilarHeader(st)
+  paintSimilarStatus(st)
+  const sent = $('similarSentinel')
+  if (sent && typeof IntersectionObserver !== 'undefined') {
+    similarObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st)
+    }, { rootMargin: '480px 0px' })
+    similarObserver.observe(sent)
+  }
+  if (st.seedImdb && (!st.seedTitle || !st.genres.length)) {
+    api('/v1/catalog/title/' + encodeURIComponent(st.seedImdb) + '?optional=1&type=' + encodeURIComponent(st.mediaType)).then(det => {
+      if (!det || st.seq !== similarSeq || tab !== 'similar') return
+      if (!st.seedTitle && det.title) st.seedTitle = det.title
+      if (Array.isArray(det.genres) && det.genres.length) {
+        st.genres = det.genres.slice()
+        st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres)
+      }
+      updateSimilarHeader(st)
+    }).catch(() => {})
+  }
+  loadMoreSimilarPage(st)
+}
+$('similarBack').onclick = () => {
+  if (cameFrom) history.back()
+  else location.hash = '#watch'
+}
+addEventListener('scroll', () => {
+  if (tab !== 'similar' || !similarState || similarState.loading || similarState.done || similarState.error) return
+  const sent = $('similarSentinel')
+  if (!sent) return
+  if (sent.getBoundingClientRect().top <= window.innerHeight + 480) loadMoreSimilarPage(similarState)
+}, { passive: true })
 
 function normCatalogId (item) {
   const raw = String((item && (item.imdbId || item.id)) || '').trim().toLowerCase()
@@ -3383,12 +4050,13 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   const imdb = normCatalogId(item)
   const title = item.title || (libTile && libTile.title) || 'PearTube'
   const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
+    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
     : null
   const logoEl = imdb
     ? h('img', {
       class: 'cinema-stage-logo',
-      src: '/v1/logo/' + encodeURIComponent(imdb),
+      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
+      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
       alt: title,
       onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
     })
@@ -3409,8 +4077,8 @@ function paintCinemaStage (box, item, libTile, albumsCount) {
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
   box.hidden = false
   box.className = 'cinema-stage'
-  box.replaceChildren(
-    bg,
+  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.replaceChildren(...(bg ? [bg] : []),
     h('div', { class: 'cinema-stage-body' },
       logoEl,
       facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
@@ -3446,14 +4114,16 @@ function renderHomeHero (albums, videos) {
     h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
     h('div', { class: 'hero-acts' },
       h('button', { class: 'btn primary', disabled: !allTracks.length, onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all'),
-      h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startQueue(shuffled(allTracks), undefined, 'Library', 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))))
+      h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startShuffled(allTracks, 'Library') }, heroIcon('shuffle'), 'Shuffle'))))
 }
 async function openCatalogTitleSheet (item, opener) {
   const dlg = $('catTitleDlg')
   const body = $('catTitleBody')
   if (!dlg || !body) return
+  const seq = ++catSheetSeq
   const imdb = normCatalogId(item)
   const libTile = findLibraryTileByImdb(imdb)
+  let currentSimilar = []
   const paint = det => {
     const d = det || item
     const title = d.title || item.title || imdb
@@ -3472,26 +4142,42 @@ async function openCatalogTitleSheet (item, opener) {
       acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
     }
     const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
+    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title })
     body.replaceChildren(
       h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
       d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
       castLine ? h('p', { class: 'cat-cast' }, h('strong', null, 'Cast: '), castLine) : null,
-      h('div', { class: 'row' }, ...acts))
+      h('div', { class: 'row' }, ...acts),
+      similarEl)
   }
   paint(item)
-  openOverlay(dlg, { opener })
+  if (!dlg.open) openOverlay(dlg, { opener })
+  dlg.scrollTop = 0
+  let resolved = item
   if (imdb) {
     try {
-      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(item.type || 'movie'))
-      if (det && dlg.open) paint({ ...item, ...det })
-    } catch {}
+      const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
+      if (det && dlg.open && seq === catSheetSeq) {
+        resolved = { ...item, ...det }
+        paint(resolved)
+      }
+    } catch (err) {
+      console.warn('catalog title detail failed', err)
+    }
+  }
+  if (dlg.open && seq === catSheetSeq) {
+    const sim = await loadSimilarTitles(resolved).catch(() => [])
+    if (dlg.open && seq === catSheetSeq && sim.length) {
+      currentSimilar = sim
+      paint(resolved)
+    }
   }
 }
 function catalogPosterCard (item, onHover) {
   const imdb = normCatalogId(item)
   const posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
   const art = posterSrc
-    ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
+    ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
     : generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')
   const sub = [item.year ? String(item.year) : '', item.rating ? ('★ ' + item.rating) : ''].filter(Boolean).join(' · ')
   return h('button', {
@@ -3524,8 +4210,9 @@ async function openShelfBrowseDialog (spec, opener) {
       const q = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + entry.skip
       const r = await api(q)
       const got = (r && Array.isArray(r.items)) ? r.items : []
+      const shuffledGot = shuffleForSession(got, spec.id + ':skip:' + entry.skip)
       const seen = new Set(entry.items.map(normCatalogId))
-      for (const it of got) {
+      for (const it of shuffledGot) {
         const id = normCatalogId(it)
         if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) }
       }
@@ -3550,7 +4237,7 @@ function fetchCuratedShelf (spec, onDone) {
   const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
   api(url).then(r => {
     const got = (r && Array.isArray(r.items)) ? r.items : []
-    state.items = got
+    state.items = shuffleForSession(got, spec.id + ':p0')
     state.skip = got.length
     state.loading = false
     if (!got.length) state.done = true
@@ -3958,13 +4645,23 @@ function renderWatchChannels (all) {
   return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
     h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
 }
+// Selection and queues use held rows. Leave the original tile intact for
+// availability, version counts and the partial-save badge.
+function savedWatchView () {
+  return tab === 'watch' ? watchSaved : tab === 'title' && history.state?.savedWatch === true
+}
+function watchCandidates (t, selected = null) {
+  // Keep the explicit Sources choice, but filter every other version before
+  // the show queue chooses one file per episode.
+  return savedWatchView() ? { ...t, items: t.items.filter(i => i === selected || rowHeldBytes(i) > 0) } : t
+}
 function renderWatchHero (all, keep) {
   const box = $('watchHero')
   const first = keep[0] || null
   const feat = first ? first.t : all.find(t => t.saved === t.items.length) || all[0]
   if (!feat) { box.hidden = true; box.replaceChildren(); return }
   box.hidden = false
-  const up = first ? { i: first.i } : nextUp(feat)
+  const up = first ? { i: first.i } : nextUp(watchCandidates(feat))
   const savedHere = feat.saved === feat.items.length
   const sub = first ? [feat.kind === 'show' && first.i.season ? epWords(first.i) : '', timeLeft(first.w.dur - first.w.at)].filter(Boolean).join(' · ') : tileLine(feat)
   const acts = [
@@ -3985,15 +4682,15 @@ function renderWatchHero (all, keep) {
 function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
-  const all = watchSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = watchSaved ? every.filter(heldHere) : every
   const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(all) : []
+  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
   const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
-    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length)].join('|')
+    ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
   libSignature = signature
   $('watchHead').hidden = !every.length
@@ -4049,9 +4746,14 @@ function renderLibrary (force) {
   }
 }
 function showMore () { libShown += 60; renderLibrary() }
-$('watchSaved').onclick = () => { watchSaved = !watchSaved; libShown = 60; renderLibrary(true) }
+$('watchSaved').onclick = () => {
+  watchSaved = !watchSaved
+  history.replaceState({ ...history.state, savedWatch: watchSaved }, '')
+  libShown = 60
+  renderLibrary(true)
+}
 
-// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Play all / Shuffle and a sortable Tracks table.
+// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Shuffle all and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
 const listenView = () => placeArg === 'liked' ? 'liked' : (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
 const TRACKS_PAGE = 200
@@ -4152,7 +4854,7 @@ function renderTracksTable (rows, label) {
     const secs = trackSecs(infoData.get(e.key))
     const go = () => {
       if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle()
+      if (isCurrent(e)) musicToggle('selection')
       else startQueue(queueEntries, e, label)
     }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
@@ -4164,7 +4866,6 @@ function renderTracksTable (rows, label) {
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, by ? h('a', { href: '#artist/' + encodeURIComponent(by) }, by) : ''),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, h('a', { href: '#album/' + encodeURIComponent(p.t.key) }, p.t.album)),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, q.label),
-      h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, e.size ? size(e.size) : ''),
       h('div', { role: 'cell', class: 't-cell t-right c-hide-sm' }, secs ? clock(secs) : ''),
       h('div', { role: 'cell' }, heartBtn(e, p.t)),
       h('div', { role: 'cell' }, moreMenu('More', queueOptions([e], p.t.title))))
@@ -4176,7 +4877,6 @@ function renderTracksTable (rows, label) {
     headBtn('artist', 'Artist', false),
     headBtn('album', 'Album', false),
     headBtn('quality', 'Quality', false),
-    headBtn('size', 'Size', true),
     headBtn('time', 'Time', true),
     h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')),
     h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
@@ -4186,44 +4886,137 @@ function renderTracksTable (rows, label) {
   }
   return parts
 }
-function renderListenActs (list, label) {
+// What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
+let shufflePool = []
+$('shuffleAll').prepend(heroIcon('shuffle'))
+$('shuffleAll').onclick = () => startShuffled(shufflePool, 'Library')
+function renderLikedActs (list) {
+  const label = 'Liked Songs'
   const playableList = list.filter(canQueue)
   const cur = queue.length ? queue[queueIndex] : null
-  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing')
+  const waiting = Boolean(cur && audioEl && audioEl.paused && npState !== 'playing' && canResumeMusic())
   const firstBtn = waiting
-    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle() }, heroIcon('play'), 'Resume')
-    : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play all')
+    ? h('button', { class: 'btn primary', type: 'button', onclick: () => musicToggle('selection') }, heroIcon('play'), 'Resume')
+    : h('button', { class: 'btn primary', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(playableList, playableList[0], label) }, heroIcon('play'), 'Play')
   $('listenActs').replaceChildren(
     firstBtn,
-    h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startQueue(shuffled(playableList), undefined, label, 'Shuffling') }, heroIcon('shuffle'), 'Shuffle'))
+    h('button', { class: 'btn', type: 'button', disabled: !playableList.length, title: playableList.length ? null : 'No playable tracks yet.', onclick: () => startShuffled(playableList, label) }, heroIcon('shuffle'), 'Shuffle'))
+}
+function savedMusicView () {
+  return tab === 'listen' ? listenSaved : savedListenDetail
+}
+// Keep full albums for facts and deletion. Every playback action uses the
+// held rows, promoting a held alternate before ranking likes or queuing.
+function heldAlbum (t) {
+  const items = []
+  for (const i of t.items) {
+    if (heldPlayableSong(i.e)) items.push(i)
+    else {
+      const e = i.alts?.find(heldPlayableSong)
+      if (e) items.push({ ...i, e, alts: i.alts.map(a => a === e ? i.e : a) })
+    }
+  }
+  return { ...t, items }
+}
+// Catalog ranking may switch publishers between refreshes. A replacement
+// key is valid only for the same public file, never a title or episode alone.
+function publicFileId (e) {
+  if (!e.id || e.private || e.locked || e.epoch || !(e.size > 0) || !/^[a-f0-9]{64}$/.test(e.sha256)) return null
+  return e.id + '/' + e.sha256 + '/' + e.size
+}
+let catalogFrom = null
+const catalogByKey = new Map()
+let catalogByFile = null
+function catalogFiles () {
+  if (catalogFrom !== S.entries) {
+    catalogByKey.clear()
+    for (const e of S.entries) catalogByKey.set(e.key, e)
+    catalogByFile = null
+    catalogFrom = S.entries
+  }
+  return catalogByKey
+}
+function currentFile (entry) {
+  const exact = catalogFiles().get(entry.key)
+  if (exact) return exact.id === entry.id && exact.sha256 === entry.sha256 && exact.size === entry.size && Boolean(exact.private) === Boolean(entry.private) ? exact : null
+  return publicFile(publicFileId(entry))
+}
+function publicFile (id) {
+  if (!id) return null
+  if (!catalogByFile) {
+    catalogByFile = new Map()
+    for (const e of S.entries) {
+      const file = publicFileId(e)
+      if (file && playable(e)) catalogByFile.set(file, e)
+    }
+  }
+  return catalogByFile.get(id)
+}
+// Catalog membership survives eviction. Availability only selects which
+// copy can play, never whether two keys identify the same song.
+let songRowsFrom = null
+const songRows = new Map()
+function songRowFor (key) {
+  if (songRowsFrom !== S.entries) {
+    songRows.clear()
+    for (const t of libraryTiles()) {
+      if (t.kind !== 'album') continue
+      for (const row of t.items) {
+        songRows.set(row.e.key, row)
+        for (const copy of row.alts) songRows.set(copy.key, row)
+      }
+    }
+    songRowsFrom = S.entries
+  }
+  return songRows.get(key)
+}
+function songCopy (song, eligible) {
+  const key = currentFile(song)?.key
+  if (!key) return
+  const row = songRowFor(key)
+  if (!row) return
+  if (row.e.key !== key) {
+    const original = row.alts.find(e => e.key === key)
+    if (original && eligible(original)) return original
+  }
+  return eligible(row.e) ? row.e : row.alts.find(eligible)
+}
+const heldSong = song => songCopy(song, heldPlayableSong)
+function heldPlayableSong (e) { return canQueue(e) && heldBytes(e) > 0 }
+function canResumeMusic () {
+  const current = queue[queueIndex]
+  if (!savedMusicView()) return true
+  if (!current || npState === 'error') return false
+  if (npState === 'done') return queue.every(song => song.savedOnly)
+  return Boolean(heldSong(current))
 }
 function renderMusic (force) {
   const every = libraryTiles().filter(t => t.kind === 'album')
-  const all = listenSaved ? every.filter(t => t.saved === t.items.length) : every
+  const all = listenSaved ? every.filter(heldHere) : every
   const view = listenView()
   const artists = view === 'artists' ? artistList(all) : []
-  const tracks = albumTracksList(all)
-  const likedPairs = likedTrackPairs(all)
+  const songs = listenSaved ? all.map(heldAlbum) : all
+  const tracks = albumTracksList(songs)
+  const likedPairs = likedTrackPairs(songs)
   const has = findIn(trackWords)
   const filterTrackList = list => trackWords ? list.filter(p => has.track(trackName(p.i.e), p.t.title + ' ' + ((p.i.e.music && p.i.e.music.artist) || ''))) : list
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
+  shufflePool = filteredTracks.map(p => p.i.e).filter(canQueue)
   // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
-  const signature = [view, listenSaved, trackWords, tracksShown, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+  const signature = [view, listenSaved, trackWords, tracksShown, shufflePool.length, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
+    ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
   if (!force && signature === musicSignature) return
   musicSignature = signature
-  $('listenCtl').hidden = !every.length && view !== 'liked'
-  let actList = tracks
-  let actLabel = 'Library'
-  if (view === 'tracks') {
-    actList = sortedTrackPairs(filteredTracks)
-    actLabel = 'Tracks'
-  } else if (view === 'liked') {
-    actList = sortedTrackPairs(filteredLiked)
-    actLabel = 'Liked Songs'
-  }
-  renderListenActs(actList.map(p => p.i.e), actLabel)
+  const liked = view === 'liked'
+  $('listenCtl').hidden = $('listenRow').hidden = !every.length && !liked
+  $('shuffleAll').hidden = liked
+  $('shuffleAll').disabled = !shufflePool.length
+  $('listenActs').hidden = !liked
+  if (liked) renderLikedActs(sortedTrackPairs(filteredLiked).map(p => p.i.e))
+  $('musicCount').hidden = !every.length || !(listenSaved || (trackWords && (liked || view === 'tracks')))
+  $('musicCount').textContent = plural(liked ? filteredLiked.length : shufflePool.length, 'track', 'tracks')
   $('listenSeg').replaceChildren(...LISTEN_VIEWS.map(([name, label, arg]) => h('button', {
     class: 'seg-btn',
     'aria-pressed': String(view === name),
@@ -4232,10 +5025,6 @@ function renderMusic (force) {
   $('listenLiked').setAttribute('aria-pressed', String(view === 'liked'))
   $('listenSaved').setAttribute('aria-pressed', String(listenSaved))
   $('trackFilterWrap').hidden = (view !== 'tracks' && view !== 'liked') || !every.length
-  if (view === 'artists') $('musicCount').textContent = plural(artists.length, 'artist', 'artists')
-  else if (view === 'tracks') $('musicCount').textContent = plural(tracks.length, 'track', 'tracks')
-  else if (view === 'liked') $('musicCount').textContent = plural(likedPairs.length, 'liked song', 'liked songs')
-  else $('musicCount').textContent = plural(all.length, 'album', 'albums')
   if (!every.length) { $('albums').replaceChildren(emptyNote('No albums yet. Use Search to save one, or add a folder.')); return }
   if (!all.length) { $('albums').replaceChildren(h('div', { class: 'empty' }, 'No album here is saved on this relay.')); return }
   if (view === 'artists') $('albums').replaceChildren(h('div', { class: 'album-grid' }, artists.map(artistCard)))
@@ -4277,6 +5066,9 @@ function renderAdd () {
 // (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
 // address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
+// library-rank:begin  src/search-rank.js, so the library ranks as global search does
+const { rankedFirst, catalogRanked } = (${rankKit})()
+// library-rank:end
 const LINK_WORDS = /^(https?|peartube|magnet):[^ ]+$/i
 const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
@@ -4306,11 +5098,12 @@ function findIn (words) {
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
-function findGroup (title, n, body) {
+function findGroup (title, { shown, total }, body) {
+  const more = total > shown.length
   return h('section', { class: 'find-group' },
-    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, n > FIND_SHOWN ? FIND_SHOWN + ' of ' + n : String(n))),
+    h('div', { class: 'row-head' }, h('h3', null, title), h('span', { class: 'count' }, more ? shown.length + ' of ' + total : String(total))),
     body,
-    n > FIND_SHOWN ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
+    more ? h('div', { class: 'hint' }, 'Type more words to narrow these.') : null)
 }
 function findTrack ({ t, e }) {
   return h('button', { class: 'find-track', 'data-find-track': e.key, onclick: () => openDetail(t.key) },
@@ -4325,19 +5118,21 @@ function renderFind (force) {
   if (!words) {
     if (!force && findSignature === 'idle') return
     findSignature = 'idle'
-    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title or artist, or paste a link.'))
+    box.replaceChildren(h('p', { class: 'find-idle' }, 'Type a title, artist, or link to search library and sources.'))
     return
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  const albums = tiles.filter(t => t.kind === 'album' && has(t.title))
-  const tracks = tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e })))
-  const films = tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title))
-  const clips = tiles.filter(t => t.kind === 'video' && has(t.title))
+  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
+  const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
+  const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
+  const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
+  const films = top(tiles.filter(t => (t.kind === 'movie' || t.kind === 'show') && has(t.title)), t => t.title)
+  const clips = top(tiles.filter(t => t.kind === 'video' && has(t.title)), t => t.title)
   const link = LINK_WORDS.test(words)
-  const shown = [...albums.slice(0, FIND_SHOWN), ...films.slice(0, FIND_SHOWN), ...clips.slice(0, FIND_SHOWN)]
-  const signature = [words, S.offline, S.loaded, needsToken, albums.length, tracks.length, films.length, clips.length,
-    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.slice(0, FIND_SHOWN).map(r => r.e.key)].join('|')
+  const shown = [...albums.shown, ...films.shown, ...clips.shown]
+  const signature = [words, S.offline, S.loaded, needsToken, albums.total, tracks.total, films.total, clips.total,
+    ...shown.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length), ...tracks.shown.map(r => r.e.key)].join('|')
   if (!force && signature === findSignature) return
   findSignature = signature
   const parts = [h('h2', null, 'In your library')]
@@ -4347,11 +5142,11 @@ function renderFind (force) {
       $('addInput').focus()
     }) }, 'Add to library')))
   }
-  if (albums.length) parts.push(findGroup('Albums', albums.length, h('div', { class: 'album-grid' }, albums.slice(0, FIND_SHOWN).map(albumCard))))
-  if (tracks.length) parts.push(findGroup('Tracks', tracks.length, h('div', { class: 'find-tracks' }, tracks.slice(0, FIND_SHOWN).map(findTrack))))
-  if (films.length) parts.push(findGroup('Movies and series', films.length, h('div', { class: 'grid' }, films.slice(0, FIND_SHOWN).map(videoTile))))
-  if (clips.length) parts.push(findGroup('Clips', clips.length, h('div', { class: 'grid wide-grid' }, clips.slice(0, FIND_SHOWN).map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
-  if (!link && !albums.length && !tracks.length && !films.length && !clips.length) {
+  if (albums.total) parts.push(findGroup('Albums', albums, h('div', { class: 'album-grid' }, albums.shown.map(albumCard))))
+  if (tracks.total) parts.push(findGroup('Tracks', tracks, h('div', { class: 'find-tracks' }, tracks.shown.map(findTrack))))
+  if (films.total) parts.push(findGroup('Movies and series', films, h('div', { class: 'grid' }, films.shown.map(videoTile))))
+  if (clips.total) parts.push(findGroup('Clips', clips, h('div', { class: 'grid wide-grid' }, clips.shown.map(t => wideTile(t, tileLine(t), 0, () => openDetail(t.key))))))
+  if (!link && !albums.total && !tracks.total && !films.total && !clips.total) {
     parts.push(h('div', { class: 'empty' }, S.offline ? 'Cannot reach the relay.' : !S.loaded && !needsToken ? 'Loading the library…' : 'Nothing in your library matches “' + words + '”.'))
   }
   box.replaceChildren(...parts)
@@ -4395,6 +5190,32 @@ function sendGlobal (ask, again) {
     say('globalMsg', err.message, true)
   })
 }
+function playRelayEntry (entry) {
+  if (!isSeriesEpisodeEntry(entry)) return play(entry, 0)
+  if (!playable(entry) || !publicFileId(entry)) return toast('This episode is not available to play.')
+  const chosen = currentFile(entry) || entry
+  if (!playable(chosen) || !publicFileId(chosen)) return toast('This episode is not available to play.')
+  // Sources authorizes this version once, not network playback on later visits
+  // to the occurrence. Keep manual additions and the original traversal rules.
+  const current = videoQueue[videoQueueIdx]
+  if (matchesVideoScope(current, savedWatchView()) && current.entry.id === chosen.id && current.entry.season === chosen.season && current.entry.episode === chosen.episode) {
+    openPlayer(chosen, 0, Boolean(current.savedOnly))
+    return
+  }
+  const show = findShowTileForEntry(chosen)
+  if (show) {
+    const listed = show.items.find(i => i.e.key === chosen.key)
+    if (listed) return startShowQueue(watchCandidates(show, listed), listed, false, 0, true)
+    // Opening a relay link can finish before its watch key reaches the
+    // catalog. Add only this choice to a private copy of the queue candidates.
+    const ep = /:s([0-9]+)e([0-9]+)$/i.exec(chosen.id)
+    const item = { e: chosen, season: ep ? Number(ep[1]) : chosen.season, episode: ep ? Number(ep[2]) : chosen.episode }
+    const candidates = watchCandidates(show)
+    return startShowQueue({ ...show, items: [...candidates.items, item] }, item, false, 0, true)
+  }
+  clearVideoQueue()
+  openPlayer(chosen, 0)
+}
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
   $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
@@ -4405,7 +5226,7 @@ function renderGlobal (rows) {
       h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
         const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
         refresh()
-        play(r.entry, 0)
+        playRelayEntry(r.entry)
       }, 'globalMsg') }, 'Play'),
       copyBtn('Copy link', row.magnetUrl)))))
 }
@@ -4522,7 +5343,12 @@ const SRC_UNAVAILABLE = {
 // on | off | setup | unavailable, from /v1/plugins and the remembered off-set; null when the relay has no such source.
 function sourceState (name) {
   const p = plugin(name)
-  if (!p.name) return null
+  if (!p.name) {
+    if (name === 'soulseek' && S.settings && setting('slskUser')) {
+      return { state: sval('slskUser') ? (sourcesOff().includes('soulseek') ? 'off' : 'on') : 'setup', note: '' }
+    }
+    return null
+  }
   if (p.status === 'unavailable') return { state: 'unavailable', note: p.message || SRC_UNAVAILABLE[name] }
   if (p.configured === false) return { state: 'setup', note: '' }
   const degraded = p.status === 'degraded'
@@ -4537,7 +5363,7 @@ function openSourceSetup () {
   goPlace('#settings', () => {
     const until = Date.now() + 3000
     const find = () => {
-      const card = document.querySelector('.card[data-group="Sources"]')
+      const card = document.querySelector('.card[data-group="Soulseek"]') || document.querySelector('.card[data-group="Sources"]')
       if (card) { card.scrollIntoView({ block: 'start' }); const f = card.querySelector('input'); if (f) f.focus({ preventScroll: true }) } else if (Date.now() < until) setTimeout(find, 100)
     }
     find()
@@ -4559,7 +5385,10 @@ function toggleSource (name) {
   const off = sourceState(name).state === 'on'
   setSourceOff(name, off)
   renderSourcesStatus()
-  if (!srcRun) return
+  if (!srcRun) {
+    if (!off && !findWords() && shownEl($('srcInput'))) $('srcInput').focus()
+    return
+  }
   if (off) { srcRun.groups.delete(name); renderSrcGroups() } else searchSources(srcRun.query, [name])
 }
 function renderSourceChips () {
@@ -4571,15 +5400,16 @@ function renderSourceChips () {
   if (focused) { const again = box.querySelector('[data-src="' + focused + '"]'); if (again) again.focus({ preventScroll: true }) }
   const on = sourcesOn()
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
+  const slskNeedsSetup = sourceState('soulseek')?.state === 'setup'
   $('srcHint').textContent = on.length > 1
-    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds albums on peers and tracks on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + '.')
-    : on[0] === 'soulseek' ? 'Finds albums on peers and mirrors them here.'
-      : on[0] === 'youtube' ? 'Finds YouTube videos and saves their audio here.'
-        : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud and saves their audio here.'
-          : on[0] === 'rumble' ? 'Finds videos on Rumble and saves them here.'
+    ? (on.length === 2 && on[0] === 'soulseek' && on[1] === 'youtube' ? 'Finds lossless albums on Soulseek and videos on YouTube.' : 'Searches ' + on.map(sourceLabel).join(', ') + (slskNeedsSetup ? '. Set up Soulseek for lossless albums.' : '.'))
+    : on[0] === 'soulseek' ? 'Finds lossless albums on Soulseek peers and mirrors them here.'
+      : on[0] === 'youtube' ? (slskNeedsSetup ? 'Watch or save YouTube videos. Set up Soulseek for lossless albums.' : 'Finds YouTube videos to watch or save here.')
+        : on[0] === 'soundcloud' ? 'Finds tracks on SoundCloud to play or save here.'
+          : on[0] === 'rumble' ? 'Finds videos on Rumble to watch or save here.'
             : relaysOn() ? 'Finds titles that other relays hold.'
               : usable.length ? 'Pick a source to search.'
-                : here.some(n => sourceState(n).state === 'setup') ? 'Set up a source in Settings to search.' : 'No search source works on this device.'
+                : here.some(n => sourceState(n).state === 'setup') ? 'Set up Soulseek in Settings to search lossless albums.' : 'No search source works on this device.'
   const notes = here.map(n => sourceState(n).note).filter(Boolean)
   $('srcNote').hidden = !notes.length
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
@@ -4908,6 +5738,8 @@ const ytFull = r => r.length >= 1200 || ytAlbumVideo(r)
 function ytRow (r) {
   const n = [...ytPicked.keys()].indexOf(r.videoId) + 1
   const full = ytFull(r)
+  const watchUrl = r.url || (r.videoId ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(r.videoId) : '')
+  const watch = watchUrl ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(watchUrl, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'youtube' }) }, 'Watch') : null
   const save = h('button', { class: 'btn', 'data-src-key': 'y:' + r.videoId, 'data-label': full ? 'Save as one track' : 'Save track', 'aria-label': 'Save “' + r.title + '” as a track', onclick: ev => openYtSave([r], ev.currentTarget) }, full ? 'Save as one track' : 'Save track')
   srcSyncButton(save)
   return h('div', { class: 'item src-row yt-item', 'data-vid': r.videoId },
@@ -4920,7 +5752,7 @@ function ytRow (r) {
           h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy'),
         // The duration is on the picture already; this line is only for the channel, when the relay knows it.
         r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, save))
+    h('div', { class: 'acts' }, watch, save))
 }
 function ytPick (r, on) {
   if (on) ytPicked.set(r.videoId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -4973,7 +5805,8 @@ async function scSaveTrack (r, btn) {
 }
 function scRow (r) {
   const n = [...scPicked.keys()].indexOf(r.trackId) + 1
-  const saveTrack = h('button', { class: 'btn primary', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
+  const playBtn = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Play “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.artist || r.channel || '', source: 'soundcloud', audioOnly: true }) }, 'Play') : null
+  const saveTrack = h('button', { class: 'btn', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
   const saveAlbum = h('button', { class: 'btn', 'aria-label': 'Save “' + r.title + '” as album', onclick: ev => openYtSave([r], ev.currentTarget, 'soundcloud') }, 'Save album')
   srcSyncButton(saveTrack)
   return h('div', { class: 'item src-row yt-item', 'data-scid': r.trackId },
@@ -4985,7 +5818,7 @@ function scRow (r) {
         h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null,
           h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy'),
         r.artist || r.channel ? h('span', { class: 'meta wrap' }, r.artist || r.channel) : null)),
-    h('div', { class: 'acts' }, saveAlbum, saveTrack))
+    h('div', { class: 'acts' }, playBtn, saveAlbum, saveTrack))
 }
 function scPick (r, on) {
   if (on) scPicked.set(r.trackId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -5027,7 +5860,8 @@ async function rmbSave (r, audio, btn) {
   toast('Saving “' + r.title + '” from Rumble')
 }
 function rmbRow (r) {
-  const saveVideo = h('button', { class: 'btn primary', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
+  const watch = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'rumble' }) }, 'Watch') : null
+  const saveVideo = h('button', { class: 'btn', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'r:a:' + r.rumbleId, 'data-label': 'Save track', 'aria-label': 'Save audio of “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, true, ev.currentTarget) }, 'Save track')
   srcSyncButton(saveVideo)
   srcSyncButton(saveTrack)
@@ -5038,7 +5872,7 @@ function rmbRow (r) {
         h('span', { class: 'name' }, r.title),
         h('span', { class: 'meta wrap' }, h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video'),
         r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, saveTrack, saveVideo))
+    h('div', { class: 'acts' }, watch, saveTrack, saveVideo))
 }
 
 // ---- Thumbnails: fetched from the relay with the token (never from the source's image host), lazily, four at a time,
@@ -5693,11 +6527,23 @@ function discSourceName (src) {
   if (src === 'rumble') return 'Rumble'
   return sourceLabel(src)
 }
+function discLibraryEntry (item) {
+  if (!item) return null
+  if (item.acquireId) {
+    const want = item.acquireId.toLowerCase()
+    const hit = S.entries.find(e => typeof e.id === 'string' && e.id.toLowerCase() === want)
+    if (hit) return hit
+  }
+  if (item.id) {
+    const wantId = String(item.id).toLowerCase()
+    const hit = S.entries.find(e => typeof e.id === 'string' && e.id.toLowerCase() === wantId)
+    if (hit) return hit
+  }
+  return null
+}
 function discEntryInLibrary (item) {
   if (item.inLibrary) return true
-  if (!item.acquireId) return false
-  const want = item.acquireId.toLowerCase()
-  return S.entries.some(e => typeof e.id === 'string' && e.id.toLowerCase() === want)
+  return Boolean(discLibraryEntry(item))
 }
 function discActiveJob (item) {
   if (!item.acquireId) return null
@@ -5868,6 +6714,7 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   try {
     await act(btn, async () => {
       const job = await api('/v1/acquire', { body: payload })
+      if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
       if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
       toast('Adding “' + item.title + '” to PearTube')
       refresh()
@@ -5878,11 +6725,93 @@ async function acquireDiscoverItem (item, audioOnly, btn) {
   }
 }
 
+let discoverWatchSeq = 0
+async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', opts = {}) {
+  const targetUrl = String(url || '').trim()
+  if (!targetUrl) return
+  if (!opts.fromQueue) primeAudioGesture()
+  const reqSeq = ++discoverWatchSeq
+  if (player) showStatus('Loading video…')
+  else toast('Loading video…')
+  let w
+  try {
+    w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
+  } catch (err) {
+    if (reqSeq !== discoverWatchSeq) return
+    const msg = (err && err.message) || 'Could not load video.'
+    if (player) showStatus(msg, true)
+    toast(msg)
+    return
+  }
+  if (reqSeq !== discoverWatchSeq) return
+  if (!w || !w.streamUrl) {
+    const msg = 'No playable stream found.'
+    if (player) showStatus(msg, true)
+    toast(msg)
+    return
+  }
+  const watchUrl = w.webpageUrl || targetUrl
+  const title = w.title || meta.title || 'Video'
+  const dur = Number(w.duration) || Number(meta.duration) || 0
+  const chapters = Array.isArray(w.chapters) ? w.chapters : []
+  const synthEntry = {
+    id: w.id || watchUrl,
+    title,
+    streamUrl: w.streamUrl,
+    duration: dur,
+    size: 0,
+    chapters,
+    ...(w.storyboard ? { storyboard: w.storyboard } : {}),
+    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta },
+    _externalStream: true
+  }
+  if (!opts.keepQueue && !opts.fromQueue) {
+    const related = Array.isArray(w.related) ? w.related.filter(r => r && r.url) : []
+    if (related.length) {
+      const curItem = {
+        kind: 'discover',
+        url: watchUrl,
+        meta: { title, duration: dur, creatorName: w.creator?.name || meta.creatorName || '', source: w.source || meta.source || '' },
+        title,
+        sub: [w.creator?.name || meta.creatorName || '', discSourceName(w.source || meta.source)].filter(Boolean).join(' · ') || 'Now playing',
+        id: synthEntry.id
+      }
+      const nextItems = related.map(rel => ({
+        kind: 'discover',
+        url: rel.url,
+        meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: w.source || meta.source || '' },
+        title: rel.title || rel.url,
+        sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(w.source || meta.source),
+        id: rel.url
+      }))
+      videoQueue = [curItem, ...nextItems]
+      videoQueueIdx = 0
+      videoQueueShuffle = false
+      videoQueueLabel = w.creator?.name || discSourceName(w.source || meta.source) || 'Up next'
+    } else {
+      clearVideoQueue()
+    }
+  }
+  openPlayer(synthEntry, startAt)
+}
+
 function discCardEl (item) {
-  const inLib = discEntryInLibrary(item)
+  const libEntry = discLibraryEntry(item)
+  const inLib = Boolean(libEntry) || Boolean(item.inLibrary)
   const activeJob = discActiveJob(item)
   const isAdding = Boolean(activeJob) || discState.pendingAcquire.has(item.acquireId)
-  const thumb = h('div', { class: 'disc-thumb', 'aria-hidden': 'true' },
+  const onWatch = () => {
+    if (libEntry && playable(libEntry)) { play(libEntry); return }
+    openDiscoverWatch(item.url, item)
+  }
+  const thumb = h('div', {
+    class: 'disc-thumb',
+    role: 'button',
+    tabindex: '0',
+    'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
+    onclick: onWatch,
+    onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
+  },
     h('span', { class: 'yt-ph' }),
     h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
     item.duration > 0 ? h('span', { class: 'disc-badge-dur' }, duration(item.duration)) : null)
@@ -5891,18 +6820,33 @@ function discCardEl (item) {
   const metaParts = [item.creatorName]
   if (item.publishedAt > 0) metaParts.push(sinceWords(item.publishedAt))
 
+  let watchBtn = null
   let mainBtn
   if (inLib) {
-    mainBtn = h('button', { class: 'btn in-lib', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'In library')
-  } else if (isAdding) {
-    mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
-  } else {
     mainBtn = h('button', {
-      class: 'btn primary',
+      class: 'btn in-lib',
       type: 'button',
       'data-fk': 'disc-act-' + item.id,
-      onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
-    }, 'Add to PearTube')
+      title: 'Play from your library',
+      onclick: onWatch
+    }, 'In library')
+  } else {
+    watchBtn = h('button', {
+      class: 'btn primary',
+      type: 'button',
+      'data-fk': 'disc-watch-' + item.id,
+      onclick: onWatch
+    }, item.audioOnly ? 'Play' : 'Watch')
+    if (isAdding) {
+      mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
+    } else {
+      mainBtn = h('button', {
+        class: 'btn',
+        type: 'button',
+        'data-fk': 'disc-act-' + item.id,
+        onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
+      }, 'Add to PearTube')
+    }
   }
 
   let audioBtn = null
@@ -5919,9 +6863,9 @@ function discCardEl (item) {
   return h('article', { class: 'disc-card' },
     thumb,
     h('div', { class: 'disc-body' },
-      h('div', { class: 'disc-title', title: item.title }, item.title),
+      h('div', { class: 'disc-title', title: item.title, onclick: onWatch }, item.title),
       h('div', { class: 'disc-meta' }, metaParts.filter(Boolean).join(' · '))),
-    h('div', { class: 'disc-acts' }, mainBtn, audioBtn))
+    h('div', { class: 'disc-acts' }, watchBtn, mainBtn, audioBtn))
 }
 
 function discItemState (it) {
@@ -6029,10 +6973,11 @@ function renderDiscoverV2 (force) {
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showFilterSources = !discState.unavailable && (discState.creators.length > 0 || isBrowse)
+  const showSources = !discState.unavailable
   srcRow.hidden = !showSources
   if (showSources) {
-    redrawKeepingFocus(srcRow, DISC_SOURCES.map(([val, label]) => h('button', {
+    const srcButtons = showFilterSources ? DISC_SOURCES.map(([val, label]) => h('button', {
       class: 'chip',
       type: 'button',
       'data-fk': 'disc-src-' + (val || 'all'),
@@ -6042,7 +6987,17 @@ function renderDiscoverV2 (force) {
         if (discState.mode === 'feed') loadDiscoverFeed(false)
         else renderDiscoverV2(true)
       }
-    }, label)))
+    }, label)) : []
+    srcButtons.push(h('button', {
+      class: 'chip',
+      type: 'button',
+      'data-fk': 'disc-src-soulseek',
+      onclick: () => {
+        if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
+        goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
+      }
+    }, 'Search Soulseek'))
+    redrawKeepingFocus(srcRow, srcButtons)
   }
 
   const browseBar = $('discBrowseBar')
@@ -6104,7 +7059,10 @@ function setDiscFollowOpen (open) {
   if (!wrap || !toggle) return
   wrap.hidden = !open
   toggle.setAttribute('aria-expanded', String(open))
-  if (open) $('discFollowInput').focus()
+  if (open) {
+    if (tab !== 'discover') goPlace('#discover', () => $('discFollowInput').focus())
+    else $('discFollowInput').focus()
+  }
 }
 if ($('discFollowToggle')) {
   $('discFollowToggle').onclick = () => setDiscFollowOpen($('discFollowWrap').hidden)
@@ -6157,9 +7115,8 @@ function renderDiscover () {
     : [h('p', { class: 'meta' }, S.loaded ? 'Artists show here once the library has music.' : 'Loading your artists…')])
 }
 $('discAsk').onclick = () => {
-  // The top bar's field is the one place to search; on a narrow screen it is at the top of Search.
   if (shownEl($('srcInput'))) $('srcInput').focus()
-  else goPlace('#search', () => $('srcInput').focus())
+  goPlace('#search', () => $('srcInput').focus())
 }
 
 // ---- Progress: one card per album being added from a source, redrawn every second from /v1/jobs while any is
@@ -6471,40 +7428,45 @@ function isSeriesEpisodeEntry (e) {
   if (typeof e.id === 'string' && /^imdb:tt[0-9]+:s[0-9]+e[0-9]+/i.test(e.id)) return true
   return e.season != null && e.episode != null
 }
-function startClipQueue (e, startAt) {
-  const clipTiles = libraryTiles().filter(t => t.kind === 'video')
+function startClipQueue (e, startAt, savedOnly) {
+  const clipTiles = libraryTiles().filter(t => t.kind === 'video' && (!savedOnly || heldHere(t)))
   const curIdx = clipTiles.findIndex(t => t.items.some(i => i.e.key === e.key || (e.id && i.e.id === e.id)))
   if (curIdx < 0) return false
   const rotated = [...clipTiles.slice(curIdx + 1), ...clipTiles.slice(0, curIdx)]
   const nextItems = []
   for (const t of rotated) {
-    const it = t.items.find(i => playable(i.e))
+    const it = t.items.find(i => playable(i.e) && (!savedOnly || rowHeldBytes(i) > 0))
     if (!it) continue
     if (it.e.key === e.key || (e.id && it.e.id === e.id)) continue
     if (isEpisodeWatched(it.e)) continue
-    nextItems.push({ kind: 'entry', entry: it.e, title: t.title || it.e.title || it.e.id, sub: 'Clip', id: it.e.id })
+    nextItems.push(videoEntry(it.e, t.title, 'Clip', savedOnly))
     if (nextItems.length >= 49) break
   }
-  if (!nextItems.length) return false
+  if (!nextItems.length && !savedOnly) return false
   const curTile = clipTiles[curIdx]
-  const list = [{ kind: 'entry', entry: e, title: (curTile && curTile.title) || e.title || e.id, sub: 'Clip', id: e.id }, ...nextItems]
+  const list = [videoEntry(e, curTile?.title, 'Clip', savedOnly), ...nextItems]
   startVideoQueue(list, 0, { shuffle: false, label: 'Clips', at: startAt == null ? null : startAt })
   return true
 }
-function play (e, at, fromQueue = false) {
+function matchesVideoScope (item, savedOnly) {
+  return item?.kind === 'entry' && Boolean(item.savedOnly) === savedOnly
+}
+function play (e, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!playable(e)) return toast('This file is not available to play.')
   if (!fromQueue) {
     if (isSeriesEpisodeEntry(e)) {
-      const existingIdx = videoQueue.findIndex(q => q && q.kind === 'entry' && q.entry && (q.entry.key === e.key || (e.id && q.id === e.id)))
+      const matches = q => matchesVideoScope(q, savedOnly) && currentFile(q.entry)?.key === e.key
+      const existingIdx = matches(videoQueue[videoQueueIdx]) ? videoQueueIdx : videoQueue.findIndex(matches)
       if (existingIdx >= 0) {
+        if (savedOnly) return playVideoQueueAt(existingIdx, at)
         videoQueueIdx = existingIdx
         updateVideoQueueControls()
         prewarmNextVideo()
       } else {
         const showTile = findShowTileForEntry(e)
         if (showTile) {
-          const startItem = showTile.items.find(i => i.e.key === e.key || (e.id && i.e.id === e.id)) || { e, season: e.season, episode: e.episode }
-          startShowQueue(showTile, startItem, false, at)
+          const startItem = showTile.items.find(i => i.e.key === e.key) || { e, season: e.season, episode: e.episode }
+          startShowQueue(watchCandidates(showTile), startItem, false, at)
           return
         }
         clearVideoQueue()
@@ -6512,11 +7474,12 @@ function play (e, at, fromQueue = false) {
     } else if (isMovieEntry(e)) {
       clearVideoQueue()
     } else {
+      if (startClipQueue(e, at, savedOnly)) return
+      if (savedOnly) return toast('This file is no longer saved here.')
       clearVideoQueue()
-      if (startClipQueue(e, at)) return
     }
   }
-  openPlayer(e, at == null ? resumeAtFor(e) : at)
+  openPlayer(e, at == null ? resumeAtFor(e) : at, savedOnly)
 }
 function downloadHref (e, nameOverride) {
   if (!e || !e.streamUrl) return ''
@@ -6625,13 +7588,13 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   return h('div', null, h('div', { class: 'row-item' },
     h('div', { class: 'grow' }, h('div', { class: 'label' }, label, withHealth ? healthTag(e) : null), h('div', { class: 'meta' }, [size(e.size), where(e), accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'acts' },
-      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
-      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: text ? (e.title || text) : (e.title || e.id), sub: text || '', id: e.id }) }, 'Queue'),
+      !playable(e) ? null : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (onPlayOverride ? onPlayOverride() : playOrCascade(e, null, ev.currentTarget)) }, 'Play'),
+      !playable(e) ? null : h('button', { class: 'btn quiet', onclick: () => enqueueVideo(videoEntry(e, e.title || text, text)) }, 'Queue'),
       entrySourcesTarget(e) ? h('button', { class: 'btn quiet', onclick: ev => openExternalSources(entrySourcesTarget(e), ev.currentTarget) }, 'Sources') : null,
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e, true, dlName),
       h('button', { class: 'btn quiet', onclick: () => copyText(e.magnetUrl) }, 'Copy link'),
-      h('button', { class: 'btn quiet', 'aria-expanded': String(shown), onclick: () => { shown ? infoShown.delete(e.key) : infoShown.add(e.key); renderDetail() } }, 'File info'),
+      h('button', { class: 'btn quiet', 'aria-expanded': String(shown), onclick: () => { shown ? infoShown.delete(e.key) : infoShown.add(e.key); renderDetail(true) } }, 'File info'),
       deleteBtn(e, true))),
   shown ? infoPanel(e) : null)
 }
@@ -6692,7 +7655,7 @@ function trackRow (i, t, common) {
   const d = infoData.get(e.key)
   infoEntries.set(e.key, e)
   if (!d && readableHere(e)) loadInfo(e.key)
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   const btn = h('button', { class: 'track-play', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 'tn' }, String(i.episode)))
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   const dl = e.streamUrl ? h('a', { class: 'track-dl', href: downloadHref(e, (trackNo(e) ? trackNo(e) + ' ' : '') + trackName(e) + ' — ' + t.title), download: '', title: 'Download', 'aria-label': 'Download ' + trackName(e) }) : null
@@ -6787,7 +7750,18 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-const isCurrent = e => queue.length > 0 && queue[queueIndex].key === e.key
+// Pausing the current audio never starts a file, even if refresh evicted a later song.
+const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
+// The unfiltered row can name the original even after playback switched to
+// its held copy. Only keys folded into that same catalog row can match.
+function matchesCurrentSong (key) {
+  const song = queue[queueIndex]
+  if (!song) return false
+  if (song.key === key) return true
+  const row = songRowFor(currentFile(song)?.key)
+  return Boolean(row && songRowFor(key) === row)
+}
+const isCurrent = e => npState !== 'done' && matchesCurrentSong(e.key) && canToggleMusic()
 const clock = s => duration(s) || '0:00'
 const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queue.length > 1 ? ', ' + (i + 1) + ' of ' + queue.length : '')
 
@@ -6803,6 +7777,7 @@ function musicAudio () {
   a.addEventListener('playing', () => {
     if (a.paused || heldForVideo) return
     npState = 'playing'
+    failedInRow = 0
     playedSince = true
     if (npAnnounce) { toast(npAnnounce); npAnnounce = '' }
     paintBar()
@@ -6823,6 +7798,7 @@ function musicAudio () {
     const src = a.getAttribute('src')
     if (!src || !queue.length) return
     const e = queue[queueIndex]
+    const wanted = npState !== 'paused' // the browser itself pauses a track that fails
     npState = 'error'
     npAnnounce = ''
     npError = 'Could not play this track'
@@ -6831,6 +7807,7 @@ function musicAudio () {
     if (a.getAttribute('src') !== src) return
     npError = why
     toast('Could not play “' + trackName(e) + '”. ' + why + '.')
+    if (queueShuffled && wanted && npState === 'error' && !heldForVideo && why !== NO_RELAY && ++failedInRow < queue.length && musicNext()) return
     paintBar()
   })
   // Media keys and the system's now-playing panel drive the same queue as the bar.
@@ -6841,10 +7818,11 @@ function musicAudio () {
 }
 // A media error alone cannot tell a missing file from a broken one: code 4 covers both a 404 and a format this
 // browser lacks. One byte asked of the same URL tells them apart.
+const NO_RELAY = 'Could not reach the relay'
 async function whyUnplayable (err, src) {
   if (err && err.code === 3) return 'The file is damaged and could not be decoded'
   let res
-  try { res = await fetch(src, { headers: { range: 'bytes=0-0' } }) } catch { return 'Could not reach the relay' }
+  try { res = await fetch(src, { headers: { range: 'bytes=0-0' } }) } catch { return NO_RELAY }
   if (res.body) res.body.cancel().catch(() => {})
   if (res.status === 404) return 'The relay does not have this file'
   if (!res.ok) return 'The relay could not send this file (' + res.status + ')'
@@ -6858,6 +7836,8 @@ function setMediaSession (e) {
 // where songs added after the original list begin. An entry key can occur more than once.
 let queueBoundary = 0
 let queueRevision = 0
+let queueShuffled = false // a shuffled list goes on past a track that will not play
+let failedInRow = 0 // tracks that failed since the last sound, so a list where all fail comes to an end
 let repeatList = musicStore.repeat === true
 let heldForVideo = false
 let parkedAt = 0
@@ -6866,18 +7846,31 @@ const canQueue = e => playable(e) && e.season != null && e.episode != null && !S
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
-function startQueue (list, start, title, verb = 'Playing') {
-  const q = list.filter(canQueue)
+// Save the restriction per occurrence, including additions to mixed queues.
+function queuedSongs (list) {
+  const songs = list.filter(canQueue)
+  if (savedMusicView()) {
+    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
+  }
+  return songs
+}
+// Every Shuffle that starts a queue goes through here, so each shuffled queue skips a track that does not play.
+const startShuffled = (list, title) => startQueue(shuffled(list), null, title, true)
+function startQueue (list, start, title, isShuffled = false) {
+  const q = queuedSongs(list)
   if (!q.length) return
   queue = q
   queueBoundary = q.length
   queueRevision++
   queueTitle = title || q[0].title
-  const i = Math.max(0, q.indexOf(start))
+  queueShuffled = isShuffled
+  failedInRow = 0
+  const verb = isShuffled ? 'Shuffling' : 'Playing'
+  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
-  const added = list.filter(canQueue)
+  const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
     // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
@@ -6903,9 +7896,19 @@ function queueOptions (list, title) {
   if (!list.some(canQueue)) return []
   return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
 }
-function playAt (i, announce, offset = 0) {
-  const e = queue[i]
-  if (!e) return
+function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
+  const song = queue[i]
+  if (!song?.savedOnly && !resumeSaved) return song
+  // An explicit unrestricted resume may use the same file from the network
+  // once. Keep savedOnly on the occurrence for future traversal and replay.
+  const current = heldSong(song) || (allowNetwork && songCopy(song, canQueue))
+  if (!current) return null
+  if (current.key === song.key && current.streamUrl === song.streamUrl) return song
+  queueRevision++
+  return (queue[i] = { ...current, savedOnly: true })
+}
+function playAt (i, announce, offset = 0, e = resolveQueuedSong(i)) {
+  if (!e) return toast('This song is no longer saved here.')
   hideSeekUndo()
   closePlayer()
   heldForVideo = false
@@ -6917,7 +7920,8 @@ function playAt (i, announce, offset = 0) {
   const a = musicAudio()
   a.preload = 'auto'
   a.src = resolveStreamUrl(e.streamUrl)
-  if (offset > 0) a.currentTime = offset
+  // A second selection can arrive before metadata clears the previous pending seek.
+  a.currentTime = offset
   a.play().catch(err => {
     if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() }
   })
@@ -6926,12 +7930,21 @@ function playAt (i, announce, offset = 0) {
   saveMusic(true)
   paintBar()
 }
-function musicToggle () {
+function musicToggle (intent) {
   const a = audioEl
   if (!a || !queue.length) return
-  if (npState === 'done') playAt(0, nowLine('Playing', 0))
-  else if (npState === 'error' || !a.getAttribute('src')) playAt(queueIndex, '', parkedAt)
-  else if (a.paused) {
+  if (npState === 'done') {
+    for (let i = 0; i < queue.length; i++) {
+      if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
+    }
+    return toast('No songs in this queue are still saved here.')
+  } else if (a.paused || npState === 'error' || !a.getAttribute('src')) {
+    const previous = queue[queueIndex]
+    const saved = savedMusicView()
+    const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
+    if (!current) return toast('This song is no longer saved here.')
+    if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
+    if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
     closePlayer()
     heldForVideo = false
     a.play().catch(() => { npState = 'paused'; paintBar() })
@@ -6953,13 +7966,21 @@ function skipMusic (i) {
   paintBar()
 }
 function musicNext () {
-  if (queueIndex + 1 < queue.length) skipMusic(queueIndex + 1)
-  else if (repeatList && queue.length) skipMusic(0)
+  const end = repeatList ? queueIndex + queue.length : queue.length - 1
+  for (let n = queueIndex + 1; n <= end; n++) {
+    const i = n % queue.length
+    if (resolveQueuedSong(i)) { skipMusic(i); return true }
+  }
+  return false
 }
 function musicPrev () {
   if (!queue.length) return
   if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else skipMusic(queueIndex - 1)
+  else {
+    for (let i = queueIndex - 1; i >= 0; i--) {
+      if (resolveQueuedSong(i)) { skipMusic(i); break }
+    }
+  }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
@@ -6979,6 +8000,7 @@ function shuffleUpcoming () {
   }
   if (!changed) [queue[first], queue[first + 1]] = [queue[first + 1], queue[first]]
   // The order is now the listener's shuffle, not the order of the album and its later additions.
+  queueShuffled = true
   queueBoundary = first
   queueRevision++
   saveMusic(true)
@@ -6994,7 +8016,7 @@ function removeUpcoming (i, clear) {
 }
 function trackEnded () {
   if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (queueIndex + 1 < queue.length || repeatList) { musicNext(); return }
+  if (musicNext()) return
   npState = 'done'
   toast('Finished “' + albumName(queueTitle) + '”')
   saveMusic(true)
@@ -7003,6 +8025,7 @@ function trackEnded () {
 function musicStop () {
   hideSeekUndo()
   queue = []
+  queueShuffled = false
   queueTitle = ''
   queueIndex = queueBoundary = parkedAt = musicActivity = 0
   queueRevision++
@@ -7019,7 +8042,7 @@ function saveMusic (now, active = false) {
   lastMusicSave = stamp
   if (active || (!now && audioEl && !audioEl.paused && !heldForVideo)) musicActivity = stamp
   const vol = audioEl ? audioEl.volume : 1
-  musicStore = queue.length ? { keys: queue.map(e => e.key), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
+  musicStore = queue.length ? { keys: queue.map(e => e.key), files: queue.map(publicFileId), savedOnly: queue.map(e => Boolean(e.savedOnly)), i: queueIndex, at: musicPosition(), title: queueTitle, t: musicActivity, boundary: queueBoundary, repeat: repeatList, shuffled: queueShuffled, video: heldForVideo, finished: npState === 'done', vol } : { vol, repeat: repeatList }
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
@@ -7030,22 +8053,29 @@ function restoreMusic () {
   musicRestored = true
   const m = musicStore
   if (queue.length || !Array.isArray(m.keys) || !Number.isInteger(m.i)) return
-  const byKey = new Map(S.entries.filter(canQueue).map(e => [e.key, e]))
-  const cur = byKey.get(m.keys[m.i])
+  const byKey = catalogFiles()
+  function restoredSong (n) {
+    const file = m.files?.[n]
+    const exact = byKey.get(m.keys[n])
+    const song = !file || (exact && publicFileId(exact) === file) ? exact : publicFile(file)
+    return canQueue(song) ? song : null
+  }
+  const cur = restoredSong(m.i)
   if (!cur) return
   queue = []
   queueBoundary = 0
   for (let n = 0; n < m.keys.length; n++) {
-    const e = byKey.get(m.keys[n])
+    const e = n === m.i ? cur : restoredSong(n)
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
     if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
-    queue.push(e)
+    queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
   queueRevision++
   queueTitle = m.title || cur.title
   parkedAt = Number.isFinite(m.at) ? Math.max(0, m.at) : 0
   heldForVideo = m.video === true
+  queueShuffled = m.shuffled === true
   npState = m.finished ? 'done' : 'paused'
   musicAudio()
   setMediaSession(cur)
@@ -7217,7 +8247,7 @@ function paintRows () {
   const cur = queue[queueIndex]
   const playing = Boolean(cur && audioEl && !audioEl.paused)
   for (const row of document.querySelectorAll('[data-track]')) {
-    const now = Boolean(cur) && row.dataset.track === cur.key
+    const now = matchesCurrentSong(row.dataset.track)
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
     if (btn) {
@@ -7232,7 +8262,7 @@ function paintRows () {
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
   for (const btn of buttons) {
     const mine = Boolean(curTile) && btn.dataset.album === curTile
     const icons = btn.querySelector('.btn-ic')
@@ -7258,7 +8288,10 @@ const transportIcon = {
   Shuffle: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h2c4 0 6 12 11 12h4m-3-3 3 3-3 3M3 18h2c2 0 3-2 5-5m3-4c1-2 2-3 4-3h3m-3-3 3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>',
   Repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h14M8 22l-4-4 4-4m13-1v2a3 3 0 0 1-3 3H4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>'
 }
-const tileOf = e => e && libraryTiles().find(t => t.kind === 'album' && t.items.some(i => i.e.key === e.key || i.alts.some(a => a.key === e.key)))
+function tileOf (e) {
+  const row = e && songRowFor(currentFile(e)?.key)
+  return row && libraryTiles().find(t => t.kind === 'album' && t.items.includes(row))
+}
 const transportAction = { Prev: musicPrev, Next: musicNext, Play: musicToggle, Shuffle: shuffleUpcoming, Repeat: () => { repeatList = !repeatList; saveMusic(true); paintBar() } }
 function transportButton (prefix, name) {
   const label = name === 'Prev' ? 'Previous' : name
@@ -7607,7 +8640,7 @@ async function readInfo (key, read) {
   }
   const pv = $('detailBody').querySelector('[data-prov]')
   const pt = pv && libraryTiles().find(x => x.key === pv.dataset.prov)
-  if (pt && pt.kind !== 'album' && pt.items.some(i => i.e.key === key)) paintProvenanceBlock(pv, pt)
+  if (pt && pv.dataset.entry === key) paintProvenanceBlock(pv, pt, e)
   queueLengthReady(key)
 }
 function pollInfo () {
@@ -7637,10 +8670,57 @@ function shuffled (list) {
   }
   return pool
 }
-function renderDetail () {
+let detailRenderSig = ''
+let detailPlaceKey = ''
+function computeDetailSignature () {
+  const base = [
+    tab,
+    placeArg,
+    history.state?.savedWatch,
+    history.state?.savedListen,
+    S.loaded ? 1 : 0,
+    needsToken ? 1 : 0,
+    S.status && S.status.privateRouting ? 1 : 0,
+    (S.cast || S.chromecast) ? 1 : 0,
+    [...infoShown].sort().join(',')
+  ]
+  if (tab === 'artist') {
+    const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(placeArg || ''))
+      .sort((a, b) => a.album.localeCompare(b.album))
+    base.push(artistAll ? 1 : 0, albums.map(a => [a.key, a.album, a.items.map(i => [i.e.key, i.e.size || 0, heldBytes(i.e), i.e.local ? 1 : 0, i.e.locked ? 1 : 0, i.alts?.map(e => [e.key, heldBytes(e)])])]))
+    return JSON.stringify(base)
+  }
+  const t = libraryTiles().find(x => x.key === placeArg)
+  if (!t) {
+    base.push('gone')
+    return JSON.stringify(base)
+  }
+  const itemsSig = t.items.map(i => {
+    const e = i.e
+    const w = watchStore[watchId(e)]
+    const altsSig = (i.alts || []).map(a => [a.key, a.id || '', a.local ? 1 : 0, a.cachedBytes || 0])
+    return [e.key, e.id || '', e.title || '', e.size || 0, e.cachedBytes || 0, e.local ? 1 : 0, e.locked ? 1 : 0, e.private ? 1 : 0, e.source || '', i.season || 0, i.episode || 0, i.copies || 1, altsSig, w ? Math.round(w.at || 0) : 0, w ? Math.round(w.dur || 0) : 0]
+  })
+  const moreAlbums = t.kind === 'album' && t.artist
+    ? relatedAlbums(t).map(x => x.key).sort()
+    : []
+  base.push(t.key, t.kind, t.title || '', t.album || '', t.artist || '', t.imdb || '', t.year || '', t.saved || 0, t.partial ? 1 : 0, t.releases || 0, (t.keys || []).slice().sort(), detailSeason == null ? '' : detailSeason, blurSpoilers ? 1 : 0, itemsSig, moreAlbums)
+  return JSON.stringify(base)
+}
+function renderDetail (force = false) {
   const box = $('detailBody')
-  infoWatched.clear()
   if (detailArg !== placeArg) { detailArg = placeArg; detailSeason = null; artistAll = false }
+  const curPlace = tab + ':' + placeArg
+  const sig = computeDetailSignature()
+  if (!force && sig === detailRenderSig && detailPlaceKey === curPlace && box.childElementCount > 0) {
+    paintRows()
+    return
+  }
+  const samePlace = detailPlaceKey === curPlace && box.childElementCount > 0
+  const keepScrollY = samePlace ? window.scrollY : -1
+  detailRenderSig = sig
+  detailPlaceKey = curPlace
+  infoWatched.clear()
   if (tab === 'artist') renderArtistPage(box, placeArg)
   else {
     const t = libraryTiles().find(x => x.key === placeArg)
@@ -7649,19 +8729,23 @@ function renderDetail () {
     else renderTitlePage(box, t)
   }
   paintRows()
+  if (keepScrollY > 0 && Math.abs(window.scrollY - keepScrollY) > 2) {
+    window.scrollTo(0, keepScrollY)
+  }
 }
 
 // ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
-function provenanceData (t) {
+function provenanceData (t, selected) {
   const items = t.items || []
-  const totalBytes = items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = totalBytes ? size(totalBytes) : ''
-  const firstEntry = items[0] ? items[0].e : null
-  const from = firstEntry ? sourceName(firstEntry.source) : ''
+  // Albums describe the whole release. Video details describe the file
+  // behind Play, with availability still counted across the entire title.
+  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
+  const sizeText = bytes ? size(bytes) : ''
+  const from = sourceName(selected ? selected.source : items[0]?.e.source)
   const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
   const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
-  const scAll = items.length > 0 && items.every(i => isSc(i.e))
-  const allLocal = items.length > 0 && items.every(i => i.e.local)
+  const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
+  const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
   let summary = ''
   let originRow = ''
   if (ytAll) {
@@ -7674,6 +8758,11 @@ function provenanceData (t) {
     const ytCount = items.filter(i => isYt(i.e)).length
     summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
     originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
+  } else if (selected) {
+    const here = saved(selected)
+    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
+    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
     if (from) {
       summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
@@ -7704,8 +8793,8 @@ function provenanceData (t) {
   } else if (t.kind === 'album') {
     const common = commonQuality(t)
     formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (firstEntry) {
-    const cached = infoData.get(firstEntry.key)
+  } else if (selected) {
+    const cached = infoData.get(selected.key)
     const m = cached && cached.media
     const v = m && m.video && m.video[0]
     const a = m && m.audio && m.audio[0]
@@ -7721,8 +8810,8 @@ function provenanceData (t) {
     ]
   }
 }
-function paintProvenanceBlock (wrap, t) {
-  const data = provenanceData(t)
+function paintProvenanceBlock (wrap, t, selected) {
+  const data = provenanceData(t, selected)
   const label = wrap.querySelector('.prov-text')
   if (label) label.textContent = data.summary
   const panel = wrap.querySelector('.prov-panel')
@@ -7732,8 +8821,8 @@ function paintProvenanceBlock (wrap, t) {
       h('span', { class: 'pv' }, v))))
   }
 }
-function provenanceBlock (t) {
-  const data = provenanceData(t)
+function provenanceBlock (t, selected) {
+  const data = provenanceData(t, selected)
   const panel = h('div', { class: 'prov-panel', hidden: true },
     ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
       h('span', { class: 'pk' }, k),
@@ -7748,7 +8837,7 @@ function provenanceBlock (t) {
       btn.setAttribute('aria-expanded', String(next))
     }
   }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
-  return h('div', { class: 'prov-wrap', 'data-prov': t.key }, btn, panel)
+  return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
 // ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
 // is one line of facts; how it sounds and where it is sit under it, quieter.
@@ -7763,13 +8852,17 @@ function albumQuietLine (t) {
   const rest = [bytes ? size(bytes) : '', tileState(t)[0], t.releases > 1 ? 'from ' + t.releases + ' releases' : ''].filter(Boolean).join(' · ')
   return [h('span', { 'data-av': t.key }, verdict), h('span', null, (verdict && rest ? ' · ' : '') + rest)]
 }
+function relatedAlbums (t) {
+  return libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist) && (!savedMusicView() || heldHere(x)))
+}
 function renderAlbumPage (box, t) {
   $('placeName').textContent = t.album
-  const list = albumTracks(t)
-  const common = commonQuality(t)
-  const discs = [...new Set(t.items.map(i => i.season))].sort((a, b) => a - b)
+  const songs = savedMusicView() ? heldAlbum(t) : t
+  const list = albumTracks(songs)
+  const common = commonQuality(songs)
+  const discs = [...new Set(songs.items.map(i => i.season))].sort((a, b) => a - b)
   const also = albumAlso(t)
-  const more = t.artist ? libraryTiles().filter(x => x.kind === 'album' && x.key !== t.key && fold(x.artist || '') === fold(t.artist)) : []
+  const more = t.artist ? relatedAlbums(t) : []
   box.replaceChildren(h('div', { class: 'page' },
     h('div', { class: 'page-art' }, albumArt(t, 'xl')),
     h('div', { class: 'page-head' },
@@ -7783,14 +8876,14 @@ function renderAlbumPage (box, t) {
       allYt(t) ? h('div', { class: 'tag-row' }, h('span', { class: 'tag' }, 'Lossy')) : null,
       h('div', { class: 'facts quiet', 'data-ay': t.key, hidden: !also }, also)),
     h('div', { class: 'page-acts' },
-      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(t) }, playIcons(), h('span', null, 'Play')) : null,
-      list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, t.title) }, 'Shuffle') : null,
+      list.length ? h('button', { class: 'btn primary', 'data-album': t.key, onclick: () => toggleAlbum(songs) }, playIcons(), h('span', null, 'Play')) : null,
+      list.length > 1 ? h('button', { class: 'btn', onclick: () => startShuffled(list, t.title) }, 'Shuffle') : null,
       moreMenu('More', [...queueOptions(list, t.title), albumDeleteBtn(t)])),
     provenanceBlock(t),
     h('div', { class: 'page-body' },
       discs.map(d => [
         discs.length > 1 ? h('h4', { class: 'disc-head' }, 'Disc ' + d) : null,
-        h('div', { class: 'rows tracks' }, t.items.filter(i => i.season === d).map(i => trackRow(i, t, common)))]).flat(),
+        h('div', { class: 'rows tracks' }, songs.items.filter(i => i.season === d).map(i => trackRow(i, songs, common)))]).flat(),
       more.length ? h('h3', { class: 'sec-head' }, 'More by ' + t.artist) : null,
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
@@ -7800,12 +8893,13 @@ function renderAlbumPage (box, t) {
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
-  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || ''))
+  const savedOnly = savedMusicView()
+  const albums = libraryTiles().filter(t => t.kind === 'album' && fold(t.artist || 'Unknown artist') === fold(name || '') && (!savedOnly || heldHere(t)))
     .sort((a, b) => a.album.localeCompare(b.album))
   $('placeName').textContent = name || 'Artist'
   if (!albums.length) { box.replaceChildren(goneNote('artist')); return }
   const label = albums[0].artist || 'Unknown artist'
-  const pairs = albums.flatMap(t => t.items.map(i => ({ t, i })))
+  const pairs = (savedOnly ? albums.map(heldAlbum) : albums).flatMap(t => t.items.map(i => ({ t, i })))
   const list = pairs.map(p => p.i.e).filter(canQueue)
   const shown = artistAll ? pairs : pairs.slice(0, ARTIST_TRACKS)
   box.replaceChildren(h('div', { class: 'page wide' },
@@ -7815,7 +8909,7 @@ function renderArtistPage (box, name) {
       h('div', { class: 'facts' }, [plural(albums.length, 'album', 'albums'), plural(pairs.length, 'track', 'tracks')].join(' · '))),
     h('div', { class: 'page-acts' },
       list.length ? h('button', { class: 'btn primary', onclick: () => startQueue(list, list[0], label) }, playIcon(), h('span', null, 'Play')) : null,
-      list.length > 1 ? h('button', { class: 'btn', onclick: () => startQueue(shuffled(list), null, label) }, 'Shuffle') : null,
+      list.length > 1 ? h('button', { class: 'btn', onclick: () => startShuffled(list, label) }, 'Shuffle') : null,
       moreMenu('More', queueOptions(list, label))),
     h('div', { class: 'page-body' },
       h('h3', { class: 'sec-head' }, 'Albums'),
@@ -7823,7 +8917,7 @@ function renderArtistPage (box, name) {
       h('h3', { class: 'sec-head' }, 'Tracks'),
       h('div', { class: 'rows tracks flat' }, shown.map(p => songRow(p.t, p.i))),
       !artistAll && pairs.length > ARTIST_TRACKS
-        ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail() } }, 'Show all ' + pairs.length))
+        ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail(true) } }, 'Show all ' + pairs.length))
         : null)))
 }
 // One track away from its album: its name, who plays it and which album it is on. No length and no file header,
@@ -7831,10 +8925,10 @@ function renderArtistPage (box, name) {
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
-  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) })
+  const btn = h('button', { class: 'track-play flat', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + trackName(e), onclick: () => isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) })
   btn.insertAdjacentHTML('beforeend', ICON_PLAY + ICON_PAUSE)
   btn.append(h('span', { class: 'track-name' }, trackName(e)))
-  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle() : startQueue(albumTracks(t), e, t.title) }
+  const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(albumTracks(t), e, t.title) }
   return h('div', { class: 'row-item', 'data-track': e.key, 'data-name': trackName(e) },
     rowHit('Play ' + trackName(e), go),
     btn,
@@ -7893,15 +8987,20 @@ function entrySourcesTarget (e, t) {
   const id = imdbId ? ('imdb:' + imdbId + (season != null && episode != null ? ':s' + String(season).padStart(2, '0') + 'e' + String(episode).padStart(2, '0') : '')) : (e.id || '')
   return { id, imdbId, type: isShow ? 'series' : 'movie', title, year: year ? Number(String(year).slice(0, 4)) || null : null, season, episode }
 }
-async function playOrCascade (e, t, btn, at, fromQueue = false) {
+async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = savedWatchView()) {
   if (!e) return
-  const held = Boolean(e.local || (e.size > 0 && e.cachedBytes >= e.size))
-  if (held) return play(e, at, fromQueue)
+  if (!fromQueue) primeAudioGesture()
+  if (savedOnly) {
+    const current = fromQueue ? e : heldVideoEntry(e)
+    if (!current) return toast('This file is no longer saved here.')
+    return play(current, at, fromQueue, true)
+  }
+  if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
   if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
-  return play(e, at, fromQueue)
+  return play(e, at, fromQueue, false)
 }
 const SPOILER_KEY = 'peartube.blurSpoilers.v1'
 let blurSpoilers = false
@@ -7934,9 +9033,15 @@ function cinemaBackdropEl (imdb, pageEl) {
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
   const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const up = nextUp(t)
+  const candidates = watchCandidates(t)
+  if (!candidates.items.length) {
+    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+    return
+  }
+  const up = nextUp(candidates)
   const e = up.i.e
-  const from = sourceName(t.items[0].e.source)
+  prewarmEntry(e)
+  const from = sourceName(e.source)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
   const srcTarget = entrySourcesTarget(e, t)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
@@ -7951,13 +9056,13 @@ function renderTitlePage (box, t) {
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onclick: ev => (t.kind === 'show' ? startShowQueue(t, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
           h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && t.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(t, null, true) }, heroIcon('shuffle'), 'Shuffle')
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
+        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
         : null,
       playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo({ kind: 'entry', entry: e, title: t.title, sub: kindWord, id: e.id }) }, 'Add to queue')
+        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
         : null,
       srcTarget
         ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
@@ -7966,9 +9071,38 @@ function renderTitlePage (box, t) {
       e.locked ? null : castButton(e),
       e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
-    provenanceBlock(t),
-    h('div', { class: 'page-body' }, titleBody(t)))
-  box.replaceChildren(pageEl)
+    provenanceBlock(t, e),
+    h('div', { class: 'page-body' }, titleBody(candidates)))
+  let simHost = null
+  if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
+    const mediaType = t.kind === 'show' ? 'series' : 'movie'
+    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }
+    const simKey = similarCacheKey(baseTarget)
+    const existingSim = box.querySelector('.page-similar')
+    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) {
+      simHost = existingSim
+    } else {
+      simHost = h('div', { class: 'page-similar', 'data-sim-key': simKey })
+      const cachedSim = similarTitlesCache.get(simKey)
+      if (cachedSim && cachedSim.length) {
+        const sec = renderSimilarSection(cachedSim, mediaType, 'h3', baseTarget)
+        if (sec) simHost.replaceChildren(sec)
+      } else {
+        ;(async () => {
+          let target = baseTarget
+          if (t.imdb) {
+            const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
+            if (det) target = { ...baseTarget, ...det, type: mediaType }
+          }
+          const sim = await loadSimilarTitles(target).catch(() => [])
+          if (!simHost.isConnected || !sim.length) return
+          const sec = renderSimilarSection(sim, mediaType, 'h3', target)
+          if (sec) simHost.replaceChildren(sec)
+        })()
+      }
+    }
+  }
+  box.replaceChildren(...(simHost ? [pageEl, simHost] : [pageEl]))
 }
 function titleBody (t) {
   if (t.kind === 'show') {
@@ -7985,7 +9119,7 @@ function titleBody (t) {
         onclick: () => {
           blurSpoilers = !blurSpoilers
           try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch (err) { /* ignore storage errors */ }
-          renderDetail()
+          renderDetail(true)
         }
       }, 'Blur unwatched spoilers')
       : null
@@ -8006,7 +9140,7 @@ function titleBody (t) {
         ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', {
           class: 'chip',
           'aria-pressed': String(s === detailSeason),
-          onclick: () => { detailSeason = s; renderDetail() }
+          onclick: () => { detailSeason = s; renderDetail(true) }
         }, 'Season ' + s)))
         : null,
       h('div', { class: 'sec-bar' },
@@ -8036,9 +9170,13 @@ function leaveDetail () {
 $('detailClose').onclick = leaveDetail
 // Escape leaves a page, the way Back does. Anything else that is open takes the key first.
 addEventListener('keydown', ev => {
-  if (ev.key !== 'Escape' || ev.defaultPrevented || !DETAIL_ROOM[tab] || overlay) return
+  if (ev.key !== 'Escape' || ev.defaultPrevented || overlay) return
   if ($('playerModal').classList.contains('open')) return
-  leaveDetail()
+  if (DETAIL_ROOM[tab]) leaveDetail()
+  else if (tab === 'similar') {
+    if (cameFrom) history.back()
+    else location.hash = '#watch'
+  }
 })
 
 // ---- Channels
@@ -8281,11 +9419,12 @@ function renderChannels () {
   if (canEdit) {
     const writers = (ident && ident.writers) || []
     const ownerCount = writers.filter(w => !w.role || w.role === 'owner').length
+    const hasAccountAdmin = Boolean(ident && ident.role === 'owner') || Boolean(S.vault && S.vault.configured && !S.vault.locked)
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
       const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1)
+      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
       return h('div', { class: 'item' },
         h('div', { class: 'info' },
           h('div', { class: 'name' }, label),
@@ -8306,7 +9445,7 @@ function renderChannels () {
       const hasPasskey = (vlt.slots || []).some(s => s.kind === 'passkey')
       const hasPass = (vlt.slots || []).some(s => s.kind === 'passphrase')
       $('vaultSummary').textContent = !vlt.configured
-        ? 'Vault encryption is not set up yet. Add a Passkey or passphrase to encrypt secrets at rest.'
+        ? 'Vault encryption is off. Add a Passkey or passphrase to encrypt.'
         : vlt.locked
           ? 'Locked · secret keys are cleared from RAM.' + (vlt.pendingCount ? ' ' + vlt.pendingCount + ' sealed updates waiting.' : '')
           : 'Unlocked · ' + (vlt.slots || []).length + ' unlock method' + ((vlt.slots || []).length === 1 ? '' : 's') + ' enrolled.'
@@ -8338,7 +9477,7 @@ function renderChannels () {
         }
         $('pairCodeText').textContent = pr.code || ''
       } else {
-        $('pairSummary').textContent = 'Start a 5-minute invite QR & code to link a phone, desktop, or another relay as an owner device.'
+        $('pairSummary').textContent = 'Start a 5-minute QR or code to link another device.'
       }
       const pending = pr.pendingRequest
       $('pairPending').hidden = !pending
@@ -8348,7 +9487,7 @@ function renderChannels () {
       }
     }
   }
-  const following = (src.sources || []).filter(s => !s.writable)
+  const following = (src.sources || []).filter(s => !s.writable && !s.primary)
   $('followCount').textContent = following.length ? String(following.length) : ''
   redrawKeepingFocus($('following'), following.length ? following.map(s => {
     const listed = published.has(s.key)
@@ -8657,10 +9796,10 @@ function renderNetFlow (st) {
   const maxB = Number(st.cacheMaxBytes) || 0
   const full = maxB > 0 ? Math.min(1, cached / maxB) : (cached > 0 ? 0.45 : 0.08)
   kids.push(
-    netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)', stroke: 'var(--line)' }),
+    netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
     netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
     netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(cached) + ' kept'))
+    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
   return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
 }
 function createP2pStatsPanel () {
@@ -8762,9 +9901,7 @@ function createP2pStatsPanel () {
           h('span', { class: 'p2p-band-bytes' }, bytesTxt))
       }))
 
-      const cached = Number(curSt.cachedBytes) || 0
-      const maxB = Number(curSt.cacheMaxBytes) || 0
-      keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+      keptEl.textContent = keptText(curSt, S.entries)
     }
   }
 }
@@ -8858,9 +9995,7 @@ function renderNetworkViz () {
             h('strong', null, String(v.peers)),
             h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
         }))
-        const cached = Number(curSt.cachedBytes) || 0
-        const maxB = Number(curSt.cacheMaxBytes) || 0
-        keptEl.textContent = maxB > 0 ? 'Kept ' + size(cached) + ' of ' + size(maxB) : 'Kept ' + size(cached)
+        keptEl.textContent = keptText(curSt, S.entries)
       }
     }
   }
@@ -8918,7 +10053,7 @@ function renderSharing () {
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
-      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey).length), 'HiveRelays seeding'),
+      stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
       stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
       stat(String(hr.bulkPeers || 0), 'relays copying from you')))
     if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
@@ -8930,7 +10065,9 @@ function renderSharing () {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
     lines.push(h('div', { class: 'listedit', style: 'margin-top:10px' }, relays.map(r => h('div', { class: 'entry' }, h('span', null, r.label, ' ',
-      h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, later && !running.has(r.label) ? 'Not applied yet' : running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
+      later && !running.has(r.label) ? h('span', { class: 'tag' }, 'Not applied yet')
+        : running.get(r.label)?.refused ? h('span', { class: 'tag warn' }, 'Key refused')
+          : h('span', { class: 'tag' + (running.get(r.label)?.pubkey ? ' ok' : '') }, running.get(r.label)?.pubkey ? 'Seeding' : 'Not reached yet')),
       h('button', { class: 'btn quiet', 'data-fk': 'hive-' + r.ref, onclick: e => act(e.currentTarget, () => saveSettings({ hiverelays: relays.filter(x => x !== r).map(x => x.ref) })) }, 'Remove')))))
   }
   redrawKeepingFocus($('hiveStatus'), lines)
@@ -9296,7 +10433,6 @@ const GROUPS = [
     { key: 'allowedPeers', label: 'Only connect to these peers', hint: 'Allowlist of peer keys; empty means anyone.', ph: '3a8f0c1e5b7d92f4a6c0e8b1d3f5a7c9e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2' }
   ] },
   { title: 'Library', hint: 'What it collects and publishes.', items: [
-    { key: 'channel', label: 'Primary channel key', hint: '64-hex channel key this relay serves.', ph: 'bc7d85ea0eec017d3f6875b4c06c3c16091a50337b4d1709425e3bd35122fbeb' },
     { key: 'publishChannel', label: 'Publish new videos to my channel', hint: 'Off keeps this relay’s library private to itself.' },
     { key: 'directory', label: 'List followed channels in my directory', hint: 'Lets others discover the channels you follow.' },
     { key: 'acquireConcurrency', label: 'Concurrent downloads', hint: 'Each page download runs a ubit process; higher costs CPU.', ph: '4' },
@@ -9316,9 +10452,9 @@ const GROUPS = [
     { key: 'hiverelayReplicas', label: 'Copies per video on HiveRelays', hint: 'How many HiveRelays hold each video.', ph: '3' },
     { key: 'hiverelayUploadMbps', label: 'HiveRelay upload limit (Mbps)', hint: 'Caps seeding speed to helpers.', ph: '50' }
   ] },
-  { title: 'Sources', hint: 'Music network account for album search.', items: [
-    { key: 'slskUser', label: 'Account username', hint: 'Username used to sign in and search.', ph: 'coltrane_fan' },
-    { key: 'slskPass', label: 'Account password', hint: 'Saved privately on this relay; never logged.', ph: 'correct-horse-battery' },
+  { title: 'Soulseek', hint: 'Soulseek account for lossless album and track search.', items: [
+    { key: 'slskUser', label: 'Soulseek username', hint: 'Username used to sign in and search.', ph: 'coltrane_fan' },
+    { key: 'slskPass', label: 'Soulseek password', hint: 'Saved privately on this relay; never logged.', ph: 'correct-horse-battery' },
     { key: 'slskServer', label: 'Server address', hint: 'Host and port of the central server.', ph: 'vps.slsknet.org:2271' },
     { key: 'slskListenPort', label: 'Listen port', hint: 'Peers send files here; publish and forward this port.', ph: '50300' },
     { key: 'slskShare', label: 'Share my albums', hint: 'Lets other users browse and download your album folders.' },
@@ -9514,17 +10650,17 @@ function fillMetaCard (box) {
   const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
   const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
   const priv = Boolean(st.privateRouting)
-  const p2pOnly = priv || Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
+  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
   const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
   const autoMirror = Boolean(sval('autoMirrorMetadata'))
   const list = (ms && ms.sources) || []
-  const p2pNote = priv ? 'Enforced by private routing' : envNote('p2pOnlyMetadata')
+  const p2pNote = envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '')
   let mirrorNote = envNote('autoMirrorMetadata')
   if (priv) mirrorNote = 'Off with private routing'
   else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
   const rows = [
-    h('div', { class: 'meta', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
-    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { disabled: priv, note: p2pNote, fk: 'p2pOnlyMetadata' })),
+    h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
+    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
     h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
     list.length
@@ -9541,7 +10677,7 @@ function fillMetaCard (box) {
             refresh()
           })
         }, 'Remove'))))
-      : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No subscribed metadata channels yet. Add a peartube://meta/ link or rely on connected peers.' : 'Loading metadata sources…')
+      : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No metadata channels yet. Add a link or use connected peers.' : 'Loading metadata sources…')
   ]
   redrawKeepingFocus(box, rows)
 }
@@ -9621,7 +10757,6 @@ async function loadExternalConfig () {
     return extCfg
   }).catch(err => {
     void err
-    extCfgLoaded = true
     return extCfg
   }).finally(() => {
     extCfgPromise = null
@@ -9638,6 +10773,7 @@ async function ensureExternalConfig () {
 }
 
 async function playExternalTitle (item, btn, fromQueue = false) {
+  if (!fromQueue) primeAudioGesture()
   const run = async () => {
     if (!fromQueue) {
       clearVideoQueue()
@@ -9749,7 +10885,7 @@ function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolv
       h('div', { class: 'name' }, c.title),
       h('div', { class: 'meta' }, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''))),
     h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => act(ev.currentTarget, async () => {
+      h('button', { class: 'btn primary', onclick: ev => { primeAudioGesture(); return act(ev.currentTarget, async () => {
         const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
         const norm = normalizePlayReply(res)
         if (onPlayResolve) await onPlayResolve()
@@ -9766,7 +10902,7 @@ function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolv
           season: meta.season ?? null,
           episode: meta.episode ?? null
         }, 0)
-      }, msgId) }, 'Play'),
+      }, msgId) } }, 'Play'),
       h('button', { class: 'btn', onclick: ev => saveExternalStream({
         candidateId: c.id,
         id: itemId,
@@ -9787,63 +10923,68 @@ function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
       h('div', { class: 'meta' }, meta)),
     h('div', { class: 'acts' },
       h('button', { class: 'btn primary', onclick: ev => {
-        if (!isGlobal && e.streamUrl) {
-          return act(ev.currentTarget, async () => {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-          }, msgId)
-        }
         return act(ev.currentTarget, async () => {
-          if (e.streamUrl) {
-            if (onPlayResolve) await onPlayResolve()
-            play(e, 0)
-            return
-          }
-          const o = await api('/v1/open', { body: { uri: e.magnetUrl } })
-          refresh()
+          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
+          if (!e.streamUrl) refresh()
           if (onPlayResolve) await onPlayResolve()
-          play(o.entry, 0)
+          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
+          else play(entry, 0)
         }, msgId)
       } }, 'Play')))
 }
 
+// Release search that shows each source's results as it answers: onUpdate(r) for every merged
+// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
+async function streamExternalSearch (body, onUpdate, isCurrent) {
+  let r = await api('/v1/external/search', { body: { ...body, partial: true } })
+  for (;;) {
+    if (!isCurrent()) return null
+    onUpdate(r)
+    if (!r || !r.searchId || r.complete !== false) return r
+    r = await api('/v1/external/search', { body: { ...body, partial: true, searchId: r.searchId, version: r.version } })
+  }
+}
+
+let extSourcesSeq = 0
 async function openExternalSources (item, trigger) {
   const dlg = $('extSourcesDlg')
   if (!dlg) return
+  const seq = ++extSourcesSeq
   $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
   say('extSourcesMsg', 'Searching PearTube and configured indexers…')
   $('extSourcesList').replaceChildren()
   openOverlay(dlg, trigger)
+  const body = {
+    id: item.id,
+    imdbId: item.imdbId,
+    type: item.type || 'movie',
+    title: item.title,
+    year: item.year || null,
+    season: item.season ?? null,
+    episode: item.episode ?? null
+  }
   try {
-    const r = await api('/v1/external/search', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
+    await streamExternalSearch(body, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
       }
-    })
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-    }
-    if (!rows.length) {
-      let emptyMsg = 'No sources found. Configure indexers in Settings.'
-      if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-      else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
-      say('extSourcesMsg', emptyMsg)
-      return
-    }
-    say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.')
-    $('extSourcesList').replaceChildren(...rows)
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        let emptyMsg = 'No sources found. Configure indexers in Settings.'
+        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
+        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
+        say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
+        return
+      }
+      say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.' + more)
+      $('extSourcesList').replaceChildren(...rows)
+    }, () => seq === extSourcesSeq && dlg.open)
   } catch (err) {
-    say('extSourcesMsg', err.message, true)
+    if (seq === extSourcesSeq) say('extSourcesMsg', err.message, true)
   }
 }
 
@@ -9868,6 +11009,16 @@ function renderCatalogItemRow (item) {
 }
 
 // ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
+// The same file can appear twice, once from Saved here and once from Find.
+// Keep the choice on the occurrence, not the file or the current page.
+function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
+  return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
+}
+function heldVideoEntry (entry) {
+  const current = currentFile(entry)
+  return playable(current) && heldBytes(current) > 0 ? current : null
+}
+
 let videoQueue = []
 let videoQueueIdx = -1
 let videoQueueShuffle = false
@@ -9881,6 +11032,7 @@ function cancelVideoAutoAdvance () {
 }
 
 function clearVideoQueue () {
+  checkingVideo = null
   cancelVideoAutoAdvance()
   videoQueue = []
   videoQueueIdx = -1
@@ -9905,6 +11057,9 @@ function startVideoAutoAdvance (p, nextTitle) {
       cancelVideoAutoAdvance()
       return
     }
+    // Keep the remaining seconds while a choice is being checked. Success
+    // cancels this timer; only the latest failed choice can release it.
+    if (checkingVideo) return
     secsLeft -= 1
     if (secsLeft <= 0) {
       cancelVideoAutoAdvance()
@@ -9915,13 +11070,26 @@ function startVideoAutoAdvance (p, nextTitle) {
   }, 1000)
 }
 
+// Skip evicted Saved occurrences without wrapping, removing them or changing
+// the current index. A later refresh can make the same occurrence playable.
+function availableVideoIndex (idx, step) {
+  for (; idx >= 0 && idx < videoQueue.length; idx += step) {
+    const item = videoQueue[idx]
+    if (!item.savedOnly || heldVideoEntry(item.entry)) return idx
+  }
+  return -1
+}
+function nextQueuedVideo () {
+  return videoQueueIdx < 0 ? null : videoQueue[availableVideoIndex(videoQueueIdx + 1, 1)]
+}
+
 function updateVideoQueueControls () {
   const nextBtn = $('pNextBtn')
   const qBtn = $('pQueueBtn')
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
+  const next = nextQueuedVideo()
   if (nextBtn) {
-    nextBtn.hidden = !hasNext
-    if (hasNext) nextBtn.title = 'Next: ' + (videoQueue[videoQueueIdx + 1].title || '')
+    nextBtn.hidden = !next
+    if (next) nextBtn.title = 'Next: ' + (next.title || '')
   }
   if (qBtn) {
     qBtn.hidden = videoQueue.length < 2
@@ -9932,27 +11100,62 @@ function updateVideoQueueControls () {
 }
 
 function prewarmNextVideo () {
-  if (videoQueueIdx < 0 || videoQueueIdx + 1 >= videoQueue.length) return
-  const next = videoQueue[videoQueueIdx + 1]
+  const next = nextQueuedVideo()
   if (next && next.kind === 'external' && next.item) {
     api('/v1/external/prewarm', { body: next.item }).catch(() => {})
   }
 }
 
-async function playVideoQueueAt (idx, at = null) {
+let checkingVideo = null
+async function playVideoQueueAt (idx, at = null, step = 0, staged = null) {
+  const list = staged ? staged.list : videoQueue
+  if (idx < 0 || idx >= list.length) return
+  checkingVideo = null
+  if (list[idx].savedOnly && !staged?.direct) {
+    const selection = list[idx]
+    // The full player defers rendering, not availability checks. Never use
+    // an old response after another selection, queue edit or player close.
+    const active = videoQueue
+    const playing = player
+    const request = api('/v1/entries').catch(() => null)
+    checkingVideo = request
+    const entries = await request
+    if (request !== checkingVideo) return
+    checkingVideo = null
+    if (playing !== player || active !== videoQueue || selection !== list[idx]) return
+    if (!Array.isArray(entries?.results)) return toast('Could not check what is saved here.')
+    S.entries = entries.results
+    updateVideoQueueControls()
+    if (step) {
+      idx = availableVideoIndex(idx, step)
+      if (idx < 0) return
+    }
+  }
+  const q = list[idx]
+  const entry = q.savedOnly && !staged?.direct ? heldVideoEntry(q.entry) : q.entry
+  if (q.savedOnly && !entry) return toast('This file is no longer saved here.')
   cancelVideoAutoAdvance()
-  if (idx < 0 || idx >= videoQueue.length) return
+  if (staged) {
+    videoQueue = list
+    videoQueueShuffle = Boolean(staged.shuffle)
+    videoQueueLabel = staged.label || ''
+  }
   videoQueueIdx = idx
-  const q = videoQueue[idx]
   updateVideoQueueControls()
   prewarmNextVideo()
-  if (q.kind === 'entry' && q.entry) {
-    await playOrCascade(q.entry, null, null, at, true)
+  if (q.kind === 'entry' && entry) {
+    if (staged?.direct) play(entry, at, true, Boolean(q.savedOnly))
+    else await playOrCascade(entry, null, null, at, true, Boolean(q.savedOnly))
     updateVideoQueueControls()
     return
   }
   if (q.kind === 'external' && q.item) {
     await playExternalTitle(q.item, null, true)
+    updateVideoQueueControls()
+    return
+  }
+  if (q.kind === 'discover' && q.url) {
+    await openDiscoverWatch(q.url, q.meta || {}, at || 0, '', { fromQueue: true })
     updateVideoQueueControls()
   }
 }
@@ -9960,13 +11163,13 @@ async function playVideoQueueAt (idx, at = null) {
 function startVideoQueue (items, startIdx = 0, opts = {}) {
   const list = (items || []).filter(Boolean)
   if (!list.length) return
-  videoQueue = list
-  videoQueueShuffle = Boolean(opts.shuffle)
-  videoQueueLabel = opts.label || ''
-  playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at == null ? null : opts.at)
+  return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
-function startShowQueue (t, startItem, doShuffle, startAt) {
+function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
+    return toast('This episode is not available to play.')
+  }
   const startSeason = startItem && startItem.season != null
     ? Number(startItem.season)
     : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
@@ -9997,23 +11200,19 @@ function startShowQueue (t, startItem, doShuffle, startAt) {
     seenEp.add(epKey)
     deduped.push(i)
   }
-  const ordered = deduped.map(i => ({
-    kind: 'entry',
-    entry: i.e,
-    title: t.title + ' · ' + epCode(i),
-    sub: epWords(i),
-    id: i.e.id
-  }))
+  const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
   if (doShuffle) {
     startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
     return
   }
-  const idx = startItem ? Math.max(0, ordered.findIndex(x => x.entry.key === startItem.e.key || (startItem.e.id && x.id === startItem.e.id))) : 0
-  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt })
+  const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
+  if (idx < 0) return toast('This episode is not available to play.')
+  startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
 }
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
+  primeAudioGesture()
   const run = async () => {
     const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
     const rawEps = (det && det.episodes) || []
@@ -10059,7 +11258,7 @@ function enqueueVideo (item, playNext = false) {
   if (!item) return
   if (!player || videoQueueIdx < 0 || !videoQueue.length) {
     if (player && playerEntry) {
-      videoQueue = [{ kind: 'entry', entry: playerEntry, title: playerEntry.title || playerEntry.id, sub: 'Now playing', id: playerEntry.id }, item]
+      videoQueue = [videoEntry(playerEntry, playerEntry.title, 'Now playing', player.savedOnly), item]
       videoQueueIdx = 0
       updateVideoQueueControls()
       prewarmNextVideo()
@@ -10076,10 +11275,9 @@ function enqueueVideo (item, playNext = false) {
   toast((playNext ? 'Playing next: ' : 'Queued: ') + (item.title || item.id))
 }
 
-function playNextQueuedVideo () {
-  if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-    playVideoQueueAt(videoQueueIdx + 1, 0)
-  }
+function playNextQueuedVideo (step = 1) {
+  if (videoQueueIdx < 0 || (step !== 1 && step !== -1)) return
+  return playVideoQueueAt(videoQueueIdx + step, 0, step)
 }
 
 function shuffleUpcomingVideos () {
@@ -10106,7 +11304,11 @@ function renderVideoQueueDialog () {
         h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
         h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
       h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); playVideoQueueAt(i, 0) } }, 'Play') : null,
+        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
+          // Finish popping the dialog before replacing the player's history entry.
+          await closeOverlay('ui')
+          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
+        } }, 'Play') : null,
         !isNow ? h('button', { class: 'btn quiet', onclick: () => {
           videoQueue.splice(i, 1)
           if (i < videoQueueIdx) videoQueueIdx -= 1
@@ -10118,6 +11320,15 @@ function renderVideoQueueDialog () {
 
 if ($('pNextBtn')) $('pNextBtn').onclick = () => playNextQueuedVideo()
 if ($('pQueueBtn')) $('pQueueBtn').onclick = ev => { renderVideoQueueDialog(); openOverlay($('videoQueueDlg'), ev.currentTarget) }
+$('pChaptersBtn').onclick = () => {
+  if (!player) return
+  const open = $('pChapters').hidden
+  $('pChapters').hidden = !open
+  $('pChaptersBtn').setAttribute('aria-expanded', String(open))
+  if (!open) $('pChapterSheet').hidden = true
+  player.chapterUiKey = ''
+  updateChapterUi(player, player.currentMediaTime())
+}
 if ($('vqShuffleBtn')) $('vqShuffleBtn').onclick = () => shuffleUpcomingVideos()
 if ($('vqClearBtn')) $('vqClearBtn').onclick = () => {
   if (videoQueueIdx >= 0 && videoQueue[videoQueueIdx]) {
@@ -10137,7 +11348,7 @@ async function loadExtBrowse (type, btn) {
   $('extBrowseList').replaceChildren()
   try {
     const r = await api('/v1/catalog/browse?type=' + encodeURIComponent(type) + '&list=top')
-    const items = (r && r.items) || []
+    const items = shuffleForSession((r && r.items) || [], 'ext_browse:' + type)
     if (!items.length) { say('extBrowseMsg', r && r.note ? r.note : 'No catalog titles returned.'); return }
     say('extBrowseMsg', '')
     $('extBrowseList').replaceChildren(...items.slice(0, 24).map(renderCatalogItemRow))
@@ -10191,22 +11402,24 @@ async function searchUnifiedStreams (words) {
   say('extUnifiedMsg', 'Searching streams and magnets…')
   list.replaceChildren()
   try {
-    const r = await api('/v1/external/search', { body: parsed })
-    if (seq !== unifiedSearchSeq) return
-    const rows = []
-    for (const hit of collectPearTubeSourceRows(r)) {
-      rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-    }
-    for (const c of r.candidates || []) {
-      rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-    }
-    if (!rows.length) {
-      wrap.hidden = true
-      list.replaceChildren()
-      return
-    }
-    say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.')
-    list.replaceChildren(...rows.slice(0, 24))
+    await streamExternalSearch(parsed, r => {
+      const rows = []
+      for (const hit of collectPearTubeSourceRows(r)) {
+        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
+      }
+      for (const c of r.candidates || []) {
+        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
+      }
+      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
+      if (!rows.length) {
+        if (more) return say('extUnifiedMsg', 'Searching…' + more)
+        wrap.hidden = true
+        list.replaceChildren()
+        return
+      }
+      say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
+      list.replaceChildren(...rows.slice(0, 24))
+    }, () => seq === unifiedSearchSeq)
   } catch (err) {
     if (seq !== unifiedSearchSeq) return
     say('extUnifiedMsg', err.message, true)
@@ -10234,9 +11447,9 @@ async function searchExternalCatalog (words) {
     const [m, s, detail] = await Promise.all([
       api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
       api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId)).catch(() => null) : Promise.resolve(null)
+      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
     ])
-    const items = [...(m.items || []).slice(0, 6), ...(s.items || []).slice(0, 6)]
+    const items = catalogRanked(m.items || [], s.items || [], words, 12)
     if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
       items.unshift(detail)
     }
@@ -10276,19 +11489,19 @@ function paintExternalSettings () {
 
   parts.push(h('div', { class: 'panel', style: 'margin-bottom:8px' },
     h('div', { class: 'row', style: 'align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
-      h('div', { class: 'info' },
+      h('div', { class: 'info', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'name' }, 'BitTorrent & P2P Magnet Index'),
-        h('div', { class: 'meta' }, btStats)),
+        h('div', { class: 'meta wrap' }, btStats)),
       h('button', { class: 'btn', type: 'button', onclick: ev => act(ev.currentTarget, async () => {
         const res = await api('/v1/external/test', { body: { kind: 'torrent' } })
         toast(res.detail || 'Embedded BitTorrent ready')
       }, 'extCfgMsg') }, 'Test BitTorrent'))))
 
   const btEnabled = h('input', { id: 'extTorrentEnabled', type: 'checkbox', role: 'switch', name: 'torrentEnabled', checked: tCfg.enabled !== false })
-  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', value: String(tCfg.cacheMaxMb || 2048) })
+  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', placeholder: '2048', value: String(tCfg.cacheMaxMb || 2048) })
   const btSeeding = h('input', { id: 'extTorrentSeeding', type: 'checkbox', role: 'switch', name: 'seedingEnabled', checked: Boolean(tCfg.seedingEnabled) })
-  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', value: String(tCfg.maxUploadKbps || 0) })
-  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', value: String(tCfg.seedRatioLimit ?? 1.0) })
+  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', placeholder: '0', value: String(tCfg.maxUploadKbps || 0) })
+  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', placeholder: '1.0', value: String(tCfg.seedRatioLimit ?? 1.0) })
   const btDht = h('input', { id: 'extTorrentDht', type: 'checkbox', role: 'switch', name: 'dhtEnabled', checked: !priv && tCfg.dhtEnabled !== false, disabled: priv })
   const shareMagnet = h('input', { id: 'extShareMagnetIndex', type: 'checkbox', role: 'switch', name: 'shareMagnetIndex', checked: !priv && extCfg.shareMagnetIndex !== false, disabled: priv })
   const allowClearnet = priv ? h('input', { id: 'extAllowClearnet', type: 'checkbox', role: 'switch', name: 'allowExternalOverClearnet', checked: Boolean(extCfg.allowExternalOverClearnet) }) : null
@@ -10368,7 +11581,7 @@ function paintExternalSettings () {
     caps.usenetReady ? 'Usenet ready' : '',
     caps.homeRelayConfigured ? 'Home relay linked' : ''
   ].filter(Boolean).join(' · ')
-  parts.push(h('div', { class: 'meta', style: 'margin-bottom:8px' }, summary || 'Not configured'))
+  parts.push(h('div', { class: 'meta wrap', style: 'margin-bottom:8px' }, summary || 'Not configured'))
   host.replaceChildren(...parts)
 }
 
@@ -10422,14 +11635,18 @@ function externalSettingsCard () {
   const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
   const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
   const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl),
+    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl,
+      h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
     h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
       h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
   hrForm.onsubmit = ev => {
     ev.preventDefault()
     const url = hrUrl.value.trim()
     act(hrForm.querySelector('button[type=submit]'), async () => {
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled: Boolean(url), url, apiToken: hrTok.value.trim() } } })
+      // This page has no switch for where saves go: the same URL keeps what another page set.
+      const cur = (extCfg && extCfg.homeRelay) || {}
+      const enabled = url === cur.url ? Boolean(cur.enabled) : Boolean(url)
+      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled, url, apiToken: hrTok.value.trim() } } })
       hrTok.value = ''
       paintExternalSettings()
       say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
@@ -10450,7 +11667,30 @@ if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('mo
 if ($('extBrowseSeries')) $('extBrowseSeries').onclick = ev => loadExtBrowse('series', ev.currentTarget)
 if ($('pSavePtBtn')) {
   $('pSavePtBtn').onclick = ev => {
-    if (!playerEntry || !playerEntry.externalToken) return
+    if (!playerEntry) return
+    const dw = playerEntry._discoverWatch
+    if (dw) {
+      const btn = ev.currentTarget
+      const useAudio = dw.source === 'soundcloud'
+      const payload = {
+        id: dw.acquireId || dw.id,
+        title: dw.title || playerEntry.title || 'Video',
+        source: { url: dw.webpageUrl || playerEntry.id, page: true, audio: useAudio }
+      }
+      if (useAudio) payload.music = { title: payload.title, artist: dw.creator?.name || 'SoundCloud' }
+      act(btn, async () => {
+        const job = await api('/v1/acquire', { body: payload })
+        if (!useAudio && dw.source === 'youtube' && payload.id && dw.webpageUrl) rememberEntrySource(payload.id, dw.webpageUrl)
+        if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+        dw.inLibrary = true
+        btn.disabled = true
+        btn.textContent = 'Saving to PearTube…'
+        toast('Saving “' + payload.title + '” to PearTube')
+        refresh()
+      })
+      return
+    }
+    if (!playerEntry.externalToken) return
     saveExternalStream({
       token: playerEntry.externalToken,
       id: playerEntry.id,
@@ -10474,7 +11714,7 @@ function renderSettings (force) {
   dirtyCards.clear()
   settingsShown = JSON.stringify([S.settings, S.status.privateGuard ? S.status.privateGuard.port : 0])
   const blocks = []
-  const pending = S.settings.restartNeeded
+  const pending = (S.settings.restartNeeded || []).filter(k => k !== 'channel')
   if (pending.length) {
     const names = pending.map(k => (GROUPS.flatMap(g => g.items).find(i => i.key === k) || { label: k }).label)
     const again = h('button', { class: 'btn primary' }, 'Restart now')
@@ -10606,9 +11846,17 @@ let yuvGl = null
 function getYuvGl () {
   if (yuvGl !== null) return yuvGl
   const c = $('pGlCanvas')
+  if (!c.__ptCtxBound) {
+    c.__ptCtxBound = true
+    c.addEventListener('webglcontextlost', ev => { ev.preventDefault(); yuvGl = null })
+    c.addEventListener('webglcontextrestored', () => { yuvGl = null })
+  }
   const gl = c.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }) ||
     c.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
   if (!gl) { yuvGl = false; return false }
+  const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
+  const texInternalFmt = isGl2 ? gl.R8 : gl.LUMINANCE
+  const texFmt = isGl2 ? gl.RED : gl.LUMINANCE
   const vs = gl.createShader(gl.VERTEX_SHADER)
   gl.shaderSource(vs, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}')
   gl.compileShader(vs)
@@ -10647,8 +11895,549 @@ function getYuvGl () {
   gl.uniform1i(matrixLoc, 0)
   gl.uniform1i(fullLoc, 0)
   gl.uniform4f(cropLoc, 0, 0, 1, 1)
-  yuvGl = { gl, canvas: c, texY, texU, texV, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
+  yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt, texFmt, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
   return yuvGl
+}
+
+// Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
+// IPT-PQ-c2 codes. The worker hands the stream to MSE as plain HEVC tagged BT.601 full range and sends each frame's
+// RPU parameters (layout: web/src/dovi_p5.rs). This pass inverts the carrier matrix to recover the codes, then follows
+// libplacebo 7.360 (pl_shader_dovi_reshape, the DV decode in pl_shader_decode_color, and pl_shader_color_map_ex with
+// bt2390 tone mapping in IPT) to SDR BT.709 sRGB through WebGL2, or on an HDR screen through WebGPU to extended linear
+// BT.709 (1 = 203 nits, Chromium's SDR white for PQ video) with highlights mapped into DOVI_HDR_PEAK nits.
+// doviP5Shade is the same math in JS for tests.
+const DOVI_P5_HEADER = 28
+// HDR target peak: the common HDR10 mastering peak. Displays with less headroom clip above their own peak.
+const DOVI_HDR_PEAK = 1000
+const DOVI_P5_COMP = 234
+const DOVI_P5_LEN = DOVI_P5_HEADER + 3 * DOVI_P5_COMP
+const DOVI_PQ_M1 = 2610 / 16384
+const DOVI_PQ_M2 = 2523 / 4096 * 128
+const DOVI_PQ_C1 = 3424 / 4096
+const DOVI_PQ_C2 = 2413 / 4096 * 32
+const DOVI_PQ_C3 = 2392 / 4096 * 32
+// Row-major 3x3 matrices. DOVI_LMS2RGB is libplacebo's dovi_lms2rgb; the IPT matrices are pl_ipt_lms2ipt and
+// pl_ipt_ipt2lms; RGB2020_LMS is pl_ipt_rgb2lms(BT.2020) and LMS_RGB709 is pl_ipt_lms2rgb(BT.709).
+const DOVI_LMS2RGB = [3.06441879, -2.16597676, 0.10155818, -0.65612108, 1.78554118, -0.12943749, 0.01736321, -0.04725154, 1.03004253]
+const DOVI_RGB2020_LMS = [0.412036387, 0.523911912, 0.0640549816, 0.166660219, 0.720395213, 0.112946123, 0.0241123586, 0.0754749628, 0.900407937]
+const DOVI_LMS_RGB709 = [6.17353266, -5.32089882, 0.147354885, -1.32403191, 2.56026977, -0.236238618, -0.0115983879, -0.264921447, 1.27652634]
+const DOVI_LMS2IPT = [0.4, 0.4, 0.2, 4.455, -4.851, 0.396, 0.8056, 0.3572, -1.1628]
+const DOVI_IPT2LMS = [1, 0.0975689, 0.205226, 1, -0.113876, 0.133217, 1, 0.0326151, -0.676887]
+// Carrier tag: BT.601 full range. Chromium's decoded RGB has chroma centred at 128/255, not 512/1023 (measured in
+// Brave); inverting with 512/1023 shifts every pixel by about 1.5 10-bit chroma codes.
+const DOVI_CARRIER_KR = 0.299
+const DOVI_CARRIER_KB = 0.114
+const DOVI_CARRIER_MID = 128 / 255
+
+function doviPqEotf (x) {
+  const p = Math.pow(Math.max(x, 0), 1 / DOVI_PQ_M2)
+  return Math.pow(Math.max(p - DOVI_PQ_C1, 0) / (DOVI_PQ_C2 - DOVI_PQ_C3 * p), 1 / DOVI_PQ_M1)
+}
+function doviPqOetf (y) {
+  const p = Math.pow(Math.max(y, 0), DOVI_PQ_M1)
+  return Math.pow((DOVI_PQ_C1 + DOVI_PQ_C2 * p) / (1 + DOVI_PQ_C3 * p), DOVI_PQ_M2)
+}
+function doviMul (m, v) {
+  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+function doviMatMul (a, b) {
+  const o = new Array(9)
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+  return o
+}
+
+// Worker message layout (f64): [setCount, frameCount, setCount x DOVI_P5_LEN params, frameCount x (ptsSecs, setIndex)].
+function doviP5Parse (buf) {
+  if (!buf || buf.byteLength < 16 || buf.byteLength % 8) return null
+  const f = new Float64Array(buf)
+  const nSets = f[0]
+  const nFrames = f[1]
+  if (!(nSets > 0) || !(nFrames > 0) || f.length !== 2 + nSets * DOVI_P5_LEN + nFrames * 2) return null
+  const sets = []
+  for (let i = 0; i < nSets; i++) sets.push(Float32Array.from(f.subarray(2 + i * DOVI_P5_LEN, 2 + (i + 1) * DOVI_P5_LEN)))
+  const frames = []
+  const at = 2 + nSets * DOVI_P5_LEN
+  for (let j = 0; j < nFrames; j++) {
+    const set = sets[f[at + j * 2 + 1]]
+    if (set) frames.push({ pts: f[at + j * 2], set })
+  }
+  return frames
+}
+
+// Shader inputs for one parameter set: reshape tables, colour matrices, and bt2390 constants (pl_tone_map_params_infer).
+// hdr targets DOVI_HDR_PEAK nits with HDR black; otherwise SDR 203 nits at 1000:1 contrast.
+function doviP5Uniforms (params, hdr) {
+  const piv = new Float32Array(24).fill(1e9)
+  const rng = new Float32Array(6)
+  const coef = new Float32Array(96)
+  const mmr = new Float32Array(576)
+  for (let c = 0; c < 3; c++) {
+    const b = DOVI_P5_HEADER + c * DOVI_P5_COMP
+    const n = params[b]
+    if (n >= 2) {
+      for (let i = 1; i < n - 1; i++) piv[c * 8 + i - 1] = params[b + i + 1]
+      rng[c * 2] = params[b + 1]
+      rng[c * 2 + 1] = params[b + n]
+      coef.set(params.subarray(b + 10, b + 42), c * 32)
+      mmr.set(params.subarray(b + 42, b + 234), c * 192)
+    } else {
+      rng[c * 2 + 1] = 1
+      coef[c * 32 + 1] = 1
+    }
+  }
+  const pq = nits => doviPqOetf(nits / 10000)
+  const inMin = pq(1e-6)
+  let inMax = params[23] > 0 ? params[23] : params[22]
+  if (!(inMax > 0)) inMax = 1
+  let outMax = pq(hdr ? DOVI_HDR_PEAK : 203)
+  const outMin = hdr ? inMin : pq(0.203)
+  inMax = Math.max(inMax, Math.min(outMax, pq(100)))
+  outMax = Math.min(outMax, inMax)
+  const span = inMax - inMin
+  const minL = (outMin - inMin) / span
+  const maxL = (outMax - inMin) / span
+  const bp = minL > 0 ? Math.min(1 / minL, 4) : 4
+  const gain = maxL < 1 ? 1 / (1 + minL / maxL * Math.pow(1 - maxL, bp)) : 1
+  return {
+    piv,
+    rng,
+    coef,
+    mmr,
+    nl: Array.from(params.subarray(0, 9)),
+    off: Array.from(params.subarray(9, 12)),
+    lms2rgb: doviMatMul(DOVI_LMS2RGB, Array.from(params.subarray(12, 21))),
+    scale: params[25] || 1,
+    tone: [inMin, inMax, outMin, outMax],
+    knee: [minL, maxL, 2 * maxL - 1, bp],
+    gain,
+    hdr: Boolean(hdr)
+  }
+}
+
+function doviP5ToneMap (u, x) {
+  const [inMin, inMax, outMin, outMax] = u.tone
+  const [minL, maxL, ks, bp] = u.knee
+  x = (Math.min(Math.max(x, inMin), inMax) - inMin) / (inMax - inMin)
+  if (ks < 1 && x >= ks) {
+    const t = (x - ks) / (1 - ks)
+    const t2 = t * t
+    const t3 = t2 * t
+    x = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL
+  }
+  if (x < 1) {
+    x += minL * Math.pow(1 - x, bp)
+    x = u.gain * (x - minL) + minL
+  }
+  return Math.min(Math.max(x * (inMax - inMin) + inMin, outMin), outMax)
+}
+
+function doviP5Reshape (u, c, sig) {
+  const s = sig[c]
+  let i = 0
+  for (let k = 0; k < 8; k++) if (s >= u.piv[c * 8 + k]) i++
+  const k = c * 32 + i * 4
+  let v
+  if (u.coef[k + 3] === 0) {
+    v = (u.coef[k + 2] * s + u.coef[k + 1]) * s + u.coef[k]
+  } else {
+    const m = c * 192 + u.coef[k + 1] * 4
+    const x = [sig[0] * sig[1], sig[0] * sig[2], sig[1] * sig[2], sig[0] * sig[1] * sig[2]]
+    v = u.coef[k]
+    for (let o = 0; o < u.coef[k + 3]; o++) {
+      const at = m + o * 8
+      const p = o + 1
+      for (let j = 0; j < 3; j++) v += u.mmr[at + j] * Math.pow(sig[j], p)
+      for (let j = 0; j < 4; j++) v += u.mmr[at + 4 + j] * Math.pow(x[j], p)
+    }
+  }
+  return Math.min(Math.max(v, u.rng[c * 2]), u.rng[c * 2 + 1])
+}
+
+// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1), or with u.hdr to extended linear
+// BT.709. Mirrors DOVI_P5_FS and DOVI_P5_WGSL line by line.
+function doviP5Shade (u, rgb) {
+  const y = DOVI_CARRIER_KR * rgb[0] + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB) * rgb[1] + DOVI_CARRIER_KB * rgb[2]
+  const code = [y, (rgb[2] - y) / (2 - 2 * DOVI_CARRIER_KB) + DOVI_CARRIER_MID, (rgb[0] - y) / (2 - 2 * DOVI_CARRIER_KR) + DOVI_CARRIER_MID]
+  const sig = code.map(v => Math.min(Math.max(v * u.scale, 0), 1))
+  const shaped = [doviP5Reshape(u, 0, sig), doviP5Reshape(u, 1, sig), doviP5Reshape(u, 2, sig)]
+  const lms = doviMul(u.nl, shaped.map((v, i) => v - u.off[i])).map(doviPqEotf)
+  const lin = doviMul(u.lms2rgb, lms).map(v => Math.max(v, 0) * 10000 / 203)
+  const ipt = doviMul(DOVI_LMS2IPT, doviMul(DOVI_RGB2020_LMS, lin).map(v => doviPqOetf(v * 203 / 10000)))
+  const i0 = ipt[0]
+  const i1 = doviP5ToneMap(u, i0)
+  const h0 = ((i0 - 6) * i0 + 9) * i0
+  const h1 = ((i1 - 6) * i1 + 9) * i1
+  const k = Math.min(i0 / i1, h1 / h0)
+  const lms2 = doviMul(DOVI_IPT2LMS, [i1, ipt[1] * k, ipt[2] * k]).map(v => doviPqEotf(v) * 10000 / 203)
+  const out = doviMul(DOVI_LMS_RGB709, lms2)
+  if (u.hdr) return out
+  return out.map(v => {
+    v = Math.max((v - 0.001) / 0.999, 0)
+    return Math.min(v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055, 1)
+  })
+}
+
+const doviGlMat = m => 'mat3(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_FS = [
+  '#version 300 es',
+  'precision highp float;in vec2 v_uv;out vec4 o;uniform sampler2D u_tex;uniform float u_scale;',
+  'uniform vec4 u_piv[6];uniform vec2 u_rng[3];uniform vec4 u_coef[24];uniform vec4 u_mmr[144];',
+  'uniform mat3 u_nl;uniform vec3 u_off;uniform mat3 u_lms2rgb;uniform vec4 u_tone;uniform vec4 u_knee;uniform float u_gain;',
+  'const float M1=' + DOVI_PQ_M1.toFixed(10) + ',M2=' + DOVI_PQ_M2.toFixed(10) + ',C1=' + DOVI_PQ_C1.toFixed(10) + ',C2=' + DOVI_PQ_C2.toFixed(10) + ',C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'vec3 eotf(vec3 x){x=pow(max(x,0.0),vec3(1.0/M2));return pow(max(x-C1,0.0)/(C2-C3*x),vec3(1.0/M1));}',
+  'vec3 oetf(vec3 y){y=pow(max(y,0.0),vec3(M1));return pow((C1+C2*y)/(1.0+C3*y),vec3(M2));}',
+  'float reshape(int c,vec3 sig){float s=sig[c];',
+  'int i=int(dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c])),vec4(1.0))+dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c+1])),vec4(1.0)));',
+  'vec4 k=u_coef[c*8+i];float v;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{int m=c*48+int(k.y);vec4 x=vec4(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u_mmr[m].xyz,sig)+dot(u_mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u_mmr[m+2].xyz,sig*sig)+dot(u_mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u_mmr[m+4].xyz,sig*sig*sig)+dot(u_mmr[m+5],x*x*x);}}',
+  'return clamp(v,u_rng[c].x,u_rng[c].y);}',
+  'float tone(float x){x=(clamp(x,u_tone.x,u_tone.y)-u_tone.x)/(u_tone.y-u_tone.x);float ks=u_knee.z;',
+  'if(ks<1.0&&x>=ks){float t=(x-ks)/(1.0-ks);float t2=t*t;float t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u_knee.y;}',
+  'if(x<1.0){x+=u_knee.x*pow(1.0-x,u_knee.w);x=u_gain*(x-u_knee.x)+u_knee.x;}',
+  'return clamp(x*(u_tone.y-u_tone.x)+u_tone.x,u_tone.z,u_tone.w);}',
+  'void main(){vec3 c=texture(u_tex,v_uv).rgb;',
+  'float y=dot(c,vec3(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'vec3 sig=clamp(vec3(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u_scale,0.0,1.0);',
+  'vec3 lms=eotf(u_nl*(vec3(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u_off));',
+  'vec3 lin=max(u_lms2rgb*lms,0.0)*(10000.0/203.0);',
+  'vec3 ipt=' + doviGlMat(DOVI_LMS2IPT) + '*oetf(' + doviGlMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'float i0=ipt.x;float i1=tone(i0);vec2 h=vec2(i0,i1);h=((h-6.0)*h+9.0)*h;ipt.yz*=min(i0/i1,h.y/h.x);ipt.x=i1;',
+  'vec3 rgb=' + doviGlMat(DOVI_LMS_RGB709) + '*(eotf(' + doviGlMat(DOVI_IPT2LMS) + '*ipt)*(10000.0/203.0));',
+  'rgb=max((rgb-0.001)/0.999,0.0);',
+  'o=vec4(min(mix(12.92*rgb,1.055*pow(rgb,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),rgb)),1.0),1.0);}'
+].join(String.fromCharCode(10))
+
+// The HDR pass in WGSL: DOVI_P5_FS up to the tone map, then extended linear BT.709 out. Uniforms: doviP5Pack.
+const doviWgslMat = m => 'mat3x3f(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
+const DOVI_P5_WGSL = [
+  'struct P{piv:array<vec4f,6>,rng:array<vec4f,3>,coef:array<vec4f,24>,mmr:array<vec4f,144>,nl:mat3x3f,lms2rgb:mat3x3f,off:vec4f,tone:vec4f,knee:vec4f,misc:vec4f};',
+  '@group(0) @binding(0) var smp:sampler;@group(0) @binding(1) var tex:texture_external;@group(0) @binding(2) var<uniform> u:P;',
+  'struct V{@builtin(position) pos:vec4f,@location(0) uv:vec2f};',
+  '@vertex fn vs(@builtin(vertex_index) i:u32)->V{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));var o:V;o.pos=vec4f(p*2.0-1.0,0.0,1.0);o.uv=vec2f(p.x,1.0-p.y);return o;}',
+  'const M1=' + DOVI_PQ_M1.toFixed(10) + ';const M2=' + DOVI_PQ_M2.toFixed(10) + ';const C1=' + DOVI_PQ_C1.toFixed(10) + ';const C2=' + DOVI_PQ_C2.toFixed(10) + ';const C3=' + DOVI_PQ_C3.toFixed(10) + ';',
+  'fn eotf(x:vec3f)->vec3f{let p=pow(max(x,vec3f(0.0)),vec3f(1.0/M2));return pow(max(p-C1,vec3f(0.0))/(C2-C3*p),vec3f(1.0/M1));}',
+  'fn oetf(y:vec3f)->vec3f{let p=pow(max(y,vec3f(0.0)),vec3f(M1));return pow((C1+C2*p)/(1.0+C3*p),vec3f(M2));}',
+  'fn reshape(c:i32,sig:vec3f)->f32{let s=sig[c];let one=vec4f(1.0);let z=vec4f(0.0);',
+  'let i=i32(dot(select(z,one,vec4f(s)>=u.piv[2*c]),one)+dot(select(z,one,vec4f(s)>=u.piv[2*c+1]),one));',
+  'let k=u.coef[c*8+i];var v:f32;',
+  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{let m=c*48+i32(k.y);let x=vec4f(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
+  'v=k.x+dot(u.mmr[m].xyz,sig)+dot(u.mmr[m+1],x);',
+  'if(k.w>=2.0){v+=dot(u.mmr[m+2].xyz,sig*sig)+dot(u.mmr[m+3],x*x);}',
+  'if(k.w>=3.0){v+=dot(u.mmr[m+4].xyz,sig*sig*sig)+dot(u.mmr[m+5],x*x*x);}}',
+  'return clamp(v,u.rng[c].x,u.rng[c].y);}',
+  'fn tone(x0:f32)->f32{var x=(clamp(x0,u.tone.x,u.tone.y)-u.tone.x)/(u.tone.y-u.tone.x);let ks=u.knee.z;',
+  'if(ks<1.0&&x>=ks){let t=(x-ks)/(1.0-ks);let t2=t*t;let t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u.knee.y;}',
+  'if(x<1.0){x+=u.knee.x*pow(1.0-x,u.knee.w);x=u.misc.y*(x-u.knee.x)+u.knee.x;}',
+  'return clamp(x*(u.tone.y-u.tone.x)+u.tone.x,u.tone.z,u.tone.w);}',
+  '@fragment fn fs(f:V)->@location(0) vec4f{let c=textureSampleBaseClampToEdge(tex,smp,f.uv).rgb;',
+  'let y=dot(c,vec3f(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
+  'let sig=clamp(vec3f(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u.misc.x,vec3f(0.0),vec3f(1.0));',
+  'let lms=eotf(u.nl*(vec3f(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u.off.xyz));',
+  'let lin=max(u.lms2rgb*lms,vec3f(0.0))*(10000.0/203.0);',
+  'let ipt=' + doviWgslMat(DOVI_LMS2IPT) + '*oetf(' + doviWgslMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
+  'let i0=ipt.x;let i1=tone(i0);var h=vec2f(i0,i1);h=((h-6.0)*h+9.0)*h;',
+  'let rgb=' + doviWgslMat(DOVI_LMS_RGB709) + '*(eotf(' + doviWgslMat(DOVI_IPT2LMS) + '*vec3f(i1,ipt.yz*min(i0/i1,h.y/h.x)))*(10000.0/203.0));',
+  'return vec4f(rgb,1.0);}'
+].join(String.fromCharCode(10))
+const DOVI_P5_WGSL_FLOATS = 748
+// doviP5Uniforms in the DOVI_P5_WGSL struct layout: vec4 arrays, mat3x3f as three padded columns.
+function doviP5Pack (u) {
+  const f = new Float32Array(DOVI_P5_WGSL_FLOATS)
+  f.set(u.piv, 0)
+  for (let c = 0; c < 3; c++) f.set(u.rng.subarray(c * 2, c * 2 + 2), 24 + c * 4)
+  f.set(u.coef, 36)
+  f.set(u.mmr, 132)
+  for (let j = 0; j < 3; j++) {
+    for (let r = 0; r < 3; r++) {
+      f[708 + j * 4 + r] = u.nl[r * 3 + j]
+      f[720 + j * 4 + r] = u.lms2rgb[r * 3 + j]
+    }
+  }
+  f.set(u.off, 732)
+  f.set(u.tone, 736)
+  f.set(u.knee, 740)
+  f[744] = u.scale
+  f[745] = u.gain
+  return f
+}
+
+// Parameter sets by presentation time, from the worker's per-segment messages.
+function createDoviP5Frames (video) {
+  let frames = []
+  return {
+    ingest (buf) {
+      const add = doviP5Parse(buf)
+      if (!add || add.length === 0) return
+      add.sort((a, b) => a.pts - b.pts)
+      const lo = add[0].pts - 0.0005
+      const hi = add[add.length - 1].pts + 0.0005
+      const keepFrom = (video.currentTime || 0) - 30
+      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
+      frames.sort((a, b) => a.pts - b.pts)
+    },
+    // The set of the last frame at or before t (1 ms slack for rounding of the 90 kHz clock).
+    pick (t) {
+      let lo = 0
+      let hi = frames.length - 1
+      if (hi < 0 || t < frames[0].pts - 0.001) return null
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (frames[mid].pts <= t + 0.001) lo = mid
+        else hi = mid - 1
+      }
+      return frames[lo].set
+    }
+  }
+}
+
+// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU with extended range on an HDR
+// screen, WebGL2 SDR otherwise or when WebGPU fails. It switches when the window moves between SDR and HDR screens.
+// onFail(err) runs once if the pass cannot draw any more (no WebGL2, or its context is lost).
+function createDoviP5 (video, onFail) {
+  if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
+  const frames = createDoviP5Frames(video)
+  const hdrQuery = window.matchMedia('(dynamic-range: high)')
+  let out = null
+  let gen = 0
+  let cb = 0
+  let lastTime = -1
+  let stopped = false
+  const fail = err => { if (!stopped) onFail(err) }
+  const draw = t => {
+    const set = frames.pick(t)
+    if (!set || !out || !out.draw(set)) return false
+    lastTime = t
+    return true
+  }
+  const use = r => {
+    out?.stop()
+    out = r
+    if (lastTime >= 0) draw(lastTime)
+  }
+  const useGl = () => use(createDoviP5Gl(video, $('pDoviCanvas'), () => fail(new Error('WebGL context lost'))))
+  const choose = () => {
+    const g = ++gen
+    if (!hdrQuery.matches || !navigator.gpu) {
+      if (!out || out.hdr) useGl()
+      return
+    }
+    // WebGPU trouble (setup or a lost device) costs HDR only: the pass carries on in SDR.
+    const toSdr = err => {
+      if (stopped || g !== gen) return
+      gen++
+      console.warn('[peartube] dolby vision HDR pass, using SDR', err)
+      try { useGl() } catch (e) { fail(e) }
+    }
+    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => {
+      if (!r) return
+      if (stopped || g !== gen) r.stop()
+      else use(r)
+    }, toSdr)
+  }
+  const onFrame = (now, meta) => {
+    cb = video.requestVideoFrameCallback(onFrame)
+    draw(meta.mediaTime)
+  }
+  // On an SDR screen a missing WebGL2 throws here, so the caller hears about it at once.
+  choose()
+  const onRange = () => { try { choose() } catch (e) { fail(e) } }
+  hdrQuery.addEventListener('change', onRange)
+  cb = video.requestVideoFrameCallback(onFrame)
+  return {
+    ingest (buf) { frames.ingest(buf) },
+    stop () {
+      stopped = true
+      gen++
+      hdrQuery.removeEventListener('change', onRange)
+      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
+      out?.stop()
+      out = null
+    }
+  }
+}
+
+// HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
+// Every player shares the canvas, so the setup touches it only while current() says it still belongs to the pass
+// that asked; a setup that a stop or a newer setup replaced resolves to null and leaves the canvas alone.
+async function createDoviP5Gpu (video, canvas, onLost, current) {
+  const adapter = await navigator.gpu.requestAdapter()
+  if (!adapter) throw new Error('no WebGPU adapter')
+  const device = await adapter.requestDevice()
+  let stopped = false
+  let ctx = null
+  try {
+    const module = device.createShaderModule({ code: DOVI_P5_WGSL })
+    const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
+    if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
+    const pipeline = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' }
+    })
+    if (!current()) {
+      stopped = true
+      device.destroy()
+      return null
+    }
+    ctx = canvas.getContext('webgpu')
+    if (!ctx) throw new Error('no WebGPU canvas context')
+    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
+    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
+    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
+    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
+    const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
+    const packed = new WeakMap()
+    let bound = null
+    device.lost.then(info => { if (!stopped) onLost(new Error('WebGPU device lost: ' + info.message)) })
+    return {
+      hdr: true,
+      draw (set) {
+        const w = video.videoWidth
+        const h = video.videoHeight
+        if (!w || !h) return false
+        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+        let f = packed.get(set)
+        if (!f) { f = doviP5Pack(doviP5Uniforms(set, true)); packed.set(set, f) }
+        if (f !== bound) { device.queue.writeBuffer(ubuf, 0, f); bound = f }
+        const bindGroup = device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: sampler },
+            { binding: 1, resource: device.importExternalTexture({ source: video }) },
+            { binding: 2, resource: { buffer: ubuf } }
+          ]
+        })
+        const enc = device.createCommandEncoder()
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, bindGroup)
+        pass.draw(3)
+        pass.end()
+        device.queue.submit([enc.finish()])
+        canvas.style.display = 'block'
+        return true
+      },
+      stop () {
+        stopped = true
+        canvas.style.display = 'none'
+        ctx.unconfigure()
+        device.destroy()
+      }
+    }
+  } catch (err) {
+    stopped = true
+    ctx?.unconfigure()
+    device.destroy()
+    throw err
+  }
+}
+
+// SDR renderer: DOVI_P5_FS on a WebGL2 canvas, the frame uploaded as RGBA16F.
+function createDoviP5Gl (video, canvas, onLost) {
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
+  if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
+  const compile = (type, src) => {
+    const s = gl.createShader(type)
+    gl.shaderSource(s, src)
+    gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('dovi shader: ' + gl.getShaderInfoLog(s))
+    return s
+  }
+  const prog = gl.createProgram()
+  const shaders = [
+    compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'),
+    compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)
+  ]
+  for (const s of shaders) gl.attachShader(prog, s)
+  gl.linkProgram(prog)
+  // The linked program keeps the code; the shader objects are not needed after the link.
+  for (const s of shaders) { gl.detachShader(prog, s); gl.deleteShader(s) }
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
+  gl.useProgram(prog)
+  const quad = gl.createBuffer()
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
+  const aPos = gl.getAttribLocation(prog, 'a_pos')
+  gl.enableVertexAttribArray(aPos)
+  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+  const tex = gl.createTexture()
+  gl.activeTexture(gl.TEXTURE0)
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  const loc = {}
+  for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
+  gl.uniform1i(loc.u_tex, 0)
+  const uniformsOf = new WeakMap()
+  let bound = null
+  const bind = set => {
+    let u = uniformsOf.get(set)
+    if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
+    if (u === bound) return
+    bound = u
+    gl.uniform1f(loc.u_scale, u.scale)
+    gl.uniform4fv(loc.u_piv, u.piv)
+    gl.uniform2fv(loc.u_rng, u.rng)
+    gl.uniform4fv(loc.u_coef, u.coef)
+    gl.uniform4fv(loc.u_mmr, u.mmr)
+    gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
+    gl.uniform3fv(loc.u_off, u.off)
+    gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
+    gl.uniform4fv(loc.u_tone, u.tone)
+    gl.uniform4fv(loc.u_knee, u.knee)
+    gl.uniform1f(loc.u_gain, u.gain)
+  }
+  const lost = () => onLost()
+  canvas.addEventListener('webglcontextlost', lost, { once: true })
+  return {
+    draw (set) {
+      const w = video.videoWidth
+      const h = video.videoHeight
+      if (!w || !h) return false
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+      gl.viewport(0, 0, w, h)
+      bind(set)
+      // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      canvas.style.display = 'block'
+      return true
+    },
+    stop () {
+      canvas.removeEventListener('webglcontextlost', lost)
+      bound = null
+      canvas.style.display = 'none'
+      gl.deleteTexture(tex)
+      gl.deleteBuffer(quad)
+      gl.deleteProgram(prog)
+    }
+  }
+}
+function stopDoviP5 (p) {
+  if (!p?.doviP5) return
+  p.doviP5.stop()
+  p.doviP5 = null
+}
+// Without the pass the carrier plays with wrong colours: say so once instead of retrying every segment.
+function failDoviP5 (p, err) {
+  stopDoviP5(p)
+  if (p.doviP5Failed) return
+  p.doviP5Failed = true
+  console.warn('[peartube] dolby vision pass', err)
+  p.updateBadge?.()
+  tellDoviP5Failure(p)
+}
+// Start-up statuses replace the toast, so it waits until playback runs; the next parameters message retries.
+function tellDoviP5Failure (p) {
+  if (!p.doviP5Failed || p.doviP5Told || !p.primed) return
+  p.doviP5Told = true
+  showStatus('Dolby Vision colours are not available in this browser', true)
 }
 
 function audioOutTime (ctx) {
@@ -10660,6 +12449,10 @@ function audioOutTime (ctx) {
 const ASSET_VER = ${JSON.stringify(ASSET_VER)}
 let sharedWorker = null
 let workerWarm = false
+let workerIdleTimer = 0
+let lastWorkerWasmBytes = 0
+const WORKER_BLOAT_BYTES = 96 * 1024 * 1024
+let lastSeekPrewarmAt = 0
 let streamBlockBytes = 0
 let maxCacheBlocks = 48
 let pStatusTimer = 0
@@ -10683,6 +12476,10 @@ function showStatus (text, isErr = false, persistent = false) {
       }
     }, 4500)
   }
+}
+// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
+function isResumeClearedStatus (text) {
+  return text === 'Buffering…' || text === 'Loading full codec pack…'
 }
 function hideStatus () {
   clearTimeout(pStatusTimer)
@@ -10792,8 +12589,8 @@ function hideSkipPrompt () {
 }
 
 function updateSkipPrompt (p, now) {
-  const box = $('pSkipPrompt')
-  const btn = $('pSkipActBtn')
+  const box = p?.dom?.skipPrompt || $('pSkipPrompt')
+  const btn = p?.dom?.skipActBtn || $('pSkipActBtn')
   if (!box || !btn || !p) return
   if (!p.primed || p.ended || !(p.duration > 0)) {
     if (p.lastSkipKey || !box.hidden) hideSkipPrompt()
@@ -10801,10 +12598,15 @@ function updateSkipPrompt (p, now) {
   }
   const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
     (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
-  const hasNext = videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length
-  const nextTitle = hasNext ? (videoQueue[videoQueueIdx + 1].title || 'Next episode') : ''
   let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
-  if (!prompt) prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, hasNext, nextTitle)
+  if (!prompt && videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
+    prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, true, '')
+    if (prompt) {
+      const next = nextQueuedVideo()
+      if (next) prompt.nextTitle = next.title || 'Next episode'
+      else prompt = null
+    }
+  }
   if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
   p.activeSkipPrompt = prompt
   const nextKey = prompt ? prompt.key : ''
@@ -10823,8 +12625,339 @@ function updateSkipPrompt (p, now) {
     box.hidden = true
   }
 }
+// chapter-nav:begin
+// Chapter logic for the seek bar, Now card, filmstrip, and See all sheet. All times are seconds.
+// Chapter bounds, the same rule on every surface: drop bad and duplicate starts and starts at or past the end;
+// keep an explicit end clamped to the next start and the duration; else end at the next start, else the duration;
+// a last chapter with neither stays open (end Infinity) until the duration is known; zero-length spans go.
+function chapterList (chapters, durSec) {
+  const raw = []
+  for (const ch of Array.isArray(chapters) ? chapters : []) {
+    if (!ch || typeof ch !== 'object') continue
+    const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
+    if (!Number.isFinite(start) || start < 0 || (durSec > 0 && start >= durSec)) continue
+    raw.push({ title: String(ch.title || ch.name || '').trim(), start, end: Number(ch.end ?? ch.endSec ?? ch.end_sec) })
+  }
+  raw.sort((a, b) => a.start - b.start)
+  const kept = raw.filter((ch, i) => i === 0 || ch.start > raw[i - 1].start)
+  const out = []
+  for (let i = 0; i < kept.length; i++) {
+    const ch = kept[i]
+    const limit = Math.min(i + 1 < kept.length ? kept[i + 1].start : Infinity, durSec > 0 ? durSec : Infinity)
+    const end = Number.isFinite(ch.end) && ch.end > ch.start ? Math.min(ch.end, limit) : limit
+    if (!(end > ch.start)) continue
+    out.push({ index: out.length, title: ch.title || 'Chapter ' + (out.length + 1), start: ch.start, end })
+  }
+  return out
+}
+// Seek bar gaps as fractions of the whole: one at each chapter start above 0 (a late first start too), and one
+// at each end that leaves uncovered time before the next start. One chapter needs no gaps. Phone, TV, iOS and
+// desktop cut the bar at the same bounds.
+function chapterGaps (list, durSec) {
+  if (!(durSec > 0) || list.length < 2) return []
+  const at = []
+  list.forEach((ch, i) => {
+    if (ch.start > 0) at.push(ch.start / durSec)
+    const next = list[i + 1]
+    if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
+  })
+  return at
+}
+// The chapter that holds the position, or -1 before the first chapter, in uncovered time, and after the last.
+// The last chapter keeps its final instant, so a finished title still shows it.
+function currentChapterIndex (list, posSec) {
+  for (const ch of list) {
+    if (posSec >= ch.start && (posSec < ch.end || (ch.index === list.length - 1 && posSec === ch.end))) return ch.index
+  }
+  return -1
+}
+// The chapter the Now card names: the current one, else the next to start, else the last.
+function shownChapterIndex (list, posSec) {
+  const idx = currentChapterIndex(list, posSec)
+  if (idx >= 0 || !list.length) return idx
+  const next = list.find(ch => ch.start > posSec)
+  return next ? next.index : list.length - 1
+}
+// Watched means the furthest position ever reached (not the resume point) is at or past the chapter end.
+// The end is always after the start, so a chapter never entered is never watched.
+function chapterWatched (ch, furthestSec) {
+  return Number.isFinite(furthestSec) && furthestSec >= ch.end
+}
+// Old records have no far; their resume point is a known lower bound.
+function storedFurthest (w) {
+  return w ? Math.max(Number(w.far) || 0, Number(w.at) || 0) : 0
+}
+// The skip prompts' classifiers name the tag.
+function chapterTag (title) {
+  const t = String(title || '')
+  if (SKIP_INTRO_RE.test(t)) return 'Intro'
+  if (SKIP_RECAP_RE.test(t)) return 'Recap'
+  if (SKIP_CREDITS_RE.test(t)) return 'Credits'
+  return ''
+}
+// chapter-nav:end
+
+// chapter-frames:begin
+// Where a library entry came from: the Discover YouTube page it was added from, kept in this browser only. Only a
+// Discover clip id counts: the relay makes it from the page URL (clip:<16 hex>), so it names that source alone. A
+// shared catalog id (imdb:, a show) can hold files from other sources, so those entries keep the fallback tiles.
+const ENTRY_SOURCE_KEY = 'peartube-entry-source'
+const ENTRY_SOURCE_MAX = 500
+function entrySources () {
+  try {
+    const v = JSON.parse(localStorage.getItem(ENTRY_SOURCE_KEY) || '{}')
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  } catch { return {} }
+}
+function isYoutubePageUrl (url) {
+  try {
+    const u = new URL(url)
+    return u.protocol === 'https:' && ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be'].includes(u.hostname)
+  } catch { return false }
+}
+const SOURCE_ID_RE = /^clip:[0-9a-f]{16}$/
+function rememberEntrySource (acquireId, url) {
+  if (typeof acquireId !== 'string' || !SOURCE_ID_RE.test(acquireId.toLowerCase()) || !isYoutubePageUrl(url)) return
+  const all = entrySources()
+  const id = acquireId.toLowerCase()
+  delete all[id]
+  all[id] = url
+  const keys = Object.keys(all)
+  for (let i = 0; i < keys.length - ENTRY_SOURCE_MAX; i++) delete all[keys[i]]
+  try { localStorage.setItem(ENTRY_SOURCE_KEY, JSON.stringify(all)) } catch {}
+}
+function entrySourceUrl (entry) {
+  const id = entry && typeof entry.id === 'string' && SOURCE_ID_RE.test(entry.id.toLowerCase()) ? entry.id.toLowerCase() : ''
+  const url = id ? entrySources()[id] : ''
+  return isYoutubePageUrl(url) ? url : ''
+}
+// A frame a little into the chapter skips the fade at its first second.
+function chapterFrameTime (ch) { return ch.start + Math.min(5, (ch.end - ch.start) / 4) }
+// One cell of a storyboard sprite sheet: sheet path, grid cell, and the pixel crop inside the sheet.
+function storyboardFrame (sb, tSec) {
+  if (!sb || !(sb.intervalMs > 0) || !(sb.count > 0) || !(sb.cols > 0) || !(sb.rows > 0) || !Array.isArray(sb.sheets)) return null
+  const per = sb.cols * sb.rows
+  const idx = Math.min(sb.count - 1, Math.max(0, Math.floor((tSec * 1000) / sb.intervalMs)))
+  const sheet = Math.floor(idx / per)
+  if (!sb.sheets[sheet]) return null
+  const cell = idx % per
+  const col = cell % sb.cols
+  const row = Math.floor(cell / sb.cols)
+  return { url: sb.sheets[sheet], col, row, cols: sb.cols, x: col * sb.width, y: row * sb.height, w: sb.width, h: sb.height }
+}
+// After playback starts: one storyboardOnly watch call for an entry with a known source. The relay answers null
+// while a privacy mode blocks clearnet metadata; every sheet must be a relay path.
+async function loadEntryStoryboard (p, onReady) {
+  const url = entrySourceUrl(p.entry)
+  if (!url || p.storyboardAsked) return
+  p.storyboardAsked = true
+  let res = null
+  try { res = await api('/v1/discover/watch', { body: { url, storyboardOnly: true } }) } catch { return }
+  const sb = res && res.storyboard
+  if (!sb || !Array.isArray(sb.sheets) || sb.sheets.length === 0 || !sb.sheets.every(isRelayThumbPath)) return
+  p.storyboard = sb
+  onReady()
+}
+// Sheets are owner-only on the relay, so a plain img src fails behind a token: each sheet is fetched once with the
+// token and shown from a blob URL. Null until it loads (or when it fails); onReady runs once it is there.
+function chapterSheetUrl (p, path, onReady) {
+  if (!p.sheetUrls) p.sheetUrls = new Map()
+  if (p.sheetUrls.has(path)) return p.sheetUrls.get(path)
+  p.sheetUrls.set(path, null)
+  fetch(path, { headers: authHeaders() })
+    .then(res => res.status === 200 ? res.blob() : null)
+    .then(blob => {
+      if (!blob) return
+      const u = URL.createObjectURL(blob)
+      if (p.sheetsClosed) { URL.revokeObjectURL(u); return }
+      p.sheetUrls.set(path, u)
+      onReady()
+    })
+    .catch(() => {})
+  return null
+}
+function releaseChapterSheets (p) {
+  p.sheetsClosed = true
+  for (const u of p.sheetUrls ? p.sheetUrls.values() : []) if (u) URL.revokeObjectURL(u)
+}
+// The frame source for a chapter tile: storyboard sprites (Discover YouTube). A relay chapter sheet or a one-frame
+// decode answers here later. Null means the tile keeps its fallback (the chapter number on a tint).
+const chapterFrameSource = {
+  frameFor (p, ch) { return storyboardFrame(p && p.storyboard, chapterFrameTime(ch)) }
+}
+// Puts the frame into one tile once its sheet is there. The sheet is scaled so one cell fills the tile.
+function fillChapterFrame (p, el, ch, onReady) {
+  if (el.querySelector('img')) return
+  const f = chapterFrameSource.frameFor(p, ch)
+  if (!f) return
+  el.style.aspectRatio = f.w + ' / ' + f.h
+  const src = chapterSheetUrl(p, f.url, onReady)
+  if (!src) return
+  const img = document.createElement('img')
+  img.alt = ''
+  img.decoding = 'async'
+  img.src = src
+  img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
+  img.onerror = () => img.remove()
+  el.insertBefore(img, el.querySelector('.p-ch-at'))
+}
+// When the storyboard or a sheet arrives: only the images of the tiles on screen change, so the focused chapter
+// button and the scroll of the strip stay where the user left them.
+function paintChapterFrames (p, root, list) {
+  for (const el of root.querySelectorAll('.p-ch-frame[data-ch]')) {
+    const ch = list[Number(el.dataset.ch)]
+    if (ch) fillChapterFrame(p, el, ch, () => paintChapterFrames(p, root, list))
+  }
+}
+// chapter-frames:end
+function refreshChapterFrames (p) {
+  if (player === p) paintChapterFrames(p, $('playerModal'), playerChapters(p))
+}
+function chapterFrameEl (p, ch, done) {
+  const el = h('div', { class: 'p-ch-frame', 'data-ch': String(ch.index) }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
+  el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
+  if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
+  fillChapterFrame(p, el, ch, () => refreshChapterFrames(p))
+  return el
+}
+function playerChapters (p) {
+  const src = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters.length && p.manifest.chapters) ||
+    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters.length && p.entry.chapters) ||
+    (p.entry && p.entry._discoverWatch && Array.isArray(p.entry._discoverWatch.chapters) && p.entry._discoverWatch.chapters) || []
+  if (p.chapterSrc !== src || p.chapterDur !== p.duration) {
+    p.chapterSrc = src
+    p.chapterDur = p.duration
+    p.chapterList = chapterList(src, p.duration)
+    p.chapterUiKey = ''
+    const gaps = chapterGaps(p.chapterList, p.duration)
+    const marks = () => gaps.map(at => {
+      const gap = h('span')
+      gap.style.left = (at * 100) + '%'
+      return gap
+    })
+    $('pSeekSegs').replaceChildren(...marks())
+    $('pMiniSeekSegs').replaceChildren(...marks())
+    $('pChaptersBtn').hidden = gaps.length === 0
+    if (!gaps.length) closeChapterViews()
+  }
+  return p.chapterList
+}
+function chapterFurthest (p, now) {
+  p.furthest = Math.max(p.furthest || 0, storedFurthest(p.entry ? watchStore[watchId(p.entry)] : null), now || 0)
+  return p.furthest
+}
+const chapterEndsAt = secs => new Date(Date.now() + Math.max(0, secs) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+function chapterTitleLine (ch) {
+  const tag = chapterTag(ch.title)
+  return h('div', { class: 'p-ch-title', title: ch.title }, (ch.index + 1) + ' ' + ch.title, tag ? h('span', { class: 'p-ch-tag' }, tag) : null)
+}
+// mode is NOW inside a chapter; in uncovered time the card names the next chapter (UP NEXT) or the last (ENDED).
+function renderChapterPanel (p, list, idx, far, mode) {
+  const cur = list[idx]
+  const next = list[cur.index + 1]
+  const pill = mode + ' · '
+  const now = h('div', { class: 'p-ch-now' },
+    chapterFrameEl(p, cur, false),
+    h('div', { style: 'display:grid;gap:4px;min-width:0' },
+      h('div', null, h('span', { class: 'p-ch-pill' }, pill + (cur.index + 1) + ' of ' + list.length)),
+      chapterTitleLine(cur),
+      h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': cur.index })),
+      h('div', { class: 'p-ch-sub', 'data-ch-left': cur.index, 'data-ch-ends': '1' })),
+    next ? h('button', { class: 'p-ch-next', 'aria-label': 'Next chapter: ' + next.title, onpointerenter: () => prewarmSeek(next.start, false), onpointerdown: () => prewarmSeek(next.start, true), onclick: () => seekTo(next.start) }, 'Next ⏭', h('b', null, fmtClock(next.start))) : h('span'))
+  const strip = h('div', { class: 'p-ch-strip', role: 'list', 'aria-label': 'Chapters' },
+    list.map(ch => {
+      const done = ch.index !== cur.index && chapterWatched(ch, far)
+      return h('button', { class: 'p-ch-card' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), role: 'listitem', 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
+        chapterFrameEl(p, ch, done),
+        chapterTitleLine(ch),
+        ch.index === cur.index
+          ? [h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index }), h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': ch.index }))]
+          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.end - ch.start)))
+    }),
+    h('button', { class: 'btn quiet p-ch-all', onclick: () => openChapterSheet() }, 'See all'))
+  $('pChapters').replaceChildren(now, strip)
+  const card = strip.querySelector('.p-ch-card.cur')
+  if (card) strip.scrollLeft = Math.max(0, card.offsetLeft - (strip.clientWidth - card.clientWidth) / 2)
+}
+function renderChapterSheet (p, list, idx, far, now) {
+  const cur = list[idx]
+  let watchedLead = 0
+  while (watchedLead < cur.index && chapterWatched(list[watchedLead], far)) watchedLead++
+  const fold = watchedLead >= 2 && !p.chapterSheetUnfold
+  const longest = Math.max(...list.map(ch => ch.end - ch.start))
+  const rows = list.filter(ch => !fold || ch.index >= watchedLead).map(ch => {
+    const done = ch.index !== cur.index && chapterWatched(ch, far)
+    const len = ch.end - ch.start
+    const lenBar = h('i')
+    lenBar.style.width = Math.max(4, (len / longest) * 100) + '%'
+    return h('button', { class: 'p-cs-row' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
+      chapterFrameEl(p, ch, done),
+      h('div', { style: 'min-width:0' },
+        chapterTitleLine(ch),
+        ch.index === cur.index
+          ? h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index, 'data-ch-playing': '1' })
+          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.start) + ' · ' + fmtClock(len)),
+        h('div', { class: 'p-cs-len' }, lenBar)))
+  })
+  $('pChapterSheet').replaceChildren(
+    h('header', null,
+      h('div', null, h('h3', null, 'Chapters'),
+        h('div', { class: 'p-ch-sub' }, plural(list.length, 'chapter', 'chapters') + ' · ' + timeLeft(p.duration).replace(/ left$/, '') + ' · ' + fmtClock(Math.max(0, p.duration - now)) + ' left')),
+      h('button', { class: 'btn quiet', 'aria-label': 'Close chapters', onclick: () => closeChapterSheet() }, '×')),
+    fold
+      ? h('div', { class: 'p-cs-fold' }, 'Chapters 1–' + watchedLead + ' watched',
+        h('button', { class: 'btn quiet', onclick: () => { p.chapterSheetUnfold = true; p.chapterUiKey = ''; updateChapterUi(p, p.currentMediaTime()) } }, 'Show'))
+      : null,
+    rows)
+}
+// Runs once a second from the player tick: a full redraw only when the chapter or the watched set changes.
+function updateChapterUi (p, now) {
+  const list = playerChapters(p)
+  const panelOpen = !$('pChapters').hidden
+  const sheetOpen = !$('pChapterSheet').hidden
+  if (list.length < 2 || (!panelOpen && !sheetOpen)) return
+  const far = chapterFurthest(p, now)
+  const idx = shownChapterIndex(list, now)
+  const ch = list[idx]
+  const live = currentChapterIndex(list, now) === idx
+  const ahead = !live && ch.start > now
+  const mode = live ? 'NOW' : ahead ? 'UP NEXT' : 'ENDED'
+  const watched = list.reduce((n, c) => n + (chapterWatched(c, far) ? 1 : 0), 0)
+  const key = idx + ':' + mode + ':' + watched + ':' + panelOpen + ':' + sheetOpen + ':' + Boolean(p.chapterSheetUnfold)
+  if (key !== p.chapterUiKey) {
+    p.chapterUiKey = key
+    if (panelOpen) renderChapterPanel(p, list, idx, far, mode)
+    if (sheetOpen) renderChapterSheet(p, list, idx, far, now)
+  }
+  const left = Math.max(0, ch.end - now)
+  const frac = live ? Math.min(1, Math.max(0, (now - ch.start) / (ch.end - ch.start))) : ahead ? 0 : 1
+  for (const el of $('playerModal').querySelectorAll('[data-ch-prog]')) el.style.width = (frac * 100) + '%'
+  for (const el of $('playerModal').querySelectorAll('[data-ch-left]')) {
+    el.textContent = ahead
+      ? 'Starts in ' + fmtClock(ch.start - now)
+      : live ? (el.dataset.chPlaying ? 'Playing · ' : '') + fmtClock(left) + ' left' + (el.dataset.chEnds ? ' · ends ' + chapterEndsAt(left) : '') : 'Ended'
+  }
+}
+function openChapterSheet () {
+  if (!player) return
+  $('pChapterSheet').hidden = false
+  player.chapterUiKey = ''
+  updateChapterUi(player, player.currentMediaTime())
+  $('pChapterSheet').querySelector('.p-cs-row.cur')?.scrollIntoView({ block: 'center' })
+}
+function closeChapterSheet () {
+  $('pChapterSheet').hidden = true
+  if (!$('pChapters').hidden) $('pChapters').querySelector('.p-ch-all')?.focus({ preventScroll: true })
+}
+function closeChapterViews () {
+  $('pChapters').hidden = true
+  $('pChapterSheet').hidden = true
+  $('pChaptersBtn').setAttribute('aria-expanded', 'false')
+}
 function nowWallMs () { return (performance.timeOrigin || 0) + performance.now() }
 function getWorker () {
+  clearTimeout(workerIdleTimer)
+  workerIdleTimer = 0
   if (!sharedWorker) {
     sharedWorker = new Worker('/web/player-worker.js' + ASSET_VER)
     sharedWorker.onmessage = ev => {
@@ -10838,22 +12971,92 @@ function getWorker () {
   }
   return sharedWorker
 }
-// Warm the WASM engine as soon as a title tile or Play button is approached so it's compiled before Play is clicked.
+// Warm the WASM engine immediately on boot so worker + WASM grab the first HTTP/1.1 sockets
+// before library posters load, and compile before Play is clicked.
+if (typeof Worker === 'function') {
+  try { getWorker() } catch {}
+}
 for (const evName of ['pointerover', 'focusin', 'touchstart', 'click']) {
   addEventListener(evName, ev => {
     if (!sharedWorker && ev.target.closest && ev.target.closest('[data-play], [data-tile]')) { try { getWorker() } catch {} }
   }, { passive: true })
 }
 
+// Unload background library posters/backdrops and collapse compositor layers behind the
+// fullscreen player modal so Blink frees decoded image/GPU surfaces while watching video.
+let playerSavedScrollY = 0
+function setPlayerFsActive (active) {
+  const body = document.body
+  if (!body) return
+  const wasActive = body.classList.contains('player-fs-active')
+  if (active) {
+    if (!wasActive) {
+      playerSavedScrollY = window.scrollY || document.documentElement?.scrollTop || 0
+      body.classList.add('player-fs-active')
+    }
+  } else if (wasActive) {
+    body.classList.remove('player-fs-active')
+    if (playerSavedScrollY > 0 && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, playerSavedScrollY)
+    }
+    playerSavedScrollY = 0
+  }
+}
+function deferLibraryImagesForPlayer () {
+  const modal = $('playerModal')
+  if (modal && modal.classList.contains('mini')) return
+  for (const img of document.querySelectorAll('img')) {
+    if (img.closest('#playerModal')) continue
+    const src = img.getAttribute('src')
+    const srcset = img.getAttribute('srcset')
+    if (src) {
+      img.dataset.deferSrc = src
+      img.src = ''
+      img.removeAttribute('src')
+    }
+    if (srcset) {
+      img.dataset.deferSrcset = srcset
+      img.removeAttribute('srcset')
+    }
+  }
+}
+function restoreDeferredLibraryImages () {
+  for (const img of document.querySelectorAll('img[data-defer-src], img[data-defer-srcset]')) {
+    const src = img.dataset.deferSrc
+    const srcset = img.dataset.deferSrcset
+    delete img.dataset.deferSrc
+    delete img.dataset.deferSrcset
+    if (srcset) img.setAttribute('srcset', srcset)
+    if (src) img.setAttribute('src', src)
+  }
+}
+
 let openCounter = 0
 let chromeTimer = 0
+function syncPlayerBarHeight () {
+  const modal = $('playerModal')
+  if (!modal || !modal.classList.contains('open') || modal.classList.contains('mini') || typeof modal.querySelector !== 'function') return
+  const bar = modal.querySelector('.p-bar')
+  if (!bar) return
+  const h = Math.ceil(bar.getBoundingClientRect().height)
+  if (h > 0) modal.style.setProperty('--p-bar-h', h + 'px')
+}
+if (typeof ResizeObserver === 'function') {
+  const modalEl = $('playerModal')
+  const pBarEl = modalEl && typeof modalEl.querySelector === 'function' && modalEl.querySelector('.p-bar')
+  if (pBarEl) new ResizeObserver(syncPlayerBarHeight).observe(pBarEl)
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('resize', syncPlayerBarHeight)
+}
 function showPlayerChrome () {
   const modal = $('playerModal')
   modal.classList.remove('chrome-hidden')
+  if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
   clearTimeout(chromeTimer)
   if (player && !player.paused && !modal.classList.contains('mini')) {
     chromeTimer = setTimeout(() => {
-      if (player && !player.paused && !modal.classList.contains('mini') && !modal.matches(':focus-within')) {
+      if (player && !player.paused && !modal.classList.contains('mini') && !modal.matches(':focus-within') && $('pChapters').hidden && $('pChapterSheet').hidden) {
         modal.classList.add('chrome-hidden')
       }
     }, 3000)
@@ -10867,20 +13070,617 @@ function setMiniPlayer (mini) {
   modal.setAttribute('aria-modal', String(!mini))
   modal.classList.remove('chrome-hidden')
   if (mini) {
+    if (typeof setPlayerFsActive === 'function') setPlayerFsActive(false)
+    if (typeof restoreDeferredLibraryImages === 'function') restoreDeferredLibraryImages()
     if (refreshQueued && !pressing) { refreshQueued = false; setTimeout(refresh, 0) }
   } else {
+    if (typeof deferLibraryImagesForPlayer === 'function') deferLibraryImagesForPlayer()
+    if (typeof setPlayerFsActive === 'function') setPlayerFsActive(true)
     if (!(history.state && history.state.player === playerState)) {
       playerState = ++playerSeq
       history.pushState({ ...history.state, player: playerState }, '')
     }
     showPlayerChrome()
   }
+  if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
+}
+
+// Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
+function createAudioContext (AudioCtx, rate) {
+  if (!AudioCtx) return null
+  if (rate > 0) {
+    try { return new AudioCtx({ sampleRate: rate, latencyHint: 'playback' }) } catch {}
+  }
+  try { return new AudioCtx({ latencyHint: 'playback' }) } catch {}
+  try { return new AudioCtx() } catch { return null }
+}
+
+function trySwitchAudioContext (p, targetRate, makeCtx, hasUserActivation) {
+  if (!p?.audioCtx || p.audioStarted || p.audioRateChecked) return false
+  if (!(targetRate > 0) || targetRate === p.audioCtx.sampleRate) return false
+  p.audioRateChecked = true
+  const prev = p.audioCtx
+  const prevRunning = prev.state === 'running'
+  // Never replace a running AudioContext outside a live user activation: on low-MEI origins
+  // (such as a LAN IP), the replacement context starts suspended and silences playback.
+  if (prevRunning && !hasUserActivation) return false
+  const next = makeCtx(targetRate)
+  if (!next || !next.audioCtx) return false
+  if (prevRunning && next.audioCtx.state !== 'running') {
+    try { next.audioCtx.close() } catch {}
+    return false
+  }
+  try { prev.onstatechange = null } catch {}
+  try { p.gainNode?.disconnect?.() } catch {}
+  Object.assign(p, next)
+  try { prev.close() } catch {}
+  return true
+}
+
+function createAudioResampler () {
+  return { prevL: 0, prevR: 0, phase: 0, srcRate: 0, hasPrev: false }
+}
+
+function applyEdgeFade (L, R, rate, fadeIn) {
+  const len = Math.min(L.length, R.length)
+  if (len <= 0) return
+  const n = Math.min(len, Math.max(1, Math.round((rate || 48000) * 0.004)))
+  for (let i = 0; i < n; i++) {
+    const t = n > 1 ? i / (n - 1) : 1
+    const g = 0.5 * (1 - Math.cos(Math.PI * t))
+    const idx = fadeIn ? i : (len - 1 - i)
+    L[idx] *= g
+    R[idx] *= g
+  }
+}
+
+function resampleStereoContinuous (lSub, rSub, samples, srcRate, dstRate, state) {
+  if (!(samples > 0) || !(srcRate > 0) || !(dstRate > 0)) {
+    return { lOut: new Float32Array(0), rOut: new Float32Array(0), outSamples: 0 }
+  }
+  const st = state || createAudioResampler()
+  if (!st.hasPrev || st.srcRate !== srcRate) {
+    st.prevL = lSub[0]
+    st.prevR = rSub[0]
+    st.phase = 0
+    st.srcRate = srcRate
+    st.hasPrev = true
+  }
+  const step = srcRate / dstRate
+  const maxOut = Math.max(1, Math.ceil((samples + 2) / step) + 2)
+  const lOut = new Float32Array(maxOut)
+  const rOut = new Float32Array(maxOut)
+  let outIdx = 0
+  let phase = st.phase
+  const lastIdx = samples - 1
+  while (phase <= lastIdx) {
+    const i0 = Math.floor(phase)
+    const frac = phase - i0
+    const l0 = i0 < 0 ? st.prevL : lSub[i0]
+    const r0 = i0 < 0 ? st.prevR : rSub[i0]
+    const i1 = i0 + 1
+    const l1 = i1 <= lastIdx ? lSub[i1] : lSub[lastIdx]
+    const r1 = i1 <= lastIdx ? rSub[i1] : rSub[lastIdx]
+    lOut[outIdx] = l0 + (l1 - l0) * frac
+    rOut[outIdx] = r0 + (r1 - r0) * frac
+    outIdx++
+    phase += step
+  }
+  st.prevL = lSub[lastIdx]
+  st.prevR = rSub[lastIdx]
+  st.phase = phase - samples
+  return {
+    lOut: outIdx === maxOut ? lOut : lOut.subarray(0, outIdx),
+    rOut: outIdx === maxOut ? rOut : rOut.subarray(0, outIdx),
+    outSamples: outIdx
+  }
+}
+
+function createDecodedAudioBuffer (ctx, f32, samples, rate, resampler) {
+  if (!ctx || !(samples > 0)) return null
+  const lSub = f32.subarray(0, samples)
+  const rSub = f32.subarray(samples, samples * 2)
+  const copyStereo = (ab, left, right) => {
+    if (ab.copyToChannel) {
+      ab.copyToChannel(left, 0)
+      ab.copyToChannel(right, 1)
+    } else {
+      ab.getChannelData(0).set(left)
+      ab.getChannelData(1).set(right)
+    }
+    return ab
+  }
+  const dstRate = ctx.sampleRate || 48000
+  const srcRate = rate > 0 ? rate : dstRate
+  if (resampler) {
+    if (srcRate !== dstRate) {
+      const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler)
+      if (res.outSamples <= 0) return null
+      try {
+        return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
+      } catch {
+        return null
+      }
+    }
+    resampler.hasPrev = false
+    resampler.phase = 0
+    resampler.srcRate = srcRate
+  }
+  try {
+    return copyStereo(ctx.createBuffer(2, samples, srcRate), lSub, rSub)
+  } catch {
+    // Fallback for sample rates rejected by the browser's createBuffer range (e.g. >96 kHz on WebKit).
+    const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler || createAudioResampler())
+    if (res.outSamples <= 0) return null
+    try {
+      return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
+    } catch {
+      return null
+    }
+  }
+}
+
+function setGainSmooth (p, target) {
+  if (p?.useMseAudio) {
+    const v = $('pVideo')
+    if (v) {
+      v.muted = target <= 0
+      if (target > 0) v.volume = Math.max(0, Math.min(1, target))
+    }
+    return
+  }
+  const g = p?.gainNode?.gain
+  if (!g) return
+  const now = p.audioCtx?.currentTime || 0
+  if (typeof g.setTargetAtTime === 'function') {
+    try {
+      g.cancelScheduledValues?.(now)
+      g.setTargetAtTime(target, now, 0.008)
+      return
+    } catch {}
+  }
+  g.value = target
+}
+
+function ensureAudioGenGain (p) {
+  if (!p?.audioCtx || !p.gainNode) return null
+  if (p.audioGenGain) return p.audioGenGain
+  if (typeof p.audioCtx.createGain !== 'function') return p.gainNode
+  const gg = p.audioCtx.createGain()
+  gg.gain.value = 1
+  gg.connect(p.gainNode)
+  p.audioGenGain = gg
+  p.audioGuardStart = 0
+  p.audioGuardEnd = 0
+  p.audioRecoverEnd = 0
+  return gg
+}
+
+// Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
+// any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
+// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently
+// while preserving any in-progress recovery/fade-in ramp.
+function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
+  const gg = ensureAudioGenGain(p)
+  if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
+  const g = gg.gain
+  const guardDur = 0.01
+  const recoverAt = Math.max(nowCtx, (typeof startCtx === 'number' && Number.isFinite(startCtx)) ? startCtx : nowCtx)
+  const guardEnd = Math.max(recoverAt + 0.004, endCtx - 0.002)
+  const guardStart = Math.max(recoverAt + 0.002, guardEnd - guardDur)
+  try {
+    const prevStart = p.audioGuardStart || 0
+    const prevEnd = p.audioGuardEnd || (prevStart > 0 ? prevStart + guardDur : 0)
+    const finishedDuck = Boolean(prevStart > 0 && nowCtx >= prevEnd)
+    const midDuck = Boolean(!finishedDuck && prevStart > 0 && nowCtx >= prevStart - 0.01)
+    const activeRecover = Boolean(!finishedDuck && !midDuck && (p.audioRecoverEnd || 0) > nowCtx + 0.0005)
+    const hasHold = typeof g.cancelAndHoldAtTime === 'function'
+    let minGuardStart = nowCtx + 0.012
+    if (activeRecover) {
+      const cancelAt = p.audioRecoverEnd
+      if (hasHold) g.cancelAndHoldAtTime(cancelAt)
+      else g.cancelScheduledValues?.(cancelAt)
+      minGuardStart = Math.max(cancelAt + 0.002, nowCtx + 0.012)
+    } else if (hasHold && !finishedDuck && !midDuck && prevStart > nowCtx + 0.012) {
+      // Steady-state playback: move the future underrun-duck anchor without touching the
+      // active CoreAudio render quantum at nowCtx (eliminates per-chunk AudioParam jitter).
+      p.audioRecoverEnd = 0
+      const cancelAt = Math.max(nowCtx + 0.006, prevStart - 0.004)
+      if (typeof g.cancelScheduledValues === 'function') g.cancelScheduledValues(cancelAt)
+      else if (hasHold) g.cancelAndHoldAtTime(cancelAt)
+    } else {
+      if (hasHold) g.cancelAndHoldAtTime(nowCtx)
+      else g.cancelScheduledValues?.(nowCtx)
+      if (finishedDuck) {
+        g.setValueAtTime(0.0001, nowCtx)
+        if (recoverAt > nowCtx + 0.0005) g.setValueAtTime(0.0001, recoverAt)
+        g.linearRampToValueAtTime(1, recoverAt + 0.008)
+        p.audioRecoverEnd = recoverAt + 0.008
+        minGuardStart = recoverAt + 0.01
+      } else if (midDuck) {
+        if (!hasHold) {
+          const liveVal = Number.isFinite(g.value) ? g.value : 1
+          const cur = nowCtx <= prevStart
+            ? 1
+            : (liveVal > 0.001 && liveVal < 0.999)
+              ? liveVal
+              : Math.max(0.0001, Math.min(1, 1 - 0.9999 * ((nowCtx - prevStart) / Math.max(0.001, prevEnd - prevStart))))
+          g.setValueAtTime(cur, nowCtx)
+        }
+        g.linearRampToValueAtTime(1, nowCtx + 0.008)
+        p.audioRecoverEnd = nowCtx + 0.008
+        minGuardStart = nowCtx + 0.01
+      } else {
+        p.audioRecoverEnd = 0
+        g.setValueAtTime(1, nowCtx)
+      }
+    }
+    if (guardStart > minGuardStart && guardEnd > guardStart + 0.002) {
+      g.setValueAtTime(1, guardStart)
+      g.linearRampToValueAtTime(0.0001, guardEnd)
+      p.audioGuardStart = guardStart
+      p.audioGuardEnd = guardEnd
+    } else {
+      p.audioGuardStart = 0
+      p.audioGuardEnd = 0
+    }
+  } catch {}
+}
+
+function rotateAudioGenGain (p, fadeInNew = true) {
+  const oldNodes = p.audioNodes ? p.audioNodes.splice(0, p.audioNodes.length) : []
+  const oldGen = p.audioGenGain
+  p.audioGenGain = null
+  p.audioGuardStart = 0
+  p.audioGuardEnd = 0
+  p.audioRecoverEnd = 0
+  const ctx = p.audioCtx
+  if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
+    for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+    return p.gainNode || null
+  }
+  const now = ctx.currentTime
+  if (oldGen && oldNodes.length > 0 && ctx.state === 'running') {
+    try {
+      if (typeof oldGen.gain.cancelAndHoldAtTime === 'function') oldGen.gain.cancelAndHoldAtTime(now)
+      else {
+        oldGen.gain.cancelScheduledValues?.(now)
+        oldGen.gain.setValueAtTime(oldGen.gain.value, now)
+      }
+      oldGen.gain.linearRampToValueAtTime(0, now + 0.008)
+    } catch {}
+    for (const s of oldNodes) {
+      try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} }
+    }
+    if (typeof setTimeout === 'function') {
+      setTimeout(() => {
+        for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
+        try { oldGen.disconnect() } catch {}
+      }, 25)
+    } else {
+      for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
+      try { oldGen.disconnect() } catch {}
+    }
+  } else {
+    for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+    try { oldGen?.disconnect?.() } catch {}
+  }
+  if (!fadeInNew) return null
+  const nextGen = ctx.createGain()
+  if (typeof nextGen.gain.linearRampToValueAtTime === 'function') {
+    try {
+      nextGen.gain.setValueAtTime(0, now)
+      nextGen.gain.linearRampToValueAtTime(1, now + 0.008)
+      p.audioRecoverEnd = now + 0.008
+    } catch {
+      nextGen.gain.value = 1
+    }
+  } else {
+    nextGen.gain.value = 1
+  }
+  nextGen.connect(p.gainNode)
+  p.audioGenGain = nextGen
+  return nextGen
+}
+
+function rampAndSuspendAudio (p) {
+  if (!p?.audioCtx) return
+  p.audioResuming = false
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
+  const ctx = p.audioCtx
+  const g = p.gainNode?.gain
+  if (g && typeof g.linearRampToValueAtTime === 'function' && ctx.state === 'running') {
+    const now = ctx.currentTime
+    try {
+      if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+      else {
+        g.cancelScheduledValues?.(now)
+        g.setValueAtTime(g.value, now)
+      }
+      g.linearRampToValueAtTime(0, now + 0.006)
+    } catch {}
+    if (typeof setTimeout === 'function') {
+      setTimeout(() => {
+        if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') {
+          ctx.suspend?.().catch(() => {})
+        }
+      }, 9)
+      return
+    }
+  }
+  ctx.suspend?.().catch(() => {})
+}
+
+function resumeAndRampAudio (p, targetVol, onResumed) {
+  if (!p?.audioCtx) return
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
+  const ctx = p.audioCtx
+  const g = p.gainNode?.gain
+  p.audioResuming = true
+  const applyRamp = () => {
+    if (p.audioFadeGen !== gen || p.audioCtx !== ctx) return
+    p.audioResuming = false
+    if (g && typeof g.linearRampToValueAtTime === 'function') {
+      const now = ctx.currentTime
+      try {
+        if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+        else {
+          g.cancelScheduledValues?.(now)
+          g.setValueAtTime(0, now)
+        }
+        g.linearRampToValueAtTime(targetVol, now + 0.01)
+      } catch {}
+    } else if (g) {
+      g.value = targetVol
+    }
+    if (onResumed) onResumed()
+  }
+  if (ctx.state === 'running') {
+    applyRamp()
+    return
+  }
+  if (g && typeof g.setValueAtTime === 'function') {
+    const now = ctx.currentTime
+    try {
+      g.cancelScheduledValues?.(now)
+      g.setValueAtTime(0, now)
+    } catch {}
+  }
+  ctx.resume?.().then(applyRamp).catch(() => {
+    if (p.audioFadeGen === gen) p.audioResuming = false
+  })
+}
+
+function classifyAudioContextForChunk (ctx, paused, rebuffering) {
+  if (!ctx || ctx.state === 'closed') return 'drop'
+  if (!paused && !rebuffering && ctx.state !== 'running') return 'blocked'
+  return 'schedule'
+}
+
+let primedAudioCtx = null
+function primeAudioGesture () {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext
+  if (!AudioCtx) return
+  if (!primedAudioCtx || primedAudioCtx.state === 'closed') {
+    primedAudioCtx = createAudioContext(AudioCtx, 48000)
+  }
+  primedAudioCtx?.resume?.().catch(() => {})
+}
+function takePrimedAudioCtx () {
+  const ctx = primedAudioCtx
+  primedAudioCtx = null
+  if (ctx && ctx.state !== 'closed') return ctx
+  return null
+}
+function releasePrimedAudioCtx () {
+  const ctx = primedAudioCtx
+  primedAudioCtx = null
+  if (ctx && ctx.state !== 'closed') { try { ctx.close() } catch {} }
+}
+function showAudioUnlockPrompt () {
+  const btn = $('pAudioUnlockBtn')
+  if (btn) btn.hidden = false
+}
+function hideAudioUnlockPrompt () {
+  const btn = $('pAudioUnlockBtn')
+  if (btn) btn.hidden = true
+}
+function ensureAudioRunning (p) {
+  if (!p || p.paused || p.rebuffering) return
+  if (p.useMseAudio) {
+    hideAudioUnlockPrompt()
+    const v = $('pVideo')
+    if (v) {
+      const vol = Number($('pVol').value) / 100
+      v.muted = $('pMuteBtn').dataset.muted === '1'
+      v.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
+      if (p.primed && v.paused) v.play().catch(() => {})
+    }
+    return
+  }
+  if (!p.audioCtx) return
+  if (p.audioCtx.state === 'running') {
+    hideAudioUnlockPrompt()
+    return
+  }
+  if (p.audioCtx.state === 'closed') return
+  p.audioCtx.resume().then(() => {
+    if (player !== p || !p.audioCtx || p.audioCtx.state !== 'running') return
+    clearTimeout(p.audioUnlockTimer)
+    p.audioUnlockTimer = 0
+    hideAudioUnlockPrompt()
+    const now = p.currentMediaTime ? p.currentMediaTime() : (p.freeBaseMedia || 0)
+    p.audioBaseMedia = now
+    p.audioBaseCtx = p.audioCtx.currentTime
+    p.syncWorkerClock?.(now, !p.paused)
+  }).catch(() => {})
+}
+
+function targetAudioVolume () {
+  return ($('pMuteBtn').dataset.muted === '1') ? 0 : (Number($('pVol').value) / 100)
+}
+
+function prewarmSeek (targetSecs, immediate = false) {
+  const p = player
+  if (!p || !p.worker || !p.manifest || !(p.duration > 0) || !Number.isFinite(targetSecs)) return
+  const now = performance.now()
+  if (!immediate && (now - lastSeekPrewarmAt) < 60) return
+  lastSeekPrewarmAt = now
+  const clamped = Math.max(0, Math.min(p.duration, targetSecs))
+  try { p.worker.postMessage({ cmd: 'prewarmSeek', time: clamped }) } catch {}
+}
+
+function pointerSeekTime (el, ev) {
+  if (!player || !(player.duration > 0)) return -1
+  const rect = el.getBoundingClientRect()
+  if (!(rect.width > 0)) return -1
+  const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width))
+  return (Math.round(frac * 1000) / 1000) * player.duration
+}
+
+const MAX_SUB_CUES = 16
+const MSE_RECOVER_MAX = 3
+const MAX_SUB_CANVAS_W = 1920
+const MAX_SUB_CANVAS_H = 1080
+
+function clampSubCanvasDims (cw, ch) {
+  if (!(cw > 0) || !(ch > 0)) return { w: cw, h: ch, scale: 1 }
+  if (cw <= MAX_SUB_CANVAS_W && ch <= MAX_SUB_CANVAS_H) return { w: cw, h: ch, scale: 1 }
+  const scale = Math.min(MAX_SUB_CANVAS_W / cw, MAX_SUB_CANVAS_H / ch)
+  return {
+    w: Math.max(1, Math.round(cw * scale)),
+    h: Math.max(1, Math.round(ch * scale)),
+    scale
+  }
+}
+
+function closeSubCue (c) {
+  if (!c) return
+  c.closed = true
+  if (c.bitmap) {
+    try { c.bitmap.close() } catch (err) { void err }
+    c.bitmap = null
+  }
+  c.buf = null
+}
+
+function pruneExpiredSubCues (p, nowSec) {
+  if (!p || !Array.isArray(p.subCues) || p.subCues.length === 0) return
+  const expireAt = Number.isFinite(nowSec) ? (nowSec - 2) : -Infinity
+  let writeIdx = 0
+  for (let i = 0; i < p.subCues.length; i++) {
+    const c = p.subCues[i]
+    if (c.end < expireAt) {
+      closeSubCue(c)
+      continue
+    }
+    if (writeIdx !== i) p.subCues[writeIdx] = c
+    writeIdx++
+  }
+  if (writeIdx !== p.subCues.length) p.subCues.length = writeIdx
+  while (p.subCues.length > MAX_SUB_CUES) {
+    closeSubCue(p.subCues.shift())
+  }
+}
+
+function applyPgsClearCue (p, clearPts, nowSec) {
+  if (!p || !Array.isArray(p.subCues) || p.subCues.length === 0) return
+  if (Number.isFinite(clearPts)) {
+    for (let i = 0; i < p.subCues.length; i++) {
+      const c = p.subCues[i]
+      if (c.kind === 'bitmap' && c.start <= clearPts && c.end > clearPts) {
+        c.end = clearPts
+      }
+    }
+  }
+  pruneExpiredSubCues(p, nowSec)
+}
+
+// Normalize UHD/HDR Blu-ray PGS bitmaps that master "white" at low luminance (Y ~ 140-195)
+// onto SDR reference white (#F8F8F8) while keeping black outlines at 0 and preserving hue/fades.
+function normalizeBitmapSubRgba (buf, durSec = 0) {
+  if (!buf) return
+  const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
+  const len = data.byteLength
+  if (len < 4) return
+  const cHist = new Uint32Array(256)
+  const aHist = new Uint32Array(256)
+  let cCount = 0
+  let aCount = 0
+  for (let i = 0; i < len; i += 4) {
+    const a = data[i + 3]
+    if (a < 128) continue
+    const r = data[i]
+    const g = data[i + 1]
+    const b = data[i + 2]
+    const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
+    if (cmax < 64) continue
+    aHist[a]++
+    aCount++
+    if (a >= 192) {
+      cHist[cmax]++
+      cCount++
+    }
+  }
+  if (cCount < 16 && aCount >= 16) {
+    cHist.fill(0)
+    cCount = 0
+    for (let i = 0; i < len; i += 4) {
+      const a = data[i + 3]
+      if (a < 128) continue
+      const r = data[i]
+      const g = data[i + 1]
+      const b = data[i + 2]
+      const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
+      if (cmax >= 64) {
+        cHist[cmax]++
+        cCount++
+      }
+    }
+  }
+  if (cCount < 16) return
+  const pct98 = (hist, total) => {
+    const target = Math.max(1, Math.ceil(total * 0.98))
+    let acc = 0
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v]
+      if (acc >= target) return v
+    }
+    return 255
+  }
+  const peak = pct98(cHist, cCount)
+  const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
+  let rgbLut = null
+  if (peak >= 80 && peak < 235) {
+    const scale = Math.min(248 / peak, 1.85)
+    rgbLut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) rgbLut[v] = Math.min(255, Math.round(v * scale))
+  }
+  let alphaLut = null
+  if (!(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235) {
+    const aScale = Math.min(255 / peakAlpha, 1.35)
+    alphaLut = new Uint8Array(256)
+    for (let v = 0; v < 256; v++) alphaLut[v] = Math.min(255, Math.round(v * aScale))
+  }
+  if (!rgbLut && !alphaLut) return
+  for (let i = 0; i < len; i += 4) {
+    const a = data[i + 3]
+    if (a === 0) continue
+    if (rgbLut) {
+      data[i] = rgbLut[data[i]]
+      data[i + 1] = rgbLut[data[i + 1]]
+      data[i + 2] = rgbLut[data[i + 2]]
+    }
+    if (alphaLut) data[i + 3] = alphaLut[a]
+  }
 }
 
 function closePlayer (opts = {}) {
   cancelVideoAutoAdvance()
   hideSkipPrompt()
+  hideAudioUnlockPrompt()
   if (!opts.keepQueue) clearVideoQueue()
+  if (!opts.keepAudio) releasePrimedAudioCtx()
   if (!player) return
   const drop = !opts.keepEntry && history.state && history.state.player === playerState
   const opener = playerOpener
@@ -10891,40 +13691,179 @@ function closePlayer (opts = {}) {
   $('playerModal').setAttribute('aria-modal', 'true')
   seekTarget = null
   const p = player
-  if (p.primed && p.duration > 0 && !p.seeking) saveResume(p.entry, p.ended ? p.duration : p.currentMediaTime(), p.duration)
+  if (p.primed && p.duration > 0 && !p.seeking) {
+    const at = p.ended ? p.duration : p.currentMediaTime()
+    saveResume(p.entry, at, p.duration, Math.max(p.furthest || 0, at))
+  }
   player = null
+  try { p.domAbort?.abort?.() } catch {}
+  releaseChapterSheets(p)
   $('playerModal').classList.remove('open')
   cancelAnimationFrame(p.raf)
   clearInterval(p.creditTimer)
   clearInterval(p.frameTimer)
+  clearTimeout(p.audioUnlockTimer)
   if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
   try { p.worker?.postMessage({ cmd: 'close' }) } catch {}
+  if (p.worker) {
+    p.worker.onmessage = null
+    p.worker.onerror = null
+  }
   while (p.swFrames?.length > 0) p.releaseFrame?.(p.swFrames.shift())
-  for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
-  try { p.audioCtx?.close() } catch {}
+  p.audioRing.length = 0
+  p.pendingAudio.length = 0
+  p.mseQueue.length = 0
+  if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+  p.sb = null
+  p.audioSb = null
+  p.ms = null
+  p.mseQuotaBackpressure = false
+  p.useMseAudio = false
+  p.mseAudioSeekAppended = false
+  p.mseAudioNewStart = null
+  p.mseAudioNewEnd = null
+  p.mseAudioInFlightItem = null
+  p.staleMseAudioRange = null
+  p.pendingAudioClearAll = false
+  p.mseSeekAppended = false
+  p.msePaintedSeek = false
+  p.msePaintedAt = 0
+  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
+  p.mseNewStart = null
+  p.mseNewEnd = null
+  p.mseInFlightItem = null
+  stopDoviP5(p)
+  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
+  p.subCues.length = 0
+  p.lastSubBmp = null
+  p.lastSubRect = null
+  p.subIdleSinceMs = 0
+  p.imgData = null
+  p.nextAudioFrame = 0
+  p.nextAudioCtxTime = 0
+  p.staleMseRange = null
+  rotateAudioGenGain(p, false)
+  if (p.audioCtx) {
+    const closingCtx = p.audioCtx
+    try { closingCtx.onstatechange = null } catch {}
+    if (closingCtx.state === 'running' && typeof setTimeout === 'function') {
+      setTimeout(() => { try { closingCtx.close() } catch {} }, 15)
+    } else {
+      try { closingCtx.close() } catch {}
+    }
+  }
   const v = $('pVideo')
+  v.onloadeddata = null
+  v.oncanplay = null
+  v.onseeked = null
+  v.onerror = null
   v.pause()
+  v.muted = true
   v.removeAttribute('src')
   v.load()
-  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} }
+  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err } }
+  p.msUrl = ''
   $('pSubText').textContent = ''
   $('pBackdrop').style.backgroundImage = ''
   $('pBackdrop').classList.remove('vis')
   const sc = $('pSubCanvas')
-  sc.getContext('2d').clearRect(0, 0, sc.width, sc.height)
+  sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc.style) sc.style.visibility = 'hidden'
+  sc.width = 0
+  sc.height = 0
+  const c2d = $('pCanvas')
+  c2d.width = 0
+  c2d.height = 0
+  const glc = $('pGlCanvas')
+  glc.width = 0
+  glc.height = 0
+  if (yuvGl) {
+    const { gl, texY, texU, texV, texInternalFmt, texFmt } = yuvGl
+    if (gl && !gl.isContextLost?.()) {
+      try {
+        const px = new Uint8Array(4)
+        gl.activeTexture(gl.TEXTURE0)
+        gl.bindTexture(gl.TEXTURE_2D, texY)
+        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
+        gl.activeTexture(gl.TEXTURE1)
+        gl.bindTexture(gl.TEXTURE_2D, texU)
+        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
+        gl.activeTexture(gl.TEXTURE2)
+        gl.bindTexture(gl.TEXTURE_2D, texV)
+        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
+      } catch (err) { void err }
+    }
+    yuvGl.w = 0
+    yuvGl.h = 0
+  }
+  if (!opts.transitioning) {
+    setPlayerFsActive(false)
+    restoreDeferredLibraryImages()
+  }
   playerOpener = null
   // Focus goes back to what opened the player, whichever way it closed (its own control, Escape, or Back).
   let back = opener
   if (back && $('playerModal').contains(back)) back = document.querySelector('#detail [data-play]') || null
   if (back && back.isConnected && !opts.noFocus) back.focus({ preventScroll: true })
   if (!opts.keepEntry && drop) history.back()
+  if (!opts.keepEntry) {
+    clearTimeout(workerIdleTimer)
+    const idleMs = lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000
+    workerIdleTimer = setTimeout(() => {
+      workerIdleTimer = 0
+      if (!player && sharedWorker) {
+        try { sharedWorker.terminate() } catch (err) { void err }
+        sharedWorker = null
+        workerWarm = false
+        lastWorkerWasmBytes = 0
+      }
+    }, idleMs)
+  }
   if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
 }
 
-function openPlayer (entry, at = 0) {
+function prewarmEntry (e) {
+  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream) return
+  if (typeof Worker !== 'function') return
+  if (sharedWorker && lastWorkerWasmBytes > WORKER_BLOAT_BYTES) {
+    clearTimeout(workerIdleTimer)
+    workerIdleTimer = 0
+    try { sharedWorker.terminate() } catch (err) { void err }
+    sharedWorker = null
+    workerWarm = false
+    lastWorkerWasmBytes = 0
+  }
+  clearTimeout(workerIdleTimer)
+  workerIdleTimer = 0
+  try {
+    const w = getWorker()
+    w.postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER })
+  } catch (err) { void err }
+}
+
+function openPlayer (entry, at = 0, savedOnly = false) {
+  checkingVideo = null
   const wasOpen = Boolean(player)
   const opener = wasOpen ? playerOpener : document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
-  closePlayer({ keepEntry: true, keepQueue: true })
+  // Carry a running AudioContext across in-player transitions (such as episode auto-advance)
+  // so timer-driven transitions keep audio unlocked without a fresh click.
+  clearTimeout(workerIdleTimer)
+  workerIdleTimer = 0
+  if (player && player.audioCtx && player.audioCtx.state === 'running') {
+    for (const s of player.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+    player.audioNodes.length = 0
+    try { player.audioGenGain?.disconnect() } catch {}
+    player.audioGenGain = null
+    try { player.gainNode?.disconnect() } catch {}
+    try { player.audioCtx.onstatechange = null } catch {}
+    if (primedAudioCtx && primedAudioCtx !== player.audioCtx) releasePrimedAudioCtx()
+    primedAudioCtx = player.audioCtx
+    player.audioCtx = null
+    player.gainNode = null
+  }
+  closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true, transitioning: true })
   playerOpener = opener
   // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
@@ -10937,7 +13876,74 @@ function openPlayer (entry, at = 0) {
   playerEntry = entry
   const streamUrl = resolveStreamUrl(entry.streamUrl)
   const worker = getWorker()
+  // Dispatch open immediately before synchronous AudioContext / DOM setup so the Worker
+  // initial Range fetch overlaps with cold CoreAudio initialization.
+  const seq = ++openCounter
+  const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
+  const MS = window.MediaSource || window.ManagedMediaSource
+  const supportedMseCodecs = []
+  let mseAudioSupported = false
+  let nativeDoviP5 = false
+  if (MS && typeof MS.isTypeSupported === 'function') {
+    for (const [pref, probe] of [
+      ['avc1', 'video/mp4; codecs="avc1.640028"'],
+      ['hvc1', 'video/mp4; codecs="hvc1.1.6.L153.B0"'],
+      ['hev1', 'video/mp4; codecs="hev1.1.6.L153.B0"'],
+      ['av01', 'video/mp4; codecs="av01.0.08M.08"'],
+      ['vp09', 'video/mp4; codecs="vp09.00.41.08"']
+    ]) {
+      try { if (MS.isTypeSupported(probe)) supportedMseCodecs.push(pref) } catch {}
+    }
+    try { mseAudioSupported = Boolean(MS.isTypeSupported('audio/mp4; codecs="flac"')) } catch {}
+    // Safari decodes Dolby Vision profile 5 in MediaSource and ManagedMediaSource; it keeps the native dvcC path.
+    try { nativeDoviP5 = Boolean(MS.isTypeSupported('video/mp4; codecs="dvh1.05.06"')) } catch {}
+  }
+  const autoStart = {
+    time: Math.max(0, Number(at) || 0),
+    preferMse: Boolean(MS),
+    preferMseAudio: mseAudioSupported,
+    mseCodecs: supportedMseCodecs,
+    nativeDoviP5,
+    allowWebCodecs: true,
+    subStream: -1
+  }
+  worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '', autoStart })
   $('pTitle').textContent = entry.title || entry.id
+  const subline = $('pSubline')
+  if (subline) {
+    const dw = entry._discoverWatch
+    if (dw) {
+      const parts = []
+      if (dw.source) parts.push(h('span', { class: 'p-src-badge' }, discSourceName(dw.source)))
+      const creatorName = dw.creator?.name || dw._meta?.creatorName || ''
+      const who = [creatorName, dw.creator?.subscriberText || ''].filter(Boolean).join(' · ')
+      if (who) parts.push(h('span', null, who))
+      subline.replaceChildren(...parts)
+      subline.hidden = parts.length === 0
+    } else {
+      subline.replaceChildren()
+      subline.hidden = true
+    }
+  }
+  const qSel = $('pQualSel')
+  if (qSel) {
+    const dw = entry._discoverWatch
+    const quals = dw && Array.isArray(dw.qualities) ? dw.qualities : []
+    if (quals.length > 1) {
+      qSel.replaceChildren(...quals.map(q => {
+        const o = el('option', null, q.label || (q.height ? q.height + 'p' : q.id))
+        o.value = String(q.id)
+        if (q.id === dw.selectedQuality || q.streamUrl === entry.streamUrl) o.selected = true
+        return o
+      }))
+      qSel.hidden = false
+      qSel.disabled = false
+      qSel.title = 'Pick video quality.'
+    } else {
+      qSel.replaceChildren()
+      qSel.hidden = true
+    }
+  }
   $('pDownloadBtn').href = downloadHref(entry)
   $('pFileInfo').open = false
   $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
@@ -10945,28 +13951,41 @@ function openPlayer (entry, at = 0) {
   $('pCastBtn').hidden = (!S.cast && !S.chromecast) || entry.locked
   const saveBtn = $('pSavePtBtn')
   if (saveBtn) {
-    saveBtn.hidden = !(entry.externalToken && entry.canSaveToPearTube)
+    const dw = entry._discoverWatch
+    const canSaveExt = Boolean(entry.externalToken && entry.canSaveToPearTube)
+    const canSaveDisc = Boolean(dw && !dw.inLibrary && !discEntryInLibrary({ acquireId: dw.acquireId, id: dw.id, inLibrary: dw.inLibrary }))
+    saveBtn.hidden = !(canSaveExt || canSaveDisc)
     saveBtn.disabled = false
-    saveBtn.textContent = entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
+    saveBtn.textContent = canSaveExt && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
   }
   cancelVideoAutoAdvance()
   updateVideoQueueControls()
   showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')
   const imdbId = (entry.id && (entry.id.match(/^imdb:(tt[0-9]+)/) || [])[1]) || null
   const cachedArt = imdbId ? [...document.querySelectorAll('#detail img.poster, #entries img.poster')].find(i => i.complete && i.naturalWidth > 0 && i.src.includes(imdbId)) : null
+  const discThumbUrl = entry._discoverWatch?.thumbnail ? discThumbs.get(entry._discoverWatch.thumbnail) : null
   if (cachedArt?.currentSrc) {
     $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(cachedArt.currentSrc) + ')'
+    $('pBackdrop').classList.add('vis')
+  } else if (discThumbUrl) {
+    $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(discThumbUrl) + ')'
     $('pBackdrop').classList.add('vis')
   }
   $('pSubText').textContent = ''
   $('pPlayBtn').textContent = 'Pause'
   $('pSeek').value = '0'
+  $('pSeekSegs').replaceChildren()
+  $('pMiniSeekSegs').replaceChildren()
+  $('pChaptersBtn').hidden = true
+  closeChapterViews()
   $('pClock').textContent = '0:00 / 0:00'
   $('pMiniSeek').value = '0'
   $('pMiniClock').textContent = '0:00 / 0:00'
   $('playerModal').classList.remove('mini', 'chrome-hidden')
   $('playerModal').setAttribute('aria-modal', 'true')
   $('playerModal').classList.add('open')
+  deferLibraryImagesForPlayer()
+  setPlayerFsActive(true)
   showPlayerChrome()
   // Back closes the player and leaves the view under it; a second film in the same player reuses its entry.
   if (wasOpen && history.state && history.state.player) {
@@ -10978,62 +13997,106 @@ function openPlayer (entry, at = 0) {
   }
   $('pCloseBtn').focus({ preventScroll: true })
 
-  // Each decoded chunk becomes its own AudioBufferSourceNode. If its sample rate differs from the context's, the browser
-  // resamples every 20–30 ms buffer on its own and the edges click; matching the rate leaves one resampler at the output.
-  // Most film audio is 48 kHz; the first chunk switches the context if this stream differs.
+  // Most film audio is 48 kHz; adopt any gesture-primed AudioContext so async play calls keep audio unlocked.
   const AudioCtx = window.AudioContext || window.webkitAudioContext
-  function makeAudio (rate) {
-    if (!AudioCtx) return { audioCtx: null, gainNode: null }
-    let ctx
-    try { ctx = new AudioCtx({ sampleRate: rate }) } catch { ctx = new AudioCtx() }
+  function makeAudio (rate, adoptPrimed = false, force = false) {
+    if (!force && mseAudioSupported) return { audioCtx: null, gainNode: null }
+    const ctx = (adoptPrimed ? takePrimedAudioCtx() : null) || createAudioContext(AudioCtx, rate)
+    if (!ctx) return { audioCtx: null, gainNode: null }
     const gain = ctx.createGain()
     gain.gain.value = ($('pMuteBtn').dataset.muted === '1') ? 0 : (Number($('pVol').value) / 100)
     gain.connect(ctx.destination)
     ctx.resume?.().catch(() => {})
     return { audioCtx: ctx, gainNode: gain }
   }
-  const { audioCtx, gainNode } = makeAudio(48000)
+  const { audioCtx, gainNode } = makeAudio(48000, true)
 
-  const seq = ++openCounter
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
     entry,
+    savedOnly,
     startAt: initialAt,
     streamUrl,
     worker,
     audioCtx,
     gainNode,
+    audioGenGain: null,
+    audioFadeGen: 0,
+    audioResampler: createAudioResampler(),
+    audioCreatedAt: performance.now(),
+    audioRateChecked: false,
+    audioUnlockTimer: 0,
     pendingAudio: [],
     audioNodes: [],
+    audioRing: [],
+    lastAudioPts: 0,
+    nextAudioFrame: 0,
     nextAudioCtxTime: 0,
     audioBaseMedia: initialAt,
     audioBaseCtx: 0,
     audioStarted: false,
+    hasPlayedAudioOnce: false,
+    seekAudioPrime: false,
     freeBaseMedia: initialAt,
     freeBasePerf: performance.now(),
     primed: false,
+    primedAt: 0,
     rebuffering: false,
+    lastRebufCheckWall: 0,
     paused: false,
     seeking: false,
     seq,
+    domAbort: new AbortController(),
     manifest: null,
     videoStream: -1,
     audioStream: -1,
     subStream: -1,
     videoCrop: null,
     lastReadBlock: -1,
+    workerPrefetch: false,
     prefetchInFlight: new Map(),
     prefetchDone: new Set(),
     useMse: false,
+    mseAudioSupported,
+    useMseAudio: false,
     allowWebCodecs: false,
     usingWebCodecs: false,
     workerGlPrimed: false,
     ms: null,
     msUrl: '',
     sb: null,
+    audioSb: null,
     mseQueue: [],
+    mseAudioQueue: [],
+    mseAudioSeekAppended: false,
+    mseAudioNewStart: null,
+    mseAudioNewEnd: null,
+    mseAudioInFlightItem: null,
+    staleMseAudioRange: null,
+    pendingAudioClearAll: false,
+    measuredNetBps: 0,
+    measuredSrttMs: 0,
+    rebufStreak: 0,
+    rebufLastExitWall: 0,
     mseReady: false,
+    mseSeekAppended: false,
+    msePaintedSeek: false,
+    msePaintedAt: 0,
+    msePrimeWaitTimer: 0,
+    mseNewStart: null,
+    mseNewEnd: null,
+    mseInFlightItem: null,
+    mseQuotaBackpressure: false,
+    mseLazyClear: true,
+    mseReusedSb: false,
+    mseKeyframes: [],
+    mseRecoverTries: 0,
+    mseRecoverAt: 0,
+    mseInitSentStream: -1,
+    staleMseRange: null,
+    pendingClearAll: false,
     lastMseTime: 0,
+    lastMseAdvanceWall: 0,
     lastHardSync: 0,
     swFrames: [],
     lastSwPts: null,
@@ -11042,12 +14105,16 @@ function openPlayer (entry, at = 0) {
     consumedVideoSec: 0,
     consumedAudioSec: 0,
     subCues: [],
+    subBackfillPending: false,
     eof: false,
     isEpisode: isSeriesEpisodeEntry(entry),
     dismissedSkipKeys: new Set(),
     activeSkipPrompt: null,
     lastSkipKey: '',
     lastSkipText: '',
+    lastClockSec: -1,
+    lastClockDur: -1,
+    frameTimer: 0,
     raf: 0
   }
   player = p
@@ -11059,10 +14126,45 @@ function openPlayer (entry, at = 0) {
   const subCanvas = $('pSubCanvas')
   const subCtx = subCanvas.getContext('2d')
   const video = $('pVideo')
+  const domStatus = $('pStatus')
+  const domSubText = $('pSubText')
+  const domClock = $('pClock')
+  const domMiniClock = $('pMiniClock')
+  const domSeek = $('pSeek')
+  const domMiniSeek = $('pMiniSeek')
+  const domSkipPrompt = $('pSkipPrompt')
+  const domSkipActBtn = $('pSkipActBtn')
+  p.dom = {
+    status: domStatus,
+    subText: domSubText,
+    clock: domClock,
+    miniClock: domMiniClock,
+    seek: domSeek,
+    miniSeek: domMiniSeek,
+    skipPrompt: domSkipPrompt,
+    skipActBtn: domSkipActBtn
+  }
+  // Pre-open MediaSource in parallel with Worker open() so sourceopen has already fired by the
+  // time manifest arrives (saves ~25-40 ms of sequential MSE setup on every cold/warm start).
+  const PreMS = window.MediaSource || window.ManagedMediaSource
+  if (PreMS) {
+    try {
+      const preMs = new PreMS()
+      p.ms = preMs
+      p.msUrl = URL.createObjectURL(preMs)
+      p.preOpenedMs = true
+      video.pause()
+      video.playbackRate = 1
+      video.style.display = 'block'
+      canvas.style.display = 'none'
+      glCanvas.style.display = 'none'
+      video.src = p.msUrl
+    } catch {}
+  }
 
   function currentMediaTime () {
     if (!p.primed || p.paused || p.rebuffering) return p.freeBaseMedia
-    if (p.audioStream >= 0 && p.audioCtx && p.audioStarted && p.audioCtx.state === 'running' && p.audioNodes.length > 0) {
+    if (!p.useMseAudio && p.audioStream >= 0 && p.audioCtx && p.audioStarted && p.audioCtx.state === 'running' && p.audioNodes.length > 0) {
       const outT = audioOutTime(p.audioCtx)
       for (const a of p.audioNodes) {
         if (outT >= a.startCtx && outT <= a.endCtx) {
@@ -11106,12 +14208,23 @@ function openPlayer (entry, at = 0) {
   function effectiveHidden () {
     return document.visibilityState !== 'visible' || Boolean(p.windowOccluded)
   }
+  function ensureFallbackAudio () {
+    if (p.audioCtx) return
+    const res = makeAudio(48000, true, true)
+    p.audioCtx = res.audioCtx
+    p.gainNode = res.gainNode
+    bindAudioContextEvents(p.audioCtx)
+  }
   function syncWorkerClock (timeSecs, playing, extra = null) {
     const pf = performance.now()
-    const b0 = (p.useMse && video.buffered.length > 0) ? (p.rebuffering ? mseActiveStart(p.freeBaseMedia) : video.buffered.start(0)) : -1
-    const bEnd = (p.useMse && video.buffered.length > 0) ? video.buffered.end(video.buffered.length - 1) : -1
+    const nowForBuf = (typeof timeSecs === 'number' && Number.isFinite(timeSecs)) ? timeSecs : p.freeBaseMedia
+    const active = mseActiveRange(nowForBuf)
+    const vRange = mseVideoActiveRange(nowForBuf)
+    const b0 = vRange.b0 >= 0 ? vRange.b0 : active.b0
+    const bEnd = active.bEnd
     const mseStalled = Boolean(p.useMse && p.lastMseAdvanceWall && (pf - p.lastMseAdvanceWall) > 650)
-    const canHardSync = Boolean(p.audioStarted && !video.seeking && (p.lastHardSync === 0 || (pf - p.lastHardSync) > 1200))
+    const canHardSync = Boolean(!p.useMseAudio && p.audioStarted && !video.seeking && (p.lastHardSync === 0 || (pf - p.lastHardSync) > 1200))
+    const audioAhead = queuedAudioAheadSec()
     try {
       worker.postMessage({
         cmd: 'clock',
@@ -11126,47 +14239,165 @@ function openPlayer (entry, at = 0) {
         mseStalled,
         canHardSync,
         duration: p.duration || 0,
+        primed: Boolean(p.primed),
         rebuffering: Boolean(p.rebuffering),
-        mseBufferedAhead: p.useMse ? mseBufferedAhead(p.freeBaseMedia) : 0,
-        audioQueuedAhead: queuedAudioAheadSec(),
+        mseBufferedAhead: p.useMse ? mseBufferedAhead(nowForBuf) : 0,
+        audioQueuedAhead: audioAhead,
+        ...(p.useMseAudio ? { setAudioQueued: audioAhead } : {}),
         ...extra
       })
     } catch {}
   }
   p.syncWorkerClock = syncWorkerClock
+  function bindAudioContextEvents (ctx) {
+    if (!ctx) return
+    ctx.onstatechange = () => {
+      if (player !== p || p.audioCtx !== ctx) return
+      if (ctx.state === 'running') {
+        clearTimeout(p.audioUnlockTimer)
+        p.audioUnlockTimer = 0
+        hideAudioUnlockPrompt()
+        if (!p.paused && !p.rebuffering && !p.audioResuming && !p.primingAudioFlush) {
+          if (p.primed && p.pendingAudio.length > 0) {
+            const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
+            for (const chunk of batch) scheduleAudioChunk(chunk)
+          }
+          const now = currentMediaTime()
+          p.audioBaseMedia = now
+          p.audioBaseCtx = ctx.currentTime
+          syncWorkerClock(now, true)
+        }
+      }
+    }
+  }
+  bindAudioContextEvents(p.audioCtx)
+  function recycleAudioBuf (m) {
+    if (m?.buf?.byteLength) {
+      try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {}
+    }
+  }
   function scheduleAudioChunk (m) {
-    if (p.audioCtx && !p.audioStarted && m.rate > 0 && m.rate !== p.audioCtx.sampleRate) {
-      const prev = p.audioCtx
-      Object.assign(p, makeAudio(m.rate))
-      try { prev.close() } catch {}
+    if (m.samples > 0 && m.rate > 0) {
+      const hasActivation = Boolean(navigator.userActivation?.isActive)
+      if (trySwitchAudioContext(p, m.rate, r => makeAudio(r, false), hasActivation)) {
+        p.audioCreatedAt = performance.now()
+        p.nextAudioFrame = 0
+        p.nextAudioCtxTime = 0
+        p.audioGenGain = null
+        p.audioResampler = createAudioResampler()
+        bindAudioContextEvents(p.audioCtx)
+      }
     }
     if (!p.audioCtx || !p.gainNode || m.samples <= 0) {
-      if (m?.buf?.byteLength) { try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {} }
+      recycleAudioBuf(m)
       return
     }
-    const f32 = new Float32Array(m.buf, 0, m.samples * 2)
-    const ab = p.audioCtx.createBuffer(2, m.samples, m.rate)
-    const lSub = f32.subarray(0, m.samples), rSub = f32.subarray(m.samples, m.samples * 2)
-    if (ab.copyToChannel) {
-      ab.copyToChannel(lSub, 0)
-      ab.copyToChannel(rSub, 1)
-    } else {
-      ab.getChannelData(0).set(lSub)
-      ab.getChannelData(1).set(rSub)
+    if (p.rebuffering || p.audioResuming) {
+      if (p.pendingAudio.length >= 64) {
+        const dropped = p.pendingAudio.shift()
+        if (dropped) {
+          p.consumedAudioSec += (dropped.samples || 0) / (dropped.rate || 48000)
+          recycleAudioBuf(dropped)
+        }
+      }
+      p.pendingAudio.push(m)
+      return
     }
-    try { worker.postMessage({ cmd: 'recycleAudio', buf: m.buf }, [m.buf]) } catch {}
-    const node = p.audioCtx.createBufferSource()
-    node.buffer = ab
-    node.connect(p.gainNode)
+    const mode = classifyAudioContextForChunk(p.audioCtx, p.paused, p.rebuffering)
+    if (mode !== 'schedule') {
+      if (mode === 'blocked') {
+        p.audioCtx.resume?.().catch(() => {})
+        const ageMs = performance.now() - (p.audioCreatedAt || 0)
+        if (p.audioCtx.state === 'suspended' && ageMs < 450 && p.pendingAudio.length < 16) {
+          p.pendingAudio.push(m)
+          if (!p.audioUnlockTimer) {
+            p.audioUnlockTimer = setTimeout(() => {
+              p.audioUnlockTimer = 0
+              if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
+                showAudioUnlockPrompt()
+              }
+            }, Math.max(20, 450 - ageMs))
+          }
+          return
+        }
+        recycleAudioBuf(m)
+        p.consumedAudioSec += m.samples / (m.rate || 48000)
+        if (ageMs >= 450) {
+          showAudioUnlockPrompt()
+        } else if (!p.audioUnlockTimer) {
+          p.audioUnlockTimer = setTimeout(() => {
+            p.audioUnlockTimer = 0
+            if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
+              showAudioUnlockPrompt()
+            }
+          }, Math.max(20, 450 - ageMs))
+        }
+        return
+      }
+      recycleAudioBuf(m)
+      return
+    }
+    if (!p.paused && !p.rebuffering) hideAudioUnlockPrompt()
+    const f32 = new Float32Array(m.buf, 0, m.samples * 2)
+    const ab = createDecodedAudioBuffer(p.audioCtx, f32, m.samples, m.rate, p.audioResampler)
+    recycleAudioBuf(m)
+    if (!ab) return
+    if (p.useMse) {
+      const endPts = m.pts + ab.duration
+      if (endPts > p.lastAudioPts) p.lastAudioPts = endPts
+      p.audioRing.push({ pts: m.pts, endPts, buf: ab })
+      const ringFloor = currentMediaTime() - 30
+      while (p.audioRing.length > 1 && (p.audioRing[0].endPts < ringFloor || (p.lastAudioPts - p.audioRing[0].pts) > 30)) {
+        p.audioRing.shift()
+      }
+    }
+    const ctxRate = p.audioCtx.sampleRate || ab.sampleRate || 48000
+    const outSamples = ab.length
     const nowCtx = p.audioCtx.currentTime
-    const startCtx = Math.max(nowCtx + 0.02, p.nextAudioCtxTime || (nowCtx + 0.03))
-    p.nextAudioCtxTime = startCtx + ab.duration
+    const copyBuf = () => {
+      if (!p.useMse || typeof p.audioCtx.createBuffer !== 'function') return ab
+      const c = p.audioCtx.createBuffer(ab.numberOfChannels || 2, ab.length, ab.sampleRate || ctxRate)
+      for (let k = 0; k < c.numberOfChannels; k++) c.getChannelData(k).set(ab.getChannelData(k))
+      return c
+    }
+    let playBuf = ab
+    let startCtx = 0
+    if (p.nextAudioFrame > 0 && p.nextAudioCtxTime > nowCtx - 0.004) {
+      let isMicroGap = false
+      if (p.nextAudioCtxTime < nowCtx + 0.012) {
+        p.nextAudioFrame = Math.round((nowCtx + 0.02) * ctxRate)
+        isMicroGap = true
+      }
+      startCtx = p.nextAudioFrame / ctxRate
+      if (isMicroGap && ab.getChannelData) {
+        playBuf = copyBuf()
+        applyEdgeFade(playBuf.getChannelData(0), playBuf.getChannelData(1), playBuf.sampleRate || ctxRate, true)
+      }
+    } else {
+      const isUnderrun = Boolean(p.audioNodes.length > 0 || p.hasPlayedAudioOnce)
+      const leadIn = (!isUnderrun && p.seekAudioPrime) ? 0.015 : 0.035
+      p.seekAudioPrime = false
+      startCtx = nowCtx + leadIn
+      p.nextAudioFrame = Math.round(startCtx * ctxRate)
+      startCtx = p.nextAudioFrame / ctxRate
+      if (isUnderrun && ab.getChannelData) {
+        playBuf = copyBuf()
+        applyEdgeFade(playBuf.getChannelData(0), playBuf.getChannelData(1), playBuf.sampleRate || ctxRate, true)
+      }
+    }
+    p.nextAudioFrame += outSamples
+    p.nextAudioCtxTime = p.nextAudioFrame / ctxRate
+    p.hasPlayedAudioOnce = true
+    const node = p.audioCtx.createBufferSource()
+    node.buffer = playBuf
+    node.connect(ensureAudioGenGain(p) || p.gainNode)
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, startCtx)
     if (!p.audioStarted || (p.audioNodes.length === 0 && !p.rebuffering)) {
       p.audioStarted = true
       p.audioBaseMedia = m.pts
       p.audioBaseCtx = startCtx
     }
-    const rec = { node, startCtx, endCtx: startCtx + ab.duration, pts: m.pts, dur: ab.duration }
+    const rec = { node, startCtx, endCtx: p.nextAudioCtxTime, pts: m.pts, dur: ab.duration }
     p.audioNodes.push(rec)
     node.onended = () => {
       const idx = p.audioNodes.indexOf(rec)
@@ -11181,10 +14412,32 @@ function openPlayer (entry, at = 0) {
     for (const m of p.pendingAudio) s += m.samples / (m.rate || 48000)
     return s
   }
+  p.scheduleAudioChunk = scheduleAudioChunk
+  function mseAudioBufferedAhead (atTime) {
+    if (!p.audioSb) return 0
+    let best = 0
+    for (let i = 0; i < p.audioSb.buffered.length; i++) {
+      const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
+        best = Math.max(best, be - Math.max(atTime, bs))
+      }
+    }
+    return best
+  }
   function queuedAudioAheadSec () {
-    if (!p.audioCtx || p.audioNodes.length === 0) return 0
-    const last = p.audioNodes[p.audioNodes.length - 1]
-    return Math.max(0, last.endCtx - p.audioCtx.currentTime)
+    if (p.useMseAudio && p.audioStream >= 0) {
+      return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
+    }
+    const queued = (p.audioCtx && p.audioNodes.length > 0)
+      ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime)
+      : 0
+    const pend = pendingAudioSec()
+    if (p.rebuffering && p.useMse && p.audioRing.length > 0) {
+      const vt = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
+      const ringAhead = Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt)
+      return Math.max(queued + pend, ringAhead)
+    }
+    return queued + pend
   }
   function mseBufferedAhead (atTime) {
     if (!p.sb) return 0
@@ -11195,54 +14448,272 @@ function openPlayer (entry, at = 0) {
         best = Math.max(best, be - Math.max(atTime, bs))
       }
     }
+    if (p.useMseAudio && p.audioStream >= 0 && p.audioSb) {
+      return Math.min(best, mseAudioBufferedAhead(atTime))
+    }
     return best
   }
   p.mseBufferedAhead = mseBufferedAhead
-  function mseActiveStart (atTime) {
-    if (!p.sb || p.sb.buffered.length === 0) return -1
-    for (let i = 0; i < p.sb.buffered.length; i++) {
-      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) return bs
+  function mseActiveRange (atTime) {
+    if (!p.useMse) return { b0: -1, bEnd: -1 }
+    const buf = video.buffered
+    if (buf && buf.length > 0) {
+      for (let i = 0; i < buf.length; i++) {
+        const bs = buf.start(i), be = buf.end(i)
+        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
+      }
+      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+        for (let i = 0; i < buf.length; i++) {
+          const bs = buf.start(i), be = buf.end(i)
+          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
+        }
+        return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+      }
+      if (!p.staleMseRange) {
+        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
+      }
+      return { b0: -1, bEnd: -1 }
     }
-    return p.sb.buffered.start(0)
+    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+    }
+    return { b0: -1, bEnd: -1 }
+  }
+  function mseVideoActiveRange (atTime) {
+    if (!p.useMse) return { b0: -1, bEnd: -1 }
+    const buf = p.sb?.buffered
+    if (buf && buf.length > 0) {
+      for (let i = 0; i < buf.length; i++) {
+        const bs = buf.start(i), be = buf.end(i)
+        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
+      }
+      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+        for (let i = 0; i < buf.length; i++) {
+          const bs = buf.start(i), be = buf.end(i)
+          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
+        }
+        return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+      }
+      if (!p.staleMseRange) {
+        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
+      }
+      return { b0: -1, bEnd: -1 }
+    }
+    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
+      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
+    }
+    return { b0: -1, bEnd: -1 }
+  }
+  function computeRebufferExitSec (st) {
+    const dur = st.duration || st.manifest?.duration || 0
+    const base = dur >= 120 ? 0.65 : 0.3
+    const totalBytes = st.entry?.size || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = st.measuredNetBps > 0 ? st.measuredNetBps : 0
+    const rttSec = st.measuredSrttMs > 0 ? (st.measuredSrttMs / 1000) : 0
+    const streak = Math.max(1, st.rebufStreak || 1)
+    const pressure = (mediaBps > 0 && netBps > 0) ? (mediaBps / netBps) : (mediaBps >= 3_000_000 ? 1.0 : 0)
+    let target = base
+    if (pressure > 0.35 || rttSec >= 0.15 || streak > 1) {
+      const cushion = Math.min(5.0, Math.max(base, base + Math.max(0, pressure - 0.35) * 2.5 + rttSec * 2))
+      target = Math.min(8.0, cushion * Math.pow(1.4, Math.min(streak - 1, 3)))
+    }
+    const now = st.freeBaseMedia || 0
+    const rem = dur > 0 ? Math.max(0.25, dur - now - 0.5) : 8.0
+    return Math.min(target, rem, 10.0)
   }
   function enterRebuffer () {
     if (p.rebuffering || !p.primed || p.paused || p.seeking || p.eof || !p.useMse) return
     p.rebuffering = true
+    p.rebufStreak = (p.rebufStreak || 0) + 1
+    p.lastRebufCheckWall = performance.now()
     const hold = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
     p.freeBaseMedia = hold
     p.freeBasePerf = performance.now()
     video.pause()
-    p.audioCtx?.suspend?.().catch(() => {})
+    if (!p.useMseAudio) rampAndSuspendAudio(p)
     syncWorkerClock(hold, !p.paused)
     showStatus('Buffering…')
-    pumpPrefetch(p)
+    if (!p.workerPrefetch) pumpPrefetch(p)
   }
   function maybeExitRebuffer () {
     if (!p.rebuffering || player !== p) return
     syncWorkerClock(p.freeBaseMedia, !p.paused)
   }
+  function resyncAudioToVideo (targetSecs) {
+    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
+    const first = p.audioRing[0]
+    const last = p.audioRing[p.audioRing.length - 1]
+    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+    const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
+    if (!dstGain) {
+      for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+      p.audioNodes.length = 0
+    }
+    p.nextAudioFrame = 0
+    p.nextAudioCtxTime = 0
+    const ctxRate = p.audioCtx.sampleRate || 48000
+    const nowCtx = p.audioCtx.currentTime
+    let cursorFrame = Math.round((nowCtx + 0.02) * ctxRate)
+    let firstStartCtx = cursorFrame / ctxRate
+    let scheduledAny = false
+    for (const seg of p.audioRing) {
+      if (seg.endPts <= targetSecs + 0.005) continue
+      const bufRate = seg.buf.sampleRate || ctxRate
+      const offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate)
+      const off = offSamples / bufRate
+      const rem = seg.buf.duration - off
+      if (rem <= 0.004) continue
+      const startCtx = cursorFrame / ctxRate
+      const remFrames = Math.max(1, Math.round(rem * ctxRate))
+      const node = p.audioCtx.createBufferSource()
+      node.buffer = seg.buf
+      node.connect(dstGain || ensureAudioGenGain(p) || p.gainNode)
+      cursorFrame += remFrames
+      const endCtx = cursorFrame / ctxRate
+      const rec = { node, startCtx, endCtx, pts: seg.pts + off, dur: rem }
+      p.audioNodes.push(rec)
+      node.onended = () => {
+        const idx = p.audioNodes.indexOf(rec)
+        if (idx !== -1) p.audioNodes.splice(idx, 1)
+        if (player === p) p.consumedAudioSec += rec.dur
+      }
+      node.start(startCtx, off)
+      if (!scheduledAny) {
+        firstStartCtx = startCtx
+        p.audioStarted = true
+        p.audioBaseMedia = seg.pts + off
+        p.audioBaseCtx = startCtx
+        scheduledAny = true
+      }
+    }
+    if (!scheduledAny) return false
+    if (dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
+      try {
+        dstGain.gain.cancelScheduledValues?.(nowCtx)
+        dstGain.gain.setValueAtTime(0, nowCtx)
+        dstGain.gain.setValueAtTime(0, firstStartCtx)
+        dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.008)
+        p.audioRecoverEnd = firstStartCtx + 0.008
+      } catch {}
+    }
+    p.nextAudioFrame = cursorFrame
+    p.nextAudioCtxTime = cursorFrame / ctxRate
+    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, firstStartCtx)
+    p.freeBaseMedia = targetSecs
+    p.freeBasePerf = performance.now()
+    return true
+  }
+  function enforceMseAvSync () {
+    if (!p.useMse || p.useMseAudio || !p.primed || p.paused || p.rebuffering || p.eof || video.seeking) return
+    if (document.hidden || effectiveHidden() || video.paused) return
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return
+    if (p.audioStream < 0 || !p.audioStarted || !p.audioCtx || p.audioCtx.state !== 'running') return
+    const vt = video.currentTime
+    const aClock = currentMediaTime()
+    if (!Number.isFinite(vt) || !Number.isFinite(aClock)) return
+    const drift = aClock - vt
+    const { b0, bEnd } = mseActiveRange(vt)
+    const vAhead = (bEnd > vt) ? (bEnd - vt) : 0
+    const pf = performance.now()
+    if ((pf - (p.primedAt || 0)) > 1500 && video.readyState <= 2 && vAhead < 0.12 && drift > 0.45) {
+      enterRebuffer()
+      return
+    }
+    if (Math.abs(drift) > 0.35 && bEnd > 0 && aClock >= b0 && aClock <= bEnd - 0.5 && (pf - (p.lastHardSync || 0)) > 1200) {
+      p.lastHardSync = pf
+      p.lastMseTime = aClock
+      p.lastMseAdvanceWall = pf
+      try { video.currentTime = aClock } catch {}
+      if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
+      if (video.paused) video.play().catch(() => {})
+      return
+    }
+    if (drift < -0.35 && (pf - (p.lastAudioResyncWall || 0)) > 1200) {
+      if (resyncAudioToVideo(vt)) {
+        p.lastAudioResyncWall = pf
+        if (Math.abs(video.playbackRate - 1) > 0.005) video.playbackRate = 1
+        return
+      }
+    }
+    // Preserve native 1.000x 24p cadence within ±120 ms; only apply a gentle 1.02/0.98 nudge
+    // outside ±120 ms, and never speed up a video element with <0.80 s buffered ahead.
+    const desiredRate = (drift > 0.12 && vAhead >= 0.8) ? 1.02 : drift < -0.12 ? 0.98 : Math.abs(drift) < 0.06 ? 1 : (video.playbackRate > 1 && vAhead < 0.5 ? 1 : video.playbackRate)
+    if (Math.abs(video.playbackRate - desiredRate) > 0.005) {
+      video.playbackRate = desiredRate
+    }
+  }
   function applyRebufferExit (snapTo) {
     if (!p.rebuffering || player !== p) return
     p.rebuffering = false
+    p.rebufLastExitWall = performance.now()
     hideStatus()
     p.freeBasePerf = performance.now()
     p.lastMseAdvanceWall = p.freeBasePerf
     if (typeof snapTo === 'number' && snapTo >= 0) {
       try { video.currentTime = snapTo; p.freeBaseMedia = snapTo; p.lastMseTime = snapTo } catch {}
     }
+    const resumeAt = (p.useMse && video.currentTime > 0) ? video.currentTime : p.freeBaseMedia
     if (!p.paused) {
-      if (p.audioCtx) {
-        p.audioCtx.resume().then(() => {
+      if (!p.useMseAudio && p.audioCtx) {
+        const gg = p.audioGenGain
+        if (gg && gg !== p.gainNode && gg.gain && typeof gg.gain.setValueAtTime === 'function') {
+          try {
+            const nowC = p.audioCtx.currentTime
+            if (typeof gg.gain.cancelAndHoldAtTime === 'function') gg.gain.cancelAndHoldAtTime(nowC)
+            else {
+              gg.gain.cancelScheduledValues?.(nowC)
+              gg.gain.setValueAtTime(1, nowC)
+            }
+            if (typeof gg.gain.linearRampToValueAtTime === 'function') {
+              gg.gain.linearRampToValueAtTime(1, nowC + 0.008)
+              p.audioRecoverEnd = nowC + 0.008
+            } else {
+              gg.gain.setValueAtTime(1, nowC)
+            }
+          } catch {}
+        }
+        p.audioGuardStart = 0
+        p.audioGuardEnd = 0
+        let videoStarted = false
+        const startVid = () => {
+          if (videoStarted || player !== p || p.paused || p.rebuffering) return
+          videoStarted = true
+          video.play().catch(() => {})
+        }
+        const vidFallback = typeof setTimeout === 'function' ? setTimeout(startVid, 40) : 0
+        resumeAndRampAudio(p, targetAudioVolume(), () => {
+          clearTimeout(vidFallback)
+          startVid()
           if (player === p && !p.paused && !p.rebuffering) {
-            p.audioBaseMedia = p.freeBaseMedia
-            p.audioBaseCtx = p.audioCtx.currentTime
-            syncWorkerClock(p.freeBaseMedia, true)
+            const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
+            if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
+              const tail = p.pendingAudio.splice(0, p.pendingAudio.length)
+              for (const chunk of tail) {
+                if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
+                else recycleAudioBuf(chunk)
+              }
+            } else {
+              if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
+                const { b0, bEnd } = mseActiveRange(resumeAt)
+                if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) {
+                  try { video.currentTime = curA; p.lastMseTime = curA } catch {}
+                }
+              }
+              if (p.audioNodes.length === 0) {
+                p.audioBaseMedia = resumeAt
+                p.audioBaseCtx = p.audioCtx.currentTime
+              }
+              const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
+              for (const chunk of batch) scheduleAudioChunk(chunk)
+            }
+            syncWorkerClock(currentMediaTime(), true)
           }
-        }).catch(() => {})
+        })
+      } else {
+        video.play().catch(() => {})
       }
-      video.play().catch(() => {})
-      syncWorkerClock(p.freeBaseMedia, true)
+      syncWorkerClock(resumeAt, true)
     }
   }
 
@@ -11250,32 +14721,287 @@ function openPlayer (entry, at = 0) {
     if (p.primed || !p.manifest) return
     const rules = p.manifest.rules
     const minSwFrames = rules?.minSwPrimeFrames ?? 2
-    const minAudioSec = rules?.minAudioPrimeSec ?? 0.01
-    const vReady = p.videoStream < 0 || (p.useMse ? (p.mseReady && video.readyState >= 2) : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
-    const aReady = p.audioStream < 0 || pendingAudioSec() >= minAudioSec || p.eof
+    const totalBytes = p.entry?.size || 0
+    const dur = p.duration || p.manifest?.duration || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
+    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    const baseAudioSec = rules?.minAudioPrimeSec ?? 0.01
+    const minAudioSec = pressure > 0.2
+      ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3))
+      : baseAudioSec
+    const mseReadyWaitMs = p.mseReadyAt ? (performance.now() - p.mseReadyAt) : 0
+    const mseDecReady = p.mseReady && (video.readyState >= 3 || (video.readyState >= 2 && mseReadyWaitMs >= 120))
+    if (p.useMse && p.mseReady && video.readyState === 2 && !p.mseDecodeReadyTimer && !p.eof) {
+      p.mseDecodeReadyTimer = setTimeout(() => {
+        p.mseDecodeReadyTimer = 0
+        if (player === p && !p.primed) tryPrime()
+      }, 125)
+    }
+    const vReady = p.videoStream < 0 || (p.useMse ? mseDecReady : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
+    const aReady = p.audioStream < 0 || (p.useMseAudio ? p.mseReady : pendingAudioSec() >= minAudioSec) || p.eof
     if (!vReady || !aReady) return
+    if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
     p.primed = true
+    p.trackRevert = null
+    p.primedAt = performance.now()
     hideStatus()
-    p.freeBasePerf = performance.now()
-    while (p.pendingAudio.length > 0) scheduleAudioChunk(p.pendingAudio.shift())
+    p.freeBasePerf = p.primedAt
+    p.lastMseAdvanceWall = p.primedAt
+    const flushPrimedAudio = () => {
+      p.primingAudioFlush = false
+      if (player !== p || p.paused || p.rebuffering || p.useMseAudio) return
+      const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
+      for (const chunk of batch) scheduleAudioChunk(chunk)
+    }
     if (p.useMse && !p.paused) {
       p.lastMseTime = video.currentTime
-      video.play().catch(() => {})
+      if (p.useMseAudio) {
+        const playP = video.play()
+        if (playP && typeof playP.catch === 'function') {
+          playP.catch(err => {
+            if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p)
+          })
+        }
+      } else {
+        p.primingAudioFlush = true
+        let playP = null
+        try { playP = video.play() } catch {}
+        if (playP && typeof playP.then === 'function') {
+          let flushed = false
+          const once = () => { if (!flushed) { flushed = true; flushPrimedAudio() } }
+          playP.then(once, once)
+          if (typeof setTimeout === 'function') setTimeout(once, 80)
+        } else {
+          flushPrimedAudio()
+        }
+      }
+    } else {
+      flushPrimedAudio()
     }
     syncWorkerClock(currentMediaTime(), !p.paused)
+    if (p.useMse && (p.staleMseRange || (p.sb && p.sb.buffered.length > 1))) drainMseQueue()
+    if (p.useMseAudio && (p.staleMseAudioRange || (p.audioSb && p.audioSb.buffered.length > 1))) drainMseAudioQueue()
   }
 
   video.onloadeddata = () => { if (player === p) { $('pBackdrop')?.classList.remove('vis'); tryPrime() } }
   video.oncanplay = () => { if (player === p) { $('pBackdrop')?.classList.remove('vis'); tryPrime() } }
+  video.onseeked = () => { if (player === p) tryPrime() }
+
+  function canInstantInBufferSeek (targetSecs) {
+    if (!p.useMse || !p.primed || p.rebuffering || !p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.pendingClearAll) return false
+    let rangeEnd = -1
+    for (let i = 0; i < p.sb.buffered.length; i++) {
+      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
+      if (targetSecs >= bs && targetSecs <= be - 0.15) { rangeEnd = be; break }
+    }
+    if (rangeEnd < 0) return false
+    if (p.audioStream >= 0) {
+      if (p.useMseAudio) {
+        if (!p.audioSb || p.audioSb.updating || p.pendingAudioClearAll) return false
+        let aOk = false
+        for (let i = 0; i < p.audioSb.buffered.length; i++) {
+          const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+          if (targetSecs >= bs && be >= Math.min(targetSecs + 0.35, rangeEnd - 0.15)) { aOk = true; break }
+        }
+        return aOk
+      }
+      if (!p.audioCtx || p.audioRing.length === 0) return false
+      const first = p.audioRing[0]
+      const last = p.audioRing[p.audioRing.length - 1]
+      if (targetSecs < first.pts - 0.06) return false
+      if (last.endPts < Math.min(targetSecs + 0.35, rangeEnd - 0.15)) return false
+      if (last.endPts < p.lastAudioPts - 0.5) return false
+    }
+    return true
+  }
+  p.canInstantInBufferSeek = canInstantInBufferSeek
+
+  function tryInstantInBufferSeek (targetSecs) {
+    if (!canInstantInBufferSeek(targetSecs)) return false
+    if (p.useMseAudio) {
+      p.freeBaseMedia = targetSecs
+      p.freeBasePerf = performance.now()
+      p.lastMseTime = targetSecs
+      p.lastMseAdvanceWall = p.freeBasePerf
+      try { video.currentTime = targetSecs } catch {}
+      if (!p.paused && video.paused) video.play().catch(() => {})
+      hideStatus()
+      syncWorkerClock(targetSecs, !p.paused, { setAudioQueued: mseAudioBufferedAhead(targetSecs) })
+      return true
+    }
+    const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
+    if (!dstGain) {
+      for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
+      p.audioNodes.length = 0
+    }
+    p.pendingAudio.length = 0
+    p.nextAudioFrame = 0
+    p.nextAudioCtxTime = 0
+    let newAudioQueued = 0
+    if (p.audioStream >= 0 && p.audioCtx && p.gainNode) {
+      const ctxRate = p.audioCtx.sampleRate || 48000
+      const nowCtx = p.audioCtx.currentTime
+      let cursorFrame = Math.round((nowCtx + 0.015) * ctxRate)
+      let firstStartCtx = cursorFrame / ctxRate
+      let scheduledAny = false
+      for (const seg of p.audioRing) {
+        if (seg.endPts <= targetSecs + 0.005) continue
+        const bufRate = seg.buf.sampleRate || ctxRate
+        const rawOff = Math.max(0, targetSecs - seg.pts)
+        const offsetSamples = Math.round(rawOff * bufRate)
+        const offsetInBuf = offsetSamples / bufRate
+        const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate)
+        const playSamples = totalSamples - offsetSamples
+        const playDur = seg.buf.duration - offsetInBuf
+        if (playDur <= 0.005 || playSamples <= 0) continue
+        const node = p.audioCtx.createBufferSource()
+        node.buffer = seg.buf
+        node.connect(dstGain || p.gainNode)
+        const startCtx = cursorFrame / ctxRate
+        const stepFrames = bufRate === ctxRate ? playSamples : Math.round(playDur * ctxRate)
+        cursorFrame += stepFrames
+        if (!scheduledAny) { firstStartCtx = startCtx; scheduledAny = true }
+        const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + offsetInBuf, dur: playDur }
+        p.audioNodes.push(rec)
+        node.onended = () => {
+          const idx = p.audioNodes.indexOf(rec)
+          if (idx !== -1) p.audioNodes.splice(idx, 1)
+          if (player === p) p.consumedAudioSec += rec.dur
+        }
+        node.start(startCtx, offsetInBuf)
+        newAudioQueued += playDur
+      }
+      p.nextAudioFrame = scheduledAny ? cursorFrame : 0
+      p.nextAudioCtxTime = scheduledAny ? cursorFrame / ctxRate : 0
+      if (scheduledAny && dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
+        try {
+          dstGain.gain.cancelScheduledValues?.(nowCtx)
+          dstGain.gain.setValueAtTime(0, nowCtx)
+          dstGain.gain.setValueAtTime(0, firstStartCtx)
+          dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.005)
+        } catch {}
+      }
+      p.audioStarted = scheduledAny
+      if (scheduledAny) p.hasPlayedAudioOnce = true
+      p.audioBaseMedia = targetSecs
+      p.audioBaseCtx = firstStartCtx
+    }
+    p.freeBaseMedia = targetSecs
+    p.freeBasePerf = performance.now()
+    p.lastMseTime = targetSecs
+    p.lastMseAdvanceWall = p.freeBasePerf
+    p.lastHardSync = p.freeBasePerf
+    try { video.currentTime = targetSecs } catch {}
+    if (!p.paused && video.paused) video.play().catch(() => {})
+    hideStatus()
+    syncWorkerClock(targetSecs, !p.paused, { setAudioQueued: newAudioQueued })
+    return true
+  }
+  p.tryInstantInBufferSeek = tryInstantInBufferSeek
+
+  function reuseOrSetupMse (startAt) {
+    p.mseReusedSb = false
+    p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+    p.mseNewStart = null
+    p.mseNewEnd = null
+    p.mseInFlightItem = null
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseAudioSeekAppended = false
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
+    p.mseAudioInFlightItem = null
+    const wantAudioSb = Boolean(p.useMseAudio && p.audioStream >= 0)
+    const audioSbMatches = wantAudioSb === Boolean(p.audioSb)
+    if (p.ms?.readyState === 'open' && p.sb && audioSbMatches) {
+      try {
+        video.pause()
+        video.playbackRate = 1
+        p.mseQueue.length = 0
+        p.mseKeyframes = []
+        p.mseReady = false
+        p.mseStartAt = startAt
+        p.pendingEvictTo = 0
+        let abortedUpdating = false
+        if (p.sb.updating) {
+          p.sb.abort()
+          abortedUpdating = true
+        }
+        if (p.audioSb && p.audioSb.updating) {
+          p.audioSb.abort()
+        }
+        if (p.mseLazyClear) {
+          p.pendingClearAll = false
+          p.pendingAudioClearAll = false
+          if (p.sb.buffered.length > 0) {
+            p.staleMseRange = {
+              start: p.sb.buffered.start(0),
+              end: p.sb.buffered.end(p.sb.buffered.length - 1)
+            }
+          } else {
+            p.staleMseRange = null
+          }
+          if (p.audioSb && p.audioSb.buffered.length > 0) {
+            p.staleMseAudioRange = {
+              start: p.audioSb.buffered.start(0),
+              end: p.audioSb.buffered.end(p.audioSb.buffered.length - 1)
+            }
+          } else {
+            p.staleMseAudioRange = null
+          }
+          p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
+        } else {
+          if (p.sb.buffered.length > 0) {
+            const removeEnd = Math.max(p.duration || 0, p.sb.buffered.end(p.sb.buffered.length - 1) + 10)
+            p.pendingClearAll = true
+            p.sb.remove(0, removeEnd)
+          } else {
+            p.pendingClearAll = false
+          }
+          if (p.audioSb && p.audioSb.buffered.length > 0) {
+            const removeEnd = Math.max(p.duration || 0, p.audioSb.buffered.end(p.audioSb.buffered.length - 1) + 10)
+            p.pendingAudioClearAll = true
+            p.audioSb.remove(0, removeEnd)
+          } else {
+            p.pendingAudioClearAll = false
+          }
+        }
+        return
+      } catch {
+        p.pendingClearAll = false
+        p.pendingAudioClearAll = false
+        p.staleMseRange = null
+        p.staleMseAudioRange = null
+      }
+    }
+    setupMse(startAt)
+  }
 
   function resetMediaOutputs (targetSecs) {
-    for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
-    p.audioNodes.length = 0
+    rotateAudioGenGain(p, true)
+    p.audioRing.length = 0
+    p.lastAudioPts = 0
     p.pendingAudio.length = 0
+    p.nextAudioFrame = 0
     p.nextAudioCtxTime = 0
+    p.audioResampler = createAudioResampler()
     p.audioStarted = false
+    p.hasPlayedAudioOnce = false
+    p.seekAudioPrime = true
     p.primed = false
+    p.primedAt = 0
+    p.primingAudioFlush = false
+    p.audioResuming = false
+    p.audioRecoverEnd = 0
+    if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+    if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
+    p.mseReadyAt = 0
     p.rebuffering = false
+    p.rebufStreak = 0
+    p.rebufLastExitWall = 0
     p.returnSyncPending = false
     p.audioBaseMedia = targetSecs
     p.freeBaseMedia = targetSecs
@@ -11285,53 +15011,177 @@ function openPlayer (entry, at = 0) {
     p.workerGlPrimed = false
     p.lastSwPts = null
     p.lastDrawWall = 0
+    p.lastMseAdvanceWall = 0
     p.lastHardSync = 0
+    p.mseSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+    p.mseNewStart = null
+    p.mseNewEnd = null
+    p.mseInFlightItem = null
+    p.mseQuotaBackpressure = false
+    p.lastClockSec = -1
     p.consumedVideoSec = 0
     p.consumedAudioSec = 0
+    for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
     p.subCues.length = 0
+    p.lastSubBmp = null
+    p.lastSubRect = null
+    p.subBackfillPending = false
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
-    if (p.useMse) setupMse(targetSecs)
+    if (subCanvas.style) subCanvas.style.visibility = 'hidden'
+    if (p.useMse) reuseOrSetupMse(targetSecs)
   }
   p.resetMediaOutputs = resetMediaOutputs
 
   function finalizeMsePrimeIfReady () {
     if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0) return
-    const bStart = p.sb.buffered.start(0)
-    const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
-    // Wait until buffered segments actually reach the target timestamp inside a long GOP (or EOF)
-    const minMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
-    if (bEnd >= p.mseStartAt + minMseLead || (p.eof && !p.sb.updating && p.mseQueue.length === 0)) {
+    if (!p.mseSeekAppended) return
+    const pickActiveRange = (sb, newStart, newEnd, staleRange) => {
+      const hasNew = typeof newStart === 'number' && typeof newEnd === 'number'
+      for (let i = 0; i < sb.buffered.length; i++) {
+        const rs = sb.buffered.start(i)
+        const re = sb.buffered.end(i)
+        if (hasNew) {
+          if (re < newStart - 0.15 || rs > newEnd + 0.15) continue
+          const isPureStale = Boolean(
+            staleRange &&
+            rs >= staleRange.start - 0.05 &&
+            re <= staleRange.end + 0.05 &&
+            (newEnd > staleRange.end + 0.15 || newStart < staleRange.start - 0.15)
+          )
+          if (isPureStale) continue
+          return { start: rs, end: re }
+        }
+        if (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5) {
+          const isPureStale = Boolean(
+            staleRange &&
+            rs >= staleRange.start - 0.05 &&
+            re <= staleRange.end + 0.05 &&
+            (p.mseStartAt < staleRange.start - 0.15 || p.mseStartAt > staleRange.end + 0.15)
+          )
+          if (isPureStale) continue
+          return { start: rs, end: re }
+        }
+      }
+      return null
+    }
+    const vRange = pickActiveRange(p.sb, p.mseNewStart, p.mseNewEnd, p.staleMseRange)
+    if (!vRange) return
+    const bStart = vRange.start
+    const bEnd = vRange.end
+    const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
+    const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0 && (!p.useMseAudio || (!p.audioSb?.updating && (!p.mseAudioQueue || p.mseAudioQueue.length === 0)))
+    if (bEnd < p.mseStartAt + baseMseLead && !eofDone) return
+    // Paint the seek/open target frame immediately when Seg 0 covers p.mseStartAt so visuals respond
+    // on the first segment while the physical bitrate-vs-throughput runway builds before unpausing.
+    const vSnap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
+    if (!p.msePaintedSeek) {
+      p.msePaintedSeek = true
+      p.msePaintedAt = performance.now()
+      video.currentTime = vSnap
+      p.lastMseTime = vSnap
+    }
+    let jointStart = Math.max(bStart, p.mseStartAt)
+    let jointEnd = bEnd
+    if (p.useMseAudio && p.audioStream >= 0) {
+      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) {
+        if (!eofDone) return
+      } else {
+        const aRange = pickActiveRange(p.audioSb, p.mseAudioNewStart, p.mseAudioNewEnd, p.staleMseAudioRange)
+        if (!aRange) {
+          if (!eofDone) return
+        } else {
+          jointStart = Math.max(bStart, aRange.start, p.mseStartAt)
+          jointEnd = Math.min(bEnd, aRange.end)
+          // Align currentTime to the playable intersection of video + audio so Chromium MSE never
+          // waits on a tiny leading audio offset (e.g. 20-50 ms MKV interleave skew after a seek).
+          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) {
+            video.currentTime = jointStart
+            p.lastMseTime = jointStart
+          }
+        }
+      }
+    }
+    const waitElapsed = p.msePaintedAt ? (performance.now() - p.msePaintedAt) : 0
+    // Physical start gate: derive required pre-unpause runway from media bitrate vs measured link
+    // throughput and RTT, eliminating file-size and duration magic thresholds.
+    const totalBytes = p.entry?.size || 0
+    const dur = p.duration || p.manifest?.duration || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
+    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
+    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    let targetLead = baseMseLead
+    let capMs = 0
+    if (pressure > 0.2 || rttSec >= 0.15) {
+      const idealLead = Math.min(1.25, Math.max(baseMseLead, baseMseLead + pressure * 0.85 + rttSec * 2))
+      capMs = Math.round(Math.max(400, idealLead * 1650))
+      targetLead = waitElapsed >= capMs ? Math.max(baseMseLead, idealLead * 0.55) : idealLead
+    }
+    const anchorT = Math.min(jointStart, jointEnd)
+    if (jointEnd >= anchorT + targetLead || eofDone) {
+      if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
       p.mseReady = true
-      const snap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
-      video.currentTime = snap
-      p.lastMseTime = snap
+      p.mseReadyAt = performance.now()
       p.lastHardSync = 0
       tryPrime()
+    } else if (capMs > 0 && !p.msePrimeWaitTimer) {
+      const rem = Math.max(16, Math.round(capMs - waitElapsed + 5))
+      p.msePrimeWaitTimer = setTimeout(() => {
+        p.msePrimeWaitTimer = 0
+        if (player === p) finalizeMsePrimeIfReady()
+      }, rem)
     }
   }
 
   function setupMse (startAt) {
     video.pause()
     video.playbackRate = 1
-    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+    const vol = Number($('pVol').value) / 100
+    video.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
+    video.muted = p.useMseAudio ? ($('pMuteBtn').dataset.muted === '1') : true
     p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
     p.mseKeyframes = []
     p.sb = null
+    p.audioSb = null
     p.mseReady = false
+    p.mseSeekAppended = false
+    p.mseAudioSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+    p.mseNewStart = null
+    p.mseNewEnd = null
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    p.mseReusedSb = false
+    p.mseInitSentStream = -1
+    p.staleMseRange = null
+    p.staleMseAudioRange = null
+    p.pendingClearAll = false
+    p.pendingAudioClearAll = false
     p.mseStartAt = startAt
     const MS = window.MediaSource || window.ManagedMediaSource
-    if (!MS || !p.manifest?.mseType) { fallbackSw(startAt); return }
+    if (!MS || !p.manifest?.mseType) {
+      p.preOpenedMs = false
+      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
+      fallbackSw(startAt)
+      return
+    }
     const mime = p.manifest.mseType
-    if (!MS.isTypeSupported(mime)) { fallbackSw(startAt); return }
-    const ms = new MS()
-    p.ms = ms
-    p.msUrl = URL.createObjectURL(ms)
-    video.style.display = 'block'
-    canvas.style.display = 'none'
-    glCanvas.style.display = 'none'
-    video.src = p.msUrl
-    ms.addEventListener('sourceopen', () => {
+    if (!MS.isTypeSupported(mime)) {
+      p.preOpenedMs = false
+      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
+      fallbackSw(startAt)
+      return
+    }
+    const attachSb = (ms) => {
       if (player !== p || p.ms !== ms) return
       try {
         const sb = ms.addSourceBuffer(mime)
@@ -11339,6 +15189,39 @@ function openPlayer (entry, at = 0) {
         p.sb = sb
         sb.addEventListener('updateend', () => {
           if (player !== p || p.sb !== sb || p.ms?.readyState !== 'open') return
+          if (p.pendingClearAll) p.pendingClearAll = false
+          const doneItem = p.mseInFlightItem
+          p.mseInFlightItem = null
+          if (p.mseQuotaBackpressure && p.mseQueue.length < 8) p.mseQuotaBackpressure = false
+          if (doneItem && doneItem.type === 'mseSeg' && doneItem.seq === p.seq) {
+            p.mseSeekAppended = true
+            if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
+              p.mseNewStart = p.mseNewStart === null ? doneItem.start : Math.min(p.mseNewStart, doneItem.start)
+            }
+            if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
+              p.mseNewEnd = p.mseNewEnd === null ? doneItem.end : Math.max(p.mseNewEnd, doneItem.end)
+            }
+          }
+          if (
+            doneItem &&
+            doneItem.type === 'mseSeg' &&
+            !doneItem.merged &&
+            doneItem.buf instanceof ArrayBuffer &&
+            doneItem.buf.byteLength > 0 &&
+            doneItem.buf.byteLength <= 6 * 1024 * 1024
+          ) {
+            const recycleBuf = doneItem.buf
+            doneItem.buf = null
+            try {
+              worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf])
+            } catch (err) {
+              console.debug('recycleMse failed:', err)
+            }
+          }
+          if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+            clearTimeout(p.rebufferDebounceTimer)
+            p.rebufferDebounceTimer = 0
+          }
           finalizeMsePrimeIfReady()
           maybeExitRebuffer()
           drainMseQueue()
@@ -11348,10 +15231,124 @@ function openPlayer (entry, at = 0) {
           }
         })
         drainMseQueue()
+        if (p.useMseAudio && p.audioStream >= 0) {
+          try {
+            const asb = ms.addSourceBuffer('audio/mp4; codecs="flac"')
+            asb.mode = 'segments'
+            p.audioSb = asb
+            asb.addEventListener('updateend', () => {
+              if (player !== p || p.audioSb !== asb || p.ms?.readyState !== 'open') return
+              if (p.pendingAudioClearAll) p.pendingAudioClearAll = false
+              const doneItem = p.mseAudioInFlightItem
+              p.mseAudioInFlightItem = null
+              if (doneItem && doneItem.type === 'mseAudioSeg' && doneItem.seq === p.seq) {
+                p.mseAudioSeekAppended = true
+                if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
+                  p.mseAudioNewStart = p.mseAudioNewStart === null ? doneItem.start : Math.min(p.mseAudioNewStart, doneItem.start)
+                }
+                if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
+                  p.mseAudioNewEnd = p.mseAudioNewEnd === null ? doneItem.end : Math.max(p.mseAudioNewEnd, doneItem.end)
+                }
+              }
+              if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+                clearTimeout(p.rebufferDebounceTimer)
+                p.rebufferDebounceTimer = 0
+              }
+              finalizeMsePrimeIfReady()
+              maybeExitRebuffer()
+              drainMseAudioQueue()
+            })
+            drainMseAudioQueue()
+          } catch {
+            p.useMseAudio = false
+            p.audioSb = null
+            video.muted = true
+            ensureFallbackAudio()
+            seekTo(currentMediaTime(), { forceFull: true })
+          }
+        }
       } catch {
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
-    }, { once: true })
+    }
+    if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
+      p.preOpenedMs = false
+      const ms = p.ms
+      if (ms.readyState === 'open') attachSb(ms)
+      else ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
+      return
+    }
+    p.preOpenedMs = false
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+    const ms = new MS()
+    p.ms = ms
+    p.msUrl = URL.createObjectURL(ms)
+    video.style.display = 'block'
+    canvas.style.display = 'none'
+    glCanvas.style.display = 'none'
+    video.src = p.msUrl
+    ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
+  }
+
+  function takeMseBatch (queue, segType, seq, maxBytes, allowBatch) {
+    let first = null
+    while (queue.length > 0) {
+      const cand = queue.shift()
+      if (!cand || (cand.seq && cand.seq !== seq)) continue
+      first = cand
+      break
+    }
+    if (!first) return null
+    if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) {
+      return { item: first, batch: [first] }
+    }
+    const getByteLen = (it) => {
+      if (typeof it.byteLen === 'number') return it.byteLen
+      if (it.buf) return it.buf.byteLength || 0
+      return 0
+    }
+    const batch = [first]
+    let totalBytes = getByteLen(first)
+    let curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
+    while (queue.length > 0) {
+      const nxt = queue[0]
+      if (!nxt || !nxt.buf || nxt.type !== segType) break
+      if (nxt.seq && nxt.seq !== first.seq) break
+      const nxtBytes = getByteLen(nxt)
+      if (nxtBytes <= 0 || totalBytes + nxtBytes > maxBytes) break
+      if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) {
+        break
+      }
+      queue.shift()
+      batch.push(nxt)
+      totalBytes += nxtBytes
+      if (typeof nxt.end === 'number' && Number.isFinite(nxt.end)) curEnd = nxt.end
+    }
+    if (batch.length === 1) return { item: first, batch }
+    const merged = new Uint8Array(totalBytes)
+    let off = 0
+    for (let i = 0; i < batch.length; i++) {
+      const len = getByteLen(batch[i])
+      const view = batch[i].buf instanceof Uint8Array
+        ? batch[i].buf.subarray(0, len)
+        : new Uint8Array(batch[i].buf, 0, len)
+      merged.set(view, off)
+      off += view.byteLength
+    }
+    const last = batch[batch.length - 1]
+    return {
+      item: {
+        type: segType,
+        seq: first.seq,
+        start: first.start,
+        end: last.end,
+        buf: merged.buffer,
+        byteLen: totalBytes,
+        merged: true,
+        retries: first.retries || 0
+      },
+      batch
+    }
   }
 
   function safeMseEvictCut (now, keepBehind) {
@@ -11376,66 +15373,351 @@ function openPlayer (entry, at = 0) {
     try { p.sb.remove(0, cut); return true } catch { return false }
   }
 
+  function removeDisjointMseRange (now) {
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length <= 1) return false
+    let best = null
+    for (let i = 0; i < p.sb.buffered.length; i++) {
+      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
+      if (be < now - 2 || bs > now + 6) {
+        const span = be - bs
+        if (!best || span > best.span) best = { bs, be, span }
+      }
+    }
+    if (!best) return false
+    try { p.sb.remove(best.bs, best.be); return true } catch { return false }
+  }
+
+  function clearStaleMseRangeIfSafe (force = false) {
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating) return false
+    const now = p.primed ? currentMediaTime() : p.mseStartAt
+    if (!force && (!p.primed || p.mseQueue.length > 0 || (mseBufferedAhead(now) < 2.0 && !p.eof))) return false
+    if (p.staleMseRange) {
+      const { start, end } = p.staleMseRange
+      p.staleMseRange = null
+      if (end <= now - 2 || start >= now + 6) {
+        try { p.sb.remove(start, end); return true } catch {}
+      } else if (start < now - 2) {
+        try { p.sb.remove(start, now - 2); return true } catch {}
+      }
+    }
+    return removeDisjointMseRange(now)
+  }
+
   function drainMseQueue () {
-    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating) return
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.pendingClearAll) return
     if (p.pendingEvictTo > 0) {
       const cut = p.pendingEvictTo
       p.pendingEvictTo = 0
       if (applyMseEvict(cut)) return
     }
-    if (p.mseQueue.length > 0) {
-      const buf = p.mseQueue.shift()
+    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function') {
+      if (evictMseVideoRange(currentMediaTime())) return
+    }
+    while (p.mseQueue.length > 0) {
+      const taken = takeMseBatch(p.mseQueue, 'mseSeg', p.seq, 4 * 1024 * 1024, !p.mseQuotaBackpressure)
+      if (!taken) break
+      const { item, batch } = taken
+      const rawBuf = (item && item.buf) ? item.buf : item
+      let appendBuf = rawBuf
+      if (
+        rawBuf instanceof ArrayBuffer &&
+        item &&
+        typeof item.byteLen === 'number' &&
+        item.byteLen >= 0 &&
+        item.byteLen < rawBuf.byteLength
+      ) {
+        appendBuf = new Uint8Array(rawBuf, 0, item.byteLen)
+      }
       try {
-        p.sb.appendBuffer(buf)
+        p.mseInFlightItem = (item && item.buf) ? item : null
+        p.sb.appendBuffer(appendBuf)
       } catch (err) {
+        p.mseInFlightItem = null
         // High-bitrate 4K remuxes can brush SourceBuffer QuotaExceededError on bitrate spikes; ask Rust
         // (pt_ctrl_evict_cut / rustMaxEvictCap) for the keyframe-safe cutoff instead of removing activeKf.
         if (err?.name === 'QuotaExceededError') {
-          buf.__retries = (buf.__retries || 0) + 1
-          if (p.sb.buffered.length > 0 && buf.__retries <= 4) {
+          let retries = 0
+          const lead = batch[0]
+          if (lead && lead.buf) {
+            lead.retries = (lead.retries || 0) + 1
+            retries = lead.retries
+          } else {
+            rawBuf.__retries = (rawBuf.__retries || 0) + 1
+            retries = rawBuf.__retries
+          }
+          p.mseQuotaBackpressure = true
+          if (p.staleMseRange || p.sb.buffered.length > 1) {
+            p.mseQueue.unshift(...batch)
+            if (clearStaleMseRangeIfSafe(true)) return
+            p.mseQueue.splice(0, batch.length)
+          }
+          if (p.sb.buffered.length > 0 && retries <= 6) {
             const now = p.primed ? currentMediaTime() : p.mseStartAt
-            const keepBehind = Math.max(1.5, 5 - buf.__retries)
+            const keepBehind = Math.max(1.5, 5 - retries)
             const b0 = p.sb.buffered.start(0)
             const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
             p.worker?.postMessage({ cmd: 'evictCut', now, keepBehind, b0, bEnd })
             const cut = safeMseEvictCut(now, keepBehind)
             if (cut > 0) {
-              p.mseQueue.unshift(buf)
+              p.mseQueue.unshift(...batch)
               if (applyMseEvict(cut)) return
+              p.mseQueue.splice(0, batch.length)
             }
           }
           if (p.primed) {
-            if (p.mseQueue.length < 24) p.mseQueue.unshift(buf)
+            p.mseQueue.unshift(...batch)
+            syncWorkerClock(currentMediaTime(), !p.paused, { cmd: 'consumed', videoSec: 0, audioSec: 0, credit: 0 })
             setTimeout(() => { if (player === p) drainMseQueue() }, 250)
             return
           }
         }
-        fallbackSw(currentMediaTime())
+        recoverMse(currentMediaTime())
       }
+      return
     }
+    if (p.primed && (p.staleMseRange || p.sb.buffered.length > 1)) clearStaleMseRangeIfSafe()
   }
   p.drainMseQueue = drainMseQueue
+
+  function evictMseVideoRange (now) {
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0) return false
+    if (!Number.isFinite(now)) return false
+    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0
+    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
+    const highBitrate = mediaBps >= 5_000_000
+    const triggerSec = highBitrate ? 3.0 : 6.0
+    const keepBehind = highBitrate ? 1.5 : 3.0
+    const b0 = p.sb.buffered.start(0)
+    if (now - b0 <= triggerSec) return false
+    const cut = safeMseEvictCut(now, keepBehind)
+    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0)
+      ? Math.min(cut, video.currentTime - 0.5)
+      : cut
+    if (safeCut > b0 + 0.5) {
+      try {
+        p.sb.remove(0, safeCut)
+        return true
+      } catch (err) {
+        console.debug('evictMseVideoRange remove failed:', err)
+      }
+    }
+    return false
+  }
+
+  function evictMseAudioRange (now, force = false) {
+    if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.audioSb.buffered.length === 0) return false
+    if (p.staleMseAudioRange) {
+      const { start, end } = p.staleMseAudioRange
+      p.staleMseAudioRange = null
+      if (end <= now - 2 || start >= now + 6) {
+        try {
+          p.audioSb.remove(start, end)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange stale remove failed:', err)
+        }
+      } else if (start < now - 2) {
+        try {
+          p.audioSb.remove(start, now - 2)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange stale trim failed:', err)
+        }
+      }
+    }
+    if (p.audioSb.buffered.length > 1) {
+      for (let i = 0; i < p.audioSb.buffered.length; i++) {
+        const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
+        if (be < now - 2 || bs > now + 6 || (force && bs > now + 2)) {
+          try {
+            p.audioSb.remove(bs, be)
+            return true
+          } catch (err) {
+            console.debug('evictMseAudioRange disjoint remove failed:', err)
+          }
+        }
+      }
+    }
+    const b0 = p.audioSb.buffered.start(0)
+    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0
+    const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
+    let audioTrigger = 6.0
+    let audioKeep = 4.0
+    if (highBitrate) {
+      audioTrigger = force ? 2.5 : 3.5
+      audioKeep = 1.5
+    } else if (force) {
+      audioTrigger = 4.0
+    }
+    if (now - b0 > audioTrigger) {
+      const cut = Math.max(b0 + 0.5, now - audioKeep)
+      if (cut > b0 + 0.2 && cut < now - 0.5) {
+        try {
+          p.audioSb.remove(0, cut)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange trim failed:', err)
+        }
+      }
+    }
+    if (force && now - b0 > 1.5) {
+      const cut = now - 1.0
+      if (cut > b0 + 0.2) {
+        try {
+          p.audioSb.remove(0, cut)
+          return true
+        } catch (err) {
+          console.debug('evictMseAudioRange force trim failed:', err)
+        }
+      }
+    }
+    return false
+  }
+
+  function drainMseAudioQueue () {
+    if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.pendingAudioClearAll) return
+    const now = p.primed ? currentMediaTime() : p.mseStartAt
+    if (p.primed && p.audioSb.buffered.length > 0 && evictMseAudioRange(now, false)) return
+    while (p.mseAudioQueue.length > 0) {
+      const taken = takeMseBatch(p.mseAudioQueue, 'mseAudioSeg', p.seq, 512 * 1024, true)
+      if (!taken) break
+      const { item, batch } = taken
+      try {
+        p.mseAudioInFlightItem = item
+        p.audioSb.appendBuffer(item.buf)
+      } catch (err) {
+        p.mseAudioInFlightItem = null
+        if (err?.name === 'QuotaExceededError' && p.audioSb.buffered.length > 0) {
+          const lead = batch[0]
+          lead.retries = (lead.retries || 0) + 1
+          if (lead.retries <= 6) {
+            p.mseAudioQueue.unshift(...batch)
+            if (p.mseAudioQueue.length > 64) {
+              syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
+            }
+            if (evictMseAudioRange(now, true)) return
+            syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
+            setTimeout(() => { if (player === p) drainMseAudioQueue() }, 200)
+            return
+          }
+        }
+        p.useMseAudio = false
+        p.audioSb = null
+        video.muted = true
+        ensureFallbackAudio()
+        seekTo(currentMediaTime(), { forceFull: true })
+      }
+      return
+    }
+  }
+  p.drainMseAudioQueue = drainMseAudioQueue
 
   function fallbackSw (atSecs) {
     if (!p.useMse && (canvas.style.display === 'block' || glCanvas.style.display === 'block')) return
     p.useMse = false
+    p.useMseAudio = false
     p.sb = null
+    p.audioSb = null
     p.ms = null
     p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
     p.mseReady = false
+    p.mseSeekAppended = false
+    p.mseAudioSeekAppended = false
+    p.msePaintedSeek = false
+    p.msePaintedAt = 0
+    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+    p.mseNewStart = null
+    p.mseNewEnd = null
+    p.mseAudioNewStart = null
+    p.mseAudioNewEnd = null
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    p.mseReusedSb = false
+    p.mseInitSentStream = -1
+    p.staleMseRange = null
+    p.staleMseAudioRange = null
     video.pause()
+    video.muted = true
     video.removeAttribute('src')
     video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     video.style.display = 'none'
+    stopDoviP5(p)
+    ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
+    syncFrameTimer()
     updateBadge()
     p.seq = ++openCounter
     resetMediaOutputs(atSecs)
-    p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, allowWebCodecs: p.allowWebCodecs })
+    p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  video.onerror = () => { if (player === p && p.useMse) fallbackSw(currentMediaTime()) }
+  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
+  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
+  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
+  function recoverMse (atSecs) {
+    if (player !== p || !p.useMse) return
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
+      fallbackSw(atSecs)
+      return
+    }
+    if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
+    if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
+      p.useMse = false
+      p.paused = true
+      p.playbackFailed = true
+      $('pPlayBtn').textContent = 'Play'
+      $('pMiniPlay').textContent = 'Play'
+      teardownMse()
+      syncWorkerClock(atSecs, false)
+      rampAndSuspendAudio(p)
+      showStatus('Playback error: this video keeps failing to decode in this browser', true)
+      $('pBadge').textContent = 'Can’t play this file'
+      return
+    }
+    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
+    const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
+    p.mseRecoverTries++
+    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
+    const target = kf ?? from
+    p.mseRecoverAt = target
+    teardownMse()
+    seekTo(target, { forceFull: true, snapKeyframe: true })
+  }
+  p.recoverMse = recoverMse
+
+  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
+  function noteMseKeyframe (pts) {
+    const kfs = p.mseKeyframes
+    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    if (Math.abs(pts - last) < 0.001) return
+    if (pts > last) kfs.push(pts)
+    else {
+      const at = kfs.findIndex(k => k >= pts)
+      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
+    }
+    if (kfs.length > 512) kfs.shift()
+  }
+
+  function teardownMse () {
+    p.sb = null
+    p.audioSb = null
+    p.ms = null
+    p.preOpenedMs = false
+    p.mseQueue.length = 0
+    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
+    p.mseInFlightItem = null
+    p.mseAudioInFlightItem = null
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
+  }
+
+  video.onerror = () => { if (player === p && p.useMse) recoverMse(currentMediaTime()) }
 
   function updateBadge () {
     if (!p.manifest) return
@@ -11443,11 +15725,18 @@ function openPlayer (entry, at = 0) {
     const at = p.manifest.tracks.find(t => t.stream === p.audioStream)
     const parts = [p.manifest.container]
     if (vt) {
-      const hasGpu = Boolean(getYuvGl())
-      const tag = p.useMse ? ' (MSE+WASM)' : (p.usingWebCodecs ? ' (WebCodecs+WASM)' : (hasGpu ? ' (WASM+GPU)' : ' (WASM)'))
+      let tag = ' (WASM)'
+      if (p.useMse) {
+        tag = ' (MSE+WASM)'
+      } else if (p.usingWebCodecs) {
+        tag = ' (WebCodecs+WASM)'
+      } else if (getYuvGl()) {
+        tag = ' (WASM+GPU)'
+      }
       parts.push(vt.codec + tag)
     }
     if (at) parts.push(at.codec)
+    if (p.doviP5Failed) parts.push('Dolby Vision colours off')
     $('pBadge').textContent = parts.join(' \\u00b7 ')
   }
   p.updateBadge = updateBadge
@@ -11457,15 +15746,25 @@ function openPlayer (entry, at = 0) {
     showStatus('Worker error: ' + (err?.message || 'failed'), true)
   }
   worker.onmessage = ev => {
-    if (player !== p) return
     const m = ev.data || {}
+    if (typeof m.wasmBytes === 'number' && m.wasmBytes > 0) lastWorkerWasmBytes = m.wasmBytes
+    if (m.type === 'mem' && typeof m.wasm === 'number' && m.wasm > 0) lastWorkerWasmBytes = m.wasm
+    if (player !== p) {
+      try { m.hwFrame?.close?.() } catch (err) { void err }
+      try { m.bitmap?.close?.() } catch (err) { void err }
+      return
+    }
     if (m.type === 'warm') {
       workerWarm = true
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
       return
     }
-    if (m.seq && m.seq !== p.seq) return
+    if (m.seq && m.seq !== p.seq) {
+      try { m.hwFrame?.close?.() } catch (err) { void err }
+      try { m.bitmap?.close?.() } catch (err) { void err }
+      return
+    }
     if (m.type === 'stage') {
       if (!p.primed && m.status) showStatus(m.status)
       return
@@ -11478,10 +15777,15 @@ function openPlayer (entry, at = 0) {
     if (m.type === 'manifest') {
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
+      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
+      p.workerPrefetch = Boolean(m.workerPrefetch)
       p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
       const mf = m.manifest
       p.manifest = mf
-      p.duration = mf.duration || 0
+      p.duration = mf.duration || p.entry?.duration || 0
+      // Playback has started: a chaptered entry added from Discover YouTube asks for its storyboard now.
+      if (playerChapters(p).length >= 2) loadEntryStoryboard(p, () => refreshChapterFrames(p))
       if (p.duration > 0) {
         const initClk = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
         $('pClock').textContent = initClk
@@ -11524,15 +15828,29 @@ function openPlayer (entry, at = 0) {
       // Prefer MSE (<video>) first whenever supported so macOS/iOS promote directly to AVSampleBufferDisplayLayer
       // (native BT.709/BT.1886 colors, 10-bit P010/HDR, zero per-frame JS copy). Fall back to WebCodecs -> WASM+GPU.
       p.useMse = Boolean(p.mseSupported)
+      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       p.allowWebCodecs = Boolean(!p.useMse && p.videoStream >= 0 && p.webCodecsSupported)
       p.usingWebCodecs = p.allowWebCodecs
+      if (!p.useMseAudio) ensureFallbackAudio()
       if (p.useMse) {
         setupMse(p.startAt)
       } else {
         video.style.display = 'none'
+        stopDoviP5(p)
+        if (p.msUrl) {
+          video.pause()
+          video.muted = true
+          video.removeAttribute('src')
+          video.load()
+          try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err }
+          p.ms = null
+          p.msUrl = ''
+          p.preOpenedMs = false
+        }
         glCanvas.style.display = Boolean(getYuvGl()) ? 'block' : 'none'
         canvas.style.display = 'none'
       }
+      syncFrameTimer()
       updateBadge()
       if (p.startAt > 0) {
         for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
@@ -11543,38 +15861,101 @@ function openPlayer (entry, at = 0) {
         // probeStream already cached block 0 without HTTP/1.1 socket contention; now stream blocks 1..N ahead while start runs.
         p.prefetchDone.add(0)
         p.lastReadBlock = 1
-        pumpPrefetch(p)
+        if (!p.workerPrefetch) pumpPrefetch(p)
       }
-      worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, allowWebCodecs: p.allowWebCodecs })
+      const fullPack = startNeedsFullPack(mf, p)
+      const autoMatched = Boolean(
+        m.autoStarted &&
+        Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
+        m.autoStarted.videoStream === p.videoStream &&
+        m.autoStarted.audioStream === p.audioStream &&
+        m.autoStarted.subStream === p.subStream &&
+        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
+        Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
+      ) && !fullPack
+      if (!autoMatched) {
+        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
+      }
     } else if (m.type === 'webCodecsError') {
       p.webCodecsSupported = false
       p.allowWebCodecs = false
       p.usingWebCodecs = false
       p.useMse = Boolean(p.mseSupported)
+      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       updateBadge()
-      seekTo(currentMediaTime())
-    } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
-      if (m.type === 'mseSeg' && typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) {
-        p.rustMaxEvictCap = m.maxEvictCap
+      seekTo(currentMediaTime(), { forceFull: true })
+    } else if (m.type === 'doviP5') {
+      tellDoviP5Failure(p)
+      if (!p.doviP5 && !p.doviP5Failed) {
+        try {
+          p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) })
+        } catch (err) {
+          failDoviP5(p, err)
+        }
       }
-      p.mseQueue.push(m.buf)
+      p.doviP5AwaitParams = false
+      p.doviP5?.ingest(m.buf)
+    } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
+      if (m.type === 'mseInit') {
+        p.mseInitSentStream = p.videoStream
+        // The worker sends Dolby Vision parameters before every profile 5 segment; a segment without them after a
+        // new init means the stream is not profile 5.
+        p.doviP5AwaitParams = true
+      } else if (p.doviP5AwaitParams) {
+        p.doviP5AwaitParams = false
+        stopDoviP5(p)
+      }
+      if (m.type === 'mseSeg') {
+        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
+        if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
+        if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+        if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
+      }
+      let segByteLen = 0
+      if (typeof m.byteLen === 'number') segByteLen = m.byteLen
+      else if (m.buf) segByteLen = m.buf.byteLength
+      p.mseQueue.push({
+        type: m.type,
+        seq: m.seq || p.seq,
+        start: typeof m.start === 'number' ? m.start : null,
+        end: typeof m.end === 'number' ? m.end : null,
+        buf: m.buf,
+        byteLen: segByteLen,
+        retries: 0
+      })
       drainMseQueue()
+    } else if (m.type === 'mseAudioInit' || m.type === 'mseAudioSeg') {
+      p.mseAudioQueue.push({
+        type: m.type,
+        seq: m.seq || p.seq,
+        start: typeof m.start === 'number' ? m.start : null,
+        end: typeof m.end === 'number' ? m.end : null,
+        buf: m.buf
+      })
+      drainMseAudioQueue()
     } else if (m.type === 'mseCtrl') {
       if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-      if (m.exitRebuffer && p.rebuffering) applyRebufferExit(m.snapTo)
+      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
+      if (m.exitRebuffer && p.rebuffering) {
+        const needSec = computeRebufferExitSec(p)
+        const ahead = mseBufferedAhead(p.freeBaseMedia)
+        if (p.eof || ahead >= needSec) applyRebufferExit(m.snapTo)
+      }
       if (m.evictTo > 0 && p.useMse) {
         if (!applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
       }
-      if (p.useMse && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
-        if (m.snapTo >= 0) {
+      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
+        // enforceMseAvSync is the sole owner of playbackRate nudging (preventing dual-controller
+        // 1.05 <-> 1.00 ping-ponging); mseCtrl only performs catastrophic hard-sync snaps when
+        // the target has >=0.50 s buffered ahead so it never seeks into HAVE_METADATA (rs=1).
+        if (m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
           p.drainMseQueue?.()
           p.lastHardSync = performance.now()
           p.lastMseTime = m.snapTo
           p.lastMseAdvanceWall = p.lastHardSync
           try { video.currentTime = m.snapTo } catch {}
           if (video.paused) video.play().catch(() => {})
-        } else if (typeof m.rate === 'number' && m.rate > 0 && Math.abs(video.playbackRate - m.rate) > 0.005) {
-          video.playbackRate = m.rate
         }
       }
     } else if (m.type === 'returnCtrl') {
@@ -11589,7 +15970,17 @@ function openPlayer (entry, at = 0) {
         p.lastHardSync = performance.now()
       } else if (m.mode === 3) {
         p.pendingReturnSnap = false
-        seekTo(m.target)
+        if (p.useMse) {
+          const pf = performance.now()
+          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) {
+            p.pendingReturnSnap = true
+          } else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) {
+            p.lastReturnSeekWall = pf
+            seekTo(m.target, { forceFull: true })
+          }
+        } else {
+          seekTo(m.target, { forceFull: true })
+        }
       } else {
         p.pendingReturnSnap = false
         if (p.useMse) {
@@ -11622,17 +16013,78 @@ function openPlayer (entry, at = 0) {
       if (p.drawnFrames === 0) drawSwFrame(p.swFrames[0])
       tryPrime()
     } else if (m.type === 'audioChunk' && m.samples > 0) {
-      if (!p.primed) {
-        p.pendingAudio.push(m)
-        tryPrime()
+      if (p.useMseAudio) {
+        recycleAudioBuf(m)
       } else {
-        scheduleAudioChunk(m)
-        if (p.rebuffering) maybeExitRebuffer()
+        ensureFallbackAudio()
+        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) {
+          p.pendingAudio.push(m)
+          if (!p.primed) tryPrime()
+        } else {
+          scheduleAudioChunk(m)
+          if (p.rebuffering) maybeExitRebuffer()
+        }
       }
     } else if (m.type === 'subText') {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
-      p.subCues.push({ kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf })
+      const now = currentMediaTime()
+      pruneExpiredSubCues(p, now)
+      const clearPts = typeof m.start === 'number' ? m.start : m.pts
+      const isClear = !(m.w > 0 && m.h > 0) || (!m.bitmap && (!m.buf || m.buf.byteLength === 0))
+      if (isClear) {
+        try { m.bitmap?.close?.() } catch (err) { void err }
+        applyPgsClearCue(p, clearPts, now)
+        return
+      }
+      if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) {
+        try { m.bitmap?.close?.() } catch (err) { void err }
+        return
+      }
+      if (m.bitmap) {
+        const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: null, bitmap: m.bitmap, closed: false }
+        p.subCues.push(cue)
+        pruneExpiredSubCues(p, now)
+        return
+      }
+      if (!m.normalized) normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
+      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf, bitmap: null, closed: false }
+      if (m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+        try {
+          createImageBitmap(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h)).then(bmp => {
+            if (cue.closed || player !== p) { try { bmp.close() } catch (err) { void err } return }
+            cue.bitmap = bmp
+            cue.buf = null
+          }).catch(() => {})
+        } catch (err) { void err }
+      }
+      p.subCues.push(cue)
+      pruneExpiredSubCues(p, now)
+    } else if (m.type === 'subNeedsFull') {
+      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
+      p.subStream = -1
+      $('pSubSel').value = '-1'
+      showStatus('These subtitles cannot play here')
+    } else if (m.type === 'trackNeedsFull') {
+      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
+      const back = p.trackRevert
+      p.trackRevert = null
+      if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
+        const audioChanged = back.audioStream !== p.audioStream
+        p.audioStream = back.audioStream
+        p.subStream = back.subStream
+        p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+        $('pAudioSel').value = String(p.audioStream)
+        $('pSubSel').value = String(p.subStream)
+        seekTo(currentMediaTime(), { forceFull: true })
+        showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
+      } else {
+        showStatus('Playback error: this video needs a codec the player did not load', true)
+        $('pBadge').textContent = 'Can’t play this file'
+      }
+    } else if (m.type === 'subReady') {
+      p.lastSubReadyAt = performance.now()
+      p.subBackfillPending = Boolean(m.backfillPending)
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
@@ -11641,12 +16093,17 @@ function openPlayer (entry, at = 0) {
       // When force is true, the Worker's own sync XHR is already fetching m.block to blockEnd;
       // mark m.block done here so pumpPrefetch puts full P2P bandwidth onto m.block + 1..N instead of duplicating it.
       if (m.force && !p.prefetchInFlight.has(m.block)) p.prefetchDone.add(m.block)
-      pumpPrefetch(p)
+      if (!p.workerPrefetch) pumpPrefetch(p)
     } else if (m.type === 'cacheEvict') {
       p.prefetchDone.delete(m.block)
     } else if (m.type === 'videoCrop') {
       p.videoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed') {
+      if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) {
+        p.mseStartAt = m.time
+        p.freeBaseMedia = m.time
+        p.audioBaseMedia = m.time
+      }
       // Only clear Seeking… if already primed; otherwise tryPrime() clears it once target audio+video land.
       if (player === p && p.primed) $('pStatus').style.display = 'none'
     } else if (m.type === 'eof') {
@@ -11707,7 +16164,7 @@ function openPlayer (entry, at = 0) {
 
   function drawSwFrame (f) {
     p.lastDrawWall = performance.now()
-    if ($('pStatus').textContent === 'Buffering…') hideStatus()
+    if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
     if (f.hwFrame) {
       const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
@@ -11783,8 +16240,10 @@ function openPlayer (entry, at = 0) {
       const up = (unit, tex, tw, th, data) => {
         gl.activeTexture(gl.TEXTURE0 + unit)
         gl.bindTexture(gl.TEXTURE_2D, tex)
-        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, tw, th, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, data)
-        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, gl.LUMINANCE, gl.UNSIGNED_BYTE, data)
+        const intFmt = r.texInternalFmt ?? gl.LUMINANCE
+        const fmt = r.texFmt ?? gl.LUMINANCE
+        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
+        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
       }
       up(0, r.texY, f.w, f.h, ySub)
       up(1, r.texU, cw, ch, uSub)
@@ -11817,7 +16276,7 @@ function openPlayer (entry, at = 0) {
         p.paused = true
         p.ended = true
         p.freeBaseMedia = now
-        p.audioCtx?.suspend?.().catch(() => {})
+        rampAndSuspendAudio(p)
         if (p.useMse) video.pause()
         syncWorkerClock(now, false)
         $('pPlayBtn').textContent = 'Replay'
@@ -11825,71 +16284,142 @@ function openPlayer (entry, at = 0) {
         hideSkipPrompt()
         hideStatus()
         showPlayerChrome()
-        if (videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-          const nextTitle = videoQueue[videoQueueIdx + 1].title || 'Next episode'
-          startVideoAutoAdvance(p, nextTitle)
-        }
+        const next = nextQueuedVideo()
+        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
       }
     }
 
-    if (p.rebuffering) maybeExitRebuffer()
+    if (p.rebuffering && pf - (p.lastRebufCheckWall || 0) >= 100) {
+      p.lastRebufCheckWall = pf
+      maybeExitRebuffer()
+    }
     if (p.primed && p.useMse && p.mseReady && !p.paused && !p.rebuffering) {
       const vt = video.currentTime
       if (vt > p.lastMseTime) {
-        p.consumedVideoSec += Math.min(1.0, vt - p.lastMseTime)
+        const dt = Math.min(1.0, vt - p.lastMseTime)
+        p.consumedVideoSec += dt
+        if (p.useMseAudio) p.consumedAudioSec += dt
         p.lastMseTime = vt
         p.lastMseAdvanceWall = pf
-        if (!video.seeking && video.readyState >= 2 && $('pStatus').textContent === 'Buffering…') {
-          $('pStatus').style.display = 'none'
+        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) {
+          p.rebufStreak = 0
+        }
+        if (!video.seeking && video.readyState >= 2 && domStatus.textContent === 'Buffering…') {
+          domStatus.style.display = 'none'
         }
       }
     } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) {
       stepCanvasFrames(now, true)
     }
+    let activeBmp = null
     if (p.subCues.length > 0) {
-      p.subCues = p.subCues.filter(c => c.end >= now - 2)
-      const activeTexts = []
-      let activeBmp = null
-      for (const c of p.subCues) {
+      pruneExpiredSubCues(p, now)
+      let activeTexts = null
+      for (let i = 0; i < p.subCues.length; i++) {
+        const c = p.subCues[i]
         if (now >= c.start && now <= c.end) {
-          if (c.kind === 'text') activeTexts.push(c.text)
-          else activeBmp = c
+          if (c.kind === 'text') {
+            if (!activeTexts) activeTexts = [c.text]
+            else activeTexts.push(c.text)
+          } else {
+            activeBmp = c
+          }
         }
       }
-      const joined = activeTexts.join('\\n')
-      if ($('pSubText').textContent !== joined) $('pSubText').textContent = joined
-      if (activeBmp) {
-        if (subCanvas.width !== activeBmp.cw || subCanvas.height !== activeBmp.ch) {
-          subCanvas.width = activeBmp.cw
-          subCanvas.height = activeBmp.ch
+      const joined = activeTexts ? activeTexts.join('\\n') : ''
+      if (domSubText.textContent !== joined) domSubText.textContent = joined
+    } else if (domSubText.textContent) {
+      domSubText.textContent = ''
+    }
+    if (activeBmp !== p.lastSubBmp) {
+      p.lastSubBmp = activeBmp
+      const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
+      if (hasPixels) {
+        p.subIdleSinceMs = 0
+        const dims = clampSubCanvasDims(activeBmp.cw, activeBmp.ch)
+        let resized = false
+        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) {
+          subCanvas.width = dims.w
+          subCanvas.height = dims.h
+          p.lastSubRect = null
+          resized = true
         }
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
-        if (activeBmp.w > 0 && activeBmp.h > 0) {
-          subCtx.putImageData(new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h), activeBmp.x, activeBmp.y)
+        if (!resized && p.lastSubRect) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         }
+        const scaled = dims.scale < 1
+        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x
+        const dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
+        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w
+        const dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
+        if (scaled && activeBmp.bitmap) {
+          subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
+        } else if (activeBmp.bitmap) {
+          subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
+        } else if (activeBmp.buf) {
+          const imgData = new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h)
+          if (scaled && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+            const tmp = document.createElement('canvas')
+            tmp.width = activeBmp.w
+            tmp.height = activeBmp.h
+            tmp.getContext('2d')?.putImageData(imgData, 0, 0)
+            subCtx.drawImage(tmp, dx, dy, dw, dh)
+            tmp.width = 0
+            tmp.height = 0
+          } else {
+            subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
+          }
+        }
+        p.lastSubRect = { x: dx, y: dy, w: dw, h: dh }
+        if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
       } else {
-        subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
+        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {
+          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
+        }
+        p.lastSubRect = null
+        if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
+        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) {
+          p.subIdleSinceMs = performance.now()
+        }
+      }
+    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0) {
+      if (typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
+        subCanvas.width = 0
+        subCanvas.height = 0
+        p.lastSubRect = null
+        p.subIdleSinceMs = 0
       }
     }
 
     if (!p.seeking && p.duration > 0) {
+      // The furthest position is captured every frame; the resume write below only stores it.
+      if (now > (p.furthest || 0)) p.furthest = now
       const seekVal = String(Math.min(1000, Math.round((now / p.duration) * 1000)))
-      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = seekVal; $('pSeek').value = seekVal; $('pMiniSeek').value = seekVal }
+      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = seekVal; domSeek.value = seekVal; domMiniSeek.value = seekVal }
     }
-    // Rewriting the same text node every frame makes the clock shimmer; only touch the DOM when
-    // the formatted time actually changes (once a second), not on every animation frame.
-    const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
-    if (clockText !== p.lastClockText) { p.lastClockText = clockText; $('pClock').textContent = clockText; $('pMiniClock').textContent = clockText }
-    updateSkipPrompt(p, now)
-    const stEl = $('pStatus')
-    if (stEl && stEl.style.display !== 'none' && stEl.dataset.persistent !== '1' &&
+    // Rewriting the same text node every frame makes the clock shimmer; only recompute clock/skip
+    // UI when the whole second changes (1 Hz instead of 120 Hz).
+    const clockSec = Math.floor(now)
+    if (clockSec !== p.lastClockSec || p.duration !== p.lastClockDur) {
+      p.lastClockSec = clockSec
+      p.lastClockDur = p.duration
+      const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
+      if (clockText !== p.lastClockText) {
+        p.lastClockText = clockText
+        domClock.textContent = clockText
+        domMiniClock.textContent = clockText
+        updateChapterUi(p, now)
+      }
+      updateSkipPrompt(p, now)
+    }
+    if (domStatus && domStatus.style.display !== 'none' && domStatus.dataset.persistent !== '1' &&
         p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused &&
-        Date.now() - Number(stEl.dataset.shownAt || 0) >= 4500) {
+        Date.now() - Number(domStatus.dataset.shownAt || 0) >= 4500) {
       hideStatus()
     }
     if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) {
       lastResumeSave = Date.now()
-      saveResume(playerEntry, now, p.duration)
+      saveResume(playerEntry, now, p.duration, p.furthest)
     }
     const prevTickGap = p.lastTickWall ? (pf - p.lastTickWall) : 0
     if (prevTickGap > 200) {
@@ -11897,13 +16427,13 @@ function openPlayer (entry, at = 0) {
     }
     p.lastTickWall = pf
     // macOS throttles covered windows to ~0.5 Hz rAF (~1.8 s gap); only clear occlusion on real 60 Hz cadence or focus.
-    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < 250))) {
+    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) {
       resyncOnReturn(true)
     }
     if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 &&
         document.visibilityState === 'visible' && !p.windowOccluded &&
         p.lastDrawWall && pf - p.lastDrawWall > 1500 &&
-        $('pStatus').style.display === 'none') {
+        domStatus.style.display === 'none') {
       showStatus('Buffering…')
     }
   }
@@ -11924,57 +16454,95 @@ function openPlayer (entry, at = 0) {
   }
   p.lastTickWall = performance.now()
   p.raf = requestAnimationFrame(tick)
-  // Backup 50 ms frame stepper: keeps WebCodecs/WASM drawing during macOS window drags (where rAF stalls)
-  // and pauses invisible GPU/CPU video decode once macOS occludes an unfocused window for >1.5 s.
-  p.frameTimer = setInterval(() => {
-    if (player !== p) { clearInterval(p.frameTimer); return }
-    if (!p.primed || p.paused) return
-    const pf = performance.now()
-    const rafGap = pf - (p.lastTickWall || pf)
-    if (rafGap <= 65) return
-    p.lastDrawWall = pf
-    const now = currentMediaTime()
-    if (!p.useMse && p.swFrames.length > 0) {
-      const shouldDraw = document.visibilityState === 'visible' && rafGap < 1500
-      stepCanvasFrames(now, shouldDraw)
+  // Backup 50 ms frame stepper ONLY for non-MSE (WebCodecs/WASM) canvas playback during macOS window drags.
+  // MSE paints natively via the browser compositor; creditTimer (250 ms) handles occlusion, PGS pruning, and clock sync.
+  function syncFrameTimer () {
+    if (p.useMse) {
+      if (p.frameTimer) {
+        clearInterval(p.frameTimer)
+        p.frameTimer = 0
+      }
+      return
     }
-    if (rafGap >= 1500 && !p.windowOccluded) {
-      p.windowOccluded = true
-      syncWorkerClock(now, true)
-    }
-  }, 50)
+    if (p.frameTimer) return
+    p.frameTimer = setInterval(() => {
+      if (player !== p) { clearInterval(p.frameTimer); p.frameTimer = 0; return }
+      if (!p.primed || p.paused) return
+      const pf = performance.now()
+      const rafGap = pf - (p.lastTickWall || pf)
+      if (rafGap <= 65) return
+      p.lastDrawWall = pf
+      const now = currentMediaTime()
+      if (!p.useMse && p.swFrames.length > 0) {
+        const shouldDraw = document.visibilityState === 'visible' && rafGap < 1500
+        stepCanvasFrames(now, shouldDraw)
+      }
+      if (rafGap >= 1500 && !p.windowOccluded) {
+        p.windowOccluded = true
+        syncWorkerClock(now, true)
+      }
+    }, 50)
+  }
+  p.syncFrameTimer = syncFrameTimer
   p.creditTimer = setInterval(() => {
     if (player !== p) { clearInterval(p.creditTimer); return }
     if (!p.primed || !p.worker) return
-    const vSec = p.consumedVideoSec
+    const now = currentMediaTime()
+    pruneExpiredSubCues(p, now)
+    const pf = performance.now()
+    if (!p.paused && p.lastTickWall && (pf - p.lastTickWall) >= 1500 && !p.windowOccluded) {
+      p.windowOccluded = true
+    }
+    const holdVideoCredit = Boolean(p.mseQuotaBackpressure || p.mseQueue.length >= 16)
+    const vSec = holdVideoCredit ? 0 : p.consumedVideoSec
     const aSec = p.consumedAudioSec
-    p.consumedVideoSec = 0
+    if (!holdVideoCredit) p.consumedVideoSec = 0
     p.consumedAudioSec = 0
-    syncWorkerClock(currentMediaTime(), !p.paused, { cmd: 'consumed', videoSec: vSec, audioSec: aSec })
+    syncWorkerClock(now, !p.paused, {
+      cmd: 'consumed',
+      videoSec: vSec,
+      audioSec: aSec,
+      ...(holdVideoCredit ? { credit: 0 } : {})
+    })
+    enforceMseAvSync()
   }, 250)
 
   const vid = $('pVideo')
   if (vid) {
     vid.addEventListener('waiting', () => {
-      if (player !== p || !p.useMse || effectiveHidden()) return
+      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
+      if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
+      if (p.primedAt && (performance.now() - p.primedAt) < 350) return
       if (p.lastTickWall && performance.now() - p.lastTickWall > 200) return
       const checkAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-      for (let i = 0; i < vid.buffered.length; i++) {
-        if (checkAt >= vid.buffered.start(i) && checkAt + 0.35 <= vid.buffered.end(i)) return
-      }
-      enterRebuffer()
-    })
+      if (mseBufferedAhead(checkAt) >= 0.06) return
+      if (p.rebufferDebounceTimer) return
+      p.rebufferDebounceTimer = setTimeout(() => {
+        p.rebufferDebounceTimer = 0
+        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking) return
+        if (p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
+        if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
+        const nowAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
+        if (mseBufferedAhead(nowAt) >= 0.08 || video.readyState >= 3) return
+        enterRebuffer()
+      }, 180)
+    }, { signal: p.domAbort.signal })
     vid.addEventListener('playing', () => {
-      if (player === p && !p.rebuffering && $('pStatus').textContent === 'Buffering…') hideStatus()
-    })
+      if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+      if (player === p && !p.rebuffering && isResumeClearedStatus($('pStatus').textContent)) hideStatus()
+    }, { signal: p.domAbort.signal })
   }
-  const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
-  worker.postMessage({ cmd: 'open', seq: p.seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '' })
   return p
 }
 
+// The worker checked the MSE type against a codec list; the page's exact isTypeSupported can still reject it. A lite
+// engine left with no hardware path for the video loads the full pack on its first start, before any frame.
+function startNeedsFullPack (mf, p) {
+  return Boolean(mf.tier === 'lite' && p.videoStream >= 0 && !p.useMse && !p.allowWebCodecs)
+}
+
 function togglePlay () {
-  if (!player) return
+  if (!player || player.playbackFailed) return
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -11993,26 +16561,29 @@ function togglePlay () {
   $('pMiniPlay').textContent = $('pPlayBtn').textContent
   showPlayerChrome()
   if (player.paused) {
-    player.audioCtx?.suspend?.().catch(() => {})
+    hideAudioUnlockPrompt()
+    if (!player.useMseAudio) rampAndSuspendAudio(player)
     if (player.useMse) $('pVideo').pause()
     player.syncWorkerClock?.(now, false)
   } else {
-    if (player.audioCtx) {
-      player.audioCtx.resume().then(() => {
-        if (player) {
-          player.audioBaseMedia = now
-          player.audioBaseCtx = player.audioCtx.currentTime
-          player.syncWorkerClock?.(now, true)
+    if (!player.useMseAudio) {
+      resumeAndRampAudio(player, targetAudioVolume(), () => {
+        if (player && !player.paused && !player.rebuffering && player.primed && player.pendingAudio.length > 0) {
+          const batch = player.pendingAudio.splice(0, player.pendingAudio.length)
+          for (const chunk of batch) player.scheduleAudioChunk?.(chunk)
         }
-      }).catch(() => {})
+      })
     }
+    ensureAudioRunning(player)
     if (player.useMse && player.primed) $('pVideo').play().catch(() => {})
     if (player.primed) player.syncWorkerClock?.(now, true)
   }
 }
 
-function seekTo (targetSecs) {
-  if (!player) return
+function seekTo (targetSecs, opts = {}) {
+  // After the MSE recovery bound the player stays stopped with its error showing; reopen the video to retry.
+  if (!player || player.playbackFailed) return
+  ensureAudioRunning(player)
   if (player.ended) {
     cancelVideoAutoAdvance()
     player.ended = false
@@ -12028,6 +16599,11 @@ function seekTo (targetSecs) {
     showStatus('Seeking…')
     return
   }
+  // A user seek starts a fresh MSE recovery budget; recovery and engine restarts seek with forceFull.
+  if (!opts.forceFull) player.mseRecoverTries = 0
+  if (!opts.forceFull && !opts.skipInBuffer && player.tryInstantInBufferSeek?.(clamped)) return
+  const curTime = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
+  const snapKeyframe = opts.snapKeyframe ?? (!opts.forceFull && (player.duration || 0) >= 600 && Math.abs(clamped - curTime) >= 10)
   player.seq = ++openCounter
   player.eof = false
   showStatus('Seeking…')
@@ -12039,14 +16615,18 @@ function seekTo (targetSecs) {
   player.lastReadBlock = -1
   player.updateBadge?.()
   player.resetMediaOutputs(clamped)
+  const reuseSb = Boolean(player.mseReusedSb && !opts.forceFull)
   player.worker.postMessage({
     cmd: 'seek',
     seq: player.seq,
     time: clamped,
+    snapKeyframe,
+    reuseSb,
     videoStream: player.videoStream,
     audioStream: player.audioStream,
     subStream: player.subStream,
     useMse: player.useMse,
+    useMseAudio: player.useMseAudio,
     allowWebCodecs: player.allowWebCodecs
   })
 }
@@ -12056,8 +16636,8 @@ $('pCastBtn').onclick = ev => { if (playerEntry) tvMenu(ev.currentTarget, player
 $('pMiniBtn').onclick = () => setMiniPlayer(true)
 $('pMiniRestore').onclick = () => setMiniPlayer(false)
 $('pMiniPlay').onclick = togglePlay
-$('pMiniBack').onclick = () => nudge(-10)
-$('pMiniFwd').onclick = () => nudge(10)
+$('pMiniBack').onclick = () => { ensureAudioRunning(player); nudge(-10) }
+$('pMiniFwd').onclick = () => { ensureAudioRunning(player); nudge(10) }
 $('pPlayBtn').onclick = togglePlay
 $('playerModal').onpointermove = showPlayerChrome
 $('playerModal').onfocusin = showPlayerChrome
@@ -12070,6 +16650,13 @@ $('pStage').onclick = () => {
   togglePlay()
 }
 $('pStage').ondblclick = () => $('pFsBtn').click()
+if ($('pAudioUnlockBtn')) {
+  $('pAudioUnlockBtn').onclick = ev => {
+    ev.stopPropagation()
+    ensureAudioRunning(player)
+  }
+  $('pAudioUnlockBtn').ondblclick = ev => ev.stopPropagation()
+}
 if ($('pSkipPrompt')) {
   $('pSkipPrompt').onclick = ev => ev.stopPropagation()
   $('pSkipPrompt').ondblclick = ev => ev.stopPropagation()
@@ -12119,51 +16706,129 @@ function nudge (deltaSecs) {
   if (!player) return
   const liveNow = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   const from = seekTarget ?? liveNow
-  seekTarget = Math.max(0, player.duration > 0 ? Math.min(player.duration, from + deltaSecs) : from + deltaSecs)
+  const next = Math.max(0, player.duration > 0 ? Math.min(player.duration, from + deltaSecs) : from + deltaSecs)
+  if (!seekTimer && player.canInstantInBufferSeek?.(next)) {
+    seekTarget = null
+    seekTo(next)
+    return
+  }
+  seekTarget = next
   showStatus('Seeking to ' + fmtClock(seekTarget))
   clearTimeout(seekTimer)
-  seekTimer = setTimeout(() => { const t = seekTarget; seekTarget = null; seekTo(t) }, 350)
+  seekTimer = setTimeout(() => { const t = seekTarget; seekTarget = null; seekTimer = 0; seekTo(t) }, 120)
 }
-$('pBackBtn').onclick = () => nudge(-10)
-$('pFwdBtn').onclick = () => nudge(10)
+$('pBackBtn').onclick = () => { ensureAudioRunning(player); nudge(-10) }
+$('pFwdBtn').onclick = () => { ensureAudioRunning(player); nudge(10) }
 $('pFsBtn').onclick = () => {
+  ensureAudioRunning(player)
   const m = $('playerModal')
   if (m.classList.contains('mini')) setMiniPlayer(false)
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
   else m.requestFullscreen?.().catch(() => {})
 }
-$('pSeek').onpointerdown = () => { if (player) player.seeking = true }
+$('pSeek').onpointermove = ev => {
+  const t = pointerSeekTime($('pSeek'), ev)
+  if (t >= 0) prewarmSeek(t, false)
+}
+$('pSeek').onpointerdown = ev => {
+  if (player) player.seeking = true
+  const t = pointerSeekTime($('pSeek'), ev)
+  if (t >= 0) prewarmSeek(t, true)
+}
+$('pSeek').onpointerup = () => {
+  if (player) player.seeking = false
+}
+$('pSeek').onpointercancel = () => {
+  if (player) player.seeking = false
+}
 $('pSeek').onchange = () => {
   if (!player) return
   player.seeking = false
   if (player.duration > 0) seekTo((Number($('pSeek').value) / 1000) * player.duration)
 }
-$('pMiniSeek').onpointerdown = () => { if (player) player.seeking = true }
+$('pMiniSeek').onpointermove = ev => {
+  const t = pointerSeekTime($('pMiniSeek'), ev)
+  if (t >= 0) prewarmSeek(t, false)
+}
+$('pMiniSeek').onpointerdown = ev => {
+  if (player) player.seeking = true
+  const t = pointerSeekTime($('pMiniSeek'), ev)
+  if (t >= 0) prewarmSeek(t, true)
+}
+$('pMiniSeek').onpointerup = () => {
+  if (player) player.seeking = false
+}
+$('pMiniSeek').onpointercancel = () => {
+  if (player) player.seeking = false
+}
 $('pMiniSeek').onchange = () => {
   if (!player) return
   player.seeking = false
   if (player.duration > 0) seekTo((Number($('pMiniSeek').value) / 1000) * player.duration)
 }
+if ($('pQualSel')) {
+  $('pQualSel').onchange = () => {
+    if (!player || !playerEntry || !playerEntry._discoverWatch) return
+    const dw = playerEntry._discoverWatch
+    const qualId = $('pQualSel').value
+    const at = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
+    const picked = (dw.qualities || []).find(q => String(q.id) === String(qualId))
+    if (picked && picked.streamUrl) {
+      const nextEntry = {
+        ...playerEntry,
+        streamUrl: picked.streamUrl,
+        _discoverWatch: { ...dw, selectedQuality: picked.id, streamUrl: picked.streamUrl }
+      }
+      openPlayer(nextEntry, at)
+      return
+    }
+    openDiscoverWatch(dw.webpageUrl || playerEntry.id, dw._meta || {}, at, qualId, { keepQueue: true })
+  }
+}
 $('pAudioSel').onchange = () => {
   if (!player) return
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: player.subStream }
   player.audioStream = Number($('pAudioSel').value)
-  seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0))
+  player.useMseAudio = Boolean(player.useMse && player.mseAudioSupported && player.audioStream >= 0)
+  seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0), { forceFull: true })
 }
 $('pSubSel').onchange = () => {
   if (!player) return
+  player.subBackfillPending = false
+  const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
-  seekTo(player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0))
+  for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
+  player.subCues.length = 0
+  player.lastSubBmp = null
+  player.lastSubRect = null
+  $('pSubText').textContent = ''
+  const sc = $('pSubCanvas')
+  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc?.style) sc.style.visibility = 'hidden'
+  if (sc) {
+    sc.width = 0
+    sc.height = 0
+  }
+  const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
+  if (player.manifest && player.primed && player.worker) {
+    player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
+    return
+  }
+  player.trackRevert = player.trackRevert || { audioStream: player.audioStream, subStream: prevSub }
+  seekTo(now, { forceFull: true })
 }
 $('pMuteBtn').onclick = () => {
   const muted = $('pMuteBtn').dataset.muted === '1' ? '0' : '1'
   $('pMuteBtn').dataset.muted = muted
   $('pMuteBtn').textContent = muted === '1' ? 'Unmute' : 'Mute'
-  if (player?.gainNode) player.gainNode.gain.value = muted === '1' ? 0 : (Number($('pVol').value) / 100)
+  setGainSmooth(player, muted === '1' ? 0 : (Number($('pVol').value) / 100))
+  if (muted === '0') ensureAudioRunning(player)
 }
 $('pVol').oninput = () => {
   $('pMuteBtn').dataset.muted = '0'
   $('pMuteBtn').textContent = 'Mute'
-  if (player?.gainNode) player.gainNode.gain.value = Number($('pVol').value) / 100
+  setGainSmooth(player, Number($('pVol').value) / 100)
+  ensureAudioRunning(player)
 }
 addEventListener('popstate', e => { if (player && !$('playerModal').classList.contains('mini') && !(e.state && e.state.player === playerState)) closePlayer({ keepEntry: true }) })
 // The player covers the page like a dialog: Tab walks its controls and comes round, never the page behind.
@@ -12204,14 +16869,20 @@ function resyncOnReturn (fromHidden = false) {
   const wasHidden = fromHidden || p.windowOccluded
   p.windowOccluded = false
   p.lastTickWall = performance.now()
-  if (p.paused || !p.primed || p.seeking || p.returnSyncPending) return
+  if (wasHidden) p.lastDrawWall = p.lastTickWall
+  if (p.paused || !p.primed || p.seeking) return
   const audio = p.currentMediaTime ? p.currentMediaTime() : (p.freeBaseMedia || 0)
+  if (p.returnSyncPending) {
+    if (wasHidden) p.syncWorkerClock?.(audio, true)
+    return
+  }
   p.suppressStageClickUntil = performance.now() + 900
   if (p.audioCtx?.state === 'suspended') p.audioCtx.resume().catch(() => {})
   if (p.useMse) {
     const v = $('pVideo')
     v.playbackRate = 1
     p.drainMseQueue?.()
+    if (p.useMseAudio) p.drainMseAudioQueue?.()
     if (v.paused) v.play().catch(() => {})
   }
   p.returnSyncPending = true

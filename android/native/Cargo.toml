@@ -8,6 +8,11 @@ publish = false
 name = "peartube"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Linked with peartube-native-ffi via android/native/static-manifest.py into one libpeartube.so.
+engine-rust-static = []
+
 [dependencies]
 jni = "0.21"
 # The global allocator (see src/lib.rs). Local-dynamic TLS: the app loads
@@ -17,8 +22,8 @@ serde_json = "1"
 # The video player: peartube-media's engine, OxideAV codecs and the platform
 # video decoders. sync-player.py keeps this rev and the pins below in step
 # with desktop/Cargo.toml.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", default-features = false, features = ["android"] }
 oxideav-core = "*"
 
 # Stripped, fat LTO, one codegen unit. LTO drops code nothing references;
@@ -51,10 +56,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.oxideav-av1]
 opt-level = 3
-[profile.release.package.oxideav-vp8]
-opt-level = 3
-[profile.release.package.oxideav-vp9]
-opt-level = 3
 [profile.release.package.oxideav-mpeg12video]
 opt-level = 3
 [profile.release.package.oxideav-mpeg4video]
@@ -74,10 +75,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.subs-cc]
 opt-level = 3
-# DV at "s" decodes DVCPRO HD 1080 at the 2x HD floor; at 3 it has margin.
-# The Opus and AC-3 ports stay "s": 50x real time or more there.
-[profile.release.package.codec-dv]
-opt-level = 3
 # The Ogg demuxer runs per packet; at "s" it slows Opus in Ogg.
 [profile.release.package.oxideav-ogg]
 opt-level = 3
@@ -90,7 +87,7 @@ opt-level = 3
 # BEGIN pin-oxideav
 [patch.crates-io]
 oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aaf6f78f3759ff70b6a4ffd3a2e1c93f35f2" }
-oxideav-ac3 = { git = "https://github.com/OxideAV/oxideav-ac3", rev = "e427c5c0e8d0da184826721065a4abff56efd3a2" }
+oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
 oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }
@@ -117,7 +114,7 @@ oxideav-mp2 = { git = "https://github.com/OxideAV/oxideav-mp2", rev = "9ffa87e91
 oxideav-mp3 = { git = "https://github.com/ayooooo123/oxideav-mp3", rev = "13a559afa158446acba15fa6740d9c07ca068f43" }
 oxideav-mp4 = { git = "https://github.com/ayooooo123/oxideav-mp4", rev = "2c71792cf43838d0d035cdf6f695c861de6967b4" }
 oxideav-mpeg12video = { git = "https://github.com/ayooooo123/oxideav-mpeg12video", rev = "68b0da6efd5f2adf5dd316e7ac686fbb83c79243" }
-oxideav-mpeg4video = { git = "https://github.com/OxideAV/oxideav-mpeg4video", rev = "29af812c7b4e33346b82b0fa53788c87526bc5ea" }
+oxideav-mpeg4video = { git = "https://github.com/ayooooo123/oxideav-mpeg4video", rev = "bec5faf607789276529e115c4fc32c5a50f15c8a" }
 oxideav-mpegts = { git = "https://github.com/ayooooo123/oxideav-mpegts", rev = "73957be6ea8481498817b4b4d0ea16ef0cb282d4" }
 oxideav-ogg = { git = "https://github.com/ayooooo123/oxideav-ogg", rev = "b69dc2d0dcf8707b3312ddd8b927b2312bb24fb0" }
 oxideav-opus = { git = "https://github.com/OxideAV/oxideav-opus", rev = "21b95834607862c92a65854b25d72ca5e5ae0f96" }

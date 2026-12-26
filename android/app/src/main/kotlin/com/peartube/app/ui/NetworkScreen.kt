@@ -50,7 +50,6 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -100,16 +99,7 @@ fun NetworkScreen(
     val history by model.networkHistory.collectAsState()
     var mode by rememberSaveable { mutableStateOf(NetworkMode.Globe) }
 
-    val context = LocalContext.current
-    val reducedMotion = remember(context) {
-        runCatching {
-            android.provider.Settings.Global.getFloat(
-                context.contentResolver,
-                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-                1f,
-            ) == 0f
-        }.getOrDefault(false)
-    }
+    val reducedMotion = rememberReducedMotion()
 
     val routes = status?.routes ?: TrafficRoutes.Empty
     val routeList = listOf(
@@ -1041,7 +1031,7 @@ private fun RoutesCard(
                 }
             }
         }
-        HorizontalDivider(color = Line)
+        HorizontalDivider(color = ListDivider, thickness = 0.5.dp)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text("Storage kept", color = Dim, fontSize = 13.sp)
             Text(

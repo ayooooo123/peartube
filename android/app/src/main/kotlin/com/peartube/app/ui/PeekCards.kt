@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -77,6 +78,7 @@ import com.peartube.app.SuggestedArtist
 import com.peartube.app.WatchProgress
 import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.isDownloading
 import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
@@ -183,7 +185,6 @@ private fun LibraryTitlePeekContent(
 ) {
     val haptics = LocalHapticFeedback.current
     val history by model.watchHistory.collectAsState()
-    val downloads by model.downloads.collectAsState()
     val isSeries = tile.kind == LibraryKind.Series
     val primaryEntry = remember(tile, history) { primaryEntryForVideo(tile, history) }
     val resumePos = primaryEntry?.let { history[it.key]?.takeIf { p -> p.partial }?.positionMs }
@@ -226,7 +227,7 @@ private fun LibraryTitlePeekContent(
         listOfNotNull(stateLabel, sizeText).joinToString(" · ")
     }
     val alreadySaved = savedAll || (primaryEntry != null && isSaved(primaryEntry))
-    val isDownloading = primaryEntry != null && primaryEntry.key in downloads
+    val pinning = primaryEntry != null && isDownloading(primaryEntry)
 
     val year = meta?.year?.takeIf { it.isNotBlank() } ?: tile.year
     val runtime = meta?.runtime?.takeIf { it.isNotBlank() }
@@ -300,7 +301,7 @@ private fun LibraryTitlePeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -337,16 +338,16 @@ private fun LibraryTitlePeekContent(
                 )
                 PeekGlassPillButton(
                     text = when {
-                        alreadySaved -> "Offline"
-                        isDownloading -> "Saving…"
+                        alreadySaved -> "Downloaded"
+                        pinning -> "Downloading…"
                         else -> "Download"
                     },
                     icon = if (alreadySaved) CheckIcon else DownloadIcon,
                     tint = if (alreadySaved) Accent else Ink,
-                    enabled = !alreadySaved && !isDownloading && primaryEntry != null,
+                    enabled = !alreadySaved && !pinning && primaryEntry != null,
                     onClick = {
                         if (primaryEntry != null) {
-                            model.downloadEntry(primaryEntry)
+                            model.pinEntry(primaryEntry)
                             onDismiss()
                         }
                     },
@@ -478,7 +479,7 @@ private fun LibraryAlbumPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -659,7 +660,7 @@ private fun DiscoverCinemaPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -706,7 +707,7 @@ private fun DiscoverCinemaPeekContent(
                         icon = SparklesIcon,
                         onClick = {
                             onDismiss()
-                            model.selectRoom(Room.Discover)
+                            model.selectRoom(Room.Watch, tab = 0)
                             model.setDiscoverTab(DiscoverTab.Cinema)
                             model.loadCinemaDiscover(targetGenre)
                         },
@@ -866,7 +867,7 @@ private fun DiscoverVideoPeekContent(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -988,11 +989,11 @@ private fun DiscoverAlbumPeekContent(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onDismiss()
-                    model.openSearchFor("${album.artist} ${album.title}".trim(), askRelays = true)
+                    model.openSoulseekSearch("${album.artist} ${album.title}".trim())
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             PeekGlassPillButton(
@@ -1000,7 +1001,7 @@ private fun DiscoverAlbumPeekContent(
                 icon = MusicNoteIcon,
                 onClick = {
                     onDismiss()
-                    model.selectRoom(Room.Discover)
+                    model.selectRoom(Room.Music, tab = 0)
                     model.setDiscoverTab(DiscoverTab.Music)
                     model.exploreSuggestedArtist(
                         SuggestedArtist(
@@ -1120,9 +1121,7 @@ fun TonightsPickDialog(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
                     .shadow(28.dp, PeekCardShape)
-                    .clip(PeekCardShape)
-                    .background(CardBg)
-                    .border(1.dp, FloatingDockBorder, PeekCardShape)
+                    .cardSurface(PeekCardShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1168,9 +1167,9 @@ fun TonightsPickDialog(
                                 shape = PillShape,
                                 onClick = {
                                     onDismiss()
-                                    model.selectRoom(Room.Discover)
+                                    model.selectRoom(Room.Watch, tab = 0)
                                 },
-                                modifier = Modifier.fillMaxWidth().height(44.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                             )
                         }
                     }
@@ -1294,8 +1293,7 @@ private fun TonightsPickCardBody(
             Box(
                 modifier = Modifier
                     .clip(PillShape)
-                    .background(GlassBg)
-                    .border(0.75.dp, GlassBorder, PillShape)
+                    .background(CardBg)
                     .padding(horizontal = 8.dp, vertical = 2.dp),
             ) {
                 Text(
@@ -1321,8 +1319,8 @@ private fun TonightsPickCardBody(
                         .background(
                             Brush.verticalGradient(
                                 0.0f to topGlow,
-                                0.80f to CardBg.copy(alpha = 0.85f),
-                                1.0f to CardBg,
+                                0.80f to CardElevated.copy(alpha = 0.85f),
+                                1.0f to CardElevated,
                             ),
                         )
                         .padding(vertical = 12.dp),
@@ -1369,7 +1367,7 @@ private fun TonightsPickCardBody(
                             drawRect(
                                 Brush.verticalGradient(
                                     0.0f to Color.hsl(hue.toFloat(), 0.48f, 0.24f),
-                                    1.0f to CardBg,
+                                    1.0f to CardElevated,
                                 ),
                             )
                         }
@@ -1378,8 +1376,8 @@ private fun TonightsPickCardBody(
                         drawRect(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.62f to CardBg.copy(alpha = 0.55f),
-                                1.0f to CardBg,
+                                0.62f to CardElevated.copy(alpha = 0.55f),
+                                1.0f to CardElevated,
                             ),
                         )
                     }
@@ -1476,7 +1474,7 @@ private fun TonightsPickCardBody(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .heightIn(min = 44.dp),
             )
 
             Row(
@@ -1487,12 +1485,14 @@ private fun TonightsPickCardBody(
                     text = "Roll Again",
                     icon = DiceIcon,
                     enabled = canRollAgain,
+                    containerColor = CardBg,
                     onClick = onRollAgain,
                     modifier = Modifier.weight(1f),
                 )
                 PeekGlassPillButton(
                     text = "Details",
                     icon = InfoIcon,
+                    containerColor = CardBg,
                     onClick = {
                         onDismiss()
                         when (pick) {
@@ -1572,10 +1572,9 @@ private fun PeekBackdropHeader(
                     .padding(14.dp)
                     .clip(PillShape)
                     .background(Bg.copy(alpha = 0.72f))
-                    .border(
-                        width = 0.75.dp,
-                        color = if (badgeAccent) Accent.copy(alpha = 0.45f) else GlassBorder,
-                        shape = PillShape,
+                    .then(
+                        if (badgeAccent) Modifier.border(0.75.dp, Accent.copy(alpha = 0.45f), PillShape)
+                        else Modifier.border(StrokeHairline, OverVideoEdge, PillShape),
                     )
                     .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1617,7 +1616,6 @@ private fun PeekCloseCircle(
             .size(32.dp)
             .clip(CircleShape)
             .background(Bg.copy(alpha = 0.64f))
-            .border(0.75.dp, GlassBorder, CircleShape)
             .semantics { contentDescription = "Close" }
             .clickable(onClick = onDismiss),
         contentAlignment = Alignment.Center,
@@ -1679,15 +1677,16 @@ private fun PeekGlassPillButton(
     modifier: Modifier = Modifier,
     tint: Color = Ink,
     enabled: Boolean = true,
+    containerColor: Color = CardElevated,
 ) {
     val effectiveTint = if (enabled) tint else tint.copy(alpha = 0.45f)
     Row(
         modifier = modifier
-            .height(38.dp)
+            .heightIn(min = 38.dp)
             .clip(PillShape)
-            .background(if (enabled) CardElevated else CardElevated.copy(alpha = 0.50f))
+            .background(if (enabled) containerColor else containerColor.copy(alpha = 0.50f))
             .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1704,6 +1703,7 @@ private fun PeekGlassPillButton(
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }

@@ -1,8 +1,17 @@
 package com.peartube.receiver
 
 import android.content.Context
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.AtomicFile
+import android.util.Log
+import android.view.KeyEvent
 import com.peartube.app.AccountNetworkPrefs
+import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.AcquireJob
 import com.peartube.app.CatalogBrowseItem
@@ -21,33 +30,55 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.ExternalPlayResult
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.ExternalStreamingConfig
 import com.peartube.app.ExternalTestResult
 import com.peartube.app.GlobalHit
 import com.peartube.app.GlobalSearch
 import com.peartube.app.IdentityInfo
+import com.peartube.app.JobListOrder
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
+import com.peartube.app.LocalStreamProxy
 import com.peartube.app.LoopbackApi
 import com.peartube.app.MusicMeta
+import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.PendingLocalMigration
+import com.peartube.app.PlaybackFailureKind
 import com.peartube.app.Settings
 import com.peartube.app.SourceSpec
 import com.peartube.app.Status
+import com.peartube.app.MediaSegments
+import com.peartube.app.SkipPrompt
 import com.peartube.app.StreamRecoveryAction
 import com.peartube.app.TrackRow
 import com.peartube.app.VaultStatus
 import com.peartube.app.VideoChapter
+import com.peartube.app.VideoStoryboard
 import com.peartube.app.VideoQualityOption
 import com.peartube.app.WatchProgress
+import com.peartube.app.classifyPlaybackError
+import com.peartube.app.detectSkipCreditsOrNextPrompt
+import com.peartube.app.normalizePlaybackChapters
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.IpcByteSource
+import com.peartube.shared.isP2PMediaTarget
+import com.peartube.shared.isPlayableEntryTarget
 import com.peartube.app.browseCatalog
+import com.peartube.app.CATALOG_SEARCH_LIMIT_MS
+import com.peartube.app.CATALOG_SEARCH_READ_TIMEOUT_MS
+import com.peartube.app.CatalogSearchRequests
+import com.peartube.app.searchCatalogProgressively
 import com.peartube.app.buildRelatedDiscoverQueueItems
+import com.peartube.app.fetchSegments
 import com.peartube.app.findIn
 import com.peartube.app.getCatalogTitle
+import com.peartube.app.getSimilarCatalog
 import com.peartube.app.getExternalConfig
+import com.peartube.app.isUpstreamBadRequestFailure
 import com.peartube.app.normalizeDiscoverUrlKey
 import com.peartube.app.player.NativePlayer
 import com.peartube.app.player.PlayerState
@@ -55,31 +86,48 @@ import com.peartube.app.playExternalTitle
 import com.peartube.app.nextStreamRecoveryAction
 import com.peartube.app.recordWatchedDiscoverUrl
 import com.peartube.app.refreshExternalStream
+import com.peartube.app.shouldRetryRefreshedStreamUrl
 import com.peartube.app.resolveExternalCandidate
 import com.peartube.app.saveExternalStream
 import com.peartube.app.searchExternalStreams
+import com.peartube.app.streamRecoveryExhaustedMessage
 import com.peartube.app.testExternalTarget
 import com.peartube.app.updateExternalConfig
+import com.peartube.shared.DiscoverAccountKeyLogic
+import com.peartube.shared.PlainRead
+import com.peartube.shared.SealedFile
+import com.peartube.shared.SealedFurthest
+import com.peartube.shared.SealedFurthestStore
+import com.peartube.shared.SimilarTitlesLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
@@ -152,10 +200,8 @@ sealed interface TvOverlay {
     data object CastQr : TvOverlay
     data object SourcesPicker : TvOverlay
     data object VideoQueue : TvOverlay
-    data object PairJoin : TvOverlay
     data object PairApprove : TvOverlay
     data object VaultUnlock : TvOverlay
-    data object PendingMigration : TvOverlay
 }
 
 enum class TvPlaybackKind {
@@ -170,6 +216,7 @@ data class TvPlaybackRecoveryState(
     val active: Boolean = false,
     val statusText: String = "",
     val exhausted: Boolean = false,
+    val exhaustedMessage: String = "",
 )
 
 data class ActiveExternalPlayback(
@@ -186,11 +233,15 @@ data class ActiveExternalPlayback(
     val discoverSource: String = "",
     val discoverCreatorName: String = "",
     val discoverChapters: List<VideoChapter> = emptyList(),
+    val discoverStoryboard: VideoStoryboard? = null,
+    /** The watch result that opened a Discover video. The save state of that video decides [saved]. */
+    val discoverWatch: DiscoverWatchResult? = null,
     val imdbId: String = "",
     val mediaType: String = "movie",
     val season: Int? = null,
     val episode: Int? = null,
     val currentCandidateId: String = "",
+    val currentSizeBytes: Long = 0L,
     val fallbackCandidates: List<ExternalCandidate> = emptyList(),
     val triedCandidateIds: Set<String> = emptySet(),
     val searchedForFallbacks: Boolean = false,
@@ -203,6 +254,22 @@ data class ActiveExternalPlayback(
         get() = discoverUrl.isBlank() && (imdbId.isNotBlank() || id.isNotBlank() || title.isNotBlank())
 }
 
+data class TvCanonicalMediaIdentity(
+    val imdbId: String = "",
+    val mediaType: String = "",
+    val isMovie: Boolean = false,
+    val title: String = "",
+    val year: Int? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+) {
+    val isCanonicalEpisode: Boolean
+        get() = !isMovie && season != null && episode != null && season > 0 && episode > 0
+}
+
+/** A video's blocks as the player reads them over the binary engine bridge: the node's key for it, and its size. */
+data class TvDirectSource(val key: String, val size: Long)
+
 data class TvActivePlayback(
     val kind: TvPlaybackKind,
     val title: String,
@@ -212,10 +279,18 @@ data class TvActivePlayback(
     val entry: Entry? = null,
     val external: ActiveExternalPlayback? = null,
     val castCommandSeq: Long? = null,
+    val castSource: TvDirectSource? = null,
     val sessionId: Long = TvStateLogic.nextPlaybackSessionId(),
+    val canonicalTarget: TvCanonicalMediaIdentity? = null,
 ) {
     val shouldReportCastState: Boolean get() = kind == TvPlaybackKind.Cast
 }
+
+data class TvPickerReplacementPlan(
+    val preserveQueue: Boolean,
+    val staleReplacement: Boolean,
+    val canonicalTarget: TvCanonicalMediaIdentity? = null,
+)
 
 data class TvExternalSourcesTarget(
     val id: String = "",
@@ -226,6 +301,8 @@ data class TvExternalSourcesTarget(
     val season: Int? = null,
     val episode: Int? = null,
     val query: String = "",
+    val replacePlaybackSessionId: Long? = null,
+    val replaceQueueItem: TvVideoQueueItem? = null,
 ) {
     val displayTitle: String
         get() = buildString {
@@ -235,6 +312,103 @@ data class TvExternalSourcesTarget(
             }
         }
 }
+
+data class TvSegmentsLookupSpec(
+    val mediaKey: String,
+    val imdbId: String,
+    val season: Int?,
+    val episode: Int?,
+    val isMovie: Boolean,
+)
+
+data class TvPlaybackSegmentsState(
+    val sessionId: Long = 0L,
+    val mediaKey: String = "",
+    val segments: MediaSegments? = null,
+    val loading: Boolean = false,
+)
+
+data class TvPromptReadinessState(
+    val pendingSeekMs: Long? = null,
+    val awaitingSeekGeneration: Long = 0L,
+    val hasPresentedFrame: Boolean = false,
+)
+
+class TvSegmentsSessionController {
+    private val _state = MutableStateFlow(TvPlaybackSegmentsState())
+    val state: StateFlow<TvPlaybackSegmentsState> = _state.asStateFlow()
+
+    private var fetchJob: Job? = null
+    private var fetchMediaKey: String = ""
+    private var fetchOwnerSessionId: Long = 0L
+
+    fun clear() {
+        fetchJob?.cancel()
+        fetchJob = null
+        fetchMediaKey = ""
+        fetchOwnerSessionId = 0L
+        _state.value = TvPlaybackSegmentsState()
+    }
+
+    fun loadForPlayback(
+        scope: CoroutineScope,
+        playback: TvActivePlayback?,
+        currentActiveSessionId: () -> Long?,
+        fetcher: suspend (TvSegmentsLookupSpec) -> MediaSegments?,
+    ) {
+        val spec = TvStateLogic.segmentsLookupSpec(playback)
+        if (playback == null || spec == null) {
+            clear()
+            return
+        }
+        val current = _state.value
+        if (fetchMediaKey == spec.mediaKey && fetchJob?.isActive == true) {
+            fetchOwnerSessionId = playback.sessionId
+            _state.value = current.copy(
+                sessionId = playback.sessionId,
+                mediaKey = spec.mediaKey,
+                loading = true,
+            )
+            return
+        }
+        if (current.mediaKey == spec.mediaKey && current.segments != null) {
+            fetchMediaKey = spec.mediaKey
+            fetchOwnerSessionId = playback.sessionId
+            _state.value = current.copy(
+                sessionId = playback.sessionId,
+                loading = false,
+            )
+            return
+        }
+        fetchJob?.cancel()
+        fetchMediaKey = spec.mediaKey
+        fetchOwnerSessionId = playback.sessionId
+        _state.value = TvPlaybackSegmentsState(
+            sessionId = playback.sessionId,
+            mediaKey = spec.mediaKey,
+            segments = null,
+            loading = true,
+        )
+        fetchJob = scope.launch {
+            val fetched = fetcher(spec)
+            val ownerSessionId = fetchOwnerSessionId
+            if (fetchMediaKey == spec.mediaKey && currentActiveSessionId() == ownerSessionId) {
+                _state.value = TvPlaybackSegmentsState(
+                    sessionId = ownerSessionId,
+                    mediaKey = spec.mediaKey,
+                    segments = fetched,
+                    loading = false,
+                )
+            }
+        }
+    }
+}
+
+data class TvPromptReadinessStep(
+    val state: TvPromptReadinessState,
+    val seekToMs: Long? = null,
+    val promptReady: Boolean = false,
+)
 
 data class TvExternalSearchState(
     val target: TvExternalSourcesTarget? = null,
@@ -254,6 +428,10 @@ data class TvCatalogSearchState(
     val externalBusy: Boolean = false,
     val homeRelayConfigured: Boolean = false,
     val error: String? = null,
+    /** Why the movies and shows catalog found nothing for [query]; shown beside library matches too. */
+    val catalogError: String? = null,
+    /** The catalog's own note for [query], such as clearnet metadata being off. */
+    val note: String? = null,
 )
 
 data class TvTitleDetailState(
@@ -261,21 +439,37 @@ data class TvTitleDetailState(
     val type: String = "movie",
     val busy: Boolean = false,
     val detail: CatalogTitleDetail? = null,
+    val similar: List<CatalogBrowseItem> = emptyList(),
+    val similarBusy: Boolean = false,
     val error: String? = null,
 )
 
 data class TvMusicPlayerState(
     val albumTitle: String = "",
     val artist: String = "",
+    val trackTitle: String = "",
     val queue: List<TrackRow> = emptyList(),
     val index: Int = 0,
     val playing: Boolean = false,
+    val buffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val error: String? = null,
+    val isCast: Boolean = false,
+    val castMode: String? = null,
+    val castCommandSeq: Long? = null,
+    val artUrl: String = "",
+    val seed: Long = 7L,
+    val monogram: String = "PT",
+    val expanded: Boolean = false,
+    val audioCodec: String? = null,
+    val audioOutput: String? = null,
 ) {
     val currentTrack: TrackRow? get() = queue.getOrNull(index)
-    val isActive: Boolean get() = currentTrack != null
+    val displayTitle: String
+        get() = trackTitle.ifBlank { currentTrack?.name.orEmpty() }
+    val isActive: Boolean get() = currentTrack != null || (isCast && displayTitle.isNotBlank())
+    val isCastActive: Boolean get() = isCast && isActive
 }
 
 enum class TvVideoQueueItemKind {
@@ -368,7 +562,7 @@ data class TvVideoQueueItem(
                     append(epSuffix)
                 }
             }
-            if (localEntry != null && localEntry.streamUrl.isNotBlank()) {
+            if (localEntry != null && isPlayableEntryTarget(localEntry.key, localEntry.streamUrl, localEntry.locked, localEntry.sourceKind)) {
                 return TvVideoQueueItem(
                     kind = TvVideoQueueItemKind.Local,
                     title = displayTitle,
@@ -411,7 +605,7 @@ data class TvVideoQueueItem(
             year: Int? = null,
             localEntry: Entry? = null,
         ): TvVideoQueueItem {
-            if (localEntry != null && localEntry.streamUrl.isNotBlank()) {
+            if (localEntry != null && isPlayableEntryTarget(localEntry.key, localEntry.streamUrl, localEntry.locked, localEntry.sourceKind)) {
                 return fromLibraryEntry(
                     entry = localEntry,
                     titleOverride = title,
@@ -563,12 +757,49 @@ object TvStateLogic {
 
     fun nextPlaybackSessionId(): Long = playbackSessionCounter.getAndIncrement()
 
+    /** What Back does in the player, first match wins. A pending chapter-snap scrub cancels before anything else. */
+    enum class PlayerBack { CancelScrub, CancelUpNext, CloseSheet, DismissSkip, HideHud, Stop }
+
+    fun playerBackAction(
+        scrubPending: Boolean,
+        upNextCountdown: Boolean,
+        sheetOpen: Boolean,
+        skipPromptWithHudHidden: Boolean,
+        hudVisibleWhilePlaying: Boolean,
+    ): PlayerBack = when {
+        scrubPending -> PlayerBack.CancelScrub
+        upNextCountdown -> PlayerBack.CancelUpNext
+        sheetOpen -> PlayerBack.CloseSheet
+        skipPromptWithHudHidden -> PlayerBack.DismissSkip
+        hudVisibleWhilePlaying -> PlayerBack.HideHud
+        else -> PlayerBack.Stop
+    }
+
+    /**
+     * The chapter furthest-position key: `ext:<url>` for a Discover title (stable across quality switches,
+     * which change the synthetic entry key), else the library entry key.
+     */
+    fun chapterFurthestKey(entryKey: String?, discoverUrl: String?): String? =
+        discoverUrl?.takeIf { it.isNotBlank() }?.let { "ext:$it" } ?: entryKey?.takeIf { it.isNotBlank() }
+
+    /** The blocks a cast reads over the binary bridge, or null for its HTTP stream URL. */
+    fun castDirectSource(source: TvDirectSource?, streamUrl: String, binaryBridge: Boolean): TvDirectSource? =
+        source?.takeIf { binaryBridge && isP2PMediaTarget(it.key, streamUrl) }
+
+    /** The blocks a playback reads over the binary bridge, a cast like library playback, or null for its HTTP URL. */
+    fun directSource(play: TvActivePlayback, binaryBridge: Boolean): TvDirectSource? {
+        if (play.kind == TvPlaybackKind.Cast) return castDirectSource(play.castSource, play.streamUrl, binaryBridge)
+        val entry = play.entry ?: return null
+        if (!binaryBridge || !isP2PMediaTarget(entry.key, play.streamUrl, entry.locked, entry.sourceKind)) return null
+        return TvDirectSource(entry.key, entry.size)
+    }
+
     fun nextQueueItemId(): String = "vq-${queueItemCounter.getAndIncrement()}"
 
     fun sortLibraryEpisodes(tile: LibraryTile, startSeason: Int? = null): List<Entry> {
         val playable = tile.items
             .map { it.entry }
-            .filter { it.streamUrl.isNotBlank() }
+            .filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) }
             .distinctBy { it.key }
         val regular = playable.filter { (it.season ?: 1) > 0 }
         val pool = if ((startSeason == null || startSeason > 0) && regular.isNotEmpty()) regular else playable
@@ -613,7 +844,7 @@ object TvStateLogic {
     ): List<TvVideoQueueItem> {
         val localBySe = localTile?.items
             ?.map { it.entry }
-            ?.filter { it.streamUrl.isNotBlank() && it.season != null && it.episode != null }
+            ?.filter { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season != null && it.episode != null }
             ?.associateBy { (it.season ?: -1) to (it.episode ?: -1) }
             .orEmpty()
         return sortCatalogEpisodes(episodes, startSeason = startSeason).map { ep ->
@@ -658,9 +889,9 @@ object TvStateLogic {
         val nextCode = "S%02dE%02d".format(Locale.ROOT, season, nextEpNum)
         val localNext = localTile?.items
             ?.map { it.entry }
-            ?.firstOrNull { it.streamUrl.isNotBlank() && it.season == season && it.episode == nextEpNum }
+            ?.firstOrNull { isPlayableEntryTarget(it.key, it.streamUrl, it.locked, it.sourceKind) && it.season == season && it.episode == nextEpNum }
         if (cleanImdb.isEmpty() && localNext == null && cleanShow.isBlank()) return emptyList()
-        val curItem = if (currentEntry != null && currentEntry.local && currentEntry.streamUrl.isNotBlank()) {
+        val curItem = if (currentEntry != null && currentEntry.local && isPlayableEntryTarget(currentEntry.key, currentEntry.streamUrl, currentEntry.locked, currentEntry.sourceKind)) {
             TvVideoQueueItem.fromLibraryEntry(
                 entry = currentEntry,
                 titleOverride = "$cleanShow · $curCode",
@@ -1168,7 +1399,7 @@ object TvStateLogic {
         for ((key, remoteProg) in remote) {
             val localProg = merged[key]
             if (localProg == null || remoteProg.updatedAt > localProg.updatedAt) {
-                merged[key] = remoteProg
+                merged[key] = remoteProg.copy(furthestMs = maxOf(remoteProg.furthestMs, localProg?.furthestMs ?: 0L))
                 changed = true
             }
         }
@@ -1449,15 +1680,541 @@ object TvStateLogic {
 
         return null
     }
+
+    private fun canonicalImdbOrEmpty(raw: String): String {
+        val norm = TvRecentWatchLogic.normalizeImdbId(raw)
+        return if (norm.length >= 7 && norm.startsWith("tt") && norm.drop(2).all(Char::isDigit)) norm else ""
+    }
+
+    fun resolvePickerReplacementPlan(
+        queue: TvVideoQueueState,
+        activePlayback: TvActivePlayback?,
+        target: TvExternalSourcesTarget?,
+    ): TvPickerReplacementPlan {
+        if (target == null) {
+            return TvPickerReplacementPlan(preserveQueue = false, staleReplacement = false)
+        }
+        val canonicalImdb = canonicalImdbOrEmpty(target.imdbId)
+            .ifBlank { canonicalImdbOrEmpty(target.id) }
+            .ifBlank { canonicalImdbOrEmpty(target.replaceQueueItem?.imdbId.orEmpty()) }
+            .ifBlank { canonicalImdbOrEmpty(target.replaceQueueItem?.externalId.orEmpty()) }
+            .ifBlank { canonicalImdbOrEmpty(target.replaceQueueItem?.entry?.id.orEmpty()) }
+        val rawSeason = target.season ?: target.replaceQueueItem?.season
+        val rawEpisode = target.episode ?: target.replaceQueueItem?.episode
+        val explicitMovie = target.type.equals("movie", ignoreCase = true) ||
+            (target.type.isBlank() && target.replaceQueueItem?.mediaType.equals("movie", ignoreCase = true))
+        val explicitSeries = target.type.equals("series", ignoreCase = true) ||
+            target.replaceQueueItem?.mediaType.equals("series", ignoreCase = true)
+        val isMovie = explicitMovie || (!explicitSeries && rawSeason == null && rawEpisode == null)
+        val canonicalSeason = if (isMovie) null else rawSeason
+        val canonicalEpisode = if (isMovie) null else rawEpisode
+        val canonicalTitle = target.title.ifBlank { target.replaceQueueItem?.showTitle.orEmpty() }
+            .ifBlank { target.replaceQueueItem?.title.orEmpty() }
+        val canonical = TvCanonicalMediaIdentity(
+            imdbId = canonicalImdb,
+            mediaType = if (isMovie) "movie" else "series",
+            isMovie = isMovie,
+            title = canonicalTitle,
+            year = target.year ?: target.replaceQueueItem?.year,
+            season = canonicalSeason,
+            episode = canonicalEpisode,
+        )
+        if (target.replacePlaybackSessionId != null) {
+            val sameSession = activePlayback?.sessionId == target.replacePlaybackSessionId
+            val sameQueueSlot = target.replaceQueueItem == null || queue.currentItem == target.replaceQueueItem
+            if (!sameSession || !sameQueueSlot) {
+                return TvPickerReplacementPlan(
+                    preserveQueue = false,
+                    staleReplacement = true,
+                    canonicalTarget = canonical,
+                )
+            }
+            return TvPickerReplacementPlan(
+                preserveQueue = queue.isActive,
+                staleReplacement = false,
+                canonicalTarget = canonical,
+            )
+        }
+        return TvPickerReplacementPlan(
+            preserveQueue = shouldPreserveQueueForPickerTarget(queue, activePlayback, target),
+            staleReplacement = false,
+            canonicalTarget = canonical,
+        )
+    }
+
+    fun resolveEffectiveMediaCoordinates(
+        canonicalTarget: TvCanonicalMediaIdentity?,
+        fallbackSeason: Int?,
+        fallbackEpisode: Int?,
+        fallbackMediaType: String,
+        parseTitles: List<String>,
+    ): Triple<Int?, Int?, String> {
+        if (canonicalTarget != null) {
+            if (canonicalTarget.isMovie) {
+                return Triple(null, null, "movie")
+            }
+            if (canonicalTarget.isCanonicalEpisode) {
+                return Triple(canonicalTarget.season, canonicalTarget.episode, "series")
+            }
+        }
+        val parsedSe = if (fallbackSeason != null && fallbackEpisode != null) {
+            fallbackSeason to fallbackEpisode
+        } else {
+            parseTitles.firstNotNullOfOrNull { raw ->
+                raw.takeIf { it.isNotBlank() }?.let(::parseSeasonEpisodeFromTitle)
+            }
+        }
+        val effSeason = parsedSe?.first ?: fallbackSeason
+        val effEpisode = parsedSe?.second ?: fallbackEpisode
+        val effType = fallbackMediaType.trim().lowercase(Locale.ROOT).ifBlank {
+            if (effSeason != null && effEpisode != null) "series" else "movie"
+        }
+        return Triple(effSeason, effEpisode, effType)
+    }
+
+    fun canUpgradeQueueWithCatalogSeries(
+        curQueue: TvVideoQueueState,
+        imdbId: String,
+        fullQueueSize: Int,
+    ): Boolean {
+        if (!curQueue.isActive) return true
+        if (curQueue.shuffleMode) return false
+        val cleanImdb = canonicalImdbOrEmpty(imdbId)
+        if (cleanImdb.isEmpty()) return false
+        val sameSeriesQueue = curQueue.items.isNotEmpty() && curQueue.items.all { qItem ->
+            val qImdb = canonicalImdbOrEmpty(qItem.imdbId)
+                .ifBlank { canonicalImdbOrEmpty(qItem.externalId) }
+                .ifBlank { canonicalImdbOrEmpty(qItem.entry?.id.orEmpty()) }
+            qImdb == cleanImdb
+        }
+        return sameSeriesQueue && (curQueue.items.size <= 2 || fullQueueSize > curQueue.items.size)
+    }
+
+    fun shouldPreserveQueueForPickerTarget(
+        queue: TvVideoQueueState,
+        activePlayback: TvActivePlayback?,
+        target: TvExternalSourcesTarget?,
+    ): Boolean {
+        if (!queue.isActive || target == null) return false
+        if (target.replacePlaybackSessionId != null) {
+            val sameSession = activePlayback?.sessionId == target.replacePlaybackSessionId
+            val sameSlot = target.replaceQueueItem == null || queue.currentItem == target.replaceQueueItem
+            return sameSession && sameSlot
+        }
+        val cur = queue.currentItem ?: return false
+        val targetImdb = canonicalImdbOrEmpty(target.imdbId).ifBlank { canonicalImdbOrEmpty(target.id) }
+        val curImdb = canonicalImdbOrEmpty(cur.imdbId).ifBlank { canonicalImdbOrEmpty(cur.externalId) }
+        return targetImdb.isNotEmpty() &&
+            targetImdb == curImdb &&
+            cur.season == target.season &&
+            cur.episode == target.episode
+    }
+
+    fun enrichP2PEntryWithTarget(
+        entry: Entry,
+        target: TvExternalSourcesTarget? = null,
+        canonicalTarget: TvCanonicalMediaIdentity? = null,
+        fallbackId: String = "",
+        fallbackImdbId: String = "",
+        fallbackTitle: String = "",
+        season: Int? = null,
+        episode: Int? = null,
+        filename: String = "",
+        forceTargetIdentity: Boolean = false,
+    ): Entry {
+        val atomicCanonical = if (forceTargetIdentity) {
+            canonicalTarget ?: target?.let {
+                resolvePickerReplacementPlan(TvVideoQueueState(), null, it).canonicalTarget
+            }
+        } else {
+            canonicalTarget
+        }
+        val effSeason: Int?
+        val effEpisode: Int?
+        when {
+            atomicCanonical?.isMovie == true -> {
+                effSeason = null
+                effEpisode = null
+            }
+            atomicCanonical?.isCanonicalEpisode == true -> {
+                effSeason = atomicCanonical.season
+                effEpisode = atomicCanonical.episode
+            }
+            else -> {
+                val parsedSe = parseSeasonEpisodeFromTitle(fallbackTitle)
+                    ?: parseSeasonEpisodeFromTitle(entry.title)
+                    ?: parseSeasonEpisodeFromTitle(filename)
+                    ?: target?.title?.let(::parseSeasonEpisodeFromTitle)
+                val targetSeason = target?.season ?: target?.replaceQueueItem?.season ?: season
+                val targetEpisode = target?.episode ?: target?.replaceQueueItem?.episode ?: episode
+                effSeason = if (forceTargetIdentity && targetSeason != null) {
+                    targetSeason
+                } else {
+                    entry.season ?: targetSeason ?: parsedSe?.first
+                }
+                effEpisode = if (forceTargetIdentity && targetEpisode != null) {
+                    targetEpisode
+                } else {
+                    entry.episode ?: targetEpisode ?: parsedSe?.second
+                }
+            }
+        }
+        val existingImdb = canonicalImdbOrEmpty(entry.id)
+        val targetImdb = listOf(
+            atomicCanonical?.imdbId.orEmpty(),
+            target?.imdbId.orEmpty(),
+            target?.id.orEmpty(),
+            fallbackImdbId,
+            fallbackId,
+            target?.replaceQueueItem?.imdbId.orEmpty(),
+            target?.replaceQueueItem?.externalId.orEmpty(),
+            target?.replaceQueueItem?.entry?.id.orEmpty(),
+        ).firstNotNullOfOrNull { raw ->
+            canonicalImdbOrEmpty(raw).takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        val resolvedImdb = if (forceTargetIdentity && targetImdb.isNotEmpty()) {
+            targetImdb
+        } else {
+            existingImdb.ifBlank { targetImdb }
+        }
+        val shouldRewriteId = resolvedImdb.isNotEmpty() && (
+            existingImdb.isBlank() ||
+                (forceTargetIdentity && targetImdb.isNotEmpty())
+            )
+        val enrichedId = if (shouldRewriteId) {
+            buildCanonicalExternalId(
+                id = "",
+                imdbId = resolvedImdb,
+                season = effSeason,
+                episode = effEpisode,
+            )
+        } else {
+            entry.id
+        }
+        val rawBase = atomicCanonical?.title.orEmpty()
+            .ifBlank { target?.title.orEmpty() }
+            .ifBlank { fallbackTitle.trim().ifBlank { entry.title } }
+        val targetBase = TvRecentWatchLogic.stripEpisodeSuffix(rawBase).ifBlank { rawBase }
+        val enrichedBaseTitle = if (forceTargetIdentity && targetBase.isNotBlank()) {
+            targetBase
+        } else {
+            entry.baseTitle.ifBlank { targetBase }
+        }
+        return entry.copy(
+            id = enrichedId,
+            season = effSeason,
+            episode = effEpisode,
+            baseTitle = enrichedBaseTitle,
+        )
+    }
+
+    fun segmentsLookupSpec(playback: TvActivePlayback?): TvSegmentsLookupSpec? {
+        if (playback == null || playback.kind == TvPlaybackKind.Cast) return null
+        val ext = playback.external
+        if (ext != null && ext.isDiscoverVideo) return null
+        val target = playback.canonicalTarget
+        val entry = playback.entry
+        val imdb = listOf(
+            target?.imdbId.orEmpty(),
+            ext?.imdbId.orEmpty(),
+            ext?.id.orEmpty(),
+            entry?.id.orEmpty(),
+        ).firstNotNullOfOrNull { raw ->
+            canonicalImdbOrEmpty(raw).takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        if (imdb.isEmpty()) return null
+        // Atomic canonical identity: never let source filenames/tags turn a canonical movie into an episode.
+        if (target != null) {
+            if (target.isMovie) {
+                return TvSegmentsLookupSpec(
+                    mediaKey = "segments:$imdb:movie",
+                    imdbId = imdb,
+                    season = null,
+                    episode = null,
+                    isMovie = true,
+                )
+            }
+            if (target.isCanonicalEpisode) {
+                return TvSegmentsLookupSpec(
+                    mediaKey = "segments:$imdb:s${target.season}e${target.episode}",
+                    imdbId = imdb,
+                    season = target.season,
+                    episode = target.episode,
+                    isMovie = false,
+                )
+            }
+        }
+        val parsedSe = parseSeasonEpisodeFromTitle(playback.title)
+            ?: entry?.title?.let(::parseSeasonEpisodeFromTitle)
+        val season = ext?.season ?: entry?.season ?: parsedSe?.first
+        val episode = ext?.episode ?: entry?.episode ?: parsedSe?.second
+        val isSeries = (season != null && episode != null) ||
+            ext?.mediaType.equals("series", ignoreCase = true) ||
+            entry?.isEpisode == true
+        val isMovie = !isSeries
+        if (!isMovie && (season == null || episode == null || season < 1 || episode < 1)) return null
+        val mediaKey = if (isMovie) {
+            "segments:$imdb:movie"
+        } else {
+            "segments:$imdb:s${season}e${episode}"
+        }
+        return TvSegmentsLookupSpec(
+            mediaKey = mediaKey,
+            imdbId = imdb,
+            season = if (isMovie) null else season,
+            episode = if (isMovie) null else episode,
+            isMovie = isMovie,
+        )
+    }
+
+    fun segmentsForSession(segmentsState: TvPlaybackSegmentsState, sessionId: Long?): MediaSegments? {
+        if (sessionId == null || sessionId == 0L) return null
+        return segmentsState.segments?.takeIf { segmentsState.sessionId == sessionId }
+    }
+
+    /**
+     * Supersedes any outstanding resume seek target whenever the user performs an explicit seek
+     * (HUD seekbar, quick seek, chapter jump, skip button, remote/cast seek), advancing the
+     * required presentation seek generation so prompts re-enable as soon as the new seek's picture presents.
+     */
+    fun onUserSeek(
+        current: TvPromptReadinessState,
+        latestSnap: PlayerState?,
+    ): TvPromptReadinessState {
+        val nextGen = maxOf(
+            current.awaitingSeekGeneration,
+            latestSnap?.requestedSeekGeneration ?: 0L,
+            latestSnap?.presentedSeekGeneration ?: 0L,
+        ) + 1L
+        return TvPromptReadinessState(
+            pendingSeekMs = null,
+            awaitingSeekGeneration = nextGen,
+            hasPresentedFrame = false,
+        )
+    }
+
+    fun advancePromptReadiness(
+        current: TvPromptReadinessState,
+        snap: PlayerState,
+        nowUptimeMs: Long = 0L,
+    ): TvPromptReadinessStep {
+        val pending = current.pendingSeekMs
+        if (pending != null) {
+            val dur = snap.durationMs?.takeIf { it > 0L }
+            return if (dur != null) {
+                val target = pending.coerceAtMost(dur)
+                val nextGen = maxOf(
+                    current.awaitingSeekGeneration,
+                    snap.requestedSeekGeneration,
+                    snap.presentedSeekGeneration,
+                ) + 1L
+                TvPromptReadinessStep(
+                    state = TvPromptReadinessState(
+                        pendingSeekMs = null,
+                        awaitingSeekGeneration = nextGen,
+                        hasPresentedFrame = false,
+                    ),
+                    seekToMs = target,
+                    promptReady = false,
+                )
+            } else {
+                TvPromptReadinessStep(state = current, seekToMs = null, promptReady = false)
+            }
+        }
+        val requiredGen = maxOf(current.awaitingSeekGeneration, snap.requestedSeekGeneration)
+        val presentedForSeek = snap.presentedFrames > 0L && snap.presentedSeekGeneration >= requiredGen
+        val readyNow = presentedForSeek && !snap.buffering && snap.error == null && !snap.ended
+        val nextState = TvPromptReadinessState(
+            pendingSeekMs = null,
+            awaitingSeekGeneration = requiredGen,
+            hasPresentedFrame = presentedForSeek,
+        )
+        return TvPromptReadinessStep(state = nextState, seekToMs = null, promptReady = readyNow)
+    }
+
+    fun isPromptReady(readiness: TvPromptReadinessState, snap: PlayerState): Boolean {
+        val requiredGen = maxOf(readiness.awaitingSeekGeneration, snap.requestedSeekGeneration)
+        return readiness.hasPresentedFrame &&
+            readiness.pendingSeekMs == null &&
+            snap.presentedFrames > 0L &&
+            snap.presentedSeekGeneration >= requiredGen &&
+            !snap.buffering &&
+            snap.error == null &&
+            !snap.ended
+    }
+
+    /**
+     * Verifies a credits/next-episode confirm click against a freshly read native player snapshot
+     * and live session/queue state, failing closed if the handle, session, next queued item, or
+     * active prompt key changed (e.g. playback crossed into a post-credits scene since the last poll).
+     */
+    fun shouldConfirmCreditsAdvance(
+        prompt: SkipPrompt,
+        expectedHandle: Long,
+        liveHandle: Long,
+        expectedSessionId: Long?,
+        liveSessionId: Long?,
+        expectedNextKey: String?,
+        liveQueue: TvVideoQueueState,
+        freshSnap: PlayerState?,
+        discoverChapters: List<VideoChapter>,
+        isEpisode: Boolean,
+        isDiscoverVideo: Boolean,
+        isCast: Boolean,
+        liveSegments: MediaSegments?,
+    ): Boolean {
+        if (!prompt.actionIsNext) return false
+        if (expectedHandle == 0L || expectedHandle != liveHandle) return false
+        if (expectedSessionId == null || expectedSessionId != liveSessionId) return false
+        if (isCast || !liveQueue.hasNext) return false
+        val liveNextKey = liveQueue.nextItem?.prewarmDedupeKey
+        if (expectedNextKey != null && liveNextKey != expectedNextKey) return false
+        val snap = freshSnap ?: return false
+        if (snap.error != null || snap.ended) return false
+        val liveChapters = normalizePlaybackChapters(
+            containerChapters = snap.chapters,
+            discoverChapters = discoverChapters,
+            durationMs = snap.durationMs,
+        )
+        val livePrompt = detectSkipCreditsOrNextPrompt(
+            positionMs = snap.positionMs,
+            durationMs = snap.durationMs,
+            chapters = liveChapters,
+            isEpisode = isEpisode,
+            isExternalVideo = isDiscoverVideo,
+            hasNext = liveQueue.hasNext,
+            nextTitle = liveQueue.nextItem?.title.orEmpty(),
+            segments = liveSegments,
+        )
+        return livePrompt != null && livePrompt.actionIsNext && livePrompt.key == prompt.key
+    }
+
+    /**
+     * Pure production transition shared by library, global P2P, and external picker resolutions.
+     * Returns null when an async replacement has gone stale; otherwise returns the next queue
+     * (unchanged on HUD replacement) and the resolved playback payload with atomic canonical identity.
+     */
+    fun applyExternalPickerTransition(
+        queue: TvVideoQueueState,
+        activePlayback: TvActivePlayback?,
+        target: TvExternalSourcesTarget?,
+        playResult: ExternalPlayResult,
+        candidateDisplayTitle: String = "",
+    ): Pair<TvVideoQueueState, TvActivePlayback>? {
+        val plan = resolvePickerReplacementPlan(queue, activePlayback, target)
+        if (plan.staleReplacement) return null
+        val isReplacement = plan.preserveQueue || target?.replacePlaybackSessionId != null
+        val canonical = if (isReplacement) plan.canonicalTarget else null
+        val nextQueue = if (isReplacement) {
+            queue
+        } else {
+            val targetImdb = plan.canonicalTarget?.imdbId.orEmpty().ifBlank {
+                canonicalImdbOrEmpty(target?.imdbId.orEmpty()).ifBlank { canonicalImdbOrEmpty(target?.id.orEmpty()) }
+            }
+            val standalone = TvVideoQueueItem(
+                kind = TvVideoQueueItemKind.External,
+                title = target?.title.orEmpty().ifBlank { candidateDisplayTitle },
+                externalId = target?.id.orEmpty(),
+                imdbId = targetImdb,
+                mediaType = target?.type.orEmpty().ifBlank { if (target?.season != null) "series" else "movie" },
+                showTitle = target?.title.orEmpty().ifBlank { candidateDisplayTitle },
+                year = target?.year,
+                season = target?.season,
+                episode = target?.episode,
+            )
+            attachPendingQueueToStandalonePlay(queue, standalone)
+        }
+        val fallbackTitle = target?.title.orEmpty().ifBlank { candidateDisplayTitle }
+        if (playResult.isPearTube) {
+            val ptEntry = playResult.entry ?: return null
+            if (!isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) return null
+            val enriched = enrichP2PEntryWithTarget(
+                entry = ptEntry,
+                target = target,
+                canonicalTarget = canonical,
+                fallbackId = target?.id.orEmpty(),
+                fallbackImdbId = canonical?.imdbId?.takeIf { it.isNotBlank() } ?: target?.imdbId.orEmpty(),
+                fallbackTitle = fallbackTitle,
+                season = canonical?.season ?: target?.season,
+                episode = canonical?.episode ?: target?.episode,
+                filename = playResult.filename,
+                forceTargetIdentity = isReplacement,
+            )
+            val playback = TvActivePlayback(
+                kind = TvPlaybackKind.Local,
+                title = fallbackTitle.ifBlank { enriched.title },
+                streamUrl = enriched.streamUrl,
+                mode = "p2p",
+                entry = enriched,
+                canonicalTarget = canonical,
+            )
+            return nextQueue to playback
+        }
+        if (playResult.playbackUrl.isBlank()) return null
+        val (effSeason, effEpisode, effMediaType) = resolveEffectiveMediaCoordinates(
+            canonicalTarget = canonical,
+            fallbackSeason = target?.season,
+            fallbackEpisode = target?.episode,
+            fallbackMediaType = target?.type.orEmpty(),
+            parseTitles = listOf(fallbackTitle, playResult.filename, playResult.candidate?.displayTitle.orEmpty()),
+        )
+        val effImdb = canonical?.imdbId?.takeIf { it.isNotBlank() }
+            ?: canonicalImdbOrEmpty(target?.imdbId.orEmpty()).ifBlank { canonicalImdbOrEmpty(target?.id.orEmpty()) }
+        val canonicalId = buildCanonicalExternalId(
+            id = if (canonical?.isMovie == true) "" else target?.id.orEmpty(),
+            imdbId = effImdb,
+            season = effSeason,
+            episode = effEpisode,
+        )
+        val extSession = ActiveExternalPlayback(
+            token = playResult.token.ifBlank { playResult.streamToken },
+            id = canonicalId,
+            title = fallbackTitle.ifBlank { playResult.filename },
+            year = canonical?.year ?: target?.year,
+            provider = playResult.provider,
+            imdbId = effImdb,
+            mediaType = effMediaType,
+            season = effSeason,
+            episode = effEpisode,
+        )
+        val synthEntry = Entry(
+            key = "ext-stream:${extSession.token.ifBlank { "preview" }}",
+            id = canonicalId.ifBlank { "ext:preview" },
+            title = extSession.title,
+            size = playResult.sizeBytes,
+            sha256 = "",
+            local = false,
+            streamUrl = playResult.playbackUrl,
+            source = playResult.provider.ifBlank { "external" },
+            sourceKind = "external",
+            season = effSeason,
+            episode = effEpisode,
+            baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.ifBlank { extSession.title }),
+            year = extSession.year?.toString(),
+        )
+        val playback = TvActivePlayback(
+            kind = TvPlaybackKind.External,
+            title = extSession.title,
+            streamUrl = playResult.playbackUrl,
+            mode = "http",
+            entry = synthEntry,
+            external = extSession,
+            canonicalTarget = canonical,
+        )
+        return nextQueue to playback
+    }
 }
 
 class TvModel(
     private val appContext: Context,
     val worker: ReceiverWorker,
+    librarySearch: (suspend () -> List<Entry>)? = null,
 ) {
     companion object {
         private val EPISODE_CODE_RE = Regex("""s(\d{1,2})e(\d{1,3})""", RegexOption.IGNORE_CASE)
         private val WHITESPACE_RE = Regex("\\s+")
+        private const val CHAPTER_FURTHEST_MAX = 500
+        private const val LAN_LOAD_FAILED = "The TV couldn’t open this title"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -1485,8 +2242,43 @@ class TvModel(
     private val _catalog = MutableStateFlow(LibraryCatalog.Empty)
     val catalog: StateFlow<LibraryCatalog> = _catalog.asStateFlow()
 
+    private val library = TvLibraryLoader(
+        search = librarySearch ?: { worker.search() },
+        publish = { list, built ->
+            _entries.value = list
+            _catalog.value = built
+        },
+        // Each list decides the done saves whose job the TV read before its search started, also a list that equals
+        // the list on screen.
+        shown = { number -> _saves.value = _saves.value.listed(number) },
+    )
+    val libraryLoad: StateFlow<TvLibraryLoad> = library.state
+    private val libraryLinking = TvLibraryLinking(library)
+
     private val _watchHistory = MutableStateFlow(loadLocalWatchHistory())
     val watchHistory: StateFlow<Map<String, WatchProgress>> = _watchHistory.asStateFlow()
+
+    /**
+     * The furthest position reached per title (library entry key, or `ext:<url>` for Discover), for
+     * chapter watched marks. Device-local: it never enters account sync, and it follows the watch-history
+     * file rules (no plaintext file once a vault is configured; cleared with watch history).
+     */
+    private val chapterFurthestFile = File(castDir, "chapter-furthest.json")
+    private val _chapterFurthest = MutableStateFlow(readPlainFurthest().value)
+    val chapterFurthest: StateFlow<Map<String, Long>> = _chapterFurthest.asStateFlow()
+    @Volatile private var chapterFurthestDirty = false
+
+    /**
+     * With a vault the map lives sealed on this device ([SealedFile]). Its disk work runs on [diskIo] in order;
+     * [sealedFurthestWhole] is false while the sealed file does not open, so a save merges and never replaces it.
+     * [sealedFurthestLoaded] is true only between the post-unlock load and the next lock.
+     */
+    private val sealedFurthestFile = SealedFile.furthest(castDir)
+    private var sealedFurthestWhole = false
+    private val sealedFurthest =
+        SealedFurthestStore(CHAPTER_FURTHEST_MAX, write = { sealedFurthestFile.save(it, sealedFurthestWhole) })
+    @Volatile private var sealedFurthestLoaded = false
+    private var sealedFurthestLoad: Job? = null
 
     private val _recentlyWatched = MutableStateFlow(loadRecentlyWatched())
     val recentlyWatched: StateFlow<List<TvRecentWatchItem>> = _recentlyWatched.asStateFlow()
@@ -1518,11 +2310,193 @@ class TvModel(
     private val _vaultError = MutableStateFlow<String?>(null)
     val vaultError: StateFlow<String?> = _vaultError.asStateFlow()
 
-    private val _pendingMigration = MutableStateFlow<PendingLocalMigration?>(null)
-    val pendingMigration: StateFlow<PendingLocalMigration?> = _pendingMigration.asStateFlow()
+    private val _firstRunState = MutableStateFlow(
+        TvFirstRunLogic.initialState(
+            persisted = TvPersistedAccountChoice.load(castDir),
+            settings = _settings.value,
+            hasLinkedStorage = worker.hasLinkedAccountStorage(),
+            hasExistingIdentityOnDisk = worker.hasExistingIdentityOnDisk(),
+        ),
+    )
+    val firstRunState: StateFlow<TvFirstRunState> = _firstRunState.asStateFlow()
+
+    private val firstRunAccountActions by lazy {
+        TvFirstRunAccountActions(
+            scope = scope,
+            diskIo = diskIo,
+            castDir = castDir,
+            stateFlow = _firstRunState,
+            host = object : TvFirstRunAccountActionsHost {
+                override fun isVaultLocked(): Boolean = _vaultStatus.value.locked
+                override fun defaultDeviceName(): String = defaultTvName()
+                override fun currentSettings(): Settings = _settings.value
+                override fun currentStatus(): Status? = _status.value
+                override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
+                override fun localOwnPublishedEntryCount(): Int = localOwnPublishedEntries().size
+                override suspend fun ensureVault() {
+                    worker.ensureVault()
+                }
+                override suspend fun startStandaloneNodeAndReceiver(
+                    settings: Settings,
+                    deviceName: String,
+                ): Pair<Status, String?> {
+                    val (started, recInfo) = worker.startNodeAndReceiver(
+                        settings = settings,
+                        name = deviceName,
+                        openAuth = true,
+                        vaultKey = sessionVaultKey,
+                        guest = false,
+                    )
+                    return started to (recInfo.apiUrl ?: started.apiUrl)
+                }
+                override suspend fun migrateLocalLibrary() {
+                    worker.migrateLocalLibrary()
+                }
+                override suspend fun accountPut(key: String, value: JSONObject) {
+                    worker.accountPut(key, value)
+                }
+                override suspend fun openChannelUri(uri: String) {
+                    worker.openUri(uri)
+                }
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
+                    _status.value = status
+                    handleApiUrlCandidate(apiUrl)
+                }
+                override fun onSettingsUpdated(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                }
+                override fun onAccountEpochBumped() {
+                    remoteAccountSyncCoordinator.bumpAccountEpoch()
+                }
+                override fun onNavigateHome() {
+                    _navState.value = TvStateLogic.selectTab(_navState.value, TvTab.Home)
+                }
+                override fun onNotice(message: String) {
+                    _notice.value = message
+                }
+                override fun onRefreshCore() {
+                    refreshCore()
+                }
+                override fun onSyncFromAccount() {
+                    syncFromAccount()
+                }
+            },
+        )
+    }
+
+    private val linkingAndSyncWiring by lazy {
+        TvLinkingAndSyncWiring(
+            scope = scope,
+            firstRunState = _firstRunState,
+            engine = libraryLinking.engine(worker.asLinkingEngine()),
+            callbacks = object : TvLinkingAndSyncStateCallbacks {
+                // The library shows no list of the new account until the link is verified and saved, or, after the
+                // link flow ended without it, until a new link or a new status shows the node on the saved account.
+                override fun onLinkedAccountReopening() = libraryLinking.onReopening()
+                override fun onLinkedAccountReopenEnded() = libraryLinking.onReopenEnded()
+                override fun currentSettings(): Settings = _settings.value
+                override fun currentStatus(): Status? = _status.value
+                override fun currentWatchHistory(): Map<String, WatchProgress> = _watchHistory.value
+                override fun isVaultLocked(): Boolean =
+                    _vaultStatus.value.configured && _vaultStatus.value.locked
+                override fun isVaultConfigured(): Boolean = _vaultStatus.value.configured
+                override fun sessionVaultKey(): String? = sessionVaultKey
+                override fun guestDataSummary(): TvGuestDataSummary = this@TvModel.guestDataSummary()
+                override fun defaultDeviceName(): String = defaultTvName()
+                override fun onBeforeStartLinkingUi() {
+                    snapshotPreLinkGuestData()
+                    _pairError.value = null
+                }
+                override fun onVaultLockedRequired() {
+                    _vaultError.value = null
+                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.VaultUnlock)
+                }
+                override fun onPairStatusUpdated(status: PairStatus) {
+                    _pairStatus.value = status
+                }
+                override fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {
+                    _accountSyncStatus.value = status
+                }
+                override fun onSettingsUpdated(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                }
+                override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) {
+                    _watchHistory.value = next
+                    if (!_vaultStatus.value.configured) saveLocalWatchHistory(next)
+                }
+                override fun onNetworkPrefsAppliedLocally(next: Settings) {
+                    _settings.value = next
+                    saveSettingsToDisk(next)
+                    updateLocalMetaConfig()
+                }
+                override fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?) {
+                    _status.value = status
+                    handleApiUrlCandidate(apiUrl)
+                }
+                override fun onRefreshRequested() {
+                    refreshCore()
+                }
+                override suspend fun persistLinkedChoice(
+                    newState: TvFirstRunState,
+                    guestDataSummary: TvGuestDataSummary,
+                    commitGate: TvFinishingCommitGate,
+                ): Boolean = withContext(diskIo) {
+                    if (guestDataSummary.hasAny) {
+                        writeKeptGuestSnapshotToDisk()
+                    }
+                    if (!commitGate.tryBeginCommit()) return@withContext false
+                    withContext(NonCancellable) {
+                        try {
+                            writeAccountChoiceToDisk(newState)
+                            commitGate.markCommitted()
+                            true
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            commitGate.markCommitFailed()
+                            throw e
+                        }
+                    }
+                }
+                override suspend fun onLinkedStateApplied(
+                    verifiedChannelKey: String,
+                    settings: Settings,
+                    status: Status,
+                    identity: IdentityInfo,
+                    syncStatus: AccountSyncStatus,
+                    entries: List<Entry>,
+                    newState: TvFirstRunState,
+                ) {
+                    _settings.value = settings
+                    saveSettingsToDisk(settings)
+                    _status.value = status
+                    _identity.value = identity
+                    _accountSyncStatus.value = syncStatus
+                    libraryLinking.onApplied(entries)
+                }
+                override fun onVaultStatusUpdated(status: VaultStatus) {
+                    _vaultStatus.value = status
+                    if (status.configured) scrubLocalPersonalFiles()
+                }
+                override fun onPostLinkExternalRefresh() {
+                    loadExternalConfig()
+                }
+            },
+        )
+    }
+
+    private val remoteAccountSyncCoordinator: TvRemoteAccountSyncCoordinator
+        get() = linkingAndSyncWiring.syncCoordinator
+
+    private val candidateLinkingController: TvCandidateLinkingController
+        get() = linkingAndSyncWiring.linkingController
 
     private val _navState = MutableStateFlow(TvNavState())
     val navState: StateFlow<TvNavState> = _navState.asStateFlow()
+
+    private val _topLevelNavTick = MutableStateFlow(0L)
+    val topLevelNavTick: StateFlow<Long> = _topLevelNavTick.asStateFlow()
 
     private val _libraryFilter = MutableStateFlow(TvLibraryFilter.Movies)
     val libraryFilter: StateFlow<TvLibraryFilter> = _libraryFilter.asStateFlow()
@@ -1591,7 +2565,15 @@ class TvModel(
     val discoverFollowBusy: StateFlow<Boolean> = _discoverFollowBusy.asStateFlow()
 
     private val _discoverSavingUrls = MutableStateFlow<Set<String>>(emptySet())
-    val discoverSavingUrls: StateFlow<Set<String>> = _discoverSavingUrls.asStateFlow()
+
+    /**
+     * The saves of Discover videos that the TV follows. The video page, its Save buttons and the player show
+     * discoverSaveState, which reads them with the library list on screen.
+     */
+    private val _saves = MutableStateFlow(TvSaves())
+    val saves: StateFlow<TvSaves> = _saves.asStateFlow()
+    private var externalSavesPoll: Job? = null
+    private val jobLists = JobListOrder()
 
     private val _searchExternalVideos = MutableStateFlow<List<DiscoverItem>>(emptyList())
     val searchExternalVideos: StateFlow<List<DiscoverItem>> = _searchExternalVideos.asStateFlow()
@@ -1626,6 +2608,13 @@ class TvModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    /** How long each half of a catalog search may take; tests shorten it. */
+    internal var catalogSearchLimitMs: Long = CATALOG_SEARCH_LIMIT_MS
+
+    /** The latest catalog search's requests; Retry listens to them again instead of asking twice. */
+    private val catalogSearchRequests = CatalogSearchRequests(scope) { type, query ->
+        loopbackApi.browseCatalog(type = type, list = "top", query = query, readTimeoutMs = CATALOG_SEARCH_READ_TIMEOUT_MS)
+    }
     private val _catalogSearch = MutableStateFlow(TvCatalogSearchState())
     val catalogSearch: StateFlow<TvCatalogSearchState> = _catalogSearch.asStateFlow()
 
@@ -1667,12 +2656,16 @@ class TvModel(
 
     private val _activePlayback = MutableStateFlow<TvActivePlayback?>(null)
     val activePlayback: StateFlow<TvActivePlayback?> = _activePlayback.asStateFlow()
+    internal val playbackPauseState = TvPlaybackPauseState()
 
     private val _playbackRecovery = MutableStateFlow(TvPlaybackRecoveryState())
     val playbackRecovery: StateFlow<TvPlaybackRecoveryState> = _playbackRecovery.asStateFlow()
 
     private val _videoQueue = MutableStateFlow(TvVideoQueueState())
     val videoQueue: StateFlow<TvVideoQueueState> = _videoQueue.asStateFlow()
+
+    private val segmentsController = TvSegmentsSessionController()
+    val activePlaybackSegments: StateFlow<TvPlaybackSegmentsState> = segmentsController.state
 
     private val _musicState = MutableStateFlow(TvMusicPlayerState())
     val musicState: StateFlow<TvMusicPlayerState> = _musicState.asStateFlow()
@@ -1697,6 +2690,18 @@ class TvModel(
     private var creatorChannelJob: Job? = null
     private var creatorChannelRequestKey: String = ""
     private var titleDetailJob: Job? = null
+    private var similarTitlesJob: Job? = null
+    internal val sessionShuffleSeed: Long = kotlin.random.Random.nextLong()
+    private val detailCacheLock = Any()
+    private val titleDetailCache = object : LinkedHashMap<String, CatalogTitleDetail>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogTitleDetail>?): Boolean = size > 32
+    }
+    private val similarTitlesCache = object : LinkedHashMap<String, List<CatalogBrowseItem>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<CatalogBrowseItem>>?): Boolean = size > 32
+    }
+    private val similarBrowseCache = object : LinkedHashMap<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>(48, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SimilarTitlesLogic.SimilarQuerySpec, List<CatalogBrowseItem>>?): Boolean = size > 48
+    }
     private var searchJob: Job? = null
     private var externalPlayJob: Job? = null
     private var playbackRecoveryJob: Job? = null
@@ -1707,24 +2712,88 @@ class TvModel(
     private var lastPrewarmedKey: String? = null
     private val watchedDiscoverUrls = LinkedHashSet<String>()
     private var musicHandle: Long = 0L
+    // The cast load that the video or music player holds. Whenever a load ends or another playback replaces it (a
+    // stop, a failed start, local playback, a newer cast, even one still opening), the receiver hears its seq here,
+    // so it stops reading for that load.
+    private val castLoads = TvCastLoadOwner { seq ->
+        scope.launch {
+            runCatching {
+                worker.reportState(
+                    JSONObject()
+                        .put("idle", true)
+                        .put("playing", false)
+                        .put("buffering", false)
+                        .put("ended", true)
+                        .put("positionMs", 0)
+                        .put("seq", seq),
+                )
+            }
+        }
+    }
+    private var musicOpenJob: Job? = null
     private var musicPollJob: Job? = null
-    @Volatile private var applyingRemoteSync = false
     @Volatile private var sessionVaultKey: String? = null
     @Volatile private var sessionVaultPassphrase: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var remoteVideoSnapshot: TvRemoteVideoSnapshot? = null
+    @Volatile var remoteVideoController: TvRemoteVideoController? = null
+    @Volatile var remoteKeyInjector: ((Int) -> Unit)? = null
+    @Volatile private var remoteServer: TvRemoteServer? = null
+    @Volatile private var lanLoad: TvLanLoad? = null
+    private var lanOpenJob: Job? = null
 
     init {
         TvImageCache.init(appContext)
+        loadKeptGuestSnapshotFromDisk()
+        val reconciledBootSettings = TvFirstRunLogic.resolveBootSettings(_settings.value, _firstRunState.value)
+        if (reconciledBootSettings != _settings.value) {
+            _settings.value = reconciledBootSettings
+            saveSettingsToDisk(reconciledBootSettings)
+        }
         updateLocalMetaConfig()
+        scope.launch { _vaultStatus.collect(::followVaultForChapterFurthest) }
+        scope.launch {
+            _activePlayback.collect { playback ->
+                castLoads.video(playback?.takeIf { it.kind == TvPlaybackKind.Cast }?.castCommandSeq)
+            }
+        }
+        // The player of a Discover video shows the state of the video page (discoverSaveState): Saved while a save of
+        // the video runs, while a done save waits for a fresh library list, or while the library list holds the video.
+        // Download progress alone does not change that state.
+        scope.launch {
+            val playing = _activePlayback.map { playback ->
+                playback?.external?.let { ext -> ext.discoverWatch?.let { Triple(it, ext.discoverUrl, ext.title) } }
+            }.distinctUntilChanged()
+            combine(playing, _saves, _entries) { _, _, _ -> }.collect {
+                val current = _activePlayback.value ?: return@collect
+                val ext = current.external ?: return@collect
+                val watch = ext.discoverWatch ?: return@collect
+                val state = discoverSaveState(watch, ext.discoverUrl, ext.title, audioOnly = false)
+                val saved = state != ExternalSaveState.Unsaved
+                if (ext.saved != saved) _activePlayback.value = current.copy(external = ext.copy(saved = saved))
+            }
+        }
 
         scope.launch {
             worker.info.collect { recInfo ->
                 val url = recInfo?.apiUrl ?: _status.value?.apiUrl
                 handleApiUrlCandidate(url)
+                if (recInfo != null) {
+                    remoteServer?.updateIdentity(
+                        name = recInfo.name.ifBlank { defaultTvName() },
+                        id = recInfo.deviceId,
+                    )
+                }
             }
         }
         scope.launch {
             worker.apiUrl.collect { url ->
                 handleApiUrlCandidate(url)
+            }
+        }
+        scope.launch {
+            worker.commands.collect { cmd ->
+                handleIncomingCastCommandOnMain(cmd)
             }
         }
         scope.launch {
@@ -1750,17 +2819,25 @@ class TvModel(
                         }
                     }
                     ReceiverEvent.Account -> {
-                        if (!applyingRemoteSync) {
-                            syncFromAccount()
-                            loadExternalConfig()
+                        if (!remoteAccountSyncCoordinator.isApplyingRemoteSync) {
+                            if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(_firstRunState.value)) {
+                                remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = true
+                            } else {
+                                syncFromAccount()
+                                loadExternalConfig()
+                            }
                         }
                     }
                     is ReceiverEvent.Pair -> {
                         _pairStatus.value = ev.status
-                        if (ev.status.pendingRequest != null && _navState.value.overlay != TvOverlay.PairApprove) {
+                        if (ev.status.mode != "candidate" &&
+                            ev.status.pendingRequest != null &&
+                            _navState.value.overlay != TvOverlay.PairApprove
+                        ) {
                             _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairApprove)
                         }
                     }
+                    is ReceiverEvent.PairUpdate -> handleCandidatePairEvent(ev.event)
                     is ReceiverEvent.Cast -> {
                         val url = ev.receiverInfo?.apiUrl ?: _status.value?.apiUrl
                         handleApiUrlCandidate(url)
@@ -1801,6 +2878,7 @@ class TvModel(
 
     fun selectTab(tab: TvTab) {
         _navState.value = TvStateLogic.selectTab(_navState.value, tab)
+        _topLevelNavTick.value += 1L
         when (tab) {
             TvTab.Discover -> {
                 if (_discoverType.value == "videos") {
@@ -1822,6 +2900,46 @@ class TvModel(
         }
     }
 
+    /**
+     * Navigates to a top-level tab from an overlay or remote command, exiting any full-screen
+     * video playback or expanded music player that would otherwise keep [TvRootScreen] hidden.
+     */
+    fun openTabFromOverlay(tab: TvTab) {
+        closeSourcesPicker()
+        if (_activePlayback.value != null || remoteVideoSnapshot != null) {
+            remoteVideoController?.stop()
+        }
+        if (_activePlayback.value != null) {
+            clearActivePlayback()
+        }
+        if (_musicState.value.expanded) {
+            minimizeMusicPlayer()
+        }
+        selectTab(tab)
+    }
+
+    internal fun seedOverlayNavStateForTest(
+        navState: TvNavState = _navState.value,
+        activePlayback: TvActivePlayback? = _activePlayback.value,
+        musicState: TvMusicPlayerState = _musicState.value,
+        externalSearchState: TvExternalSearchState = _externalSearchState.value,
+    ) {
+        _navState.value = navState
+        _activePlayback.value = activePlayback
+        _musicState.value = musicState
+        _externalSearchState.value = externalSearchState
+    }
+
+    internal fun setVaultStatusForTest(status: VaultStatus) {
+        _vaultStatus.value = status
+    }
+
+    internal fun drainChapterFurthestIoForTest() {
+        kotlinx.coroutines.runBlocking(diskIo) {}
+    }
+
+    internal fun chapterFurthestStoreForTest(): SealedFurthestStore = sealedFurthest
+
     fun setLibraryFilter(filter: TvLibraryFilter) {
         _libraryFilter.value = filter
     }
@@ -1840,17 +2958,32 @@ class TvModel(
             closeSourcesPicker()
         } else {
             _navState.value = TvStateLogic.dismissOverlay(_navState.value)
+            if (current == TvOverlay.VaultUnlock && _firstRunState.value.resumeLinkAfterVaultUnlock) {
+                cancelLinkCandidate()
+            }
         }
     }
 
     fun navigateBack(): Boolean {
-        val next = TvStateLogic.navigateBack(_navState.value) ?: return false
-        if (_navState.value.overlay == TvOverlay.SourcesPicker && next.overlay != TvOverlay.SourcesPicker) {
+        val prev = _navState.value
+        val next = TvStateLogic.navigateBack(prev) ?: return false
+        if (prev.overlay == TvOverlay.SourcesPicker && next.overlay != TvOverlay.SourcesPicker) {
             externalSourcesJob?.cancel()
             externalSourcesJob = null
             _externalSearchState.value = TvExternalSearchState()
         }
         _navState.value = next
+        val nextRoute = next.currentRoute
+        if (nextRoute is TvRoute.TitleDetail && nextRoute != prev.currentRoute) {
+            val cleanImdb = TvRecentWatchLogic.normalizeImdbId(nextRoute.imdbId)
+            if (cleanImdb.startsWith("tt")) {
+                loadTitleDetail(cleanImdb, nextRoute.type)
+            } else {
+                titleDetailJob?.cancel()
+                similarTitlesJob?.cancel()
+                _titleDetailState.value = TvTitleDetailState(imdbId = nextRoute.imdbId, type = nextRoute.type)
+            }
+        }
         return true
     }
 
@@ -1886,7 +3019,12 @@ class TvModel(
             val res = loopbackApi.browseCatalog(type = type, list = list, genre = genre, skip = 0)
             if (_shelfBrowseState.value.route != route) return@launch
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(seeded, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${route.shelfId}:skip:0",
+                )
+                val merged = TvShelfLogic.mergePageItems(seeded, shuffledIncoming)
                 _shelfBrowseState.value = _shelfBrowseState.value.copy(
                     items = merged,
                     busy = false,
@@ -1918,7 +3056,12 @@ class TvModel(
             val latest = _shelfBrowseState.value
             if (latest.route != route) return@launch
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(latest.items, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${route.shelfId}:skip:${cur.nextSkip}",
+                )
+                val merged = TvShelfLogic.mergePageItems(latest.items, shuffledIncoming)
                 val gained = merged.size > latest.items.size
                 _shelfBrowseState.value = latest.copy(
                     items = merged,
@@ -2026,17 +3169,57 @@ class TvModel(
     fun refreshCore() {
         refreshJob?.cancel()
         refreshJob = scope.launch {
-            runCatching { worker.status() }.onSuccess { st ->
-                _status.value = st
-                handleApiUrlCandidate(st.apiUrl)
-            }
-            runCatching { worker.search() }.onSuccess { list ->
-                val built = withContext(Dispatchers.Default) { LibraryCatalog.build(list) }
-                _entries.value = list
-                _catalog.value = built
-            }
+            library.recoverWith(
+                status = {
+                    runCatching { worker.status() }.onSuccess { st ->
+                        _status.value = st
+                        handleApiUrlCandidate(st.apiUrl)
+                    }.getOrNull()
+                },
+                serves = { st -> servesSavedAccount(st, _settings.value, _firstRunState.value.accountMode.isGuestLike) },
+            )
+            // runCatching above also catches a cancel; recoverWith ends a cancelled refresh before its search, so it
+            // does not replace a newer library search.
+            library.refresh()
+            showLateGlobalHits()
             refreshAccountDetailsInternal()
         }
+    }
+
+    // Hits a relay sent after the search on screen returned: read from the rows the engine holds, asking no relay or
+    // provider again, and shown only while that same search or sources picker is still on screen. An update that comes
+    // while either is still busy is read when it completes.
+    private suspend fun showLateGlobalHits() {
+        showLateSearchHits()
+        showLatePickerHits()
+    }
+
+    // The search box may already hold other words, its search not started yet (debounce).
+    private suspend fun showLateSearchHits() {
+        val gs = _globalSearch.value
+        val onScreen = { _globalSearch.value == gs && _searchQuery.value.trim() == gs.query }
+        if (gs.query.isBlank() || gs.busy || !onScreen()) return
+        val hits = runCatching { worker.searchGlobal(gs.query, cached = true) }.getOrNull().orEmpty()
+        if (hits.size > gs.rows.size && onScreen()) _globalSearch.value = gs.copy(rows = hits)
+    }
+
+    private suspend fun showLatePickerHits() {
+        val ps = _externalSearchState.value
+        val res = ps.result ?: return
+        if (ps.target == null || ps.busy) return
+        // The engine searched relays with the request's words and id; the response names the id as its query when it had no words.
+        val query = res.query.takeIf { it != res.id }.orEmpty()
+        val hits = runCatching { worker.searchGlobal(query, id = res.id, cached = true) }.getOrNull().orEmpty()
+        if (hits.size <= res.peartube.global.size || _externalSearchState.value != ps) return
+        val global = hits.map {
+            ExternalGlobalHit(key = it.key, id = it.id, title = it.title, magnetUrl = it.magnetUrl, size = it.size, relays = it.relays)
+        }
+        _externalSearchState.value = ps.copy(result = res.copy(peartube = res.peartube.copy(global = global)))
+    }
+
+    // Searches the library again; the Retry of the library screen. A search still running gives way to this one.
+    fun retryLibrary() {
+        scope.launch { library.refresh() }
     }
 
     fun refreshAccountDetails() {
@@ -2055,8 +3238,50 @@ class TvModel(
 
     fun refreshAcquireJobs() {
         if (_apiUrl.value.isNullOrBlank()) return
-        scope.launch {
-            loopbackApi.listJobs().onSuccess { _acquireJobs.value = it }
+        scope.launch { loadAcquireJobs() }
+    }
+
+    /**
+     * Reads the job list and applies it. True when the engine answered with a job list: the saves then hold that list
+     * or a newer one.
+     */
+    private suspend fun loadAcquireJobs(): Boolean {
+        val snapshot = jobLists.start()
+        // Strict: a list ends the saves whose job it leaves out, so a reply that is no job list must change nothing.
+        return loopbackApi.listJobs(strict = true).onSuccess { jobs ->
+            if (!jobLists.accept(snapshot)) return@onSuccess
+            updateSaves(_saves.value.jobs(jobs, snapshot, library.mark(), SystemClock.elapsedRealtime()))
+            _acquireJobs.value = jobs
+            if (_saves.value.follows || jobs.any { it.isActive }) pollExternalSaves()
+        }.isSuccess
+    }
+
+    /**
+     * Sets the saves to [next]. A done save waits for a library list from a search that started after the TV read its
+     * job, so a search starts at once when none started since.
+     */
+    private fun updateSaves(next: TvSaves) {
+        _saves.value = next
+        // Undispatched, the search takes its number now: a second done save before it runs needs no second search.
+        if (next.needsSearch(library.mark())) scope.launch(start = CoroutineStart.UNDISPATCHED) { library.refresh() }
+    }
+
+    /**
+     * Reads the job list every 2 s while the TV follows a save or a job is active, as the phone does, so the Save
+     * buttons of the page and the player follow it. While a done save waits for a library list and no search runs,
+     * as after a search that failed, each tick starts a search.
+     */
+    private fun pollExternalSaves() {
+        if (externalSavesPoll?.isActive == true) return
+        externalSavesPoll = scope.launch {
+            while (_saves.value.follows || _acquireJobs.value.any { it.isActive }) {
+                delay(2_000L)
+                if (!_apiUrl.value.isNullOrBlank()) loadAcquireJobs()
+                val load = library.state.value
+                if (_saves.value.awaitsLibrary && !load.refreshing && !load.unlinked) {
+                    scope.launch { library.refresh() }
+                }
+            }
         }
     }
 
@@ -2132,20 +3357,21 @@ class TvModel(
                     }.map { it.await() }
                     for ((spec, items) in fetched) {
                         if (items.isNotEmpty()) {
+                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
                             rawById[spec.id] = TvCatalogShelf(
                                 id = spec.id,
                                 title = spec.title,
                                 type = spec.type,
                                 list = spec.list,
                                 genre = spec.genre,
-                                items = items,
+                                items = shuffled,
                                 hasMore = items.size >= 15,
                                 nextSkip = items.size,
                             )
                             if (spec.id == "home_trending_movies" && _discoverItems.value.isEmpty()) {
-                                _discoverItems.value = items
+                                _discoverItems.value = shuffled
                             } else if (spec.id == "home_trending_series" && _discoverTrendingSeries.value.isEmpty()) {
-                                _discoverTrendingSeries.value = items
+                                _discoverTrendingSeries.value = shuffled
                             }
                         }
                     }
@@ -2193,13 +3419,14 @@ class TvModel(
                     }.map { it.await() }
                     for ((spec, items) in fetched) {
                         if (items.isNotEmpty()) {
+                            val shuffled = TvShelfLogic.shuffleForSession(items, sessionShuffleSeed, spec.id)
                             rawById[spec.id] = TvCatalogShelf(
                                 id = spec.id,
                                 title = spec.title,
                                 type = spec.type,
                                 list = spec.list,
                                 genre = spec.genre,
-                                items = items,
+                                items = shuffled,
                                 hasMore = items.size >= 15,
                                 nextSkip = items.size,
                             )
@@ -2251,7 +3478,12 @@ class TvModel(
                 .map { it.imdbId.trim().lowercase(Locale.ROOT) }
                 .toSet()
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(latestShelf.items, page.items, globalExcludedIds = siblingIds)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "${shelf.id}:skip:${latestShelf.nextSkip}",
+                )
+                val merged = TvShelfLogic.mergePageItems(latestShelf.items, shuffledIncoming, globalExcludedIds = siblingIds)
                 val gained = merged.size > latestShelf.items.size
                 flow.value = latestList.toMutableList().also {
                     it[latestIdx] = latestShelf.copy(
@@ -2275,22 +3507,28 @@ class TvModel(
         val curList = _discoverList.value
         val curGenre = _discoverGenre.value
         _discoverLoadingMore.value = true
+        val requestSkip = discoverGridNextSkip
         scope.launch {
             val res = loopbackApi.browseCatalog(
                 type = browseType,
                 list = curList,
                 genre = curGenre,
-                skip = discoverGridNextSkip,
+                skip = requestSkip,
             )
             if (_discoverType.value != browseType || _discoverList.value != curList || _discoverGenre.value != curGenre) {
                 _discoverLoadingMore.value = false
                 return@launch
             }
             res.onSuccess { page ->
-                val merged = TvShelfLogic.mergePageItems(_discoverItems.value, page.items)
+                val shuffledIncoming = TvShelfLogic.shuffleForSession(
+                    page.items,
+                    sessionShuffleSeed,
+                    "grid:$browseType:$curList:$curGenre:skip:$requestSkip",
+                )
+                val merged = TvShelfLogic.mergePageItems(_discoverItems.value, shuffledIncoming)
                 val gained = merged.size > _discoverItems.value.size
                 _discoverItems.value = merged
-                discoverGridNextSkip += page.items.size.coerceAtLeast(20)
+                discoverGridNextSkip = requestSkip + page.items.size.coerceAtLeast(20)
                 _discoverHasMore.value = page.items.isNotEmpty() && gained
             }
             _discoverLoadingMore.value = false
@@ -2309,14 +3547,16 @@ class TvModel(
         if (_navState.value.activeTab == TvTab.Discover && _discoverGenre.value.isEmpty() && _discoverList.value == "top") {
             refreshDiscoverShelves(browseType, force = false)
         }
+        val curList = _discoverList.value
+        val curGenre = _discoverGenre.value
         catalogBrowseJob = scope.launch {
             try {
                 coroutineScope {
                     val primaryDef = async {
                         loopbackApi.browseCatalog(
                             type = browseType,
-                            list = _discoverList.value,
-                            genre = _discoverGenre.value,
+                            list = curList,
+                            genre = curGenre,
                         )
                     }
                     val seriesDef = async {
@@ -2326,7 +3566,13 @@ class TvModel(
                     }
                     val primaryRes = primaryDef.await()
                     primaryRes.onSuccess { res ->
-                        val deduped = TvShelfLogic.mergePageItems(emptyList(), res.items)
+                        val primaryScope = if (browseType == "movie" && curList == "top" && curGenre.isEmpty()) {
+                            "home_trending_movies"
+                        } else {
+                            "grid:$browseType:$curList:$curGenre:skip:0"
+                        }
+                        val shuffled = TvShelfLogic.shuffleForSession(res.items, sessionShuffleSeed, primaryScope)
+                        val deduped = TvShelfLogic.mergePageItems(emptyList(), shuffled)
                         _discoverItems.value = deduped
                         discoverGridNextSkip = res.items.size
                         _discoverHasMore.value = res.items.isNotEmpty()
@@ -2335,7 +3581,12 @@ class TvModel(
                         _discoverError.value = err.message ?: "Could not load catalog."
                     }
                     seriesDef.await()?.onSuccess { res ->
-                        _discoverTrendingSeries.value = TvShelfLogic.mergePageItems(emptyList(), res.items)
+                        val shuffledSeries = TvShelfLogic.shuffleForSession(
+                            res.items,
+                            sessionShuffleSeed,
+                            "home_trending_series",
+                        )
+                        _discoverTrendingSeries.value = TvShelfLogic.mergePageItems(emptyList(), shuffledSeries)
                     }
                 }
             } finally {
@@ -2556,6 +3807,53 @@ class TvModel(
         }
     }
 
+    /**
+     * The save state of the Discover video at [url] as video or as audio: the one state that the video page, the
+     * player and a tap on Save follow (TvSaves.state). [watch] gives the acquire id and the creator when it is the
+     * watch result of [url]. The page passes the [saves] and [entries] that it collects. The inLibrary flag of the
+     * watch result does not count: the relay matches library items by title, also an audio copy of the video.
+     */
+    fun discoverSaveState(
+        watch: DiscoverWatchResult?,
+        url: String,
+        title: String,
+        audioOnly: Boolean,
+        saves: TvSaves = _saves.value,
+        entries: List<Entry> = _entries.value,
+    ): ExternalSaveState = saves.state(discoverSaveNames(watch, url, title, audioOnly), entries)
+
+    // The items that name a save of the video at [url]: the item that a save from this TV makes, and for a video also
+    // the item with the acquire id of the watch result, which another device can save.
+    private fun discoverSaveNames(
+        watch: DiscoverWatchResult?,
+        url: String,
+        title: String,
+        audioOnly: Boolean,
+    ): List<TvSaveItem> {
+        val cleanUrl = url.trim()
+        val matching = watch?.takeIf { it.webpageUrl.equals(cleanUrl, ignoreCase = true) }
+        val cleanTitle = title.trim().ifBlank { cleanUrl }
+        val saved = TvSaveItem.of(discoverAcquireId(matching, cleanUrl, cleanTitle, audioOnly), audioOnly)
+        val rawId = matching?.acquireId?.trim().orEmpty()
+        if (audioOnly || rawId.isEmpty()) return listOf(saved)
+        val raw = TvSaveItem.of(rawId, audio = false)
+        return if (raw == saved) listOf(saved) else listOf(saved, raw)
+    }
+
+    // The acquire id that a save of the video at [cleanUrl] sends. [matching] is the watch result of [cleanUrl].
+    private fun discoverAcquireId(
+        matching: DiscoverWatchResult?,
+        cleanUrl: String,
+        cleanTitle: String,
+        audioOnly: Boolean,
+    ): String = TvStateLogic.normalizeDiscoverAcquireId(
+        rawId = matching?.acquireId.orEmpty(),
+        title = cleanTitle,
+        creatorName = matching?.creator?.displayName.orEmpty(),
+        url = cleanUrl,
+        audioOnly = audioOnly,
+    )
+
     fun playExternalVideoStream(
         watch: DiscoverWatchResult,
         qualityId: String? = null,
@@ -2641,11 +3939,14 @@ class TvModel(
             provider = sourceTag,
             canSaveToPearTube = watch.webpageUrl.isNotBlank(),
             homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-            saved = watch.inLibrary,
+            saved = discoverSaveState(watch, watch.webpageUrl, cleanTitle, audioOnly = false) !=
+                ExternalSaveState.Unsaved,
             discoverUrl = watch.webpageUrl,
             discoverSource = sourceTag,
             discoverCreatorName = watch.creator.displayName,
             discoverChapters = watch.chapters,
+            discoverStoryboard = watch.storyboard,
+            discoverWatch = watch,
         )
         _navState.value = TvStateLogic.dismissOverlay(_navState.value)
         recordRecentWatch(
@@ -2675,25 +3976,43 @@ class TvModel(
             entry = synthEntry,
             external = session,
         )
+        clearActivePlaybackSegments()
         syncStreamingFlag()
+        if (watch.wantsStoryboardFollowUp) fetchStoryboardLater(watch.webpageUrl)
     }
 
-    fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false) {
+    /** Asks the relay for chapter frames after playback has started, then adds them to the live session. */
+    private fun fetchStoryboardLater(url: String) {
+        scope.launch(Dispatchers.IO) {
+            val sb = loopbackApi.discoverStoryboard(url).getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                val cur = _activePlayback.value
+                val ext = cur?.external
+                if (ext != null && ext.discoverUrl == url && ext.discoverStoryboard == null) {
+                    _activePlayback.value = cur.copy(external = ext.copy(discoverStoryboard = sb))
+                }
+            }
+        }
+    }
+
+    /**
+     * Saves the Discover video at [url] to the library, as video or as audio. [watch] is the watch result of the page
+     * or the player; without it, the watch result of the video page counts if it is of [url].
+     */
+    fun saveExternalVideo(url: String, title: String, audioOnly: Boolean = false, watch: DiscoverWatchResult? = null) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return
         if (cleanUrl in _discoverSavingUrls.value) return
         val cleanTitle = title.trim().ifBlank { cleanUrl }
-        val matchingWatch = _externalVideoWatch.value?.takeIf {
+        val matchingWatch = (watch ?: _externalVideoWatch.value)?.takeIf {
             it.webpageUrl.equals(cleanUrl, ignoreCase = true)
         }
+        // The page, the player and this tap follow one state: a tap starts no save while a save of the item runs,
+        // while a done save waits for a fresh library list, or while the library list holds the item.
+        if (discoverSaveState(matchingWatch, cleanUrl, cleanTitle, audioOnly) != ExternalSaveState.Unsaved) return
         val creatorName = matchingWatch?.creator?.displayName.orEmpty()
-        val acquireId = TvStateLogic.normalizeDiscoverAcquireId(
-            rawId = matchingWatch?.acquireId.orEmpty(),
-            title = cleanTitle,
-            creatorName = creatorName,
-            url = cleanUrl,
-            audioOnly = audioOnly,
-        )
+        val acquireId = discoverAcquireId(matchingWatch, cleanUrl, cleanTitle, audioOnly)
         val music = if (audioOnly) {
             MusicMeta(
                 title = cleanTitle,
@@ -2702,9 +4021,25 @@ class TvModel(
         } else {
             null
         }
+        val item = TvSaveItem.of(acquireId, audioOnly)
+        // The job lists of the engine leave out a Soulseek job until the mirror host of the engine runs, so the TV can
+        // miss a Soulseek save of the video that runs: one that the engine restored after the first job list of the TV,
+        // or one whose save ended when the lists left its job out for a minute. A Soulseek job has no music tags, so it
+        // can name the video but never its audio. A tap on Save of the video reads a job list that starts after the
+        // tap: the save follows a job of the video that the list shows running, with no second save.
+        val readJobsFirst = !audioOnly
         _discoverSavingUrls.value = _discoverSavingUrls.value + cleanUrl
+        _saves.value = _saves.value.requested(item)
         scope.launch {
             try {
+                if (readJobsFirst) {
+                    if (!loadAcquireJobs()) {
+                        _notice.value = "Could not save \"$cleanTitle\"."
+                        return@launch
+                    }
+                    val saves = _saves.value
+                    if (saves.running[item] != TvSave.Requested || item in saves.done) return@launch
+                }
                 loopbackApi.acquire(
                     id = acquireId,
                     title = cleanTitle,
@@ -2712,25 +4047,21 @@ class TvModel(
                     page = true,
                     audio = audioOnly,
                     music = music,
-                ).onSuccess {
+                ).onSuccess { job ->
                     _notice.value = if (audioOnly) {
                         "Saving audio for \"$cleanTitle\" to PearTube…"
                     } else {
                         "Saving \"$cleanTitle\" to PearTube…"
                     }
-                    if (!audioOnly) {
-                        _externalVideoWatch.value?.let { cur ->
-                            if (cur.webpageUrl.equals(cleanUrl, ignoreCase = true)) {
-                                _externalVideoWatch.value = cur.copy(inLibrary = true)
-                            }
-                        }
-                    }
+                    updateSaves(_saves.value.submitted(item, job, nextList = jobLists.next, mark = library.mark()))
                     refreshAcquireJobs()
+                    pollExternalSaves()
                 }.onFailure { err ->
                     _notice.value = err.message ?: "Could not save \"$cleanTitle\"."
                 }
             } finally {
                 _discoverSavingUrls.value = _discoverSavingUrls.value - cleanUrl
+                _saves.value = _saves.value.requestEnded(item)
             }
         }
     }
@@ -2769,7 +4100,15 @@ class TvModel(
                             _accountSyncStatus.value.open &&
                             _accountSyncStatus.value.writable
                         ) {
-                            runCatching { worker.accountDelete("discover:$syncSource:$targetId") }
+                            val canonKey = DiscoverAccountKeyLogic.canonicalKey(
+                                syncSource,
+                                targetId,
+                                matched?.channelId.orEmpty(),
+                            )
+                            if (canonKey.isNotBlank()) runCatching { worker.accountDelete(canonKey) }
+                            DiscoverAccountKeyLogic.legacyDoublePrefixedKey(syncSource, targetId)?.let { legacyKey ->
+                                runCatching { worker.accountDelete(legacyKey) }
+                            }
                         }
                         if (_discoverVideoTopic.value.isEmpty()) {
                             _discoverVideoItems.value = _discoverVideoItems.value.filterNot { it.creatorId == targetId }
@@ -2799,21 +4138,24 @@ class TvModel(
                         res.creator?.let { creator ->
                             val srcName = creator.source.ifBlank { cleanSource }.ifBlank { "web" }
                             val cId = creator.id.ifBlank { creator.url }
-                            if (cId.isNotBlank() &&
+                            val accountKey = DiscoverAccountKeyLogic.canonicalKey(srcName, cId, creator.channelId)
+                            if (accountKey.isNotBlank() &&
                                 !_vaultStatus.value.locked &&
                                 _accountSyncStatus.value.open &&
                                 _accountSyncStatus.value.writable
                             ) {
                                 runCatching {
                                     worker.accountPut(
-                                        "discover:$srcName:$cId",
-                                        JSONObject()
-                                            .put("source", srcName)
-                                            .put("id", cId)
-                                            .put("name", creator.name)
-                                            .put("url", creator.url)
-                                            .put("handle", creator.handle)
-                                            .put("addedAt", if (creator.followedAt > 0L) creator.followedAt else System.currentTimeMillis()),
+                                        accountKey,
+                                        // Without followedAt: that may be an old follow, and an unfollow since then would win.
+                                        DiscoverAccountKeyLogic.buildAccountPayload(
+                                            source = srcName,
+                                            id = cId,
+                                            name = creator.name,
+                                            url = creator.url,
+                                            handle = creator.handle,
+                                            channelId = creator.channelId,
+                                        ),
                                     )
                                 }
                             }
@@ -2909,26 +4251,160 @@ class TvModel(
         _searchExternalCreators.value = TvStateLogic.syncCreatorListFollowState(_searchExternalCreators.value, creators)
     }
 
+    private fun tvCatalogBlockedByPrivacy(): Boolean =
+        _settings.value.privateRouting || _settings.value.p2pOnlyMetadata
+
     fun loadTitleDetail(imdbId: String, type: String = "movie") {
-        if (_apiUrl.value.isNullOrBlank()) return
+        val cleanImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        val normType = if (type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val cacheKey = "$normType:$cleanImdb"
         titleDetailJob?.cancel()
-        _titleDetailState.value = TvTitleDetailState(imdbId = imdbId, type = type, busy = true)
+        similarTitlesJob?.cancel()
+
+        val cachedDetail = synchronized(detailCacheLock) { titleDetailCache[cacheKey] }
+        val cachedSimilar = synchronized(detailCacheLock) {
+            similarTitlesCache[cacheKey]
+                ?: cachedDetail?.let { similarTitlesCache["${it.type}:$cleanImdb"] }
+        }
+        if (cachedDetail != null) {
+            val needSimilar = cachedSimilar == null && !tvCatalogBlockedByPrivacy() && !_apiUrl.value.isNullOrBlank()
+            _titleDetailState.value = TvTitleDetailState(
+                imdbId = cleanImdb,
+                type = cachedDetail.type,
+                busy = false,
+                detail = cachedDetail,
+                similar = cachedSimilar.orEmpty(),
+                similarBusy = needSimilar,
+            )
+            if (needSimilar) {
+                loadSimilarTitlesForDetail(cleanImdb, cachedDetail)
+            }
+            return
+        }
+
+        if (_apiUrl.value.isNullOrBlank()) {
+            _titleDetailState.value = TvTitleDetailState(
+                imdbId = cleanImdb.ifEmpty { imdbId },
+                type = normType,
+                busy = false,
+                similar = cachedSimilar.orEmpty(),
+            )
+            return
+        }
+
+        _titleDetailState.value = TvTitleDetailState(
+            imdbId = cleanImdb.ifEmpty { imdbId },
+            type = normType,
+            busy = true,
+            similar = cachedSimilar.orEmpty(),
+        )
         titleDetailJob = scope.launch {
-            val res = loopbackApi.getCatalogTitle(imdbId = imdbId, type = type)
+            val res = loopbackApi.getCatalogTitle(imdbId = cleanImdb.ifEmpty { imdbId }, type = normType)
+            if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) != cleanImdb) return@launch
             res.onSuccess { detail ->
+                val detailType = if (detail.type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+                val detailKey = "$detailType:$cleanImdb"
+                val simCached = synchronized(detailCacheLock) {
+                    titleDetailCache[cacheKey] = detail
+                    if (detailKey != cacheKey) titleDetailCache[detailKey] = detail
+                    similarTitlesCache[detailKey] ?: similarTitlesCache[cacheKey]
+                }
+                val needSimilar = simCached == null && !tvCatalogBlockedByPrivacy()
                 _titleDetailState.value = TvTitleDetailState(
-                    imdbId = imdbId,
+                    imdbId = cleanImdb,
                     type = detail.type,
                     busy = false,
                     detail = detail,
+                    similar = simCached.orEmpty(),
+                    similarBusy = needSimilar,
                 )
+                if (needSimilar) {
+                    loadSimilarTitlesForDetail(cleanImdb, detail)
+                }
             }.onFailure { err ->
                 _titleDetailState.value = TvTitleDetailState(
-                    imdbId = imdbId,
-                    type = type,
+                    imdbId = cleanImdb.ifEmpty { imdbId },
+                    type = normType,
                     busy = false,
                     error = err.message ?: "Could not load title details.",
                 )
+            }
+        }
+    }
+
+    private fun loadSimilarTitlesForDetail(cleanImdb: String, detail: CatalogTitleDetail) {
+        if (cleanImdb.isEmpty() || tvCatalogBlockedByPrivacy() || _apiUrl.value.isNullOrBlank()) {
+            if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                _titleDetailState.value = _titleDetailState.value.copy(similarBusy = false)
+            }
+            return
+        }
+        val normType = if (detail.type.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val cacheKey = "$normType:$cleanImdb"
+        similarTitlesJob?.cancel()
+        similarTitlesJob = scope.launch {
+            try {
+                val engine = loopbackApi.getSimilarCatalog(
+                    imdbId = cleanImdb,
+                    type = normType,
+                    limit = 18,
+                ).getOrNull()
+                val engineItems = engine?.items.orEmpty()
+                // Keep a list only after a final engine answer; a provisional list or a fallback
+                // built after a relay failure is shown but asked for again on the next open.
+                val pin = SimilarTitlesLogic.canPinSimilar(hasImdb = true, engineProvisional = engine?.provisional)
+                val ranked = if (engineItems.isNotEmpty()) {
+                    engineItems
+                } else {
+                    val specs = SimilarTitlesLogic.buildQuerySpecs(normType, detail.genres)
+                    val candidates = coroutineScope {
+                        specs.map { spec ->
+                            async {
+                                val cachedPage = synchronized(detailCacheLock) { similarBrowseCache[spec] }
+                                if (cachedPage != null) {
+                                    cachedPage
+                                } else {
+                                    val items = loopbackApi.browseCatalog(
+                                        type = spec.type,
+                                        list = spec.list,
+                                        genre = spec.genre,
+                                    ).getOrNull()?.items.orEmpty()
+                                    if (items.isNotEmpty()) {
+                                        synchronized(detailCacheLock) { similarBrowseCache[spec] = items }
+                                    }
+                                    items
+                                }
+                            }
+                        }.flatMap { it.await() }
+                    }
+                    withContext(Dispatchers.Default) {
+                        SimilarTitlesLogic.rankSimilar(
+                            targetImdbId = cleanImdb,
+                            targetTitle = detail.title,
+                            targetType = normType,
+                            targetGenres = detail.genres,
+                            targetYear = detail.year,
+                            candidates = candidates,
+                            sessionSeed = sessionShuffleSeed,
+                        )
+                    }
+                }
+                if (ranked.isNotEmpty() && pin) {
+                    synchronized(detailCacheLock) {
+                        similarTitlesCache[cacheKey] = ranked
+                    }
+                }
+                if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                    _titleDetailState.value = _titleDetailState.value.copy(
+                        similar = ranked,
+                        similarBusy = false,
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (TvRecentWatchLogic.normalizeImdbId(_titleDetailState.value.imdbId) == cleanImdb) {
+                    _titleDetailState.value = _titleDetailState.value.copy(similarBusy = false)
+                }
             }
         }
     }
@@ -2938,6 +4414,7 @@ class TvModel(
         val q = rawQuery.trim()
         searchJob?.cancel()
         if (q.length < 2) {
+            catalogSearchRequests.clear()
             _catalogSearch.value = TvCatalogSearchState(query = q)
             _globalSearch.value = GlobalSearch(query = q)
             _searchExternalVideos.value = emptyList()
@@ -3008,12 +4485,37 @@ class TvModel(
             _searchExternalVideos.value = emptyList()
             _searchExternalCreators.value = emptyList()
         }
-        _catalogSearch.value = _catalogSearch.value.copy(query = q, busy = true, externalBusy = includeExternal, error = null)
+        val sameQuery = prevQuery.equals(q, ignoreCase = true)
+        _catalogSearch.value = _catalogSearch.value.copy(
+            query = q,
+            busy = true,
+            // Another query's titles never stand in for this one's while it searches.
+            movies = if (sameQuery) _catalogSearch.value.movies else emptyList(),
+            series = if (sameQuery) _catalogSearch.value.series else emptyList(),
+            externalBusy = includeExternal,
+            error = null,
+            catalogError = null,
+            note = null,
+        )
         _globalSearch.value = GlobalSearch(query = q, busy = true)
         try {
             coroutineScope {
-                val moviesDef = async { loopbackApi.browseCatalog(type = "movie", list = "top", query = q) }
-                val seriesDef = async { loopbackApi.browseCatalog(type = "series", list = "top", query = q) }
+                // Movies and series show as each answers; neither waits for the other past the limit.
+                launch {
+                    searchCatalogProgressively(catalogSearchRequests, q, catalogSearchLimitMs) { outcome, _ ->
+                        val shown = _catalogSearch.value
+                        _catalogSearch.value = shown.copy(
+                            query = q,
+                            busy = outcome.searching,
+                            movies = if (outcome.moviesPending) shown.movies else outcome.movies,
+                            series = if (outcome.seriesPending) shown.series else outcome.series,
+                            homeRelayConfigured = shown.homeRelayConfigured ||
+                                _externalConfig.value?.capabilities?.homeRelayConfigured == true,
+                            catalogError = outcome.error.takeUnless { outcome.searching },
+                            note = outcome.note,
+                        )
+                    }
+                }
                 val globalDef = async { runCatching { worker.searchGlobal(q) } }
                 val extDef = if (includeExternal) {
                     async { loopbackApi.searchExternalStreams(query = q) }
@@ -3028,26 +4530,6 @@ class TvModel(
                     }
                 } else null
 
-                val moviesRes = moviesDef.await()
-                val seriesRes = seriesDef.await()
-                val movies = moviesRes.getOrNull()?.items.orEmpty()
-                val series = seriesRes.getOrNull()?.items.orEmpty()
-                // Surface fast Cinemeta catalog results (~100 ms) immediately while slower
-                // external video/indexer/P2P fan-outs complete in parallel.
-                _catalogSearch.value = _catalogSearch.value.copy(
-                    query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
-                    externalBusy = includeExternal,
-                    homeRelayConfigured = _externalConfig.value?.capabilities?.homeRelayConfigured == true,
-                    error = if (movies.isEmpty() && series.isEmpty() && !includeExternal) {
-                        moviesRes.exceptionOrNull()?.message ?: seriesRes.exceptionOrNull()?.message
-                    } else {
-                        null
-                    },
-                )
-
                 val extVideosJob = launch {
                     val extVideosRes = extVideosDef?.await() ?: return@launch
                     val browse = extVideosRes.getOrNull()
@@ -3061,6 +4543,7 @@ class TvModel(
                     val globalRes = globalDef.await()
                     globalRes.onSuccess { hits ->
                         _globalSearch.value = GlobalSearch(query = q, rows = hits, busy = false, askedAt = System.currentTimeMillis())
+                        showLateSearchHits()
                     }.onFailure { err ->
                         _globalSearch.value = GlobalSearch(query = q, busy = false, error = err.message)
                     }
@@ -3070,34 +4553,28 @@ class TvModel(
                 globalJob.join()
 
                 val extCandidates = extRes?.getOrNull()?.candidates.orEmpty().filterNot { it.rejected }
-                val hasAnyHits = movies.isNotEmpty() ||
-                    series.isNotEmpty() ||
-                    extCandidates.isNotEmpty() ||
-                    _searchExternalVideos.value.isNotEmpty() ||
-                    _searchExternalCreators.value.isNotEmpty()
-                val firstErr = if (hasAnyHits) {
-                    extRes?.exceptionOrNull()?.message
-                } else {
-                    moviesRes.exceptionOrNull()?.message
-                        ?: seriesRes.exceptionOrNull()?.message
-                        ?: extRes?.exceptionOrNull()?.message
-                }
 
-                _catalogSearch.value = TvCatalogSearchState(
+                // The catalog's failure stays in catalogError, shown with the movie and show results; the banner
+                // carries the streams search failure only. The catalog half owns `busy` and may still be listening
+                // past its limit: the streams results do not wait for it.
+                _catalogSearch.value = _catalogSearch.value.copy(
                     query = q,
-                    busy = false,
-                    movies = movies,
-                    series = series,
                     externalCandidates = extCandidates,
                     externalBusy = false,
                     homeRelayConfigured = extRes?.getOrNull()?.homeRelayConfigured
                         ?: (_externalConfig.value?.capabilities?.homeRelayConfigured == true),
-                    error = firstErr,
+                    error = extRes?.exceptionOrNull()?.message,
                 )
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            _catalogSearch.value = _catalogSearch.value.copy(busy = false, externalBusy = false, error = e.message)
+            val state = _catalogSearch.value
+            _catalogSearch.value = state.copy(
+                busy = false,
+                externalBusy = false,
+                error = e.message,
+                catalogError = if (state.movies.isEmpty() && state.series.isEmpty()) e.message else state.catalogError,
+            )
             _globalSearch.value = _globalSearch.value.copy(busy = false, error = e.message)
         }
     }
@@ -3231,6 +4708,8 @@ class TvModel(
         season: Int? = null,
         episode: Int? = null,
         query: String = "",
+        replacePlaybackSessionId: Long? = null,
+        replaceQueueItem: TvVideoQueueItem? = null,
     ) {
         val target = TvExternalSourcesTarget(
             id = id.trim(),
@@ -3241,6 +4720,8 @@ class TvModel(
             season = season,
             episode = episode,
             query = query.trim(),
+            replacePlaybackSessionId = replacePlaybackSessionId,
+            replaceQueueItem = replaceQueueItem,
         )
         _externalSearchState.value = TvExternalSearchState(target = target, busy = true)
         _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.SourcesPicker)
@@ -3278,6 +4759,7 @@ class TvModel(
             if (_externalSearchState.value.target != target) return@launch
             res.onSuccess { sr ->
                 _externalSearchState.value = _externalSearchState.value.copy(busy = false, result = sr, error = null)
+                showLatePickerHits()
             }.onFailure { err ->
                 _externalSearchState.value = _externalSearchState.value.copy(
                     busy = false,
@@ -3305,16 +4787,22 @@ class TvModel(
                     _resolvingCandidateId.value = null
                     _externalSearchState.value = _externalSearchState.value.copy(resolvingCandidateId = null)
                     if (usePickerTarget) closeSourcesPicker()
-                    val targetImdb = TvRecentWatchLogic.normalizeImdbId(
-                        target?.imdbId?.takeIf { it.isNotBlank() } ?: target?.id.orEmpty(),
+                    val replacementPlan = TvStateLogic.resolvePickerReplacementPlan(
+                        queue = _videoQueue.value,
+                        activePlayback = _activePlayback.value,
+                        target = target,
                     )
-                    val keepQueue = _videoQueue.value.isActive && _videoQueue.value.currentItem?.let { cur ->
-                        val t = target ?: return@let true
-                        val curImdb = TvRecentWatchLogic.normalizeImdbId(cur.imdbId.ifBlank { cur.externalId })
-                        targetImdb.isNotEmpty() && targetImdb == curImdb &&
-                            cur.season == t.season && cur.episode == t.episode
-                    } == true
-                    if (!keepQueue) {
+                    if (replacementPlan.staleReplacement) {
+                        return@onSuccess
+                    }
+                    val targetImdb = replacementPlan.canonicalTarget?.imdbId.orEmpty().ifBlank {
+                        TvRecentWatchLogic.normalizeImdbId(
+                            target?.imdbId?.takeIf { it.isNotBlank() } ?: target?.id.orEmpty(),
+                        )
+                    }
+                    val keepQueue = replacementPlan.preserveQueue
+                    val isHudReplacement = target?.replacePlaybackSessionId != null
+                    if (!keepQueue && !isHudReplacement) {
                         seriesQueuePopulateJob?.cancel()
                         seriesQueuePopulateJob = null
                         val standalone = TvVideoQueueItem(
@@ -3333,16 +4821,18 @@ class TvModel(
                     launchExternalPlayResult(
                         result = playResult,
                         fallbackId = target?.id.orEmpty(),
-                        fallbackImdbId = target?.imdbId.orEmpty(),
+                        fallbackImdbId = targetImdb,
                         fallbackTitle = target?.title.orEmpty().ifBlank { candidate.displayTitle },
                         fallbackYear = target?.year,
                         mediaType = target?.type.orEmpty().ifBlank { if (target?.season != null) "series" else "movie" },
                         season = target?.season,
                         episode = target?.episode,
-                        fromQueue = keepQueue || _videoQueue.value.isActive,
+                        fromQueue = keepQueue || isHudReplacement || _videoQueue.value.isActive,
                         resumeIfPartial = true,
                         extraCandidates = siblingCandidates,
                         triedCandidateIds = setOf(candidate.id),
+                        preserveQueue = keepQueue || isHudReplacement,
+                        canonicalTarget = if (keepQueue || isHudReplacement) replacementPlan.canonicalTarget else null,
                     )
                 }.onFailure { err ->
                     val msg = err.message ?: "Could not resolve release."
@@ -3362,21 +4852,76 @@ class TvModel(
         }
     }
 
+    fun playPickerLibraryEntry(entry: Entry) {
+        val target = _externalSearchState.value.target
+        closeSourcesPicker()
+        val plan = TvStateLogic.resolvePickerReplacementPlan(_videoQueue.value, _activePlayback.value, target)
+        if (plan.staleReplacement) return
+        val isReplacement = plan.preserveQueue || target?.replacePlaybackSessionId != null
+        val enriched = TvStateLogic.enrichP2PEntryWithTarget(
+            entry = entry,
+            target = target,
+            canonicalTarget = if (isReplacement) plan.canonicalTarget else null,
+            forceTargetIdentity = isReplacement,
+        )
+        val titleOverride = target?.title?.takeIf { it.isNotBlank() }
+        if (isReplacement) {
+            playLibraryEntryInternal(
+                entry = enriched,
+                titleOverride = titleOverride,
+                resumeIfPartial = true,
+                preserveQueue = true,
+                canonicalTarget = plan.canonicalTarget,
+            )
+        } else {
+            playLibraryEntry(enriched, titleOverride)
+        }
+    }
+
     fun playExternalGlobalHit(hit: ExternalGlobalHit) {
         val magnet = hit.magnetUrl.trim()
         if (magnet.isEmpty()) return
+        val target = _externalSearchState.value.target
         closeSourcesPicker()
-        playGlobalHit(GlobalHit(key = hit.id, id = hit.id, title = hit.title, size = hit.size, relays = 1, magnetUrl = magnet))
+        playGlobalHit(
+            GlobalHit(key = hit.id, id = hit.id, title = hit.title, size = hit.size, relays = 1, magnetUrl = magnet),
+            sourceTarget = target,
+        )
     }
 
-    fun playGlobalHit(hit: GlobalHit) {
+    fun playGlobalHit(hit: GlobalHit, sourceTarget: TvExternalSourcesTarget? = null) {
         val magnet = hit.magnetUrl.trim()
         if (magnet.isEmpty()) return
         scope.launch {
             runCatching { worker.openUri(magnet) }.onSuccess { res ->
                 val entry = res.entry
-                if (entry != null && entry.streamUrl.isNotBlank()) {
-                    playLibraryEntry(entry, hit.title)
+                if (entry != null && isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
+                    val plan = TvStateLogic.resolvePickerReplacementPlan(
+                        queue = _videoQueue.value,
+                        activePlayback = _activePlayback.value,
+                        target = sourceTarget,
+                    )
+                    if (plan.staleReplacement) return@onSuccess
+                    val isReplacement = plan.preserveQueue || sourceTarget?.replacePlaybackSessionId != null
+                    val enriched = TvStateLogic.enrichP2PEntryWithTarget(
+                        entry = entry,
+                        target = sourceTarget,
+                        canonicalTarget = if (isReplacement) plan.canonicalTarget else null,
+                        fallbackTitle = hit.title,
+                        forceTargetIdentity = isReplacement,
+                    )
+                    val titleOverride = sourceTarget?.title?.takeIf { it.isNotBlank() } ?: hit.title
+                    if (isReplacement) {
+                        playLibraryEntryInternal(
+                            entry = enriched,
+                            titleOverride = titleOverride,
+                            resumeIfPartial = true,
+                            preserveQueue = true,
+                            canonicalTarget = plan.canonicalTarget,
+                        )
+                    } else {
+                        playLibraryEntry(enriched, titleOverride)
+                    }
                 } else {
                     _notice.value = "Added \"${hit.title}\" to library."
                     refreshCore()
@@ -3395,7 +4940,7 @@ class TvModel(
     }
 
     fun playLibraryEntry(entry: Entry, titleOverride: String? = null) {
-        if (entry.streamUrl.isBlank()) {
+        if (!isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
             _notice.value = "Entry has no playable stream URL."
             return
         }
@@ -3573,15 +5118,11 @@ class TvModel(
                     return@onSuccess
                 }
                 val curQueue = _videoQueue.value
-                val sameSeriesQueue = curQueue.items.isNotEmpty() && curQueue.items.all { qItem ->
-                    val qImdb = TvRecentWatchLogic.normalizeImdbId(
-                        qItem.imdbId.ifBlank { qItem.externalId.ifBlank { qItem.entry?.id.orEmpty() } },
-                    )
-                    qImdb == cleanImdb
-                }
-                val canUpgrade = !curQueue.isActive ||
-                    curQueue.items.size <= 2 ||
-                    (!curQueue.shuffleMode && sameSeriesQueue && fullQueue.size > curQueue.items.size)
+                val canUpgrade = TvStateLogic.canUpgradeQueueWithCatalogSeries(
+                    curQueue = curQueue,
+                    imdbId = cleanImdb,
+                    fullQueueSize = fullQueue.size,
+                )
                 if (canUpgrade) {
                     _videoQueue.value = TvStateLogic.startVideoQueue(
                         items = fullQueue,
@@ -3595,12 +5136,34 @@ class TvModel(
         }
     }
 
+    private fun clearActivePlaybackSegments() {
+        segmentsController.clear()
+    }
+
+    private fun loadSegmentsForActivePlayback(playback: TvActivePlayback?) {
+        segmentsController.loadForPlayback(
+            scope = scope,
+            playback = playback,
+            currentActiveSessionId = { _activePlayback.value?.sessionId },
+            fetcher = { spec ->
+                loopbackApi.fetchSegments(
+                    imdbId = spec.imdbId,
+                    season = spec.season,
+                    episode = spec.episode,
+                    isMovie = spec.isMovie,
+                )
+            },
+        )
+    }
+
     private fun playLibraryEntryInternal(
         entry: Entry,
         titleOverride: String? = null,
         resumeIfPartial: Boolean = true,
+        preserveQueue: Boolean = false,
+        canonicalTarget: TvCanonicalMediaIdentity? = null,
     ) {
-        if (entry.streamUrl.isBlank()) {
+        if (!isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
             _notice.value = "Entry has no playable stream URL."
             return
         }
@@ -3636,7 +5199,7 @@ class TvModel(
                 watchedAtMs = System.currentTimeMillis(),
             ),
         )
-        _activePlayback.value = TvActivePlayback(
+        val localPlayback = TvActivePlayback(
             kind = TvPlaybackKind.Local,
             title = displayTitle,
             streamUrl = entry.streamUrl,
@@ -3644,8 +5207,12 @@ class TvModel(
             startPositionMs = resumeMs,
             entry = entry,
             external = null,
+            canonicalTarget = canonicalTarget,
         )
+        _activePlayback.value = localPlayback
+        loadSegmentsForActivePlayback(localPlayback)
         syncStreamingFlag()
+        if (preserveQueue) return
         val parsedSe = if (entry.season != null && entry.episode != null) {
             entry.season to entry.episode
         } else {
@@ -3893,7 +5460,7 @@ class TvModel(
         when (item.kind) {
             TvVideoQueueItemKind.Local -> {
                 val entry = item.entry
-                if (entry != null && entry.streamUrl.isNotBlank()) {
+                if (entry != null && isPlayableEntryTarget(entry.key, entry.streamUrl, entry.locked, entry.sourceKind)) {
                     playLibraryEntryInternal(entry, item.title, resumeIfPartial = resumeIfPartial)
                 } else {
                     _notice.value = "Queued item has no playable stream URL."
@@ -3950,10 +5517,19 @@ class TvModel(
         }
     }
 
-    fun launchCastPlayback(cmd: TvCommand) {
+    /** [fromLan]: a phone that is not paired sent it, so nothing of this TV's own library may fill in its details. */
+    fun launchCastPlayback(cmd: TvCommand, fromLan: Boolean = false) {
         val url = cmd.streamUrl ?: cmd.httpStreamUrl
         if (url.isNullOrBlank()) {
             _errorBanner.value = "Cast load arrived without a playable stream URL"
+            return
+        }
+        val matchedEntry = if (fromLan) null else _entries.value.firstOrNull {
+            (cmd.entryKey.isNotBlank() && it.key == cmd.entryKey) ||
+                (cmd.entryId.isNotBlank() && it.id == cmd.entryId)
+        }
+        if (TvMusicCastLogic.isMusicCast(cmd, matchedEntry)) {
+            openCastMusic(cmd, url, matchedEntry)
             return
         }
         stopMusic()
@@ -3967,8 +5543,49 @@ class TvModel(
             entry = null,
             external = null,
             castCommandSeq = cmd.seq,
+            castSource = cmd.castSource,
         )
+        clearActivePlaybackSegments()
         syncStreamingFlag()
+    }
+
+    /**
+     * The music player takes the cast load that [playback] plays, before the video player closes, so the receiver
+     * keeps reading for it while the audio-only cast moves to the music player.
+     */
+    fun handCastToMusic(playback: TvActivePlayback) {
+        playback.castCommandSeq?.let { castLoads.music(it) }
+    }
+
+    /** The cast that [playback] plays reached its end; the video player closes next, and the load stays ended. */
+    fun finishCast(playback: TvActivePlayback) {
+        playback.castCommandSeq?.let(castLoads::finish)
+    }
+
+    fun promoteActiveCastToMusic(
+        playback: TvActivePlayback,
+        positionMs: Long,
+        durationMs: Long?,
+    ) {
+        // The music player took the load before the video player let it go (handCastToMusic).
+        val syntheticCmd = TvCommand(
+            seq = playback.castCommandSeq ?: 0L,
+            action = "load",
+            title = playback.title,
+            mode = playback.mode,
+            streamUrl = playback.streamUrl,
+            startPositionMs = positionMs.coerceAtLeast(0L),
+            entryKey = playback.entry?.key.orEmpty(),
+            entryId = playback.entry?.id.orEmpty(),
+            mediaKind = "music",
+            castSource = playback.castSource,
+        )
+        openCastMusic(
+            cmd = syntheticCmd,
+            url = playback.streamUrl,
+            matchedEntry = playback.entry,
+            initialDurationMs = durationMs ?: 0L,
+        )
     }
 
     fun cancelPlaybackRecovery() {
@@ -3979,10 +5596,12 @@ class TvModel(
 
     fun clearActivePlayback() {
         cancelPlaybackRecovery()
+        clearActivePlaybackSegments()
         seriesQueuePopulateJob?.cancel()
         seriesQueuePopulateJob = null
         localRetryAttempt = 0
         _activePlayback.value = null
+        playbackPauseState.clearAll()
         if (_videoQueue.value.isActive) {
             prewarmJob?.cancel()
             prewarmJob = null
@@ -4008,6 +5627,8 @@ class TvModel(
             year = ext.year,
             season = ext.season,
             episode = ext.episode,
+            replacePlaybackSessionId = playback.sessionId,
+            replaceQueueItem = _videoQueue.value.currentItem,
         )
     }
 
@@ -4038,6 +5659,8 @@ class TvModel(
         }
 
         val effectiveError = if (manualRetry) "Manual connection retry" else errorText
+        val isBufferingStall = !manualRetry && classifyPlaybackError(effectiveError) == PlaybackFailureKind.BufferingStall
+        val isBadRequest = !manualRetry && isUpstreamBadRequestFailure(effectiveError)
         playbackRecoveryJob = scope.launch {
             try {
                 var exhausted = false
@@ -4054,36 +5677,65 @@ class TvModel(
                         searchedForFallbacks = ext?.searchedForFallbacks ?: true,
                         hasSearchTarget = ext?.hasSearchTarget ?: false,
                         maxFallbackStreams = TV_MAX_STREAM_FALLBACK_CANDIDATES,
+                        stalledProvider = if (isBufferingStall) ext?.provider.orEmpty() else "",
+                        stalledSizeBytes = if (isBufferingStall) ext?.currentSizeBytes ?: 0L else 0L,
                     )
                     when (action) {
                         is StreamRecoveryAction.RetryCurrent -> {
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = "Reconnecting stream (${action.attempt}/${action.maxAttempts})…",
+                                statusText = if (isBadRequest) {
+                                    "Refreshing stream link after HTTP 400…"
+                                } else {
+                                    "Reconnecting stream (${action.attempt}/${action.maxAttempts})…"
+                                },
                             )
                             if (!manualRetry && action.delayMs > 0L) {
                                 delay(action.delayMs)
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
                             var nextUrl = playback.streamUrl
+                            var refreshedUrl = ""
+                            var refreshedToken = ""
+                            var refreshSucceeded = false
                             if (ext != null && ext.token.isNotBlank()) {
                                 val refreshed = loopbackApi.refreshExternalStream(ext.token).getOrNull()
-                                val refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedUrl = refreshed?.playbackUrl.orEmpty()
+                                refreshedToken = refreshed?.token.orEmpty()
+                                refreshSucceeded = refreshed?.refreshed == true
                                 if (refreshedUrl.isNotBlank()) {
                                     nextUrl = refreshedUrl
                                 }
                             }
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
-                            val updatedExt = ext?.copy(retryAttempt = action.attempt)
+                            val updatedExt = ext?.let { current ->
+                                current.copy(
+                                    token = refreshedToken.ifBlank { current.token },
+                                    retryAttempt = action.attempt,
+                                )
+                            }
                             if (ext == null) localRetryAttempt = action.attempt
+                            if (
+                                isBadRequest && isExternal &&
+                                !shouldRetryRefreshedStreamUrl(playback.streamUrl, refreshedUrl, refreshSucceeded)
+                            ) {
+                                // Refreshing produced neither a new link nor an upstream refresh: never loop on the same rejected URL.
+                                currentExt = updatedExt
+                                if (updatedExt != null) {
+                                    _activePlayback.value = _activePlayback.value?.takeIf { it.sessionId == sessionId }?.copy(external = updatedExt)
+                                }
+                                continue
+                            }
                             _playbackRecovery.value = TvPlaybackRecoveryState()
-                            _activePlayback.value = playback.copy(
+                            val retriedPlayback = playback.copy(
                                 streamUrl = nextUrl,
                                 startPositionMs = resumePositionMs.coerceAtLeast(0L),
                                 entry = playback.entry?.copy(streamUrl = nextUrl),
                                 external = updatedExt,
                                 sessionId = TvStateLogic.nextPlaybackSessionId(),
                             )
+                            _activePlayback.value = retriedPlayback
+                            loadSegmentsForActivePlayback(retriedPlayback)
                             syncStreamingFlag()
                             return@launch
                         }
@@ -4129,11 +5781,18 @@ class TvModel(
                             val nextCand = action.candidate
                             _playbackRecovery.value = TvPlaybackRecoveryState(
                                 active = true,
-                                statusText = "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…",
+                                statusText = when {
+                                    isBufferingStall -> "Stream buffering — switching to a faster source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    isBadRequest -> "Stream rejected (HTTP 400) — switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                    else -> "Switching to another source (${action.fallbackIndex}/${action.maxFallbacks})…"
+                                },
                             )
                             val updatedTried = ext.triedCandidateIds + nextCand.id
                             val remaining = ext.fallbackCandidates.filterNot { it.id == nextCand.id }
-                            val resolved = loopbackApi.resolveExternalCandidate(nextCand.id)
+                            val resolved = loopbackApi.resolveExternalCandidate(
+                                candidateId = nextCand.id,
+                                avoidProvider = if (isBufferingStall) ext.provider else "",
+                            )
                             if (_activePlayback.value?.sessionId != sessionId) return@launch
                             val playResult = resolved.getOrNull()
                             if (playResult != null && (playResult.isPearTube || playResult.playbackUrl.isNotBlank())) {
@@ -4141,7 +5800,11 @@ class TvModel(
                                 val providerLabel = DebridProviderType.labelFor(
                                     playResult.provider.ifBlank { nextCand.indexers.firstOrNull().orEmpty().ifBlank { "external" } },
                                 )
-                                _notice.value = "Switched to alternate stream ($providerLabel)."
+                                _notice.value = when {
+                                    isBufferingStall -> "Switched to faster stream ($providerLabel)."
+                                    isBadRequest -> "Stream rejected (HTTP 400); switched to alternate stream ($providerLabel)."
+                                    else -> "Switched to alternate stream ($providerLabel)."
+                                }
                                 launchExternalPlayResult(
                                     result = playResult,
                                     fallbackId = ext.id,
@@ -4159,6 +5822,8 @@ class TvModel(
                                     fallbackAttempt = action.fallbackIndex,
                                     searchedForFallbacks = ext.searchedForFallbacks,
                                     isRecovery = true,
+                                    preserveQueue = _videoQueue.value.isActive,
+                                    canonicalTarget = playback.canonicalTarget,
                                 )
                                 return@launch
                             }
@@ -4177,12 +5842,36 @@ class TvModel(
                     }
                 }
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (_activePlayback.value?.sessionId == sessionId) {
-                    _playbackRecovery.value = TvPlaybackRecoveryState(active = false, statusText = "", exhausted = true)
+                    val exhaustedMessage = streamRecoveryExhaustedMessage(
+                        error = effectiveError,
+                        isExternal = isExternal,
+                        fallbackAttempt = currentExt?.fallbackAttempt ?: 0,
+                        isBufferingStall = isBufferingStall,
+                    )
+                    _playbackRecovery.value = TvPlaybackRecoveryState(
+                        active = false,
+                        statusText = "",
+                        exhausted = true,
+                        exhaustedMessage = exhaustedMessage,
+                    )
+                    _notice.value = exhaustedMessage
                 }
             }
         }
@@ -4205,6 +5894,8 @@ class TvModel(
         fallbackAttempt: Int = 0,
         searchedForFallbacks: Boolean = false,
         isRecovery: Boolean = false,
+        preserveQueue: Boolean = false,
+        canonicalTarget: TvCanonicalMediaIdentity? = null,
     ) {
         if (!isRecovery) {
             cancelPlaybackRecovery()
@@ -4212,11 +5903,28 @@ class TvModel(
         }
         if (result.isPearTube) {
             val ptEntry = result.entry
-            if (ptEntry != null && ptEntry.streamUrl.isNotBlank()) {
-                if (fromQueue) {
-                    playLibraryEntryInternal(ptEntry, fallbackTitle, resumeIfPartial = resumeIfPartial)
+            if (ptEntry != null && isPlayableEntryTarget(ptEntry.key, ptEntry.streamUrl, ptEntry.locked, ptEntry.sourceKind)) {
+                val enrichedEntry = TvStateLogic.enrichP2PEntryWithTarget(
+                    entry = ptEntry,
+                    canonicalTarget = canonicalTarget,
+                    fallbackId = fallbackId,
+                    fallbackImdbId = canonicalTarget?.imdbId?.takeIf { it.isNotBlank() } ?: fallbackImdbId,
+                    fallbackTitle = canonicalTarget?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle,
+                    season = canonicalTarget?.season ?: season,
+                    episode = canonicalTarget?.episode ?: episode,
+                    filename = result.filename,
+                    forceTargetIdentity = preserveQueue,
+                )
+                if (fromQueue || preserveQueue) {
+                    playLibraryEntryInternal(
+                        entry = enrichedEntry,
+                        titleOverride = fallbackTitle,
+                        resumeIfPartial = resumeIfPartial,
+                        preserveQueue = preserveQueue,
+                        canonicalTarget = canonicalTarget,
+                    )
                 } else {
-                    playLibraryEntry(ptEntry, fallbackTitle)
+                    playLibraryEntry(enrichedEntry, fallbackTitle)
                 }
                 return
             }
@@ -4227,18 +5935,20 @@ class TvModel(
             return
         }
         stopMusic()
-        val parsedSe = if (season != null && episode != null) {
-            season to episode
-        } else {
-            TvStateLogic.parseSeasonEpisodeFromTitle(fallbackTitle)
-                ?: TvStateLogic.parseSeasonEpisodeFromTitle(result.filename)
-                ?: result.candidate?.displayTitle?.let(TvStateLogic::parseSeasonEpisodeFromTitle)
-        }
-        val effSeason = parsedSe?.first ?: season
-        val effEpisode = parsedSe?.second ?: episode
+        val (effSeason, effEpisode, resolvedMediaType) = TvStateLogic.resolveEffectiveMediaCoordinates(
+            canonicalTarget = canonicalTarget,
+            fallbackSeason = season,
+            fallbackEpisode = episode,
+            fallbackMediaType = mediaType,
+            parseTitles = listOf(
+                fallbackTitle,
+                result.filename,
+                result.candidate?.displayTitle.orEmpty(),
+            ),
+        )
         val canonicalId = TvStateLogic.buildCanonicalExternalId(
-            id = fallbackId,
-            imdbId = fallbackImdbId,
+            id = if (canonicalTarget?.isMovie == true) "" else fallbackId,
+            imdbId = canonicalTarget?.imdbId?.takeIf { it.isNotBlank() } ?: fallbackImdbId,
             season = effSeason,
             episode = effEpisode,
         )
@@ -4281,12 +5991,10 @@ class TvModel(
             baseTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle }).ifBlank { cleanTitle },
             year = fallbackYear?.toString(),
         )
-        val extImdb = fallbackImdbId.trim().ifBlank {
-            canonicalId.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
-        }
-        val resolvedMediaType = mediaType.trim().lowercase(Locale.ROOT).ifBlank {
-            if (effSeason != null || canonicalId.contains(":s", ignoreCase = true)) "series" else "movie"
-        }
+        val extImdb = canonicalTarget?.imdbId?.takeIf { it.isNotBlank() }
+            ?: fallbackImdbId.trim().ifBlank {
+                canonicalId.removePrefix("imdb:").substringBefore(':').takeIf { it.startsWith("tt", ignoreCase = true) }.orEmpty()
+            }
         val session = ActiveExternalPlayback(
             token = effectiveToken,
             id = canonicalId,
@@ -4300,6 +6008,7 @@ class TvModel(
             season = effSeason,
             episode = effEpisode,
             currentCandidateId = currentCandId,
+            currentSizeBytes = result.sizeBytes.takeIf { it > 0L } ?: result.candidate?.sizeBytes ?: 0L,
             fallbackCandidates = fallbackPool,
             triedCandidateIds = allTried,
             searchedForFallbacks = searchedForFallbacks,
@@ -4340,7 +6049,7 @@ class TvModel(
                 ),
             )
         }
-        _activePlayback.value = TvActivePlayback(
+        val externalPlayback = TvActivePlayback(
             kind = TvPlaybackKind.External,
             title = cleanTitle,
             streamUrl = streamUrl,
@@ -4348,9 +6057,12 @@ class TvModel(
             startPositionMs = resolvedStartMs,
             entry = synthEntry,
             external = session,
+            canonicalTarget = canonicalTarget,
         )
+        _activePlayback.value = externalPlayback
+        loadSegmentsForActivePlayback(externalPlayback)
         syncStreamingFlag()
-        if (!isRecovery && effSeason != null && effEpisode != null) {
+        if (!isRecovery && !preserveQueue && effSeason != null && effEpisode != null) {
             val baseShowTitle = TvRecentWatchLogic.stripEpisodeSuffix(fallbackTitle.trim().ifBlank { cleanTitle })
             seedFallbackNextEpisodeIfNeeded(
                 imdbId = extImdb,
@@ -4375,18 +6087,20 @@ class TvModel(
     }
 
     fun saveActiveExternalStream(target: String? = null) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val currentPlay = _activePlayback.value ?: return
         val activeExt = currentPlay.external ?: return
         if (!activeExt.canSaveToPearTube || _externalSaveBusy.value) return
-        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank()) {
-            saveExternalVideo(url = activeExt.discoverUrl, title = activeExt.title, audioOnly = false)
-            _activePlayback.value = _activePlayback.value?.let { cur ->
-                if (cur.sessionId == currentPlay.sessionId) {
-                    cur.copy(external = activeExt.copy(saved = true, savedTarget = "local"))
-                } else {
-                    cur
-                }
-            }
+        val discoverToRelay = activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && target == "relay"
+        if (activeExt.token.isBlank() && activeExt.discoverUrl.isNotBlank() && !discoverToRelay) {
+            // The player shows the state of the video page, and saveExternalVideo starts no second save while that
+            // state is not Unsaved. An audio copy does not stop the tap.
+            saveExternalVideo(
+                url = activeExt.discoverUrl,
+                title = activeExt.title,
+                audioOnly = false,
+                watch = activeExt.discoverWatch,
+            )
             return
         }
         _externalSaveBusy.value = true
@@ -4396,7 +6110,8 @@ class TvModel(
                 val resolvedTarget = target ?: if (activeExt.homeRelayConfigured && !isLocalTorrent) "relay" else "local"
                 val res = loopbackApi.saveExternalStream(
                     token = activeExt.token,
-                    id = activeExt.id,
+                    url = activeExt.discoverUrl.takeIf { discoverToRelay },
+                    id = activeExt.discoverWatch?.acquireId?.takeIf { discoverToRelay && it.isNotBlank() } ?: activeExt.id,
                     title = activeExt.title,
                     year = activeExt.year,
                     target = resolvedTarget,
@@ -4430,6 +6145,7 @@ class TvModel(
         target: String? = null,
         usePickerTarget: Boolean = true,
     ) {
+        if (_firstRunState.value.accountMode.isGuestLike) return
         val pickerTarget = if (usePickerTarget) _externalSearchState.value.target else null
         if (_savingCandidateId.value != null) return
         _savingCandidateId.value = candidate.id
@@ -4560,6 +6276,12 @@ class TvModel(
     fun clearRecentWatchHistory() {
         _recentlyWatched.value = emptyList()
         saveRecentlyWatched(emptyList())
+        _chapterFurthest.value = emptyMap()
+        sealedFurthest.clear()
+        scope.launch(diskIo) {
+            runCatching { chapterFurthestFile.delete() }
+            runCatching { sealedFurthestFile.delete() }
+        }
         _notice.value = "Watch history cleared"
     }
 
@@ -4712,12 +6434,13 @@ class TvModel(
     fun recordWatchProgress(entry: Entry, positionMs: Long, durationMs: Long) {
         if (entry.key.isBlank() || entry.sourceKind == "external") return
         val now = System.currentTimeMillis()
-        val prog = WatchProgress(
+        val prog = WatchProgress.next(
+            _watchHistory.value[entry.key],
             entryKey = entry.key,
             id = entry.id,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
-            updatedAt = now,
+            now = now,
         )
         val next = _watchHistory.value.toMutableMap().apply { put(entry.key, prog) }
         _watchHistory.value = next
@@ -4729,7 +6452,7 @@ class TvModel(
                 runCatching {
                     worker.accountPut(
                         "watch:${entry.key}",
-                        prog.json().put("key", entry.key),
+                        prog.accountJson().put("key", entry.key),
                     )
                 }
             }
@@ -4742,100 +6465,839 @@ class TvModel(
         val tracks = album.items.map { TrackRow(album, it) }
         if (tracks.isEmpty()) return
         val clamped = startIndex.coerceIn(0, tracks.lastIndex)
-        openMusicTrackAt(album.album.ifBlank { album.title }, album.artist, tracks, clamped)
+        openMusicTrackAt(
+            albumTitle = album.album.ifBlank { album.title },
+            artist = album.artist,
+            queue = tracks,
+            index = clamped,
+            seed = album.seed,
+            monogram = album.monogramText,
+        )
     }
 
-    private fun openMusicTrackAt(albumTitle: String, artist: String, queue: List<TrackRow>, index: Int) {
-        val row = queue.getOrNull(index) ?: return
-        val url = row.entry.streamUrl
-        if (url.isBlank()) return
-        stopMusicInternal()
-        val opened = runCatching { NativePlayer.openWithOptions(url, null, "auto", "off", false) }.getOrDefault(0L)
-        if (opened == 0L) {
-            syncStreamingFlag()
-            _musicState.value = TvMusicPlayerState(error = "Could not play ${row.name}")
-            return
-        }
-        musicHandle = opened
-        syncStreamingFlag()
-        _musicState.value = TvMusicPlayerState(
-            albumTitle = albumTitle,
-            artist = row.artist.ifBlank { artist },
-            queue = queue,
+    fun playMusicQueueIndex(index: Int) {
+        val st = _musicState.value
+        if (index !in st.queue.indices) return
+        openMusicTrackAt(
+            albumTitle = st.albumTitle,
+            artist = st.artist,
+            queue = st.queue,
             index = index,
-            playing = true,
+            seed = st.seed,
+            monogram = st.monogram,
+            expanded = st.expanded,
         )
-        scope.launch { runCatching { worker.setPlayerActive(true) } }
-        musicPollJob = scope.launch {
-            while (musicHandle == opened) {
-                val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
-                if (snap != null) {
-                    if (snap.ended) {
-                        val nextIdx = index + 1
-                        if (nextIdx < queue.size) {
-                            openMusicTrackAt(albumTitle, artist, queue, nextIdx)
-                        } else {
-                            stopMusic()
-                        }
-                        break
+    }
+
+    private fun openCastMusic(
+        cmd: TvCommand,
+        url: String,
+        matchedEntry: Entry?,
+        initialDurationMs: Long = 0L,
+    ) {
+        // The music player takes the load before the video player lets it go, so a cast moved to music never looks
+        // ended in between.
+        stopMusicInternal(reportCastIdle = false, castSeq = cmd.seq)
+        clearActivePlayback()
+        _navState.value = TvStateLogic.dismissOverlay(_navState.value)
+        val meta = TvMusicCastLogic.parseCastTrackMetadata(cmd, matchedEntry)
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val direct = TvStateLogic.castDirectSource(cmd.castSource, url, bridge != null)
+        musicOpenJob = scope.launch {
+            val job = coroutineContext[Job]
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    if (bridge != null && direct != null) {
+                        NativePlayer.openWithSource(
+                            direct.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            null,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(bridge, direct.key),
+                        )
+                    } else {
+                        val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
                     }
-                    _musicState.value = _musicState.value.copy(
-                        playing = snap.playing,
-                        positionMs = snap.positionMs,
-                        durationMs = snap.durationMs ?: 0L,
-                        error = snap.error,
-                    )
+                }.getOrDefault(0L)
+            }
+            if (musicOpenJob !== job) {
+                if (opened != 0L) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { NativePlayer.close(opened) }
+                    }
                 }
-                delay(400L)
+                return@launch
+            }
+            musicOpenJob = null
+            if (opened == 0L) {
+                syncStreamingFlag()
+                val errMsg = "Could not play ${meta.title}"
+                _errorBanner.value = errMsg
+                _musicState.value = TvMusicPlayerState(error = errMsg)
+                lanLoadFailed(cmd.seq, errMsg)
+                // The cast ends here: tell the receiver, so it stops reading for this load. A newer load may have
+                // taken the music player while this one opened; this reports and frees only its own load.
+                if (castLoads.musicSeq == cmd.seq) {
+                    runCatching {
+                        worker.reportState(
+                            JSONObject()
+                                .put("failed", true)
+                                .put("playing", false)
+                                .put("buffering", false)
+                                .put("ended", false)
+                                .put("error", errMsg)
+                                .put("seq", cmd.seq),
+                        )
+                    }
+                    castLoads.releaseMusic(cmd.seq)
+                }
+                return@launch
+            }
+            val startPos = cmd.startPositionMs.coerceAtLeast(0L)
+            musicHandle = opened
+            syncStreamingFlag()
+            val initialState = TvMusicPlayerState(
+                albumTitle = meta.album,
+                artist = meta.artist,
+                trackTitle = meta.title,
+                queue = emptyList(),
+                index = 0,
+                playing = true,
+                buffering = true,
+                positionMs = startPos,
+                durationMs = initialDurationMs.coerceAtLeast(0L),
+                error = null,
+                isCast = true,
+                castMode = cmd.mode ?: "http",
+                castCommandSeq = cmd.seq,
+                artUrl = meta.artUrl,
+                seed = meta.seed,
+                monogram = meta.monogram,
+                expanded = false,
+            )
+            _musicState.value = initialState
+            _notice.value = "Playing on TV · ${meta.title}"
+            runCatching { worker.setPlayerActive(true) }
+            runCatching { worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(initialState)) }
+            var pendingSeek: Long? = startPos.takeIf { it > 0L }
+            var ticks = 0
+            musicPollJob = scope.launch {
+                while (musicHandle == opened) {
+                    val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
+                    if (snap != null) {
+                        val seekTarget = pendingSeek
+                        if (seekTarget != null && snap.durationMs != null && snap.durationMs > 0L) {
+                            pendingSeek = null
+                            runCatching { NativePlayer.seek(opened, seekTarget.coerceAtMost(snap.durationMs)) }
+                        }
+                        val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
+                        val updated = _musicState.value.copy(
+                            playing = snap.playing,
+                            buffering = snap.buffering,
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs ?: _musicState.value.durationMs,
+                            error = snap.error,
+                            audioCodec = audioCodec ?: _musicState.value.audioCodec,
+                            audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
+                        )
+                        if (snap.ended) {
+                            _musicState.value = updated.copy(playing = false, buffering = false)
+                            runCatching {
+                                worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated, ended = true))
+                            }
+                            // A newer track may have taken the music player during the report; leave it playing.
+                            if (musicHandle != opened || castLoads.musicSeq != cmd.seq) break
+                            val next = lanLoad?.takeIf { it.seq == cmd.seq }?.request?.neighbour(1)
+                            castLoads.finish(cmd.seq)
+                            stopMusic(reportCastIdle = false)
+                            if (next != null) openLanLoad(newLanLoad(next))
+                            break
+                        }
+                        val prev = _musicState.value
+                        _musicState.value = updated
+                        val stateChanged = prev.playing != updated.playing ||
+                            prev.buffering != updated.buffering ||
+                            prev.durationMs != updated.durationMs ||
+                            prev.error != updated.error
+                        if (stateChanged || ticks % 3 == 0) {
+                            runCatching {
+                                worker.reportState(TvMusicCastLogic.buildCastMusicReportJson(updated))
+                            }
+                        }
+                    }
+                    ticks++
+                    delay(400L)
+                }
             }
         }
+    }
+
+    private fun openMusicTrackAt(
+        albumTitle: String,
+        artist: String,
+        queue: List<TrackRow>,
+        index: Int,
+        seed: Long = 7L,
+        monogram: String = "PT",
+        expanded: Boolean = false,
+    ) {
+        val row = queue.getOrNull(index) ?: return
+        val url = row.entry.streamUrl
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        val useIpc = bridge != null && isP2PMediaTarget(row.entry.key, url, row.entry.locked, row.entry.sourceKind)
+        if (!useIpc && url.isBlank()) return
+        val wasCast = _musicState.value.isCastActive
+        stopMusicInternal(reportCastIdle = wasCast)
+        val ipcBridge = if (useIpc) bridge else null
+        musicOpenJob = scope.launch {
+            val job = coroutineContext[Job]
+            val opened = withContext(Dispatchers.IO + NonCancellable) {
+                runCatching {
+                    if (ipcBridge != null) {
+                        NativePlayer.openWithSource(
+                            row.entry.size.takeIf { it > 0L } ?: -1L,
+                            null,
+                            null,
+                            "auto",
+                            "off",
+                            false,
+                            IpcByteSource(ipcBridge, row.entry.key),
+                        )
+                    } else {
+                        val resolvedUrl = LocalStreamProxy.resolvePlayerUrl(url)
+                        NativePlayer.openWithOptions(resolvedUrl, null, "auto", "off", false)
+                    }
+                }.getOrDefault(0L)
+            }
+            if (musicOpenJob !== job) {
+                if (opened != 0L) {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatching { NativePlayer.close(opened) }
+                    }
+                }
+                return@launch
+            }
+            musicOpenJob = null
+            if (opened == 0L) {
+                syncStreamingFlag()
+                _musicState.value = TvMusicPlayerState(error = "Could not play ${row.name}")
+                return@launch
+            }
+            musicHandle = opened
+            syncStreamingFlag()
+            _musicState.value = TvMusicPlayerState(
+                albumTitle = albumTitle,
+                artist = row.artist.ifBlank { artist },
+                trackTitle = row.name,
+                queue = queue,
+                index = index,
+                playing = true,
+                buffering = true,
+                seed = seed,
+                monogram = monogram,
+                expanded = expanded,
+            )
+            runCatching { worker.setPlayerActive(true) }
+            musicPollJob = scope.launch {
+                while (musicHandle == opened) {
+                    val snap = runCatching { PlayerState.parse(NativePlayer.state(opened)) }.getOrNull()
+                    if (snap != null) {
+                        if (snap.ended) {
+                            val nextIdx = index + 1
+                            if (nextIdx < queue.size) {
+                                openMusicTrackAt(
+                                    albumTitle = albumTitle,
+                                    artist = artist,
+                                    queue = queue,
+                                    index = nextIdx,
+                                    seed = seed,
+                                    monogram = monogram,
+                                    expanded = _musicState.value.expanded,
+                                )
+                            } else {
+                                stopMusic()
+                            }
+                            break
+                        }
+                        val audioCodec = snap.tracks.firstOrNull { it.kind.equals("audio", ignoreCase = true) }?.codec
+                        _musicState.value = _musicState.value.copy(
+                            playing = snap.playing,
+                            buffering = snap.buffering,
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs ?: _musicState.value.durationMs,
+                            error = snap.error,
+                            audioCodec = audioCodec ?: _musicState.value.audioCodec,
+                            audioOutput = snap.audioOutput ?: _musicState.value.audioOutput,
+                        )
+                    }
+                    delay(400L)
+                }
+            }
+        }
+    }
+
+    fun attachRemoteServer(server: TvRemoteServer) {
+        remoteServer = server
+        val info = worker.info.value
+        if (info != null) {
+            server.updateIdentity(
+                name = info.name.ifBlank { defaultTvName() },
+                id = info.deviceId,
+            )
+        }
+    }
+
+    fun updateRemoteVideoSnapshot(playback: TvActivePlayback, snap: PlayerState) {
+        val subtitleText = playback.external?.let { ext ->
+            listOfNotNull(
+                ext.year?.toString(),
+                if (ext.season != null && ext.episode != null) "S${ext.season}E${ext.episode}" else null,
+            ).joinToString(" · ")
+        }.orEmpty()
+        remoteVideoSnapshot = TvRemoteVideoSnapshot(
+            title = playback.title.ifBlank { playback.entry?.title.orEmpty() }.ifBlank { "Video" },
+            subtitle = subtitleText,
+            entryKey = playback.entry?.key.orEmpty(),
+            kind = playback.kind.name.lowercase(Locale.ROOT),
+            playing = snap.playing,
+            buffering = snap.buffering,
+            ended = snap.ended,
+            positionMs = snap.positionMs.coerceAtLeast(0L),
+            durationMs = (snap.durationMs ?: 0L).coerceAtLeast(0L),
+            tracks = snap.tracks,
+            audioTrack = snap.audio,
+            subtitleTrack = snap.subtitle,
+            error = snap.error,
+            castSeq = playback.castCommandSeq,
+        )
+    }
+
+    fun clearRemoteVideoSnapshot() {
+        remoteVideoSnapshot = null
+    }
+
+    fun buildRemoteStateJson(): JSONObject {
+        val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val maxVol = audioMgr?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+        val curVol = audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC)?.coerceIn(0, maxVol) ?: maxVol
+        val muted = audioMgr?.isStreamMute(AudioManager.STREAM_MUSIC) == true || curVol == 0
+        val nav = _navState.value
+        // The load is read before the players: one that ends in between reads "ended" at the next poll, never too early.
+        val load = lanLoad
+        val video = remoteVideoSnapshot
+        val music = _musicState.value
+        val state = TvRemoteHttpCodec.buildStateJson(
+            video = video,
+            music = music,
+            currentTab = nav.activeTab,
+            canGoBack = nav.backStack.size > 1 || nav.overlay != TvOverlay.None,
+            volume = curVol.toFloat() / maxVol.toFloat(),
+            muted = muted,
+        )
+        if (load == null) return state
+        return TvRemoteHttpCodec.putLanLoad(
+            state,
+            load,
+            playing = if (video != null) video.castSeq else music.castCommandSeq.takeIf { music.isCastActive },
+            held = _activePlayback.value?.castCommandSeq == load.seq || castLoads.musicSeq == load.seq,
+        )
+    }
+
+    /** A load from a phone on this network. The state read that answers it already names it. */
+    fun handleRemoteLoad(req: TvRemoteLoadRequest) {
+        val load = newLanLoad(req)
+        mainHandler.post {
+            if (lanLoad?.seq != load.seq) return@post
+            worker.wakeForCast()
+            openLanLoad(load)
+        }
+    }
+
+    @Synchronized
+    private fun newLanLoad(req: TvRemoteLoadRequest): TvLanLoad {
+        val seq = maxOf(System.currentTimeMillis(), (lanLoad?.seq ?: 0L) + 1)
+        return TvLanLoad(req, seq).also { lanLoad = it }
+    }
+
+    @Synchronized
+    private fun setLanPhase(seq: Long, phase: TvLanPhase, error: String = "") {
+        lanLoad = lanLoad?.takeIf { it.seq == seq }?.copy(phase = phase, error = error) ?: return
+    }
+
+    /**
+     * The cast load [seq] did not start. The phone that sent it reads one and the same text for every reason; the
+     * reason itself stays in the log of this TV.
+     */
+    fun lanLoadFailed(seq: Long?, reason: String) {
+        if (seq == null || lanLoad?.seq != seq) return
+        Log.w("PearTubeTV", "LAN load failed: $reason")
+        setLanPhase(seq, TvLanPhase.Failed, LAN_LOAD_FAILED)
+    }
+
+    private fun openLanLoad(load: TvLanLoad) {
+        lanOpenJob?.cancel()
+        lanOpenJob = null
+        val req = load.request
+        if (req.watchLink.isEmpty()) {
+            playLanLoad(load, req.streamUrl, "lan", source = null)
+            return
+        }
+        _notice.value = "Opening ${req.title}…"
+        lanOpenJob = scope.launch {
+            val opened = try {
+                Result.success(openLanTitle(req.watchLink))
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            lanOpenJob = null
+            opened.fold(
+                onSuccess = { entry ->
+                    playLanLoad(
+                        load,
+                        entry.streamUrl.ifBlank { "http://peartube.ipc/v1/blob?key=${Uri.encode(entry.key)}" },
+                        if (_settings.value.privateRouting) "private-p2p" else "p2p",
+                        TvDirectSource(entry.key, entry.size),
+                    )
+                },
+                onFailure = { err ->
+                    _errorBanner.value = "Can’t play ${req.title}. $LAN_LOAD_FAILED."
+                    lanLoadFailed(load.seq, err.message.orEmpty())
+                },
+            )
+        }
+    }
+
+    /**
+     * Opens a watch link from a phone that is not paired. The node reads the file by its link alone: it follows no
+     * channel and keeps no key.
+     *
+     * A private title of this TV's library stays closed, even though this node could decrypt it: only the people of
+     * that account may start it. The sender must not learn that the TV holds it, so the TV opens a file that nobody
+     * has in its place. From there on the load is that of an unknown title, with its steps, its time and its answer.
+     */
+    private suspend fun openLanTitle(link: String): Entry = withTimeout(20_000L) {
+        val blobs = TvRemoteHttpCodec.watchLinkBlobs(link)
+        val library = if (library.state.value.loaded) _entries.value else worker.search()
+        val hidden = library.any { (it.isPrivate || it.locked) && TvRemoteHttpCodec.watchLinkBlobs(it.magnetUrl) == blobs }
+        worker.openUri(if (hidden) TvRemoteHttpCodec.unknownWatchLink(link) else link).entry
+            ?: throw IllegalStateException("The link names no title")
+    }
+
+    private fun playLanLoad(load: TvLanLoad, url: String, mode: String, source: TvDirectSource?) {
+        val req = load.request
+        launchCastPlayback(
+            TvCommand(
+                seq = load.seq,
+                action = "load",
+                title = req.title,
+                mode = mode,
+                streamUrl = url,
+                httpStreamUrl = url,
+                startPositionMs = req.startPositionMs,
+                entryKey = req.entryKey,
+                entryId = req.entryId,
+                artist = req.artist,
+                album = req.album,
+                artUrl = req.artUrl,
+                mediaKind = req.mediaKind,
+                castSource = source,
+            ),
+            fromLan = true,
+        )
+        // After a player holds the load, so no state read sees it handed over and held by none, which means ended.
+        setLanPhase(load.seq, TvLanPhase.Handed)
+    }
+
+    /** Whether the queue that a phone on this network sent decides the next track. */
+    private fun lanQueueLeads(load: TvLanLoad): Boolean = load.request.queue.isNotEmpty() && when (load.phase) {
+        TvLanPhase.Handed -> castLoads.musicSeq == load.seq
+        TvLanPhase.Opening, TvLanPhase.Failed -> true
+        TvLanPhase.Ended -> false
+    }
+
+    /** Plays the track [delta] places from the LAN load's track in its queue. */
+    private fun stepLanQueue(delta: Int) {
+        val load = lanLoad?.takeIf(::lanQueueLeads) ?: return
+        openLanLoad(newLanLoad(load.request.neighbour(delta) ?: return))
+    }
+
+    fun handleRemoteCommand(cmd: TvRemoteCommand) {
+        val action = cmd.action.trim()
+        if (action.isEmpty()) return
+        val latch = CountDownLatch(1)
+        val runnable = Runnable {
+            try {
+                applyRemoteCommandOnMain(cmd, action)
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runnable.run()
+        } else {
+            mainHandler.post(runnable)
+            runCatching { latch.await(450L, TimeUnit.MILLISECONDS) }
+        }
+    }
+
+    private fun handleIncomingCastCommandOnMain(cmd: TvCommand) {
+        val videoCtrl = remoteVideoController
+        val hasAttachedCastVideo = videoCtrl != null &&
+            remoteVideoSnapshot?.kind == TvPlaybackKind.Cast.name.lowercase(Locale.ROOT)
+        val activeCastVideoSessionId = _activePlayback.value
+            ?.takeIf { it.kind == TvPlaybackKind.Cast }
+            ?.sessionId
+        TvCastCommandHandoff.handleCommand(
+            cmd = cmd,
+            lastHandledSeq = worker.lastHandledSeq,
+            onUpdateLastHandledSeq = { worker.lastHandledSeq = it },
+            onHandleCastMusic = ::handleCastMusicCommand,
+            onLoad = ::launchCastPlayback,
+            hasAttachedCastVideo = hasAttachedCastVideo,
+            activeCastVideoSessionId = activeCastVideoSessionId,
+            sessionPause = playbackPauseState,
+            onShowHud = { videoCtrl?.showHud() },
+            onAttachedPlay = { videoCtrl?.play() },
+            onAttachedPause = { videoCtrl?.pause() },
+            onAttachedTogglePlay = { videoCtrl?.togglePlay() },
+            onAttachedSeek = { pos -> videoCtrl?.seekTo(pos) },
+            onAttachedSkip = { delta -> videoCtrl?.skipBy(delta) },
+            onAttachedSelectAudio = { stream -> videoCtrl?.selectAudio(stream) },
+            onAttachedSelectSubtitle = { stream -> videoCtrl?.selectSubtitle(stream) },
+            onAttachedStop = { videoCtrl?.stop() },
+            onHandoffStop = ::clearActivePlayback,
+        )
+    }
+
+    private fun applyRemoteCommandOnMain(cmd: TvRemoteCommand, action: String) {
+        val videoCtrl = remoteVideoController
+        val hasVideo = videoCtrl != null && remoteVideoSnapshot != null
+        val activeVideoSessionId = _activePlayback.value?.sessionId
+        val hasMusic = _musicState.value.isActive
+        if (TvRemotePlaybackHandoff.dispatchTransportAction(
+                action = action,
+                hasAttachedVideo = hasVideo,
+                activeVideoSessionId = activeVideoSessionId,
+                sessionPause = playbackPauseState,
+                onAttachedPlay = {
+                    videoCtrl?.play()
+                    videoCtrl?.showHud()
+                },
+                onAttachedPause = {
+                    videoCtrl?.pause()
+                    videoCtrl?.showHud()
+                },
+                onAttachedTogglePlay = {
+                    videoCtrl?.togglePlay()
+                    videoCtrl?.showHud()
+                },
+            )
+        ) {
+            return
+        }
+        when (action) {
+            "play" -> {
+                if (hasMusic && !_musicState.value.playing) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "pause" -> {
+                if (hasMusic && _musicState.value.playing) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "togglePlay" -> {
+                if (hasMusic) {
+                    toggleMusicPlayPause()
+                }
+            }
+            "seek" -> {
+                val target = cmd.positionMs ?: return
+                if (hasVideo) {
+                    videoCtrl?.seekTo(target)
+                    videoCtrl?.showHud()
+                } else if (hasMusic) {
+                    seekMusicTo(target)
+                }
+            }
+            "skip" -> {
+                val delta = cmd.deltaMs ?: return
+                if (hasVideo) {
+                    videoCtrl?.skipBy(delta)
+                    videoCtrl?.showHud()
+                } else if (hasMusic) {
+                    skipMusicBy(delta)
+                }
+            }
+            "selectAudio" -> {
+                val stream = cmd.stream ?: return
+                if (hasVideo) {
+                    videoCtrl?.selectAudio(stream)
+                    videoCtrl?.showHud()
+                }
+            }
+            "selectSubtitle" -> {
+                val stream = cmd.stream ?: -1
+                if (hasVideo) {
+                    videoCtrl?.selectSubtitle(stream)
+                    videoCtrl?.showHud()
+                }
+            }
+            "stop" -> {
+                stopOpeningLanLoad()
+                if (hasVideo) {
+                    videoCtrl?.stop()
+                } else if (activeVideoSessionId != null) {
+                    clearActivePlayback()
+                } else if (hasMusic) {
+                    stopMusic(reportCastIdle = true)
+                }
+            }
+            "nextTrack" -> nextMusicTrack()
+            "prevTrack" -> prevMusicTrack()
+            "expandMusic" -> {
+                if (hasMusic) expandMusicPlayer()
+            }
+            "minimizeMusic" -> {
+                if (hasMusic) minimizeMusicPlayer()
+            }
+            "volumeUp" -> adjustMusicVolume(AudioManager.ADJUST_RAISE)
+            "volumeDown" -> adjustMusicVolume(AudioManager.ADJUST_LOWER)
+            "mute" -> adjustMusicVolume(AudioManager.ADJUST_TOGGLE_MUTE)
+            "volume" -> {
+                val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioMgr != null) {
+                    cmd.muted?.let { wantMute ->
+                        audioMgr.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            if (wantMute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE,
+                            AudioManager.FLAG_SHOW_UI,
+                        )
+                    }
+                    cmd.volume?.let { frac ->
+                        val maxVol = audioMgr.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val targetVol = (frac.coerceIn(0f, 1f) * maxVol).toInt().coerceIn(0, maxVol)
+                        audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, AudioManager.FLAG_SHOW_UI)
+                    }
+                }
+            }
+            "up" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_UP)
+            "down" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_DOWN)
+            "left" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_LEFT)
+            "right" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_RIGHT)
+            "select", "enter", "ok" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_DPAD_CENTER)
+            "menu" -> remoteKeyInjector?.invoke(KeyEvent.KEYCODE_MENU)
+            "back" -> {
+                if (_musicState.value.expanded) {
+                    minimizeMusicPlayer()
+                } else if (remoteKeyInjector != null) {
+                    remoteKeyInjector?.invoke(KeyEvent.KEYCODE_BACK)
+                } else {
+                    navigateBack()
+                }
+            }
+            "home" -> {
+                openTabFromOverlay(TvTab.Home)
+            }
+            "tab" -> {
+                val targetTab = TvRemoteHttpCodec.resolveTab(cmd.value) ?: return
+                openTabFromOverlay(targetTab)
+            }
+            "search" -> {
+                val q = cmd.query.ifBlank { cmd.value }.trim()
+                openTabFromOverlay(TvTab.Search)
+                if (q.isNotEmpty()) {
+                    submitSearch(q)
+                }
+            }
+        }
+    }
+
+    private fun adjustMusicVolume(direction: Int) {
+        val audioMgr = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            audioMgr.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+        }
+    }
+
+    fun expandMusicPlayer() {
+        val cur = _musicState.value
+        if (!cur.isActive) return
+        _navState.value = TvStateLogic.dismissOverlay(_navState.value)
+        _musicState.value = cur.copy(expanded = true)
+    }
+
+    fun minimizeMusicPlayer() {
+        val cur = _musicState.value
+        if (cur.expanded) {
+            _musicState.value = cur.copy(expanded = false)
+        }
+    }
+
+    fun handleCastMusicCommand(cmd: TvCommand): Boolean {
+        val st = _musicState.value
+        if (!st.isCastActive) return false
+        val plan = TvMusicCastLogic.resolveCastMusicControl(
+            state = st,
+            action = cmd.action,
+            positionMs = cmd.positionMs,
+            deltaMs = cmd.deltaMs,
+        )
+        when (plan.kind) {
+            TvMusicControlKind.Play -> {
+                if (musicHandle != 0L) {
+                    runCatching { NativePlayer.play(musicHandle) }
+                    val next = _musicState.value.copy(playing = true)
+                    _musicState.value = next
+                    reportCastMusicStateAsync(next)
+                }
+                return true
+            }
+            TvMusicControlKind.Pause -> {
+                if (musicHandle != 0L) {
+                    runCatching { NativePlayer.pause(musicHandle) }
+                    val next = _musicState.value.copy(playing = false)
+                    _musicState.value = next
+                    reportCastMusicStateAsync(next)
+                }
+                return true
+            }
+            TvMusicControlKind.Seek -> {
+                val target = plan.targetPositionMs ?: return true
+                seekMusicTo(target)
+                return true
+            }
+            TvMusicControlKind.Stop -> {
+                stopMusic(reportCastIdle = true)
+                return true
+            }
+            TvMusicControlKind.None -> return false
+        }
+    }
+
+    fun seekMusicTo(targetMs: Long) {
+        val h = musicHandle
+        val st = _musicState.value
+        if (h == 0L || !st.isActive) return
+        val clamped = TvMusicCastLogic.clampSeek(targetMs, st.durationMs)
+        runCatching { NativePlayer.seek(h, clamped) }
+        val next = st.copy(positionMs = clamped)
+        _musicState.value = next
+        if (next.isCastActive) {
+            reportCastMusicStateAsync(next)
+        }
+    }
+
+    fun skipMusicBy(deltaMs: Long) {
+        val st = _musicState.value
+        if (!st.isActive) return
+        seekMusicTo(st.positionMs + deltaMs)
     }
 
     fun toggleMusicPlayPause() {
         val h = musicHandle
         if (h == 0L) return
-        if (_musicState.value.playing) {
+        val next = if (_musicState.value.playing) {
             runCatching { NativePlayer.pause(h) }
-            _musicState.value = _musicState.value.copy(playing = false)
+            _musicState.value.copy(playing = false)
         } else {
             runCatching { NativePlayer.play(h) }
-            _musicState.value = _musicState.value.copy(playing = true)
+            _musicState.value.copy(playing = true)
+        }
+        _musicState.value = next
+        if (next.isCastActive) {
+            reportCastMusicStateAsync(next)
         }
     }
 
     fun nextMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(1)
         val next = (st.index + 1).coerceAtMost(st.queue.lastIndex)
         if (next != st.index) {
-            openMusicTrackAt(st.albumTitle, st.artist, st.queue, next)
+            openMusicTrackAt(
+                albumTitle = st.albumTitle,
+                artist = st.artist,
+                queue = st.queue,
+                index = next,
+                seed = st.seed,
+                monogram = st.monogram,
+                expanded = st.expanded,
+            )
         }
     }
 
     fun prevMusicTrack() {
         val st = _musicState.value
-        if (st.queue.isEmpty()) return
+        if (st.queue.isEmpty()) return stepLanQueue(-1)
         val prev = (st.index - 1).coerceAtLeast(0)
         if (prev != st.index) {
-            openMusicTrackAt(st.albumTitle, st.artist, st.queue, prev)
+            openMusicTrackAt(
+                albumTitle = st.albumTitle,
+                artist = st.artist,
+                queue = st.queue,
+                index = prev,
+                seed = st.seed,
+                monogram = st.monogram,
+                expanded = st.expanded,
+            )
         }
     }
 
-    fun stopMusic() {
-        stopMusicInternal()
+    fun stopMusic(reportCastIdle: Boolean = true) {
+        val wasCast = _musicState.value.isCastActive
+        stopMusicInternal(reportCastIdle = reportCastIdle && wasCast)
         _musicState.value = TvMusicPlayerState()
         if (_activePlayback.value == null) {
             scope.launch { runCatching { worker.setPlayerActive(false) } }
         }
     }
 
-    private fun stopMusicInternal() {
+    private fun reportCastMusicStateAsync(
+        state: TvMusicPlayerState,
+        ended: Boolean = false,
+        idle: Boolean = false,
+        seq: Long? = null,
+    ) {
+        scope.launch {
+            runCatching {
+                val report = TvMusicCastLogic.buildCastMusicReportJson(state, ended = ended, idle = idle)
+                if (seq != null) report.put("seq", seq)
+                worker.reportState(report)
+            }
+        }
+    }
+
+    private fun stopOpeningLanLoad() {
+        val job = lanOpenJob ?: return
+        job.cancel()
+        lanOpenJob = null
+        lanLoad?.takeIf { it.phase == TvLanPhase.Opening }?.let { setLanPhase(it.seq, TvLanPhase.Ended) }
+    }
+
+    // [castSeq]: the cast load that the music player opens next, which takes the stopped one's place in one step.
+    private fun stopMusicInternal(reportCastIdle: Boolean = false, castSeq: Long? = null) {
+        // Every playback starts here, so a newer one also ends a LAN load that still opens.
+        stopOpeningLanLoad()
+        musicOpenJob?.cancel()
+        musicOpenJob = null
         musicPollJob?.cancel()
         musicPollJob = null
         val h = musicHandle
         musicHandle = 0L
         if (h != 0L) {
             runCatching { NativePlayer.close(h) }
+        }
+        val loadSeq = castLoads.music(castSeq)
+        if (reportCastIdle) {
+            reportCastMusicStateAsync(TvMusicPlayerState(), idle = true, seq = loadSeq)
         }
         syncStreamingFlag()
     }
@@ -4900,12 +7362,98 @@ class TvModel(
         }
     }
 
-    // --- TV Account Pairing, Sync & Vault ---
+    // --- TV Account First-Run, Candidate QR Linking, Sync & Vault ---
 
-    fun openPairJoinOverlay() {
-        _pairError.value = null
-        _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PairJoin)
+    val currentAccountMode: TvAccountMode
+        get() = _firstRunState.value.accountMode
+
+    fun shouldBootAsGuest(): Boolean =
+        TvFirstRunLogic.shouldBootAsGuest(_firstRunState.value.accountMode)
+
+    fun hasKeptGuestData(): Boolean =
+        _firstRunState.value.hasKeptGuestData
+
+    fun linkedStorageDirOrNull(): String? =
+        _firstRunState.value.linkedStorageDir.takeIf { it.isNotBlank() }
+
+    fun bootSettings(base: Settings = _settings.value): Settings =
+        TvFirstRunLogic.resolveBootSettings(base, _firstRunState.value)
+
+    fun shouldSkipAutoMigrate(): Boolean =
+        TvFirstRunLogic.shouldSkipAutoMigrate(
+            state = _firstRunState.value,
+            hasPendingGuestData = guestDataSummary().hasAny,
+        )
+
+    fun chooseJustBrowse() = firstRunAccountActions.chooseJustBrowse()
+
+    fun openStartNewChannelConfirm() = firstRunAccountActions.openStartNewChannelConfirm()
+
+    fun dismissStartNewChannelConfirm() = firstRunAccountActions.dismissStartNewChannelConfirm()
+
+    fun confirmStartNewChannel() = firstRunAccountActions.confirmStartNewChannel()
+
+    fun startLinkCandidate() {
+        candidateLinkingController.startLinkCandidate()
     }
+
+    fun cancelLinkCandidate() {
+        if (candidateLinkingController.cancelLinkCandidate()) {
+            remoteAccountSyncCoordinator.deferredAccountSyncAfterLink = false
+        }
+    }
+
+    fun reportSasMismatch() {
+        candidateLinkingController.reportSasMismatch()
+    }
+
+    fun onQrCodeExpired() {
+        candidateLinkingController.onQrCodeExpired()
+    }
+
+    fun onBackFromFinishing() {
+        candidateLinkingController.onBackFromFinishing()
+    }
+
+    fun renameThisTv(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val selfWriter = _identity.value?.writers?.firstOrNull { it.selfDevice }?.key
+            ?: _status.value?.writer.orEmpty()
+        val cur = _firstRunState.value
+        val curStep = cur.activeStep
+        if (curStep is TvFirstRunStep.Linked) {
+            _firstRunState.value = cur.copy(activeStep = curStep.copy(deviceName = clean))
+        }
+        if (selfWriter.isNotBlank()) {
+            renameWriter(selfWriter, clean)
+        }
+    }
+
+    fun continueFromLinked() = firstRunAccountActions.continueFromLinked()
+
+    fun guestDataSummary(): TvGuestDataSummary = firstRunAccountActions.guestDataSummary()
+
+    fun openGuestDataImportFromAccount() = firstRunAccountActions.openGuestDataImportFromAccount()
+
+    fun importGuestData() = firstRunAccountActions.importGuestData()
+
+    fun keepGuestDataSeparate() = firstRunAccountActions.keepGuestDataSeparate()
+
+    private fun handleCandidatePairEvent(event: PairEvent) {
+        candidateLinkingController.handlePairEvent(event)
+    }
+
+    private fun snapshotPreLinkGuestData() = firstRunAccountActions.snapshotPreLinkGuestData()
+
+    private fun writeAccountChoiceToDisk(state: TvFirstRunState) =
+        firstRunAccountActions.writeAccountChoiceToDisk(state)
+
+    private fun writeKeptGuestSnapshotToDisk() =
+        firstRunAccountActions.writeKeptGuestSnapshotToDisk()
+
+    private fun loadKeptGuestSnapshotFromDisk() =
+        firstRunAccountActions.loadKeptGuestSnapshotFromDisk()
 
     fun openVaultUnlockOverlay() {
         _vaultError.value = null
@@ -4982,134 +7530,6 @@ class TvModel(
         }
     }
 
-    fun joinDeviceWithInvite(uriOrCode: String) {
-        val trimmed = uriOrCode.trim()
-        if (trimmed.isEmpty() || _pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                val localOwn = localOwnPublishedEntries()
-                val res = worker.pairJoin(
-                    uriOrCode = trimmed,
-                    deviceName = defaultTvName(),
-                    applyNow = localOwn.isEmpty(),
-                )
-                if (!res.paired || !res.hasSecret) {
-                    _pairError.value = "Pairing did not complete."
-                    return@launch
-                }
-                val seed = res.masterSeed
-                val legacyPhrase = if (seed.isBlank()) res.mnemonic else ""
-                val currentChannel = _status.value?.channel.orEmpty()
-                if (localOwn.isNotEmpty() && res.channelKey.isNotBlank() && res.channelKey != currentChannel) {
-                    _pendingMigration.value = PendingLocalMigration(
-                        masterSeed = seed,
-                        mnemonic = legacyPhrase,
-                        channelKey = res.channelKey,
-                        accountKey = res.accountKey,
-                        inviterName = res.inviterName,
-                        deviceName = defaultTvName(),
-                        localChannelKey = currentChannel,
-                        localEntryCount = localOwn.size,
-                    )
-                    _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PendingMigration)
-                    return@launch
-                }
-                applyLinkedAccount(
-                    masterSeed = seed,
-                    mnemonic = legacyPhrase,
-                    channelKey = res.channelKey,
-                    deviceName = defaultTvName(),
-                    importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
-                )
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not link TV to account."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun linkWithRecoveryPhrase(rawMnemonic: String) {
-        val cleaned = rawMnemonic.trim().split(WHITESPACE_RE).filter { it.isNotEmpty() }
-            .joinToString(" ").lowercase(Locale.ROOT)
-        val count = cleaned.split(' ').count { it.isNotEmpty() }
-        if (count != 12 && count != 24) {
-            _pairError.value = "Enter a valid 12- or 24-word recovery phrase."
-            return
-        }
-        if (_pairBusy.value) return
-        val localOwn = localOwnPublishedEntries()
-        if (localOwn.isNotEmpty()) {
-            _pendingMigration.value = PendingLocalMigration(
-                masterSeed = "",
-                mnemonic = cleaned,
-                channelKey = "",
-                deviceName = defaultTvName(),
-                localChannelKey = _status.value?.channel.orEmpty(),
-                localEntryCount = localOwn.size,
-            )
-            _navState.value = TvStateLogic.openOverlay(_navState.value, TvOverlay.PendingMigration)
-            return
-        }
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                applyLinkedAccount(
-                    masterSeed = "",
-                    mnemonic = cleaned,
-                    channelKey = "",
-                    deviceName = defaultTvName(),
-                    importLocalChannelKey = null,
-                    migrateLocalPersonalState = true,
-                )
-            } catch (e: Exception) {
-                _pairError.value = e.message ?: "Could not link with recovery phrase."
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun resolveLocalMigration(importLocalItems: Boolean) {
-        val pending = _pendingMigration.value ?: return
-        if (_pairBusy.value) return
-        _pairBusy.value = true
-        _pairError.value = null
-        scope.launch {
-            try {
-                applyLinkedAccount(
-                    masterSeed = pending.masterSeed,
-                    mnemonic = pending.mnemonic,
-                    channelKey = pending.channelKey,
-                    deviceName = pending.deviceName.ifBlank { defaultTvName() },
-                    importLocalChannelKey = if (importLocalItems) pending.localChannelKey.takeIf { it.isNotBlank() } else null,
-                    migrateLocalPersonalState = importLocalItems,
-                )
-                val done = TvStateLogic.finishLocalMigration(pending, errorMessage = null)
-                _pendingMigration.value = done.pending
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                val failed = TvStateLogic.finishLocalMigration(pending, errorMessage = e.message ?: "Could not finish linking TV.")
-                _pendingMigration.value = failed.pending
-                _pairError.value = failed.error
-                _notice.value = failed.error
-            } finally {
-                _pairBusy.value = false
-            }
-        }
-    }
-
-    fun dismissLocalMigration() {
-        _pendingMigration.value = null
-        if (_navState.value.overlay == TvOverlay.PendingMigration) {
-            _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        }
-    }
-
     private fun localOwnPublishedEntries(): List<Entry> {
         val ownChannel = _status.value?.channel.orEmpty()
         return _entries.value.filter { entry ->
@@ -5117,195 +7537,12 @@ class TvModel(
         }
     }
 
-    private suspend fun applyLinkedAccount(
-        masterSeed: String,
-        mnemonic: String,
-        channelKey: String,
-        deviceName: String,
-        importLocalChannelKey: String?,
-        migrateLocalPersonalState: Boolean,
-    ) {
-        val localSources = _settings.value.sources
-        val localWatch = _watchHistory.value
-        val initialClaim = runCatching {
-            worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
-        }.getOrNull()
-
-        var resolvedChannel = channelKey.ifBlank { initialClaim?.channel.orEmpty() }
-        val baseSettings = _settings.value
-        var updatedSources = if (migrateLocalPersonalState) {
-            baseSettings.sources.filterNot { it.key == resolvedChannel }
-        } else {
-            emptyList()
-        }
-        if (importLocalChannelKey != null && importLocalChannelKey != resolvedChannel) {
-            val prevSpec = SourceSpec(key = importLocalChannelKey, kind = "channel", alias = "Previous TV library")
-            updatedSources = updatedSources.filterNot { it.key == importLocalChannelKey } + prevSpec
-        }
-
-        var nextSettings = baseSettings.copy(
-            tracker = resolvedChannel,
-            mnemonic = "",
-            sources = updatedSources,
-        )
-
-        val needsReopen = initialClaim == null || initialClaim.reopenNeeded ||
-            (resolvedChannel.isNotBlank() && _status.value?.channel != resolvedChannel)
-        if (needsReopen) {
-            val openResult = if (masterSeed.isNotBlank()) {
-                worker.startNodeAndReceiver(
-                    settings = nextSettings,
-                    name = deviceName,
-                    openAuth = true,
-                    masterSeed = masterSeed,
-                    vaultKey = sessionVaultKey,
-                )
-            } else {
-                worker.startNodeAndReceiver(
-                    settings = nextSettings.copy(mnemonic = mnemonic),
-                    name = deviceName,
-                    openAuth = true,
-                    vaultKey = sessionVaultKey,
-                )
-            }
-            val started = openResult.first
-            handleApiUrlCandidate(openResult.second.apiUrl ?: started.apiUrl)
-            if (TvStateLogic.needsLinkedChannelReopen(resolvedChannel, started.channel)) {
-                resolvedChannel = started.channel
-                nextSettings = nextSettings.copy(tracker = resolvedChannel)
-                val reopened = if (masterSeed.isNotBlank()) {
-                    worker.startNodeAndReceiver(
-                        settings = nextSettings,
-                        name = deviceName,
-                        openAuth = true,
-                        masterSeed = masterSeed,
-                        vaultKey = sessionVaultKey,
-                    )
-                } else {
-                    worker.startNodeAndReceiver(
-                        settings = nextSettings.copy(mnemonic = mnemonic),
-                        name = deviceName,
-                        openAuth = true,
-                        vaultKey = sessionVaultKey,
-                    )
-                }
-                handleApiUrlCandidate(reopened.second.apiUrl ?: reopened.first.apiUrl)
-            }
-            runCatching {
-                worker.claimDevice(masterSeed = masterSeed, mnemonic = mnemonic, alias = deviceName)
-            }
-        }
-
-        _settings.value = nextSettings
-        saveSettingsToDisk(nextSettings)
-
-        if (migrateLocalPersonalState && !_vaultStatus.value.locked) {
-            val now = System.currentTimeMillis()
-            val sourcesToPut = if (importLocalChannelKey != null) updatedSources else localSources.filterNot { it.key == resolvedChannel }
-            for (src in sourcesToPut) {
-                if (src.key.isBlank()) continue
-                runCatching {
-                    worker.accountPut(
-                        "source:${src.key.lowercase(Locale.ROOT)}",
-                        JSONObject()
-                            .put("key", src.key.lowercase(Locale.ROOT))
-                            .put("kind", src.kind.ifBlank { "channel" })
-                            .put("alias", src.alias)
-                            .put("addedAt", now),
-                    )
-                }
-            }
-            for ((key, prog) in localWatch) {
-                runCatching {
-                    worker.accountPut("watch:$key", prog.json().put("key", key))
-                }
-            }
-        }
-
-        if (_navState.value.overlay == TvOverlay.PairJoin || _navState.value.overlay == TvOverlay.PendingMigration) {
-            _pendingMigration.value = null
-            _navState.value = TvStateLogic.dismissOverlay(_navState.value)
-        }
-        refreshCore()
-        syncFromAccount()
-        loadExternalConfig()
-        _notice.value = "TV linked to account"
-    }
-
     fun syncFromAccount(unlockVaultKey: String? = null) {
         scope.launch { syncFromAccountInternal(unlockVaultKey) }
     }
 
     private suspend fun syncFromAccountInternal(unlockVaultKey: String? = null) {
-        runCatching { worker.accountSyncStatus() }.onSuccess { _accountSyncStatus.value = it }
-        if (_vaultStatus.value.locked) return
-        val remote = runCatching { worker.accountState() }.getOrNull() ?: return
-        applyingRemoteSync = true
-        try {
-            val ownKey = _status.value?.channel?.takeIf { it.isNotBlank() } ?: _settings.value.tracker
-            val (nextSettings, addedSources, sourcesChanged) = TvStateLogic.mergeRemoteSources(
-                current = _settings.value,
-                ownChannelKey = ownKey,
-                remoteSources = remote.sources,
-            )
-            if (sourcesChanged) {
-                _settings.value = nextSettings
-                saveSettingsToDisk(nextSettings)
-                for (added in addedSources) {
-                    val querySuffix = if (added.alias.isNotBlank()) {
-                        "?name=${URLEncoder.encode(added.alias, "UTF-8")}"
-                    } else ""
-                    runCatching { worker.openUri("peartube://channel/${added.key}$querySuffix") }
-                }
-                refreshCore()
-            }
-
-            val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(_watchHistory.value, remote.watchHistory)
-            if (watchChanged) {
-                _watchHistory.value = mergedWatch
-                if (!_vaultStatus.value.configured) saveLocalWatchHistory(mergedWatch)
-            }
-
-            remote.networkPrefs?.let { prefs ->
-                mergeRemoteNetworkPrefs(prefs, unlockVaultKey)
-            }
-        } finally {
-            applyingRemoteSync = false
-        }
-    }
-
-    private suspend fun mergeRemoteNetworkPrefs(prefs: AccountNetworkPrefs, unlockVaultKey: String? = null) {
-        val cur = _settings.value
-        if (cur.privateRouting == prefs.privateRouting &&
-            cur.relayThrough == prefs.relayThrough &&
-            cur.bootstrap == prefs.bootstrap
-        ) {
-            return
-        }
-        // Preserve hardware-local cacheMaxGb & lanDiscovery
-        val next = cur.copy(
-            privateRouting = prefs.privateRouting,
-            relayThrough = prefs.relayThrough,
-            bootstrap = prefs.bootstrap,
-        )
-        _settings.value = next
-        saveSettingsToDisk(next)
-        updateLocalMetaConfig()
-        val effectiveVaultKey = unlockVaultKey?.takeIf { it.isNotBlank() } ?: sessionVaultKey
-        if (!_vaultStatus.value.configured || !effectiveVaultKey.isNullOrBlank()) {
-            runCatching {
-                worker.startNodeAndReceiver(
-                    settings = next,
-                    name = defaultTvName(),
-                    openAuth = true,
-                    vaultKey = effectiveVaultKey,
-                )
-            }.onSuccess { (st, rec) ->
-                _status.value = st
-                handleApiUrlCandidate(rec.apiUrl ?: st.apiUrl)
-                refreshCore()
-            }
-        }
+        remoteAccountSyncCoordinator.syncFromAccount(unlockVaultKey)
     }
 
     fun setupPassphraseVault(passphrase: String) {
@@ -5358,6 +7595,13 @@ class TvModel(
                 refreshCore()
                 syncFromAccount()
                 loadExternalConfig()
+                loopbackApi.listDiscoverCreators().onSuccess { list ->
+                    _discoverCreators.value = list
+                    syncDiscoverFollowStates(list)
+                }
+                if (_firstRunState.value.resumeLinkAfterVaultUnlock) {
+                    startLinkCandidate()
+                }
             } catch (e: Exception) {
                 _vaultError.value = e.message ?: "Incorrect passphrase."
             } finally {
@@ -5370,6 +7614,8 @@ class TvModel(
         sessionVaultKey = null
         sessionVaultPassphrase = null
         scope.launch {
+            // The pending watched marks reach the sealed file before the vault locks.
+            if (_vaultStatus.value.configured) withContext(diskIo) { sealedFurthest.flush() }
             runCatching { worker.vaultLock() }.onSuccess {
                 _vaultStatus.value = it
                 _notice.value = "Vault locked"
@@ -5396,7 +7642,7 @@ class TvModel(
     fun revokeWriter(writerKey: String) {
         scope.launch {
             runCatching { worker.revokeWriter(writerKey) }.onSuccess {
-                _notice.value = "Removed device"
+                _notice.value = "Removed. If someone else has this device, they may still get back in."
                 refreshCore()
             }.onFailure { err ->
                 _notice.value = err.message ?: "Could not remove device."
@@ -5423,7 +7669,7 @@ class TvModel(
         val plan = TvStateLogic.planNetworkSettingsUpdate(
             prev = prev,
             next = next,
-            hasLinkedStorage = worker.hasLinkedAccountStorage(),
+            hasLinkedStorage = worker.hasLinkedAccountStorage() || linkedStorageDirOrNull() != null,
         )
         scope.launch {
             if (!plan.shouldReopenNode) {
@@ -5474,6 +7720,8 @@ class TvModel(
                     name = defaultTvName(),
                     openAuth = true,
                     vaultKey = sessionVaultKey,
+                    storageDirOverride = linkedStorageDirOrNull(),
+                    skipAutoMigrate = shouldSkipAutoMigrate(),
                 )
             }.onSuccess { (st, rec) ->
                 _status.value = st
@@ -5574,4 +7822,91 @@ class TvModel(
             }
         }
     }
+
+    /** Raises the furthest position for [key]; called on every player tick, apart from the timed resume writes. */
+    fun recordChapterFurthest(key: String, positionMs: Long) {
+        val vault = _vaultStatus.value
+        if (vault.locked || key.isBlank() || positionMs <= (_chapterFurthest.value[key] ?: 0L)) return
+        val next = LinkedHashMap(_chapterFurthest.value).apply {
+            remove(key)
+            put(key, positionMs)
+            while (size > CHAPTER_FURTHEST_MAX) remove(keys.first())
+        }
+        _chapterFurthest.value = next
+        if (vault.configured) sealedFurthest.raise(key, positionMs) else chapterFurthestDirty = true
+    }
+
+    /**
+     * Writes the furthest positions to disk: a plain file without a vault (like watch history), and the sealed file
+     * while a vault is unlocked. A failed write stays pending for the next call.
+     */
+    fun persistChapterFurthest() {
+        val vault = _vaultStatus.value
+        if (vault.configured) {
+            if (!vault.locked) scope.launch(diskIo) { sealedFurthest.flush() }
+            return
+        }
+        if (!chapterFurthestDirty) return
+        chapterFurthestDirty = false
+        val snapshot = _chapterFurthest.value
+        scope.launch(diskIo) {
+            val ok = runCatching {
+                castDir.mkdirs()
+                val out = JSONObject()
+                for ((k, v) in snapshot) out.put(k, v)
+                val tmp = File(castDir, "chapter-furthest.json.tmp")
+                tmp.writeText(out.toString())
+                if (!tmp.renameTo(chapterFurthestFile)) {
+                    chapterFurthestFile.writeText(out.toString())
+                    tmp.delete()
+                }
+            }.isSuccess
+            if (!ok) chapterFurthestDirty = true
+        }
+    }
+
+    /**
+     * Lock writes what is pending, then drops the map from memory. Unlock seals any plaintext file and loads the
+     * sealed one; the plaintext file goes only after its own marks are written and read back, so a failure keeps it
+     * for the next unlock.
+     */
+    private fun followVaultForChapterFurthest(vault: VaultStatus) {
+        if (!vault.configured) return
+        if (vault.locked) {
+            sealedFurthestLoad?.cancel()
+            sealedFurthestLoad = null
+            sealedFurthestLoaded = false
+            scope.launch(diskIo) { sealedFurthest.lock() }
+            _chapterFurthest.value = emptyMap()
+            return
+        }
+        if (sealedFurthestLoaded || sealedFurthestLoad?.isActive == true) return
+        sealedFurthestLoad = scope.launch {
+            val inMemory = _chapterFurthest.value
+            val loaded = withContext(diskIo) {
+                val plain = readPlainFurthest()
+                // Not flush(): it also reports success for marks that only wait in memory after an earlier failure.
+                if (plain.value.isEmpty() || sealedFurthestFile.save(plain.value, whole = false)) {
+                    plain.retire(AtomicFile(chapterFurthestFile))
+                }
+                val disk = sealedFurthestFile.load()
+                sealedFurthestWhole = disk.whole
+                sealedFurthest.load(disk.value.orEmpty())
+                for ((k, ms) in inMemory) sealedFurthest.raise(k, ms)
+                sealedFurthest.flush()
+                sealedFurthest.current()
+            }
+            if (_vaultStatus.value.locked || loaded == null) return@launch
+            val merged = LinkedHashMap(SealedFurthest.merge(loaded, _chapterFurthest.value))
+            while (merged.size > CHAPTER_FURTHEST_MAX) merged.remove(merged.keys.first())
+            _chapterFurthest.value = merged
+            sealedFurthestLoaded = true
+        }
+    }
+
+    private fun readPlainFurthest(): PlainRead<Map<String, Long>> =
+        PlainRead.of(AtomicFile(chapterFurthestFile), emptyMap()) { text, bad ->
+            val obj = JSONObject(text)
+            buildMap { obj.keys().forEach { k -> obj.optLong(k).takeIf { it > 0L }?.let { put(k, it) } ?: bad() } }
+        }
 }

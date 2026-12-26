@@ -1,8 +1,16 @@
 package com.peartube.app
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -925,6 +933,8 @@ data class CatalogBrowseResult(
     val source: String = "",
     val note: String? = null,
     val error: String? = null,
+    /** Similar engine only: the list is not final (series lookup pending, sources degraded). */
+    val provisional: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject, baseUrl: String?): CatalogBrowseResult {
@@ -937,9 +947,151 @@ data class CatalogBrowseResult(
                 source = extCleanString(json, "source"),
                 note = extCleanString(json, "note").takeIf { it.isNotEmpty() },
                 error = extCleanString(json, "error").takeIf { it.isNotEmpty() },
+                provisional = json.optBoolean("provisional", false),
             )
         }
     }
+}
+
+/** What one catalog search found, movies and series asked together: the titles, or why there are none. */
+data class CatalogSearchOutcome(
+    val movies: List<CatalogBrowseItem>,
+    val series: List<CatalogBrowseItem>,
+    val error: String?,
+    val note: String?,
+    /** A half still waiting for its answer; its list is empty only because nothing came yet. */
+    val moviesPending: Boolean = false,
+    val seriesPending: Boolean = false,
+    /** A half still waiting inside its limit: the search shows as running. */
+    val searching: Boolean = false,
+)
+
+/**
+ * How long a catalog search half may take before the screen says it got no answer, with a Retry. The search keeps
+ * listening after it: a later answer still shows.
+ */
+const val CATALOG_SEARCH_LIMIT_MS = 15_000L
+
+/**
+ * Over HTTP, how long a catalog search socket may stay silent before the read gives up. A backstop for a dead
+ * connection, far past the on-screen limit so a slow answer is never cut off. In-process HRPC has no such read limit.
+ */
+const val CATALOG_SEARCH_READ_TIMEOUT_MS = 120_000
+
+/**
+ * The movie and series requests of the latest catalog search, kept in [scope] so they outlive the search that
+ * started them. Asking again for the same query, as Retry does, reuses a request still running or one that
+ * answered; only a failed or provisional answer is asked again. A new query cancels the old query's requests.
+ */
+class CatalogSearchRequests(
+    private val scope: CoroutineScope,
+    private val fetch: suspend (type: String, query: String) -> Result<CatalogBrowseResult>,
+) {
+    private class Half(val answer: Deferred<Result<CatalogBrowseResult>>) {
+        @Volatile var reusable = true
+    }
+
+    private var query = ""
+    private val halves = HashMap<String, Half>()
+
+    @Synchronized
+    fun answer(query: String, type: String): Deferred<Result<CatalogBrowseResult>> {
+        if (query != this.query) clear(query)
+        halves[type]?.takeIf { it.reusable && !it.answer.isCancelled }?.let { return it.answer }
+        lateinit var half: Half
+        val answer = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            fetch(type, query).also { result ->
+                if (result.getOrNull()?.provisional != false) half.reusable = false
+            }
+        }
+        half = Half(answer)
+        halves[type] = half
+        answer.start()
+        return answer
+    }
+
+    @Synchronized
+    fun clear(query: String = "") {
+        halves.values.forEach { it.answer.cancel() }
+        halves.clear()
+        this.query = query
+    }
+}
+
+/** The catalog search failure shown when a half got no answer within its limit. */
+const val CATALOG_SEARCH_NO_ANSWER = "Movies and shows search got no answer. Check the connection and retry."
+
+/**
+ * Listens for the movie and series answers to [query] from [requests] and calls [publish] after each change, so
+ * the half that answers first shows without waiting for the other; `done` is true once both answered. A half
+ * still silent after [limitMs] publishes [CATALOG_SEARCH_NO_ANSWER] while the search keeps listening: its
+ * answer, when it comes, replaces the message. Leaving this function never cancels the requests.
+ */
+suspend fun searchCatalogProgressively(
+    requests: CatalogSearchRequests,
+    query: String,
+    limitMs: Long = CATALOG_SEARCH_LIMIT_MS,
+    publish: (outcome: CatalogSearchOutcome, done: Boolean) -> Unit,
+) = coroutineScope {
+    // (isSeries, answer); a null answer means the half passed its limit and is still being waited for.
+    val events = Channel<Pair<Boolean, Result<CatalogBrowseResult>?>>(4)
+    for (isSeries in listOf(false, true)) {
+        val answer = requests.answer(query, if (isSeries) "series" else "movie")
+        launch {
+            val early = withTimeoutOrNull(limitMs) { answer.await() }
+            if (early == null) {
+                events.send(isSeries to null)
+                events.send(isSeries to answer.await())
+            } else {
+                events.send(isSeries to early)
+            }
+        }
+    }
+    var movies: Result<CatalogBrowseResult>? = null
+    var series: Result<CatalogBrowseResult>? = null
+    var moviesLate = false
+    var seriesLate = false
+    while (movies == null || series == null) {
+        val (isSeries, answer) = events.receive()
+        when {
+            answer == null && isSeries -> seriesLate = true
+            answer == null -> moviesLate = true
+            isSeries -> series = answer
+            else -> movies = answer
+        }
+        publish(catalogSearchOutcome(movies, series, moviesLate, seriesLate), movies != null && series != null)
+    }
+}
+
+/**
+ * Reads the movie and series answers of one catalog search, either still pending (null); an error or note counts
+ * only when no answer so far found anything.
+ */
+fun catalogSearchOutcome(
+    movies: Result<CatalogBrowseResult>?,
+    series: Result<CatalogBrowseResult>?,
+    moviesLate: Boolean = false,
+    seriesLate: Boolean = false,
+): CatalogSearchOutcome {
+    val movieResult = movies?.getOrNull()
+    val seriesResult = series?.getOrNull()
+    val movieItems = movieResult?.items.orEmpty()
+    val seriesItems = seriesResult?.items.orEmpty()
+    val empty = movieItems.isEmpty() && seriesItems.isEmpty()
+    return CatalogSearchOutcome(
+        movies = movieItems,
+        series = seriesItems,
+        error = if (!empty) null else movies?.exceptionOrNull()?.message
+            ?: series?.exceptionOrNull()?.message
+            ?: movieResult?.error?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.error?.takeIf { it.isNotBlank() }
+            ?: CATALOG_SEARCH_NO_ANSWER.takeIf { (movies == null && moviesLate) || (series == null && seriesLate) },
+        note = if (!empty) null else movieResult?.note?.takeIf { it.isNotBlank() }
+            ?: seriesResult?.note?.takeIf { it.isNotBlank() },
+        moviesPending = movies == null,
+        seriesPending = series == null,
+        searching = (movies == null && !moviesLate) || (series == null && !seriesLate),
+    )
 }
 
 data class CatalogEpisode(
@@ -1014,8 +1166,9 @@ data class CatalogTitleDetail(
                 description = extCleanString(json, "description"),
                 cast = extStringList(json.optJSONArray("cast")),
                 director = extStringList(json.optJSONArray("director")),
-                poster = resolveLoopbackUrl(baseUrl, extCleanString(json, "poster")),
-                backdrop = resolveLoopbackUrl(baseUrl, extCleanString(json, "backdrop")),
+                // The catalog links P2P art as `/v1/art/<hash>`; the title route keeps that hash and adds a fallback.
+                poster = titleArtUrl(resolveLoopbackUrl(baseUrl, extCleanString(json, "poster")), "poster", imdbId),
+                backdrop = titleArtUrl(resolveLoopbackUrl(baseUrl, extCleanString(json, "backdrop")), "backdrop", imdbId),
                 source = extCleanString(json, "source"),
                 inLibrary = json.optBoolean("inLibrary", false),
                 savedLocally = json.optBoolean("savedLocally", false),
@@ -1200,16 +1353,24 @@ data class ExternalRefreshResult(
     }
 }
 
-suspend fun LoopbackApi.resolveExternalCandidate(candidateId: String): Result<ExternalPlayResult> {
+suspend fun LoopbackApi.resolveExternalCandidate(
+    candidateId: String,
+    avoidProvider: String = "",
+): Result<ExternalPlayResult> {
     val cleanId = candidateId.trim()
     if (cleanId.isEmpty()) {
         return Result.failure(LoopbackApiException("Candidate id is required."))
     }
     val base = baseUrl()
+    val body = JSONObject().put("candidateId", cleanId)
+    val cleanAvoid = avoidProvider.trim()
+    if (cleanAvoid.isNotEmpty()) {
+        body.put("avoidProvider", cleanAvoid)
+    }
     return requestJson(
         method = "POST",
         path = "/v1/external/resolve",
-        body = JSONObject().put("candidateId", cleanId),
+        body = body,
         readTimeoutMs = 30_000,
     ).mapCatching { ExternalPlayResult.from(it, base) }
 }
@@ -1231,6 +1392,7 @@ suspend fun LoopbackApi.refreshExternalStream(token: String): Result<ExternalRef
 suspend fun LoopbackApi.saveExternalStream(
     token: String? = null,
     candidateId: String? = null,
+    url: String? = null,
     id: String = "",
     title: String = "",
     year: Int? = null,
@@ -1240,6 +1402,7 @@ suspend fun LoopbackApi.saveExternalStream(
     val payload = JSONObject().apply {
         token?.trim()?.takeIf { it.isNotEmpty() }?.let { put("token", it) }
         candidateId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("candidateId", it) }
+        url?.trim()?.takeIf { it.isNotEmpty() }?.let { put("url", it) }
         if (id.isNotBlank()) put("id", id.trim())
         if (title.isNotBlank()) put("title", title.trim())
         if (year != null && year > 0) put("year", year)
@@ -1260,6 +1423,7 @@ suspend fun LoopbackApi.browseCatalog(
     genre: String = "",
     query: String = "",
     skip: Int = 0,
+    readTimeoutMs: Int = 15_000,
 ): Result<CatalogBrowseResult> {
     val params = buildList {
         val cleanType = if (type.equals("series", ignoreCase = true)) "series" else "movie"
@@ -1276,7 +1440,43 @@ suspend fun LoopbackApi.browseCatalog(
     val json = requestJson(
         method = "GET",
         path = "/v1/catalog/browse?${params.joinToString("&")}",
-        readTimeoutMs = 15_000,
+        readTimeoutMs = readTimeoutMs,
+    ).getOrElse { return Result.failure(it) }
+    return withContext(Dispatchers.Default) {
+        try {
+            Result.success(CatalogBrowseResult.from(json, base))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+}
+
+suspend fun LoopbackApi.getSimilarCatalog(
+    imdbId: String,
+    type: String = "",
+    skip: Int = 0,
+    limit: Int = 24,
+): Result<CatalogBrowseResult> {
+    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim()
+    if (cleanImdb.isEmpty()) {
+        return Result.failure(LoopbackApiException("IMDb id is required."))
+    }
+    val encodedId = URLEncoder.encode(cleanImdb, "UTF-8").replace("+", "%20")
+    val params = buildList {
+        val cleanType = type.trim().lowercase(Locale.ROOT)
+        if (cleanType == "series" || cleanType == "movie") {
+            add("type=$cleanType")
+        }
+        if (skip > 0) add("skip=$skip")
+        if (limit > 0 && limit != 24) add("limit=$limit")
+    }
+    val querySuffix = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+    val base = baseUrl()
+    val json = requestJson(
+        method = "GET",
+        path = "/v1/catalog/similar/$encodedId$querySuffix",
+        readTimeoutMs = 20_000,
     ).getOrElse { return Result.failure(it) }
     return withContext(Dispatchers.Default) {
         try {
@@ -1316,6 +1516,43 @@ suspend fun LoopbackApi.getCatalogTitle(
     }
 }
 
+private val SEGMENTS_IMDB_RE = Regex("^tt\\d{5,12}$", RegexOption.IGNORE_CASE)
+internal const val SEGMENTS_HRPC_TIMEOUT_MS = 9_500
+internal const val SEGMENTS_OUTER_TIMEOUT_MS = 10_000L
+
+/**
+ * Fetches IntroDB / P2P skip segments for an episode or movie via `/v1/meta/segments` (`meta.segments`).
+ * Fails open returning null on invalid parameters, timeout, or transport errors so playback never blocks.
+ */
+suspend fun LoopbackApi.fetchSegments(
+    imdbId: String,
+    season: Int? = null,
+    episode: Int? = null,
+    isMovie: Boolean = false,
+): MediaSegments? {
+    val cleanImdb = imdbId.trim().removePrefix("imdb:").substringBefore(':').trim().lowercase(Locale.ROOT)
+    if (!SEGMENTS_IMDB_RE.matches(cleanImdb)) return null
+    val query = if (isMovie) {
+        "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&isMovie=1"
+    } else {
+        if (season == null || episode == null || season < 1 || episode < 1) return null
+        "imdbId=${URLEncoder.encode(cleanImdb, "UTF-8")}&season=$season&episode=$episode"
+    }
+    return try {
+        withTimeoutOrNull(SEGMENTS_OUTER_TIMEOUT_MS) {
+            requestJson(
+                method = "GET",
+                path = "/v1/meta/segments?$query",
+                readTimeoutMs = SEGMENTS_HRPC_TIMEOUT_MS,
+            ).getOrNull()?.let(MediaSegments::fromJson)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
     val key = extCleanString(json, "key")
     val id = extCleanString(json, "id")
@@ -1331,6 +1568,7 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         sha256 = extCleanString(json, "sha256"),
         local = json.optBoolean("local", false),
         cachedBytes = json.optLong("cachedBytes", 0L).coerceAtLeast(0L),
+        pinned = json.optBoolean("pinned", false),
         isPrivate = json.optBoolean("private", false),
         epoch = json.optLong("epoch", 0L),
         locked = json.optBoolean("locked", false),
@@ -1345,6 +1583,10 @@ private fun parseSafeEntry(json: JSONObject, baseUrl: String?): Entry? {
         baseTitle = extCleanString(json, "baseTitle").ifBlank { title },
         year = extCleanString(json, "year").takeIf { it.isNotEmpty() },
         music = MusicMeta.from(json.optJSONObject("music")),
+        playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
+        seeders = json.optInt("seeders", 0),
+        swarmState = extCleanString(json, "swarmState").ifBlank { "idle" },
+        healthOpen = json.optBoolean("open", false),
     )
 }
 

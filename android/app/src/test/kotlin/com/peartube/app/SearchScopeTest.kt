@@ -9,7 +9,7 @@ class SearchScopeTest {
     @Test
     fun searchScopeHasExpectedPrimaryHumanTabs() {
         assertEquals(
-            listOf("All", "Movies & TV", "Videos", "Music", "Creators", "Library"),
+            listOf("All", "Movies & TV", "Videos", "Music", "Lossless", "Creators", "Library"),
             SearchScope.primaryTabs.map { it.label },
         )
     }

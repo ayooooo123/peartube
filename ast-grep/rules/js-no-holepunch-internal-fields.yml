@@ -1,0 +1,27 @@
+id: js-no-holepunch-internal-fields
+language: javascript
+severity: error
+message: Do not reach into private Holepunch fields (core.core, store.cores); use documented public APIs.
+note: |
+  Use core.count() / core.has(), CoreStorage, and public Corestore sessions instead of private internal fields.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: member_expression
+  any:
+    - all:
+        - has:
+            field: object
+            regex: (^|\.)(core|blobCore|viewCore|localCore)$
+        - has:
+            field: property
+            regex: ^core$
+    - all:
+        - has:
+            field: object
+            regex: (^|\.)(store|corestore|rootStore|accountStore)$
+        - has:
+            field: property
+            regex: ^cores$

@@ -1,12 +1,72 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use oxideav_core::RuntimeContext;
-use player::{AppleBackend, Player, PlayerOptions, TrackKind};
+use player::{AppleBackend, ByteSource, Player, PlayerOptions, TrackKind};
 use serde_json::json;
+
+type SourceReadFn = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i64;
+type SourceCancelFn = unsafe extern "C" fn(*mut c_void);
+type SourceReleaseFn = unsafe extern "C" fn(*mut c_void);
+
+struct CByteSource {
+    ctx: usize,
+    size: Option<u64>,
+    ext_hint: Option<String>,
+    read_fn: SourceReadFn,
+    cancel_fn: Option<SourceCancelFn>,
+    release_fn: Option<SourceReleaseFn>,
+    cancelled: AtomicBool,
+}
+
+impl ByteSource for CByteSource {
+    fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "source cancelled"));
+        }
+        let n = unsafe { (self.read_fn)(self.ctx as *mut c_void, offset, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "source cancelled"));
+            }
+            return Err(io::Error::other("host ByteSource read failed"));
+        }
+        Ok((n as usize).min(buf.len()))
+    }
+
+    fn cancel(&self) {
+        if !self.cancelled.swap(true, Ordering::AcqRel)
+            && let Some(cancel_fn) = self.cancel_fn
+        {
+            unsafe { cancel_fn(self.ctx as *mut c_void) };
+        }
+    }
+
+    fn extension_hint(&self) -> Option<&str> {
+        self.ext_hint.as_deref()
+    }
+}
+
+impl Drop for CByteSource {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(release_fn) = self.release_fn {
+            unsafe { release_fn(self.ctx as *mut c_void) };
+        }
+    }
+}
 
 static CODECS: LazyLock<Arc<RuntimeContext>> = LazyLock::new(|| Arc::new(codecs::context()));
 thread_local! { static ERROR: RefCell<String> = const { RefCell::new(String::new()) }; }
@@ -66,6 +126,59 @@ pub extern "C" fn peartube_player_open(ptr: *mut PearTubePlayer, url: *const c_c
         let url = unsafe { text(url)? };
         let soundfont = if sf2.is_null() { None } else { Some(PathBuf::from(unsafe { text(sf2)? })) };
         h.player = Some(Player::open(&url, h.backend.clone(), CODECS.clone(), PlayerOptions { soundfont, ..Default::default() }, |_| {}));
+        Ok(0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn peartube_player_open_source(
+    ptr: *mut PearTubePlayer,
+    known_size: i64,
+    extension_hint: *const c_char,
+    sf2: *const c_char,
+    source_ctx: *mut c_void,
+    read_at: Option<SourceReadFn>,
+    cancel: Option<SourceCancelFn>,
+    release: Option<SourceReleaseFn>,
+) -> i32 {
+    struct ReleaseGuard(usize, Option<SourceReleaseFn>);
+    impl ReleaseGuard {
+        fn disarm(&mut self) { self.1 = None; }
+    }
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(release_fn) = self.1.take() {
+                unsafe { release_fn(self.0 as *mut c_void) };
+            }
+        }
+    }
+    let mut guard_ctx = ReleaseGuard(source_ctx as usize, release);
+    guarded(-1, || {
+        let h = unsafe { handle(ptr)? };
+        if h.player.is_some() { return Err("Create a new backend before changing media".into()); }
+        let read_fn = read_at.ok_or_else(|| "Missing ByteSource read callback".to_owned())?;
+        let ext_hint = if extension_hint.is_null() {
+            None
+        } else {
+            Some(unsafe { text(extension_hint)? }).filter(|s| !s.is_empty())
+        };
+        let soundfont = if sf2.is_null() { None } else { Some(PathBuf::from(unsafe { text(sf2)? })) };
+        guard_ctx.disarm();
+        let source: Arc<dyn ByteSource> = Arc::new(CByteSource {
+            ctx: source_ctx as usize,
+            size: (known_size >= 0).then_some(known_size as u64),
+            ext_hint,
+            read_fn,
+            cancel_fn: cancel,
+            release_fn: release,
+            cancelled: AtomicBool::new(false),
+        });
+        h.player = Some(Player::open_source(
+            source,
+            h.backend.clone(),
+            CODECS.clone(),
+            PlayerOptions { soundfont, ..Default::default() },
+            |_| {},
+        ));
         Ok(0)
     })
 }

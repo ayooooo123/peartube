@@ -146,6 +146,11 @@ final class TvAppModel: ObservableObject {
     @Published var routeStack: [TvRoute] = []
     @Published var quickMenu: TvQuickActionMenu?
     @Published var activePlayback: TvPlaybackSession?
+    weak var activeVideoController: TvPlayerController?
+
+    // Dedicated Music Player & LAN Cast Receiver
+    let musicPlayer = TvMusicPlayerController()
+    let castReceiver = TvCastReceiverServer()
 
     // Banners & Notices
     @Published var notice: String?
@@ -197,6 +202,8 @@ final class TvAppModel: ObservableObject {
     // Title Detail & Sources
     @Published var detailLoading: Bool = false
     @Published var detailData: TvCatalogDetail?
+    @Published var similarItems: [TvCatalogItem] = []
+    @Published var similarLoading: Bool = false
     @Published var sourcesCandidates: [TvStreamCandidate] = []
     @Published var sourcesBusy: Bool = false
     @Published var showSourcesSheet: Bool = false
@@ -209,6 +216,10 @@ final class TvAppModel: ObservableObject {
 
     // Extensive Persistent Watch History (200 items)
     @Published private(set) var recentlyWatched: [TvRecentWatchItem] = []
+    /// Furthest positions by recent-watch id. Chapter watched marks read them; resume never does.
+    @Published private(set) var furthestPositions: [String: TvFurthestPosition] = [:]
+
+    let catalogSessionSeed: UInt64 = UInt64.random(in: 1...UInt64.max)
 
     private let client = TvMediaClient()
     private let storageDir: URL
@@ -218,6 +229,14 @@ final class TvAppModel: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var homeRefreshTask: Task<Void, Never>?
     private var discoverRefreshTask: Task<Void, Never>?
+    private var activeDetailTask: Task<Void, Never>?
+    private var activeSimilarTask: Task<Void, Never>?
+    private var activeDetailRouteKey: String = ""
+    private var detailCache: [String: TvCatalogDetail] = [:]
+    private var detailCacheOrder: [String] = []
+    private var similarCache: [String: [TvCatalogItem]] = [:]
+    private var similarCacheOrder: [String] = []
+    private static let titleCacheLimit = 32
     private var loadingHomeShelfIds = Set<String>()
     private var loadingDiscoverShelfIds = Set<String>()
 
@@ -231,12 +250,273 @@ final class TvAppModel: ObservableObject {
 
         self.relayUrl = UserDefaults.standard.string(forKey: "peartube.tv.relayUrl") ?? ""
         self.recentlyWatched = loadRecentlyWatched()
+        self.furthestPositions = loadFurthestPositions()
         self.searchHistory = loadSearchHistory()
 
         relayDiscovery.start()
+        configureCastReceiver()
         Task {
             await bootstrap()
         }
+    }
+
+    private func configureCastReceiver() {
+        castReceiver.onLoad = { [weak self] req in
+            self?.receiveCastLoad(req)
+        }
+        castReceiver.onCommand = { [weak self] cmd in
+            self?.receiveCastCommand(cmd)
+        }
+        castReceiver.stateProvider = { [weak self] in
+            guard let self else { return ["status": "idle"] }
+            return self.remoteStateDictionary()
+        }
+        castReceiver.start()
+    }
+
+    static func resolveRemoteTab(_ raw: String) -> TvTab? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "home": return .home
+        case "library": return .library
+        case "discover": return .discover
+        case "search": return .search
+        case "providers", "settings": return .providers
+        case "account": return .account
+        default: return nil
+        }
+    }
+
+    func remoteStateDictionary() -> [String: Any] {
+        let tabs = TvTab.allCases.map { $0.rawValue.lowercased() }
+        let currentTabName = activeTab.rawValue.lowercased()
+        let canBack = activePlayback != nil || musicPlayer.state.expanded || !routeStack.isEmpty || showSourcesSheet || quickMenu != nil
+        let caps = ["dpad", "tabs", "search", "media"]
+
+        if let video = activePlayback {
+            let ctrl = activeVideoController
+            let isPlaying = ctrl?.isPlaying ?? true
+            let posMs = ctrl?.positionMs ?? video.startPositionMs
+            let durMs = ctrl?.durationMs ?? 0
+            return [
+                "status": isPlaying ? "playing" : "paused",
+                "playing": isPlaying,
+                "buffering": false,
+                "positionMs": max(0, posMs),
+                "durationMs": max(0, durMs),
+                "mediaKind": "video",
+                "playbackKind": video.kind,
+                "expanded": false,
+                "entry": [
+                    "key": video.entryKey,
+                    "title": video.title,
+                    "subtitle": video.subtitle
+                ],
+                "currentTab": currentTabName,
+                "tabs": tabs,
+                "canGoBack": true,
+                "hasActiveVideo": true,
+                "hasActiveMusic": musicPlayer.state.isActive,
+                "capabilities": caps
+            ]
+        }
+
+        if musicPlayer.state.isActive {
+            var dict = musicPlayer.castStateDictionary()
+            dict["playbackKind"] = musicPlayer.state.isCastActive ? "cast" : "local"
+            dict["hasNextTrack"] = musicPlayer.state.index + 1 < musicPlayer.state.queue.count
+            dict["hasPrevTrack"] = musicPlayer.state.index > 0
+            dict["currentTab"] = currentTabName
+            dict["tabs"] = tabs
+            dict["canGoBack"] = canBack
+            dict["hasActiveVideo"] = false
+            dict["hasActiveMusic"] = true
+            dict["capabilities"] = caps
+            return dict
+        }
+
+        return [
+            "status": "idle",
+            "playing": false,
+            "buffering": false,
+            "positionMs": 0,
+            "durationMs": 0,
+            "mediaKind": "none",
+            "expanded": false,
+            "currentTab": currentTabName,
+            "tabs": tabs,
+            "canGoBack": canBack,
+            "hasActiveVideo": false,
+            "hasActiveMusic": false,
+            "capabilities": caps
+        ]
+    }
+
+    func receiveCastLoad(_ req: TvCastLoadRequest) {
+        if TvMusicCastLogic.isMusicCast(
+            mediaKind: req.mediaKind,
+            entryId: req.entryId,
+            entryKey: req.entryKey,
+            title: req.title,
+            streamUrl: req.streamUrl
+        ) {
+            stopPlayback()
+            quickMenu = nil
+            musicPlayer.loadCastMusic(
+                streamUrl: req.streamUrl,
+                title: req.title,
+                artist: req.artist,
+                album: req.album,
+                artUrl: req.artUrl,
+                entryKey: req.entryKey,
+                startPositionMs: req.startPositionMs,
+                mode: "lan"
+            )
+            let displayTitle = musicPlayer.state.currentTrack?.title ?? req.title
+            showToast("Playing on TV · \(displayTitle)")
+            return
+        }
+        musicPlayer.stop()
+        clearVideoQueue()
+        startPlaybackSession(
+            TvPlaybackSession(
+                recentWatchId: "cast:\(req.entryKey.isEmpty ? req.streamUrl : req.entryKey)",
+                kind: "cast",
+                title: req.title,
+                subtitle: "Cast from Phone",
+                imdbId: "",
+                mediaType: "movie",
+                entryKey: req.entryKey,
+                year: nil,
+                season: nil,
+                episode: nil,
+                provider: "Cast",
+                streamUrl: req.streamUrl,
+                backdropUrl: req.artUrl,
+                startPositionMs: req.startPositionMs
+            )
+        )
+    }
+
+    func receiveCastCommand(_ cmd: TvCastControlRequest) {
+        let action = cmd.action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !action.isEmpty else { return }
+
+        let hasVideo = activePlayback != nil
+        let hasMusic = musicPlayer.state.isActive
+
+        switch action {
+        case "play":
+            if hasVideo {
+                activeVideoController?.play()
+            } else if hasMusic && !musicPlayer.state.playing {
+                musicPlayer.togglePlayPause()
+            }
+        case "pause":
+            if hasVideo {
+                activeVideoController?.pause()
+            } else if hasMusic && musicPlayer.state.playing {
+                musicPlayer.togglePlayPause()
+            }
+        case "togglePlay":
+            if hasVideo {
+                activeVideoController?.togglePlayPause()
+            } else if hasMusic {
+                musicPlayer.togglePlayPause()
+            }
+        case "seek":
+            guard let pos = cmd.positionMs else { return }
+            if hasVideo {
+                activeVideoController?.seekTo(positionMs: pos)
+            } else if hasMusic {
+                musicPlayer.seek(toMs: pos)
+            }
+        case "skip":
+            guard let delta = cmd.deltaMs else { return }
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: delta)
+            } else if hasMusic {
+                musicPlayer.skip(byMs: delta)
+            }
+        case "stop":
+            if hasVideo {
+                stopPlayback()
+            } else if hasMusic {
+                musicPlayer.stop()
+            }
+        case "nextTrack":
+            if hasMusic { musicPlayer.nextTrack() }
+        case "prevTrack":
+            if hasMusic { musicPlayer.previousTrack() }
+        case "expandMusic":
+            if hasMusic { musicPlayer.expand() }
+        case "minimizeMusic":
+            if hasMusic { musicPlayer.minimize() }
+        case "tab":
+            if let target = Self.resolveRemoteTab(cmd.value) {
+                if musicPlayer.state.expanded { musicPlayer.minimize() }
+                selectTab(target)
+            }
+        case "search":
+            let q = (cmd.query.isEmpty ? cmd.value : cmd.query).trimmingCharacters(in: .whitespacesAndNewlines)
+            if musicPlayer.state.expanded { musicPlayer.minimize() }
+            selectTab(.search)
+            if !q.isEmpty {
+                submitSearch(q)
+            }
+        case "home":
+            if hasVideo { stopPlayback() }
+            if musicPlayer.state.expanded { musicPlayer.minimize() }
+            selectTab(.home)
+        case "back":
+            if hasVideo {
+                stopPlayback()
+            } else if musicPlayer.state.expanded {
+                musicPlayer.minimize()
+            } else {
+                _ = navigateBack()
+            }
+        case "left":
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: -10_000)
+            } else if musicPlayer.state.expanded {
+                musicPlayer.previousTrack()
+            } else {
+                stepActiveTab(by: -1)
+            }
+        case "right":
+            if hasVideo {
+                activeVideoController?.seekBy(deltaMs: 10_000)
+            } else if musicPlayer.state.expanded {
+                musicPlayer.nextTrack()
+            } else {
+                stepActiveTab(by: 1)
+            }
+        case "up":
+            if hasMusic && !musicPlayer.state.expanded && !hasVideo {
+                musicPlayer.expand()
+            } else if !hasVideo && !routeStack.isEmpty {
+                _ = navigateBack()
+            }
+        case "down":
+            if musicPlayer.state.expanded {
+                musicPlayer.minimize()
+            }
+        case "select", "enter", "ok":
+            if hasVideo {
+                activeVideoController?.togglePlayPause()
+            } else if hasMusic {
+                musicPlayer.togglePlayPause()
+            }
+        default:
+            _ = musicPlayer.handleCastCommand(action: action, positionMs: cmd.positionMs, deltaMs: cmd.deltaMs)
+        }
+    }
+
+    private func stepActiveTab(by delta: Int) {
+        let all = TvTab.allCases
+        guard let idx = all.firstIndex(of: activeTab), !all.isEmpty else { return }
+        let nextIdx = (idx + delta + all.count) % all.count
+        selectTab(all[nextIdx])
     }
 
     func bootstrap() async {
@@ -249,6 +529,9 @@ final class TvAppModel: ObservableObject {
     func selectTab(_ tab: TvTab) {
         activeTab = tab
         routeStack.removeAll()
+        activeDetailTask?.cancel()
+        activeSimilarTask?.cancel()
+        activeDetailRouteKey = ""
         if tab == .discover {
             Task { await refreshDiscover(force: false) }
         } else if tab == .library {
@@ -272,6 +555,18 @@ final class TvAppModel: ObservableObject {
         }
         if !routeStack.isEmpty {
             routeStack.removeLast()
+            if case let .titleDetail(imdbId, type, fallbackTitle, year, _, _, _, _) = currentRoute {
+                ensureTitleDetailLoaded(
+                    imdbId: imdbId,
+                    type: type,
+                    fallbackTitle: fallbackTitle,
+                    year: year
+                )
+            } else {
+                activeDetailTask?.cancel()
+                activeSimilarTask?.cancel()
+                activeDetailRouteKey = ""
+            }
             return true
         }
         if activeTab != .home {
@@ -388,7 +683,11 @@ final class TvAppModel: ObservableObject {
                     return batchOut
                 }
                 for (id, items) in results {
-                    collected[id] = items
+                    collected[id] = TvShelfLogic.shuffleForSession(
+                        items,
+                        sessionSeed: catalogSessionSeed,
+                        scopeKey: "\(id):p0"
+                    )
                 }
                 let rawShelves = specs.compactMap { spec -> TvCatalogShelf? in
                     guard let items = collected[spec.id], !items.isEmpty else { return nil }
@@ -434,9 +733,14 @@ final class TvAppModel: ObservableObject {
                     .filter { $0.id != shelfId }
                     .flatMap { $0.items.map(TvShelfLogic.normalizedKey) }
             )
+            let shuffledIncoming = TvShelfLogic.shuffleForSession(
+                incoming,
+                sessionSeed: catalogSessionSeed,
+                scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
+            )
             let merged = TvShelfLogic.mergePageItems(
                 existing: homeShelves[curIdx].items,
-                incoming: incoming,
+                incoming: shuffledIncoming,
                 globalExcludedIds: otherIds
             )
             homeShelves[curIdx].items = merged
@@ -496,7 +800,13 @@ final class TvAppModel: ObservableObject {
                     for await pair in group { out.append(pair) }
                     return out
                 }
-                for (id, items) in results { collected[id] = items }
+                for (id, items) in results {
+                    collected[id] = TvShelfLogic.shuffleForSession(
+                        items,
+                        sessionSeed: catalogSessionSeed,
+                        scopeKey: "\(id):p0"
+                    )
+                }
                 let raw = specs.compactMap { spec -> TvCatalogShelf? in
                     guard let items = collected[spec.id], !items.isEmpty else { return nil }
                     return TvCatalogShelf(
@@ -546,7 +856,12 @@ final class TvAppModel: ObservableObject {
             var current = type == "series" ? discoverSeriesShelves : discoverMovieShelves
             guard let curIdx = current.firstIndex(where: { $0.id == shelfId }) else { return }
             let otherIds = Set(current.filter { $0.id != shelfId }.flatMap { $0.items.map(TvShelfLogic.normalizedKey) })
-            let merged = TvShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: incoming, globalExcludedIds: otherIds)
+            let shuffledIncoming = TvShelfLogic.shuffleForSession(
+                incoming,
+                sessionSeed: catalogSessionSeed,
+                scopeKey: "\(shelfId):skip:\(shelf.nextSkip)"
+            )
+            let merged = TvShelfLogic.mergePageItems(existing: current[curIdx].items, incoming: shuffledIncoming, globalExcludedIds: otherIds)
             current[curIdx].items = merged
             current[curIdx].loadingMore = false
             current[curIdx].hasMore = !incoming.isEmpty && merged.count > shelf.items.count
@@ -570,7 +885,12 @@ final class TvAppModel: ObservableObject {
             genre: discoverGenre,
             skip: 0
         )
-        discoverGridItems = TvShelfLogic.mergePageItems(existing: [], incoming: items)
+        let shuffled = TvShelfLogic.shuffleForSession(
+            items,
+            sessionSeed: catalogSessionSeed,
+            scopeKey: "discover_grid:\(discoverType):\(discoverList):\(discoverGenre):skip:0"
+        )
+        discoverGridItems = TvShelfLogic.mergePageItems(existing: [], incoming: shuffled)
         discoverGridSkip = items.count
         discoverGridHasMore = items.count >= 20
         discoverGridBusy = false
@@ -581,12 +901,18 @@ final class TvAppModel: ObservableObject {
         discoverGridLoadingMore = true
         let skip = discoverGridSkip
         let type = discoverType
-        let list = discoverList == "popular" ? "top" : discoverList
+        let rawList = discoverList
+        let list = rawList == "popular" ? "top" : rawList
         let genre = discoverGenre
         let relay = effectiveRelayUrl
         Task {
             let incoming = await client.browseCatalog(relayUrl: relay, type: type, list: list, genre: genre, skip: skip)
-            let merged = TvShelfLogic.mergePageItems(existing: discoverGridItems, incoming: incoming)
+            let shuffledIncoming = TvShelfLogic.shuffleForSession(
+                incoming,
+                sessionSeed: catalogSessionSeed,
+                scopeKey: "discover_grid:\(type):\(rawList):\(genre):skip:\(skip)"
+            )
+            let merged = TvShelfLogic.mergePageItems(existing: discoverGridItems, incoming: shuffledIncoming)
             discoverGridHasMore = !incoming.isEmpty && merged.count > discoverGridItems.count
             discoverGridItems = merged
             discoverGridSkip = skip + incoming.count
@@ -622,7 +948,12 @@ final class TvAppModel: ObservableObject {
                 genre: meta.genre,
                 skip: meta.nextSkip
             )
-            let merged = TvShelfLogic.mergePageItems(existing: shelfBrowseItems, incoming: incoming)
+            let shuffledIncoming = TvShelfLogic.shuffleForSession(
+                incoming,
+                sessionSeed: catalogSessionSeed,
+                scopeKey: "browse:\(meta.id):skip:\(meta.nextSkip)"
+            )
+            let merged = TvShelfLogic.mergePageItems(existing: shelfBrowseItems, incoming: shuffledIncoming)
             shelfBrowseHasMore = !incoming.isEmpty && merged.count > shelfBrowseItems.count
             shelfBrowseItems = merged
             shelfBrowseMeta.nextSkip = meta.nextSkip + incoming.count
@@ -633,14 +964,190 @@ final class TvAppModel: ObservableObject {
 
     // MARK: Title Detail & Playback
 
+    private func titleRouteKey(imdbId: String, type: String) -> String {
+        let normType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
+        let normImdb = TvRecentWatchLogic.normalizeImdbId(imdbId)
+        return "\(normType):\(normImdb.isEmpty ? imdbId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : normImdb)"
+    }
+
+    private func isCurrentDetailRoute(key: String) -> Bool {
+        guard case let .titleDetail(routeImdb, routeType, _, _, _, _, _, _) = currentRoute else { return false }
+        return titleRouteKey(imdbId: routeImdb, type: routeType) == key
+    }
+
+    private func storeDetailInCache(_ detail: TvCatalogDetail, forKey key: String) {
+        if detailCache[key] == nil {
+            detailCacheOrder.append(key)
+            while detailCacheOrder.count > Self.titleCacheLimit {
+                let evicted = detailCacheOrder.removeFirst()
+                detailCache.removeValue(forKey: evicted)
+            }
+        }
+        detailCache[key] = detail
+    }
+
+    private func storeSimilarInCache(_ items: [TvCatalogItem], forKey key: String) {
+        if similarCache[key] == nil {
+            similarCacheOrder.append(key)
+            while similarCacheOrder.count > Self.titleCacheLimit {
+                let evicted = similarCacheOrder.removeFirst()
+                similarCache.removeValue(forKey: evicted)
+            }
+        }
+        similarCache[key] = items
+    }
+
+    private func loadSimilarForCurrentTitle(
+        routeKey: String,
+        imdbId: String,
+        type: String,
+        title: String,
+        genres: [String],
+        year: Int?
+    ) {
+        activeSimilarTask?.cancel()
+        similarLoading = true
+        let relay = effectiveRelayUrl
+        let normType = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
+        let specs = TvSimilarTitlesLogic.buildQuerySpecs(mediaType: normType, genres: genres)
+        let seed = catalogSessionSeed
+
+        activeSimilarTask = Task { [weak self, client] in
+            guard let self else { return }
+            let engine = await client.fetchSimilarCatalog(relayUrl: relay, imdbId: imdbId, type: normType, limit: 18)
+            // Keep a list only after a final engine answer; a provisional list or a fallback built
+            // after a relay failure is shown but asked for again on the next open.
+            let pin = TvSimilarTitlesLogic.canPinSimilar(engineProvisional: engine?.provisional)
+            if let engineItems = engine?.items, !engineItems.isEmpty {
+                guard !Task.isCancelled,
+                      self.activeDetailRouteKey == routeKey,
+                      self.isCurrentDetailRoute(key: routeKey) else { return }
+                if pin {
+                    self.storeSimilarInCache(engineItems, forKey: routeKey)
+                }
+                self.similarItems = engineItems
+                self.similarLoading = false
+                return
+            }
+            let batches: [(Int, [TvCatalogItem])] = await withTaskGroup(of: (Int, [TvCatalogItem]).self) { group in
+                for (idx, spec) in specs.enumerated() {
+                    group.addTask {
+                        let items = await client.browseCatalog(
+                            relayUrl: relay,
+                            type: spec.type,
+                            list: spec.list,
+                            genre: spec.genre,
+                            skip: 0
+                        )
+                        return (idx, items)
+                    }
+                }
+                var out: [(Int, [TvCatalogItem])] = []
+                for await pair in group {
+                    out.append(pair)
+                }
+                return out.sorted { $0.0 < $1.0 }
+            }
+            guard !Task.isCancelled,
+                  self.activeDetailRouteKey == routeKey,
+                  self.isCurrentDetailRoute(key: routeKey) else { return }
+            let candidates = batches.flatMap(\.1)
+            let ranked = TvSimilarTitlesLogic.rankSimilar(
+                targetImdbId: imdbId,
+                targetTitle: title,
+                targetType: normType,
+                targetGenres: genres,
+                targetYear: year,
+                candidates: candidates,
+                sessionSeed: seed,
+                limit: 18
+            )
+            if !ranked.isEmpty && pin {
+                self.storeSimilarInCache(ranked, forKey: routeKey)
+            }
+            self.similarItems = ranked
+            self.similarLoading = false
+        }
+    }
+
+    func ensureTitleDetailLoaded(
+        imdbId: String,
+        type: String,
+        fallbackTitle: String = "",
+        year: Int? = nil
+    ) {
+        let routeKey = titleRouteKey(imdbId: imdbId, type: type)
+        if activeDetailRouteKey == routeKey,
+           (detailData != nil || detailLoading),
+           (!similarItems.isEmpty || similarLoading || detailLoading) {
+            return
+        }
+
+        activeDetailTask?.cancel()
+        activeSimilarTask?.cancel()
+        activeDetailRouteKey = routeKey
+        sourcesCandidates = []
+
+        if let cachedDetail = detailCache[routeKey] {
+            detailData = cachedDetail
+            detailLoading = false
+            if let cachedSimilar = similarCache[routeKey] {
+                similarItems = cachedSimilar
+                similarLoading = false
+            } else {
+                similarItems = []
+                loadSimilarForCurrentTitle(
+                    routeKey: routeKey,
+                    imdbId: imdbId,
+                    type: cachedDetail.type.isEmpty ? type : cachedDetail.type,
+                    title: cachedDetail.title.isEmpty ? fallbackTitle : cachedDetail.title,
+                    genres: cachedDetail.genres,
+                    year: cachedDetail.year ?? year
+                )
+            }
+            return
+        }
+
+        detailData = nil
+        detailLoading = true
+        if let cachedSimilar = similarCache[routeKey] {
+            similarItems = cachedSimilar
+            similarLoading = false
+        } else {
+            similarItems = []
+            similarLoading = false
+        }
+
+        let relay = effectiveRelayUrl
+        activeDetailTask = Task { [weak self, client] in
+            guard let self else { return }
+            let loaded = await client.fetchTitleDetail(relayUrl: relay, imdbId: imdbId, type: type)
+            guard !Task.isCancelled,
+                  self.activeDetailRouteKey == routeKey,
+                  self.isCurrentDetailRoute(key: routeKey) else { return }
+            if let loaded {
+                self.storeDetailInCache(loaded, forKey: routeKey)
+                self.detailData = loaded
+            }
+            self.detailLoading = false
+            if self.similarCache[routeKey] == nil {
+                self.loadSimilarForCurrentTitle(
+                    routeKey: routeKey,
+                    imdbId: imdbId,
+                    type: loaded?.type ?? type,
+                    title: loaded?.title ?? fallbackTitle,
+                    genres: loaded?.genres ?? [],
+                    year: loaded?.year ?? year
+                )
+            }
+        }
+    }
+
     func openTitleDetail(
         item: TvCatalogItem,
         initialSeason: Int? = nil,
         initialEpisode: Int? = nil
     ) {
-        detailData = nil
-        detailLoading = true
-        sourcesCandidates = []
         pushRoute(
             .titleDetail(
                 imdbId: item.imdbId,
@@ -653,12 +1160,12 @@ final class TvAppModel: ObservableObject {
                 initialEpisode: initialEpisode
             )
         )
-        let relay = effectiveRelayUrl
-        Task {
-            let loaded = await client.fetchTitleDetail(relayUrl: relay, imdbId: item.imdbId, type: item.type)
-            detailData = loaded
-            detailLoading = false
-        }
+        ensureTitleDetailLoaded(
+            imdbId: item.imdbId,
+            type: item.type,
+            fallbackTitle: item.title,
+            year: item.year
+        )
     }
 
     func openSourcesPicker(
@@ -932,6 +1439,36 @@ final class TvAppModel: ObservableObject {
         explicitStartPositionMs: Int64? = nil,
         preserveQueue: Bool = false
     ) {
+        if entry.isAudio {
+            let audioEntries = libraryEntries.filter { $0.isAudio }
+            let tracks = (audioEntries.isEmpty ? [entry] : audioEntries).map { e in
+                let meta = TvMusicCastLogic.parseMetadata(
+                    title: e.trackTitle.isEmpty ? e.title : e.trackTitle,
+                    artist: e.artist,
+                    album: e.album.isEmpty ? e.title : e.album,
+                    artUrl: e.artUrl,
+                    entryKey: e.key
+                )
+                return TvMusicTrack(
+                    id: e.key,
+                    entryKey: e.key,
+                    title: meta.title,
+                    artist: meta.artist,
+                    album: meta.album,
+                    artUrl: meta.artUrl,
+                    streamUrl: e.streamUrl,
+                    seed: meta.seed,
+                    monogram: meta.monogram
+                )
+            }
+            let startIdx = tracks.firstIndex(where: { $0.entryKey == entry.key }) ?? 0
+            stopPlayback()
+            musicPlayer.playLibraryTracks(tracks, startIndex: startIdx, expanded: false)
+            if let cur = musicPlayer.state.currentTrack {
+                showToast("Now playing · \(cur.title)")
+            }
+            return
+        }
         let recentId = "lib:\(entry.key)"
         let imdb = TvArtworkURL.extractImdbId(entry.mediaId) ?? ""
         let backdrop = TvArtworkURL.backdropURL(rawUrl: nil, imdbOrId: imdb, relayUrl: effectiveRelayUrl)
@@ -980,6 +1517,7 @@ final class TvAppModel: ObservableObject {
     }
 
     func startPlaybackSession(_ session: TvPlaybackSession) {
+        musicPlayer.stop()
         showSourcesSheet = false
         recordRecentWatch(
             TvRecentWatchItem(
@@ -1003,6 +1541,16 @@ final class TvAppModel: ObservableObject {
     }
 
     func updatePlaybackProgress(session: TvPlaybackSession, positionMs: Int64, durationMs: Int64) {
+        let furthest = TvChapterNav.recordFurthest(
+            furthestPositions,
+            key: session.recentWatchId,
+            positionMs: positionMs,
+            now: Int64(Date().timeIntervalSince1970 * 1000.0)
+        )
+        if furthest != furthestPositions {
+            furthestPositions = furthest
+            saveFurthestPositions(furthest)
+        }
         recordRecentWatch(
             TvRecentWatchItem(
                 id: session.recentWatchId,
@@ -1097,6 +1645,8 @@ final class TvAppModel: ObservableObject {
     func clearRecentWatchHistory() {
         recentlyWatched = []
         saveRecentlyWatched([])
+        furthestPositions = [:]
+        saveFurthestPositions([:])
         showToast("Watch history cleared")
     }
 
@@ -1161,6 +1711,18 @@ final class TvAppModel: ObservableObject {
     private func saveRecentlyWatched(_ items: [TvRecentWatchItem]) {
         guard let data = TvRecentWatchLogic.encodeJSON(items) else { return }
         try? data.write(to: recentWatchFile, options: .atomic)
+    }
+
+    private var furthestPositionsFile: URL { storageDir.appendingPathComponent("furthest-positions.json") }
+
+    private func loadFurthestPositions() -> [String: TvFurthestPosition] {
+        guard let data = try? Data(contentsOf: furthestPositionsFile) else { return [:] }
+        return (try? JSONDecoder().decode([String: TvFurthestPosition].self, from: data)) ?? [:]
+    }
+
+    private func saveFurthestPositions(_ store: [String: TvFurthestPosition]) {
+        guard let data = try? JSONEncoder().encode(store) else { return }
+        try? data.write(to: furthestPositionsFile, options: .atomic)
     }
 
     private func loadSearchHistory() -> [TvSearchHistoryEntry] {

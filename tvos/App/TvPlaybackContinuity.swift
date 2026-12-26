@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct TvPlayerChapter: Equatable, Identifiable, Hashable {
@@ -84,27 +85,24 @@ enum TvPlaybackContinuity {
             }
         guard !sorted.isEmpty else { return [] }
 
+        // Bounds rule shared with Android and web: one chapter per start, starts inside the video, a stored
+        // end is kept but capped at the next start and the duration, and an empty span is dropped.
         let validDuration = (durationMs.isFinite && durationMs > 0) ? durationMs : 0
+        var seen = Set<Double>()
+        let starts = sorted.filter { ch in
+            guard validDuration == 0 || ch.startMs < validDuration else { return false }
+            return seen.insert(ch.startMs).inserted
+        }
         var resolved: [TvPlayerChapter] = []
-        resolved.reserveCapacity(sorted.count)
+        resolved.reserveCapacity(starts.count)
 
-        for idx in sorted.indices {
-            let current = sorted[idx]
-            let nextStart: Double? = (idx + 1 < sorted.count) ? sorted[idx + 1].startMs : nil
-            var endMs = current.endMs
-            if let existingEnd = endMs, (!existingEnd.isFinite || existingEnd <= current.startMs) {
-                endMs = nil
-            }
-            if endMs == nil {
-                if let nextStart, nextStart > current.startMs {
-                    endMs = nextStart
-                } else if validDuration > current.startMs {
-                    endMs = validDuration
-                }
-            }
-            if validDuration > 0, let existingEnd = endMs, existingEnd > validDuration {
-                endMs = validDuration
-            }
+        for idx in starts.indices {
+            let current = starts[idx]
+            var limit: Double? = (idx + 1 < starts.count) ? starts[idx + 1].startMs : nil
+            if validDuration > 0 { limit = min(limit ?? validDuration, validDuration) }
+            var endMs = current.endMs.flatMap { ($0.isFinite && $0 > current.startMs) ? $0 : nil }
+            if let stored = endMs, let limit { endMs = min(stored, limit) } else if endMs == nil { endMs = limit }
+            if let end = endMs, end <= current.startMs { continue }
             resolved.append(TvPlayerChapter(title: current.title, startMs: current.startMs, endMs: endMs))
         }
         return resolved
@@ -330,6 +328,15 @@ enum TvPlaybackContinuity {
         return (items, startIdx)
     }
 
+    /// The chapter tag ("Intro", "Recap", "Credits") from the same classifiers as the skip prompts.
+    static func chapterTag(_ title: String) -> String? {
+        switch classifyIntroChapter(title) {
+        case .intro: return "Intro"
+        case .recap: return "Recap"
+        default: return isCreditsChapter(title) ? "Credits" : nil
+        }
+    }
+
     // MARK: - Title Normalization Helpers
 
     private static func normalizedTokens(_ title: String) -> (tokens: [String], phrase: String) {
@@ -377,4 +384,151 @@ enum TvPlaybackContinuity {
             || phrase == "ed1"
             || phrase == "ed 1"
     }
+}
+
+/// The furthest position reached in one title, kept apart from the resume point.
+struct TvFurthestPosition: Codable, Equatable {
+    var ms: Int64
+    var updatedAt: Int64
+}
+
+/// Chapter navigation for the segmented seek bar, the D-pad chapter rail, and the chapter-snap scrub.
+/// Chapters come from `TvPlaybackContinuity.normalizeChapters`: sorted, with ends filled where known.
+enum TvChapterNav {
+    enum NowMode: Equatable { case now, upNext, ended }
+
+    static let snapBackGraceMs: Double = 3_000
+    static let maxFurthestPositions = 400
+
+    static func endMs(_ chapter: TvPlayerChapter, durationMs: Double) -> Double {
+        if let end = chapter.endMs { return end }
+        return durationMs > chapter.startMs ? durationMs : chapter.startMs
+    }
+
+    /// Seek bar segments as fractions of the whole, uncovered time included (chapter -1); one chapter needs no gaps.
+    static func segments(_ chapters: [TvPlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] {
+        guard durationMs > 0, chapters.count >= 2 else { return [] }
+        func frac(_ ms: Double) -> Double { min(1, max(0, ms / durationMs)) }
+        var out: [(from: Double, to: Double, chapter: Int)] = []
+        var at = 0.0
+        for (i, ch) in chapters.enumerated() {
+            let from = max(at, frac(ch.startMs))
+            let to = frac(endMs(ch, durationMs: durationMs))
+            if from > at { out.append((from: at, to: from, chapter: -1)) }
+            if to > from { out.append((from: from, to: to, chapter: i)) }
+            at = max(at, to)
+        }
+        if at < 1 { out.append((from: at, to: 1, chapter: -1)) }
+        return out
+    }
+
+    /// Index of the chapter with start <= position < end, or -1 in uncovered time. An open end runs to the
+    /// next start; the last chapter keeps its final instant.
+    static func currentIndex(_ chapters: [TvPlayerChapter], positionMs: Double) -> Int {
+        for (i, ch) in chapters.enumerated() {
+            if ch.startMs > positionMs { break }
+            let isLast = i == chapters.count - 1
+            let end = ch.endMs ?? (isLast ? .infinity : chapters[i + 1].startMs)
+            if positionMs < end || (isLast && positionMs == end) { return i }
+        }
+        return -1
+    }
+
+    /// The chapter a Now card names: the live one, else the next to start, else the last (ended).
+    static func shownIndex(_ chapters: [TvPlayerChapter], positionMs: Double) -> Int {
+        let live = currentIndex(chapters, positionMs: positionMs)
+        if live >= 0 { return live }
+        return chapters.firstIndex(where: { $0.startMs > positionMs }) ?? (chapters.count - 1)
+    }
+
+    static func nowMode(_ chapters: [TvPlayerChapter], positionMs: Double) -> NowMode {
+        if currentIndex(chapters, positionMs: positionMs) >= 0 { return .now }
+        return chapters.contains(where: { $0.startMs > positionMs }) ? .upNext : .ended
+    }
+
+    /// Watched means the furthest position ever reached (never the resume point) is at the chapter end.
+    static func isWatched(_ chapter: TvPlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
+        let end = endMs(chapter, durationMs: durationMs)
+        return end > chapter.startMs && furthestMs >= end
+    }
+
+    /// Next and previous chapter starts for a snap scrub. A press just after a start goes back one more.
+    static func snapTarget(_ chapters: [TvPlayerChapter], fromMs: Double, forward: Bool) -> Double? {
+        guard !chapters.isEmpty else { return nil }
+        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
+        guard let idx = chapters.lastIndex(where: { $0.startMs <= fromMs }) else { return nil }
+        if fromMs - chapters[idx].startMs > snapBackGraceMs { return chapters[idx].startMs }
+        if idx > 0 { return chapters[idx - 1].startMs }
+        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
+    }
+
+    /// Raises the furthest position for `key`; it never goes down. The newest `cap` keys stay.
+    static func recordFurthest(
+        _ store: [String: TvFurthestPosition],
+        key: String,
+        positionMs: Int64,
+        now: Int64,
+        cap: Int = maxFurthestPositions
+    ) -> [String: TvFurthestPosition] {
+        guard !key.isEmpty, positionMs > 0 else { return store }
+        if let prev = store[key], prev.ms >= positionMs { return store }
+        var next = store
+        next[key] = TvFurthestPosition(ms: positionMs, updatedAt: now)
+        if next.count > cap {
+            let drop = next.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(next.count - cap).map(\.key)
+            for k in drop { next.removeValue(forKey: k) }
+        }
+        return next
+    }
+
+    enum Move: Equatable { case up, down, left, right }
+    enum ScrubBarAction: Equatable { case step(forward: Bool), openRail, focusEngine }
+
+    /// A move on the focused HUD seek bar. The bar sits under the transport buttons, so Up leaves it through
+    /// the focus engine and Down, with nothing below, opens the chapter rail its hint advertises.
+    static func scrubBarAction(_ move: Move, hasChapters: Bool) -> ScrubBarAction {
+        switch move {
+        case .left: return .step(forward: false)
+        case .right: return .step(forward: true)
+        case .down: return hasChapters ? .openRail : .focusEngine
+        case .up: return .focusEngine
+        }
+    }
+
+    /// A scrub press on the HUD seek bar. A single press snaps to the next or previous chapter start (the
+    /// start, or 0, when there is none further back); presses in quick succession (a hold) step finely.
+    static func scrubTarget(
+        _ chapters: [TvPlayerChapter],
+        fromMs: Double,
+        forward: Bool,
+        held: Bool,
+        stepMs: Double,
+        durationMs: Double
+    ) -> Double {
+        if held { return min(max(0, fromMs + (forward ? stepMs : -stepMs)), durationMs) }
+        return snapTarget(chapters, fromMs: fromMs, forward: forward) ?? (forward ? fromMs : 0)
+    }
+
+    /// The chapter a scrub preview shows large, with its neighbours (nil at either end) on each side.
+    static func previewIndices(_ chapters: [TvPlayerChapter], targetMs: Double) -> (prev: Int?, current: Int, next: Int?)? {
+        let idx = shownIndex(chapters, positionMs: targetMs)
+        guard chapters.indices.contains(idx) else { return nil }
+        return (prev: idx > 0 ? idx - 1 : nil, current: idx, next: idx + 1 < chapters.count ? idx + 1 : nil)
+    }
+}
+
+/// One frame for a chapter tile; a tile with no frame shows its fallback (the chapter number on a tint).
+struct TvChapterFrame {
+    let image: CGImage
+}
+
+/// Where chapter tiles get their frames. The rail and the scrub preview read only this seam, so a storyboard
+/// or a decoded frame can answer later without view changes.
+protocol TvChapterFrameSource {
+    func frame(for chapter: TvPlayerChapter, durationMs: Double) -> TvChapterFrame?
+}
+
+/// tvOS has no YouTube playback path yet, so every tile falls back.
+struct TvFallbackFrameSource: TvChapterFrameSource {
+    func frame(for chapter: TvPlayerChapter, durationMs: Double) -> TvChapterFrame? { nil }
 }

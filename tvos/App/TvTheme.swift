@@ -16,6 +16,11 @@ enum TvColor {
     static let ok = Color(tvHex: PTGeneratedTokens.okHex)
     static let warn = Color(tvHex: PTGeneratedTokens.warnHex)
     static let bad = Color(tvHex: PTGeneratedTokens.badHex)
+    static let divider = Color(tvHex: PTGeneratedTokens.dividerHex, alpha: PTGeneratedTokens.dividerAlpha)
+    static let fieldEdge = Color(tvHex: PTGeneratedTokens.fieldEdgeHex)
+    static let artEdge = Color(tvHex: PTGeneratedTokens.artEdgeHex, alpha: PTGeneratedTokens.artEdgeAlpha)
+    static let floatEdge = Color(tvHex: PTGeneratedTokens.floatEdgeHex, alpha: PTGeneratedTokens.floatEdgeAlpha)
+    static let overVideoEdge = Color(tvHex: PTGeneratedTokens.overVideoEdgeHex, alpha: PTGeneratedTokens.overVideoEdgeAlpha)
 
     static let sourceYoutube = Color(tvHex: PTGeneratedTokens.sourceYoutubeHex)
     static let sourceRumble = Color(tvHex: PTGeneratedTokens.sourceRumbleHex)
@@ -66,6 +71,36 @@ enum TvColor {
     }
 }
 
+enum TvStroke {
+    static let hairline: CGFloat = PTGeneratedTokens.strokeHairline
+    static let focus: CGFloat = PTGeneratedTokens.strokeFocus
+    static let tvFocus: CGFloat = PTGeneratedTokens.strokeTvFocus
+}
+
+extension View {
+    /// Borderless tonal panel or card surface (`TvColor.raised` default on `bg`/`surface`).
+    func tvPanel(
+        fill: Color = TvColor.raised,
+        cornerRadius: CGFloat = 22
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(fill, in: shape)
+            .clipShape(shape)
+    }
+
+    /// Text input container chrome using `TvColor.fieldEdge` (WCAG 1.4.11 >= 3:1) at rest.
+    func tvFieldChrome(
+        fill: Color = TvColor.surface,
+        cornerRadius: CGFloat = 14
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(TvColor.fieldEdge, lineWidth: TvStroke.hairline))
+    }
+}
+
 extension Color {
     init(tvHex: UInt32, alpha: Double = 1.0) {
         let r = Double((tvHex >> 16) & 0xFF) / 255.0
@@ -79,16 +114,17 @@ extension Color {
 struct TvActionPillButtonStyle: ButtonStyle {
     var primary: Bool = false
     var compact: Bool = false
+    var fill: Color = TvColor.surface.opacity(0.84)
     @Environment(\.isFocused) private var isFocused
 
     func makeBody(configuration: Configuration) -> some View {
         let bg: Color = {
             if isFocused { return TvColor.pearl }
             if primary { return TvColor.pearl.opacity(0.90) }
-            return TvColor.surface.opacity(0.76)
+            return fill
         }()
         let fg: Color = (isFocused || primary) ? TvColor.pearlInk : TvColor.ink
-        let border: Color = isFocused ? .white : (primary ? TvColor.pearl.opacity(0.90) : Color.white.opacity(0.16))
+        let border: Color = isFocused ? .white : .clear
 
         configuration.label
             .font(.system(size: compact ? 22 : 26, weight: (isFocused || primary) ? .bold : .semibold))
@@ -96,7 +132,7 @@ struct TvActionPillButtonStyle: ButtonStyle {
             .padding(.horizontal, compact ? 24 : 34)
             .padding(.vertical, compact ? 12 : 16)
             .background(bg, in: Capsule())
-            .overlay(Capsule().strokeBorder(border, lineWidth: isFocused ? 3 : 1))
+            .overlay(Capsule().strokeBorder(border, lineWidth: isFocused ? 3 : 0))
             .scaleEffect(configuration.isPressed ? 0.97 : (isFocused ? 1.06 : 1.0))
             .shadow(color: Color.black.opacity(isFocused ? 0.55 : 0.20), radius: isFocused ? 18 : 6, y: isFocused ? 8 : 3)
             .animation(.easeOut(duration: 0.16), value: isFocused)
@@ -107,16 +143,17 @@ struct TvActionPillButtonStyle: ButtonStyle {
 /// Compact focusable chip style (genres, Recent Searches, Watch History filters).
 struct TvChipButtonStyle: ButtonStyle {
     var selected: Bool = false
+    var fill: Color = TvColor.raised
     @Environment(\.isFocused) private var isFocused
 
     func makeBody(configuration: Configuration) -> some View {
         let bg: Color = {
             if isFocused { return TvColor.pearl }
             if selected { return TvColor.brand.opacity(0.28) }
-            return TvColor.surface.opacity(0.78)
+            return fill
         }()
         let fg: Color = isFocused ? TvColor.pearlInk : (selected ? .white : TvColor.ink.opacity(0.88))
-        let border: Color = isFocused ? TvColor.brandRing : (selected ? TvColor.brand.opacity(0.75) : Color.white.opacity(0.14))
+        let border: Color = isFocused ? TvColor.brandRing : (selected ? TvColor.brand.opacity(0.75) : .clear)
 
         configuration.label
             .font(.system(size: 21, weight: (isFocused || selected) ? .bold : .semibold))
@@ -126,7 +163,7 @@ struct TvChipButtonStyle: ButtonStyle {
             .background(bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(border, lineWidth: isFocused ? 3 : 1)
+                    .strokeBorder(border, lineWidth: isFocused ? 3 : (selected ? TvStroke.hairline : 0))
             )
             .scaleEffect(configuration.isPressed ? 0.97 : (isFocused ? 1.06 : 1.0))
             .animation(.easeOut(duration: 0.15), value: isFocused)

@@ -7,6 +7,20 @@ struct TvRootView: View {
     @ObservedObject var clock: TvClockTicker
 
     var body: some View {
+        TvRootViewBody(
+            model: model,
+            music: model.musicPlayer,
+            clock: clock
+        )
+    }
+}
+
+private struct TvRootViewBody: View {
+    @ObservedObject var model: TvAppModel
+    @ObservedObject var music: TvMusicPlayerController
+    @ObservedObject var clock: TvClockTicker
+
+    var body: some View {
         ZStack {
             TvColor.bg.ignoresSafeArea()
 
@@ -26,63 +40,76 @@ struct TvRootView: View {
                             model.updatePlaybackProgress(session: playback, positionMs: pos, durationMs: dur)
                         }
                         model.stopPlayback()
-                    }
+                    },
+                    onControllerAttach: { controller in
+                        model.activeVideoController = controller
+                    },
+                    furthestMs: model.furthestPositions[playback.recentWatchId]?.ms ?? 0
                 )
                 .id(playback.id)
+            } else if music.state.isActive && music.state.expanded {
+                TvFullMusicPlayerView(music: music, clock: clock)
             } else {
-                Group {
-                    if let route = model.currentRoute {
-                        switch route {
-                        case let .titleDetail(imdbId, type, fallbackTitle, year, posterUrl, backdropUrl, initialSeason, initialEpisode):
-                            TvTitleDetailView(
-                                model: model,
-                                clock: clock,
-                                imdbId: imdbId,
-                                type: type,
-                                fallbackTitle: fallbackTitle,
-                                year: year,
-                                posterUrl: posterUrl,
-                                backdropUrl: backdropUrl,
-                                initialSeason: initialSeason,
-                                initialEpisode: initialEpisode
-                            )
-                        case .shelfBrowse:
-                            TvShelfBrowseView(model: model, clock: clock)
-                        case .watchHistory:
-                            TvWatchHistoryView(model: model, clock: clock)
-                        }
-                    } else {
-                        ZStack(alignment: .top) {
-                            Group {
-                                switch model.activeTab {
-                                case .home:
-                                    TvHomeView(model: model, clock: clock)
-                                case .library:
-                                    TvLibraryView(model: model, clock: clock)
-                                case .discover:
-                                    TvDiscoverView(model: model, clock: clock)
-                                case .search:
-                                    TvSearchView(model: model, clock: clock)
-                                case .providers:
-                                    TvProvidersView(model: model)
-                                case .account:
-                                    TvAccountView(model: model)
-                                }
+                ZStack(alignment: .bottom) {
+                    Group {
+                        if let route = model.currentRoute {
+                            switch route {
+                            case let .titleDetail(imdbId, type, fallbackTitle, year, posterUrl, backdropUrl, initialSeason, initialEpisode):
+                                TvTitleDetailView(
+                                    model: model,
+                                    clock: clock,
+                                    imdbId: imdbId,
+                                    type: type,
+                                    fallbackTitle: fallbackTitle,
+                                    year: year,
+                                    posterUrl: posterUrl,
+                                    backdropUrl: backdropUrl,
+                                    initialSeason: initialSeason,
+                                    initialEpisode: initialEpisode
+                                )
+                                .id("\(imdbId)|\(type)")
+                            case .shelfBrowse:
+                                TvShelfBrowseView(model: model, clock: clock)
+                            case .watchHistory:
+                                TvWatchHistoryView(model: model, clock: clock)
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ZStack(alignment: .top) {
+                                Group {
+                                    switch model.activeTab {
+                                    case .home:
+                                        TvHomeView(model: model, clock: clock)
+                                    case .library:
+                                        TvLibraryView(model: model, clock: clock)
+                                    case .discover:
+                                        TvDiscoverView(model: model, clock: clock)
+                                    case .search:
+                                        TvSearchView(model: model, clock: clock)
+                                    case .providers:
+                                        TvProvidersView(model: model)
+                                    case .account:
+                                        TvAccountView(model: model)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                            TvTopNavBar(
-                                activeTab: model.activeTab,
-                                relayConnected: model.relayStatus.connected,
-                                peerCount: model.relayStatus.peers,
-                                onSelectTab: { model.selectTab($0) },
-                                clock: clock
-                            )
+                                TvTopNavBar(
+                                    activeTab: model.activeTab,
+                                    relayConnected: model.relayStatus.connected,
+                                    peerCount: model.relayStatus.peers,
+                                    onSelectTab: { model.selectTab($0) },
+                                    clock: clock,
+                                    musicState: music.state,
+                                    onOpenMusicPlayer: { music.expand() }
+                                )
+                            }
                         }
                     }
-                }
-                .onExitCommand {
-                    _ = model.navigateBack()
+                    .onExitCommand {
+                        _ = model.navigateBack()
+                    }
+
+                    TvMusicMiniDock(music: music)
                 }
             }
 
@@ -104,10 +131,10 @@ struct TvRootView: View {
                     }
                     .padding(.horizontal, 28)
                     .padding(.vertical, 16)
-                    .background(TvColor.surface.opacity(0.94), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .tvPanel(fill: TvColor.raised.opacity(0.96), cornerRadius: 18)
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(model.noticeIsError ? TvColor.bad.opacity(0.65) : Color.white.opacity(0.18), lineWidth: 1.5)
+                            .strokeBorder(model.noticeIsError ? TvColor.bad.opacity(0.65) : .clear, lineWidth: model.noticeIsError ? 1.5 : 0)
                     )
                     .padding(.horizontal, 80)
                     .padding(.top, model.currentRoute == nil ? 110 : 28)
@@ -426,7 +453,7 @@ struct TvDiscoverView: View {
                     Button("TV Shows") { model.setDiscoverFilter(type: "series") }
                         .buttonStyle(TvChipButtonStyle(selected: model.discoverType == "series"))
 
-                    Divider().frame(height: 28).overlay(Color.white.opacity(0.2))
+                    Spacer().frame(width: 24)
 
                     Button("Shelves") { model.setDiscoverFilter(list: "top", genre: "") }
                         .buttonStyle(TvChipButtonStyle(selected: model.showDiscoverShelves))
@@ -1005,6 +1032,9 @@ struct TvSearchView: View {
             HStack(spacing: 18) {
                 TextField("Search movies, shows, or genres…", text: $model.searchQuery)
                     .font(.system(size: 24, weight: .medium))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .tvFieldChrome()
                     .onSubmit {
                         model.submitSearch()
                     }
@@ -1437,12 +1467,36 @@ struct TvTitleDetailView: View {
                                                 .foregroundStyle(TvColor.ink)
                                                 .padding(.horizontal, 20)
                                                 .padding(.vertical, 10)
-                                                .background(TvColor.surface.opacity(0.76), in: Capsule())
-                                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                                                .background(TvColor.raised.opacity(0.84), in: Capsule())
                                         }
                                     }
                                     .padding(.horizontal, 80)
                                 }
+                            }
+                        }
+
+                        if !model.similarItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text(isSeries ? "Similar Shows" : "Similar Movies")
+                                    .font(.system(size: 26, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 80)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    LazyHStack(spacing: 26) {
+                                        ForEach(model.similarItems) { item in
+                                            TvPosterCard(
+                                                item: item,
+                                                showLabels: true,
+                                                onFocus: {},
+                                                onSelect: { model.openTitleDetail(item: item) }
+                                            )
+                                        }
+                                    }
+                                    .padding(.horizontal, 80)
+                                    .padding(.vertical, 16)
+                                }
+                                .focusSection()
                             }
                         }
                     }
@@ -1473,6 +1527,14 @@ struct TvTitleDetailView: View {
                 )
             }
         }
+        .task(id: "\(imdbId)|\(type)") {
+            model.ensureTitleDetailLoaded(
+                imdbId: imdbId,
+                type: type,
+                fallbackTitle: fallbackTitle,
+                year: year
+            )
+        }
         .onAppear {
             applyInitialSeasonIfNeeded()
         }
@@ -1502,7 +1564,7 @@ private struct TvEpisodeCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isFocused ? Color.white : Color.white.opacity(0.12), lineWidth: isFocused ? 4 : 1)
+                            .strokeBorder(isFocused ? Color.white : TvColor.artEdge, lineWidth: isFocused ? TvStroke.tvFocus : TvStroke.hairline)
                     )
 
                     Text("E\(episode.episode)")
@@ -1604,8 +1666,7 @@ private struct TvSourcesOverlay: View {
             }
             .padding(42)
             .frame(maxWidth: 1120)
-            .background(TvColor.surface.opacity(0.96), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1.5))
+            .tvPanel(cornerRadius: 28)
         }
         .onExitCommand(perform: onDismiss)
     }
@@ -1678,8 +1739,7 @@ struct TvProvidersView: View {
                 .padding(.top, 8)
             }
             .padding(32)
-            .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+            .tvPanel(cornerRadius: 22)
 
             Spacer()
         }
@@ -1697,8 +1757,7 @@ struct TvProvidersView: View {
         }
         .padding(26)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+        .tvPanel(cornerRadius: 18)
     }
 }
 
@@ -1731,6 +1790,9 @@ struct TvAccountView: View {
                     HStack(spacing: 16) {
                         TextField("http://192.168.1.50:8174", text: $relayDraft)
                             .font(.system(size: 24))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .tvFieldChrome()
                         Button("Save & Connect") {
                             model.saveRelayUrl(relayDraft)
                         }
@@ -1756,8 +1818,7 @@ struct TvAccountView: View {
                     }
                 }
                 .padding(32)
-                .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .tvPanel(cornerRadius: 22)
 
                 if !discovery.discoveredRelays.isEmpty {
                     VStack(alignment: .leading, spacing: 14) {
@@ -1802,8 +1863,7 @@ struct TvAccountView: View {
                     }
                 }
                 .padding(32)
-                .background(TvColor.surface.opacity(0.84), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                .tvPanel(cornerRadius: 22)
             }
             .padding(.horizontal, 80)
             .padding(.bottom, 60)

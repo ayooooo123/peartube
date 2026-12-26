@@ -308,16 +308,10 @@ class ExternalDiscoveryApiTest {
                         )
                         .put(
                             JSONObject()
-                                .put("mimeType", "audio/webm; codecs=\"opus\"")
-                                .put("bitrate", 160_000)
-                                .put("approxDurationMs", "245000")
-                                .put("url", "https://rr1.googlevideo.com/opus160"),
-                        )
-                        .put(
-                            JSONObject()
                                 .put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
                                 .put("bitrate", 64_000)
                                 .put("approxDurationMs", "245000")
+                                .put("contentLength", "2193442")
                                 .put("url", "https://rr1.googlevideo.com/aac64"),
                         )
                         .put(
@@ -325,6 +319,7 @@ class ExternalDiscoveryApiTest {
                                 .put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
                                 .put("bitrate", 131_072)
                                 .put("approxDurationMs", "245120")
+                                .put("contentLength", "5818745")
                                 .put("url", "https://rr1.googlevideo.com/aac128"),
                         )
                         .put(
@@ -345,6 +340,145 @@ class ExternalDiscoveryApiTest {
         assertEquals(245_120L, resolved?.durationMs)
         assertEquals(YT_VISIONOS_USER_AGENT, resolved?.userAgent)
         assertEquals("https://www.youtube.com/watch?v=abc123XYZ89", resolved?.watchUrl)
+        assertEquals("audio/mp4", resolved?.contentType)
+        assertEquals(5_818_745L, resolved?.contentLength)
+
+        // When WebM/Opus is present alongside fragmented audio/mp4, prefer WebM/Opus for fast startup.
+        val webmAndMp4Payload = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(
+                    "adaptiveFormats",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("mimeType", "audio/webm; codecs=\"opus\"")
+                                .put("bitrate", 160_000)
+                                .put("approxDurationMs", "245000")
+                                .put("contentLength", "5956710")
+                                .put("url", "https://rr1.googlevideo.com/opus160"),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
+                                .put("bitrate", 131_072)
+                                .put("approxDurationMs", "245120")
+                                .put("contentLength", "5818745")
+                                .put("url", "https://rr1.googlevideo.com/aac128"),
+                        ),
+                ),
+            )
+            .toString()
+        val webmResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(webmAndMp4Payload, "abc123XYZ89")
+        assertNotNull(webmResolved)
+        assertEquals("abc123XYZ89", webmResolved?.videoId)
+        assertEquals("https://rr1.googlevideo.com/opus160", webmResolved?.streamUrl)
+        assertEquals("audio/webm", webmResolved?.contentType)
+        assertEquals(5_956_710L, webmResolved?.contentLength)
+        assertEquals(245_000L, webmResolved?.durationMs)
+        assertEquals(YT_VISIONOS_USER_AGENT, webmResolved?.userAgent)
+        assertEquals("https://www.youtube.com/watch?v=abc123XYZ89", webmResolved?.watchUrl)
+
+        // Format preference beats raw bitrate (lower-bitrate WebM still wins over fragmented MP4)
+        // and missing contentLength returns -1L.
+        val lowerBitrateWebmPayload = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(
+                    "adaptiveFormats",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("mimeType", "audio/webm; codecs=\"opus\"")
+                                .put("bitrate", 128_000)
+                                .put("approxDurationMs", "245000")
+                                .put("url", "https://rr1.googlevideo.com/opus128"),
+                        )
+                        .put(
+                            JSONObject()
+                                .put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
+                                .put("bitrate", 131_072)
+                                .put("approxDurationMs", "245120")
+                                .put("contentLength", "5818745")
+                                .put("url", "https://rr1.googlevideo.com/aac128"),
+                        ),
+                ),
+            )
+            .toString()
+        val lowerWebm = ExternalDiscoveryApi.parseYouTubeAudioStream(lowerBitrateWebmPayload, "abc123XYZ89")
+        assertNotNull(lowerWebm)
+        assertEquals("https://rr1.googlevideo.com/opus128", lowerWebm?.streamUrl)
+        assertEquals("audio/webm", lowerWebm?.contentType)
+        assertEquals(-1L, lowerWebm?.contentLength)
+
+        // Native discover.audio payload without explicit contentType must not seed contentLength.
+        val untypedNative = ExternalDiscoveryApi.parseDiscoverAudioOutcome(
+            JSONObject()
+                .put("source", "youtube")
+                .put("streamUrl", "https://rr1.googlevideo.com/unknown")
+                .put("contentLength", 123456L),
+            fallbackVideoId = "abc123XYZ89",
+        )
+        assertEquals(-1L, untypedNative.stream?.contentLength)
+
+        // Merging resolved stream fields must preserve concurrent album enrichment and clear stale size.
+        val enrichedTrack = TrackItem(
+            entry = Entry(
+                key = "ext:song1",
+                id = "ext:song1",
+                title = "Song",
+                size = 9_999L,
+                sha256 = "",
+                local = false,
+                streamUrl = "",
+            ),
+            title = "Song",
+            artist = "Artist",
+            album = "Enriched Album",
+            albumKey = "enriched",
+            hue = 0,
+            seed = 1L,
+            artUrl = "https://art.example/cover.jpg",
+            albumBrowseId = "MPREb_123",
+            track = 3,
+            trackNo = "3",
+        )
+        val resolvedTrack = TrackItem(
+            entry = Entry(
+                key = "ext:song1",
+                id = "ext:song1",
+                title = "Song",
+                size = 0L,
+                sha256 = "",
+                local = false,
+                streamUrl = "https://rr1.googlevideo.com/opus128",
+            ),
+            title = "Song",
+            artist = "Artist",
+            album = "",
+            albumKey = "",
+            hue = 0,
+            seed = 1L,
+            streamUserAgent = "UA",
+            streamContentType = "audio/webm",
+            streamContentLength = -1L,
+            externalVideoId = "abc123XYZ89",
+            externalSaveUrl = "https://www.youtube.com/watch?v=abc123XYZ89",
+            externalSaveKind = "youtube",
+            externalStreamSource = "YouTube",
+        )
+        val merged = MusicQueue.mergeResolvedStreamFields(enrichedTrack, resolvedTrack)
+        assertEquals("Enriched Album", merged.album)
+        assertEquals("https://art.example/cover.jpg", merged.artUrl)
+        assertEquals("MPREb_123", merged.albumBrowseId)
+        assertEquals(3, merged.track)
+        assertEquals("https://rr1.googlevideo.com/opus128", merged.entry.streamUrl)
+        assertEquals(0L, merged.entry.size)
+        assertEquals("audio/webm", merged.streamContentType)
+        assertEquals(-1L, merged.streamContentLength)
+        assertEquals("abc123XYZ89", merged.externalVideoId)
 
         assertEquals(
             "CgtPVk1zcVZJemZCcyjT6aLYBjIKCgJVUxIEGgAg",
@@ -355,6 +489,86 @@ class ExternalDiscoveryApiTest {
             .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED"))
             .toString()
         assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(unplayable, "abc123XYZ89"))
+
+        val botBlocked = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm you’re not a bot"),
+            )
+            .toString()
+        val botOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(botBlocked, "abc123XYZ89")
+        assertEquals(null, botOutcome.stream)
+        assertTrue(botOutcome.networkBlocked)
+        assertTrue(botOutcome.errorMessage.orEmpty().contains("bot check", ignoreCase = true))
+
+        val ageGated = JSONObject()
+            .put(
+                "playabilityStatus",
+                JSONObject()
+                    .put("status", "LOGIN_REQUIRED")
+                    .put("reason", "Sign in to confirm your age"),
+            )
+            .toString()
+        val ageOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(ageGated, "abc123XYZ89")
+        assertEquals(null, ageOutcome.stream)
+        assertEquals(false, ageOutcome.networkBlocked)
+        assertTrue(ageOutcome.errorMessage.orEmpty().contains("age", ignoreCase = true))
+
+        val progressiveOnly = JSONObject()
+            .put("playabilityStatus", JSONObject().put("status", "OK"))
+            .put(
+                "streamingData",
+                JSONObject().put(
+                    "formats",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("mimeType", "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"")
+                            .put("bitrate", 480_000)
+                            .put("approxDurationMs", "195000")
+                            .put("url", "https://rr2.googlevideo.com/prog18"),
+                    ),
+                ),
+            )
+            .toString()
+        val progResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(progressiveOnly, "abc123XYZ89")
+        assertNotNull(progResolved)
+        assertEquals("https://rr2.googlevideo.com/prog18", progResolved?.streamUrl)
+        assertEquals(195_000L, progResolved?.durationMs)
+
+        val relayWatch = DiscoverWatchResult(
+            id = "youtube:FGBhQbmPwH8",
+            source = "youtube",
+            duration = 321L,
+            streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+            qualities = listOf(
+                VideoQualityOption(
+                    id = "480p",
+                    label = "480p",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
+                ),
+                VideoQualityOption(
+                    id = "audio",
+                    label = "Audio only",
+                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/audio-tok",
+                ),
+            ),
+        )
+        val fromWatch = ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch, "FGBhQbmPwH8")
+        assertNotNull(fromWatch)
+        assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
+        assertEquals(321_000L, fromWatch?.durationMs)
+        assertEquals("", fromWatch?.userAgent)
+        val videoOnly = relayWatch.copy(qualities = relayWatch.qualities.take(1))
+        assertEquals(null, ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(videoOnly, "FGBhQbmPwH8"))
+
+        assertTrue(ExternalDiscoveryApi.isYtmArtistBrowseId("UCRr1xG_2WIDs18a6cIiCxeA"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("mb:056e4f3e-d505-4dad-8ec1-d04f521cbb56"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("itunes:artist:Daft Punk"))
+        assertTrue(ExternalDiscoveryApi.isYtmAlbumBrowseId("MPREb_abc123"))
+        assertEquals(false, ExternalDiscoveryApi.isYtmAlbumBrowseId("mb:album123"))
+        assertEquals(null, ExternalDiscoveryApi.parseYtmArtistPage("{}", "UCbad", fallbackName = "Daft Punk"))
     }
 
     @Test

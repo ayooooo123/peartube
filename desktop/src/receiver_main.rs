@@ -11,6 +11,8 @@ mod qr;
 mod receiver_overlays;
 mod receiver_screens;
 mod receiver_state;
+#[cfg(test)]
+mod test_files;
 mod theme;
 mod video;
 
@@ -43,6 +45,7 @@ use peartube::playback_continuity::{
     ERROR_AUTO_DISMISS_MS, NOTICE_AUTO_DISMISS_MS, SkipPrompt, detect_skip_credits_or_next_prompt,
     detect_skip_intro_prompt, is_persistent_notice, normalize_chapters,
 };
+use peartube::personal_files;
 use peartube::settings::{Settings, SourceSpec};
 use peartube::soundfont;
 use peartube::video_queue::{
@@ -50,9 +53,9 @@ use peartube::video_queue::{
     build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
 };
 use peartube::worker::{
-    AccountState, AccountSyncStatus, CastEntryMeta, Entry, Event as WorkerEvent, GlobalHit,
+    AccountState, AccountSyncStatus, CastEntryMeta, DATA_DIR, Entry, Event as WorkerEvent, GlobalHit,
     IdentityInfo, PairStatus, ReceiverCommand, ReceiverInfo, Status, VaultStatus,
-    has_linked_account_storage, set_app_dir_name, worker,
+    engine_account, other_account_note, set_app_dir_name, worker,
 };
 use player::{AudioOutputMode, Event, FrameRateMode, Player, PlayerOptions, State, Track, TrackKind};
 use serde_json::{Value, json};
@@ -61,14 +64,15 @@ use crate::receiver_overlays::{serialize_debrid, serialize_indexer, serialize_us
 use crate::receiver_screens::{DISCOVER_LISTS, HomeCardItem};
 use crate::receiver_state::{
     ACCOUNT_CONTENT_LEN, DpadDir, DpadNavState, EscapeAction, KEEP_SECRET, LibraryFilter,
-    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, TvFocusZone,
-    TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
+    PROVIDERS_CONTENT_LEN, PlaybackOrigin, SearchContentSlot, SourcesOverlayAction, StartMode, TvFocusZone,
+    TvLink, TvMusicPlayer, TvOverlay, TvSourcesPickerState, TvTab, TvTitleDetailState, TvTrackItem,
     TvWatchProgress, build_home_relay_test_config, build_save_request,
     build_sources_overlay_actions, canonical_media_id, detect_image_format, discover_browse_args,
-    first_episode_for_season, has_tv_account, imdb_from_entry, load_watch_history,
+    first_episode_for_season, guest_settings, imdb_from_entry, load_watch_history, remove_watched,
     network_apply_notice, now_epoch_ms, player_hud_should_show, prepare_post_pair_settings,
     resolve_escape_action, resolve_search_content_slot, save_watch_history, search_content_len,
-    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, step_overlay_index,
+    seasons_for_episodes, should_report_cast_state, should_reopen_after_pair, start_mode, step_overlay_index,
+    tv_link,
 };
 use crate::theme::{ACCENT, BG, DANGER, INK};
 use crate::video::VideoView;
@@ -118,6 +122,7 @@ pub(crate) struct TvReceiverApp {
     pub(crate) receiver_name: String,
     pub(crate) open_auth: bool,
     pub(crate) settings: Settings,
+    pub(crate) link: TvLink,
     pub(crate) status: Option<Status>,
     pub(crate) info: Option<ReceiverInfo>,
     pub(crate) api_url: Option<String>,
@@ -128,6 +133,8 @@ pub(crate) struct TvReceiverApp {
     pub(crate) vault: VaultStatus,
     pub(crate) account_sync: AccountSyncStatus,
     pub(crate) account_syncing: bool,
+    /// The newest Clear History, as the engine gives it for this device. A new watch entry gets a later time.
+    watch_cleared_at: u64,
     pub(crate) pair_status: PairStatus,
     pub(crate) pair_busy: bool,
     pub(crate) pair_error: Option<SharedString>,
@@ -250,7 +257,7 @@ impl Drop for TvReceiverApp {
 impl TvReceiverApp {
     fn new(name: String, open_auth: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
-        let watch_history = load_watch_history();
+        let watch_history = load_watch_history(&DATA_DIR);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -298,6 +305,7 @@ impl TvReceiverApp {
         Self {
             receiver_name: name,
             open_auth,
+            link: tv_link(&settings, engine_account()),
             net_lan: settings.lan_discovery,
             net_private: settings.private_routing,
             net_p2p_meta: settings.p2p_only_metadata,
@@ -313,6 +321,7 @@ impl TvReceiverApp {
             vault: VaultStatus::default(),
             account_sync: AccountSyncStatus::default(),
             account_syncing: false,
+            watch_cleared_at: 0,
             pair_status: PairStatus::default(),
             pair_busy: false,
             pair_error: None,
@@ -432,37 +441,35 @@ impl TvReceiverApp {
             }
         };
         let mut events = w.subscribe();
-        let has_account = has_tv_account(&settings, has_linked_account_storage());
-        if has_account {
-            if let Ok(st) = w.start_with_options(&settings, None, None, true).await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.api_url.is_none() {
-                        this.api_url = st.api_url.clone();
-                    }
-                    this.status = Some(st);
-                    cx.notify();
-                });
-            }
-            match w.receiver_start(&name, open_auth).await {
-                Ok(info) => {
-                    let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
-                }
-                Err(err) => {
+        let link = tv_link(&settings, engine_account());
+        let started = match start_mode(&settings, link) {
+            StartMode::Account => match w.start_with_options(&settings, None, None, true).await {
+                Ok(st) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_error(err, cx);
+                        if this.api_url.is_none() {
+                            this.api_url = st.api_url.clone();
+                        }
+                        this.status = Some(st);
+                        cx.notify();
                     });
+                    w.receiver_start(&name, open_auth).await
                 }
-            }
-        } else {
-            match w.receiver_start_with_options(&name, open_auth, Some(&settings), None, None).await {
-                Ok(info) => {
-                    let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
-                }
+                // No other node may start in place of the account.
                 Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_error(err, cx);
-                    });
+                    let _ = this.update(cx, |this, _| this.account_start_failed());
+                    Err(err)
                 }
+            },
+            StartMode::Standalone => w.receiver_start_with_options(&name, open_auth, Some(&settings), None, None).await,
+            StartMode::Guest => w.receiver_start_guest(&name, open_auth, &guest_settings(&settings)).await,
+            StartMode::Blocked => Err(TvLink::Unreadable.notice().map_or("", |(headline, _)| headline).into()),
+        };
+        match started {
+            Ok(info) => {
+                let _ = this.update_in(cx, |this, window, cx| this.on_receiver_started(info, window, cx));
+            }
+            Err(err) => {
+                let _ = this.update(cx, |this, cx| this.set_error(err, cx));
             }
         }
 
@@ -475,11 +482,44 @@ impl TvReceiverApp {
         }
     }
 
+    fn link_on_disk(&self) -> TvLink {
+        tv_link(&self.settings, engine_account())
+    }
+
+    /// The headline and the explanation, if the account of this TV is not usable.
+    pub(crate) fn account_notice(&self) -> Option<(&'static str, &'static str)> {
+        self.link.notice_with(other_account_note())
+    }
+
+    /// The account is on the disk, but the engine cannot open it.
+    fn account_start_failed(&mut self) {
+        if self.link == TvLink::Linked {
+            self.link = TvLink::Unreadable;
+        }
+    }
+
+    /// The explanation, if the account cannot be read. Then nothing may be written, until the next launch.
+    fn unreadable_account(&mut self) -> Option<&'static str> {
+        if !self.link_on_disk().can_link() {
+            self.link = TvLink::Unreadable;
+        }
+        self.account_notice().filter(|_| !self.link.can_link()).map(|(_, detail)| detail)
+    }
+
+    /// Whether a pairing may start. If not, it says why.
+    fn may_link(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(detail) = self.unreadable_account() else { return true };
+        self.pair_error = Some(detail.into());
+        cx.notify();
+        false
+    }
+
     fn on_receiver_started(&mut self, info: ReceiverInfo, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(url) = info.api_url.clone().filter(|u| !u.is_empty()) {
             self.api_url = Some(url);
         }
         self.info = Some(info);
+        self.link = self.link_on_disk();
         self.refresh_library(cx);
         self.refresh_account_meta(cx);
         self.load_external_config(window, cx);
@@ -572,8 +612,10 @@ impl TvReceiverApp {
             .api_url
             .as_deref()
             .or_else(|| self.info.as_ref().and_then(|i| i.api_url.as_deref()))
-            .or_else(|| self.status.as_ref().and_then(|s| s.api_url.as_deref()))?;
-        (!url.trim().is_empty()).then(|| ApiClient::new(url))
+            .or_else(|| self.status.as_ref().and_then(|s| s.api_url.as_deref()))
+            .unwrap_or("");
+        (self.status.is_some() || self.info.is_some() || !url.trim().is_empty())
+            .then(|| ApiClient::local_ipc(url))
     }
 
     pub(crate) fn catalog_poster(&self, imdb_id: &str, poster_path: &str) -> Option<Arc<RenderImage>> {
@@ -1482,9 +1524,24 @@ impl TvReceiverApp {
                     steep_dsd_filter: true,
                     ..PlayerOptions::default()
                 };
-                let player = Player::open(&args.url, video.backend(), CODECS.clone(), options, move |event| {
-                    let _ = tx.unbounded_send(event);
-                });
+                let player = if let Some(entry) = self
+                    .active_entry
+                    .as_ref()
+                    .filter(|e| peartube::media_source::is_p2p_entry(e))
+                {
+                    peartube::media_source::open_player_for_entry(
+                        entry,
+                        video.backend(),
+                        options,
+                        move |event| {
+                            let _ = tx.unbounded_send(event);
+                        },
+                    )
+                } else {
+                    Player::open(&args.url, video.backend(), CODECS.clone(), options, move |event| {
+                        let _ = tx.unbounded_send(event);
+                    })
+                };
                 self.player = Some(Arc::new(player));
                 self.video = Some(video);
                 cx.spawn_in(window, async move |this, cx| {
@@ -1692,8 +1749,8 @@ impl TvReceiverApp {
         if dur_ms == 0 {
             return;
         }
-        let now_ms = now_epoch_ms();
         let id = if entry.id.is_empty() { entry.key.clone() } else { entry.id.clone() };
+        let now_ms = now_epoch_ms().max(self.watch_cleared_at + 1);
         self.watch_history.insert(
             id.clone(),
             TvWatchProgress {
@@ -1701,11 +1758,11 @@ impl TvReceiverApp {
                 id: id.clone(),
                 position_ms: pos_ms,
                 duration_ms: dur_ms,
-                updated_at: now_ms / 1000,
+                updated_at: now_ms,
             },
         );
-        save_watch_history(&self.watch_history);
-        if self.settings.is_onboarded() && (!self.vault.configured || !self.vault.locked) {
+        save_watch_history(&DATA_DIR, &self.watch_history);
+        if self.link == TvLink::Linked && (!self.vault.configured || !self.vault.locked) {
             let key = entry.key.clone();
             cx.background_executor()
                 .spawn(async move {
@@ -1991,6 +2048,10 @@ impl TvReceiverApp {
     // ---- Account Pairing, Vault & Sync Handlers ----
 
     pub(crate) fn start_add_device(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, detail)) = self.account_notice() {
+            self.set_error(detail, cx);
+            return;
+        }
         self.pair_busy = true;
         self.pair_error = None;
         self.open_overlay(TvOverlay::PairApprove, cx);
@@ -2071,16 +2132,27 @@ impl TvReceiverApp {
             cx.notify();
             return;
         }
+        if !self.may_link(cx) {
+            return;
+        }
         self.pair_busy = true;
         self.pair_error = None;
         let need_node = self.status.is_none();
-        let boot_settings = self.settings.clone();
+        let linked = self.link_on_disk() == TvLink::Linked;
+        let boot = if linked { self.settings.clone() } else { guest_settings(&self.settings) };
         let dev_name = self.receiver_name.clone();
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
-            if need_node && let Err(err) = w.start_with_options(&boot_settings, None, None, true).await {
+            let started = if !need_node {
+                Ok(())
+            } else if linked {
+                w.start_with_options(&boot, None, None, true).await.map(drop)
+            } else {
+                w.start_guest(&boot).await.map(drop)
+            };
+            if let Err(err) = started {
                 let _ = this.update(cx, |this, cx| {
                     this.pair_busy = false;
                     this.pair_error = Some(err.into());
@@ -2126,6 +2198,9 @@ impl TvReceiverApp {
         if raw.is_empty() {
             self.pair_error = Some("Enter your 12- or 24-word recovery phrase.".into());
             cx.notify();
+            return;
+        }
+        if !self.may_link(cx) {
             return;
         }
         self.pair_busy = true;
@@ -2208,6 +2283,7 @@ impl TvReceiverApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pair_busy = false;
                 this.overlay = None;
+                this.link = this.link_on_disk();
                 this.set_notice("TV linked — Account Sync active.", cx);
                 this.refresh_library(cx);
                 this.refresh_account_meta(cx);
@@ -2222,6 +2298,11 @@ impl TvReceiverApp {
         let pass = self.vault_pass_input.read(cx).value().to_string();
         if pass.trim().is_empty() {
             self.vault_error = Some("Enter a passphrase.".into());
+            cx.notify();
+            return;
+        }
+        if let Some((_, detail)) = self.account_notice() {
+            self.vault_error = Some(detail.into());
             cx.notify();
             return;
         }
@@ -2286,18 +2367,31 @@ impl TvReceiverApp {
         }
         self.account_syncing = true;
         let locked = self.vault.configured && self.vault.locked;
+        let sent: Value = self
+            .watch_history
+            .values()
+            .map(|w| (w.entry_key.clone(), json!({ "entryKey": w.entry_key, "updatedAt": w.updated_at })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
             let status = w.account_sync_status().await.ok();
-            let state = if !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror) {
-                w.account_state().await.ok()
-            } else {
-                None
-            };
+            let open = !locked && status.as_ref().is_some_and(|s| s.open && !s.blind_mirror);
+            let state = if open { w.account_state().await.ok() } else { None };
+            // Only the engine says which rows another device removed or cleared.
+            let plan =
+                if open { w.account_merge_plan(json!({ "watchHistory": &sent })).await.ok() } else { None };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.account_syncing = false;
                 if let Some(st) = status {
                     this.account_sync = st;
+                }
+                if let Some(plan) = plan {
+                    if remove_watched(&mut this.watch_history, &plan.watch_history.remove, &sent) {
+                        save_watch_history(&DATA_DIR, &this.watch_history);
+                    }
+                    this.watch_cleared_at = plan.watch_cleared_at;
+                    personal_files::delete_cleared_copies(&DATA_DIR, plan.watch_cleared_at);
                 }
                 if let Some(acc) = state {
                     this.apply_account_state(acc, window, cx);
@@ -2326,9 +2420,9 @@ impl TvReceiverApp {
             let pos = val.get("positionMs").and_then(Value::as_u64).unwrap_or(0);
             let dur = val.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
             let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at * 1000) {
-                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd / 1000 });
-                save_watch_history(&self.watch_history);
+            if dur > 0 && upd > self.watch_history.get(&id).map_or(0, |w| w.updated_at) {
+                self.watch_history.insert(id.clone(), TvWatchProgress { entry_key: key, id, position_ms: pos, duration_ms: dur, updated_at: upd });
+                save_watch_history(&DATA_DIR, &self.watch_history);
             }
         }
         if changed {
@@ -2355,13 +2449,20 @@ impl TvReceiverApp {
             if let Ok(w) = worker()
                 && w.revoke_writer(&writer, false).await.is_ok()
             {
-                let _ = this.update(cx, |this, cx| this.refresh_account_meta(cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice("Removed. If someone else has this device, they may still get back in.", cx);
+                    this.refresh_account_meta(cx);
+                });
             }
         })
         .detach();
     }
 
     pub(crate) fn apply_network_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(detail) = self.unreadable_account() {
+            self.set_error(detail, cx);
+            return;
+        }
         let prev_settings = self.settings.clone();
         let mut next = self.settings.clone();
         next.lan_discovery = self.net_lan;
@@ -2375,7 +2476,8 @@ impl TvReceiverApp {
         self.settings = next.clone();
         let name = self.receiver_name.clone();
         let open_auth = self.open_auth;
-        let has_account = has_tv_account(&next, has_linked_account_storage());
+        self.link = self.link_on_disk();
+        let mode = start_mode(&next, self.link);
         let vault_key = self.cached_vault_key.clone();
         let vault_pass = self.cached_vault_passphrase.clone();
         let existing_api_url = self
@@ -2387,7 +2489,7 @@ impl TvReceiverApp {
 
         cx.spawn_in(window, async move |this, cx| {
             let Ok(w) = worker() else { return };
-            if has_account {
+            if mode == StartMode::Account {
                 match w.start_with_options(&next, None, vault_key.as_deref(), true).await {
                     Ok(st) => {
                         if vault_key.is_none()
@@ -2427,13 +2529,19 @@ impl TvReceiverApp {
                     }
                     Err(err) => {
                         let _ = this.update(cx, |this, cx| {
+                            this.account_start_failed();
                             this.set_error(err, cx);
                             this.refresh_account_meta(cx);
                         });
                     }
                 }
             } else {
-                match w.receiver_start_with_options(&name, open_auth, Some(&next), vault_key.as_deref(), None).await {
+                let started = if mode == StartMode::Guest {
+                    w.receiver_start_guest(&name, open_auth, &guest_settings(&next)).await
+                } else {
+                    w.receiver_start_with_options(&name, open_auth, Some(&next), vault_key.as_deref(), None).await
+                };
+                match started {
                     Ok(rec) => {
                         let cache_res = w.set_cache_max(u64::from(next.cache_max_gb) * 1_000_000_000).await;
                         let mut p2p_meta_applied_live = false;
@@ -2442,7 +2550,7 @@ impl TvReceiverApp {
                         {
                             let p2p_only = next.p2p_only_metadata;
                             p2p_meta_applied_live = run_blocking(move || {
-                                ApiClient::new(api_url).set_meta_toggles(Some(p2p_only), None)
+                                ApiClient::local_ipc(api_url).set_meta_toggles(Some(p2p_only), None)
                             })
                             .await
                             .is_ok_and(|res| res.is_ok());
@@ -2969,6 +3077,9 @@ impl TvReceiverApp {
             TvTab::Account => match self.nav.content_idx {
                 0 => {
                     self.pair_error = None;
+                    if !self.link.can_link() {
+                        return;
+                    }
                     self.open_overlay(TvOverlay::PairJoin, cx);
                     window.focus(&self.pair_join_input.read(cx).focus_handle(cx), cx);
                 }
@@ -3124,7 +3235,7 @@ impl TvReceiverApp {
             .rounded(px(14.))
             .bg(hsla(224. / 360., 0.34, 0.08, 0.92))
             .border_1()
-            .border_color(hsla(0., 0., 1., 0.22))
+            .border_color(crate::theme::over_video_edge())
             .shadow_xl()
             .text_color(white())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3590,6 +3701,9 @@ fn main() {
         Some(lock) => lock,
         None => return,
     };
+    if !peartube::worker::prepare_engine_folders() {
+        return;
+    }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut name = std::env::var("PEARTUBE_RECEIVER_NAME").unwrap_or_else(|_| "PearTube Mac TV".into());

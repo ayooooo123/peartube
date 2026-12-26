@@ -61,9 +61,41 @@ final class NativePlayer: ObservableObject {
         } catch { state = PlaybackState(json: ["error": error.localizedDescription]); return }
         handle = peartube_player_create(Unmanaged.passUnretained(view).toOpaque())
         guard let handle else { bridgeError(); return }
-        let result: Int32 = entry.streamURL.withCString { url in
-            if let soundfont { return soundfont.withCString { peartube_player_open(handle, url, $0) } }
-            return peartube_player_open(handle, url, nil)
+        let result: Int32
+        if isP2PEntry(entry), let transport = WorkerRPCTransport.current {
+            let sourceBox = IpcByteSourceBox(transport: transport, entryKey: entry.key)
+            let sourcePtr = Unmanaged.passRetained(sourceBox).toOpaque()
+            let knownSize: Int64 = entry.size > 0 ? Int64(entry.size) : -1
+            if let soundfont {
+                result = soundfont.withCString { sf in
+                    peartube_player_open_source(
+                        handle,
+                        knownSize,
+                        nil,
+                        sf,
+                        sourcePtr,
+                        ipcSourceRead,
+                        ipcSourceCancel,
+                        ipcSourceRelease
+                    )
+                }
+            } else {
+                result = peartube_player_open_source(
+                    handle,
+                    knownSize,
+                    nil,
+                    nil,
+                    sourcePtr,
+                    ipcSourceRead,
+                    ipcSourceCancel,
+                    ipcSourceRelease
+                )
+            }
+        } else {
+            result = entry.streamURL.withCString { url in
+                if let soundfont { return soundfont.withCString { peartube_player_open(handle, url, $0) } }
+                return peartube_player_open(handle, url, nil)
+            }
         }
         if result < 0 { bridgeError(); return }
         resize(view.bounds.size)

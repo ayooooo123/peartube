@@ -26,6 +26,11 @@ data class SourceSpec(
     }
 }
 
+/** Smallest volunteer cache cap in GB. 0 means unlimited. */
+const val MIN_CACHE_MAX_GB = 5
+
+fun clampCacheMaxGb(gb: Int): Int = if (gb in 1 until MIN_CACHE_MAX_GB) MIN_CACHE_MAX_GB else gb
+
 data class Settings(
     val tracker: String = "",
     val mnemonic: String = "",
@@ -110,7 +115,7 @@ data class Settings(
                 bootstrap = json.optJSONArray("bootstrap").strings(),
                 lanDiscovery = json.optBoolean("lanDiscovery", true),
                 privateRouting = json.optBoolean("privateRouting"),
-                cacheMaxGb = json.optInt("cacheMaxGb", 10),
+                cacheMaxGb = clampCacheMaxGb(json.optInt("cacheMaxGb", 10)),
                 metaSources = parsedMetaSources,
                 p2pOnlyMetadata = json.optBoolean("p2pOnlyMetadata", false),
                 seedFullMetadata = json.optBoolean("seedFullMetadata", false),
@@ -239,9 +244,11 @@ data class Status(
     val channel: String = "",
     val writer: String,
     val writable: Boolean = false,
+    val guest: Boolean = false,
     val blobs: String,
     val blobBytes: Long,
     val cachedBytes: Long = 0,
+    val pinnedBytes: Long = 0,
     val cacheMaxBytes: Long = 0,
     val peers: Long,
     val lanPeers: Long,
@@ -255,6 +262,7 @@ data class Status(
     val retransmits: Long = 0,
     val lan: String?,
     val apiUrl: String? = null,
+    val storageDir: String = "",
     val sources: List<SourceInfo> = emptyList(),
     val discoveredSources: List<DiscoveredSource> = emptyList(),
     val reciprocity: Reciprocity = Reciprocity(),
@@ -268,9 +276,11 @@ data class Status(
                 channel = json.optString("channel"),
                 writer = json.optString("writer"),
                 writable = json.optBoolean("writable"),
+                guest = json.optBoolean("guest", false),
                 blobs = json.optString("blobs"),
                 blobBytes = json.optLong("blobBytes"),
                 cachedBytes = json.optLong("cachedBytes"),
+                pinnedBytes = json.optLong("pinnedBytes"),
                 cacheMaxBytes = json.optLong("cacheMaxBytes"),
                 peers = json.optLong("peers"),
                 lanPeers = json.optLong("lanPeers"),
@@ -284,9 +294,141 @@ data class Status(
                 retransmits = json.optLong("retransmits"),
                 lan = json.optString("lan").takeUnless { json.isNull("lan") || it.isEmpty() },
                 apiUrl = json.optString("apiUrl").takeUnless { json.isNull("apiUrl") || it.isEmpty() },
+                storageDir = json.optString("storageDir").trim(),
                 sources = if (srcArr == null) emptyList() else List(srcArr.length()) { SourceInfo.from(srcArr.getJSONObject(it)) },
                 discoveredSources = if (discArr == null) emptyList() else List(discArr.length()) { DiscoveredSource.from(discArr.getJSONObject(it)) },
                 reciprocity = Reciprocity.from(json.optJSONObject("reciprocity")),
+            )
+        }
+    }
+}
+
+data class StorageDirUsage(
+    val name: String,
+    val bytes: Long,
+    val files: Int,
+    val active: Boolean = false,
+)
+
+data class StorageCoreBucket(
+    val count: Int = 0,
+    val nonEmptyCount: Int = 0,
+    val unavailableCount: Int = 0,
+    val localBytes: Long = 0L,
+    val signedBytes: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): StorageCoreBucket {
+            if (json == null) return StorageCoreBucket()
+            return StorageCoreBucket(
+                count = json.optInt("count", 0),
+                nonEmptyCount = json.optInt("nonEmptyCount", 0),
+                unavailableCount = json.optInt("unavailableCount", 0),
+                localBytes = json.optLong("localBytes", 0L),
+                signedBytes = json.optLong("signedBytes", 0L),
+            )
+        }
+    }
+}
+
+data class StorageBreakdown(
+    val activeStorageFolder: String = "",
+    val corestoreDiskBytes: Long = 0L,
+    val blobFileBytes: Long = 0L,
+    val blobFileCount: Int = 0,
+    val sstBytes: Long = 0L,
+    val walBytes: Long = 0L,
+    val rocksdbLiveBytes: Long? = null,
+    val rocksdbDeadEstimateBytes: Long? = null,
+    val totalCores: Int = 0,
+    val unavailableCount: Int = 0,
+    val owned: StorageCoreBucket = StorageCoreBucket(),
+    val kept: StorageCoreBucket = StorageCoreBucket(),
+    val pinned: StorageCoreBucket = StorageCoreBucket(),
+    val pinnedBytes: Long = 0L,
+    val cachedCatalog: StorageCoreBucket = StorageCoreBucket(),
+    val cachedLruUnindexed: StorageCoreBucket = StorageCoreBucket(),
+    val channelOrSystem: StorageCoreBucket = StorageCoreBucket(),
+    val unclassified: StorageCoreBucket = StorageCoreBucket(),
+    val trackersDirs: List<StorageDirUsage> = emptyList(),
+    val storageSubdirs: List<StorageDirUsage> = emptyList(),
+    val androidDirs: List<StorageDirUsage> = emptyList(),
+    val rawJson: String = "{}",
+) {
+    companion object {
+        private fun parseDirs(arr: JSONArray?): List<StorageDirUsage> {
+            if (arr == null) return emptyList()
+            return List(arr.length()) { idx ->
+                val obj = arr.getJSONObject(idx)
+                StorageDirUsage(
+                    name = obj.optString("name"),
+                    bytes = obj.optLong("bytes", 0L),
+                    files = obj.optInt("files", 0),
+                    active = obj.optBoolean("active", false),
+                )
+            }
+        }
+
+        fun from(json: JSONObject, androidDirs: List<StorageDirUsage> = emptyList()): StorageBreakdown {
+            val db = json.optJSONObject("db")
+            val rocksdb = json.optJSONObject("rocksdb")
+            val summary = json.optJSONObject("summary")
+            val cores = json.optJSONObject("cores")
+            val dbAvailable = db?.optBoolean("available", true) ?: false
+            val liveBytes = if (summary != null && !summary.isNull("rocksdbLiveBytes")) {
+                summary.optLong("rocksdbLiveBytes", 0L)
+            } else {
+                null
+            }
+            val deadBytes = if (summary != null && !summary.isNull("rocksdbDeadEstimateBytes")) {
+                summary.optLong("rocksdbDeadEstimateBytes", 0L)
+            } else {
+                null
+            }
+            val combined = JSONObject(json.toString())
+            val androidArr = JSONArray()
+            for (d in androidDirs) {
+                androidArr.put(JSONObject().put("name", d.name).put("bytes", d.bytes).put("files", d.files))
+            }
+            combined.put("androidDirs", androidArr)
+            val corestoreDiskBytes = if (dbAvailable) {
+                db?.optLong("totalBytes", 0L) ?: 0L
+            } else {
+                summary?.optLong("corestoreDiskBytes", rocksdb?.optLong("diskBytes", 0L) ?: 0L) ?: 0L
+            }
+            val blobFileBytes = if (dbAvailable) {
+                db?.optLong("blobFileBytes", 0L) ?: 0L
+            } else {
+                summary?.optLong("blobFileBytes", rocksdb?.optLong("blobBytes", 0L) ?: 0L) ?: 0L
+            }
+            val sstBytes = if (dbAvailable) {
+                db?.optLong("sstBytes", 0L) ?: 0L
+            } else {
+                rocksdb?.optLong("sstBytes", 0L) ?: 0L
+            }
+            return StorageBreakdown(
+                activeStorageFolder = json.optString("activeStorageFolder"),
+                corestoreDiskBytes = corestoreDiskBytes,
+                blobFileBytes = blobFileBytes,
+                blobFileCount = if (dbAvailable) db?.optInt("blobFileCount", 0) ?: 0 else 0,
+                sstBytes = sstBytes,
+                walBytes = if (dbAvailable) db?.optLong("walBytes", 0L) ?: 0L else 0L,
+                rocksdbLiveBytes = liveBytes,
+                rocksdbDeadEstimateBytes = deadBytes,
+                totalCores = cores?.optInt("total", 0) ?: 0,
+                unavailableCount = cores?.optInt("unavailableCount", 0) ?: 0,
+                owned = StorageCoreBucket.from(cores?.optJSONObject("owned")),
+                kept = StorageCoreBucket.from(cores?.optJSONObject("kept")),
+                pinned = StorageCoreBucket.from(cores?.optJSONObject("pinned")),
+                pinnedBytes = summary?.optLong("pinnedBytes", 0L) ?: 0L,
+                cachedCatalog = StorageCoreBucket.from(cores?.optJSONObject("cachedCatalog")),
+                cachedLruUnindexed = StorageCoreBucket.from(cores?.optJSONObject("cachedLruUnindexed")),
+                channelOrSystem = StorageCoreBucket.from(cores?.optJSONObject("channelOrSystem")),
+                unclassified = StorageCoreBucket.from(cores?.optJSONObject("unclassified")),
+                trackersDirs = parseDirs(json.optJSONArray("trackersDirs")),
+                storageSubdirs = parseDirs(json.optJSONArray("storageSubdirs")),
+                androidDirs = androidDirs,
+                rawJson = combined.toString(2),
             )
         }
     }
@@ -322,6 +464,7 @@ data class Entry(
     val sha256: String,
     val local: Boolean,
     val cachedBytes: Long = 0,
+    val pinned: Boolean = false,
     val isPrivate: Boolean = false,
     val epoch: Long = 0,
     val locked: Boolean = false,
@@ -336,6 +479,13 @@ data class Entry(
     val baseTitle: String = "",
     val year: String? = null,
     val music: MusicMeta? = null,
+    // Live swarm availability from /v1/entries. `playable` is null on older engines that never emit it;
+    // `swarmState` is 'settled', 'discovering' (a lookup runs, see `lookupRuns`) or 'idle' (none runs). An absent
+    // field or an unknown value reads like 'idle': it claims nothing and keeps the structural playability rules.
+    val playable: Boolean? = null,
+    val seeders: Int = 0,
+    val swarmState: String = "idle",
+    val healthOpen: Boolean = false,
 ) {
     val isEpisode: Boolean get() = season != null && episode != null
     val episodeLabel: String get() = if (season != null && episode != null) "S%02dE%02d".format(Locale.ROOT, season, episode) else "Movie"
@@ -350,6 +500,7 @@ data class Entry(
             sha256 = json.optString("sha256"),
             local = json.optBoolean("local"),
             cachedBytes = json.optLong("cachedBytes"),
+            pinned = json.optBoolean("pinned"),
             isPrivate = json.optBoolean("private"),
             epoch = json.optLong("epoch"),
             locked = json.optBoolean("locked"),
@@ -364,6 +515,52 @@ data class Entry(
             baseTitle = json.optString("baseTitle", json.getString("title")),
             year = if (json.isNull("year")) null else json.optString("year").takeIf { it.isNotEmpty() },
             music = MusicMeta.from(json.optJSONObject("music")),
+            playable = if (json.has("playable") && !json.isNull("playable")) json.optBoolean("playable", false) else null,
+            seeders = json.optInt("seeders", 0),
+            swarmState = json.optString("swarmState", "idle"),
+            healthOpen = json.optBoolean("open", false),
+        )
+    }
+}
+
+/** A library entry the user asked to keep on this device. `localBytes` is what is held now, `size` the whole file. */
+data class PinnedItem(
+    val key: String,
+    val id: String,
+    val title: String,
+    val size: Long,
+    val localBytes: Long,
+    val at: Long,
+) {
+    companion object {
+        fun from(json: JSONObject) = PinnedItem(
+            key = json.optString("key"),
+            id = json.optString("id"),
+            title = json.optString("title"),
+            size = json.optLong("size", 0L),
+            localBytes = json.optLong("localBytes", 0L),
+            at = json.optLong("at", 0L),
+        )
+    }
+}
+
+/** Pins whose file is still downloading to this device. */
+internal fun downloadingPins(pins: List<PinnedItem>): List<PinnedItem> =
+    pins.filter { it.size > 0L && it.localBytes < it.size }
+
+/** Mirror downloads and the subset with a complete copy in the library on this device. */
+data class StagedCopies(
+    val files: Int,
+    val bytes: Long,
+    val copyBytes: Long,
+    val droppedBytes: Long,
+) {
+    companion object {
+        fun from(json: JSONObject) = StagedCopies(
+            files = json.optInt("files", 0),
+            bytes = json.optLong("bytes", 0L),
+            copyBytes = json.optLong("copyBytes", 0L),
+            droppedBytes = json.optLong("droppedBytes", 0L),
         )
     }
 }
@@ -1111,30 +1308,277 @@ data class PairJoining(
     }
 }
 
+data class PairPhoneConnected(
+    val phoneName: String = "",
+    val ownerPub: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairPhoneConnected? {
+            if (json == null) return null
+            val phoneName = json.optString("phoneName")
+            val ownerPub = json.optString("ownerPub")
+            if (phoneName.isBlank() && ownerPub.isBlank()) return null
+            return PairPhoneConnected(
+                phoneName = phoneName.ifBlank { "PearTube Phone" },
+                ownerPub = ownerPub,
+            )
+        }
+    }
+}
+
+data class PairAccepting(
+    val requestId: String = "",
+    val sessionId: String = "",
+    val sasCode: String = "",
+    val deviceName: String = "",
+    val peerKey: String = "",
+    val state: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairAccepting? {
+            if (json == null) return null
+            val requestId = json.optString("requestId")
+            val sessionId = json.optString("sessionId")
+            val sasCode = json.optString("sasCode")
+            if (requestId.isBlank() && sessionId.isBlank() && sasCode.isBlank()) return null
+            return PairAccepting(
+                requestId = requestId,
+                sessionId = sessionId,
+                sasCode = sasCode,
+                deviceName = json.optString("deviceName").ifBlank { "PearTube TV" },
+                peerKey = json.optString("peerKey"),
+                state = json.optString("state"),
+            )
+        }
+    }
+}
+
+data class PairEvent(
+    val type: String = "",
+    val role: String = "",
+    val sessionId: String = "",
+    val requestId: String = "",
+    val code: String = "",
+    val phoneName: String = "",
+    val deviceName: String = "",
+    val ownerPub: String = "",
+    val peerKey: String = "",
+    val channelKey: String = "",
+    val accountKey: String = "",
+    val inviterName: String = "",
+    val reopenNeeded: Boolean = false,
+    val step: String = "",
+    val reason: String = "",
+    val rolledBack: Boolean = false,
+    val at: Long = 0L,
+) {
+    companion object {
+        fun from(json: JSONObject?): PairEvent? {
+            if (json == null) return null
+            val type = json.optString("type").trim()
+            if (type.isEmpty()) return null
+            return PairEvent(
+                type = type,
+                role = json.optString("role"),
+                sessionId = json.optString("sessionId"),
+                requestId = json.optString("requestId"),
+                code = json.optString("code").ifBlank { json.optString("sasCode") },
+                phoneName = json.optString("phoneName"),
+                deviceName = json.optString("deviceName"),
+                ownerPub = json.optString("ownerPub"),
+                peerKey = json.optString("peerKey"),
+                channelKey = json.optString("channelKey"),
+                accountKey = json.optString("accountKey"),
+                inviterName = json.optString("inviterName"),
+                reopenNeeded = json.optBoolean("reopenNeeded", false),
+                step = json.optString("step"),
+                reason = json.optString("reason"),
+                rolledBack = json.optBoolean("rolledBack", false),
+                at = json.optLong("at", 0L).coerceAtLeast(0L),
+            )
+        }
+    }
+}
+
 data class PairStatus(
     val active: Boolean = false,
+    val mode: String = "",
     val sessionId: String = "",
     val uri: String = "",
+    val qrPayload: String = "",
     val code: String = "",
     val expiresAt: Long = 0L,
+    val state: String = "",
+    val sasCode: String = "",
+    val phoneConnected: PairPhoneConnected? = null,
     val pendingRequest: PairPendingRequest? = null,
     val joining: PairJoining? = null,
+    val accepting: PairAccepting? = null,
+    val lastEvent: PairEvent? = null,
 ) {
+    val effectiveQrPayload: String get() = qrPayload.ifBlank { uri }
+
     companion object {
         fun from(json: JSONObject?): PairStatus {
             if (json == null) return PairStatus()
             return PairStatus(
                 active = json.optBoolean("active", false),
+                mode = json.optString("mode"),
                 sessionId = json.optString("sessionId"),
                 uri = json.optString("uri"),
+                qrPayload = json.optString("qrPayload"),
                 code = json.optString("code"),
                 expiresAt = json.optLong("expiresAt", 0L).coerceAtLeast(0L),
+                state = json.optString("state"),
+                sasCode = json.optString("sasCode"),
+                phoneConnected = PairPhoneConnected.from(json.optJSONObject("phoneConnected")),
                 pendingRequest = PairPendingRequest.from(json.optJSONObject("pendingRequest")),
                 joining = PairJoining.from(json.optJSONObject("joining")),
+                accepting = PairAccepting.from(json.optJSONObject("accepting")),
+                lastEvent = PairEvent.from(json.optJSONObject("lastEvent")),
             )
         }
     }
 }
+
+data class PairAcceptResult(
+    val mode: String = "candidate",
+    val requestId: String = "",
+    val sessionId: String = "",
+    val sasCode: String = "",
+    val deviceName: String = "PearTube TV",
+    val peerKey: String = "",
+    val state: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairAcceptResult {
+            if (json == null) return PairAcceptResult()
+            return PairAcceptResult(
+                mode = json.optString("mode", "candidate"),
+                requestId = json.optString("requestId"),
+                sessionId = json.optString("sessionId"),
+                sasCode = json.optString("sasCode"),
+                deviceName = json.optString("deviceName").ifBlank { "PearTube TV" },
+                peerKey = json.optString("peerKey"),
+                state = json.optString("state"),
+            )
+        }
+    }
+}
+
+data class PairCandidateApproveResult(
+    val approved: Boolean = false,
+    val linked: Boolean = false,
+    val reason: String = "",
+    val rolledBack: Boolean = false,
+    val sasCode: String = "",
+    val deviceName: String = "",
+    val channelKey: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject?): PairCandidateApproveResult {
+            if (json == null) return PairCandidateApproveResult()
+            val linked = json.optBoolean("linked", false)
+            return PairCandidateApproveResult(
+                approved = json.optBoolean("approved", linked),
+                linked = linked,
+                reason = json.optString("reason"),
+                rolledBack = json.optBoolean("rolledBack", false),
+                sasCode = json.optString("sasCode"),
+                deviceName = json.optString("deviceName"),
+                channelKey = json.optString("channelKey"),
+            )
+        }
+    }
+}
+
+data class CandidatePairUri(
+    val uri: String,
+    val token: String,
+    val peerKey: String,
+    val lanHost: String = "",
+    val lanPort: Int = 0,
+)
+
+private val PAIR_CANDIDATE_URI_RE = Regex("^peartube:(?://)?pair/([^?#]+)(?:\\?([^#]*))?$", RegexOption.IGNORE_CASE)
+private val HEX64_LOWER_RE = Regex("^[0-9a-f]{64}$")
+private val BASE64URL_RE = Regex("^[A-Za-z0-9_-]+$")
+
+private fun base64UrlDecodedByteLength(token: String): Int? {
+    if (token.isEmpty() || !BASE64URL_RE.matches(token)) return null
+    val mod = token.length % 4
+    if (mod == 1) return null
+    return (token.length / 4) * 3 + when (mod) {
+        2 -> 1
+        3 -> 2
+        else -> 0
+    }
+}
+
+/**
+ * Strictly validates a QR-only candidate pairing URI (`peartube://pair/<token>?m=c&pk=<64-hex>`).
+ * Rejects short codes (`PT-…`, 8-char codes), inviter-mode URIs without `m=c`, missing/invalid `pk`,
+ * or tokens that do not decode to the 48-byte `(sessionId[16] || candidateSecret[32])` payload.
+ */
+fun parseCandidatePairUri(raw: String): Result<CandidatePairUri> {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return Result.failure(IllegalArgumentException("Scan the QR code shown on your TV."))
+    }
+    val match = PAIR_CANDIDATE_URI_RE.matchEntire(trimmed)
+        ?: return Result.failure(IllegalArgumentException("Candidate pairing requires a QR code from your TV."))
+    val token = match.groupValues[1].trim()
+    val queryRaw = match.groupValues[2]
+    val decodedLen = base64UrlDecodedByteLength(token)
+    if (decodedLen != 48) {
+        return Result.failure(IllegalArgumentException("Malformed TV pairing QR payload."))
+    }
+    val query = LinkedHashMap<String, String>()
+    if (queryRaw.isNotBlank()) {
+        for (part in queryRaw.split('&')) {
+            if (part.isEmpty()) continue
+            val eq = part.indexOf('=')
+            val k = (if (eq >= 0) part.substring(0, eq) else part).trim()
+            val v = if (eq >= 0) part.substring(eq + 1).trim() else ""
+            if (k.isNotEmpty()) query[k] = v
+        }
+    }
+    val mode = query["m"] ?: query["mode"] ?: ""
+    val isCandidate = mode.equals("c", ignoreCase = true) || mode.equals("candidate", ignoreCase = true)
+    if (!isCandidate) {
+        return Result.failure(IllegalArgumentException("This QR code is not a TV candidate link code."))
+    }
+    val pk = (query["pk"] ?: "").trim().lowercase(Locale.ROOT)
+    if (!HEX64_LOWER_RE.matches(pk)) {
+        return Result.failure(IllegalArgumentException("TV pairing QR code is missing a valid 64-hex peer key."))
+    }
+    var lanHost = ""
+    var lanPort = 0
+    val rawLan = query["lan"].orEmpty()
+    if (rawLan.isNotBlank()) {
+        val decodedLan = runCatching { java.net.URLDecoder.decode(rawLan, "UTF-8") }.getOrDefault(rawLan)
+        val colon = decodedLan.lastIndexOf(':')
+        if (colon > 0) {
+            lanHost = decodedLan.substring(0, colon).trim()
+            lanPort = decodedLan.substring(colon + 1).trim().toIntOrNull() ?: 0
+        }
+    }
+    return Result.success(
+        CandidatePairUri(
+            uri = trimmed,
+            token = token,
+            peerKey = pk,
+            lanHost = lanHost,
+            lanPort = lanPort,
+        ),
+    )
+}
+
+fun formatSasSpaced(code: String): String =
+    code.filter { it.isDigit() }.toCharArray().joinToString(" ")
+
+fun formatSasAccessible(code: String): String =
+    code.filter { it.isDigit() }.toCharArray().joinToString(", ")
 
 data class RecoveryPhraseDraft(
     val mnemonic: String,
@@ -1299,6 +1743,13 @@ data class PendingCast(
     val externalTarget: ExternalCastTarget? = null,
     val externalCandidate: ExternalCandidate? = null,
     val watchQualities: List<VideoQualityOption> = emptyList(),
+    val isAudio: Boolean = false,
+    val artist: String = "",
+    val album: String = "",
+    val artUrl: String = "",
+    val streamUserAgent: String = "",
+    val externalVideoId: String = "",
+    val musicTrack: TrackItem? = null,
 )
 
 data class WatchProgress(
@@ -1307,13 +1758,33 @@ data class WatchProgress(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAt: Long,
+    /** The furthest position ever reached. Chapter watched marks read it; resume never does. */
+    val furthestMs: Long = positionMs,
 ) {
     val partial: Boolean get() = positionMs > 0 && (durationMs <= 0 || positionMs < durationMs - 10_000)
-    fun json() = JSONObject().put("entryKey", entryKey).put("id", id)
+    /** The local record. [furthestMs] stays on the device: account payloads use [accountJson]. */
+    fun json(): JSONObject = accountJson().put("furthestMs", furthestMs)
+    /** The account sync payload: the resume point only, never the furthest position. */
+    fun accountJson(): JSONObject = JSONObject().put("entryKey", entryKey).put("id", id)
         .put("positionMs", positionMs).put("durationMs", durationMs).put("updatedAt", updatedAt)
     companion object {
-        fun from(json: JSONObject) = WatchProgress(json.getString("entryKey"), json.getString("id"),
-            json.optLong("positionMs"), json.optLong("durationMs"), json.optLong("updatedAt"))
+        fun from(json: JSONObject): WatchProgress {
+            val positionMs = json.optLong("positionMs")
+            return WatchProgress(json.getString("entryKey"), json.getString("id"),
+                positionMs, json.optLong("durationMs"), json.optLong("updatedAt"),
+                maxOf(positionMs, json.optLong("furthestMs")))
+        }
+
+        /** The next record for [entryKey]: the resume point moves freely, the furthest position only rises. */
+        fun next(prev: WatchProgress?, entryKey: String, id: String, positionMs: Long, durationMs: Long, now: Long) =
+            WatchProgress(entryKey, id, positionMs, durationMs, now, maxOf(prev?.furthestMs ?: 0L, positionMs))
+
+        /** Raises each record's furthest position from [furthest] (the sealed device-local copy); resume points stay. */
+        fun withFurthest(history: Map<String, WatchProgress>, furthest: Map<String, Long>): Map<String, WatchProgress> =
+            history.mapValues { (k, p) ->
+                val f = furthest[k] ?: 0L
+                if (f > p.furthestMs) p.copy(furthestMs = f) else p
+            }
     }
 }
 
@@ -1472,6 +1943,40 @@ data class VideoChapter(
     }
 }
 
+/**
+ * Sprite sheets of small frames at a fixed interval (YouTube storyboards). [sheets] are loopback
+ * `/v1/discover/thumb/:token` paths, so the frames take the same private route as Discover thumbnails.
+ */
+data class VideoStoryboard(
+    val width: Int,
+    val height: Int,
+    val cols: Int,
+    val rows: Int,
+    val count: Int,
+    val intervalMs: Long,
+    val sheets: List<String>,
+) {
+    companion object {
+        fun from(json: JSONObject?): VideoStoryboard? {
+            if (json == null) return null
+            val sheetsArr = json.optJSONArray("sheets") ?: return null
+            val sheets = (0 until sheetsArr.length()).map { sheetsArr.optString(it).trim() }
+            val sb = VideoStoryboard(
+                width = json.optInt("width"),
+                height = json.optInt("height"),
+                cols = json.optInt("cols"),
+                rows = json.optInt("rows"),
+                count = json.optInt("count"),
+                intervalMs = json.optLong("intervalMs"),
+                sheets = sheets,
+            )
+            val valid = sb.width > 0 && sb.height > 0 && sb.cols > 0 && sb.rows > 0 && sb.count > 0 &&
+                sb.intervalMs > 0 && sheets.isNotEmpty() && sheets.none { it.isEmpty() }
+            return sb.takeIf { valid }
+        }
+    }
+}
+
 data class VideoSubtitleTrack(
     val lang: String,
     val name: String = "",
@@ -1547,7 +2052,12 @@ data class DiscoverWatchResult(
     val chapters: List<VideoChapter> = emptyList(),
     val subtitles: List<VideoSubtitleTrack> = emptyList(),
     val related: List<DiscoverItem> = emptyList(),
+    val storyboard: VideoStoryboard? = null,
 ) {
+    /** A YouTube reply without frames: the player asks for them in the background after playback starts. */
+    val wantsStoryboardFollowUp: Boolean
+        get() = storyboard == null && webpageUrl.isNotBlank() && source.trim().equals("youtube", ignoreCase = true)
+
     companion object {
         fun from(json: JSONObject): DiscoverWatchResult {
             val qualitiesArr = json.optJSONArray("qualities")
@@ -1602,6 +2112,7 @@ data class DiscoverWatchResult(
                 chapters = chapters,
                 subtitles = subtitles,
                 related = related,
+                storyboard = VideoStoryboard.from(json.optJSONObject("storyboard")),
             )
         }
     }

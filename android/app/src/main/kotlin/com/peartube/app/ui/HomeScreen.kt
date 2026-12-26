@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -70,6 +71,9 @@ import com.peartube.app.AppModel
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.Entry
 import com.peartube.app.ExternalImageCache
+import com.peartube.app.FollowedChannel
+import com.peartube.app.HomeScope
+import com.peartube.app.ListenTab
 import com.peartube.app.LibraryCatalog
 import com.peartube.app.LibraryKind
 import com.peartube.app.LibraryTile
@@ -93,6 +97,8 @@ import com.peartube.app.imdbBackdropUrl
 import com.peartube.app.imdbHeroBackdropUrl
 import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
+import com.peartube.app.resolveCinemaHeroImageCandidates
+import com.peartube.app.isSaved
 import com.peartube.app.plural
 import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.sleeveHash
@@ -101,13 +107,6 @@ import com.peartube.app.tileStateLabel
 import com.peartube.app.toTrackItems
 import com.peartube.shared.formatBytes
 import java.util.Locale
-
-private enum class HomeScope(val label: String) {
-    All("All"),
-    Music("Music"),
-    Liked("Liked"),
-    Watch("Watch"),
-}
 
 private data class QuickGridTile(
     val id: String,
@@ -156,17 +155,22 @@ fun HomeScreen(
     topPadding: Dp = 0.dp,
     heroTopInset: Dp = 64.dp,
     bottomPadding: Dp = 24.dp,
+    onHeroBleedChanged: (Boolean) -> Unit = {},
+    scope: HomeScope = HomeScope.Music,
 ) {
     val settings by model.settings.collectAsState()
     val status by model.status.collectAsState()
     val entries by model.entries.collectAsState()
     val history by model.watchHistory.collectAsState()
     val musicState by model.musicState.collectAsState()
-    val likedSongs by model.likedSongs.collectAsState()
+    val storedLikes by model.likedSongs.collectAsState()
+    val likedSongs = remember(storedLikes, catalog) { catalog.distinctSongs(storedLikes) }
     val recentSongs by model.recentSongs.collectAsState()
     val musicMood by model.musicDiscoverMood.collectAsState()
     val musicDiscover by model.musicDiscoverData.collectAsState()
     val musicDiscoverLoading by model.musicDiscoverLoading.collectAsState()
+    val globalRadioLoading by model.globalRadioLoading.collectAsState()
+    val globalRadioSubtitle by model.globalRadioSubtitle.collectAsState()
     val cinemaData by model.cinemaDiscoverData.collectAsState()
     val cinemaLoading by model.cinemaDiscoverLoading.collectAsState()
     val homeCatalogShelves by model.homeCatalogShelves.collectAsState()
@@ -174,13 +178,16 @@ fun HomeScreen(
     val recentWatches by model.recentWatches.collectAsState()
     val haptics = LocalHapticFeedback.current
 
-    var scope by rememberSaveable { mutableStateOf(HomeScope.All) }
     var showAllPorchPeople by rememberSaveable { mutableStateOf(false) }
+    val savedTrackCount = remember(catalog.allTracks) { catalog.allTracks.count { isSaved(it.entry) } }
 
     LaunchedEffect(settings.privateRouting, musicDiscover) {
         if (!settings.privateRouting && musicDiscover == null && !musicDiscoverLoading) {
             model.loadMusicDiscover()
         }
+    }
+    LaunchedEffect(likedSongs.size, recentSongs.size, catalog.allTracks.size) {
+        model.refreshGlobalRadioSubtitle()
     }
     LaunchedEffect(settings.privateRouting, cinemaData) {
         if (!settings.privateRouting && cinemaData == null && !cinemaLoading) {
@@ -192,7 +199,7 @@ fun HomeScreen(
         model.refreshBecauseYouWatchedShelves(force = false)
     }
 
-    val likedIds = remember(likedSongs) { likedSongs.map { it.id }.toHashSet() }
+    val likedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
     val activeTrackId = musicState.currentTrack?.let { cur ->
         canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
     }
@@ -226,15 +233,14 @@ fun HomeScreen(
         becauseYouWatchedShelves.take(3)
     }
     // Wave 2 #4: The Porch — one equal slot per followed channel ordered by latest drop, zero probes.
-    val allPorchRows = remember(catalog.tiles, entries, status, settings) {
-        buildPorchRows(catalog, entries, status, settings)
-    }
-    val scopedPorchRows = remember(allPorchRows, scope) {
-        when (scope) {
-            HomeScope.Music -> allPorchRows.filter { it.featuredTile.kind == LibraryKind.Album }
-            HomeScope.Watch -> allPorchRows.filter { it.featuredTile.kind != LibraryKind.Album }
-            else -> allPorchRows
+    val followedChannels by model.followedChannels.collectAsState()
+    val scopedPorchRows = remember(catalog.tiles, entries, followedChannels, scope) {
+        val kind = when (scope) {
+            HomeScope.Music -> PorchKind.Music
+            HomeScope.Watch -> PorchKind.Video
+            else -> PorchKind.Any
         }
+        buildPorchRows(catalog, entries, followedChannels, kind)
     }
     val films = remember(catalog.movies, catalog.series) {
         (catalog.movies + catalog.series).sortedBy { it.title.lowercase() }
@@ -270,7 +276,12 @@ fun HomeScreen(
     }
 
     val homeArtists = remember(catalog.albums, musicDiscover) {
-        buildMusicArtists(catalog, musicDiscover?.artists.orEmpty(), model, onOpenArtist)
+        buildMusicArtists(
+            catalog,
+            musicDiscover?.artists.orEmpty(),
+            onOpenSuggestedArtist = { model.openExternalArtist(name = it.name, artUrl = it.artUrl) },
+            onOpenArtist = onOpenArtist,
+        )
     }
 
     val cinemaSpotlight: CinemaSpotlight? = remember(startedVideos, films, catalog.clips, cinemaData) {
@@ -301,34 +312,6 @@ fun HomeScreen(
 
     val contentTop = if (topPadding > 0.dp) topPadding else heroTopInset
 
-    if (scope == HomeScope.Liked) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = contentTop),
-        ) {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { scope = it },
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                LikedSongsContent(
-                    model = model,
-                    catalog = catalog,
-                    onOpenAlbum = onOpenAlbum,
-                    onOpenArtist = onOpenArtist,
-                    topPadding = 4.dp,
-                    bottomPadding = bottomPadding,
-                    showHeader = true,
-                    onExploreMusic = { scope = HomeScope.Music },
-                )
-            }
-        }
-        return
-    }
-
     if (!hasAnyContent && !musicDiscoverLoading && !cinemaLoading) {
         Box(
             Modifier
@@ -353,7 +336,7 @@ fun HomeScreen(
                     text = if (settings.hasSources && status == null) {
                         "Connecting to your channels…"
                     } else {
-                        "Explore Watch, Listen, or Find, or paste a link to add to your library."
+                        "Explore Music, Watch, or Search, or paste a link to add to your library."
                     },
                     color = Dim,
                     fontSize = 14.sp,
@@ -409,9 +392,22 @@ fun HomeScreen(
     }
 
     val showMusic = scope == HomeScope.All || scope == HomeScope.Music
+    val jumpBack = remember(showMusic, catalog.albums, recentSongs) {
+        if (showMusic) jumpBackInAlbum(catalog, recentSongs) else null
+    }
     val showWatch = scope == HomeScope.All || scope == HomeScope.Watch
     val showFullBleedStage = showWatch && stageItems.isNotEmpty()
     val listState = rememberLazyListState()
+    val heroBleedActive by remember(showFullBleedStage) {
+        derivedStateOf {
+            showFullBleedStage &&
+                listState.firstVisibleItemIndex == 0 &&
+                listState.firstVisibleItemScrollOffset < 220
+        }
+    }
+    LaunchedEffect(heroBleedActive) {
+        onHeroBleedChanged(heroBleedActive)
+    }
     LaunchedEffect(showFullBleedStage) {
         if (showFullBleedStage && listState.firstVisibleItemIndex <= 1) {
             listState.scrollToItem(0)
@@ -459,74 +455,69 @@ fun HomeScreen(
             }
         }
 
-        // Band 1: Unboxed editorial mode tabs (All · Music · Liked · Watch)
-        item(key = "home-scope-pills") {
-            HomeScopeStrip(
-                selected = scope,
-                likedCount = likedSongs.size,
-                onSelect = { scope = it },
-            )
-        }
-
-        // Band 2: Show Kopuz-inspired Resume Music banner only when music was paused for a video
-        // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
-        val curTrack = musicState.currentTrack
-        if (showMusic && curTrack != null && musicState.pausedForVideo) {
-            item(key = "home-resume-music") {
-                val trackId = canonicalSongId(curTrack.title, curTrack.artist, curTrack.key, curTrack.externalVideoId)
-                ResumeMusicCard(
-                    state = musicState,
-                    liked = trackId in likedIds,
-                    onOpenPlayer = onOpenMusicPlayer,
-                    onTogglePlay = { model.music.togglePlayPause() },
-                    onToggleLike = { model.toggleLikeTrack(curTrack) },
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                )
-            }
-        }
-
-        // Band 3: Editorial Vinyl Rotation Shelf (1:1 large borderless record sleeves instead of cramped 2x3 boxes)
-        if (showMusic && quickGridTiles.isNotEmpty()) {
-            item(key = "home-quick-grid") {
-                EditorialVinylRotationShelf(
-                    tiles = quickGridTiles,
-                    onSeeAll = { model.selectRoom(Room.Listen) },
-                )
-            }
-        }
-
-        // Wave 2 #3 (Watch scope): Night Table Cinema Seat surfaces directly at the top when in Watch scope
-        if (scope == HomeScope.Watch && cinemaSeat != null) {
-            item(key = "home-cinema-seat-watch") {
-                CinemaSeatCard(
-                    info = cinemaSeat,
-                    onResume = {
-                        model.playEntryOrCascade(
-                            entry = cinemaSeat.entry,
-                            tile = cinemaSeat.tile,
-                            startPositionMs = cinemaSeat.progress.positionMs,
-                        )
+        // Music room, design frame 1: Jump back in, Albums you like, Quick Picks, Artists, then the older shelves.
+        if (jumpBack != null) {
+            item(key = "home-jump-back-in") {
+                JumpBackInCard(
+                    album = jumpBack,
+                    onOpen = { onOpenAlbum(jumpBack.key) },
+                    onPlay = { shuffle ->
+                        val tracks = jumpBack.toTrackItems()
+                        if (tracks.isNotEmpty()) {
+                            model.music.playTrackList(tracks, if (shuffle) -1 else 0, jumpBack.album.ifBlank { jumpBack.title }, shuffleOn = shuffle)
+                        }
                     },
-                    onOpenTitle = { onOpenTitle(cinemaSeat.tile.key) },
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
         }
-
-        // Wave 2 #4: The Porch ("From People You Follow") — one equal slot per followed person
-        if (scopedPorchRows.isNotEmpty()) {
-            item(key = "home-the-porch") {
-                ThePorchSection(
-                    rows = scopedPorchRows,
-                    expanded = showAllPorchPeople,
-                    onToggleExpanded = { showAllPorchPeople = !showAllPorchPeople },
-                    onOpenAlbum = onOpenAlbum,
-                    onOpenTitle = onOpenTitle,
-                )
+        if (showMusic) {
+            item(key = "home-albums-you-like") {
+                val liked = remember(catalog.albums, likedIds) { catalog.albums.filter { isAlbumLiked(it, likedIds) } }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(
+                        title = "Albums you like",
+                        actionLabel = "See all",
+                        onAction = { model.openMusicLibrary(ListenTab.Liked) },
+                    )
+                    if (liked.isEmpty()) {
+                        Text(
+                            text = "No liked albums yet. Tap the heart on a song.",
+                            color = Dim,
+                            fontSize = 14.sp,
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            items(liked, key = { "liked-alb-${it.key}" }) { album ->
+                                AlbumShelfCard(
+                                    album = album,
+                                    onOpen = { onOpenAlbum(album.key) },
+                                    onPlay = {
+                                        val tracks = album.toTrackItems()
+                                        if (tracks.isNotEmpty()) {
+                                            model.music.playTrackList(tracks, 0, album.album.ifBlank { album.title }, shuffleOn = false)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        model.openPeek(PeekTarget.LibraryAlbum(album))
+                                    },
+                                    modifier = Modifier.width(138.dp),
+                                    showPlayOverlay = false,
+                                    showStateLine = false,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Band 4: Compact Quick Picks launchpad preview (full Mood Explorer lives in Listen)
+        // Band 4: Quick Picks with its mood chips (they moved here from Listen › For You)
         if (showMusic && (quickPickTracks.isNotEmpty() || (!settings.privateRouting && musicDiscoverLoading))) {
             item(key = "home-quick-picks") {
                 QuickPicksPagerSection(
@@ -535,7 +526,7 @@ fun HomeScreen(
                     activeTrackId = activeTrackId,
                     likedIds = likedIds,
                     loading = musicDiscoverLoading,
-                    showMoodPills = false,
+                    showMoodPills = true,
                     selectedMood = musicMood,
                     privateRouting = settings.privateRouting,
                     onSelectMood = { model.loadMusicDiscover(mood = it, query = "") },
@@ -574,8 +565,131 @@ fun HomeScreen(
                             ),
                         )
                     },
-                    actionLabel = "Listen",
-                    onAction = { model.selectRoom(Room.Listen) },
+                    actionLabel = "Library",
+                    onAction = { model.openMusicLibrary() },
+                )
+            }
+        }
+
+        // Band 6: Artists (Kopuz circular portraits)
+        if (showMusic && homeArtists.isNotEmpty()) {
+            item(key = "home-artists") {
+                ArtistsCircleShelfSection(
+                    title = "Artists",
+                    artists = homeArtists,
+                    actionLabel = "See all",
+                    onAction = { model.openMusicLibrary(ListenTab.Artists) },
+                )
+            }
+        }
+
+        // Band 1.4: Upfront 1-tap Global Radio Play/Shuffle hero
+        if (showMusic) {
+            item(key = "home-global-radio-hero") {
+                GlobalRadioHeroCard(
+                    musicState = musicState,
+                    subtitle = globalRadioSubtitle,
+                    loading = globalRadioLoading,
+                    privateRouting = settings.privateRouting,
+                    onPlayRadio = { model.startGlobalRadio(freshMix = true) },
+                    onShuffleFreshMix = { model.startGlobalRadio(freshMix = true) },
+                    onTogglePlayPause = { model.music.togglePlayPause() },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+
+        // Band 1.5: Instant 1-tap Music Launchpad (Search Music, Resume, Shuffle Liked, Saved on Device)
+        val curTrack = musicState.currentTrack
+        val pausedForVideoTrack = if (showMusic && musicState.pausedForVideo) curTrack else null
+        if (showMusic) {
+            item(key = "home-fast-music-launch") {
+                MusicFastLaunchStrip(
+                    musicState = musicState,
+                    likedCount = likedSongs.size,
+                    savedTrackCount = savedTrackCount,
+                    recentSongs = recentSongs,
+                    showSearchBar = scope == HomeScope.Music,
+                    hideResumeChip = pausedForVideoTrack != null,
+                    onSearchMusic = { model.openMusicSearch() },
+                    onResumeMusic = { model.music.play() },
+                    onShuffleLiked = { model.shuffleLikedMusic() },
+                    onPlaySaved = { model.playSavedLibraryMusic(shuffle = true) },
+                    onReplayRecent = {
+                        if (recentSongs.isNotEmpty()) {
+                            model.playSavedSongsList(
+                                songs = recentSongs.take(12),
+                                startIndex = 0,
+                                sourceLabel = "Listen Again",
+                                shuffleOn = false,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+
+        // Band 2: Show Kopuz-inspired Resume Music banner when music was paused for a video
+        // (avoids duplicating the active track already displayed in the floating MiniPlayerDock).
+        if (pausedForVideoTrack != null) {
+            item(key = "home-resume-music") {
+                val trackId = canonicalSongId(pausedForVideoTrack.title, pausedForVideoTrack.artist, pausedForVideoTrack.key, pausedForVideoTrack.externalVideoId)
+                ResumeMusicCard(
+                    state = musicState,
+                    liked = trackId in likedIds,
+                    onOpenPlayer = onOpenMusicPlayer,
+                    onTogglePlay = { model.music.togglePlayPause() },
+                    onToggleLike = { model.toggleLikeTrack(pausedForVideoTrack) },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+
+        // Band 3: In Music scope show compact 2-column Jump Back In grid (6 targets above the fold,
+        // zero horizontal scrolling); in All scope keep the Editorial Vinyl Rotation Shelf.
+        if (showMusic && quickGridTiles.isNotEmpty()) {
+            item(key = "home-quick-grid") {
+                if (scope == HomeScope.Music) {
+                    QuickAccessTwoColumnGrid(
+                        tiles = quickGridTiles,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                } else {
+                    EditorialVinylRotationShelf(
+                        tiles = quickGridTiles,
+                        onSeeAll = { model.openMusicLibrary(ListenTab.Albums) },
+                    )
+                }
+            }
+        }
+
+        // Wave 2 #3 (Watch scope): Night Table Cinema Seat surfaces directly at the top when in Watch scope
+        if (scope == HomeScope.Watch && cinemaSeat != null) {
+            item(key = "home-cinema-seat-watch") {
+                CinemaSeatCard(
+                    info = cinemaSeat,
+                    onResume = {
+                        model.playEntryOrCascade(
+                            entry = cinemaSeat.entry,
+                            tile = cinemaSeat.tile,
+                            startPositionMs = cinemaSeat.progress.positionMs,
+                        )
+                    },
+                    onOpenTitle = { onOpenTitle(cinemaSeat.tile.key) },
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+        }
+
+        // Wave 2 #4: The Porch ("From People You Follow") — one equal slot per followed person
+        if (scopedPorchRows.isNotEmpty()) {
+            item(key = "home-the-porch") {
+                ThePorchSection(
+                    rows = scopedPorchRows,
+                    expanded = showAllPorchPeople,
+                    onToggleExpanded = { showAllPorchPeople = !showAllPorchPeople },
+                    onOpenAlbum = onOpenAlbum,
+                    onOpenTitle = onOpenTitle,
                 )
             }
         }
@@ -613,18 +727,6 @@ fun HomeScreen(
             }
         }
 
-        // Band 6: Artists (Kopuz circular portraits)
-        if (showMusic && homeArtists.isNotEmpty()) {
-            item(key = "home-artists") {
-                ArtistsCircleShelfSection(
-                    title = "Artists",
-                    artists = homeArtists,
-                    actionLabel = "See all",
-                    onAction = { model.selectRoom(Room.Listen) },
-                )
-            }
-        }
-
         // Band 7: Albums (1:1 borderless covers — library + Discover albums)
         if (showMusic && (homeAlbums.isNotEmpty() || discoverAlbums.isNotEmpty())) {
             item(key = "home-albums") {
@@ -632,7 +734,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (homeAlbums.isNotEmpty()) "Albums" else "Albums to Explore",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Listen) },
+                        onAction = { model.openMusicLibrary(ListenTab.Albums) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -693,7 +795,8 @@ fun HomeScreen(
         if (showMusic && hasVideoSections) {
             item(key = "home-modality-divider") {
                 HorizontalDivider(
-                    color = Line.copy(alpha = 0.5f),
+                    thickness = 0.5.dp,
+                    color = ListDivider,
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
@@ -771,7 +874,7 @@ fun HomeScreen(
                     SectionHeader(
                         title = if (showingClipsOnly) "Videos" else "Movies & TV",
                         actionLabel = "See all",
-                        onAction = { model.selectRoom(Room.Watch) },
+                        onAction = { model.selectRoom(Room.Watch, tab = 0) },
                     )
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
@@ -808,6 +911,8 @@ fun HomeScreen(
             item(key = "home-recently-watched") {
                 RecentlyWatchedRail(
                     items = homeRecentWatches,
+                    apiUrl = status?.apiUrl,
+                    failClosed = settings.privateRouting || settings.p2pOnlyMetadata,
                     onOpen = { model.openRecentWatch(it) },
                     horizontalPadding = 20.dp,
                 )
@@ -863,65 +968,6 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HomeScopeStrip(
-    selected: HomeScope,
-    likedCount: Int,
-    onSelect: (HomeScope) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    LazyRow(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(22.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        items(HomeScope.entries, key = { it.name }) { item ->
-            val active = item == selected
-            val label = if (item == HomeScope.Liked && likedCount > 0) "Liked · $likedCount" else item.label
-            Column(
-                modifier = Modifier
-                    .clickable { onSelect(item) }
-                    .padding(vertical = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    if (item == HomeScope.Liked) {
-                        Icon(
-                            imageVector = if (active || likedCount > 0) HeartFilledIcon else HeartOutlineIcon,
-                            contentDescription = null,
-                            tint = when {
-                                active -> Pearl
-                                likedCount > 0 -> BrandHover
-                                else -> Dim
-                            },
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                    Text(
-                        text = label,
-                        color = if (active) Pearl else Dim,
-                        fontSize = 14.5.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .width(20.dp)
-                        .height(2.dp)
-                        .clip(PillShape)
-                        .background(if (active) Pearl else Color.Transparent),
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ResumeMusicCard(
     state: MusicState,
     liked: Boolean,
@@ -938,7 +984,7 @@ private fun ResumeMusicCard(
     val eyebrow = if (state.pausedForVideo) "PAUSED FOR A VIDEO" else if (state.playing) "NOW PLAYING" else "KEEP LISTENING"
     val subLine = listOfNotNull(
         track.artist.takeIf { it.isNotBlank() },
-        if (remaining > 0) "$remaining left in queue" else track.album.takeIf { it.isNotBlank() && !it.equals(track.title, ignoreCase = true) },
+        if (remaining > 0) "$remaining up next" else track.album.takeIf { it.isNotBlank() && !it.equals(track.title, ignoreCase = true) },
     ).joinToString(" · ")
 
     val shape = RoundedCornerShape(14.dp)
@@ -1064,26 +1110,25 @@ private fun HomeEditorialCinemaStage(
             }
             val explicitBackdrop = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.backdropUrl.orEmpty()
             val explicitPoster = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.posterUrl.orEmpty()
-            val backdropUrl = remember(imdb, explicitBackdrop) {
-                explicitBackdrop.ifBlank { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) ?: explicitPoster }
-            }
-            val posterFallbackUrl = remember(imdb, explicitPoster) {
-                explicitPoster.ifBlank { imdbPosterUrl(imdb).orEmpty() }
+            val heroCandidates = remember(imdb, explicitBackdrop, explicitPoster) {
+                resolveCinemaHeroImageCandidates(
+                    imdbId = imdb,
+                    explicitBackdrop = explicitBackdrop,
+                    explicitPoster = explicitPoster,
+                )
             }
             val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
 
             val heroArt by produceState<ImageBitmap?>(
-                initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) }
-                    ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-                key1 = backdropUrl,
-                key2 = posterFallbackUrl,
+                initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
+                key1 = heroCandidates,
             ) {
-                value = when {
-                    backdropUrl.isNotBlank() -> ExternalImageCache.load(backdropUrl)
-                        ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.load(it) }
-                    posterFallbackUrl.isNotBlank() -> ExternalImageCache.load(posterFallbackUrl)
-                    else -> null
+                var resolved: ImageBitmap? = null
+                for (url in heroCandidates) {
+                    resolved = ExternalImageCache.load(url)
+                    if (resolved != null) break
                 }
+                value = resolved
             }
             val logoArt by produceState<ImageBitmap?>(
                 initialValue = logoUrl?.let { ExternalImageCache.get(it) },
@@ -1308,7 +1353,7 @@ private fun EditorialVinylRotationShelf(
     ) {
         SectionHeader(
             title = "In Rotation",
-            actionLabel = "Listen",
+            actionLabel = "Library",
             onAction = onSeeAll,
         )
         LazyRow(
@@ -2043,35 +2088,58 @@ internal data class PorchPersonRow(
     val latestOrder: Int,
 )
 
+/** Which items a Porch row features: Music › Home shows each channel's latest album, Creators its latest video. */
+internal enum class PorchKind {
+    Any, Music, Video;
+
+    fun includes(tileKind: LibraryKind): Boolean = when (this) {
+        Any -> true
+        Music -> tileKind == LibraryKind.Album
+        Video -> tileKind != LibraryKind.Album
+    }
+}
+
+/** A channel's latest item: its tile, and that item's position in catalog order. */
+internal data class LatestItem(val tile: LibraryTile, val order: Int)
+
+/**
+ * The one "latest" picker: [channelKey]'s latest item of [kind] among [tiles], the tile holding its entry that is last
+ * in catalog order ([entryOrder], index in `entries`), as on main. The catalog carries no publication order yet, so
+ * a new follower can see an older upload as latest (known, predates S1); when it does, only this function changes.
+ */
+internal fun latestOf(
+    tiles: List<LibraryTile>,
+    channelKey: String,
+    kind: PorchKind,
+    entryOrder: Map<String, Int>,
+): LatestItem? {
+    var best: LatestItem? = null
+    for (t in tiles) {
+        if (!kind.includes(t.kind)) continue
+        val order = t.items
+            .filter { it.entry.source.trim().lowercase(Locale.ROOT) == channelKey }
+            .maxOfOrNull { entryOrder[it.entry.key] ?: -1 }
+            ?: continue
+        if (best == null || order > best.order) best = LatestItem(t, order)
+    }
+    return best
+}
+
 /**
  * Wave 2 #4 — The Porch (`From People You Follow`):
- * Every followed channel with catalog entries receives exactly one equal slot ordered by latest drop.
- * Zero per-file probes; pure derivation from synced channel metadata & catalog tiles.
+ * Every followed native channel ([FollowedChannels], the one list of follows) with catalog entries of [kind]
+ * receives exactly one equal slot, showing its latest item of that kind, ordered by latest drop. A channel with both
+ * music and videos shows in both rooms. Zero per-file probes; pure derivation from the follows & catalog tiles.
  */
 internal fun buildPorchRows(
     catalog: LibraryCatalog,
     entries: List<Entry>,
-    status: Status?,
-    settings: Settings,
+    followed: List<FollowedChannel>,
+    kind: PorchKind = PorchKind.Any,
 ): List<PorchPersonRow> {
     if (catalog.tiles.isEmpty()) return emptyList()
 
-    val ownKeys = HashSet<String>()
-    status?.channel?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.tracker?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { ownKeys.add(it) }
-    status?.sources.orEmpty()
-        .filter { it.primary && it.key.isNotBlank() }
-        .forEach { ownKeys.add(it.key.trim().lowercase(Locale.ROOT)) }
-
-    val aliasByKey = LinkedHashMap<String, String>()
-    for (s in settings.sources) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
-    for (s in status?.sources.orEmpty()) {
-        val k = s.key.trim().lowercase(Locale.ROOT)
-        if (k.isNotEmpty() && s.alias.isNotBlank()) aliasByKey[k] = s.alias.trim()
-    }
+    val nameByKey = followed.filter { it.nativeKey.isNotEmpty() }.associate { it.nativeKey to it.name }
 
     val entryOrderByKey = HashMap<String, Int>(entries.size)
     entries.forEachIndexed { idx, e -> entryOrderByKey[e.key] = idx }
@@ -2080,7 +2148,7 @@ internal fun buildPorchRows(
     for (tile in catalog.tiles) {
         val sourcesForTile = tile.items
             .map { it.entry.source.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() && it !in ownKeys }
+            .filter { it in nameByKey }
             .distinct()
         for (src in sourcesForTile) {
             tilesBySource.getOrPut(src) { mutableListOf() }.add(tile)
@@ -2088,20 +2156,9 @@ internal fun buildPorchRows(
     }
     if (tilesBySource.isEmpty()) return emptyList()
 
-    return tilesBySource.entries.map { (srcKey, tiles) ->
-        val name = aliasByKey[srcKey]?.takeIf { it.isNotBlank() } ?: "Channel ${srcKey.take(6)}"
-        var bestTile = tiles.first()
-        var bestOrder = -1
-        for (t in tiles) {
-            val tileOrder = t.items
-                .filter { it.entry.source.trim().lowercase(Locale.ROOT) == srcKey }
-                .maxOfOrNull { entryOrderByKey[it.entry.key] ?: -1 }
-                ?: -1
-            if (tileOrder > bestOrder) {
-                bestOrder = tileOrder
-                bestTile = t
-            }
-        }
+    return tilesBySource.entries.mapNotNull { (srcKey, tiles) ->
+        val name = nameByKey.getValue(srcKey)
+        val (bestTile, bestOrder) = latestOf(tiles, srcKey, kind, entryOrderByKey) ?: return@mapNotNull null
         val albumCount = tiles.count { it.kind == LibraryKind.Album }
         val movieCount = tiles.count { it.kind == LibraryKind.Movie }
         val seriesCount = tiles.count { it.kind == LibraryKind.Series }
@@ -2289,7 +2346,7 @@ private fun CinemaSeatCard(
                     icon = PlayIcon,
                     shape = PillShape,
                     onClick = onResume,
-                    modifier = Modifier.height(40.dp),
+                    modifier = Modifier.heightIn(min = 40.dp),
                 )
             }
         }
@@ -2318,12 +2375,14 @@ private fun CinemaSeatCard(
  * typography left, constant 96×84dp right optical artwork slot (`76×76` square, `56×84` poster, `96×54` wide).
  */
 @Composable
-private fun ThePorchSection(
+internal fun ThePorchSection(
     rows: List<PorchPersonRow>,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenTitle: (String) -> Unit,
+    title: String = "From People You Follow",
+    tag: String = "home.the_porch",
 ) {
     val cap = if (rows.size <= 5) rows.size else 4
     val shownRows = if (expanded) rows else rows.take(cap)
@@ -2332,11 +2391,11 @@ private fun ThePorchSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("home.the_porch"),
+            .testTag(tag),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         SectionHeader(
-            title = "From People You Follow",
+            title = title,
             actionLabel = if (hasMore) {
                 if (expanded) "Show less" else "All ${rows.size} people →"
             } else {
@@ -2437,11 +2496,78 @@ private fun ThePorchSection(
                 }
                 if (idx < shownRows.lastIndex) {
                     HorizontalDivider(
-                        color = Line.copy(alpha = 0.42f),
+                        thickness = 0.5.dp,
+                        color = ListDivider,
                         modifier = Modifier.padding(horizontal = 20.dp),
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Music Home's "Jump back in": the library album of the newest song in listening history.
+ * No history, or a history of songs outside the library, shows no card.
+ */
+internal fun jumpBackInAlbum(catalog: LibraryCatalog, recentSongs: List<SavedSongRecord>): LibraryTile? {
+    for (song in recentSongs) {
+        if (song.albumKey.isNotBlank()) catalog.albumByKey(song.albumKey)?.let { return it }
+        if (song.entryKey.isNotBlank()) catalog.albumByKey(song.entryKey)?.let { return it }
+    }
+    return null
+}
+
+@Composable
+private fun JumpBackInCard(
+    album: LibraryTile,
+    onOpen: () -> Unit,
+    onPlay: (shuffle: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hue = ((album.hue % 360) + 360) % 360
+    val bloom = Color.hsl(hue.toFloat(), 0.50f, 0.26f)
+    val songs = album.items.size
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.verticalGradient(0.0f to bloom, 1.0f to CardBg))
+            .clickable(onClick = onOpen)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            AlbumSleeve(
+                hue = album.hue,
+                seed = album.seed,
+                monogramText = album.monogramText,
+                cornerRadius = 12.dp,
+                fontSize = 26.sp,
+                modifier = Modifier.size(96.dp),
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("JUMP BACK IN", color = BrandHover, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
+                Text(
+                    text = album.album.ifBlank { album.title },
+                    color = Ink,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = listOf(album.artist, if (songs == 1) "1 song" else "$songs songs").filter { it.isNotBlank() }.joinToString(" · "),
+                    color = Dim,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            HeroPrimaryButton(text = "Play", icon = PlayIcon, shape = PillShape, onClick = { onPlay(false) }, modifier = Modifier.weight(1f))
+            HeroGlassButton(text = "Shuffle", icon = ShuffleIcon, shape = PillShape, onClick = { onPlay(true) }, modifier = Modifier.weight(1f))
         }
     }
 }

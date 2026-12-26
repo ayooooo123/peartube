@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,10 +74,12 @@ pub async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'sta
     rx.await.map_err(|_| "Local API request cancelled".to_string())
 }
 
-/// Minimal HTTP/1.1 JSON client talking to the peer's loopback server (`http://127.0.0.1:<port>`).
+/// Client talking to the local peer engine over HRPC (`local_ipc`) or an explicit
+/// HTTP base URL (`new`, used by mock-server tests and remote relays).
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     base_url: String,
+    use_ipc: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,7 +92,21 @@ pub struct HttpResponse {
 impl ApiClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let trimmed = base_url.into().trim_end_matches('/').to_string();
-        ApiClient { base_url: trimmed }
+        ApiClient {
+            base_url: trimmed,
+            use_ipc: false,
+        }
+    }
+
+    /// Creates a local peer API client that routes `/v1/*` JSON commands, streaming
+    /// source search, and binary artwork/thumbnails directly over `Worker` HRPC
+    /// instead of opening loopback TCP sockets.
+    pub fn local_ipc(base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim_end_matches('/').to_string();
+        ApiClient {
+            base_url: trimmed,
+            use_ipc: true,
+        }
     }
 
     /// Resolves a relative API path (such as `/v1/external/stream/<token>`) against `base_url`.
@@ -100,6 +116,10 @@ impl ApiClient {
 
     pub fn get(&self, path: &str) -> Result<Value, String> {
         self.request("GET", path, None, DEFAULT_TIMEOUT)
+    }
+
+    pub(crate) fn get_with_timeout(&self, path: &str, timeout: Duration) -> Result<Value, String> {
+        self.request("GET", path, None, timeout)
     }
 
     pub fn post(&self, path: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
@@ -127,6 +147,11 @@ impl ApiClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, String> {
+        if self.use_ipc
+            && let Some(res) = try_dispatch_hrpc(method, path, body)
+        {
+            return res;
+        }
         let resp = self.request_raw(method, path, body, timeout, "application/json")?;
         parse_json_response(&resp)
     }
@@ -200,6 +225,11 @@ impl ApiClient {
     }
 
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        if self.use_ipc
+            && let Some(res) = try_fetch_art_hrpc(path)
+        {
+            return res;
+        }
         let resp = self.request_raw("GET", path, None, DEFAULT_TIMEOUT, "*/*")?;
         if (200..300).contains(&resp.status) {
             Ok(resp.body)
@@ -262,6 +292,18 @@ impl ApiClient {
         label: &str,
         timeout: Duration,
     ) -> Result<Option<T>, String> {
+        if self.use_ipc
+            && let Some(res) = try_dispatch_hrpc("GET", path, None)
+        {
+            return match res {
+                Ok(val) if val.is_null() => Ok(None),
+                Ok(val) => serde_json::from_value(val)
+                    .map(Some)
+                    .map_err(|e| format!("Parse {label}: {e}")),
+                Err(msg) if msg.contains("not found") || msg.contains("Not found") => Ok(None),
+                Err(msg) => Err(msg),
+            };
+        }
         let resp = self.request_raw("GET", path, None, timeout, "application/json")?;
         if resp.status == 404 || resp.status == 204 {
             return Ok(None);
@@ -824,7 +866,7 @@ pub fn fetch_discover_watch(
     quality: Option<&str>,
     audio_only: bool,
 ) -> Result<DiscoverWatchResult, String> {
-    ApiClient::new(api_url).watch_discover_video(url, source, quality, audio_only)
+    ApiClient::local_ipc(api_url).watch_discover_video(url, source, quality, audio_only)
 }
 
 pub fn fetch_discover_channel(
@@ -833,7 +875,7 @@ pub fn fetch_discover_channel(
     source: Option<&str>,
     creator_id: Option<&str>,
 ) -> Result<DiscoverChannelResult, String> {
-    ApiClient::new(api_url).get_discover_channel(url, source, creator_id)
+    ApiClient::local_ipc(api_url).get_discover_channel(url, source, creator_id)
 }
 
 pub fn fetch_discover_channel_page(
@@ -844,7 +886,204 @@ pub fn fetch_discover_channel_page(
     tab: Option<&str>,
     cursor: Option<&str>,
 ) -> Result<DiscoverChannelResult, String> {
-    ApiClient::new(api_url).get_discover_channel_page(url, source, creator_id, tab, cursor)
+    ApiClient::local_ipc(api_url).get_discover_channel_page(url, source, creator_id, tab, cursor)
+}
+
+fn parse_query_params(raw_query: &str) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k);
+        let val = percent_decode(v);
+        if key == "refresh" {
+            map.insert(key, Value::Bool(val == "1" || val.eq_ignore_ascii_case("true")));
+        } else if matches!(key.as_str(), "limit" | "skip")
+            && let Ok(n) = val.parse::<u64>()
+        {
+            map.insert(key, Value::Number(n.into()));
+        } else {
+            map.insert(key, Value::String(val));
+        }
+    }
+    map
+}
+
+fn map_route_to_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<(&'static str, Value)> {
+    let (path, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let payload = body.cloned().unwrap_or_else(|| json!({}));
+
+    match (method, path) {
+        ("GET", "/v1/settings") => return Some(("settings.get", json!({}))),
+        ("PUT", "/v1/settings") => return Some(("settings.update", payload)),
+        ("POST", "/v1/identify") => return Some(("identify", payload)),
+        ("POST", "/v1/acquire") => return Some(("acquire", payload)),
+        ("GET", "/v1/jobs") => return Some(("jobs.list", json!({}))),
+        ("POST", "/v1/jobs/resume") => return Some(("jobs.resume", json!({}))),
+        ("GET", "/v1/plugins") => return Some(("plugins.list", json!({}))),
+        ("POST", "/v1/mirror") => return Some(("mirror.run", payload)),
+        ("GET", "/v1/discover/creators") => return Some(("discover.creators.list", json!({}))),
+        ("POST", "/v1/discover/creators") => return Some(("discover.creators.add", payload)),
+        ("GET", "/v1/discover/feed") => {
+            return Some(("discover.feed", Value::Object(parse_query_params(query_str))));
+        }
+        ("POST", "/v1/discover/browse") => return Some(("discover.browse", payload)),
+        ("POST", "/v1/discover/watch") => return Some(("discover.watch", payload)),
+        ("POST", "/v1/discover/channel") => return Some(("discover.channel", payload)),
+        ("GET", "/v1/external/config") => return Some(("external.config.get", json!({}))),
+        ("PUT", "/v1/external/config") => return Some(("external.config.put", payload)),
+        ("POST", "/v1/external/test") => return Some(("external.test", payload)),
+        ("POST", "/v1/external/search") => return Some(("external.search", payload)),
+        ("POST", "/v1/external/resolve") => return Some(("external.resolve", payload)),
+        ("POST", "/v1/external/refresh") => return Some(("external.refresh", payload)),
+        ("POST", "/v1/external/play") => return Some(("external.play", payload)),
+        ("POST", "/v1/external/prewarm") => return Some(("external.prewarm", payload)),
+        ("POST", "/v1/external/save") => return Some(("external.save", payload)),
+        ("GET", "/v1/catalog/browse") => {
+            return Some(("catalog.browse", Value::Object(parse_query_params(query_str))));
+        }
+        ("GET", "/v1/meta/sources") => return Some(("meta.sources.list", json!({}))),
+        ("POST", "/v1/meta/sources") => return Some(("meta.sources.add", payload)),
+        ("GET", "/v1/meta/search") => {
+            return Some(("meta.search", Value::Object(parse_query_params(query_str))));
+        }
+        ("POST", "/v1/meta/cache") => return Some(("meta.cache", payload)),
+        ("GET", "/v1/chromecast/devices") => return Some(("chromecast.devices", json!({}))),
+        ("POST", "/v1/chromecast/discover") => return Some(("chromecast.discover", payload)),
+        ("GET", "/v1/chromecast/status") => return Some(("chromecast.status", json!({}))),
+        ("POST", "/v1/chromecast/play") => return Some(("chromecast.play", payload)),
+        ("POST", "/v1/chromecast/control") => return Some(("chromecast.control", payload)),
+        ("POST", "/v1/chromecast/stop") => return Some(("chromecast.stop", payload)),
+        _ => {}
+    }
+
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix("/v1/jobs/")
+        && !id.is_empty()
+    {
+        return Some(("jobs.delete", json!({ "id": percent_decode(id) })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/jobs/")
+        && let Some(id) = rest.strip_suffix("/retry")
+    {
+        return Some(("jobs.retry", json!({ "id": percent_decode(id) })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/plugins/")
+        && let Some(name) = rest.strip_suffix("/run")
+    {
+        return Some(("plugins.run", json!({ "name": percent_decode(name), "params": payload })));
+    }
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/v1/providers/")
+        && let Some((name, op)) = rest.split_once('/')
+    {
+        let rpc_name = match op {
+            "search" => "providers.search",
+            "browse" => "providers.browse",
+            "mirror" => "providers.mirror",
+            _ => return None,
+        };
+        let mut map = match payload {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        map.insert("name".into(), Value::String(percent_decode(name)));
+        return Some((rpc_name, Value::Object(map)));
+    }
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix("/v1/discover/creators/")
+        && !id.is_empty()
+    {
+        return Some(("discover.creators.delete", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/catalog/title/")
+        && !id.is_empty()
+    {
+        let mut map = parse_query_params(query_str);
+        map.insert("id".into(), Value::String(percent_decode(id)));
+        return Some(("catalog.title", Value::Object(map)));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/catalog/similar/")
+        && !id.is_empty()
+    {
+        let mut map = parse_query_params(query_str);
+        map.insert("id".into(), Value::String(percent_decode(id)));
+        return Some(("catalog.similar", Value::Object(map)));
+    }
+    if method == "DELETE"
+        && let Some(key) = path.strip_prefix("/v1/meta/sources/")
+        && !key.is_empty()
+    {
+        return Some(("meta.sources.delete", json!({ "key": percent_decode(key) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/meta/card/")
+        && !id.is_empty()
+    {
+        return Some(("meta.card", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(id) = path.strip_prefix("/v1/meta/detail/")
+        && !id.is_empty()
+    {
+        return Some(("meta.detail", json!({ "id": percent_decode(id) })));
+    }
+    if method == "GET"
+        && let Some(rest) = path.strip_prefix("/v1/meta/list/")
+        && let Some((kind, slug)) = rest.split_once('/')
+    {
+        return Some((
+            "meta.list",
+            json!({ "kind": percent_decode(kind), "slug": percent_decode(slug) }),
+        ));
+    }
+    None
+}
+
+fn try_dispatch_hrpc(method: &str, raw_path: &str, body: Option<&Value>) -> Option<Result<Value, String>> {
+    let w = crate::worker::worker().ok()?;
+    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+    if method == "POST" && path == "/v1/search/sources" {
+        let params = body.cloned().unwrap_or_else(|| json!({}));
+        let mut done_summary: Option<Value> = None;
+        let res = w.control_stream_blocking("search.sources", params, |frame| {
+            if frame.get("event").and_then(Value::as_str) == Some("done")
+                && let Some(data) = frame.get("data")
+            {
+                done_summary = Some(data.clone());
+            }
+        });
+        return Some(match res {
+            Ok(()) => done_summary.ok_or_else(|| "Source search ended without summary".to_owned()),
+            Err(e) => Err(e),
+        });
+    }
+    let (rpc_method, params) = map_route_to_hrpc(method, raw_path, body)?;
+    Some(w.control_call_blocking(rpc_method, params))
+}
+
+fn try_fetch_art_hrpc(raw_path: &str) -> Option<Result<Vec<u8>, String>> {
+    let w = crate::worker::worker().ok()?;
+    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
+    let (kind, id, provider) = if let Some(hex) = path.strip_prefix("/v1/art/") {
+        ("p2p", percent_decode(hex), String::new())
+    } else if let Some(tok) = path.strip_prefix("/v1/discover/thumb/") {
+        ("discover-thumb", percent_decode(tok), String::new())
+    } else if let Some(rest) = path.strip_prefix("/v1/providers/")
+        && let Some((prov, tail)) = rest.split_once("/thumb/")
+    {
+        ("provider-thumb", percent_decode(tail), percent_decode(prov))
+    } else {
+        return None;
+    };
+    Some(match w.art_get_blocking(kind, &id, &provider) {
+        Ok(res) if res.found && !res.bytes.is_empty() => Ok(res.bytes.to_vec()),
+        Ok(_) => Err("Artwork not found".into()),
+        Err(e) => Err(e),
+    })
 }
 
 // ---- HTTP/1.1 wire parser (pure, unit-tested) ----
@@ -2652,22 +2891,12 @@ pub struct VisitedShelf {
     pub visited_at: u64,
 }
 
-pub fn load_visited_shelves() -> Vec<VisitedShelf> {
-    std::fs::read(DATA_DIR.join("visited-shelves.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Vec<VisitedShelf>>(&bytes).ok())
-        .unwrap_or_default()
+pub fn load_visited_shelves(dir: &Path) -> Vec<VisitedShelf> {
+    crate::personal_files::load_file(&dir.join("visited-shelves.json")).unwrap_or_default()
 }
 
-pub fn save_visited_shelves(list: &[VisitedShelf]) {
-    let file = DATA_DIR.join("visited-shelves.json");
-    let tmp = file.with_extension("json.tmp");
-    let _ = std::fs::create_dir_all(&*DATA_DIR);
-    if let Ok(bytes) = serde_json::to_vec_pretty(list)
-        && std::fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+pub fn save_visited_shelves(dir: &Path, list: &[VisitedShelf]) {
+    let _ = crate::personal_files::save_file(&dir.join("visited-shelves.json"), &list);
 }
 
 pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: usize, size: u64, persist_plaintext: bool) {
@@ -2691,7 +2920,7 @@ pub fn record_visited_shelf(list: &mut Vec<VisitedShelf>, peer: &str, tracks: us
     );
     list.truncate(24);
     if persist_plaintext {
-        save_visited_shelves(list);
+        save_visited_shelves(&DATA_DIR, list);
     }
 }
 
@@ -2736,7 +2965,7 @@ pub fn split_artist_title(raw: &str, fallback_artist: Option<&str>) -> (String, 
 
 const YT_CONSENT_COOKIE: &str = "CONSENT=YES+cb.20210328-17-p0.en+FX+417";
 const BROWSER_UA: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const ALLOWED_IMAGE_HOSTS: &[&str] = &[
     "ytimg.com",
@@ -3338,6 +3567,10 @@ pub fn parse_embedded_cover_bytes(buf: &[u8]) -> Result<Option<Vec<u8>>, usize> 
 
 fn fetch_loopback_range(url: &str, start: usize, end_inclusive: usize) -> Option<Vec<u8>> {
     let trimmed = url.trim();
+    if let Some(entry_key) = trimmed.strip_prefix("ipc-p2p:") {
+        let len = (end_inclusive.saturating_sub(start) + 1).min(4 * 1024 * 1024) as u64;
+        return crate::media_source::read_p2p_range(entry_key, start as u64, len);
+    }
     if !(trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:")) {
         return None;
     }
@@ -3911,10 +4144,7 @@ pub fn resolve_album_art_with_ids(
             if let Ok(bytes) = curl_get(
                 &mb_url,
                 6,
-                &[
-                    "Accept: application/json",
-                    "User-Agent: PearTube/0.5 (https://github.com/ayooooo123/peartube)",
-                ],
+                &["Accept: application/json"],
                 1024 * 1024,
             ) && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(rgs) = val.get("release-groups").and_then(Value::as_array)
@@ -4080,7 +4310,10 @@ pub fn fetch_actor_headshot_bytes(name: &str) -> Result<Vec<u8>, String> {
     let summary_bytes = curl_get(
         &summary_url,
         4,
-        &["Accept: application/json", "Api-User-Agent: PearTube/0.5"],
+        &[
+            "Accept: application/json",
+            &format!("Api-User-Agent: {BROWSER_UA}"),
+        ],
         128 * 1024,
     )?;
     let val: Value = serde_json::from_slice(&summary_bytes).map_err(|e| format!("Wikipedia JSON: {e}"))?;
@@ -4287,13 +4520,116 @@ pub struct MetaCardWriteback {
     pub is_backdrop: bool,
 }
 
+/// Episode or track row attached to a `MetaDetailWriteback` written through to `POST /v1/meta/cache`.
+#[derive(Clone, Debug, Default)]
+pub struct MetaDetailItemWriteback {
+    pub label: String,
+    pub sub_id: String,
+    pub season: u16,
+    pub number: u16,
+    pub runtime_min: u16,
+}
+
+/// Full title card + detail written through to `POST /v1/meta/cache` so connected peers can resolve
+/// synopses, cast, directors, and episode lists over P2P without clearnet lookups.
+#[derive(Clone, Debug, Default)]
+pub struct MetaDetailWriteback {
+    pub imdb: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub year: Option<u16>,
+    pub rating_x10: Option<u16>,
+    pub runtime_min: Option<u16>,
+    pub genres: Vec<String>,
+    pub synopsis: String,
+    pub cast: Vec<String>,
+    pub directors: Vec<String>,
+    pub items: Vec<MetaDetailItemWriteback>,
+}
+
 const MAX_META_WRITEBACK_ART_BYTES: usize = 256 * 1024;
 
-struct MetaWritebackJob {
-    client: ApiClient,
-    info: MetaCardWriteback,
-    art_bytes: Vec<u8>,
-    check_existing_first: bool,
+enum MetaWritebackJob {
+    Art {
+        client: ApiClient,
+        info: MetaCardWriteback,
+        art_bytes: Vec<u8>,
+        check_existing_first: bool,
+    },
+    Detail {
+        client: ApiClient,
+        info: MetaDetailWriteback,
+    },
+}
+
+fn build_meta_detail_cache_payload(info: &MetaDetailWriteback) -> Value {
+    let clean_tt = info.imdb.trim().trim_start_matches("imdb:");
+    let canonical_id = if info.imdb.trim().starts_with("imdb:") {
+        info.imdb.trim().to_string()
+    } else {
+        format!("imdb:{clean_tt}")
+    };
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(canonical_id));
+    if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("kind".into(), Value::String(kind.to_string()));
+    }
+    let title = info.title.trim();
+    if !title.is_empty() {
+        map.insert("title".into(), Value::String(title.to_string()));
+    }
+    if let Some(year) = info.year.filter(|&y| y > 0) {
+        map.insert("year".into(), Value::from(year));
+    }
+    if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
+        map.insert("ratingX10".into(), Value::from(rating));
+    }
+    if let Some(runtime) = info.runtime_min.filter(|&r| r > 0) {
+        map.insert("runtimeMin".into(), Value::from(runtime));
+    }
+    if !info.genres.is_empty() {
+        map.insert(
+            "genres".into(),
+            Value::Array(info.genres.iter().take(16).cloned().map(Value::String).collect()),
+        );
+    }
+    let items: Vec<Value> = info
+        .items
+        .iter()
+        .take(512)
+        .map(|it| {
+            json!({
+                "label": it.label,
+                "subId": it.sub_id,
+                "season": it.season,
+                "number": it.number,
+                "runtimeMin": it.runtime_min,
+            })
+        })
+        .collect();
+    let mut detail_obj = serde_json::Map::new();
+    detail_obj.insert("synopsis".into(), Value::String(info.synopsis.clone()));
+    detail_obj.insert(
+        "cast".into(),
+        Value::Array(info.cast.iter().take(64).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert(
+        "directors".into(),
+        Value::Array(info.directors.iter().take(64).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert(
+        "tags".into(),
+        Value::Array(info.genres.iter().take(32).cloned().map(Value::String).collect()),
+    );
+    detail_obj.insert("items".into(), Value::Array(items));
+    if !clean_tt.is_empty() {
+        detail_obj.insert(
+            "externalIds".into(),
+            json!([{ "key": "imdb", "value": clean_tt }]),
+        );
+    }
+    map.insert("detail".into(), Value::Object(detail_obj));
+    Value::Object(map)
 }
 
 fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWritebackJob> {
@@ -4304,45 +4640,58 @@ fn meta_writeback_sender() -> &'static std::sync::mpsc::SyncSender<MetaWriteback
             .name("peartube-meta-writeback".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    if job.check_existing_first
-                        && let Ok(Some(card)) = job.client.meta_card(&job.info.imdb)
-                    {
-                        let already_has = if job.info.is_backdrop {
-                            !card.backdrop_hash.trim().is_empty()
-                        } else {
-                            !card.poster_hash.trim().is_empty()
-                        };
-                        if already_has {
-                            continue;
+                    match job {
+                        MetaWritebackJob::Art {
+                            client,
+                            info,
+                            art_bytes,
+                            check_existing_first,
+                        } => {
+                            if check_existing_first
+                                && let Ok(Some(card)) = client.meta_card(&info.imdb)
+                            {
+                                let already_has = if info.is_backdrop {
+                                    !card.backdrop_hash.trim().is_empty()
+                                } else {
+                                    !card.poster_hash.trim().is_empty()
+                                };
+                                if already_has {
+                                    continue;
+                                }
+                            }
+                            let mut map = serde_json::Map::new();
+                            map.insert("id".into(), Value::String(info.imdb.clone()));
+                            if let Some(kind) = info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                map.insert("kind".into(), Value::String(kind.to_string()));
+                            }
+                            if let Some(title) = info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                map.insert("title".into(), Value::String(title.to_string()));
+                            }
+                            if let Some(year) = info.year.filter(|&y| y > 0) {
+                                map.insert("year".into(), Value::from(year));
+                            }
+                            if let Some(rating) = info.rating_x10.filter(|&r| r > 0 && r <= 100) {
+                                map.insert("ratingX10".into(), Value::from(rating));
+                            }
+                            if !info.genres.is_empty() {
+                                map.insert(
+                                    "genres".into(),
+                                    Value::Array(info.genres.iter().cloned().map(Value::String).collect()),
+                                );
+                            }
+                            let field = if info.is_backdrop {
+                                "backdropBase64"
+                            } else {
+                                "posterBase64"
+                            };
+                            map.insert(field.into(), Value::String(encode_base64(&art_bytes)));
+                            let _ = client.post_meta_cache(&Value::Object(map));
+                        }
+                        MetaWritebackJob::Detail { client, info } => {
+                            let payload = build_meta_detail_cache_payload(&info);
+                            let _ = client.post_meta_cache(&payload);
                         }
                     }
-                    let mut map = serde_json::Map::new();
-                    map.insert("id".into(), Value::String(job.info.imdb.clone()));
-                    if let Some(kind) = job.info.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        map.insert("kind".into(), Value::String(kind.to_string()));
-                    }
-                    if let Some(title) = job.info.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        map.insert("title".into(), Value::String(title.to_string()));
-                    }
-                    if let Some(year) = job.info.year.filter(|&y| y > 0) {
-                        map.insert("year".into(), Value::from(year));
-                    }
-                    if let Some(rating) = job.info.rating_x10.filter(|&r| r > 0 && r <= 100) {
-                        map.insert("ratingX10".into(), Value::from(rating));
-                    }
-                    if !job.info.genres.is_empty() {
-                        map.insert(
-                            "genres".into(),
-                            Value::Array(job.info.genres.iter().cloned().map(Value::String).collect()),
-                        );
-                    }
-                    let field = if job.info.is_backdrop {
-                        "backdropBase64"
-                    } else {
-                        "posterBase64"
-                    };
-                    map.insert(field.into(), Value::String(encode_base64(&job.art_bytes)));
-                    let _ = job.client.post_meta_cache(&Value::Object(map));
                 }
             });
         tx
@@ -4380,11 +4729,39 @@ pub fn enqueue_meta_art_writeback(
     {
         return;
     }
-    let _ = meta_writeback_sender().try_send(MetaWritebackJob {
+    let _ = meta_writeback_sender().try_send(MetaWritebackJob::Art {
         client: client.clone(),
         info,
         art_bytes,
         check_existing_first,
+    });
+}
+
+/// Non-blocking fire-and-forget write-through of external title metadata + detail (synopsis, cast,
+/// directors, episode items) to `POST /v1/meta/cache` for P2P sharing.
+pub fn enqueue_meta_detail_writeback(client: Option<&ApiClient>, info: MetaDetailWriteback) {
+    let Some(client) = client else {
+        return;
+    };
+    let clean_id = info.imdb.trim();
+    if clean_id.is_empty() || info.title.trim().is_empty() {
+        return;
+    }
+    static SEEN_DETAIL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN_DETAIL.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let dedup_key = format!("{}:detail", clean_id.to_ascii_lowercase());
+    if let Ok(mut guard) = seen.lock() {
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        if !guard.insert(dedup_key) {
+            return;
+        }
+    }
+    let _ = meta_writeback_sender().try_send(MetaWritebackJob::Detail {
+        client: client.clone(),
+        info,
     });
 }
 
@@ -4397,6 +4774,37 @@ mod art_cache_tests {
         assert_eq!(super::encode_base64(b"fo"), "Zm8=");
         assert_eq!(super::encode_base64(b"foo"), "Zm9v");
         assert_eq!(super::encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn build_meta_detail_cache_payload_encodes_card_and_detail() {
+        let payload = super::build_meta_detail_cache_payload(&super::MetaDetailWriteback {
+            imdb: "tt0133093".into(),
+            kind: Some("movie".into()),
+            title: "The Matrix".into(),
+            year: Some(1999),
+            rating_x10: Some(87),
+            runtime_min: Some(136),
+            genres: vec!["Action".into(), "Sci-Fi".into()],
+            synopsis: "A computer hacker learns about reality.".into(),
+            cast: vec!["Keanu Reeves".into()],
+            directors: vec!["Lana Wachowski".into()],
+            items: vec![super::MetaDetailItemWriteback {
+                label: "Pilot".into(),
+                sub_id: "imdb:tt0133093:s01e01".into(),
+                season: 1,
+                number: 1,
+                runtime_min: 45,
+            }],
+        });
+        assert_eq!(payload["id"], "imdb:tt0133093");
+        assert_eq!(payload["ratingX10"], 87);
+        assert_eq!(payload["runtimeMin"], 136);
+        assert_eq!(payload["detail"]["synopsis"], "A computer hacker learns about reality.");
+        assert_eq!(payload["detail"]["cast"][0], "Keanu Reeves");
+        assert_eq!(payload["detail"]["directors"][0], "Lana Wachowski");
+        assert_eq!(payload["detail"]["items"][0]["subId"], "imdb:tt0133093:s01e01");
+        assert_eq!(payload["detail"]["externalIds"][0]["value"], "tt0133093");
     }
     use super::*;
 
@@ -5451,6 +5859,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shelves_file_that_fails_to_load_is_kept() {
+        let v050 = include_bytes!("../tests/fixtures/v0.5.0/visited-shelves.json");
+        crate::test_files::check_failed_loads("visited-shelves.json", v050, |dir| {
+            save_visited_shelves(dir, &load_visited_shelves(dir));
+        });
+    }
+
+    #[test]
     fn extract_shared_url_handles_all_supported_forms() {
         assert_eq!(
             extract_shared_url("peartube://add?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Ftrack%3Fsi%3D1"),
@@ -6343,12 +6759,41 @@ mod tests {
             for (want_method, want_path, status, content_type, resp_body) in routes {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).expect("read request");
-                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let mut parts = raw.splitn(2, "\r\n\r\n");
-                let head = parts.next().unwrap_or("");
-                let req_body = parts.next().unwrap_or("").to_string();
+                let mut raw_bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let head_str = String::from_utf8_lossy(&raw_bytes[..pos]);
+                            for line in head_str.lines().skip(1) {
+                                if let Some((name, val)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = val.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw_bytes.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                    assert!(raw_bytes.len() <= 1024 * 1024, "mock request exceeded 1 MiB");
+                }
+                let end = header_end.expect("missing HTTP header terminator");
+                let head = String::from_utf8_lossy(&raw_bytes[..end - 4]).into_owned();
+                let body_end = (end + content_length).min(raw_bytes.len());
+                let req_body = String::from_utf8_lossy(&raw_bytes[end..body_end]).into_owned();
                 let first_line = head.lines().next().unwrap_or("");
                 let mut toks = first_line.split_whitespace();
                 let method = toks.next().unwrap_or("").to_string();
@@ -6369,6 +6814,7 @@ mod tests {
                 stream.write_all(resp_head.as_bytes()).expect("write head");
                 stream.write_all(&resp_body).expect("write body");
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             seen
         });

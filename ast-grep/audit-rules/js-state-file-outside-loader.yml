@@ -1,0 +1,54 @@
+id: js-state-file-outside-loader
+language: javascript
+severity: error
+message: Direct JSON.parse on a sync or async file read outside src/state-file.js bypasses fail-loud state loading and corrupt-file quarantine.
+note: |
+  Use readJsonState() from src/state-file.js so corrupt or unreadable state files fail loudly
+  and move bad files aside instead of loading defaults and overwriting user data.
+  For a non-state static/fixture file read that intentionally bypasses state loading, annotate the
+  line with: // ast-grep-ignore: js-state-file-outside-loader -- <reason>
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+ignores:
+  - src/state-file.js
+  - src/ui.js
+rule:
+  any:
+    - pattern: JSON.parse(readFileSync($$$ARGS))
+    - pattern: JSON.parse($FS.readFileSync($$$ARGS))
+    - pattern: JSON.parse(await readFile($$$ARGS))
+    - pattern: JSON.parse(await $FS.readFile($$$ARGS))
+    - pattern: JSON.parse(await $FS.promises.readFile($$$ARGS))
+    - pattern: readFile($$$ARGS).then(JSON.parse)
+    - pattern: $FS.readFile($$$ARGS).then(JSON.parse)
+    - pattern: $FS.promises.readFile($$$ARGS).then(JSON.parse)
+    - all:
+        - pattern: JSON.parse($RAW)
+        - inside:
+            kind: statement_block
+            stopBy: end
+            has:
+              stopBy: end
+              any:
+                - pattern: const $RAW = readFileSync($$$ARGS)
+                - pattern: let $RAW = readFileSync($$$ARGS)
+                - pattern: $RAW = readFileSync($$$ARGS)
+                - pattern: const $RAW = $FS.readFileSync($$$ARGS)
+                - pattern: let $RAW = $FS.readFileSync($$$ARGS)
+                - pattern: $RAW = $FS.readFileSync($$$ARGS)
+                - pattern: const $RAW = await readFile($$$ARGS)
+                - pattern: let $RAW = await readFile($$$ARGS)
+                - pattern: $RAW = await readFile($$$ARGS)
+                - pattern: const $RAW = await $FS.readFile($$$ARGS)
+                - pattern: let $RAW = await $FS.readFile($$$ARGS)
+                - pattern: $RAW = await $FS.readFile($$$ARGS)
+                - pattern: const $RAW = await $FS.promises.readFile($$$ARGS)
+                - pattern: let $RAW = await $FS.promises.readFile($$$ARGS)
+                - pattern: $RAW = await $FS.promises.readFile($$$ARGS)
+                - pattern: readFile($$$ARGS).then($RAW => $$$BODY)
+                - pattern: $FS.readFile($$$ARGS).then($RAW => $$$BODY)
+                - pattern: $FS.promises.readFile($$$ARGS).then($RAW => $$$BODY)
+                - pattern: readFile($$$ARGS, ($ERR, $RAW) => $$$BODY)
+                - pattern: $FS.readFile($$$ARGS, ($ERR, $RAW) => $$$BODY)

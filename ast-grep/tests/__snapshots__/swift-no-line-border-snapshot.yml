@@ -1,0 +1,52 @@
+id: swift-no-line-border
+snapshots:
+  "let v = Capsule().stroke(PTColor.line.opacity(0.6), lineWidth: 0.75)\n":
+    labels:
+    - source: "Capsule().stroke(PTColor.line.opacity(0.6), lineWidth: 0.75)"
+      style: primary
+      start: 8
+      end: 68
+    - source: "(PTColor.line.opacity(0.6), lineWidth: 0.75)"
+      style: secondary
+      start: 24
+      end: 68
+  "let v = Capsule().strokeBorder(TvColor.line, lineWidth: 1)\n":
+    labels:
+    - source: "Capsule().strokeBorder(TvColor.line, lineWidth: 1)"
+      style: primary
+      start: 8
+      end: 58
+    - source: "(TvColor.line, lineWidth: 1)"
+      style: secondary
+      start: 30
+      end: 58
+  "let v = Circle().strokeBorder(Color(hex: 0xFFFFFF, alpha: 0.22), lineWidth: 1)\n":
+    labels:
+    - source: "Circle().strokeBorder(Color(hex: 0xFFFFFF, alpha: 0.22), lineWidth: 1)"
+      style: primary
+      start: 8
+      end: 78
+    - source: "(Color(hex: 0xFFFFFF, alpha: 0.22), lineWidth: 1)"
+      style: secondary
+      start: 29
+      end: 78
+  "let v = RoundedRectangle(cornerRadius: 14).strokeBorder(PTColor.line, lineWidth: 1)\n":
+    labels:
+    - source: "RoundedRectangle(cornerRadius: 14).strokeBorder(PTColor.line, lineWidth: 1)"
+      style: primary
+      start: 8
+      end: 83
+    - source: "(PTColor.line, lineWidth: 1)"
+      style: secondary
+      start: 55
+      end: 83
+  "let v = RoundedRectangle(cornerRadius: 18).strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: 2)\n":
+    labels:
+    - source: "RoundedRectangle(cornerRadius: 18).strokeBorder(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: 2)"
+      style: primary
+      start: 8
+      end: 122
+    - source: "(isFocused ? Color.white : Color.white.opacity(0.16), lineWidth: 2)"
+      style: secondary
+      start: 55
+      end: 122

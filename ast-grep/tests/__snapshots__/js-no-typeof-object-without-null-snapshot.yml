@@ -1,0 +1,23 @@
+id: js-no-typeof-object-without-null
+snapshots:
+  ? |
+    const x = typeof item === 'object' ? item.url : ''
+  : labels:
+    - source: typeof item === 'object'
+      style: primary
+      start: 10
+      end: 34
+  ? |
+    if (typeof agent === 'object' && 'https' in agent) return agent.https
+  : labels:
+    - source: typeof agent === 'object'
+      style: primary
+      start: 4
+      end: 29
+  ? |
+    if (typeof token === 'object') return token.key
+  : labels:
+    - source: typeof token === 'object'
+      style: primary
+      start: 4
+      end: 29

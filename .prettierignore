@@ -7,8 +7,11 @@ tvos/
 web/
 packages/
 spec/hyperschema/
+spec/ipc-schema/
+spec/ipc-hrpc/
+spec/ipc-fixtures.json
+ios/Packages/PearTubeIPC/
 worklet/vendor/
-docs/
 design/
 *.json
 *.md

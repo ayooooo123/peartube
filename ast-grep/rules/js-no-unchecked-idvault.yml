@@ -1,0 +1,19 @@
+id: js-no-unchecked-idvault
+language: javascript
+severity: error
+message: "Do not dereference `ctx.identity.idVault.<prop>` directly; capture into a null-checked local or use optional chaining `ctx.identity.idVault?.<prop>`."
+note: |
+  `ctx.identity.idVault` is `null` before vault setup or while the vault is locked.
+  Capture `const vault = ctx.identity.idVault` and check `if (!vault)` (or use `ctx.identity.idVault?.<prop>`)
+  to prevent `Cannot read properties of null` crashes.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: member_expression
+  has:
+    field: object
+    pattern: ctx.identity.idVault
+  not:
+    regex: "\\?\\."

@@ -1,0 +1,672 @@
+package com.peartube.app
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedInputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URL
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+
+class AudioStreamCacheTest {
+    private fun libraryTrack(n: Int): TrackItem {
+        val e = Entry(
+            key = "lib-track-$n",
+            id = "album:abc:s01e0$n",
+            title = "Miles Davis · Kind of Blue",
+            size = 10_000_000L,
+            sha256 = "sha-$n",
+            local = true,
+            streamUrl = "http://127.0.0.1:41234/?key=abc&blob=$n",
+            season = 1,
+            episode = n,
+            music = MusicMeta(title = "Track $n", artist = "Miles Davis"),
+        )
+        return TrackItem(
+            entry = e,
+            title = "Track $n",
+            artist = "Miles Davis",
+            album = "Kind of Blue",
+            albumKey = "album:abc",
+            hue = 200,
+            seed = n.toLong(),
+            trackNo = "0$n",
+            disc = 1,
+            track = n,
+        )
+    }
+
+    @Test
+    fun upcomingTracksReturnsNextThreeAndWrapsOnlyWhenRepeatAll() {
+        val tracks = (1..6).map(::libraryTrack)
+        val atStart = MusicQueue.playList(MusicState(), tracks, startIndex = 0, sourceLabel = "Album", shuffleOn = false).state
+        assertEquals(
+            listOf("lib-track-2", "lib-track-3", "lib-track-4"),
+            MusicQueue.upcomingTracks(atStart, count = 3).map { it.key },
+        )
+
+        val nearEndOff = MusicQueue.jumpTo(atStart, orderIndex = 4).state
+        assertEquals(
+            listOf("lib-track-6"),
+            MusicQueue.upcomingTracks(nearEndOff, count = 3).map { it.key },
+        )
+
+        val nearEndRepeatAll = nearEndOff.copy(repeat = RepeatMode.All)
+        assertEquals(
+            listOf("lib-track-6", "lib-track-1", "lib-track-2"),
+            MusicQueue.upcomingTracks(nearEndRepeatAll, count = 3).map { it.key },
+        )
+
+        val single = MusicQueue.playList(MusicState(), listOf(libraryTrack(1)), startIndex = 0, sourceLabel = "Single", shuffleOn = false).state
+        assertTrue(MusicQueue.upcomingTracks(single, count = 3).isEmpty())
+    }
+
+    @Test
+    fun persistedLibraryTrackStripsStaleLoopbackPortWhileKeepingExternalUrl() {
+        val local = libraryTrack(1)
+        val restoredLocal = TrackItem.fromJson(local.toJson())
+        assertEquals("", restoredLocal.entry.streamUrl)
+        assertFalse(restoredLocal.isExternalStream)
+
+        val external = local.copy(
+            entry = local.entry.copy(streamUrl = "https://cdn.example.com/audio.m4a", local = false),
+            externalStreamSource = "Streaming",
+            externalVideoId = "dQw4w9WgXcQ",
+        )
+        val restoredExt = TrackItem.fromJson(external.toJson())
+        assertEquals("https://cdn.example.com/audio.m4a", restoredExt.entry.streamUrl)
+        assertTrue(restoredExt.isExternalStream)
+    }
+
+    @Test
+    fun savedLibrarySongRecordPreservesLibraryIdentityWhenCatalogIsNotHydratedYet() {
+        val record = SavedSongRecord(
+            id = "sig:miles davis|so what",
+            title = "So What",
+            artist = "Miles Davis",
+            album = "Kind of Blue",
+            albumKey = "album:abc",
+            entryKey = "channel:abc/album:abc:s01e01/writer",
+            externalVideoId = "",
+            externalStreamSource = null,
+        )
+        val track = record.toPlayableTrackItem(LibraryCatalog.Empty)
+        assertFalse(track.isExternalStream)
+        assertNull(track.externalStreamSource)
+        assertEquals("channel:abc/album:abc:s01e01/writer", track.key)
+    }
+
+    @Test
+    fun audioStreamCacheEnforcesLruBudgetAndRespectsPinnedKeys() {
+        val dir = Files.createTempDirectory("pt-audio-cache-lru").toFile()
+        try {
+            val cache = AudioStreamCache(cacheDir = dir, maxBytes = 250L, maxTrackBytes = 200L)
+            val f1 = cache.putBytes("t1", ByteArray(100) { 1 })
+            assertNotNull(f1)
+            f1?.setLastModified(1_000L)
+            cache.pin("t1")
+
+            val f2 = cache.putBytes("t2", ByteArray(100) { 2 })
+            assertNotNull(f2)
+            f2?.setLastModified(2_000L)
+
+            // Adding t3 exceeds 250 bytes: t2 (oldest unpinned) must be evicted while pinned t1 stays!
+            val f3 = cache.putBytes("t3", ByteArray(100) { 3 })
+            assertNotNull(f3)
+
+            assertTrue("Pinned t1 should remain cached", cache.isCached("t1"))
+            assertFalse("Oldest unpinned t2 should be evicted", cache.isCached("t2"))
+            assertTrue("Newly added t3 should be cached", cache.isCached("t3"))
+            assertEquals(200L, cache.totalCachedBytes())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun audioStreamCachePrefetchesRangedHttpAndLocalStreamProxyServesRanges() = runBlocking {
+        val dir = Files.createTempDirectory("pt-audio-cache-http").toFile()
+        val payload = ByteArray(128 * 1024) { idx -> (idx % 251).toByte() }
+        val upstreamRequests = AtomicInteger(0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    upstreamRequests.incrementAndGet()
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    var rangeHdr: String? = null
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHdr = line.substringAfter(':').trim()
+                        }
+                    }
+                    val total = payload.size.toLong()
+                    val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, total)
+                    val out = sock.getOutputStream()
+                    if (reqLine.startsWith("GET ") && parsed != null) {
+                        val (s, e) = parsed
+                        val len = (e - s + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: audio/mp4\r\n" +
+                            "Content-Range: bytes $s-$e/$total\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload, s.toInt(), len)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.localPort}/song.m4a"
+
+            // 1. Live LocalStreamProxy serves first GET in a single upstream request (no throwaway probe).
+            val proxyLiveUrl = LocalStreamProxy.register(baseUrl, "TestAgent/1.0")
+            val liveConn = (URL(proxyLiveUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(206, liveConn.responseCode)
+            val firstSlice = liveConn.inputStream.use { it.readBytes() }
+            liveConn.disconnect()
+            assertEquals(4096, firstSlice.size)
+            assertArrayEquals(payload.copyOfRange(0, 4096), firstSlice)
+            assertEquals("First GET must use 1 upstream round-trip without throwaway probe", 1, upstreamRequests.get())
+
+            // 2. AudioStreamCache downloads atomically and LocalStreamProxy serves local file ranges with 0 upstream hits.
+            val cache = AudioStreamCache(cacheDir = dir)
+            val cachedFile = cache.prefetch("yt_test1234567", baseUrl, "TestAgent/1.0")
+            assertNotNull(cachedFile)
+            assertEquals(payload.size.toLong(), cachedFile?.length())
+            val reqsAfterPrefetch = upstreamRequests.get()
+
+            val localProxyUrl = LocalStreamProxy.registerFile(cachedFile ?: File(""))
+            val localConn = (URL(localProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=1024-2047")
+            }
+            assertEquals(206, localConn.responseCode)
+            val rangeBytes = localConn.inputStream.use { it.readBytes() }
+            localConn.disconnect()
+            assertArrayEquals(payload.copyOfRange(1024, 2048), rangeBytes)
+            assertEquals("Serving cached local file must make zero upstream requests", reqsAfterPrefetch, upstreamRequests.get())
+        } finally {
+            runCatching { server.close() }
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun localStreamProxyResolvePlayerUrlHandlesHttpsAndPassthrough() {
+        val proxied = LocalStreamProxy.resolvePlayerUrl("  https://cdn.example.com/movie.mkv  ")
+        assertTrue("https:// URL must route through LocalStreamProxy: $proxied", proxied.startsWith("http://127.0.0.1:"))
+        assertTrue("Proxied URL must have /s/ token path: $proxied", proxied.contains("/s/"))
+
+        assertEquals(
+            "http://127.0.0.1:41234/local.mp4",
+            LocalStreamProxy.resolvePlayerUrl("  http://127.0.0.1:41234/local.mp4  "),
+        )
+        assertEquals(
+            "/storage/emulated/0/video.mp4",
+            LocalStreamProxy.resolvePlayerUrl("  /storage/emulated/0/video.mp4 "),
+        )
+    }
+
+    @Test
+    fun localStreamProxyNeverEmits206WhenUpstreamReturns200() {
+        val payload = ByteArray(16 * 1024) { idx -> (idx % 199).toByte() }
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    if (reqLine.startsWith("GET ")) {
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: video/mp4\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${server.localPort}/nonrange.mp4")
+
+            // First GET with Range: bytes=0-4095 learns total from 200 Content-Length and must return 200 OK (not 206).
+            val conn1 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(200, conn1.responseCode)
+            assertNull("200 OK response must not emit Content-Range", conn1.getHeaderField("Content-Range"))
+            val body1 = conn1.inputStream.use { it.readBytes() }
+            conn1.disconnect()
+            assertArrayEquals(payload, body1)
+
+            // Second GET with Range: bytes=0-4095 goes through serveSingleSpan (total already known); must still emit 200 OK, not 206.
+            val conn2 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(200, conn2.responseCode)
+            assertNull("serveSingleSpan must not emit Content-Range on upstream 200", conn2.getHeaderField("Content-Range"))
+            val body2 = conn2.inputStream.use { it.readBytes() }
+            conn2.disconnect()
+            assertArrayEquals(payload, body2)
+
+            // Ranged GET at start > 0 when upstream ignores Range (200 OK from byte 0) must fail with 502, never 206.
+            val conn3 = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=4096-8191")
+            }
+            assertEquals(502, conn3.responseCode)
+            conn3.disconnect()
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun localStreamProxyStreamsOverOneMiBNonRangedPassthroughWithoutTruncation() {
+        val totalSize = 1_536 * 1024 // 1.5 MiB (> 1 MiB UPSTREAM_CHUNK_BYTES)
+        val payload = ByteArray(totalSize) { idx -> ((idx * 7) % 251).toByte() }
+        val upstreamHits = AtomicInteger(0)
+        val sawRangeHeader = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    upstreamHits.incrementAndGet()
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            sawRangeHeader.set(true)
+                        }
+                    }
+                    if (reqLine.startsWith("GET ")) {
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: video/x-matroska\r\n" +
+                            "Accept-Ranges: bytes\r\n" +
+                            "Content-Length: ${payload.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${server.localPort}/large.mkv")
+            val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(200, conn.responseCode)
+            val received = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            assertEquals(totalSize, received.size)
+            assertArrayEquals(payload, received)
+            assertEquals("Non-ranged passthrough must make 1 upstream request", 1, upstreamHits.get())
+            assertFalse("Non-ranged passthrough must not inject Range header", sawRangeHeader.get())
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun localStreamProxyFollowsExplicitRedirectsWithinHopLimit() {
+        val payload = ByteArray(8192) { idx -> (idx % 173).toByte() }
+        val targetServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val redirectServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+
+        val targetThread = Thread {
+            while (!targetServer.isClosed) {
+                val sock = runCatching { targetServer.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    var rangeHdr: String? = null
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHdr = line.substringAfter(':').trim()
+                        }
+                    }
+                    val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, payload.size.toLong())
+                    val out = sock.getOutputStream()
+                    if (reqLine.startsWith("GET ") && parsed != null) {
+                        val (s, e) = parsed
+                        val len = (e - s + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: audio/mp4\r\n" +
+                            "Content-Range: bytes $s-$e/${payload.size}\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload, s.toInt(), len)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        targetThread.isDaemon = true
+        targetThread.start()
+
+        val redirectThread = Thread {
+            while (!redirectServer.isClosed) {
+                val sock = runCatching { redirectServer.accept() }.getOrNull() ?: break
+                try {
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val out = sock.getOutputStream()
+                    val location = when {
+                        path.startsWith("/loop") -> "http://127.0.0.1:${redirectServer.localPort}/loop"
+                        path.startsWith("/badscheme") -> "file:///etc/passwd"
+                        else -> "http://127.0.0.1:${targetServer.localPort}/final.m4a"
+                    }
+                    val status = if (path.startsWith("/307")) "307 Temporary Redirect" else "302 Found"
+                    val hdr = "HTTP/1.1 $status\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        redirectThread.isDaemon = true
+        redirectThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/307")
+            val conn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-1023")
+            }
+            assertEquals(206, conn.responseCode)
+            val slice = conn.inputStream.use { it.readBytes() }
+            conn.disconnect()
+            assertArrayEquals(payload.copyOfRange(0, 1024), slice)
+
+            val loopProxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/loop")
+            val loopConn = (URL(loopProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(502, loopConn.responseCode)
+            loopConn.disconnect()
+
+            val badSchemeProxyUrl = LocalStreamProxy.register("http://127.0.0.1:${redirectServer.localPort}/badscheme")
+            val badSchemeConn = (URL(badSchemeProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(502, badSchemeConn.responseCode)
+            badSchemeConn.disconnect()
+        } finally {
+            runCatching { redirectServer.close() }
+            runCatching { targetServer.close() }
+        }
+    }
+
+    @Test
+    fun localStreamProxyHeadUsesSeededContentLengthWithZeroUpstreamProbe() {
+        val payload = ByteArray(16 * 1024) { idx -> (idx % 233).toByte() }
+        val upstreamRequests = AtomicInteger(0)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    upstreamRequests.incrementAndGet()
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val reqLine = readHttpLine(inp) ?: continue
+                    var rangeHdr: String? = null
+                    while (true) {
+                        val line = readHttpLine(inp) ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) {
+                            rangeHdr = line.substringAfter(':').trim()
+                        }
+                    }
+                    val out = sock.getOutputStream()
+                    val path = reqLine.split(' ').getOrNull(1).orEmpty()
+                    if (path.startsWith("/forbidden")) {
+                        out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        continue
+                    }
+                    val parsed = LocalStreamProxy.parseRangeHeader(rangeHdr, payload.size.toLong())
+                    if (reqLine.startsWith("GET ") && parsed != null) {
+                        val (s, e) = parsed
+                        val len = (e - s + 1L).toInt()
+                        val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Type: audio/webm\r\n" +
+                            "Content-Range: bytes $s-$e/${payload.size}\r\n" +
+                            "Content-Length: $len\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(hdr.toByteArray(Charsets.US_ASCII))
+                        out.write(payload, s.toInt(), len)
+                        out.flush()
+                    }
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val proxyUrl = LocalStreamProxy.register(
+                httpsUrl = "http://127.0.0.1:${server.localPort}/opus.webm",
+                userAgent = "TestAgent/1.0",
+                contentLength = payload.size.toLong(),
+                contentType = "audio/webm",
+            )
+            // HEAD must resolve locally with zero upstream requests when contentLength was seeded.
+            val headConn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+            }
+            assertEquals(200, headConn.responseCode)
+            assertEquals(payload.size.toLong(), headConn.contentLengthLong)
+            assertEquals("audio/webm", headConn.contentType)
+            assertEquals("bytes", headConn.getHeaderField("Accept-Ranges"))
+            headConn.disconnect()
+            assertEquals("HEAD with seeded contentLength must make 0 upstream hits", 0, upstreamRequests.get())
+
+            // First ranged GET makes exactly 1 upstream request and streams the bytes cleanly.
+            val getConn = (URL(proxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-4095")
+            }
+            assertEquals(206, getConn.responseCode)
+            val slice = getConn.inputStream.use { it.readBytes() }
+            getConn.disconnect()
+            assertArrayEquals(payload.copyOfRange(0, 4096), slice)
+            assertEquals("First ranged GET must make 1 upstream hit", 1, upstreamRequests.get())
+
+            // Seeded target whose upstream returns 403 on GET must propagate 403 (not generic 502).
+            val blockedProxyUrl = LocalStreamProxy.register(
+                httpsUrl = "http://127.0.0.1:${server.localPort}/forbidden.webm",
+                userAgent = "TestAgent/1.0",
+                contentLength = payload.size.toLong(),
+                contentType = "audio/webm",
+            )
+            val blockedConn = (URL(blockedProxyUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("Range", "bytes=0-1023")
+            }
+            assertEquals(403, blockedConn.responseCode)
+            blockedConn.disconnect()
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun youtubePlaybackDoesNotReopenTheSignedUrlAtOneMiB() {
+        val size = 1024 * 1024 + 17
+        val payload = ByteArray(size) { (it % 251).toByte() }
+        val hits = AtomicInteger()
+        val previous = FreshSessionNetwork.connectionFactoryForTesting
+        try {
+            FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
+                object : HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    private val status = if (hits.incrementAndGet() == 1) 206 else 403
+                    override fun getResponseCode() = status
+                    private fun end() = LocalStreamProxy.parseRangeHeader(getRequestProperty("Range"), size.toLong())!!.second
+                    override fun getHeaderField(name: String) = when (name.lowercase()) {
+                        "content-range" -> "bytes 0-${end()}/$size"
+                        "content-length" -> (end() + 1).toString()
+                        "content-type" -> "audio/webm"
+                        else -> null
+                    }
+                    override fun getInputStream() = payload.inputStream(0, end().toInt() + 1)
+                }
+            }
+            val proxy = LocalStreamProxy.register(
+                "https://audio.googlevideo.com/videoplayback",
+                contentLength = size.toLong(),
+                contentType = "audio/webm",
+            )
+            val conn = URL(proxy).openConnection() as HttpURLConnection
+            conn.setRequestProperty("Range", "bytes=0-")
+            assertEquals(206, conn.responseCode)
+            assertArrayEquals(payload, conn.inputStream.use { it.readBytes() })
+        } finally {
+            FreshSessionNetwork.connectionFactoryForTesting = previous
+        }
+    }
+
+    // The player (oxideav-http) answers a short body with `Range: bytes=<received>-`; the proxy must
+    // serve the rest from that byte with a new upstream request.
+    @Test
+    fun youtubeResponseCutMidSongResumesFromTheCut() {
+        val size = 64 * 1024
+        val cut = 20_000
+        val payload = ByteArray(size) { (it % 241).toByte() }
+        val ranges = java.util.Collections.synchronizedList(ArrayList<String>())
+        val previous = FreshSessionNetwork.connectionFactoryForTesting
+        try {
+            FreshSessionNetwork.connectionFactoryForTesting = { url, _ ->
+                object : HttpURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    override fun getResponseCode() = 206
+                    private fun span() = LocalStreamProxy.parseRangeHeader(getRequestProperty("Range"), size.toLong())!!
+                    override fun getHeaderField(name: String) = when (name.lowercase()) {
+                        "content-range" -> span().let { (s, e) -> "bytes $s-$e/$size" }
+                        "content-length" -> span().let { (s, e) -> (e - s + 1).toString() }
+                        "content-type" -> "audio/webm"
+                        else -> null
+                    }
+                    override fun getInputStream(): java.io.InputStream {
+                        ranges.add(getRequestProperty("Range"))
+                        val (s, e) = span()
+                        val body = payload.copyOfRange(s.toInt(), e.toInt() + 1)
+                        if (s > 0L) return body.inputStream()
+                        // The first response drops after `cut` bytes, as a reset connection does.
+                        return object : java.io.InputStream() {
+                            private var pos = 0
+                            override fun read(): Int {
+                                if (pos >= cut) throw java.io.IOException("connection reset")
+                                return body[pos++].toInt() and 0xff
+                            }
+                        }
+                    }
+                }
+            }
+            val proxy = LocalStreamProxy.register(
+                "https://audio.googlevideo.com/videoplayback",
+                contentLength = size.toLong(),
+                contentType = "audio/webm",
+            )
+            fun read(range: String): ByteArray {
+                val conn = URL(proxy).openConnection() as HttpURLConnection
+                conn.setRequestProperty("Range", range)
+                assertEquals(206, conn.responseCode)
+                val out = java.io.ByteArrayOutputStream()
+                runCatching { conn.inputStream.use { it.copyTo(out) } }
+                conn.disconnect()
+                return out.toByteArray()
+            }
+            val head = read("bytes=0-")
+            assertEquals("the cut response ends at the cut", cut, head.size)
+            val rest = read("bytes=${head.size}-")
+            assertArrayEquals(payload, head + rest)
+            assertEquals(2, ranges.size)
+            assertEquals(cut.toLong(), LocalStreamProxy.parseRangeHeader(ranges[1], size.toLong())!!.first)
+        } finally {
+            FreshSessionNetwork.connectionFactoryForTesting = previous
+        }
+    }
+
+    private fun readHttpLine(inp: BufferedInputStream): String? {
+        val sb = StringBuilder()
+        var prev = -1
+        while (true) {
+            val b = inp.read()
+            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) {
+                if (prev == '\r'.code && sb.isNotEmpty()) sb.setLength(sb.length - 1)
+                return sb.toString()
+            }
+            sb.append(b.toChar())
+            prev = b
+        }
+    }
+}

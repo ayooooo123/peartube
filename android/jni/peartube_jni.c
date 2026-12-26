@@ -115,6 +115,71 @@ Java_com_peartube_shared_PearTubeNative_ptSendLine(JNIEnv *env, jobject self, jl
   return (jint)status;
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_peartube_shared_PearTubeNative_ptInitBytes(JNIEnv *env, jobject self, jbyteArray config, jobject on)
+{
+  (void)self;
+#if defined(PT_ABI_VERSION) && PT_ABI_VERSION >= 2
+  if (on == NULL) return 0;
+  jlong result = 0;
+  pthread_mutex_lock(&pt_lock);
+  if (pt_handle != NULL) goto done;
+  if (pt_vm == NULL && (*env)->GetJavaVM(env, &pt_vm) != JNI_OK) goto done;
+  if (pt_accept == NULL) {
+    jclass consumer = (*env)->FindClass(env, "java/util/function/Consumer");
+    if (consumer == NULL) goto done;
+    pt_accept = (*env)->GetMethodID(env, consumer, "accept", "(Ljava/lang/Object;)V");
+    (*env)->DeleteLocalRef(env, consumer);
+    if (pt_accept == NULL) goto done;
+  }
+  size_t len = 0;
+  uint8_t *bytes = pt_copy(env, config, &len);
+  if (len > 0 && bytes == NULL) goto done;
+  jobject ref = (*env)->NewGlobalRef(env, on);
+  if (ref == NULL) {
+    free(bytes);
+    goto done;
+  }
+  void *handle = NULL;
+  pt_status status = pt_init_bytes(bytes, len, pt_deliver, ref, &handle);
+  free(bytes);
+  if (status != PT_OK || handle == NULL) {
+    (*env)->DeleteGlobalRef(env, ref);
+    goto done;
+  }
+  pt_consumer = ref;
+  pt_handle = handle;
+  result = (jlong)(intptr_t)handle;
+done:
+  pthread_mutex_unlock(&pt_lock);
+  return result;
+#else
+  (void)env;
+  (void)config;
+  (void)on;
+  return 0;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_peartube_shared_PearTubeNative_ptSendBytes(JNIEnv *env, jobject self, jlong handle, jbyteArray chunk)
+{
+  (void)self;
+#if defined(PT_ABI_VERSION) && PT_ABI_VERSION >= 2
+  size_t len = 0;
+  uint8_t *bytes = pt_copy(env, chunk, &len);
+  if (len > 0 && bytes == NULL) return PT_ERR_NULL_ARG;
+  pt_status status = pt_send_bytes((void *)(intptr_t)handle, bytes, len);
+  free(bytes);
+  return (jint)status;
+#else
+  (void)env;
+  (void)handle;
+  (void)chunk;
+  return PT_ERR_BACKEND;
+#endif
+}
+
 JNIEXPORT void JNICALL
 Java_com_peartube_shared_PearTubeNative_ptSuspend(JNIEnv *env, jobject self, jlong handle, jlong linger_ms)
 {

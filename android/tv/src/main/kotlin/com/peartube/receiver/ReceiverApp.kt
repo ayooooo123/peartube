@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.system.Os
 import android.util.Log
 import com.peartube.app.Settings
@@ -28,12 +30,15 @@ class ReceiverApp : Application() {
         private set
     lateinit var model: TvModel
         private set
+    lateinit var remoteServer: TvRemoteServer
+        private set
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var highPerfWifiLock: WifiManager.WifiLock? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
 
     private var running = false
+    private val startedAtMs = SystemClock.elapsedRealtime()
 
     override fun onCreate() {
         super.onCreate()
@@ -45,7 +50,38 @@ class ReceiverApp : Application() {
         }
         worker = ReceiverWorker(this)
         model = TvModel(this, worker)
+        remoteServer = TvRemoteServer(
+            context = this,
+            stateProvider = { model.buildRemoteStateJson() },
+            onCommand = { cmd -> model.handleRemoteCommand(cmd) },
+            onLoad = { req -> model.handleRemoteLoad(req) },
+        )
+        model.attachRemoteServer(remoteServer)
+        appScope.launch {
+            worker.events.collect { if (it == ReceiverEvent.Exited) recoverEngine() }
+        }
         ensureRunning()
+    }
+
+    /**
+     * The worklet and its bridge are created once per process, so a stopped engine only comes
+     * back in a new process. An engine that stops during startup keeps the banner instead.
+     */
+    private fun recoverEngine() {
+        val uptimeMs = SystemClock.elapsedRealtime() - startedAtMs
+        val recovery = EngineRestartPolicy.afterExit(uptimeMs, screenVisible = worker.activityResumed)
+        Log.e("PearTubeTV", "Receiver engine stopped after ${uptimeMs}ms; recovery=$recovery")
+        when (recovery) {
+            EngineRecovery.Banner -> return
+            EngineRecovery.RelaunchScreen -> runCatching {
+                startActivity(
+                    Intent(this, ReceiverActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK),
+                )
+            }.onFailure { Log.e("PearTubeTV", "Receiver relaunch failed", it) }
+            EngineRecovery.RestartProcess -> Unit
+        }
+        Process.killProcess(Process.myPid())
     }
 
     /**
@@ -56,10 +92,21 @@ class ReceiverApp : Application() {
         if (running) return
         running = true
         val tvName = Build.MODEL?.takeIf { it.isNotBlank() }?.let { "PearTube TV · $it" } ?: "PearTube TV"
+        remoteServer.start(tvName)
         val castDir = File(noBackupFilesDir, "cast")
         appScope.launch {
-            val savedSettings = Settings.scrubMnemonic(castDir)
-            runCatching { worker.ensureStarted(tvName, openAuth = true, settings = savedSettings) }
+            val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
+            val bootGuest = model.shouldBootAsGuest()
+            runCatching {
+                worker.ensureStarted(
+                    tvName,
+                    openAuth = true,
+                    settings = savedSettings,
+                    guest = bootGuest,
+                    storageDirOverride = model.linkedStorageDirOrNull(),
+                    skipAutoMigrate = model.shouldSkipAutoMigrate(),
+                )
+            }
                 .onFailure { err ->
                     Log.e("PearTubeTV", "Receiver ensureStarted failed", err)
                     if (worker.apiUrl.value.isNullOrBlank()) {
@@ -73,8 +120,11 @@ class ReceiverApp : Application() {
                     worker.ensureStarted(
                         tvName,
                         openAuth = true,
-                        settings = savedSettings,
+                        settings = model.bootSettings(savedSettings),
                         forceRefreshStorage = true,
+                        guest = model.shouldBootAsGuest(),
+                        storageDirOverride = model.linkedStorageDirOrNull(),
+                        skipAutoMigrate = model.shouldSkipAutoMigrate(),
                     )
                 }.onFailure { err ->
                     Log.e("PearTubeTV", "Receiver refresh ensureStarted failed", err)
@@ -91,13 +141,16 @@ class ReceiverApp : Application() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 appScope.launch {
                     delay(1200)
-                    val savedSettings = Settings.scrubMnemonic(castDir)
+                    val savedSettings = model.bootSettings(Settings.scrubMnemonic(castDir))
                     runCatching {
                         worker.ensureStarted(
                             tvName,
                             openAuth = true,
                             settings = savedSettings,
                             forceRefreshStorage = true,
+                            guest = model.shouldBootAsGuest(),
+                            storageDirOverride = model.linkedStorageDirOrNull(),
+                            skipAutoMigrate = model.shouldSkipAutoMigrate(),
                         )
                     }
                 }

@@ -1,7 +1,7 @@
 import b4a from 'b4a'
 import sodium from 'sodium-native'
 import { join } from 'node:path'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import {
   deriveIdentityFromSeed,
   formatAccessUri,
@@ -11,9 +11,12 @@ import {
   validateMnemonic
 } from '../mnemonic.js'
 import { HEX64 } from '../protocol.js'
+import { writeJsonState } from '../state-file.js'
 import { createVaultManager } from '../vault.js'
+import { markStorageFormat, openIdentityFolder, requireVaultSeed } from './storage-format.js'
 
-function seedHexFromMnemonic (phrase) {
+// The master seed of a recovery phrase as 64 hex. The seed buffer is wiped before it returns.
+export function seedHexFromMnemonic(phrase) {
   const buf = mnemonicToMasterSeed(phrase)
   try {
     return b4a.toString(buf, 'hex')
@@ -22,8 +25,10 @@ function seedHexFromMnemonic (phrase) {
   }
 }
 
-function parseOptionalSeed ({ masterSeed = '', mnemonic = '' } = {}, strict = false) {
-  const cleanSeed = String(masterSeed || '').trim().toLowerCase()
+function parseOptionalSeed({ masterSeed = '', mnemonic = '' } = {}, strict = false) {
+  const cleanSeed = String(masterSeed || '')
+    .trim()
+    .toLowerCase()
   if (cleanSeed) {
     if (HEX64.test(cleanSeed)) return cleanSeed
     if (strict) throw new Error('Master seed must be 64 hex characters')
@@ -38,23 +43,70 @@ function parseOptionalSeed ({ masterSeed = '', mnemonic = '' } = {}, strict = fa
   return seedHexFromMnemonic(cleanPhrase)
 }
 
-export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterSeed: masterSeedOpt = null, vaultKey = null, bestEffortVaultKey = false, onUpdate = null }) {
+function validatePersistedIdentity(val) {
+  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false
+  if (val.masterSeed !== undefined) {
+    if (typeof val.masterSeed !== 'string') return false
+    const clean = val.masterSeed.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.mnemonic !== undefined) {
+    if (typeof val.mnemonic !== 'string') return false
+    const clean = normalizeMnemonic(val.mnemonic)
+    if (clean && !validateMnemonic(clean)) return false
+  }
+  if (val.founded !== undefined) {
+    if (typeof val.founded !== 'string') return false
+    const clean = val.founded.trim().toLowerCase()
+    if (clean && !HEX64.test(clean)) return false
+  }
+  if (val.formerFounded !== undefined) {
+    if (!Array.isArray(val.formerFounded)) return false
+    if (!val.formerFounded.every((k) => typeof k === 'string' && HEX64.test(k))) return false
+  }
+  if (val.accessKeys !== undefined) {
+    if (
+      val.accessKeys === null ||
+      typeof val.accessKeys !== 'object' ||
+      Array.isArray(val.accessKeys)
+    ) {
+      return false
+    }
+    for (const v of Object.values(val.accessKeys)) {
+      if (typeof v !== 'string' || !HEX64.test(v.trim().toLowerCase())) return false
+    }
+  }
+  return true
+}
+
+export function createIdentity({
+  storage,
+  mnemonic: mnemonicOpt = null,
+  masterSeed: masterSeedOpt = null,
+  vaultKey = null,
+  bestEffortVaultKey = false,
+  guest = false,
+  onUpdate = null
+}) {
   // Private 0600 identity/vault storage beside settings.json: holds ONLY the derived 32-byte masterSeed
   // and subscriber epoch passes, never the 12-word phrase and never in Corestore.
   const identityFile = join(storage, 'identity.json')
-  const vault = createVaultManager(storage)
+  let vault = createVaultManager(storage)
   const lockListeners = new Set()
   const unlockListeners = new Set()
+  const setupListeners = new Set()
 
-  let savedIdentity = {}
-  // ast-grep-ignore: js-no-empty-catch -- missing or unreadable identity.json starts with an empty record
-  try { savedIdentity = JSON.parse(readFileSync(identityFile, 'utf8')) || {} } catch {}
+  // Refuses a folder a newer engine wrote, or an identity it cannot read, before anything here writes.
+  // No closure may read `saved`: it would keep the plaintext seeds in memory after the vault enrolls and locks.
+  const folder = openIdentityFolder(storage, vault, validatePersistedIdentity)
+  const { format, saved, extraFields } = folder
 
   const accessKeys = new Map()
-  function loadAccessMap (obj) {
+  function loadAccessMap(obj) {
     accessKeys.clear()
     for (const [k, v] of Object.entries(obj || {})) {
-      if (typeof v === 'string' && HEX64.test(v.toLowerCase())) accessKeys.set(k.toLowerCase(), v.toLowerCase())
+      if (typeof v === 'string' && HEX64.test(v.toLowerCase()))
+        accessKeys.set(k.toLowerCase(), v.toLowerCase())
     }
   }
 
@@ -62,24 +114,28 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
   let idVault = null
   const vaultMeta = vault.metadata()
   let foundedKey = ''
-  if (typeof savedIdentity.founded === 'string' && HEX64.test(savedIdentity.founded)) {
-    foundedKey = savedIdentity.founded
+  if (typeof saved.founded === 'string' && HEX64.test(saved.founded)) {
+    foundedKey = saved.founded
   } else if (vaultMeta?.founded && HEX64.test(vaultMeta.founded)) {
     foundedKey = vaultMeta.founded
   }
+  // Channels this device founded before `foundedKey` replaced them; same-store migration still imports their items.
+  let formerFounded = new Set(saved.formerFounded || [])
+  const founderRecord = () => ({ founded: foundedKey || '', formerFounded: [...formerFounded] })
   let dirty = false
 
   if (vault.isConfigured()) {
     if (vaultKey) {
       try {
         const unlocked = vault.unlock({ vmkHex: vaultKey })
-        currentSeedHex = parseOptionalSeed(unlocked, false)
-        if (currentSeedHex) idVault = deriveIdentityFromSeed(currentSeedHex)
+        currentSeedHex = requireVaultSeed(vault, parseOptionalSeed(unlocked, false))
+        idVault = deriveIdentityFromSeed(currentSeedHex)
         loadAccessMap(unlocked.accessKeys)
         // Auto-migrate legacy vault payloads that still contained plaintext `mnemonic`.
-        if (unlocked.mnemonic && currentSeedHex) dirty = true
+        if (unlocked.mnemonic) dirty = true
       } catch (err) {
-        if (!bestEffortVaultKey) throw err
+        // A vault this engine cannot read is refused, never skipped like a wrong key.
+        if (!bestEffortVaultKey || err.code === 'IDENTITY_UNREADABLE') throw err
       }
     }
     if (masterSeedOpt || mnemonicOpt) {
@@ -92,28 +148,26 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
       }
     }
   } else {
-    loadAccessMap(savedIdentity.accessKeys)
-    if (masterSeedOpt || mnemonicOpt) {
-      currentSeedHex = parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
-    } else {
-      currentSeedHex = parseOptionalSeed(savedIdentity, false)
-    }
+    loadAccessMap(saved.accessKeys)
+    currentSeedHex =
+      masterSeedOpt || mnemonicOpt
+        ? parseOptionalSeed({ masterSeed: masterSeedOpt, mnemonic: mnemonicOpt }, true)
+        : parseOptionalSeed(saved, false)
     idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
-    const savedSeed = parseOptionalSeed({ masterSeed: savedIdentity.masterSeed }, false)
+    const savedSeed = parseOptionalSeed({ masterSeed: saved.masterSeed }, false)
     // Mark dirty when adopting a new seed OR migrating away from a legacy saved `mnemonic`.
     dirty = Boolean(
-      (currentSeedHex && currentSeedHex !== savedSeed) ||
-      (savedIdentity.mnemonic && currentSeedHex)
+      (currentSeedHex && currentSeedHex !== savedSeed) || (saved.mnemonic && currentSeedHex)
     )
   }
+  markStorageFormat(storage, format)
 
-  function writePlaintextIdentity (payload) {
-    writeFileSync(identityFile + '.tmp', JSON.stringify(payload, null, 2), { mode: 0o600 })
-    renameSync(identityFile + '.tmp', identityFile)
+  function writePlaintextIdentity(payload) {
+    writeJsonState(identityFile, { ...payload, ...extraFields }, { mode: 0o600 })
   }
 
   // Throws when identity.json or vault.enc cannot be written: a seed or pass the caller believes is saved must be.
-  function saveIdentity () {
+  function saveIdentity() {
     if (vault.isConfigured()) {
       if (vault.isLocked()) throw new Error('Vault is locked')
       vault.saveUnlocked(
@@ -125,20 +179,20 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
           sealPublicKey: idVault?.sealPublicKey || vault.metadata()?.sealPublicKey || ''
         }
       )
-      writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+      writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
       dirty = false
       return
     }
     const payload = {
       masterSeed: currentSeedHex || '',
-      founded: foundedKey || '',
+      ...founderRecord(),
       accessKeys: Object.fromEntries(accessKeys)
     }
     writePlaintextIdentity(payload)
     dirty = false
   }
 
-  function ensureVault () {
+  function ensureVault() {
     if (vault.isLocked()) return null
     if (!idVault) {
       currentSeedHex = seedHexFromMnemonic(generateMnemonic(12))
@@ -148,22 +202,39 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     return idVault
   }
 
-  function vaultStatus () {
+  function vaultStatus() {
     return vault.status()
   }
 
-  function resolveSetupSlot (opts) {
+  function resolveSetupSlot(opts) {
     if (opts.slot) return opts.slot
     if (opts.passphrase) {
-      return { kind: 'passphrase', label: opts.slotLabel || 'Passphrase', passphrase: opts.passphrase, saltHex: opts.saltHex, iterations: opts.iterations }
+      return {
+        kind: 'passphrase',
+        label: opts.slotLabel || 'Passphrase',
+        passphrase: opts.passphrase,
+        saltHex: opts.saltHex,
+        iterations: opts.iterations
+      }
     }
     if (opts.credentialId) {
-      return { kind: 'passkey', label: opts.slotLabel || 'Passkey', credentialId: opts.credentialId, rpId: opts.rpId || '', saltHex: opts.saltHex, prfOutputHex: opts.prfOutputHex }
+      return {
+        kind: 'passkey',
+        label: opts.slotLabel || 'Passkey',
+        credentialId: opts.credentialId,
+        rpId: opts.rpId || '',
+        saltHex: opts.saltHex,
+        prfOutputHex: opts.prfOutputHex
+      }
     }
-    return { kind: opts.slotKind || 'keychain', label: opts.slotLabel || 'Device Keychain', rawKeyHex: opts.rawKeyHex || '' }
+    return {
+      kind: opts.slotKind || 'keychain',
+      label: opts.slotLabel || 'Device Keychain',
+      rawKeyHex: opts.rawKeyHex || ''
+    }
   }
 
-  function setupVault (opts = {}) {
+  function setupVault(opts = {}) {
     if (vault.isLocked()) throw new Error('Unlock the existing vault before changing it')
     if (!idVault) ensureVault()
     const slot = resolveSetupSlot(opts)
@@ -178,39 +249,52 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
       vmkHex: opts.vmkHex || '',
       slot
     })
-    writePlaintextIdentity({ masterSeed: '', founded: foundedKey || '', accessKeys: {} })
+    writePlaintextIdentity({ masterSeed: '', ...founderRecord(), accessKeys: {} })
     dirty = false
+    for (const fn of setupListeners) {
+      try {
+        fn({ idVault })
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault setup
+      } catch {}
+    }
     onUpdate?.()
     return res
   }
 
-  function unlockVault (creds = {}) {
+  function unlockVault(creds = {}) {
     const payload = vault.unlock(creds)
+    const nextSeed = requireVaultSeed(vault, parseOptionalSeed(payload, false))
     if (idVault) idVault.zeroize()
-    currentSeedHex = parseOptionalSeed(payload, false)
-    idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+    currentSeedHex = nextSeed
+    idVault = deriveIdentityFromSeed(currentSeedHex)
     loadAccessMap(payload.accessKeys)
     // Silently migrate legacy vault.enc payloads that stored `mnemonic` to `masterSeed`-only on unlock.
-    if (payload.mnemonic && currentSeedHex) {
-      // ast-grep-ignore: js-no-empty-catch -- best-effort migration of legacy vault payload on unlock
-      try { saveIdentity() } catch {}
+    if (payload.mnemonic) {
+      try {
+        saveIdentity()
+        // ast-grep-ignore: js-no-empty-catch -- best-effort migration of legacy vault payload on unlock
+      } catch {}
     }
     const rawPending = idVault ? vault.readSealedPending(idVault.sealKeyPair) : []
     const pending = rawPending.map(({ ts, record }) => ({ ts, record }))
-    const clearSealedPending = lines => vault.clearSealedPending(lines)
+    const clearSealedPending = (lines) => vault.clearSealedPending(lines)
     for (const fn of unlockListeners) {
-      // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault unlock
-      try { fn({ idVault, pending: rawPending, clearSealedPending }) } catch {}
+      try {
+        fn({ idVault, pending: rawPending, clearSealedPending })
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not block vault unlock
+      } catch {}
     }
     onUpdate?.()
     return { status: vault.status(), pending }
   }
 
-  function lockVault () {
+  function lockVault() {
     if (!vault.isConfigured()) return vault.status()
     for (const fn of lockListeners) {
-      // ast-grep-ignore: js-no-empty-catch -- listener errors must not leave secret keys in RAM
-      try { fn() } catch {}
+      try {
+        fn()
+        // ast-grep-ignore: js-no-empty-catch -- listener errors must not leave secret keys in RAM
+      } catch {}
     }
     if (idVault) {
       idVault.zeroize()
@@ -223,23 +307,23 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     return st
   }
 
-  function addVaultSlot (slotOpts) {
+  function addVaultSlot(slotOpts) {
     const added = vault.addSlot(slotOpts)
     onUpdate?.()
     return added
   }
 
-  function removeVaultSlot (slotId, opts) {
+  function removeVaultSlot(slotId, opts) {
     const res = vault.removeSlot(slotId, opts)
     onUpdate?.()
     return res
   }
 
-  function sealPending (record) {
+  function sealPending(record) {
     return vault.sealPending(record, idVault?.sealPublicKey || '')
   }
 
-  function switchMasterSeed (seedHex) {
+  function switchMasterSeed(seedHex) {
     if (vault.isLocked()) throw new Error('Vault is locked')
     const cleanSeed = parseOptionalSeed({ masterSeed: seedHex }, true)
     if (idVault && cleanSeed === currentSeedHex) {
@@ -253,7 +337,7 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     try {
       saveIdentity()
     } catch (err) {
-      ({ currentSeedHex, idVault } = before)
+      ;({ currentSeedHex, idVault } = before)
       nextVault.zeroize()
       throw err
     }
@@ -261,15 +345,19 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     return nextVault
   }
 
-  function switchMnemonic (phrase) {
+  function switchMnemonic(phrase) {
     const seedHex = parseOptionalSeed({ mnemonic: phrase }, true)
     return switchMasterSeed(seedHex)
   }
 
-  async function addAccessKey ({ channel: chHex, epoch, key: keyHex }) {
+  async function addAccessKey({ channel: chHex, epoch, key: keyHex }) {
     if (vault.isLocked()) throw new Error('Vault is locked')
-    const c = String(chHex || '').trim().toLowerCase()
-    const k = String(keyHex || '').trim().toLowerCase()
+    const c = String(chHex || '')
+      .trim()
+      .toLowerCase()
+    const k = String(keyHex || '')
+      .trim()
+      .toLowerCase()
     const ep = Number(epoch)
     if (!HEX64.test(c) || !HEX64.test(k) || !Number.isSafeInteger(ep) || ep < 1) {
       throw new Error('Invalid subscriber access key')
@@ -288,17 +376,110 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     return { channel: c, epoch: ep }
   }
 
-  function epochAccess (epoch, primaryKey) {
+  function epochAccess(epoch, primaryKey) {
     if (!idVault || !primaryKey) return null
     const canManageEpoch = primaryKey === foundedKey || idVault.channelKey === primaryKey
     if (!canManageEpoch) return null
     const epochKeyHex = b4a.toString(idVault.epochKey(primaryKey, epoch), 'hex')
-    return { epoch, epochKey: epochKeyHex, accessUri: formatAccessUri(primaryKey, epoch, epochKeyHex) }
+    return {
+      epoch,
+      epochKey: epochKeyHex,
+      accessUri: formatAccessUri(primaryKey, epoch, epochKeyHex)
+    }
+  }
+
+  function beginSeedSwitch() {
+    if (vault.isLocked()) {
+      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+    }
+    const hadFile = existsSync(identityFile)
+    const prevRawFile = hadFile ? readFileSync(identityFile) : null
+    const vaultFile = vault.vaultFile
+    const hadVaultFile = existsSync(vaultFile)
+    const prevVaultRaw = hadVaultFile ? readFileSync(vaultFile) : null
+    const prevSeedBuf = currentSeedHex ? b4a.from(currentSeedHex, 'hex') : null
+    const prevFounded = foundedKey
+    const prevFormerFounded = new Set(formerFounded)
+    let settled = false
+    const cleanup = () => {
+      if (prevSeedBuf) sodium.sodium_memzero(prevSeedBuf)
+      if (prevRawFile) sodium.sodium_memzero(prevRawFile)
+      if (prevVaultRaw) sodium.sodium_memzero(prevVaultRaw)
+    }
+    return {
+      commit() {
+        if (settled) return
+        settled = true
+        cleanup()
+      },
+      rollback() {
+        if (settled) return
+        settled = true
+        try {
+          if (idVault) {
+            idVault.zeroize()
+            idVault = null
+          }
+          foundedKey = prevFounded
+          formerFounded = prevFormerFounded
+          const lockedNow = vault.isLocked()
+          if (lockedNow) {
+            // Restore the encrypted vault.enc bytes on disk and reload the vault manager in locked state.
+            if (hadVaultFile && prevVaultRaw) {
+              writeFileSync(vaultFile + '.tmp', prevVaultRaw, { mode: 0o600 })
+              renameSync(vaultFile + '.tmp', vaultFile)
+            } else if (!hadVaultFile) {
+              try {
+                unlinkSync(vaultFile)
+                // ast-grep-ignore: js-no-empty-catch -- vault.enc may not exist if rolled back before setup
+              } catch {}
+            }
+            vault = createVaultManager(storage)
+            currentSeedHex = ''
+            idVault = null
+            accessKeys.clear()
+          } else {
+            currentSeedHex = prevSeedBuf ? b4a.toString(prevSeedBuf, 'hex') : ''
+            idVault = currentSeedHex ? deriveIdentityFromSeed(currentSeedHex) : null
+            if (vault.isConfigured()) saveIdentity()
+          }
+          if (hadFile && prevRawFile) {
+            writeFileSync(identityFile + '.tmp', prevRawFile, { mode: 0o600 })
+            renameSync(identityFile + '.tmp', identityFile)
+          } else if (!hadFile) {
+            try {
+              unlinkSync(identityFile)
+              // ast-grep-ignore: js-no-empty-catch -- identity.json may not exist if rolled back before write
+            } catch {}
+          }
+          dirty = false
+          onUpdate?.()
+        } finally {
+          cleanup()
+        }
+      }
+    }
+  }
+
+  function ensureVaultPersisted() {
+    if (vault.isLocked()) {
+      throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+    }
+    const v = ensureVault()
+    if (!v) throw Object.assign(new Error('vault_locked'), { code: 'vault_locked', status: 423 })
+    if (dirty) saveIdentity()
+    onUpdate?.()
+    return v
+  }
+
+  function isGuest() {
+    return Boolean(guest && !currentSeedHex && !vault.isConfigured())
   }
 
   // The 12-word recovery phrase is shown strictly once at generation and never retained or revealed again.
-  function vaultIdentityFields () {
+  function vaultIdentityFields() {
     return {
+      guest: isGuest(),
       mnemonicSet: Boolean(currentSeedHex || vault.isConfigured()),
       vaultConfigured: vault.isConfigured(),
       vaultLocked: vault.isLocked()
@@ -306,14 +487,31 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
   }
 
   return {
-    get idVault () { return idVault },
+    get idVault() {
+      return idVault
+    },
+    isGuest,
     ensureVault,
+    ensureVaultPersisted,
+    beginSeedSwitch,
     foundedKey: () => foundedKey,
-    markFounded: key => { if (foundedKey !== key) { foundedKey = key; dirty = true } },
+    formerFoundedKeys: () => [...formerFounded],
+    markFounded: (key) => {
+      if (foundedKey === key) return
+      if (foundedKey) formerFounded.add(foundedKey)
+      formerFounded.delete(key)
+      foundedKey = key
+      dirty = true
+    },
     isDirty: () => dirty,
     isVaultConfigured: () => vault.isConfigured(),
     isVaultLocked: () => vault.isLocked(),
     reopenVaultKey: () => vault.exportVmkHex(),
+    encryptAtRest: (payload) => vault.encryptPayload(payload),
+    decryptAtRest: (envelope) =>
+      envelope && typeof envelope === 'object'
+        ? vault.decryptPayload(envelope.nonce, envelope.ct)
+        : null,
     vaultMetadata: () => vault.metadata(),
     vaultStatus,
     setupVault,
@@ -322,10 +520,22 @@ export function createIdentity ({ storage, mnemonic: mnemonicOpt = null, masterS
     addVaultSlot,
     removeVaultSlot,
     sealPending,
-    readSealedPending: () => (idVault ? vault.readSealedPending(idVault.sealKeyPair) : []),
-    clearSealedPending: lines => vault.clearSealedPending(lines),
-    onVaultLock: fn => { lockListeners.add(fn); return () => lockListeners.delete(fn) },
-    onVaultUnlock: fn => { unlockListeners.add(fn); return () => unlockListeners.delete(fn) },
+    readSealedPending: () =>
+      idVault ? vault.readSealedPending(idVault.sealKeyPair, { pruneUnreadable: true }) : [],
+    clearSealedPending: (lines) => vault.clearSealedPending(lines),
+    sealedPendingRevision: () => vault.pendingRevision(),
+    onVaultLock: (fn) => {
+      lockListeners.add(fn)
+      return () => lockListeners.delete(fn)
+    },
+    onVaultUnlock: (fn) => {
+      unlockListeners.add(fn)
+      return () => unlockListeners.delete(fn)
+    },
+    onVaultSetup: (fn) => {
+      setupListeners.add(fn)
+      return () => setupListeners.delete(fn)
+    },
     accessKeys,
     saveIdentity,
     switchMasterSeed,

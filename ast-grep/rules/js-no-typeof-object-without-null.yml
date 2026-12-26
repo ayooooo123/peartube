@@ -1,0 +1,96 @@
+id: js-no-typeof-object-without-null
+language: javascript
+severity: error
+message: "`typeof x === 'object'` is true for `null`; also check `x !== null` (or `Boolean(x)`) before reading properties."
+note: |
+  In JavaScript `typeof null === 'object'`. Guard object checks with `x && typeof x === 'object'`
+  or `typeof x === 'object' && x !== null` to prevent runtime `Cannot read properties of null` crashes.
+files:
+  - src/**/*.js
+  - bin/**/*.js
+  - worklet/**/*.js
+rule:
+  kind: binary_expression
+  any:
+    - pattern: typeof $X === 'object'
+    - pattern: typeof $X == 'object'
+    - pattern: "'object' === typeof $X"
+    - pattern: "'object' == typeof $X"
+  not:
+    any:
+      - has:
+          field: left
+          pattern: typeof WebAssembly
+      - has:
+          field: right
+          pattern: typeof WebAssembly
+      - all:
+          - any:
+              - pattern: typeof $OBJ.$PROP === 'object'
+              - pattern: typeof $OBJ.$PROP == 'object'
+          - inside:
+              kind: binary_expression
+              all:
+                - regex: "&&"
+                - any:
+                    - has:
+                        field: left
+                        pattern: $OBJ?.$PROP
+                    - has:
+                        stopBy:
+                          not:
+                            kind: binary_expression
+                        kind: binary_expression
+                        regex: "&&"
+                        any:
+                          - has:
+                              field: left
+                              pattern: $OBJ?.$PROP
+                          - has:
+                              field: right
+                              pattern: $OBJ?.$PROP
+              stopBy:
+                not:
+                  kind: binary_expression
+      - inside:
+          kind: binary_expression
+          all:
+            - regex: "&&"
+            - any:
+                - has:
+                    stopBy:
+                      not:
+                        kind: binary_expression
+                    kind: binary_expression
+                    any:
+                      - pattern: $X !== null
+                      - pattern: $X != null
+                      - pattern: null !== $X
+                      - pattern: null != $X
+                - has:
+                    stopBy:
+                      not:
+                        kind: binary_expression
+                    kind: binary_expression
+                    regex: "&&"
+                    any:
+                      - has:
+                          field: left
+                          pattern: $X
+                      - has:
+                          field: right
+                          pattern: $X
+                - has:
+                    field: left
+                    pattern: $X
+                - has:
+                    field: right
+                    pattern: $X
+                - has:
+                    stopBy:
+                      not:
+                        kind: binary_expression
+                    pattern: Boolean($X)
+          stopBy:
+            not:
+              kind: binary_expression

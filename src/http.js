@@ -6,11 +6,21 @@ import b4a from 'b4a'
 import { page } from './ui.js'
 import { qrSvg } from './qr.js'
 import { mediaInfo, resolutionLabel } from './resolution.js'
-import { handleArtRequest, handleLegacyArtRequest, handleMetaApiRoute } from './meta-http.js'
+import {
+  handleArtRequest,
+  handleLegacyArtRequest,
+  handleMetaApiRoute,
+  isClearnetMetaBlocked
+} from './meta-http.js'
+import { isStoryboardSheetToken } from './discover-storyboard.js'
+import { withoutSubtitles } from './discover-video.js'
 import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
+import { diagnosticsReport } from './diagnostics.js'
 import { MEDIA_FILE, ipv6Groups, mediaFormat, parseUri, safeEqual } from './protocol.js'
 
 const MAX_BODY = 64 * 1024
+// A route returns this for an empty answer: 204 with no body.
+const NO_CONTENT = Symbol('no content')
 // Loopback, RFC 1918, CGNAT/Tailscale (100.64/10), link-local, and IPv6 ULA/link-local, plain or IPv4-mapped.
 const PRIVATE_ADDR =
   /^(::ffff:)?(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)|^(::1$|f[cd][0-9a-f]{2}:|fe80:)/i
@@ -36,6 +46,7 @@ const CORS = {
 const ownerPath = (path) =>
   path === '/v1/settings' ||
   path === '/v1/restart' ||
+  path === '/v1/diagnostics' ||
   path.startsWith('/v1/identity') ||
   path.startsWith('/v1/vault') ||
   path.startsWith('/v1/account') ||
@@ -196,6 +207,123 @@ function contentDispositionFor(rawTitle, ext) {
 }
 
 // Single HTTP surface for relays AND local client daemons: /v1 API, SSE events, Stremio v3 addon, and M3U playlist.
+const HEX64 = /^[0-9a-f]{64}$/i
+
+async function syncSourceAddToAccount(n, source) {
+  if (!n?.accountSyncStatus || !n?.accountPut || !source || source.primary) return
+  const key = String(source.key || '')
+    .trim()
+    .toLowerCase()
+  if (!HEX64.test(key)) return
+  const st = await n.accountSyncStatus().catch(() => null)
+  if (!st?.open || !st?.writable || st?.blindMirror) return
+  const kind = String(source.kind || '').trim() || 'channel'
+  const alias = String(source.alias || '').trim()
+  await n
+    .accountPut(`source:${key}`, {
+      key,
+      kind,
+      alias,
+      addedAt: Date.now()
+    })
+    .catch(() => {})
+}
+
+async function syncSourceRemoveFromAccount(n, keyRaw) {
+  if (!n?.accountSyncStatus || !n?.accountDelete) return
+  const key = String(keyRaw || '')
+    .trim()
+    .toLowerCase()
+  if (!HEX64.test(key)) return
+  const st = await n.accountSyncStatus().catch(() => null)
+  if (!st?.open || !st?.writable || st?.blindMirror) return
+  await n.accountDelete(`source:${key}`).catch(() => {})
+}
+
+export async function reconcileRelaySourcesWithAccount(
+  node,
+  { backfilledAccounts = null, onLocalChanged = null } = {}
+) {
+  if (!node?.accountSyncStatus || !node?.accountState || !node?.listSources) return false
+  const st = await node.accountSyncStatus().catch(() => null)
+  if (!st?.open || st?.blindMirror) return false
+  const acc = await node.accountState().catch(() => null)
+  if (!acc) return false
+
+  const remoteByKey = new Map()
+  for (const item of Array.isArray(acc.sources) ? acc.sources : []) {
+    const key = String(item?.key || '')
+      .trim()
+      .toLowerCase()
+    if (!HEX64.test(key)) continue
+    remoteByKey.set(key, {
+      kind: String(item?.kind || '').trim() || 'channel',
+      alias: String(item?.alias || '').trim()
+    })
+  }
+  const tombstones = acc.tombstones && typeof acc.tombstones === 'object' ? acc.tombstones : {}
+
+  const localList = node.listSources() || []
+  let primaryKey = ''
+  const localByKey = new Map()
+  for (const src of localList) {
+    const key = String(src?.key || '')
+      .trim()
+      .toLowerCase()
+    if (src?.primary) primaryKey = key
+    else if (HEX64.test(key)) localByKey.set(key, src)
+  }
+
+  let localChanged = false
+  for (const [key, remote] of remoteByKey.entries()) {
+    if (key === primaryKey) continue
+    const existing = localByKey.get(key)
+    const needsAdd = !existing || (remote.alias && existing.alias !== remote.alias)
+    if (needsAdd && node.addSource) {
+      const ok = await node
+        .addSource({
+          key,
+          kind: remote.kind,
+          ...(remote.alias ? { alias: remote.alias } : {})
+        })
+        .then(() => true)
+        .catch(() => false)
+      if (ok) localChanged = true
+    }
+  }
+
+  for (const key of localByKey.keys()) {
+    if (!remoteByKey.has(key) && Object.hasOwn(tombstones, `source:${key}`) && node.removeSource) {
+      const res = await node.removeSource(key).catch(() => null)
+      if (res?.removed) localChanged = true
+    }
+  }
+
+  if (st.writable && st.accountKey && node.accountPut) {
+    const shouldBackfill = !backfilledAccounts || !backfilledAccounts.has(st.accountKey)
+    if (shouldBackfill) {
+      backfilledAccounts?.add(st.accountKey)
+      const now = Date.now()
+      for (const [key, src] of localByKey.entries()) {
+        if (remoteByKey.has(key) || Object.hasOwn(tombstones, `source:${key}`)) continue
+        await node
+          .accountPut(`source:${key}`, {
+            key,
+            kind: String(src?.kind || '').trim() || 'channel',
+            alias: String(src?.alias || '').trim(),
+            addedAt: now
+          })
+          .catch(() => {})
+      }
+    }
+  }
+
+  if (localChanged) {
+    await onLocalChanged?.(node.listSources())
+  }
+  return localChanged
+}
+
 export function createApi(state) {
   const sse = new Set()
   // What each stream holds (container, duration, tracks), read once from its header. A header that could not be
@@ -328,6 +456,7 @@ export function createApi(state) {
       const st = node ? { ...node.status(), ...state.extraStatus?.() } : state.fallbackStatus
       return { ...st, tokenRequired: Boolean(state.apiToken), settingsOpen }
     }
+    if (req.method === 'GET' && path === '/v1/diagnostics') return diagnosticsReport(state)
     if (state.settings && (path === '/v1/settings' || path === '/v1/restart')) {
       if (req.method === 'GET' && path === '/v1/settings') return state.settings.view()
       // Changes apply before the reply: live ones in place, the rest by reopening the node in this process.
@@ -356,6 +485,11 @@ export function createApi(state) {
       if (req.method === 'POST' && path === '/v1/identity/generate-phrase') {
         const { wordCount = 12 } = await body(req)
         return n.generateRecoveryPhrase(wordCount)
+      }
+      if (req.method === 'POST' && path === '/v1/identity/ensure-vault') {
+        const res = n.ensureVault()
+        srv.notify('update')
+        return res
       }
       if (req.method === 'POST' && path === '/v1/identity/writers') {
         const { writer, role = 'writer', alias = '' } = await body(req)
@@ -451,27 +585,41 @@ export function createApi(state) {
     }
     if (path === '/v1/pair' || path.startsWith('/v1/pair/')) {
       const n = requireNode(node)
-      const withQr = (st) => (st?.active && st.uri ? { ...st, qrSvg: qrSvg(st.uri) } : st)
+      const withQr = (st) => {
+        const target = st?.qrPayload || st?.uri
+        return st?.active && target ? { ...st, qrSvg: qrSvg(target) } : st
+      }
       if (req.method === 'GET' && path === '/v1/pair/status') return withQr(n.pairStatus())
       if (req.method === 'POST' && path === '/v1/pair/start') {
         const st = n.pairStart(await body(req))
+        srv.notify('pair')
         srv.notify('update')
         return withQr(st)
       }
       if (req.method === 'POST' && path === '/v1/pair/cancel') {
-        const st = n.pairCancel()
+        const { reason = 'cancelled' } = await body(req)
+        const st = n.pairCancel(reason)
+        srv.notify('pair')
         srv.notify('update')
         return st
+      }
+      if (req.method === 'POST' && path === '/v1/pair/accept') {
+        const res = await n.pairAccept(await body(req))
+        srv.notify('pair')
+        srv.notify('update')
+        return res
       }
       if (req.method === 'POST' && path === '/v1/pair/approve') {
         const { requestId = '' } = await body(req)
         const res = await n.pairApprove(requestId)
+        srv.notify('pair')
         srv.notify('update')
         return { ...res, pair: n.pairStatus() }
       }
       if (req.method === 'POST' && path === '/v1/pair/deny') {
-        const { requestId = '' } = await body(req)
-        const res = n.pairDeny(requestId)
+        const { requestId = '', reason = 'denied' } = await body(req)
+        const res = n.pairDeny(requestId, reason)
+        srv.notify('pair')
         srv.notify('update')
         return { ...res, pair: withQr(n.pairStatus()) }
       }
@@ -521,7 +669,11 @@ export function createApi(state) {
         return state.discover.browse(await body(req))
       }
       if (req.method === 'POST' && path === '/v1/discover/watch') {
-        return state.discover.watch(await body(req))
+        const payload = await body(req)
+        // Storyboards are optional clearnet egress: refuse them while a privacy mode is on.
+        if (payload?.storyboardOnly && isClearnetMetaBlocked(state)) return { storyboard: null }
+        const reply = await state.discover.watch(payload)
+        return isClearnetMetaBlocked(state) ? withoutSubtitles(reply) : reply
       }
       if (req.method === 'POST' && path === '/v1/discover/channel') {
         return state.discover.channel(await body(req))
@@ -554,8 +706,10 @@ export function createApi(state) {
         }
         return res
       }
-      if (req.method === 'POST' && path === '/v1/external/resolve')
-        return state.external.resolveCandidate((await body(req)).candidateId)
+      if (req.method === 'POST' && path === '/v1/external/resolve') {
+        const b = await body(req)
+        return state.external.resolveCandidate(b.candidateId, { avoidProvider: b.avoidProvider })
+      }
       if (req.method === 'POST' && path === '/v1/external/refresh')
         return state.external.refreshStream((await body(req)).token)
       if (req.method === 'POST' && path === '/v1/external/play') {
@@ -591,8 +745,23 @@ export function createApi(state) {
       }
       const titleMatch = path.match(/^\/v1\/catalog\/title\/([^/]+)$/)
       if (titleMatch && req.method === 'GET') {
-        return state.external.titleDetail(decodeURIComponent(titleMatch[1]), {
+        const detail = state.external.titleDetail(decodeURIComponent(titleMatch[1]), {
           type: url.searchParams.get('type') || ''
+        })
+        // optional=1, as for art: a page that only adds details asks this way, and a title that no source
+        // knows is an empty answer, not a 404 in the browser console.
+        if (url.searchParams.get('optional') !== '1') return detail
+        return detail.catch((err) => {
+          if (err.status === 404) return NO_CONTENT
+          throw err
+        })
+      }
+      const similarMatch = path.match(/^\/v1\/catalog\/similar\/([^/]+)$/)
+      if (similarMatch && req.method === 'GET') {
+        return state.external.similarCatalog(decodeURIComponent(similarMatch[1]), {
+          type: url.searchParams.get('type') || '',
+          skip: Number(url.searchParams.get('skip')) || 0,
+          limit: Number(url.searchParams.get('limit')) || 24
         })
       }
     }
@@ -714,6 +883,7 @@ export function createApi(state) {
       const n = requireNode(node)
       const payload = await body(req)
       const source = await n.addSource(payload)
+      await syncSourceAddToAccount(n, source)
       await state.onSourcesChanged?.(n.listSources())
       return { source, sources: n.listSources() }
     }
@@ -721,6 +891,7 @@ export function createApi(state) {
     if (srcMatch && req.method === 'DELETE') {
       const n = requireNode(node)
       const res = await n.removeSource(srcMatch[1])
+      if (res?.removed) await syncSourceRemoveFromAccount(n, srcMatch[1])
       await state.onSourcesChanged?.(n.listSources())
       return { ...res, sources: n.listSources() }
     }
@@ -745,9 +916,10 @@ export function createApi(state) {
       }
       const n = requireNode(node)
       const res = await n.openUri(uri)
-      if (res.action === 'source' || res.action === 'access')
+      if (res.action === 'source' || res.action === 'access') {
+        await syncSourceAddToAccount(n, res.source)
         await state.onSourcesChanged?.(n.listSources())
-      else if (res.action === 'meta') {
+      } else if (res.action === 'meta') {
         await state.onMetaSourcesChanged?.(n.meta?.listSources?.() || [])
         srv.notify('update')
       }
@@ -755,8 +927,34 @@ export function createApi(state) {
     }
     if (req.method === 'POST' && path === '/v1/cache/clear') {
       const n = requireNode(node)
-      const { key = null } = await body(req).catch(() => ({}))
-      return n.clearCache(key)
+      const payload = await body(req)
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw Object.assign(new Error('Body must be a JSON object'), { status: 400 })
+      }
+      if (Object.hasOwn(payload, 'key') && payload.key !== null) {
+        if (typeof payload.key !== 'string' || !payload.key.trim()) {
+          throw Object.assign(new Error('key must be a non-empty string'), { status: 400 })
+        }
+        return n.clearCache(payload.key)
+      }
+      if (payload.all === true) {
+        const res = await n.clearCache(null)
+        const ext = await state.external?.clearCache?.().catch((err) => {
+          console.error('external cache clear failed:', err?.message || err)
+          return { reclaimedBytes: 0 }
+        })
+        const extra = Number(ext?.reclaimedBytes) || 0
+        if (extra > 0) {
+          return {
+            clearedBytes: Number(res?.clearedBytes) || 0,
+            reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extra
+          }
+        }
+        return res
+      }
+      throw Object.assign(new Error('Provide "key" or { "all": true } to clear cache'), {
+        status: 400
+      })
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer)
@@ -982,35 +1180,56 @@ export function createApi(state) {
     }
     if (
       (req.method === 'GET' || req.method === 'HEAD') &&
-      (url.pathname === '/web/peartube_web.wasm' || url.pathname === '/web/player-worker.js')
+      (url.pathname === '/web/peartube_web.wasm' ||
+        url.pathname === '/web/peartube_web.wasm.gz' ||
+        url.pathname === '/web/peartube_web_lite.wasm' ||
+        url.pathname === '/web/peartube_web_lite.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h264.wasm' ||
+        url.pathname === '/web/peartube_web_h264.wasm.gz' ||
+        url.pathname === '/web/peartube_web_h265.wasm' ||
+        url.pathname === '/web/peartube_web_h265.wasm.gz' ||
+        url.pathname === '/web/peartube_web_vp9.wasm' ||
+        url.pathname === '/web/peartube_web_vp9.wasm.gz' ||
+        url.pathname === '/web/peartube_web_av1.wasm' ||
+        url.pathname === '/web/peartube_web_av1.wasm.gz' ||
+        url.pathname === '/web/player-worker.js')
     ) {
       const name = url.pathname.slice(5)
-      const acceptsGzip =
-        name.endsWith('.wasm') && String(req.headers['accept-encoding'] || '').includes('gzip')
-      const gzAsset = acceptsGzip ? readWebAsset(name + '.gz') : null
-      const asset = gzAsset || readWebAsset(name)
+      const encHeader = String(req.headers['accept-encoding'] || '')
+      const isWasm = name.endsWith('.wasm')
+      const isGzAsset = name.endsWith('.gz')
+      const brAsset = isWasm && encHeader.includes('br') ? readWebAsset(name + '.br') : null
+      const gzAsset =
+        !brAsset && isWasm && encHeader.includes('gzip') ? readWebAsset(name + '.gz') : null
+      const asset = brAsset || gzAsset || readWebAsset(name)
       if (!asset) {
         res.writeHead(404, CORS)
         res.end('not found')
         return
       }
       const { buf, etag } = asset
+      const cacheControl = url.searchParams.get('v')
+        ? 'public, max-age=31536000, immutable'
+        : 'no-cache'
       if (req.headers['if-none-match'] === etag) {
-        res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': 'no-cache' })
+        res.writeHead(304, { ...CORS, ...ISOLATION, etag, 'cache-control': cacheControl })
         res.end()
         return
       }
-      const mime = name.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
+      let mime = 'text/javascript; charset=utf-8'
+      if (isGzAsset) mime = 'application/gzip'
+      else if (isWasm) mime = 'application/wasm'
       const headers = {
         ...CORS,
         ...ISOLATION,
         'content-type': mime,
         'content-length': String(buf.byteLength),
-        'cache-control': 'no-cache',
+        'cache-control': cacheControl,
         vary: 'accept-encoding',
         etag
       }
-      if (gzAsset) headers['content-encoding'] = 'gzip'
+      if (brAsset) headers['content-encoding'] = 'br'
+      else if (gzAsset) headers['content-encoding'] = 'gzip'
       res.writeHead(200, headers)
       res.end(req.method === 'HEAD' ? undefined : buf)
       return
@@ -1137,6 +1356,12 @@ export function createApi(state) {
         res.end()
         return
       }
+      // Checked per request, so a privacy mode turned on after the watch reply still holds.
+      if (isClearnetMetaBlocked(state)) {
+        res.writeHead(204, CORS)
+        res.end()
+        return
+      }
       await state.discover.serveSubtitle(discoverSubMatch[1], req, res, CORS)
       return
     }
@@ -1146,7 +1371,10 @@ export function createApi(state) {
       let thumb = null
       try {
         requireOwner(req)
-        thumb = await state.discover?.thumb(discoverThumbMatch[1])
+        const token = discoverThumbMatch[1]
+        // Checked per request, so a privacy mode turned on after the watch reply still holds.
+        const refused = isStoryboardSheetToken(token) && isClearnetMetaBlocked(state)
+        thumb = refused ? null : await state.discover?.thumb(token)
       } catch (err) {
         res.writeHead(err.status || 400, { ...CORP, 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: err.message }))
@@ -1249,6 +1477,11 @@ export function createApi(state) {
     let payload
     try {
       payload = await route(req, url)
+      if (payload === NO_CONTENT) {
+        res.writeHead(204, isWrite(req) || ownerPath(url.pathname) ? CORP : CORS)
+        res.end()
+        return
+      }
       if (payload === undefined || payload === null) {
         status = 404
         payload = { error: 'not found' }
@@ -1257,6 +1490,7 @@ export function createApi(state) {
       status = err.status || 400
       payload = {
         error: err.message,
+        ...(err.code ? { code: err.code } : {}),
         ...(Array.isArray(err.formats) ? { formats: err.formats } : {}),
         ...(err.profile ? { profile: err.profile } : {})
       }
@@ -1266,7 +1500,33 @@ export function createApi(state) {
     res.writeHead(status, { ...cors, 'content-type': 'application/json' })
     res.end(JSON.stringify(payload))
   }
-  const srv = createServer(handle)
+  const trackedSockets = new Set()
+  const busySockets = new Set()
+  const srv = createServer((req, res) => {
+    const sock = req.socket
+    if (sock) {
+      busySockets.add(sock)
+      const release = () => busySockets.delete(sock)
+      res.once('finish', release)
+      res.once('close', release)
+    }
+    return handle(req, res)
+  })
+  srv.on('connection', (sock) => {
+    trackedSockets.add(sock)
+    sock.once('close', () => {
+      trackedSockets.delete(sock)
+      busySockets.delete(sock)
+    })
+  })
+  const nativeCloseIdle =
+    typeof srv.closeIdleConnections === 'function' ? srv.closeIdleConnections.bind(srv) : null
+  srv.closeIdleConnections = () => {
+    nativeCloseIdle?.()
+    for (const sock of [...trackedSockets]) {
+      if (!busySockets.has(sock)) sock.destroy()
+    }
+  }
   srv.probeMedia = mediaOf
 
   // One closed or broken client must not stop the others' notifications.
@@ -1284,7 +1544,59 @@ export function createApi(state) {
       }
     }
   }
+  const backfilledSourcesAccounts = new Set()
+  const hookedAccountNodes = new WeakSet()
+  let unsubAccountChange = null
+  const clearAccountChangeSub = () => {
+    if (typeof unsubAccountChange !== 'function') return
+    const unsub = unsubAccountChange
+    unsubAccountChange = null
+    try {
+      unsub()
+    } catch (err) {
+      void err
+    }
+  }
+  const attachRelayNode = (n) => {
+    if (!n || typeof state?.onSourcesChanged !== 'function' || hookedAccountNodes.has(n)) return
+    hookedAccountNodes.add(n)
+    const runSync = () =>
+      reconcileRelaySourcesWithAccount(n, {
+        backfilledAccounts: backfilledSourcesAccounts,
+        onLocalChanged: async (list) => {
+          await state.onSourcesChanged?.(list)
+          srv.notify('update')
+        }
+      }).catch(() => {})
+    clearAccountChangeSub()
+    const unsub = n.onAccountChange?.(() => {
+      runSync()
+    })
+    if (typeof unsub === 'function') unsubAccountChange = unsub
+    runSync()
+  }
+  if (state && typeof state.onSourcesChanged === 'function') {
+    const desc = Object.getOwnPropertyDescriptor(state, 'node')
+    if (desc && desc.configurable && !desc.get && !desc.set) {
+      let currentNode = desc.value
+      Object.defineProperty(state, 'node', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() {
+          return currentNode
+        },
+        set(next) {
+          currentNode = next
+          if (next) attachRelayNode(next)
+        }
+      })
+      if (currentNode) attachRelayNode(currentNode)
+    } else if (state.node) {
+      attachRelayNode(state.node)
+    }
+  }
   srv.once('close', () => {
+    clearAccountChangeSub()
     for (const res of sse) res.end()
     sse.clear()
   })

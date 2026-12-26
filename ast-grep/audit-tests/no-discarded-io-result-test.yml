@@ -1,0 +1,20 @@
+id: no-discarded-io-result
+valid:
+  - |
+    fn truncate(file: &std::fs::File, size: u64) -> std::io::Result<()> {
+        file.set_len(size)?;
+        Ok(())
+    }
+  - |
+    fn notify(tx: &std::sync::mpsc::Sender<()>) {
+        let _ = tx.send(());
+    }
+invalid:
+  - |
+    fn truncate(file: &std::fs::File, size: u64) {
+        let _ = file.set_len(size);
+    }
+  - |
+    fn save(path: &std::path::Path, tmp: &std::path::Path) {
+        let _ = std::fs::rename(tmp, path);
+    }

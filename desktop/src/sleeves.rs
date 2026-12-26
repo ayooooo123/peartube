@@ -12,16 +12,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, LINE, PEARL, PEARL_INK, cubic_scrim};
+use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, cubic_scrim, over_video_edge};
 
-/// Law 1 Optical Frame outer hairline (`rgba(140, 145, 160, 0.18)`): frames bare
+/// Law 1 Optical Frame outer hairline (`ART_EDGE` at `ART_EDGE_ALPHA`): frames bare
 /// artwork against `#06070A` OLED grounds without card chrome or crushing shadows.
 pub fn optical_hairline_color() -> Hsla {
-    Hsla::from(rgb(0x8c91a0)).opacity(0.18)
+    art_edge()
 }
 
 /// Top specular highlight roll-off (`#FFFFFF → #EBEBEB` subtle top hairline)
-/// paired with crisp inner framing on `#06070A` inside media frames.
+/// inside media frames, without a dark inner border stroke.
 pub fn optical_inner_frame(radius: f32) -> Div {
     let top_rolloff = linear_gradient(
         180.,
@@ -32,8 +32,6 @@ pub fn optical_inner_frame(radius: f32) -> Div {
         .absolute()
         .inset_0()
         .rounded(px(radius))
-        .border_1()
-        .border_color(Hsla::from(rgb(BG)).opacity(0.42))
         .child(
             div()
                 .absolute()
@@ -111,7 +109,7 @@ pub fn album_sleeve(hue: u32, seed: u32, mono: &str, size_px: f32) -> Div {
                         .size(px(outer))
                         .rounded(px(999.))
                         .border_1()
-                        .border_color(hsla(0., 0., 1., 0.10))
+                        .border_color(art_edge())
                         .bg(hsla(0., 0., 0., 0.16)),
                 )
                 .child(
@@ -249,9 +247,7 @@ pub fn artist_sleeve_stack_with_covers(
             div()
                 .size(px(size_px))
                 .rounded(px(10.))
-                .bg(rgb(CARD_ELEVATED))
-                .border_1()
-                .border_color(rgb(LINE)),
+                .bg(rgb(CARD_ELEVATED)),
         );
     }
     stack
@@ -417,8 +413,6 @@ pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option
         .rounded(px(22.))
         .overflow_hidden()
         .bg(base_grad)
-        .border_1()
-        .border_color(hsla(0., 0., 1., 0.10))
         .when_some(backdrop, |el, image| {
             el.child(
                 div()
@@ -476,7 +470,7 @@ pub fn hero_secondary_btn(id: impl Into<ElementId>, icon: Option<Lucide>, label:
         .rounded(px(99.))
         .bg(hsla(0., 0., 1., 0.12))
         .border_1()
-        .border_color(hsla(0., 0., 1., 0.22))
+        .border_color(over_video_edge())
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xf4f5f7))
@@ -531,7 +525,7 @@ pub fn held_dot(saved: usize, total: usize, partial: bool) -> Div {
             .border_2()
             .border_color(rgb(ACCENT))
     } else {
-        base.border_2().border_color(hsla(0., 0., 1., 0.55))
+        base.border_2().border_color(rgb(DIM))
     }
 }
 

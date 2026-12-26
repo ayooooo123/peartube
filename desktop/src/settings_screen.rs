@@ -20,7 +20,7 @@ use crate::api::{MetaSourceInfo, run_blocking};
 use crate::app::{PearTube, Screen};
 use crate::external_settings::ExternalSettingsState;
 use crate::list::{column, format_bytes};
-use crate::theme::{ACCENT, CARD, DANGER, DIM, INK, LINE, WARN};
+use crate::theme::{ACCENT, CARD, CARD_ELEVATED, DANGER, DIM, INK, WARN, card_surface, divider};
 
 pub struct SettingsForm {
     tracker: Entity<InputState>,
@@ -148,14 +148,13 @@ impl SettingsForm {
 }
 
 pub(crate) fn card_section(title: &'static str, subtitle: &'static str, body: impl IntoElement) -> Div {
-    v_flex()
+    card_surface()
+        .flex()
+        .flex_col()
         .relative()
         .p_5()
         .gap_3p5()
         .rounded(px(16.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(crate::theme::HAIRLINE_SUBTLE)
         .shadow_md()
         .overflow_hidden()
         .child(crate::theme::specular_top_edge())
@@ -181,7 +180,7 @@ impl PearTube {
         v_flex()
             .size_full()
             .child(
-                div().pt(px(36.)).border_b_1().border_color(rgb(LINE)).child(
+                div().pt(px(36.)).border_b_1().border_color(divider()).child(
                     column().py_3p5().child(
                         h_flex()
                             .justify_between()
@@ -212,7 +211,11 @@ impl PearTube {
                         .when(!first_run, |this| this.child(self.render_account_devices_card(cx)))
                         .child(card_section(
                             "Channels & Account",
-                            "Follow creator channels or connect a primary channel key. To pair devices, use Account & Devices above.",
+                            if first_run {
+                                "Follow creator channels or connect a primary channel key. To link this Mac to your account, go Back to Welcome, choose Link to an existing device, then paste the invite code or pairing link."
+                            } else {
+                                "Follow creator channels or connect a primary channel key. To pair devices, use Account & Devices above."
+                            },
                             v_flex()
                                 .gap_3()
                                 .child(
@@ -231,7 +234,10 @@ impl PearTube {
                         .when(!first_run || self.vault.configured, |this| {
                             let vault = &self.vault;
                             let busy = self.vault_busy;
-                            let status_text = if !vault.configured {
+                            let unknown = self.vault_unknown && !vault.configured;
+                            let status_text = if unknown {
+                                "PearTube cannot tell if your vault was saved. Quit PearTube and open it again.".to_string()
+                            } else if !vault.configured {
                                 "Not enabled — account keys are stored unencrypted on this Mac.".to_string()
                             } else if vault.locked {
                                 if vault.pending_count > 0 {
@@ -273,7 +279,7 @@ impl PearTube {
                                     .child(
                                         h_flex()
                                             .gap_2()
-                                            .when(!vault.configured, |t| {
+                                            .when(!vault.configured && !unknown, |t| {
                                                 t.child(
                                                     Button::new("vault-enable-keychain")
                                                         .small()
@@ -369,7 +375,7 @@ impl PearTube {
                                                     })),
                                             ),
                                     )
-                                    .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+                                    .child(div().w_full().h(px(1.)).bg(divider()))
                                     .child(
                                         v_flex()
                                             .gap_2()
@@ -516,9 +522,7 @@ impl PearTube {
                                             .p_5()
                                             .gap_4()
                                             .rounded(px(16.))
-                                            .bg(rgb(CARD))
-                                            .border_1()
-                                            .border_color(rgb(LINE))
+                                            .bg(rgb(CARD_ELEVATED))
                                             .child(
                                                 Checkbox::new("lan")
                                                     .checked(form.lan)
@@ -560,7 +564,7 @@ impl PearTube {
                 ),
             )
             .child(
-                div().border_t_1().border_color(rgb(LINE)).child(
+                div().border_t_1().border_color(divider()).child(
                     column().py_3().child(
                         h_flex()
                             .justify_end()
@@ -619,12 +623,13 @@ impl PearTube {
                     }
                     Ok(new) => {
                         this.push_settings_to_account(&prev_sources, &prev_meta, &new, cx);
+                        let new_channel = !new.tracker.is_empty() && new.tracker != this.settings.tracker;
                         this.settings = new.clone();
                         this.status = None;
                         this.entries.clear();
                         this.catalog = crate::catalog::Catalog::default();
                         this.show_list(cx);
-                        this.start(new, cx);
+                        this.start_on(new, new_channel, cx);
                     }
                 }
             });
@@ -799,8 +804,7 @@ impl PearTube {
                                 .px_3()
                                 .py_2()
                                 .rounded(px(10.))
-                                .border_1()
-                                .border_color(rgb(LINE))
+                                .bg(rgb(CARD))
                                 .child(
                                     v_flex()
                                         .min_w_0()
@@ -1127,9 +1131,7 @@ impl PearTube {
                         .p_5()
                         .gap_3()
                         .rounded(px(16.))
-                        .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(LINE))
+                        .bg(rgb(CARD_ELEVATED))
                         .child(
                             div()
                                 .text_xs()

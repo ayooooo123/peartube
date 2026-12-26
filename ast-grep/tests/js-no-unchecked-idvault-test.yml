@@ -1,0 +1,14 @@
+id: js-no-unchecked-idvault
+valid:
+  - |
+    const key = ctx.identity.idVault?.channelKey
+  - |
+    const vault = ctx.identity.idVault
+    if (vault) return vault.channelKey
+invalid:
+  - |
+    const key = ctx.identity.idVault.channelKey
+  - |
+    const pair = ctx.identity.idVault.genesisKeyPair
+  - |
+    const sig = ctx.identity.idVault.signClaim(primaryKey, writerHex)

@@ -45,6 +45,9 @@ val DownloadIcon = icon("Download", "M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z")
 // Navigation & music transport icons
 val HomeIcon = icon("Home", "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z")
 val ListenIcon = icon("Listen", "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z")
+val CreatorsIcon = icon("Creators", "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z")
+// The Watch room on the bar: a play mark in a screen (Material smart_display), as in the design.
+val WatchRoomIcon = icon("Watch", "M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM9.5 16.5v-9l7 4.5-7 4.5z")
 val WatchIcon = icon("Watch", "M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4h-4z")
 val DiscoverIcon = icon("Discover", "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19zM12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1 1.1-.49 1.1-1.1-.49-1.1-1.1-1.1z")
 val SkipNextIcon = icon("Next", "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z")
@@ -74,6 +77,7 @@ val ArrowDownIcon = icon("Descending", "M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5
 // LUMEN v4.4 icons: mini-player, music discovery, and previews
 val MinimizeIcon = icon("Minimize", "M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z")
 val ExpandMiniIcon = icon("Expand", "M21 11V3h-8l3.29 3.29-10 10L3 13v8h8l-3.29-3.29 10-10L21 11z")
+val HeadphonesIcon = icon("Background audio", "M12 3a9 9 0 0 0-9 9v7c0 1.1.9 2 2 2h4v-8H5v-1c0-3.87 3.13-7 7-7s7 3.13 7 7v1h-4v8h4c1.1 0 2-.9 2-2v-7a9 9 0 0 0-9-9z")
 val MusicNoteIcon = icon("Music", "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z")
 val SparklesIcon = icon("Explore", "M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z")
 val PlayPreviewIcon = icon("Play preview", "M8 5v14l11-7z")
@@ -118,6 +122,26 @@ val StarFilledIcon = icon(
 val StarOutlineIcon = icon(
     "Star",
     "M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z",
+)
+val ChevronLeftIcon = icon(
+    "Left",
+    "M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z",
+)
+val ChevronUpIcon = icon(
+    "Up",
+    "M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z",
+)
+val VolumeUpIcon = icon(
+    "Volume up",
+    "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
+)
+val VolumeDownIcon = icon(
+    "Volume down",
+    "M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z",
+)
+val VolumeOffIcon = icon(
+    "Mute",
+    "M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z",
 )
 
 private fun icon(name: String, path: String) =

@@ -141,7 +141,7 @@ struct PearlOrbNavigator: View {
                         ZStack {
                             Circle()
                                 .strokeBorder(
-                                    hasCast ? PTColor.ok : (menuBadgeActive ? PTColor.brandHover : (peerCount > 0 ? PTColor.ok.opacity(0.6) : PTColor.line)),
+                                    hasCast ? PTColor.ok : (menuBadgeActive ? PTColor.brandHover : (peerCount > 0 ? PTColor.ok.opacity(0.6) : PTColor.floatEdge)),
                                     lineWidth: 1.5
                                 )
                             Image(systemName: expanded ? "xmark" : "ellipsis")
@@ -197,7 +197,7 @@ struct PearlOrbNavigator: View {
                 VStack(spacing: 8) {
                     discoverQuickRow
                     utilityFourUpRow
-                    Divider().overlay(PTColor.line)
+                    PTDivider()
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 8)
@@ -227,7 +227,7 @@ struct PearlOrbNavigator: View {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule()
-                                    .fill(PTColor.raised)
+                                    .fill(PTColor.surface)
                                     .frame(height: scrubbingGroove ? 8 : 2.5)
                                 Capsule()
                                     .fill(scrubbingGroove ? PTColor.pearl : PTColor.brandHover)
@@ -257,7 +257,7 @@ struct PearlOrbNavigator: View {
                         .frame(height: scrubbingGroove ? 24 : 16)
                         .padding(.horizontal, 14)
                     } else {
-                        Divider().overlay(PTColor.line.opacity(0.6)).padding(.horizontal, 12)
+                        PTDivider(inset: 12)
                     }
                 }
             }
@@ -307,7 +307,7 @@ struct PearlOrbNavigator: View {
                         }
                     } label: {
                         ZStack {
-                            Circle().fill(PTColor.raised)
+                            Circle().fill(PTColor.surface)
                             if let track = music.currentTrack {
                                 SongArtworkThumbnail(
                                     hue: track.hue,
@@ -335,7 +335,7 @@ struct PearlOrbNavigator: View {
                     } label: {
                         ZStack {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(expanded ? PTColor.pearl : PTColor.raised)
+                                .fill(expanded ? PTColor.pearl : PTColor.surface)
                             Image(systemName: expanded ? "xmark" : "ellipsis")
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(expanded ? PTColor.pearlInk : PTColor.ink)
@@ -351,8 +351,8 @@ struct PearlOrbNavigator: View {
             .padding(.top, 4)
             .padding(.bottom, 8)
         }
-        .background(PTColor.surface, in: shape)
-        .overlay(shape.strokeBorder(PTColor.line.opacity(0.75), lineWidth: 0.75))
+        .background(PTColor.raised, in: shape)
+        .overlay(shape.strokeBorder(PTColor.floatEdge, lineWidth: PTStroke.hairline))
         .shadow(color: .black.opacity(0.46), radius: 22, y: 10)
         .onChange(of: hasLiveCompanion) { _, live in
             if !live { mediaTucked = false }
@@ -394,7 +394,7 @@ struct PearlOrbNavigator: View {
 
                     discoverQuickRow
 
-                    Divider().overlay(PTColor.line)
+                    PTDivider()
 
                     // Trimmed 3-action footer (Node HUD is in the top bar; handedness is in Settings -> Media)
                     HStack(spacing: 8) {
@@ -415,7 +415,7 @@ struct PearlOrbNavigator: View {
                 .padding(12)
                 .frame(maxWidth: 300)
                 .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(PTColor.line, lineWidth: 0.75))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(PTColor.floatEdge, lineWidth: PTStroke.hairline))
                 .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -627,7 +627,7 @@ struct PearlOrbNavigator: View {
         }
         .padding(10)
         .background(PTColor.raised, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(PTColor.line, lineWidth: 0.75))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(PTColor.floatEdge, lineWidth: PTStroke.hairline))
         .shadow(color: .black.opacity(0.42), radius: 20, y: 8)
     }
 

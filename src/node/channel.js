@@ -1,88 +1,96 @@
 import Autobee from 'autobee'
 import b4a from 'b4a'
 import { makeApply, makeIsTrusted } from '../apply.js'
-import { HEX64, ROLES, cleanText, decodeOp } from '../protocol.js'
+import { HEX64, announceWriteError, cleanText, decodeOp } from '../protocol.js'
+import { createLandingTracker } from './channel-landings.js'
+import { boundAdmission } from './admission.js'
+import { createChannelWriters } from './channel-writers.js'
+import { channelAppendSkip } from './dry-run.js'
+import { settleChannelFounder } from './founder.js'
+import { logger } from '#logger'
 
 // Reads take a tracker's view as far as Autobee has applied it, waiting at most a second for more. A fresh
 // joiner of a large tracker takes minutes to catch up (V8 on a Mac: about two; a phone's QuickJS: far longer),
 // and starting, listing and playback must not wait that out: the list fills in as it applies, and Autobee's
 // update events redraw it. Writes and garbage collection still wait for the whole update.
-export function applied (bee) {
+export function applied(bee) {
   const update = bee.update()
   update.catch(() => {})
   let timer
-  const wait = new Promise(resolve => { timer = setTimeout(resolve, 1000) })
+  const wait = new Promise((resolve) => {
+    timer = setTimeout(resolve, 1000)
+  })
   return Promise.race([update, wait]).finally(() => clearTimeout(timer))
 }
 
-export async function createChannel (ctx) {
+export async function createChannel(ctx) {
   const {
     tracker: trackerOpt = null,
     join: joinOpt = false,
+    guest: guestOpt = false,
     sources: initialSources = [],
     worklet: isWorklet = false
   } = ctx.opts
 
   let viewEpoch = 1
 
-  let targetKey = String(trackerOpt || '').trim().toLowerCase() || null
+  const isGuest = Boolean(guestOpt && !trackerOpt && ctx.identity.isGuest())
+  let targetKey =
+    String(trackerOpt || '')
+      .trim()
+      .toLowerCase() || null
   if (targetKey && !HEX64.test(targetKey)) throw new Error('Channel key must be 64 hex characters')
-  if (joinOpt && ctx.identity.idVault && !targetKey) targetKey = ctx.identity.idVault.channelKey
+  const initialVault = ctx.identity.idVault
+  if (!isGuest && joinOpt && initialVault && !targetKey) targetKey = initialVault.channelKey
 
-  const legacyNs = ctx.storage.store.namespace('tracker')
-  const probeLocal = legacyNs.get({ name: 'local', active: false })
-  await probeLocal.ready()
-  const hasPreMnemonicLocal = probeLocal.length > 0
-  const legacyRef = await probeLocal.getUserData('referrer')
-  const legacyLocalHex = b4a.toString(probeLocal.key, 'hex')
-  await probeLocal.close()
-  const refHex = legacyRef ? b4a.toString(legacyRef, 'hex') : ''
-
+  const explicitTracker = Boolean(targetKey)
   let founderKeyPair = null
-  if (!targetKey) {
-    if (ctx.identity.isVaultLocked()) {
-      const meta = ctx.identity.vaultMetadata()
-      targetKey = ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
-    } else if (hasPreMnemonicLocal && !ctx.identity.foundedKey()) {
-      ctx.identity.ensureVault()
-    } else {
-      ctx.identity.ensureVault()
-      if (ctx.identity.foundedKey() && ctx.identity.foundedKey() !== ctx.identity.idVault.channelKey) {
-        targetKey = ctx.identity.idVault.channelKey
-      } else {
-        founderKeyPair = ctx.identity.idVault.genesisKeyPair
+  let founderChannelKey = null
+  let chNs = null
+  let initScope = 'channel:primary'
+
+  if (isGuest) {
+    // Throwaway local Autobee in channel:guest: never mints a seed or founder.
+    chNs = ctx.storage.store.namespace('channel:guest')
+    initScope = 'channel:guest'
+  } else {
+    if (!joinOpt && !ctx.identity.isVaultLocked() && targetKey) {
+      const idVault = ctx.identity.idVault
+      if (
+        idVault &&
+        idVault.channelKey === targetKey &&
+        (ctx.opts.found || ctx.identity.foundedKey() === targetKey)
+      ) {
+        founderKeyPair = idVault.genesisKeyPair
+        founderChannelKey = targetKey
+        targetKey = null
       }
     }
-  } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
-    ctx.identity.ensureVault()
-  }
+    if (!targetKey && !founderKeyPair) {
+      if (ctx.identity.isVaultLocked()) {
+        const meta = ctx.identity.vaultMetadata()
+        targetKey = ctx.identity.foundedKey() || meta?.founded || meta?.channelKey || null
+      } else {
+        const ensuredVault = ctx.identity.ensureVault()
+        if (
+          ensuredVault &&
+          ctx.identity.foundedKey() &&
+          ctx.identity.foundedKey() !== ensuredVault.channelKey
+        ) {
+          targetKey = ensuredVault.channelKey
+        } else if (ensuredVault) {
+          founderKeyPair = ensuredVault.genesisKeyPair
+          founderChannelKey = ensuredVault.channelKey
+        }
+      }
+    } else if (!ctx.identity.idVault && !joinOpt && !ctx.identity.isVaultLocked()) {
+      ctx.identity.ensureVault()
+    }
 
-  let chNs = legacyNs
-  if (targetKey) {
-    const founded = ctx.identity.foundedKey()
-    const legacyHasOtherFounder = Boolean(founded && founded !== targetKey)
-    let matchesLegacy = (!hasPreMnemonicLocal && !refHex && !legacyHasOtherFounder) || refHex === targetKey || legacyLocalHex === targetKey
-    if (!matchesLegacy && hasPreMnemonicLocal && !refHex) {
-      const tb = legacyNs.get({ key: b4a.from(targetKey, 'hex'), active: false })
-      await tb.ready()
-      matchesLegacy = Boolean((await tb.getUserData('autobee/local')) || (await tb.getUserData('autobase/local')))
-      await tb.close()
-    }
-    if (!matchesLegacy) {
-      await legacyNs.close()
-      chNs = ctx.storage.store.namespace(`channel:${targetKey}`)
-    }
-  } else if (founderKeyPair) {
-    const founderHex = b4a.toString(founderKeyPair.publicKey, 'hex')
-    if ((refHex && refHex !== founderHex) || (hasPreMnemonicLocal && !refHex && legacyLocalHex !== founderHex)) {
-      await legacyNs.close()
-      chNs = ctx.storage.store.namespace(`channel:${founderHex}`)
-    }
+    const nsKey = targetKey || founderChannelKey
+    initScope = nsKey ? `channel:${nsKey}` : 'channel:primary'
+    chNs = ctx.storage.store.namespace(initScope)
   }
-
-  let initScope = 'channel:primary'
-  if (targetKey) initScope = `channel:${targetKey}`
-  else if (founderKeyPair) initScope = `channel:${b4a.toString(founderKeyPair.publicKey, 'hex')}`
   const scopedChNs = ctx.replication.scopeStore(chNs, initScope)
   const wakeup = ctx.replication.wakeupFor(initScope)
 
@@ -90,92 +98,37 @@ export async function createChannel (ctx) {
   let channel = null
   let writerSync = Promise.resolve()
   const primaryApply = makeApply(() => b4a.toString(channel.key, 'hex'))
-  // Fast-forward lands only on views stamped by the channel owner (makeIsTrusted); every other writer's
-  // nodes still go through apply here. A landing needs a connected peer that holds the owner's own
-  // system and view cores: the owner itself, or a node that landed on them before. A landing leaves
-  // those cores sparse here, so keep them whole and live: this node can then hand the landing on
-  // when the owner is unreachable, and never stalls on a block only the owner holds.
-  // Landings are held per channel. A channel that lands again on new keys closes its old cores. A sleeping
-  // channel keeps its landed cores open only until they are whole, so this node can still hand the landing
-  // on, then closes them; it reopens them when it wakes. An unfollowed channel has them purged.
-  // `landedCores` is the flat view of open sessions the relay seeds from and the node closes wholesale.
-  const landedCores = new Map() // core hex -> open session
-  const landedByChannel = new Map() // channel hex -> Map<'system'|'view', { hex, held }>
-  function heldElsewhere (hex, channelHex) {
-    for (const [ch, recs] of landedByChannel) {
-      if (ch === channelHex) continue
-      for (const rec of recs.values()) if (rec.held && rec.hex === hex) return true
-    }
-    return false
-  }
-  function openLanding (hex, channelHex) {
-    ctx.replication.registerKey(hex, `channel:${channelHex}`)
-    // Phones and desktop worklets keep landed system/view cores sparse so large channels
-    // and metadata mirrors never download wholesale onto client devices.
-    if (isWorklet || landedCores.has(hex)) return
-    const core = ctx.storage.store.get({ key: b4a.from(hex, 'hex') })
-    ctx.replication.registerCore(core, `channel:${channelHex}`)
-    landedCores.set(hex, core)
-    core.ready().then(() => core.download({ start: 0, end: -1 })).catch(() => {})
-  }
-  function dropLanding (hex) {
-    const core = landedCores.get(hex)
-    if (!core) return
-    landedCores.delete(hex)
-    return core.close().catch(() => {})
-  }
-  function closeWhenWhole (hex) {
-    const core = landedCores.get(hex)
-    if (!core) return
-    core.ready()
-      .then(async () => { if (!(await core.has(0, core.length))) await core.download({ start: 0, end: core.length }).done() })
-      .catch(() => {})
-      .then(() => { if (landedCores.get(hex) === core && !heldElsewhere(hex, null)) dropLanding(hex) })
-  }
-  async function releaseLanding (channelHex, { purge = false } = {}) {
-    const recs = landedByChannel.get(channelHex)
-    if (!recs) return
-    if (purge) landedByChannel.delete(channelHex)
-    for (const rec of recs.values()) {
-      rec.held = false
-      if (heldElsewhere(rec.hex, channelHex)) continue
-      if (!purge) { closeWhenWhole(rec.hex); continue }
-      await dropLanding(rec.hex)
-      await ctx.storage.store.purge(b4a.from(rec.hex, 'hex'), { force: true }).catch(() => {})
-    }
-  }
-  function mirrorLanding (changes, channelHex) {
-    let recs = landedByChannel.get(channelHex)
-    if (!recs) { recs = new Map(); landedByChannel.set(channelHex, recs) }
-    // an update means the channel is awake: a landing it let close while asleep follows the owner again
-    for (const rec of recs.values()) if (!rec.held) { rec.held = true; openLanding(rec.hex, channelHex) }
-    for (const name of ['system', 'view']) {
-      const c = changes?.get(name)
-      if (!c?.to?.key || c.incremental) continue
-      const hex = b4a.toString(c.to.key, 'hex')
-      const prev = recs.get(name)
-      if (prev?.hex === hex) continue
-      openLanding(hex, channelHex)
-      recs.set(name, { hex, held: true })
-      if (prev && !heldElsewhere(prev.hex, channelHex)) dropLanding(prev.hex)
-    }
-  }
+  // Landings are held per channel by createLandingTracker so relays can hand fast-forward views on.
+  const {
+    landedCores,
+    mirrorLanding,
+    releaseLanding,
+    close: closeLandings
+  } = createLandingTracker(ctx, { isWorklet })
   const primaryCache = { entries: [], byId: new Map(), discovered: [] }
   let localIndexer = false
-  async function refreshLocalIndexer () {
+  async function refreshLocalIndexer() {
     if (ctx.life.closing || !channel?.local?.key || !channel.system) return
     const info = await channel.system.get(channel.local.key).catch(() => null)
-    localIndexer = Boolean(info && !info.isRemoved && Math.max(info.weight || 0, info.maxWeight || 0) >= 2)
+    localIndexer = Boolean(
+      info && !info.isRemoved && Math.max(info.weight || 0, info.maxWeight || 0) >= 2
+    )
   }
   channel = new Autobee(scopedChNs, targetKey ? b4a.from(targetKey, 'hex') : null, {
     ...(founderKeyPair ? { keyPair: founderKeyPair } : {}),
     apply: primaryApply,
-    update: (view, changes) => { mirrorLanding(changes, b4a.toString(channel.key, 'hex')); syncWriterCores().catch(() => {}); refreshLocalIndexer().catch(() => {}); ctx.update() },
+    update: (view, changes) => {
+      mirrorLanding(changes, b4a.toString(channel.key, 'hex'))
+      syncWriterCores().catch(() => {})
+      refreshLocalIndexer().catch(() => {})
+      ctx.update()
+    },
     optimistic: true,
     isTrusted: makeIsTrusted(() => b4a.toString(channel.key, 'hex')),
     wakeup
   })
   ctx.undo.push(() => channel.close())
+  logger.event('info', 'channel', 'opening', { founding: Boolean(founderKeyPair), guest: isGuest })
   await channel.ready()
   if (typeof channel.isIndexer !== 'boolean') {
     Object.defineProperty(channel, 'isIndexer', {
@@ -184,33 +137,52 @@ export async function createChannel (ctx) {
     })
   }
   await refreshLocalIndexer()
-  channel.on('writable', () => { refreshLocalIndexer().catch(() => {}) })
-  channel.on('unwritable', () => { localIndexer = false })
+  channel.on('writable', () => {
+    logger.event('info', 'channel', 'writable')
+    refreshLocalIndexer().catch(() => {})
+  })
+  channel.on('unwritable', () => {
+    logger.event('warn', 'channel', 'unwritable')
+    localIndexer = false
+  })
 
   const primaryKey = b4a.toString(channel.key, 'hex')
   const primaryScope = `channel:${primaryKey}`
   if (initScope !== primaryScope) ctx.replication.renameScope(initScope, primaryScope)
   ctx.replication.registerTopic(channel.discoveryKey, primaryScope)
-  let usePrimaryChannel = Boolean(targetKey) || initialSources.length === 0
   let channelHasEntries = false
-  if (channel.bootstrap.writable && !ctx.identity.foundedKey()) ctx.identity.markFounded(primaryKey)
-  if (ctx.identity.isDirty()) {
-    try { ctx.identity.saveIdentity() } catch {}
-  }
+  if (!isGuest) await settleChannelFounder(ctx, channel, { primaryKey, founding: !targetKey })
+  logger.event('info', 'channel', 'open', {
+    writable: channel.writable,
+    founder: ctx.identity.foundedKey() === primaryKey,
+    localLength: channel.local.length
+  })
+  const hasLocalOps = !isGuest && channel.local.length > 1
+  let usePrimaryChannel =
+    !isGuest &&
+    (explicitTracker || Boolean(targetKey) || initialSources.length === 0 || hasLocalOps)
 
-  if (!targetKey && channel.local.length === 0 && channel.bootstrap.writable) {
-    await channel.append(b4a.from(JSON.stringify({ type: 'init', owner: ctx.identity.idVault?.ownerPublicKey || undefined, epoch: 1 })))
-    await channel.updated()
-  }
+  const VIEW_READ_TIMEOUT_MS = 5_000
+  const isViewUnavailable = (err) =>
+    err?.code === 'REQUEST_TIMEOUT' || err?.code === 'BLOCK_NOT_AVAILABLE'
 
   // Reconciles secondary writer cores straight from the authoritative `writer/*` view prefix so `apply` stays pure.
-  function syncWriterCores () {
+  function syncWriterCores() {
     const run = async () => {
       if (ctx.life.closing || !channel) return
       const wanted = new Set()
-      for await (const n of channel.view.createReadStream({ gte: b4a.from('writer/'), lt: b4a.from('writer/\xff') })) {
-        const wHex = b4a.toString(n.key).slice(7)
-        if (HEX64.test(wHex) && wHex !== primaryKey) wanted.add(wHex)
+      try {
+        for await (const n of channel.view.createReadStream({
+          gte: b4a.from('writer/'),
+          lt: b4a.from('writer/\xff'),
+          timeout: VIEW_READ_TIMEOUT_MS
+        })) {
+          const wHex = b4a.toString(n.key).slice(7)
+          if (HEX64.test(wHex) && wHex !== primaryKey) wanted.add(wHex)
+        }
+      } catch (err) {
+        if (isViewUnavailable(err)) return
+        throw err
       }
       if (ctx.life.closing) return
       for (const [hex, c] of [...writerCores]) {
@@ -232,25 +204,78 @@ export async function createChannel (ctx) {
     return next
   }
 
-  async function ensureOwnerAndClaim () {
-    if (ctx.life.closing || !ctx.identity.idVault) return
-    if (channel.writable && ctx.identity.foundedKey() === primaryKey && !(await channel.view.get(b4a.from('meta/owner')))) {
-      await channel.append(b4a.from(JSON.stringify({ type: 'owner', owner: ctx.identity.idVault.ownerPublicKey })))
-      await channel.updated()
+  async function ensureOwnerAndClaim() {
+    const idVault = ctx.identity.idVault
+    if (isGuest || ctx.life.closing || !idVault) return
+    if (channel.writable && ctx.identity.foundedKey() === primaryKey) {
+      let existingOwner = null
+      try {
+        existingOwner = await channel.view.get(b4a.from('meta/owner'), {
+          timeout: VIEW_READ_TIMEOUT_MS
+        })
+      } catch (err) {
+        if (isViewUnavailable(err)) existingOwner = true
+        else throw err
+      }
+      const activeVault = ctx.identity.idVault
+      if (!existingOwner && activeVault) {
+        await channel.append(
+          b4a.from(JSON.stringify({ type: 'owner', owner: activeVault.ownerPublicKey }))
+        )
+        await channel.updated()
+      }
     }
-    if (!channel.writable && ctx.identity.idVault.channelKey === primaryKey) {
+    const claimVault = ctx.identity.idVault
+    if (!channel.writable && claimVault && claimVault.channelKey === primaryKey) {
       const writerHex = b4a.toString(channel.local.key, 'hex')
-      await append({ type: 'claim', sig: ctx.identity.idVault.signClaim(primaryKey, writerHex), alias: '' }).catch(() => {})
+      // Not awaited: the claim lands only once this device's view holds the owner record (src/apply.js), which can
+      // take a peer, and opening the node must not wait for one.
+      logger.event('info', 'channel', 'claim sent')
+      append({
+        type: 'claim',
+        sig: claimVault.signClaim(primaryKey, writerHex),
+        alias: ''
+      }).catch((err) => logger.event('warn', 'channel', 'claim failed', { error: err }))
     }
   }
 
+  async function hasPersistedEntries() {
+    if (isGuest || ctx.life.closing) return false
+    try {
+      for await (const n of channel.view.createReadStream({ timeout: VIEW_READ_TIMEOUT_MS })) {
+        const key = b4a.toString(n.key)
+        if (
+          key.startsWith('meta/') ||
+          key.startsWith('writer/') ||
+          key.startsWith('access/') ||
+          key.startsWith('acl/')
+        )
+          continue
+        if (decodeOp(n.value)) return true
+      }
+    } catch (err) {
+      if (isViewUnavailable(err)) return false
+      throw err
+    }
+    return false
+  }
+
   if (usePrimaryChannel) await (isWorklet ? applied(channel) : channel.update())
+  if (!isGuest && (await hasPersistedEntries())) {
+    channelHasEntries = true
+    if (!usePrimaryChannel) {
+      usePrimaryChannel = true
+      await (isWorklet ? applied(channel) : channel.update())
+    }
+  }
   await ensureOwnerAndClaim()
   const unsubUnlock = ctx.identity.onVaultUnlock?.(() => {
-    ensureOwnerAndClaim().catch(() => {})
+    ensureOwnerAndClaim().catch((err) =>
+      logger.warn('channel owner/claim failed:', err?.message || err)
+    )
   })
 
-  async function refreshPrimaryCache ({ force = false } = {}) {
+  async function refreshPrimaryCache({ force = false } = {}) {
     if (ctx.life.closing) return
     // The node's own channel is read on every call, exactly as before the pool. Caching this one
     // broke co-writer visibility: Autobee only interrupts for its own updates, so a peer's publish
@@ -258,10 +283,18 @@ export async function createChannel (ctx) {
     // 120 s window in test/network.test.js and never saw the entry. The pool exists for thousands of
     // *followed* channels; this one is one channel, and correctness wins.
     if (force) {
-      for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, { discoveryKey: channel.discoveryKey })) {
-        try { session.broadcastLookup() } catch {}
+      for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, {
+        discoveryKey: channel.discoveryKey
+      })) {
+        try {
+          session.broadcastLookup()
+          // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+        } catch {}
       }
-      await Promise.race([channel.update().catch(() => {}), new Promise(r => setTimeout(r, 2_000))])
+      await Promise.race([
+        channel.update().catch(() => {}),
+        new Promise((r) => setTimeout(r, 2_000))
+      ])
     } else await applied(channel)
     let scan
     try {
@@ -275,31 +308,55 @@ export async function createChannel (ctx) {
     // Replace, never merge: the primary is fully applied before every scan, so an announce that is
     // gone is really gone. Merging kept deleted titles alive for findEntry forever.
     ctx.sources.indexChannelRecords(primaryCache, entriesList, discoveredList)
+    if (entriesList.length > 0 || discoveredList.length > 0) {
+      channelHasEntries = true
+      ctx.sources.scheduleCatalogSave?.('primary')
+    }
   }
 
-  async function currentChannelEpoch () {
+  async function currentChannelEpoch() {
     await applied(channel)
-    const n = await channel.view.get(b4a.from('meta/epoch'))
-    return n ? (Number(b4a.toString(n.value)) || 1) : 1
+    try {
+      const n = await channel.view.get(b4a.from('meta/epoch'), { timeout: VIEW_READ_TIMEOUT_MS })
+      return n ? Number(b4a.toString(n.value)) || 1 : 1
+    } catch (err) {
+      if (isViewUnavailable(err)) return 1
+      throw err
+    }
   }
 
-  async function publishSource ({ sourceKey, title }) {
-    const op = decodeOp(JSON.stringify({ type: 'source', sourceKey: String(sourceKey || '').toLowerCase(), kind: 'channel', title: cleanText(title, String(sourceKey).slice(0, 12)) }))
+  async function publishSource({ sourceKey, title }) {
+    const op = decodeOp(
+      JSON.stringify({
+        type: 'source',
+        sourceKey: String(sourceKey || '').toLowerCase(),
+        kind: 'channel',
+        title: cleanText(title, String(sourceKey).slice(0, 12))
+      })
+    )
     if (!op) throw new Error('Invalid source directory record')
     await append(op)
     ctx.update()
     return op
   }
 
-  async function unpublishSource (sourceKey) {
-    const k = String(sourceKey || '').trim().toLowerCase()
+  async function unpublishSource(sourceKey) {
+    const k = String(sourceKey || '')
+      .trim()
+      .toLowerCase()
     if (!HEX64.test(k)) throw new Error('Invalid source key')
     await channel.update()
     const writer = b4a.toString(channel.local.key, 'hex')
     const pfx = 'source/'
-    for await (const n of channel.view.createReadStream({ gte: b4a.from(pfx), lt: b4a.from(`${pfx}\xff`) })) {
+    for await (const n of channel.view.createReadStream({
+      gte: b4a.from(pfx),
+      lt: b4a.from(`${pfx}\xff`)
+    })) {
       const fullKey = b4a.toString(n.key)
-      if (fullKey.endsWith(`/${k}`) && (fullKey === `source/${writer}/${k}` || (await localRole()) === 'owner')) {
+      if (
+        fullKey.endsWith(`/${k}`) &&
+        (fullKey === `source/${writer}/${k}` || (await localRole()) === 'owner')
+      ) {
         await append({ type: 'remove', key: fullKey })
       }
     }
@@ -307,49 +364,125 @@ export async function createChannel (ctx) {
     return { unpublished: true, key: k }
   }
 
-  async function publishedSources () {
+  async function publishedSources() {
     const out = new Map()
     if (!usePrimaryChannel && !channelHasEntries) return []
     await applied(channel)
     const pfx = 'source/'
-    for await (const node of channel.view.createReadStream({ gte: b4a.from(pfx), lt: b4a.from(`${pfx}\xff`) })) {
-      const op = decodeOp(node.value)
-      if (op?.type === 'source' && !out.has(op.sourceKey)) {
-        out.set(op.sourceKey, { key: op.sourceKey, kind: 'channel', title: cleanText(op.title, op.sourceKey.slice(0, 12)) })
+    try {
+      for await (const node of channel.view.createReadStream({
+        gte: b4a.from(pfx),
+        lt: b4a.from(`${pfx}\xff`),
+        timeout: VIEW_READ_TIMEOUT_MS
+      })) {
+        const op = decodeOp(node.value)
+        if (op?.type === 'source' && !out.has(op.sourceKey)) {
+          out.set(op.sourceKey, {
+            key: op.sourceKey,
+            kind: 'channel',
+            title: cleanText(op.title, op.sourceKey.slice(0, 12))
+          })
+        }
       }
+    } catch (err) {
+      if (!isViewUnavailable(err)) throw err
     }
     return [...out.values()]
   }
 
-  async function remove (key) {
-    const cleanKey = key.startsWith(`channel:${primaryKey}/`) ? key.slice(primaryKey.length + 9) : key.startsWith(`tracker:${primaryKey}/`) ? key.slice(primaryKey.length + 9) : key
+  async function remove(key) {
+    const hasPrefix =
+      key.startsWith(`channel:${primaryKey}/`) || key.startsWith(`tracker:${primaryKey}/`)
+    const cleanKey = hasPrefix ? key.slice(primaryKey.length + 9) : key
     const prev = await ctx.catalog.findEntry(cleanKey).catch(() => null)
     await append({ type: 'remove', key: cleanKey })
-    await ctx.blobs.gcUnreferencedSlotBlob(prev).catch(() => {})
+    await ctx.blobs.gcUnreferencedSlotBlob(prev).catch((err) => {
+      logger.warn('channel remove blob gc failed:', err?.message || err)
+    })
     // A copy kept for this entry (src/acquire.js copying another channel's core) is cache again once it is gone.
-    if (prev?.blobs) ctx.blobs.keepCopy(prev.blobs, false)
+    if (prev?.blobs) {
+      await Promise.resolve(ctx.blobs.keepCopy(prev.blobs, false)).catch((err) => {
+        logger.warn('channel remove unpin failed:', err?.message || err)
+      })
+    }
     ctx.update()
   }
 
-  async function append (op) {
+  // `unadmittedWaitMs` bounds the wait of a write that this device cannot get admitted (src/node/admission.js). Only
+  // a caller that retries and shows why passes it (src/acquire.js); others wait for the grant as before.
+  function append(op, { unadmittedWaitMs = Infinity } = {}) {
+    const refused = announceWriteError(op, ctx.opts?.fixture === true)
+    if (refused) return Promise.reject(new Error(refused))
+    const bounded = Number.isFinite(unadmittedWaitMs)
+    // The blob gate covers the write until Autobee holds it, not its landing: playback takes that gate too.
+    const started =
+      op?.type === 'announce' && op.blobs && ctx.blobs?.withBlobGate
+        ? ctx.blobs.withBlobGate(op.blobs, () => {
+            if (ctx.blobs.isRetiredOwned?.(op.blobs)) {
+              throw new Error('Blob core was retired before announcement')
+            }
+            return appendUnlocked(op)
+          })
+        : appendUnlocked(op)
+    const landing = started.then((res) => (res?.landing ? res.landing : res))
+    return bounded ? boundAdmission(landing, unadmittedWaitMs, () => channel.writable) : landing
+  }
+
+  async function appendUnlocked(op) {
     usePrimaryChannel = true
-    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
-    ctx.net.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
+    // The claim at open runs before the network exists; its start() joins this topic then, as usePrimaryChannel is set.
+    ctx.net?.joinOverlayTopic(`channel:${primaryKey}`, channel.key, channel.discoveryKey)
     const writerHex = b4a.toString(channel.local.key, 'hex')
-    const ownerRec = !channel.writable && ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
-    const canClaim = Boolean(ctx.identity.idVault && (ctx.identity.idVault.channelKey === primaryKey || (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey)))
-    if (!channel.writable && !canClaim && op.type !== 'claim' && ctx.identity.isVaultLocked()) {
-      throw new Error('Vault is locked')
+    const idVault = ctx.identity.idVault
+    // Read only when the vault is another channel's: this channel's vault can claim without it, and a joiner that no
+    // peer has served the record yet would wait here with nothing written. No read timeout: a slow owner record must
+    // not end the write. A bounded caller's wait covers this read too.
+    let ownerRec = null
+    if (!channel.writable && idVault && idVault.channelKey !== primaryKey) {
+      ownerRec = await channel.view.get(b4a.from('meta/owner'))
+      // A lock or a seed switch during the read zeroized this vault's secret keys, while its public key still matches
+      // the record: signing then would send a claim of a cleared key.
+      if (ctx.identity.idVault !== idVault) {
+        throw new Error(
+          ctx.identity.isVaultLocked() ? 'Vault is locked' : 'Vault changed during the write'
+        )
+      }
     }
-    const payload = (!channel.writable && canClaim && op.type !== 'claim')
-      ? { ...op, claim: ctx.identity.idVault.signClaim(primaryKey, writerHex) }
-      : op
+    const canClaim = Boolean(
+      idVault &&
+      (idVault.channelKey === primaryKey ||
+        (ownerRec && b4a.toString(ownerRec.value) === idVault.ownerPublicKey))
+    )
+    // src/apply.js admits an unknown writer through a valid claim or a writer's grant. Without either, Autobase
+    // holds the write until a grant arrives (a relay may publish before the grant syncs, and a fresh joiner of a
+    // large tracker can take minutes to apply it). A claim is no promise: apply checks it against the owner key in
+    // this device's view and refuses it while that record is missing there or names another owner, so a claimer
+    // waits too.
+    const unadmitted = !channel.writable && !canClaim && op.type !== 'claim'
+    if (unadmitted && ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
+    if (!channel.writable)
+      logger.event('info', 'channel', 'unadmitted', { op: op.type, canClaim, owner: !!ownerRec })
+    const payload =
+      !channel.writable && canClaim && idVault && op.type !== 'claim'
+        ? { ...op, claim: idVault.signClaim(primaryKey, writerHex) }
+        : op
+    // An unadmitted writer has no role yet, so the dry-run would drop the write that Autobase holds for a grant.
+    const skipped = unadmitted ? null : await channelAppendSkip(channel, payload, writerHex)
+    if (skipped) return skipped
+    if (op.type === 'announce' || op.type === 'source') channelHasEntries = true
     const before = channel.local.length
     await channel.append(b4a.from(JSON.stringify(payload)), { optimistic: !channel.writable })
+    return { landing: landed(op, before) }
+  }
+
+  async function landed(op, before) {
     await channel.updated()
     while (channel.local.length <= before) {
-      if (ctx.life.closing) throw new Error('Node closed before the write was durable')
-      await new Promise(resolve => setTimeout(resolve, 500))
+      // A failed open closes the channel before the network's undo sets `closing`, and update() on a closed channel
+      // resolves without advancing: without the channel check, the claim at open polled on after the node was gone.
+      if (ctx.life.closing || channel.closing)
+        throw new Error('Node closed before the write was durable')
+      await new Promise((resolve) => setTimeout(resolve, 500))
       await channel.update()
     }
     if (op.type === 'announce' && op.blobs) {
@@ -357,110 +490,43 @@ export async function createChannel (ctx) {
     }
     await syncWriterCores()
     const hint = [{ key: channel.local.key, length: channel.local.length }]
-    for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, { discoveryKey: channel.discoveryKey })) {
+    for (const session of ctx.replication.getWakeupSessions(primaryScope, channel.key, {
+      discoveryKey: channel.discoveryKey
+    })) {
       for (const peer of session.peers) {
-        // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
-        try { session.announce(peer, hint) } catch {}
+        try {
+          session.announce(peer, hint)
+          // ast-grep-ignore: js-no-empty-catch -- wakeup announce is best-effort
+        } catch {}
       }
-      // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
-      try { session.broadcastLookup() } catch {}
-    }
-    ctx.update()
-  }
-
-  async function localRole () {
-    const writerHex = b4a.toString(channel.local.key, 'hex')
-    await applied(channel)
-    if (await channel.view.get(b4a.from(`revoked/${writerHex}`))) return null
-    if (writerHex === primaryKey) return 'owner'
-    const rec = await channel.view.get(b4a.from(`writer/${writerHex}`))
-    if (rec) {
-      try { return JSON.parse(b4a.toString(rec.value))?.role || null } catch { return null }
-    }
-    const ownerRec = ctx.identity.idVault ? await channel.view.get(b4a.from('meta/owner')) : null
-    return ctx.identity.idVault && (ctx.identity.idVault.channelKey === primaryKey || (ownerRec && b4a.toString(ownerRec.value) === ctx.identity.idVault.ownerPublicKey)) ? 'owner' : null
-  }
-
-  async function listWriters () {
-    await applied(channel)
-    const selfHex = b4a.toString(channel.local.key, 'hex')
-    const out = new Map()
-    const primaryRevoked = Boolean(await channel.view.get(b4a.from(`revoked/${primaryKey}`)))
-    if (!primaryRevoked) {
-      out.set(primaryKey, { key: primaryKey, role: 'owner', alias: 'primary', self: primaryKey === selfHex, indexer: true })
-    }
-    for await (const n of channel.view.createReadStream({ gte: b4a.from('writer/'), lt: b4a.from('writer/\xff') })) {
-      const k = b4a.toString(n.key).slice(7)
-      let meta = {}
       try {
-        meta = JSON.parse(b4a.toString(n.value)) || {}
-      } catch (err) {
-        void err
-      }
-      out.set(k, {
-        key: k,
-        role: meta.role || 'writer',
-        alias: cleanText(meta.alias || ''),
-        self: k === selfHex,
-        indexer: (k === primaryKey && !primaryRevoked) || Boolean(meta.indexer)
-      })
-    }
-    return [...out.values()]
-  }
-
-  async function grantWriter (writerKey, { role = 'writer', alias = '', indexer = false } = {}) {
-    const wHex = String(writerKey || '').trim().toLowerCase()
-    if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-    if (!ROLES.has(role)) throw new Error('Role must be owner, mod, or writer')
-    const promoteIndexer = role === 'owner' && Boolean(indexer)
-    const cleanAlias = cleanText(alias)
-    const op = { type: 'grant', writer: wHex, role, alias: cleanAlias }
-    if (promoteIndexer) op.indexer = true
-    await append(op)
-    return { granted: true, writer: wHex, role, alias: cleanAlias, indexer: promoteIndexer }
-  }
-
-  async function revokeWriter (writerKey, { purgeEntries = false, rotateEpoch = false } = {}) {
-    const wHex = String(writerKey || '').trim().toLowerCase()
-    if (!HEX64.test(wHex)) throw new Error('Writer key must be 64 hex characters')
-    const selfHex = b4a.toString(channel.local.key, 'hex')
-    if (wHex === selfHex) throw new Error('Cannot remove this device from itself')
-    const writers = await listWriters()
-    if (!writers.some(w => w.role === 'owner' && w.key !== wHex)) {
-      throw new Error('Cannot remove the last remaining owner device')
-    }
-    const purge = Boolean(purgeEntries)
-    const rotate = Boolean(rotateEpoch)
-    await append({ type: 'revoke', writer: wHex, purgeEntries: purge })
-    if (rotate) {
-      const nextEpoch = (await currentChannelEpoch()) + 1
-      await append({ type: 'epoch', epoch: nextEpoch })
+        session.broadcastLookup()
+        // ast-grep-ignore: js-no-empty-catch -- wakeup broadcast is best-effort
+      } catch {}
     }
     ctx.update()
-    const result = { revoked: true, writer: wHex, purgeEntries: purge, rotateEpoch: rotate }
-    if (rotate) {
-      const ep = await currentChannelEpoch()
-      result.epoch = ep
-      const access = ctx.identity.epochAccess?.(ep, primaryKey)
-      if (access) {
-        result.epochKey = access.epochKey
-        result.accessUri = access.accessUri
-      }
-    }
-    return result
   }
 
-  async function close () {
+  const { localRole, listWriters, grantWriter, revokeWriter } = createChannelWriters(ctx, {
+    channel,
+    primaryKey,
+    isGuest,
+    applied,
+    append,
+    currentChannelEpoch
+  })
+
+  async function close() {
     unsubUnlock?.()
     for (const wc of writerCores.values()) await wc.close().catch(() => {})
     writerCores.clear()
-    for (const c of landedCores.values()) await c.close().catch(() => {})
-    landedCores.clear()
+    await closeLandings()
     await channel.close()
   }
 
   return {
     channel,
+    isGuest,
     primaryKey,
     wakeup,
     writerCores,
@@ -483,11 +549,17 @@ export async function createChannel (ctx) {
     // FindingPeers is per Corestore instance: the primary Autobee's cores live on its namespace, not the root store.
     findingPeers: () => chNs.findingPeers(),
     usePrimary: () => usePrimaryChannel,
-    markUsePrimary: () => { usePrimaryChannel = true },
+    markUsePrimary: () => {
+      usePrimaryChannel = true
+    },
     hasEntries: () => channelHasEntries,
-    markHasEntries: () => { channelHasEntries = true },
+    markHasEntries: () => {
+      channelHasEntries = true
+    },
     viewEpoch: () => viewEpoch,
-    bumpView: () => { viewEpoch++ },
+    bumpView: () => {
+      viewEpoch++
+    },
     close
   }
 }

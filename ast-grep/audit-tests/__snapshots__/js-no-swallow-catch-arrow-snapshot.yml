@@ -1,0 +1,44 @@
+id: js-no-swallow-catch-arrow
+snapshots:
+  body(req).catch(() => ({})):
+    labels:
+    - source: body(req).catch(() => ({}))
+      style: primary
+      start: 0
+      end: 27
+  fetchMeta().catch(() => null):
+    labels:
+    - source: fetchMeta().catch(() => null)
+      style: primary
+      start: 0
+      end: 29
+  fetchMeta().catch(function () {}):
+    labels:
+    - source: fetchMeta().catch(function () {})
+      style: primary
+      start: 0
+      end: 33
+  flush().catch(() => {}):
+    labels:
+    - source: flush().catch(() => {})
+      style: primary
+      start: 0
+      end: 23
+  flush().catch((err) => {}):
+    labels:
+    - source: flush().catch((err) => {})
+      style: primary
+      start: 0
+      end: 26
+  flush().catch(err => {}):
+    labels:
+    - source: flush().catch(err => {})
+      style: primary
+      start: 0
+      end: 24
+  readAnnounces().catch(() => []):
+    labels:
+    - source: readAnnounces().catch(() => [])
+      style: primary
+      start: 0
+      end: 31

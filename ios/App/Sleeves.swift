@@ -25,15 +25,12 @@ struct OpticalFrame: ViewModifier {
                     shape.strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
                 } else {
                     ZStack {
-                        shape.strokeBorder(
-                            Color(.sRGB, red: 140.0 / 255.0, green: 145.0 / 255.0, blue: 160.0 / 255.0, opacity: 0.18),
-                            lineWidth: pixelWidth
-                        )
+                        shape.strokeBorder(PTColor.artEdge, lineWidth: pixelWidth)
                         shape.strokeBorder(
                             LinearGradient(
                                 stops: [
-                                    .init(color: Color(hex: 0xFFFFFF, alpha: 0.22), location: 0.0),
-                                    .init(color: Color(hex: 0xEBEBEB, alpha: 0.08), location: 0.24),
+                                    .init(color: PTColor.ink.opacity(0.22), location: 0.0),
+                                    .init(color: PTColor.ink.opacity(0.08), location: 0.24),
                                     .init(color: .clear, location: 0.55)
                                 ],
                                 startPoint: .top,
@@ -68,15 +65,12 @@ struct OpticalCircleFrame: ViewModifier {
                     Circle().strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
                 } else {
                     ZStack {
-                        Circle().strokeBorder(
-                            Color(.sRGB, red: 140.0 / 255.0, green: 145.0 / 255.0, blue: 160.0 / 255.0, opacity: 0.18),
-                            lineWidth: pixelWidth
-                        )
+                        Circle().strokeBorder(PTColor.artEdge, lineWidth: pixelWidth)
                         Circle().strokeBorder(
                             LinearGradient(
                                 stops: [
-                                    .init(color: Color(hex: 0xFFFFFF, alpha: 0.22), location: 0.0),
-                                    .init(color: Color(hex: 0xEBEBEB, alpha: 0.07), location: 0.26),
+                                    .init(color: PTColor.ink.opacity(0.22), location: 0.0),
+                                    .init(color: PTColor.ink.opacity(0.07), location: 0.26),
                                     .init(color: .clear, location: 0.55)
                                 ],
                                 startPoint: .top,
@@ -292,7 +286,7 @@ struct PTHeroBackground: View {
                 stripes.addLine(to: CGPoint(x: px + dx * span, y: py + dy * span))
                 offset += step
             }
-            ctx.stroke(stripes, with: .color(Color.white.opacity(0.045)), lineWidth: 2)
+            ctx.stroke(stripes, with: .color(PTColor.ink.opacity(0.045)), lineWidth: 2)
 
             // Left readability scrim
             ctx.fill(
@@ -376,7 +370,7 @@ struct GeometricPosterArt: View {
                             stripes.addLine(to: CGPoint(x: px + dx * span, y: py + dy * span))
                             offset += step
                         }
-                        ctx.stroke(stripes, with: .color(Color.white.opacity(0.10)), lineWidth: stripeW)
+                        ctx.stroke(stripes, with: .color(PTColor.ink.opacity(0.10)), lineWidth: stripeW)
                     case 2:
                         // v2: angled band (left -30%, right -30%, top 26%, height 34%, rotate -16deg)
                         let bandRect = CGRect(x: -cw * 0.30, y: ch * 0.26, width: cw * 1.60, height: ch * 0.34)

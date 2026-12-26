@@ -1,0 +1,39 @@
+id: rs-state-file-outside-loader
+valid:
+  - |
+    fn load(path: &std::path::Path) -> Result<Option<Settings>, StateFileError> {
+        load_json_state(path)
+    }
+  - |
+    fn parse_http_body(bytes: &[u8]) -> Result<Settings, serde_json::Error> {
+        serde_json::from_slice::<Settings>(bytes)
+    }
+invalid:
+  - |
+    fn load(path: &std::path::Path) -> Settings {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
+            .unwrap_or_default()
+    }
+  - |
+    fn load_with_default(path: &std::path::Path) -> u32 {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or(7)
+    }
+  - |
+    fn load_propagated_outside_loader(path: &std::path::Path) -> Result<Settings, Box<dyn std::error::Error>> {
+        let raw = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+  - |
+    fn decode_fallback(bytes: &[u8]) -> u32 {
+        serde_json::from_slice(bytes).unwrap_or_else(|_| 7)
+    }
+  - |
+    fn decode(bytes: &[u8]) -> Vec<u32> {
+        let Ok(v) = serde_json::from_slice::<Vec<u32>>(bytes) else {
+            return Vec::new();
+        };
+        v
+    }

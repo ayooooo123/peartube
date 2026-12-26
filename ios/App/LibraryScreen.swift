@@ -44,13 +44,13 @@ struct MainShellView: View {
                 case .artist(let name):
                     ArtistScreen(artistName: name, model: model, music: music) { path.append($0) }
                 case .title(let key):
-                    TitleScreen(tileKey: key, model: model)
+                    TitleScreen(tileKey: key, model: model, onNavigate: { path.append($0) })
                 case .shelf(let peer):
                     ShelfScreen(peer: peer, model: model)
                 case .likedSongs:
                     LikedSongsScreen(model: model, music: music) { path.append($0) }
                 case .catalogTitle(let imdbId, let type):
-                    CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model)
+                    CatalogTitleDetailScreen(imdbId: imdbId, mediaType: type, model: model, onNavigate: { path.append($0) })
                 case .catalogShelf(let id, let title, let type, let list, let genre):
                     CatalogShelfBrowseScreen(
                         shelfId: id,

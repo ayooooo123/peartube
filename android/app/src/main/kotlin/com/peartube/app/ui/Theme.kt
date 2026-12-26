@@ -3,11 +3,15 @@ package com.peartube.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -36,7 +41,10 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -44,8 +52,8 @@ import androidx.compose.ui.unit.sp
 // LUMEN Cinema v2 Obsidian & Pearl palette tokens
 // BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val Bg = Color(0xFF06070A)
-val CardBg = Color(0xFF0E1017)
-val CardElevated = Color(0xFF161923)
+val CardBg = Color(0xFF11141C)
+val CardElevated = Color(0xFF1C2030)
 val Pearl = Color(0xFFEAE6DD)
 val PearlInk = Color(0xFF0B0C10)
 val Line = Color(0xFF222634)
@@ -54,9 +62,18 @@ val Dim = Color(0xFF959CB0)
 val Brand = Color(0xFF9B7BFF)
 val BrandHover = Color(0xFFB096FF)
 val BrandRing = Color(0xFFC2ADFF)
+val BrandOn = Color(0xFF0B0C10)
 val Accent = Color(0xFF45D08A)
 val Warn = Color(0xFFE8B45C)
 val Danger = Color(0xFFFF7D7D)
+val ListDivider = Color(0x1AF4F5F7) // rgba(244,245,247,.10)
+val FieldEdge = Color(0xFF666C80)
+val ArtEdge = Color(0x2E8C91A0) // rgba(140,145,160,.18)
+val FloatEdge = Color(0x1FFFFFFF) // rgba(255,255,255,.12)
+val OverVideoEdge = Color(0x33FFFFFF) // rgba(255,255,255,.20)
+val StrokeHairline = 1.dp
+val StrokeFocus = 2.dp
+val StrokeTvFocus = 4.dp
 val HeroPrimaryInk = Color(0xFF0B0C10)
 val SourceYoutube = Color(0xFFE05252)
 val SourceSoundCloud = Color(0xFFFF7A33)
@@ -75,6 +92,7 @@ object ContractIds {
     const val searchField = "search.field"
     const val librarySettings = "library.settings"
     const val libraryHood = "library.hood"
+    const val libraryShuffleAll = "library.shuffleAll"
     const val filtersAll = "filters.all"
     const val filtersMovies = "filters.movies"
     const val filtersSeries = "filters.series"
@@ -108,14 +126,13 @@ val AmbientAccentGlow = Color(0x1645D08A)
 val PearlHighlight = Color(0xFFFFFDF8)
 val PearlMid = Color(0xFFDAD3C5)
 val PearlRim = Color(0xFF474B59)
-val MiniScrim = Color(0x9906070A)
-val MiniButtonBg = Color(0x9912151F)
+val MiniScrim = Color(0xA606070A)
+val MiniButtonBg = Color(0xB312151F)
 val OverlayPanelBg = Color(0xF20B0D14)
-val OpticalFrameDarkHairline = Color(0x2E8C91A0) // rgba(140, 145, 160, 0.18)
 val OpticalFrameDarkHighlightTop = Color(0x36FFFFFF) // #FFFFFF subtle top light roll-off on OLED
 val OpticalFrameDarkHighlightMid = Color(0x24EBEBEB) // #EBEBEB mid roll-off into neutral hairline
 val OpticalFrameLightHairline = Color(0x1A0D1016) // rgba(13, 16, 22, 0.10)
-val ScrubberTrack = Color(0xFF222634)
+val ScrubberTrack = Line
 val ScrubberBufferGlow = Color(0x47EAE6DD) // 28% Pearl buffered/cached-ahead glow
 val ScrubberBufferEdge = Color(0x70EAE6DD) // subtle luminous weave crest for >=3:1 visibility
 
@@ -127,9 +144,19 @@ val HeroShape = RoundedCornerShape(22.dp)
 val PillShape = RoundedCornerShape(999.dp)
 
 /**
+ * Borderless tonal card surface (`design/ui-contract.json` "borders").
+ * Cards and panels sitting directly on [Bg] or [CardBg] default to [CardElevated] (1.25:1 on [Bg])
+ * with no resting border.
+ */
+fun Modifier.cardSurface(
+    shape: Shape = CardShape,
+    level: Color = CardElevated,
+): Modifier = this.clip(shape).background(level)
+
+/**
  * Law 1 — Optical Frame: crisp physical 1px bidirectional hairline strictly bound to the artwork rect.
- * Dark OLED uses rgba(140,145,160,0.18) with a subtle #FFFFFF -> #EBEBEB top highlight roll-off;
- * Light mode uses rgba(13,16,22,0.10) with zero roll-off.
+ * Dark OLED uses [ArtEdge] (rgba(140,145,160,0.18)) with a subtle #FFFFFF -> #EBEBEB top highlight roll-off;
+ * Light mode uses rgba(13,16,22,0.10) with zero roll-off. Do not use on cards or panels; use [cardSurface].
  */
 @Composable
 fun Modifier.opticalFrame(
@@ -143,8 +170,8 @@ fun Modifier.opticalFrame(
             brush = Brush.verticalGradient(
                 0.0f to OpticalFrameDarkHighlightTop,
                 0.18f to OpticalFrameDarkHighlightMid,
-                0.36f to OpticalFrameDarkHairline,
-                1.0f to OpticalFrameDarkHairline,
+                0.36f to ArtEdge,
+                1.0f to ArtEdge,
             ),
             shape = shape,
         )
@@ -182,12 +209,18 @@ fun Modifier.ditheredCubicScrim(
     }
 }
 
+/**
+ * The app's Compose root. It also turns every `testTag` below it (all [ContractIds]) into the
+ * Android resource id, so UiAutomator (`By.res("nav.menu")`) and other E2E tools that read the
+ * accessibility tree can find the nodes. Dialogs and popups are separate windows and need the
+ * same semantics on their own root.
+ */
 @Composable
 fun PearTubeTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Brand,
-            onPrimary = Color.White,
+            onPrimary = BrandOn,
             background = Bg,
             onBackground = Ink,
             surface = Bg,
@@ -201,8 +234,12 @@ fun PearTubeTheme(content: @Composable () -> Unit) {
             outlineVariant = Line,
             error = Danger,
         ),
-        content = content,
-    )
+    ) {
+        // propagateMinConstraints keeps the window's exact size for the content, as without the Box.
+        Box(Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }, propagateMinConstraints = true) {
+            content()
+        }
+    }
 }
 
 @Composable
@@ -235,9 +272,10 @@ internal fun CompactCinemaIcon(
     tint: Color = Dim,
     size: Dp = 36.dp,
     iconSize: Dp = 20.dp,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, modifier = Modifier.size(size)) {
+    IconButton(onClick = onClick, modifier = modifier.size(size)) {
         Icon(icon, description, tint = tint, modifier = Modifier.size(iconSize))
     }
 }
@@ -249,7 +287,7 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = CardBg,
     unfocusedContainerColor = CardBg,
     focusedBorderColor = Brand,
-    unfocusedBorderColor = Line,
+    unfocusedBorderColor = FieldEdge,
     focusedPlaceholderColor = Dim,
     unfocusedPlaceholderColor = Dim,
     cursorColor = Brand,
@@ -270,18 +308,18 @@ fun PrimaryBrandButton(
         shape = ControlShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = Brand,
-            contentColor = Color.White,
+            contentColor = BrandOn,
             disabledContainerColor = CardElevated,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -305,14 +343,14 @@ fun HeroPrimaryButton(
             disabledContainerColor = Pearl.copy(alpha = 0.25f),
             disabledContentColor = Pearl.copy(alpha = 0.6f),
         ),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -336,14 +374,14 @@ fun HeroGlassButton(
             disabledContainerColor = Color.White.copy(alpha = 0.08f),
             disabledContentColor = Color.White.copy(alpha = 0.45f),
         ),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -366,14 +404,14 @@ fun PrimaryLightButton(
             disabledContainerColor = CardElevated,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(icon, null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -385,6 +423,7 @@ fun QuietActionButton(
     icon: ImageVector? = null,
     active: Boolean = false,
     enabled: Boolean = true,
+    containerColor: Color = CardElevated,
 ) {
     OutlinedButton(
         onClick = onClick,
@@ -392,13 +431,13 @@ fun QuietActionButton(
         shape = ControlShape,
         border = if (active) BorderStroke(1.dp, Brand.copy(alpha = 0.55f)) else null,
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = if (active) Brand.copy(alpha = 0.16f) else CardElevated,
+            containerColor = if (active) Brand.copy(alpha = 0.16f) else containerColor,
             contentColor = Ink,
             disabledContainerColor = CardBg,
             disabledContentColor = Dim,
         ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+        modifier = Modifier.defaultMinSize(minHeight = 44.dp).then(modifier),
     ) {
         if (icon != null) {
             Icon(
@@ -409,7 +448,7 @@ fun QuietActionButton(
             )
             Spacer(Modifier.width(6.dp))
         }
-        Text(text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+        Text(text, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
     }
 }
 

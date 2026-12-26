@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "clippy",
+  "rules": [
+    "clippy::let_underscore_future",
+    "clippy::let_underscore_must_use"
+  ],
+  "total": 1,
+  "files": {
+    "ios/native/src/lib.rs": {
+      "clippy::let_underscore_must_use": 1
+    }
+  }
+}

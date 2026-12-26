@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum SkipPromptKind: Equatable {
@@ -50,27 +51,24 @@ enum PlaybackContinuity {
             }
         guard !sorted.isEmpty else { return [] }
 
+        // Bounds rule shared with Android and web: one chapter per start, starts inside the video, a stored
+        // end is kept but capped at the next start and the duration, and an empty span is dropped.
         let validDuration = (durationMs.isFinite && durationMs > 0) ? durationMs : 0
+        var seen = Set<Double>()
+        let starts = sorted.filter { ch in
+            guard validDuration == 0 || ch.startMs < validDuration else { return false }
+            return seen.insert(ch.startMs).inserted
+        }
         var resolved: [PlayerChapter] = []
-        resolved.reserveCapacity(sorted.count)
+        resolved.reserveCapacity(starts.count)
 
-        for idx in sorted.indices {
-            let current = sorted[idx]
-            let nextStart: Double? = (idx + 1 < sorted.count) ? sorted[idx + 1].startMs : nil
-            var endMs = current.endMs
-            if let existingEnd = endMs, (!existingEnd.isFinite || existingEnd <= current.startMs) {
-                endMs = nil
-            }
-            if endMs == nil {
-                if let nextStart, nextStart > current.startMs {
-                    endMs = nextStart
-                } else if validDuration > current.startMs {
-                    endMs = validDuration
-                }
-            }
-            if validDuration > 0, let existingEnd = endMs, existingEnd > validDuration {
-                endMs = validDuration
-            }
+        for idx in starts.indices {
+            let current = starts[idx]
+            var limit: Double? = (idx + 1 < starts.count) ? starts[idx + 1].startMs : nil
+            if validDuration > 0 { limit = min(limit ?? validDuration, validDuration) }
+            var endMs = current.endMs.flatMap { ($0.isFinite && $0 > current.startMs) ? $0 : nil }
+            if let stored = endMs, let limit { endMs = min(stored, limit) } else if endMs == nil { endMs = limit }
+            if let end = endMs, end <= current.startMs { continue }
             resolved.append(PlayerChapter(title: current.title, startMs: current.startMs, endMs: endMs))
         }
         return resolved
@@ -279,6 +277,15 @@ enum PlaybackContinuity {
         return out
     }
 
+    /// The chapter tag ("Intro", "Recap", "Credits") from the same classifiers as the skip prompts.
+    static func chapterTag(_ title: String) -> String? {
+        switch classifyIntroChapter(title) {
+        case .intro: return "Intro"
+        case .recap: return "Recap"
+        default: return isCreditsChapter(title) ? "Credits" : nil
+        }
+    }
+
     // MARK: - Title Normalization Helpers
 
     private static func normalizedTokens(_ title: String) -> (tokens: [String], phrase: String) {
@@ -351,5 +358,206 @@ enum PlaybackContinuity {
         return value.allSatisfy { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_")
         }
+    }
+}
+
+/// One storyboard cell: the sheet path, its grid cell, and the pixel crop inside the sheet.
+struct ChapterFrame: Equatable {
+    let url: String
+    let col: Int
+    let row: Int
+    let cols: Int
+    let x: Int
+    let y: Int
+    let width: Int
+    let height: Int
+}
+
+/// Where a chapter tile gets its picture. Storyboard sprites answer today; a relay chapter sheet or a
+/// one-frame decode plugs in here later. Nil means the tile shows its fallback (the chapter number).
+protocol ChapterFrameSource {
+    func frameFor(_ chapter: PlayerChapter, durationMs: Double) -> ChapterFrame?
+}
+
+struct StoryboardFrameSource: ChapterFrameSource {
+    let storyboard: DiscoverStoryboard?
+    func frameFor(_ chapter: PlayerChapter, durationMs: Double) -> ChapterFrame? {
+        ChapterNav.storyboardFrame(storyboard, timeMs: ChapterNav.frameTimeMs(chapter, durationMs: durationMs))
+    }
+}
+
+/// The furthest position reached in one title, kept apart from the resume point.
+struct FurthestPosition: Codable, Equatable {
+    var ms: Double
+    var updatedAt: Double
+}
+
+/// Furthest positions at rest while a vault is set up. The records never sync, so the account store has no place
+/// for them; instead they live in one local file sealed with ChaCha20-Poly1305 under a key that HKDF derives from
+/// the vault master key. The app holds that key only between a biometric unlock and the next lock.
+enum SealedFurthest {
+    static let fileName = "furthest-positions.sealed"
+
+    static func key(vmkHex: String) -> SymmetricKey? {
+        let hex = Array(vmkHex.utf8)
+        guard hex.count == 64 else { return nil }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(32)
+        var i = 0
+        while i < 64 {
+            guard let byte = UInt8(String(decoding: hex[i..<i + 2], as: UTF8.self), radix: 16) else { return nil }
+            bytes.append(byte)
+            i += 2
+        }
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: bytes),
+            info: Data("peartube furthest-positions v1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    static func seal(_ store: [String: FurthestPosition], key: SymmetricKey) throws -> Data {
+        try ChaChaPoly.seal(JSONEncoder().encode(store), using: key).combined
+    }
+
+    /// Nil when the file is damaged or was sealed under another vault key.
+    static func open(_ data: Data, key: SymmetricKey) -> [String: FurthestPosition]? {
+        guard let box = try? ChaChaPoly.SealedBox(combined: data),
+              let plain = try? ChaChaPoly.open(box, using: key) else { return nil }
+        return try? JSONDecoder().decode([String: FurthestPosition].self, from: plain)
+    }
+
+    /// Folds [other] into [store]; per key the further position wins.
+    static func merge(_ store: [String: FurthestPosition], _ other: [String: FurthestPosition]) -> [String: FurthestPosition] {
+        var out = store
+        for (k, record) in other {
+            out = ChapterNav.recordFurthest(out, key: k, positionMs: record.ms, now: record.updatedAt)
+        }
+        return out
+    }
+
+    /// The plaintext-to-sealed step of the vault migration. `sealed` is true only when the merged map was sealed and
+    /// written; only then may the caller delete the plaintext file. No key yet, or a failed write, keeps it for a retry.
+    static func migrate(
+        _ memory: [String: FurthestPosition],
+        plaintext: [String: FurthestPosition],
+        key: SymmetricKey?,
+        write: (Data) throws -> Void
+    ) -> (store: [String: FurthestPosition], sealed: Bool) {
+        let store = merge(memory, plaintext)
+        guard let key, let data = try? seal(store, key: key) else { return (store, false) }
+        do {
+            try write(data)
+            return (store, true)
+        } catch {
+            return (store, false)
+        }
+    }
+}
+
+/// Chapter navigation logic for the seek bar, Now card, filmstrip, and See all sheet.
+/// Chapters come from `PlaybackContinuity.normalizeChapters`: sorted, with ends filled where known.
+enum ChapterNav {
+    enum NowMode: Equatable { case now, upNext, ended }
+
+    static let maxFurthestPositions = 400
+
+    static func endMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
+        if let end = chapter.endMs { return end }
+        return durationMs > chapter.startMs ? durationMs : chapter.startMs
+    }
+
+    /// Seek bar segments as fractions of the whole, uncovered time included (chapter -1); one chapter needs no gaps.
+    static func segments(_ chapters: [PlayerChapter], durationMs: Double) -> [(from: Double, to: Double, chapter: Int)] {
+        guard durationMs > 0, chapters.count >= 2 else { return [] }
+        func frac(_ ms: Double) -> Double { min(1, max(0, ms / durationMs)) }
+        var out: [(from: Double, to: Double, chapter: Int)] = []
+        var at = 0.0
+        for (i, ch) in chapters.enumerated() {
+            let from = max(at, frac(ch.startMs))
+            let to = frac(endMs(ch, durationMs: durationMs))
+            if from > at { out.append((from: at, to: from, chapter: -1)) }
+            if to > from { out.append((from: from, to: to, chapter: i)) }
+            at = max(at, to)
+        }
+        if at < 1 { out.append((from: at, to: 1, chapter: -1)) }
+        return out
+    }
+
+    /// Index of the chapter with start <= position < end, or -1 in uncovered time. An open end runs to the
+    /// next start; the last chapter keeps its final instant.
+    static func currentIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        for (i, ch) in chapters.enumerated() {
+            if ch.startMs > positionMs { break }
+            let isLast = i == chapters.count - 1
+            let end = ch.endMs ?? (isLast ? .infinity : chapters[i + 1].startMs)
+            if positionMs < end || (isLast && positionMs == end) { return i }
+        }
+        return -1
+    }
+
+    /// The chapter a Now card names: the live one, else the next to start, else the last (ended).
+    static func shownIndex(_ chapters: [PlayerChapter], positionMs: Double) -> Int {
+        let live = currentIndex(chapters, positionMs: positionMs)
+        if live >= 0 { return live }
+        return chapters.firstIndex(where: { $0.startMs > positionMs }) ?? (chapters.count - 1)
+    }
+
+    static func nowMode(_ chapters: [PlayerChapter], positionMs: Double) -> NowMode {
+        if currentIndex(chapters, positionMs: positionMs) >= 0 { return .now }
+        return chapters.contains(where: { $0.startMs > positionMs }) ? .upNext : .ended
+    }
+
+    /// Watched means the furthest position ever reached (never the resume point) is at the chapter end.
+    static func isWatched(_ chapter: PlayerChapter, furthestMs: Double, durationMs: Double) -> Bool {
+        let end = endMs(chapter, durationMs: durationMs)
+        return end > chapter.startMs && furthestMs >= end
+    }
+
+    /// A frame a little into the chapter skips the fade at its first second.
+    static func frameTimeMs(_ chapter: PlayerChapter, durationMs: Double) -> Double {
+        let len = max(0, endMs(chapter, durationMs: durationMs) - chapter.startMs)
+        return chapter.startMs + min(5_000, len / 4)
+    }
+
+    static func storyboardFrame(_ storyboard: DiscoverStoryboard?, timeMs: Double) -> ChapterFrame? {
+        guard let sb = storyboard, sb.intervalMs > 0, sb.count > 0, sb.cols > 0, sb.rows > 0 else { return nil }
+        let per = sb.cols * sb.rows
+        let idx = min(sb.count - 1, max(0, Int((timeMs / sb.intervalMs).rounded(.down))))
+        let sheet = idx / per
+        guard sheet < sb.sheets.count, !sb.sheets[sheet].isEmpty else { return nil }
+        let cell = idx % per
+        let col = cell % sb.cols
+        let row = cell / sb.cols
+        return ChapterFrame(url: sb.sheets[sheet], col: col, row: row, cols: sb.cols, x: col * sb.width, y: row * sb.height, width: sb.width, height: sb.height)
+    }
+
+    /// Next and previous chapter starts for a snap scrub. A press just after a start goes back one more.
+    static func snapTarget(_ chapters: [PlayerChapter], fromMs: Double, forward: Bool) -> Double? {
+        guard !chapters.isEmpty else { return nil }
+        if forward { return chapters.first(where: { $0.startMs > fromMs })?.startMs }
+        guard let idx = chapters.lastIndex(where: { $0.startMs <= fromMs }) else { return nil }
+        if fromMs - chapters[idx].startMs > 3_000 { return chapters[idx].startMs }
+        if idx > 0 { return chapters[idx - 1].startMs }
+        return chapters[0].startMs < fromMs ? chapters[0].startMs : nil
+    }
+
+    /// Raises the furthest position for `key`; it never goes down. The newest `cap` keys stay.
+    static func recordFurthest(
+        _ store: [String: FurthestPosition],
+        key: String,
+        positionMs: Double,
+        now: Double,
+        cap: Int = maxFurthestPositions
+    ) -> [String: FurthestPosition] {
+        guard !key.isEmpty, positionMs > 0 else { return store }
+        if let prev = store[key], prev.ms >= positionMs { return store }
+        var next = store
+        next[key] = FurthestPosition(ms: positionMs, updatedAt: now)
+        if next.count > cap {
+            let drop = next.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(next.count - cap).map(\.key)
+            for k in drop { next.removeValue(forKey: k) }
+        }
+        return next
     }
 }

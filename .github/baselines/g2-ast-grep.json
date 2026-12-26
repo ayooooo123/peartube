@@ -1,0 +1,547 @@
+{
+  "schema_version": 1,
+  "gate": "G2",
+  "tool": "ast-grep",
+  "rules": [
+    "js-no-empty-catch",
+    "js-no-swallow-catch-arrow",
+    "js-no-void-err-catch",
+    "kt-discarded-runcatching",
+    "no-discarded-io-result",
+    "swift-no-discarded-try-optional"
+  ],
+  "total": 1407,
+  "files": {
+    "android/app/src/main/kotlin/com/peartube/app/AppModel.kt": {
+      "kt-discarded-runcatching": 49
+    },
+    "android/app/src/main/kotlin/com/peartube/app/AudioStreamCache.kt": {
+      "kt-discarded-runcatching": 23
+    },
+    "android/app/src/main/kotlin/com/peartube/app/ExternalDiscoveryApi.kt": {
+      "kt-discarded-runcatching": 32
+    },
+    "android/app/src/main/kotlin/com/peartube/app/LanTvCastClient.kt": {
+      "kt-discarded-runcatching": 9
+    },
+    "android/app/src/main/kotlin/com/peartube/app/LocalStreamProxy.kt": {
+      "kt-discarded-runcatching": 10
+    },
+    "android/app/src/main/kotlin/com/peartube/app/LoopbackApi.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/app/src/main/kotlin/com/peartube/app/MainActivity.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/app/src/main/kotlin/com/peartube/app/MediaPlaybackService.kt": {
+      "kt-discarded-runcatching": 12
+    },
+    "android/app/src/main/kotlin/com/peartube/app/MusicPlayer.kt": {
+      "kt-discarded-runcatching": 9
+    },
+    "android/app/src/main/kotlin/com/peartube/app/PearTubeApp.kt": {
+      "kt-discarded-runcatching": 2
+    },
+    "android/app/src/main/kotlin/com/peartube/app/PhoneLinkTvState.kt": {
+      "kt-discarded-runcatching": 3
+    },
+    "android/app/src/main/kotlin/com/peartube/app/TransferService.kt": {
+      "kt-discarded-runcatching": 4
+    },
+    "android/app/src/main/kotlin/com/peartube/app/VaultEnrollment.kt": {
+      "kt-discarded-runcatching": 2
+    },
+    "android/app/src/main/kotlin/com/peartube/app/VaultKeychain.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/app/src/main/kotlin/com/peartube/app/Worker.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/app/src/main/kotlin/com/peartube/app/player/PlayerViews.kt": {
+      "kt-discarded-runcatching": 4
+    },
+    "android/app/src/main/kotlin/com/peartube/app/ui/DiscoverSearchScreens.kt": {
+      "kt-discarded-runcatching": 2
+    },
+    "android/app/src/main/kotlin/com/peartube/app/ui/PlayScreen.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/app/src/main/kotlin/com/peartube/shared/BareRpc.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/app/src/main/kotlin/com/peartube/shared/EngineBridge.kt": {
+      "kt-discarded-runcatching": 2
+    },
+    "android/app/src/main/kotlin/com/peartube/shared/PearTubeIpc.kt": {
+      "kt-discarded-runcatching": 7
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/ReceiverActivity.kt": {
+      "kt-discarded-runcatching": 25
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/ReceiverApp.kt": {
+      "kt-discarded-runcatching": 2
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/ReceiverWorker.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvAccountScreens.kt": {
+      "kt-discarded-runcatching": 3
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvChapterRail.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvCinemaKit.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvExternalScreens.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvExternalVideoScreens.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvFirstRunScreens.kt": {
+      "kt-discarded-runcatching": 8
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvFirstRunState.kt": {
+      "kt-discarded-runcatching": 12
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvModel.kt": {
+      "kt-discarded-runcatching": 36
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvMusicPlayer.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvPlayerLifecycle.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvRemoteServer.kt": {
+      "kt-discarded-runcatching": 5
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvScreens.kt": {
+      "kt-discarded-runcatching": 15
+    },
+    "android/tv/src/main/kotlin/com/peartube/receiver/TvTheme.kt": {
+      "kt-discarded-runcatching": 1
+    },
+    "bin/private-relay.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "bin/relay.js": {
+      "js-no-empty-catch": 3,
+      "js-no-swallow-catch-arrow": 16,
+      "js-no-void-err-catch": 4
+    },
+    "desktop/src/api.rs": {
+      "no-discarded-io-result": 16
+    },
+    "desktop/src/app.rs": {
+      "no-discarded-io-result": 8
+    },
+    "desktop/src/external_api.rs": {
+      "no-discarded-io-result": 1
+    },
+    "desktop/src/liked_songs.rs": {
+      "no-discarded-io-result": 2
+    },
+    "desktop/src/main.rs": {
+      "no-discarded-io-result": 1
+    },
+    "desktop/src/media_source.rs": {
+      "no-discarded-io-result": 2
+    },
+    "desktop/src/music.rs": {
+      "no-discarded-io-result": 2
+    },
+    "desktop/src/receiver_main.rs": {
+      "no-discarded-io-result": 1
+    },
+    "desktop/src/receiver_state.rs": {
+      "no-discarded-io-result": 2
+    },
+    "desktop/src/soundfont.rs": {
+      "no-discarded-io-result": 1
+    },
+    "desktop/src/soundfont/storage.rs": {
+      "no-discarded-io-result": 2
+    },
+    "desktop/src/worker.rs": {
+      "no-discarded-io-result": 1
+    },
+    "ios/App/AppModel.swift": {
+      "swift-no-discarded-try-optional": 67
+    },
+    "ios/App/CatalogShelves.swift": {
+      "swift-no-discarded-try-optional": 20
+    },
+    "ios/App/ExternalStreamingApi.swift": {
+      "swift-no-discarded-try-optional": 237
+    },
+    "ios/App/LanTvCastClient.swift": {
+      "swift-no-discarded-try-optional": 3
+    },
+    "ios/App/LibraryCatalog.swift": {
+      "swift-no-discarded-try-optional": 2
+    },
+    "ios/App/LikedSongsStore.swift": {
+      "swift-no-discarded-try-optional": 5
+    },
+    "ios/App/LoopbackApi.swift": {
+      "swift-no-discarded-try-optional": 154
+    },
+    "ios/App/Models.swift": {
+      "swift-no-discarded-try-optional": 4
+    },
+    "ios/App/NativePlayer.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/App/PlaybackContinuity.swift": {
+      "swift-no-discarded-try-optional": 4
+    },
+    "ios/App/PlayerScreen.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/App/RelaySettingsView.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/App/WatchScreens.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/Packages/BareStowHost/Sources/BareStowHost/Protocol.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/Runtime/Worker.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/Runtime/WorkerRPC.swift": {
+      "swift-no-discarded-try-optional": 5
+    },
+    "ios/Tests/LikedSongsStoreTests.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "ios/UITests/ParityTests.swift": {
+      "swift-no-discarded-try-optional": 2
+    },
+    "src/acquire.js": {
+      "js-no-empty-catch": 2,
+      "js-no-swallow-catch-arrow": 5
+    },
+    "src/app-settings.js": {
+      "js-no-void-err-catch": 1
+    },
+    "src/art.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/blob-server.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/cast-chromecast.js": {
+      "js-no-swallow-catch-arrow": 1,
+      "js-no-void-err-catch": 6
+    },
+    "src/cast.js": {
+      "js-no-empty-catch": 6,
+      "js-no-swallow-catch-arrow": 14
+    },
+    "src/castv2.js": {
+      "js-no-void-err-catch": 3
+    },
+    "src/chromecast-discovery.js": {
+      "js-no-void-err-catch": 8
+    },
+    "src/control-channel.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/discover-browse.js": {
+      "js-no-swallow-catch-arrow": 6
+    },
+    "src/discover-channels.js": {
+      "js-no-void-err-catch": 3
+    },
+    "src/discover-creators.js": {
+      "js-no-swallow-catch-arrow": 6
+    },
+    "src/discover-formats.js": {
+      "js-no-void-err-catch": 1
+    },
+    "src/discover-platforms.js": {
+      "js-no-swallow-catch-arrow": 2,
+      "js-no-void-err-catch": 1
+    },
+    "src/discover-rumble.js": {
+      "js-no-swallow-catch-arrow": 5,
+      "js-no-void-err-catch": 1
+    },
+    "src/discover-storyboard.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/discover-video-channel.js": {
+      "js-no-swallow-catch-arrow": 2,
+      "js-no-void-err-catch": 1
+    },
+    "src/discover-video.js": {
+      "js-no-swallow-catch-arrow": 8
+    },
+    "src/discover-youtube.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/discover.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/external/catalog.js": {
+      "js-no-swallow-catch-arrow": 4,
+      "js-no-void-err-catch": 2
+    },
+    "src/external/embedded-torrent.js": {
+      "js-no-swallow-catch-arrow": 2,
+      "js-no-void-err-catch": 1
+    },
+    "src/external/http-client.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/external/manager.js": {
+      "js-no-swallow-catch-arrow": 6
+    },
+    "src/external/proxy.js": {
+      "js-no-swallow-catch-arrow": 1,
+      "js-no-void-err-catch": 2
+    },
+    "src/external/similar.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/external/store-sync.js": {
+      "js-no-void-err-catch": 1
+    },
+    "src/external/store.js": {
+      "js-no-void-err-catch": 1
+    },
+    "src/external/torrent.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/external/unified.js": {
+      "js-no-swallow-catch-arrow": 3,
+      "js-no-void-err-catch": 2
+    },
+    "src/hiverelay.js": {
+      "js-no-empty-catch": 1,
+      "js-no-swallow-catch-arrow": 6,
+      "js-no-void-err-catch": 6
+    },
+    "src/hls-ts.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/http.js": {
+      "js-no-swallow-catch-arrow": 14,
+      "js-no-void-err-catch": 2
+    },
+    "src/identify.js": {
+      "js-no-empty-catch": 7,
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/index.js": {
+      "js-no-swallow-catch-arrow": 3,
+      "js-no-void-err-catch": 1
+    },
+    "src/lan.js": {
+      "js-no-swallow-catch-arrow": 4,
+      "js-no-void-err-catch": 2
+    },
+    "src/magnet-index.js": {
+      "js-no-swallow-catch-arrow": 2,
+      "js-no-void-err-catch": 2
+    },
+    "src/magnet-record.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/media-session.js": {
+      "js-no-swallow-catch-arrow": 4,
+      "js-no-void-err-catch": 1
+    },
+    "src/meta-http.js": {
+      "js-no-void-err-catch": 5
+    },
+    "src/meta-peer-wire.js": {
+      "js-no-void-err-catch": 4
+    },
+    "src/meta-peer.js": {
+      "js-no-void-err-catch": 8
+    },
+    "src/meta-segments-store.js": {
+      "js-no-void-err-catch": 3
+    },
+    "src/meta-segments.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/meta-transcode.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/mirror.js": {
+      "js-no-empty-catch": 7,
+      "js-no-swallow-catch-arrow": 21
+    },
+    "src/node/account-auth.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/node/account-flush.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/node/account.js": {
+      "js-no-swallow-catch-arrow": 12
+    },
+    "src/node/blobs.js": {
+      "js-no-empty-catch": 3,
+      "js-no-swallow-catch-arrow": 37,
+      "js-no-void-err-catch": 1
+    },
+    "src/node/catalog.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/node/channel-landings.js": {
+      "js-no-swallow-catch-arrow": 5
+    },
+    "src/node/channel-writers.js": {
+      "js-no-void-err-catch": 1
+    },
+    "src/node/channel.js": {
+      "js-no-swallow-catch-arrow": 14
+    },
+    "src/node/devices.js": {
+      "js-no-swallow-catch-arrow": 5,
+      "js-no-void-err-catch": 1
+    },
+    "src/node/meta-cache.js": {
+      "js-no-void-err-catch": 16
+    },
+    "src/node/meta-helpers.js": {
+      "js-no-swallow-catch-arrow": 5,
+      "js-no-void-err-catch": 4
+    },
+    "src/node/meta-shards.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/node/meta-tombstones.js": {
+      "js-no-void-err-catch": 3
+    },
+    "src/node/meta.js": {
+      "js-no-swallow-catch-arrow": 4,
+      "js-no-void-err-catch": 1
+    },
+    "src/node/migrate.js": {
+      "js-no-swallow-catch-arrow": 17
+    },
+    "src/node/network.js": {
+      "js-no-swallow-catch-arrow": 14
+    },
+    "src/node/pair-candidate-dialer.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/node/pair-candidate-host.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/node/pair-transport.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/node/pair-v1-join.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/node/pairing.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/node/replication.js": {
+      "js-no-swallow-catch-arrow": 10
+    },
+    "src/node/runtime.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/node/sources-view.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/node/sources.js": {
+      "js-no-swallow-catch-arrow": 20,
+      "js-no-void-err-catch": 1
+    },
+    "src/node/storage.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "src/peer-api.js": {
+      "js-no-swallow-catch-arrow": 3,
+      "js-no-void-err-catch": 2
+    },
+    "src/private-overlay.js": {
+      "js-no-empty-catch": 7,
+      "js-no-swallow-catch-arrow": 9,
+      "js-no-void-err-catch": 1
+    },
+    "src/providers/rumble.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/providers/soulseek.js": {
+      "js-no-swallow-catch-arrow": 4
+    },
+    "src/providers/soundcloud.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/providers/staging.js": {
+      "js-no-empty-catch": 1
+    },
+    "src/providers/youtube.js": {
+      "js-no-empty-catch": 4,
+      "js-no-swallow-catch-arrow": 2
+    },
+    "src/search.js": {
+      "js-no-swallow-catch-arrow": 1,
+      "js-no-void-err-catch": 1
+    },
+    "src/settings.js": {
+      "js-no-empty-catch": 1
+    },
+    "src/source-resolver.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/traffic.js": {
+      "js-no-empty-catch": 3
+    },
+    "src/ui.js": {
+      "js-no-void-err-catch": 2
+    },
+    "src/virtual-webm.js": {
+      "js-no-swallow-catch-arrow": 1,
+      "js-no-void-err-catch": 1
+    },
+    "tvos/App/TvAppModel.swift": {
+      "swift-no-discarded-try-optional": 9
+    },
+    "tvos/App/TvCastReceiver.swift": {
+      "swift-no-discarded-try-optional": 3
+    },
+    "tvos/App/TvCinemaLogic.swift": {
+      "swift-no-discarded-try-optional": 6
+    },
+    "tvos/App/TvMediaClient.swift": {
+      "swift-no-discarded-try-optional": 7
+    },
+    "tvos/App/TvMusicPlayer.swift": {
+      "swift-no-discarded-try-optional": 2
+    },
+    "tvos/App/TvPlayerView.swift": {
+      "swift-no-discarded-try-optional": 1
+    },
+    "tvos/UITests/PearTubeTVUITests.swift": {
+      "swift-no-discarded-try-optional": 2
+    },
+    "web/src/lib.rs": {
+      "no-discarded-io-result": 3
+    },
+    "worklet/helpers.js": {
+      "js-no-swallow-catch-arrow": 1
+    },
+    "worklet/hrpc-server.js": {
+      "js-no-void-err-catch": 3
+    },
+    "worklet/node-methods.js": {
+      "js-no-swallow-catch-arrow": 2
+    },
+    "worklet/worker.js": {
+      "js-no-swallow-catch-arrow": 9
+    }
+  }
+}

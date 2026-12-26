@@ -1553,16 +1553,19 @@ struct CatalogBrowseResult: Decodable, Hashable {
     var source: String
     var note: String?
     var error: String?
+    /// Similar engine only: the list is not final (series lookup pending, sources degraded).
+    var provisional: Bool
 
     enum CodingKeys: String, CodingKey {
-        case items, source, note, error
+        case items, source, note, error, provisional
     }
 
-    init(items: [CatalogItem] = [], source: String = "", note: String? = nil, error: String? = nil) {
+    init(items: [CatalogItem] = [], source: String = "", note: String? = nil, error: String? = nil, provisional: Bool = false) {
         self.items = items
         self.source = source
         self.note = note
         self.error = error
+        self.provisional = provisional
     }
 
     init(from decoder: Decoder) throws {
@@ -1571,6 +1574,7 @@ struct CatalogBrowseResult: Decodable, Hashable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
         self.note = try? c.decodeIfPresent(String.self, forKey: .note)
         self.error = try? c.decodeIfPresent(String.self, forKey: .error)
+        self.provisional = (try? c.decodeIfPresent(Bool.self, forKey: .provisional)) ?? false
     }
 }
 
@@ -1856,6 +1860,34 @@ extension LoopbackApi {
             queryItems.append(URLQueryItem(name: "skip", value: String(skip)))
         }
         return try await getJSON("v1/catalog/browse", queryItems: queryItems, timeout: 20)
+    }
+
+    func similarCatalog(
+        imdbId: String,
+        type: String? = nil,
+        skip: Int = 0,
+        limit: Int = 24
+    ) async throws -> CatalogBrowseResult {
+        let clean = imdbId
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "imdb:", with: "", options: [.anchored, .caseInsensitive])
+            .split(separator: ":")
+            .first
+            .map(String.init) ?? ""
+        let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encoded = clean.addingPercentEncoding(withAllowedCharacters: unreserved) ?? clean
+        var queryItems: [URLQueryItem] = []
+        if let type, !type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let norm = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "series" ? "series" : "movie"
+            queryItems.append(URLQueryItem(name: "type", value: norm))
+        }
+        if skip > 0 {
+            queryItems.append(URLQueryItem(name: "skip", value: String(skip)))
+        }
+        if limit > 0 && limit != 24 {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        return try await getJSON("v1/catalog/similar", queryItems: queryItems, percentEncodedTail: encoded, timeout: 20)
     }
 
     func catalogTitleDetail(imdbId: String, type: String? = nil) async throws -> CatalogTitleDetail {

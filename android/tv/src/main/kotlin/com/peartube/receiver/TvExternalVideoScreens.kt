@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.DiscoverCreator
 import com.peartube.app.DiscoverItem
+import com.peartube.app.ExternalSaveState
 import com.peartube.app.VideoChapter
 import com.peartube.app.resolveLoopbackThumbUrl
 import com.peartube.shared.clock
@@ -134,6 +135,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
                     selected = activeSource == id,
                     badgeDot = id.isNotEmpty() && activeSource == id,
                     onClick = { model.setDiscoverVideoSource(id) },
+                    restColor = TvCardElevated.copy(alpha = 0.88f),
                 )
             }
             Spacer(Modifier.width(8.dp))
@@ -157,6 +159,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
                     label = label,
                     selected = activeTopic.equals(topicId, ignoreCase = true),
                     onClick = { model.browseDiscoverVideoTopic(topicId) },
+                    restColor = TvCardElevated.copy(alpha = 0.88f),
                 )
             }
         }
@@ -222,9 +225,7 @@ fun TvDiscoverVideosContent(model: TvModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp))
+                        .tvPanel(RoundedCornerShape(18.dp))
                         .padding(24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -365,9 +366,8 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
     val selectedQuality by model.externalVideoQuality.collectAsState()
     val creators by model.discoverCreators.collectAsState()
     val followBusy by model.discoverFollowBusy.collectAsState()
-    val savingUrls by model.discoverSavingUrls.collectAsState()
+    val saves by model.saves.collectAsState()
     val entries by model.entries.collectAsState()
-    val acquireJobs by model.acquireJobs.collectAsState()
     val apiUrl by model.apiUrl.collectAsState()
 
     LaunchedEffect(route.url, route.source) {
@@ -379,13 +379,6 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
         if (!matchesRoute && !loading) {
             model.loadExternalVideo(url = route.url, source = route.source)
         }
-    }
-
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
     }
 
     var descriptionExpanded by remember(route.url) { mutableStateOf(false) }
@@ -466,9 +459,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(20.dp))
+                        .tvPanel(RoundedCornerShape(20.dp))
                         .padding(28.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -502,10 +493,15 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                 val activeQualityOption = data.qualities.firstOrNull {
                     it.id.equals(activeQualityId, ignoreCase = true)
                 } ?: data.qualities.firstOrNull()
-                val isInLibrary = data.inLibrary ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in libraryIds)
-                val isSaving = targetUrl in savingUrls ||
-                    (data.acquireId.isNotBlank() && data.acquireId.lowercase(Locale.ROOT) in activeAcquireIds)
+                // The player and a tap on Save follow the same state (TvModel.discoverSaveState).
+                val videoState = remember(data, targetUrl, cleanTitle, saves, entries) {
+                    model.discoverSaveState(data, targetUrl, cleanTitle, audioOnly = false, saves, entries)
+                }
+                val audioState = remember(data, targetUrl, cleanTitle, saves, entries) {
+                    model.discoverSaveState(data, targetUrl, cleanTitle, audioOnly = true, saves, entries)
+                }
+                val videoSaving = videoState == ExternalSaveState.Saving
+                val audioSaving = audioState == ExternalSaveState.Saving
                 val creatorSource = data.creator.source.ifBlank { data.source }
                 val isCreatorFollowed = data.creator.followed || TvStateLogic.isCreatorFollowed(
                     creators = creators,
@@ -535,9 +531,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(TvCard)
-                                .border(1.dp, TvLine, RoundedCornerShape(22.dp))
+                                .tvPanel(RoundedCornerShape(22.dp))
                                 .padding(22.dp),
                             horizontalArrangement = Arrangement.spacedBy(24.dp),
                             verticalAlignment = Alignment.Top,
@@ -550,11 +544,6 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                     .aspectRatio(16f / 9f)
                                     .scale(if (previewFocused) 1.03f else 1f)
                                     .clip(RoundedCornerShape(16.dp))
-                                    .border(
-                                        width = if (previewFocused) 2.dp else 1.dp,
-                                        color = if (previewFocused) TvPearl else TvWhite.copy(alpha = 0.12f),
-                                        shape = RoundedCornerShape(16.dp),
-                                    )
                                     .tvClickable(
                                         onFocusChange = { previewFocused = it },
                                         onClick = {
@@ -606,13 +595,22 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                 durText?.let { lbl ->
                                     TvBadge(
                                         text = lbl,
-                                        color = if (data.isLive) TvWhite else TvInk,
+                                        color = if (data.isLive) TvPearlInk else TvInk,
                                         background = if (data.isLive) TvDanger else TvBlack.copy(alpha = 0.84f),
                                         modifier = Modifier
                                             .align(Alignment.BottomEnd)
                                             .padding(10.dp),
                                     )
                                 }
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .border(
+                                            width = if (previewFocused) TvStrokeFocus else TvStrokeHairline,
+                                            color = if (previewFocused) TvPearl else TvArtEdge,
+                                            shape = RoundedCornerShape(16.dp),
+                                        ),
+                                )
                             }
 
                             // Right: title, creator + follow, actions, quality selector
@@ -669,6 +667,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             },
                                             padding = 10.dp,
                                             shapeRadius = 14.dp,
+                                            containerColor = TvSurface,
                                             modifier = Modifier.weight(1f, fill = false),
                                         ) {
                                             Row(
@@ -732,6 +731,7 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                 }
 
                                 // Action buttons: Watch Now, Save to PearTube, Save Audio
+                                val isGuest = model.firstRunState.collectAsState().value.accountMode.isGuestLike
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -747,36 +747,51 @@ fun TvExternalVideoDetailScreen(model: TvModel, route: TvRoute.ExternalVideo) {
                                             model.playExternalVideoStream(data, qualityId = activeQualityId)
                                         },
                                     )
-                                    if (isInLibrary) {
-                                        TvBadge(
-                                            text = "In PearTube Library",
-                                            color = TvAccent,
-                                            background = TvAccentSoft,
-                                        )
-                                    } else {
-                                        TvFocusButton(
-                                            label = if (isSaving) "Saving…" else "Save to PearTube",
-                                            busy = isSaving,
-                                            onClick = {
-                                                model.saveExternalVideo(
-                                                    url = targetUrl,
-                                                    title = cleanTitle,
-                                                    audioOnly = false,
-                                                )
-                                            },
-                                        )
-                                    }
-                                    TvFocusButton(
-                                        label = "Save Audio",
-                                        busy = isSaving,
-                                        onClick = {
-                                            model.saveExternalVideo(
-                                                url = targetUrl,
-                                                title = cleanTitle,
-                                                audioOnly = true,
+                                    if (!isGuest) {
+                                        if (videoState == ExternalSaveState.Saved) {
+                                            TvBadge(
+                                                text = "In PearTube Library",
+                                                color = TvAccent,
+                                                background = TvAccentSoft,
                                             )
-                                        },
-                                    )
+                                        } else {
+                                            TvFocusButton(
+                                                label = if (videoSaving) "Saving…" else "Save to PearTube",
+                                                busy = videoSaving,
+                                                onClick = {
+                                                    model.saveExternalVideo(
+                                                        url = targetUrl,
+                                                        title = cleanTitle,
+                                                        audioOnly = false,
+                                                        watch = data,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                        if (audioState == ExternalSaveState.Saved) {
+                                            TvBadge(
+                                                text = "Audio saved",
+                                                color = TvAccent,
+                                                background = TvAccentSoft,
+                                            )
+                                        } else {
+                                            TvFocusButton(
+                                                label = if (audioSaving) "Saving audio…" else "Save Audio",
+                                                busy = audioSaving || videoSaving,
+                                                onClick = {
+                                                    model.saveExternalVideo(
+                                                        url = targetUrl,
+                                                        title = cleanTitle,
+                                                        audioOnly = true,
+                                                        watch = data,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                                if (isGuest) {
+                                    TvGuestChannelGate(onLinkTv = model::startLinkCandidate, containerColor = TvSurface)
                                 }
 
                                 // Quality selector chips
@@ -1048,9 +1063,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(TvCard)
-                        .border(1.dp, TvLine, RoundedCornerShape(20.dp))
+                        .tvPanel(RoundedCornerShape(20.dp))
                         .padding(28.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1107,9 +1120,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(TvCard)
-                                .border(1.dp, TvLine, RoundedCornerShape(22.dp))
+                                .tvPanel(RoundedCornerShape(22.dp))
                                 .padding(22.dp),
                             horizontalArrangement = Arrangement.spacedBy(20.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1121,8 +1132,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                                 seed = (profileId.ifBlank { profileName }).hashCode().toLong(),
                                 modifier = Modifier
                                     .size(96.dp)
-                                    .clip(CircleShape)
-                                    .border(2.dp, accent.copy(alpha = 0.7f), CircleShape),
+                                    .clip(CircleShape),
                             )
 
                             Column(
@@ -1212,9 +1222,7 @@ fun TvCreatorChannelScreen(model: TvModel, route: TvRoute.CreatorChannel) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(TvCard)
-                                    .border(1.dp, TvLine, RoundedCornerShape(16.dp))
+                                    .tvPanel(RoundedCornerShape(16.dp))
                                     .padding(24.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1285,17 +1293,7 @@ fun TvExternalVideoCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(2.dp, TvPearl, RoundedCornerShape(12.dp))
-                            .padding(2.5.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             TvPosterImage(
                 url = thumbUrl,
@@ -1322,6 +1320,15 @@ fun TvExternalVideoCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvPearl else TvArtEdge,
+                        shape = RoundedCornerShape(12.dp),
+                    ),
+            )
         }
         Text(
             text = item.title.ifBlank { "Untitled Video" },
@@ -1364,11 +1371,10 @@ fun TvCreatorChannelCard(
         modifier = modifier
             .width(280.dp)
             .scale(if (focused) 1.04f else 1f)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
+            .tvPanel(RoundedCornerShape(16.dp))
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.10f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl else Color.Transparent,
                 shape = RoundedCornerShape(16.dp),
             )
             .tvClickable(
@@ -1386,8 +1392,7 @@ fun TvCreatorChannelCard(
             seed = (creator.id.ifBlank { creator.displayName }).hashCode().toLong(),
             modifier = Modifier
                 .size(52.dp)
-                .clip(CircleShape)
-                .border(1.5.dp, accent.copy(alpha = 0.7f), CircleShape),
+                .clip(CircleShape),
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -1440,9 +1445,7 @@ fun TvDirectVideoUrlCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(TvCard)
-            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .tvPanel(RoundedCornerShape(16.dp))
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1498,11 +1501,10 @@ private fun TvInlineCreatorAction(
         modifier = Modifier
             .fillMaxWidth()
             .scale(if (focused) 1.03f else 1f)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
+            .tvPanel(RoundedCornerShape(12.dp))
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.10f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl else Color.Transparent,
                 shape = RoundedCornerShape(12.dp),
             )
             .tvClickable(
@@ -1531,7 +1533,7 @@ private fun TvInlineCreatorAction(
         TvBadge(
             text = "Channel",
             color = if (focused) TvAccent else TvDim,
-            background = if (focused) TvAccentSoft else TvCard,
+            background = if (focused) TvAccentSoft else TvSurface,
         )
     }
 }
@@ -1552,10 +1554,10 @@ private fun TvCreatorChip(
         modifier = Modifier
             .scale(if (focused) 1.05f else 1f)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.80f))
+            .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.88f))
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvWhite else TvWhite.copy(alpha = 0.12f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvWhite else Color.Transparent,
                 shape = RoundedCornerShape(999.dp),
             )
             .tvClickable(

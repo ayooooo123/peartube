@@ -290,4 +290,135 @@ final class PlaybackContinuityTests: XCTestCase {
         XCTAssertEqual(PlaybackContinuity.noticeAutoDismissNs, 4_500_000_000)
         XCTAssertEqual(PlaybackContinuity.errorAutoDismissNs, 6_500_000_000)
     }
+
+    // MARK: - Chapter navigation
+
+    private let navChapters = [
+        PlayerChapter(title: "Intro", startMs: 0, endMs: 60_000),
+        PlayerChapter(title: "Act one", startMs: 60_000, endMs: 600_000),
+        PlayerChapter(title: "End credits", startMs: 600_000, endMs: 1_000_000)
+    ]
+
+    func testChapterSegmentsAndCurrentIndex() {
+        let segs = ChapterNav.segments(navChapters, durationMs: 1_000_000)
+        XCTAssertEqual(segs.map(\.from), [0, 0.06, 0.6])
+        XCTAssertEqual(segs.map(\.to), [0.06, 0.6, 1])
+        XCTAssertTrue(ChapterNav.segments(Array(navChapters.prefix(1)), durationMs: 1_000_000).isEmpty)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 59_999), 0)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 60_000), 1)
+        XCTAssertEqual(ChapterNav.currentIndex(navChapters, positionMs: 1_000_000), 2, "the last chapter keeps its final instant")
+        XCTAssertEqual(ChapterNav.currentIndex([PlayerChapter(title: "A", startMs: 5_000, endMs: 9_000)], positionMs: 1_000), -1)
+    }
+
+    private let spacedChapters = [
+        PlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+        PlayerChapter(title: "B", startMs: 20_000, endMs: 30_000)
+    ]
+
+    func testUncoveredTimeHasNoCurrentChapterAndStaysOnTheBar() {
+        XCTAssertEqual(ChapterNav.currentIndex(spacedChapters, positionMs: 15_000), -1)
+        XCTAssertEqual(ChapterNav.currentIndex(spacedChapters, positionMs: 45_000), -1)
+        let segs = ChapterNav.segments(spacedChapters, durationMs: 60_000)
+        XCTAssertEqual(segs.map(\.chapter), [0, -1, 1, -1])
+        XCTAssertEqual(segs.map(\.to).last, 1)
+        XCTAssertEqual(ChapterNav.shownIndex(spacedChapters, positionMs: 15_000), 1)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 15_000), .upNext)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 25_000), .now)
+        XCTAssertEqual(ChapterNav.nowMode(spacedChapters, positionMs: 45_000), .ended)
+        XCTAssertEqual(ChapterNav.snapTarget(spacedChapters, fromMs: 15_000, forward: false), 0)
+    }
+
+    func testNormalizeKeepsStoredEndsAndDropsDuplicatesAndStartsPastTheEnd() {
+        let out = PlaybackContinuity.normalizeChapters(
+            containerChapters: [
+                PlayerChapter(title: "B", startMs: 20_000, endMs: 30_000),
+                PlayerChapter(title: "A", startMs: 0, endMs: 10_000),
+                PlayerChapter(title: "A again", startMs: 0, endMs: nil),
+                PlayerChapter(title: "Overlong", startMs: 40_000, endMs: 90_000),
+                PlayerChapter(title: "At the end", startMs: 60_000, endMs: nil)
+            ],
+            discoverChapters: [],
+            durationMs: 60_000
+        )
+        XCTAssertEqual(out.map(\.title), ["A", "B", "Overlong"])
+        XCTAssertEqual(out.map(\.endMs), [10_000, 30_000, 60_000])
+    }
+
+    func testChapterWatchedNeedsTheFurthestPositionAtTheEnd() {
+        XCTAssertTrue(ChapterNav.isWatched(navChapters[1], furthestMs: 600_000, durationMs: 1_000_000))
+        XCTAssertFalse(ChapterNav.isWatched(navChapters[1], furthestMs: 599_500, durationMs: 1_000_000))
+        XCTAssertFalse(
+            ChapterNav.isWatched(PlayerChapter(title: "Cold open", startMs: 0, endMs: 500), furthestMs: 0, durationMs: 60_000),
+            "a 0.5 s chapter is not watched at position 0"
+        )
+    }
+
+    func testFurthestPositionOnlyRisesAndKeepsNewestKeys() {
+        var store = ChapterNav.recordFurthest([:], key: "disc:a", positionMs: 50_000, now: 1)
+        store = ChapterNav.recordFurthest(store, key: "disc:a", positionMs: 20_000, now: 2)
+        XCTAssertEqual(store["disc:a"], FurthestPosition(ms: 50_000, updatedAt: 1))
+        store = ChapterNav.recordFurthest(store, key: "disc:b", positionMs: 10_000, now: 3, cap: 1)
+        XCTAssertNil(store["disc:a"])
+        XCTAssertEqual(store["disc:b"]?.ms, 10_000)
+    }
+
+    func testChapterTagsReuseSkipClassifiers() {
+        XCTAssertEqual(PlaybackContinuity.chapterTag("Intro"), "Intro")
+        XCTAssertEqual(PlaybackContinuity.chapterTag("Previously on"), "Recap")
+        XCTAssertEqual(PlaybackContinuity.chapterTag("End credits"), "Credits")
+        XCTAssertNil(PlaybackContinuity.chapterTag("Act one"))
+    }
+
+    func testStoryboardFrameCropsTheRightCell() {
+        let sb = DiscoverStoryboard(width: 160, height: 90, cols: 5, rows: 5, count: 113, intervalMs: 10_000, sheets: ["/s0", "/s1", "/s2", "/s3", "/s4"])
+        let frame = ChapterNav.storyboardFrame(sb, timeMs: 270_000)
+        XCTAssertEqual(frame, ChapterFrame(url: "/s1", col: 2, row: 0, cols: 5, x: 320, y: 0, width: 160, height: 90))
+        XCTAssertEqual(ChapterNav.storyboardFrame(sb, timeMs: 99_000_000)?.url, "/s4")
+        XCTAssertNil(ChapterNav.storyboardFrame(nil, timeMs: 0))
+        let source = StoryboardFrameSource(storyboard: sb)
+        // Frame time is chapter start plus min(5 s, length / 4): 60 s + 5 s.
+        XCTAssertEqual(source.frameFor(navChapters[1], durationMs: 1_000_000)?.col, 1)
+        XCTAssertEqual(source.frameFor(navChapters[1], durationMs: 1_000_000)?.row, 1)
+        XCTAssertNil(DiscoverStoryboard(json: ["width": 160, "height": 90, "cols": 5, "rows": 5, "count": 0, "intervalMs": 10_000, "sheets": ["/s0"]]))
+    }
+
+    func testChapterSnapTargets() {
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 30_000, forward: true), 60_000)
+        XCTAssertNil(ChapterNav.snapTarget(navChapters, fromMs: 700_000, forward: true))
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 300_000, forward: false), 60_000)
+        XCTAssertEqual(ChapterNav.snapTarget(navChapters, fromMs: 61_000, forward: false), 0)
+    }
+
+    func testSealedFurthestPositionsOpenOnlyUnderTheSameVaultKey() throws {
+        let vmk = String(repeating: "ab", count: 32)
+        let key = try XCTUnwrap(SealedFurthest.key(vmkHex: vmk))
+        let store = ["ext:https://www.youtube.com/watch?v=AbCdEfGh123": FurthestPosition(ms: 61_000, updatedAt: 5)]
+        let sealed = try SealedFurthest.seal(store, key: key)
+        XCTAssertNil(sealed.range(of: Data("youtube".utf8)), "the title key is not readable at rest")
+        XCTAssertEqual(SealedFurthest.open(sealed, key: try XCTUnwrap(SealedFurthest.key(vmkHex: vmk))), store)
+        let other = try XCTUnwrap(SealedFurthest.key(vmkHex: String(repeating: "cd", count: 32)))
+        XCTAssertNil(SealedFurthest.open(sealed, key: other), "another vault key cannot open the file")
+        XCTAssertNil(SealedFurthest.key(vmkHex: "zz" + String(repeating: "ab", count: 31)))
+        XCTAssertNil(SealedFurthest.key(vmkHex: "abcd"))
+    }
+
+    func testFurthestMigrationKeepsPlaintextUntilTheSealedCopyIsWritten() throws {
+        let memory = ["a": FurthestPosition(ms: 10_000, updatedAt: 1)]
+        let plaintext = ["a": FurthestPosition(ms: 50_000, updatedAt: 2), "b": FurthestPosition(ms: 7_000, updatedAt: 3)]
+        struct WriteFailed: Error {}
+
+        let noKey = SealedFurthest.migrate(memory, plaintext: plaintext, key: nil) { _ in XCTFail("nothing to write without a key") }
+        XCTAssertFalse(noKey.sealed, "no key yet: the plaintext file must stay")
+        XCTAssertEqual(noKey.store["a"]?.ms, 50_000)
+
+        let key = try XCTUnwrap(SealedFurthest.key(vmkHex: String(repeating: "ab", count: 32)))
+        let failed = SealedFurthest.migrate(memory, plaintext: plaintext, key: key) { _ in throw WriteFailed() }
+        XCTAssertFalse(failed.sealed, "a failed write must keep the plaintext file")
+
+        var written: Data?
+        let done = SealedFurthest.migrate(memory, plaintext: plaintext, key: key) { written = $0 }
+        XCTAssertTrue(done.sealed)
+        XCTAssertEqual(SealedFurthest.open(try XCTUnwrap(written), key: key), done.store)
+        XCTAssertEqual(done.store["b"]?.ms, 7_000)
+    }
 }

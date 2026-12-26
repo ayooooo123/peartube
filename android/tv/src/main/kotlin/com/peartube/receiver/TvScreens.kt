@@ -32,9 +32,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +53,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -58,11 +61,14 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogEpisode
 import com.peartube.app.ERROR_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.Entry
 import com.peartube.app.LibraryKind
+import com.peartube.app.SearchRanking
+import com.peartube.app.WatchSearchHit
 import com.peartube.app.LibraryTile
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.VideoResumeInfo
@@ -73,6 +79,7 @@ import com.peartube.app.primaryEntryForVideo
 import com.peartube.app.tileFactsLine
 import com.peartube.app.trackName
 import com.peartube.app.trackNo
+import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.QrCodeView
 import com.peartube.shared.clock
 import com.peartube.shared.formatBytes
@@ -101,19 +108,33 @@ private val DISCOVER_GENRES = listOf(
 )
 
 @Composable
-fun TvRootScreen(model: TvModel) {
+fun TvRootScreen(
+    model: TvModel,
+    onExitApp: () -> Unit = {},
+) {
     val navState by model.navState.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
     val info by model.worker.info.collectAsState()
     val status by model.status.collectAsState()
     val notice by model.notice.collectAsState()
     val errorBanner by model.errorBanner.collectAsState()
     val videoQueue by model.videoQueue.collectAsState()
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
+    val musicState by model.musicState.collectAsState()
+    val topLevelNavTick by model.topLevelNavTick.collectAsState()
+    val musicExpanded = musicState.isActive && musicState.expanded
     val view = LocalView.current
     val tabFocusRequesters = remember { TvTab.entries.associateWith { FocusRequester() } }
     var quickMenu by remember { mutableStateOf<TvQuickActionMenu?>(null) }
     var quickMenuReturnFocus by remember { mutableStateOf<FocusRequester?>(null) }
     var tabSelectTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(topLevelNavTick) {
+        if (topLevelNavTick > 0L && quickMenu != null) {
+            quickMenu = null
+            quickMenuReturnFocus = null
+        }
+    }
 
     val contentFocusRequester = remember { FocusRequester() }
     var lastOverlay by remember { mutableStateOf(navState.overlay) }
@@ -139,12 +160,12 @@ fun TvRootScreen(model: TvModel) {
         }
     }
 
-    LaunchedEffect(navState.overlay, navState.currentRoute, quickMenu != null) {
+    LaunchedEffect(navState.overlay, navState.currentRoute, quickMenu != null, musicExpanded) {
         val overlayJustClosed = lastOverlay != TvOverlay.None && navState.overlay == TvOverlay.None
         val quickJustClosed = lastQuickMenuOpen && quickMenu == null
         lastOverlay = navState.overlay
         lastQuickMenuOpen = quickMenu != null
-        if (navState.overlay == TvOverlay.None && quickMenu == null) {
+        if (navState.overlay == TvOverlay.None && quickMenu == null && !musicExpanded) {
             delay(80)
             view.requestFocus()
             if (quickJustClosed) {
@@ -183,9 +204,29 @@ fun TvRootScreen(model: TvModel) {
             }
         }
     }
-    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None
+    val activeFirstRunStep = firstRunState.effectiveStep
+    if (activeFirstRunStep != null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(TvBg),
+        ) {
+            TvFirstRunHost(
+                step = activeFirstRunStep,
+                model = model,
+                onExitApp = onExitApp,
+            )
+            if (navState.overlay == TvOverlay.VaultUnlock) {
+                TvVaultUnlockOverlay(model = model)
+            }
+        }
+        return
+    }
+
+    val hasAnyModal = quickMenu != null || navState.overlay != TvOverlay.None || musicExpanded
     BackHandler(enabled = hasAnyModal || navState.backStack.size > 1 || navState.activeTab != TvTab.Home || !topNavFocused) {
         when {
+            musicExpanded -> model.minimizeMusicPlayer()
             quickMenu != null -> quickMenu = null
             navState.overlay != TvOverlay.None || navState.backStack.size > 1 || navState.activeTab != TvTab.Home -> model.navigateBack()
             else -> runCatching { tabFocusRequesters[TvTab.Home]?.requestFocus() }
@@ -248,11 +289,13 @@ fun TvRootScreen(model: TvModel) {
                                 model = model,
                                 onQuickMenu = { quickMenu = it },
                             )
-                            is TvRoute.TitleDetail -> TvTitleDetailScreen(
-                                model = model,
-                                route = route,
-                                onQuickMenu = { quickMenu = it },
-                            )
+                            is TvRoute.TitleDetail -> key(route.imdbId, route.type) {
+                                TvTitleDetailScreen(
+                                    model = model,
+                                    route = route,
+                                    onQuickMenu = { quickMenu = it },
+                                )
+                            }
                             is TvRoute.LibraryShowDetail -> TvLibraryShowDetailScreen(
                                 model = model,
                                 tileKey = route.tileKey,
@@ -272,37 +315,6 @@ fun TvRootScreen(model: TvModel) {
                             )
                         }
                     }
-
-                    // Floating notices & stream-resolution feedback over the stage
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .fillMaxWidth()
-                            .padding(horizontal = 44.dp, vertical = if (isMainRoute) 72.dp else 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        errorBanner?.let { err ->
-                            TvBanner(text = err, isError = true, onDismiss = model::clearErrorBanner)
-                        }
-                        notice?.let { msg ->
-                            TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
-                        }
-                        if (externalPlayBusy) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(TvBrandSoft.copy(alpha = 0.94f))
-                                    .border(1.dp, TvBrand.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                                Text("Finding best stream…", color = TvInk, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                    }
                 }
 
                 TvMusicMiniBarHost(model = model)
@@ -310,11 +322,11 @@ fun TvRootScreen(model: TvModel) {
         }
 
         // Apple TV+ / Velvet floating frosted-glass top navigation bar on main tabs
-        if (navState.currentRoute == TvRoute.Main) {
+        if (navState.currentRoute == TvRoute.Main && !musicExpanded) {
             TvTopNavBar(
                 activeTab = navState.activeTab,
                 tabFocusRequesters = tabFocusRequesters,
-                castActive = info?.mode != null,
+                castActive = info?.mode != null || musicState.isCastActive,
                 peerCount = status?.peers ?: info?.p2pPeers ?: 0L,
                 queuedCount = videoQueue.remainingCount,
                 onSelectTab = { tab ->
@@ -324,9 +336,61 @@ fun TvRootScreen(model: TvModel) {
                 onOpenQueue = model::openVideoQueueOverlay,
                 onOpenCastQr = model::openCastQrOverlay,
                 downTarget = contentFocusRequester,
+                musicState = musicState,
+                onOpenMusicPlayer = model::expandMusicPlayer,
+                showLinkTv = firstRunState.accountMode == TvAccountMode.Guest,
+                onLinkTv = model::startLinkCandidate,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .onFocusChanged { topNavFocused = it.hasFocus },
+            )
+        }
+
+        // Floating notices & stream-resolution feedback above the stage, anchored cleanly at bottom-center
+        // so it never overlaps or slips behind the top navigation bar.
+        if (errorBanner != null || notice != null || externalPlayBusy) {
+            val bottomOffset = if (TvMusicCastLogic.shouldShowBottomMiniBar(musicState)) 96.dp else 28.dp
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .widthIn(max = 560.dp)
+                    .padding(start = 44.dp, end = 44.dp, bottom = bottomOffset),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                errorBanner?.let { err ->
+                    TvBanner(text = err, isError = true, onDismiss = model::clearErrorBanner)
+                }
+                notice?.let { msg ->
+                    TvBanner(text = msg, isError = false, onDismiss = model::clearNotice)
+                }
+                if (externalPlayBusy) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(TvBrandSoft.copy(alpha = 0.94f))
+                            .padding(horizontal = 20.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(color = TvAccent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "Finding best stream…",
+                            color = TvInk,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (musicExpanded) {
+            TvFullMusicPlayerScreen(
+                model = model,
+                state = musicState,
             )
         }
 
@@ -342,10 +406,8 @@ fun TvRootScreen(model: TvModel) {
             TvOverlay.CastQr -> TvCastQrOverlay(model = model, onDismiss = model::dismissOverlay)
             TvOverlay.SourcesPicker -> TvSourcesPickerOverlay(model = model)
             TvOverlay.VideoQueue -> TvVideoQueueOverlay(model = model, onDismiss = model::dismissOverlay)
-            TvOverlay.PairJoin -> TvPairJoinOverlay(model = model)
             TvOverlay.PairApprove -> TvPairApproveOverlay(model = model)
             TvOverlay.VaultUnlock -> TvVaultUnlockOverlay(model = model)
-            TvOverlay.PendingMigration -> TvPendingMigrationOverlay(model = model)
         }
     }
 }
@@ -353,6 +415,7 @@ fun TvRootScreen(model: TvModel) {
 private data class TvBackdropTarget(
     val backdropUrl: String,
     val fallbackPosterUrl: String = "",
+    val legacyCacheUrls: List<String> = emptyList(),
     val title: String = "",
     val seed: Long = 0L,
 )
@@ -467,16 +530,7 @@ private fun stageForRecentWatch(
     apiUrl: String?,
     failClosed: Boolean,
 ): TvStagePreview {
-    val thumbUrl = if (item.thumbnailUrl.isNotBlank()) {
-        TvImageCache.resolveLoopbackImageUrl(item.thumbnailUrl, apiUrl)
-    } else {
-        ""
-    }
-    val backdrop = when {
-        item.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
-        thumbUrl.isNotBlank() -> thumbUrl
-        else -> ""
-    }
+    val (backdrop, fallbackPoster) = TvImageCache.resolveRecentWatchBackdropUrls(item, apiUrl, failClosed)
     val progressLabel = when {
         item.positionMs > 0L && item.durationMs > 0L -> "${clock(item.positionMs)} / ${clock(item.durationMs)}"
         item.positionMs > 0L -> "Watched to ${clock(item.positionMs)}"
@@ -494,7 +548,8 @@ private fun stageForRecentWatch(
         runtimeMs = item.durationMs.takeIf { it > 0L },
         remainingMs = item.remainingMs,
         backdropUrl = backdrop,
-        fallbackPosterUrl = thumbUrl.ifBlank { TvImageCache.resolvePosterUrl(null, item.imdbId, apiUrl, failClosed) },
+        fallbackPosterUrl = fallbackPoster,
+        legacyCacheUrls = TvImageCache.legacyLoopbackUrlsFor(item),
         logoUrl = if (item.imdbId.isNotBlank()) TvImageCache.resolveLogoUrl(item.imdbId, apiUrl, failClosed) else "",
         seed = item.id.hashCode().toLong(),
     )
@@ -513,15 +568,18 @@ private fun TvRecentWatchCard(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val imageUrl = remember(item.thumbnailUrl, item.backdropUrl, item.imdbId, apiUrl, failClosed) {
-        val extThumb = if (item.thumbnailUrl.isNotBlank()) {
-            TvImageCache.resolveLoopbackImageUrl(item.thumbnailUrl, apiUrl)
-        } else ""
-        when {
-            extThumb.isNotBlank() -> extThumb
-            item.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(item.backdropUrl, item.imdbId, apiUrl, failClosed)
-            else -> ""
-        }
+    val (imageUrl, fallbackImageUrl) = remember(
+        item.thumbnailUrl,
+        item.backdropUrl,
+        item.imdbId,
+        item.externalUrl,
+        apiUrl,
+        failClosed,
+    ) {
+        TvImageCache.resolveRecentWatchImageUrls(item, apiUrl, failClosed)
+    }
+    val legacyCacheUrls = remember(item.thumbnailUrl, item.backdropUrl, apiUrl) {
+        TvImageCache.legacyLoopbackUrlsFor(item)
     }
     val badgeText = item.remainingMs?.let { "${TvClockLogic.formatDurationShort(it)} left" }
         ?: when {
@@ -549,20 +607,12 @@ private fun TvRecentWatchCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(10.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(1.75.dp, TvWhite, RoundedCornerShape(10.dp))
-                            .padding(3.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(10.dp)),
         ) {
             TvPosterImage(
                 url = imageUrl,
+                fallbackUrl = fallbackImageUrl,
+                legacyCacheUrls = legacyCacheUrls,
                 fallbackTitle = item.title,
                 monogram = item.title.take(2).uppercase(Locale.ROOT),
                 seed = item.id.hashCode().toLong(),
@@ -603,6 +653,15 @@ private fun TvRecentWatchCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvWhite else TvArtEdge,
+                        shape = RoundedCornerShape(10.dp),
+                    ),
+            )
         }
         Text(
             text = item.title,
@@ -650,10 +709,10 @@ private fun TvWatchHistorySeeAllCard(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (focused) TvPearl else TvSurface.copy(alpha = 0.72f))
+                .background(if (focused) TvPearl else TvCardElevated.copy(alpha = 0.86f))
                 .border(
-                    width = if (focused) 2.dp else 1.dp,
-                    color = if (focused) TvWhite else TvWhite.copy(alpha = 0.14f),
+                    width = if (focused) TvStrokeFocus else 0.dp,
+                    color = if (focused) TvWhite else Color.Transparent,
                     shape = RoundedCornerShape(10.dp),
                 ),
             contentAlignment = Alignment.Center,
@@ -932,6 +991,7 @@ private fun TvHomeScreen(
         TvFullBleedBackdrop(
             backdropUrl = settledStage.backdropUrl,
             fallbackPosterUrl = settledStage.fallbackPosterUrl,
+            legacyCacheUrls = settledStage.legacyCacheUrls,
             fallbackTitle = settledStage.title,
             seed = settledStage.seed,
         )
@@ -1233,6 +1293,8 @@ private fun TvLibraryScreen(
     onQuickMenu: (TvQuickActionMenu) -> Unit,
 ) {
     val catalog by model.catalog.collectAsState()
+    val libraryLoad by model.libraryLoad.collectAsState()
+    val firstRunState by model.firstRunState.collectAsState()
     val watchHistory by model.watchHistory.collectAsState()
     val recentlyWatched by model.recentlyWatched.collectAsState()
     val filter by model.libraryFilter.collectAsState()
@@ -1261,18 +1323,15 @@ private fun TvLibraryScreen(
         if (ch != null && ch in 'A'..'Z') ch else if (focusedTile != null) '#' else null
     }
     val effectiveHistoryBackdropItem = focusedHistoryItem ?: recentlyWatched.firstOrNull()
-    val backdropUrl = remember(filter, focusedTile?.imdb, effectiveHistoryBackdropItem, apiUrl, failClosed) {
+    val (backdropUrl, fallbackBackdropUrl) = remember(filter, focusedTile?.imdb, effectiveHistoryBackdropItem, apiUrl, failClosed) {
         if (filter == TvLibraryFilter.History) {
-            val h = effectiveHistoryBackdropItem
-            val extThumb = h?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                ?.let { TvImageCache.resolveLoopbackImageUrl(it, apiUrl) }.orEmpty()
-            when {
-                h != null && h.imdbId.isNotBlank() -> TvImageCache.resolveBackdropUrl(h.backdropUrl, h.imdbId, apiUrl, failClosed)
-                extThumb.isNotBlank() -> extThumb
-                else -> ""
-            }
+            effectiveHistoryBackdropItem?.let {
+                TvImageCache.resolveRecentWatchBackdropUrls(it, apiUrl, failClosed)
+            } ?: ("" to "")
         } else {
-            focusedTile?.let { TvImageCache.resolveBackdropUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            val primary = focusedTile?.let { TvImageCache.resolveBackdropUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            val fallback = focusedTile?.let { TvImageCache.resolvePosterUrl(null, it.imdb, apiUrl, failClosed) }.orEmpty()
+            primary to fallback.takeUnless { it == primary }.orEmpty()
         }
     }
 
@@ -1293,10 +1352,30 @@ private fun TvLibraryScreen(
         delay(100)
         runCatching { initialLibraryFocus.requestFocus() }
     }
+    // A Retry goes away when a list arrives. If it had the focus, the focus goes to the filter tabs, not nowhere.
+    // The holder is not Compose state: its value is read in the composition where the failure ends, before the
+    // button leaves and its focus clears.
+    val retryFocus = remember { booleanArrayOf(false) }
+    val retryHadFocus = remember(libraryLoad.failed) { retryFocus[0] }
+    LaunchedEffect(libraryLoad.failed) {
+        // The filter tabs are on screen in each filter, so their requester is attached.
+        if (!libraryLoad.failed && retryHadFocus) initialLibraryFocus.requestFocus()
+    }
+    val retryModifier = Modifier.onFocusChanged { retryFocus[0] = it.hasFocus }
+
+    val historyLegacyCacheUrls = remember(filter, effectiveHistoryBackdropItem, apiUrl) {
+        if (filter == TvLibraryFilter.History && effectiveHistoryBackdropItem != null) {
+            TvImageCache.legacyLoopbackUrlsFor(effectiveHistoryBackdropItem)
+        } else {
+            emptyList()
+        }
+    }
 
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
+            fallbackPosterUrl = fallbackBackdropUrl,
+            legacyCacheUrls = historyLegacyCacheUrls,
             title = focusedTile?.title.orEmpty(),
             seed = focusedTile?.seed ?: 3L,
         ),
@@ -1306,6 +1385,8 @@ private fun TvLibraryScreen(
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
+            fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+            legacyCacheUrls = settledBackdrop.legacyCacheUrls,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
@@ -1362,21 +1443,54 @@ private fun TvLibraryScreen(
                     Modifier
                         .fillMaxWidth()
                         .weight(1f)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(TvCard.copy(alpha = 0.78f))
-                        .border(1.dp, TvLine, RoundedCornerShape(18.dp)),
+                        .tvPanel(RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("No ${filter.label.lowercase()} in your library yet", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("Link your PearTube account or discover & save titles to watch here.", color = TvDim, fontSize = 14.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            TvFocusButton("Discover", onClick = { model.selectTab(TvTab.Discover) }, primary = true)
-                            TvFocusButton("Account & Pairing", onClick = { model.selectTab(TvTab.Account) })
+                    val view = libraryLoad.view(hasTiles = false)
+                    if (view == TvLibraryView.Unlinked) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Your library is not available", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text("Linking this TV did not finish. Link it again to show your library.", color = TvDim, fontSize = 15.sp)
+                            TvFocusButton("Link this TV", onClick = model::startLinkCandidate, primary = true)
+                        }
+                    } else if (view == TvLibraryView.Loading) {
+                        Text("Loading your library…", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    } else if (view == TvLibraryView.Failed) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("Your library could not be loaded", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (libraryLoad.refreshing) "Trying again…" else "Check the connection, then try again.",
+                                color = TvDim,
+                                fontSize = 15.sp,
+                            )
+                            // The button stays while the retry runs, so the focus stays on it.
+                            TvFocusButton("Retry", onClick = model::retryLibrary, modifier = retryModifier, primary = true)
+                        }
+                    } else if (firstRunState.accountMode.isGuestLike) {
+                        TvGuestChannelGate(onLinkTv = model::startLinkCandidate, containerColor = TvSurface)
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("No ${filter.label.lowercase()} in your library yet", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text("Link your PearTube account or discover & save titles to watch here.", color = TvDim, fontSize = 15.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                TvFocusButton("Discover", onClick = { model.selectTab(TvTab.Discover) }, primary = true)
+                                TvFocusButton("Account", onClick = { model.selectTab(TvTab.Account) })
+                            }
                         }
                     }
                 }
             } else {
+                // A failed refresh keeps the tiles of the last list, and the focus on them.
+                if (libraryLoad.failed) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            if (libraryLoad.refreshing) "Trying again…" else "The library could not be refreshed. These titles are from the last refresh.",
+                            color = TvDim,
+                            fontSize = 15.sp,
+                        )
+                        TvFocusButton("Retry", onClick = model::retryLibrary, modifier = retryModifier)
+                    }
+                }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         val rows = remember(tiles, columns) { tiles.chunked(columns) }
@@ -2126,15 +2240,10 @@ private fun TvWatchHistoryScreen(
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
     var focusedItem by remember { mutableStateOf<TvRecentWatchItem?>(null) }
     val activeItem = focusedItem ?: recentlyWatched.firstOrNull()
-    val backdropUrl = remember(activeItem, apiUrl, failClosed) {
-        val extThumb = activeItem?.thumbnailUrl?.takeIf { it.isNotBlank() }
-            ?.let { TvImageCache.resolveLoopbackImageUrl(it, apiUrl) }.orEmpty()
-        when {
-            activeItem != null && activeItem.imdbId.isNotBlank() ->
-                TvImageCache.resolveBackdropUrl(activeItem.backdropUrl, activeItem.imdbId, apiUrl, failClosed)
-            extThumb.isNotBlank() -> extThumb
-            else -> ""
-        }
+    val (backdropUrl, fallbackBackdropUrl) = remember(activeItem, apiUrl, failClosed) {
+        activeItem?.let {
+            TvImageCache.resolveRecentWatchBackdropUrls(it, apiUrl, failClosed)
+        } ?: ("" to "")
     }
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -2142,9 +2251,14 @@ private fun TvWatchHistoryScreen(
         runCatching { firstFocus.requestFocus() }
     }
 
+    val activeLegacyCacheUrls = remember(activeItem, apiUrl) {
+        activeItem?.let(TvImageCache::legacyLoopbackUrlsFor) ?: emptyList()
+    }
     val settledBackdrop = rememberDebouncedBackdrop(
         TvBackdropTarget(
             backdropUrl = backdropUrl,
+            fallbackPosterUrl = fallbackBackdropUrl,
+            legacyCacheUrls = activeLegacyCacheUrls,
             title = activeItem?.title ?: "Watch History",
             seed = activeItem?.id?.hashCode()?.toLong() ?: 19L,
         ),
@@ -2154,6 +2268,8 @@ private fun TvWatchHistoryScreen(
     Box(Modifier.fillMaxSize()) {
         TvFullBleedBackdrop(
             backdropUrl = settledBackdrop.backdropUrl,
+            fallbackPosterUrl = settledBackdrop.fallbackPosterUrl,
+            legacyCacheUrls = settledBackdrop.legacyCacheUrls,
             fallbackTitle = settledBackdrop.title,
             seed = settledBackdrop.seed,
             bottomScrimAlpha = 0.98f,
@@ -2314,9 +2430,7 @@ private fun TvWatchHistoryGridBody(
                 Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(TvCard.copy(alpha = 0.78f))
-                    .border(1.dp, TvLine, RoundedCornerShape(18.dp)),
+                    .tvPanel(RoundedCornerShape(18.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2419,10 +2533,54 @@ private fun TvSearchScreen(
     val homeRelayConfigured = extConfig?.capabilities?.homeRelayConfigured == true || catSearch.homeRelayConfigured
 
     val localTiles = remember(catalog, query) { TvStateLogic.filterLibraryTiles(catalog, query) }
+    // Films and shows rank with the catalog by relevance below; this row keeps the other library kinds.
+    val otherLibraryTiles = remember(localTiles) {
+        localTiles.filterNot { it.kind == LibraryKind.Movie || it.kind == LibraryKind.Series }
+    }
+    val watchQuery = query.trim()
+    val catalogCurrent = catSearch.query.equals(watchQuery, ignoreCase = true)
+    val catalogHits = remember(catSearch.movies, catSearch.series) {
+        (catSearch.movies + catSearch.series).distinctBy { "${it.type}:${it.imdbId}" }
+    }
+    val watchHits = remember(catalog, watchQuery, catalogHits, catalogCurrent) {
+        if (watchQuery.length < 2) {
+            emptyList()
+        } else {
+            val libraryImdbIds = catalog.videos.mapNotNullTo(HashSet()) { it.imdb?.lowercase(Locale.ROOT) }
+            SearchRanking.watchSearchHits(
+                watchQuery,
+                catalog.movies + catalog.series,
+                if (catalogCurrent) SearchRanking.rankCatalogItems(watchQuery, catalogHits, libraryImdbIds) else emptyList(),
+            )
+        }
+    }
+    val catalogStatus = if (watchQuery.length < 2 || apiUrl.isNullOrBlank()) {
+        null
+    } else {
+        SearchRanking.catalogSearchStatus(
+            query = watchQuery,
+            // Until the debounced search starts, the state still holds the previous query.
+            busy = catSearch.busy || !catalogCurrent,
+            error = catSearch.catalogError.takeIf { catalogCurrent },
+            note = catSearch.note.takeIf { catalogCurrent },
+            hasCatalogTitles = catalogCurrent && catalogHits.isNotEmpty(),
+            hasAnyTitles = watchHits.isNotEmpty(),
+        )
+    }
     val localTracks = remember(catalog, query) { TvStateLogic.filterLibraryTracks(catalog, query) }
     val directVideoMatch = remember(query) { TvStateLogic.detectDirectExternalVideoUrl(query) }
     val searchBtnFocus = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+    DisposableEffect(context, lifecycle, model) {
+        val registration = TvSearchVoiceRegistration(context, lifecycle) { transcript ->
+            model.submitSearch(transcript)
+        }
+        registration.start()
+        onDispose { registration.stop() }
+    }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
@@ -2482,7 +2640,7 @@ private fun TvSearchScreen(
         if (apiUrl.isNullOrBlank()) {
             TvBanner(text = "Local engine is starting… search results will appear once ready.", isError = false)
         } else {
-            catSearch.error?.takeIf { it.isNotBlank() }?.let { err ->
+            catSearch.error?.takeIf { it.isNotBlank() && it != catSearch.catalogError }?.let { err ->
                 TvBanner(text = err, isError = true)
             }
         }
@@ -2500,6 +2658,8 @@ private fun TvSearchScreen(
         }
 
         val trendingNow by model.discoverItems.collectAsState()
+        val firstRunState by model.firstRunState.collectAsState()
+        val isGuest = firstRunState.accountMode.isGuestLike
         val quickQueries = remember { listOf("Sci-Fi", "Action", "Comedy", "Thriller", "Documentary", "Animation", "4K") }
         val matchingHistory = remember(searchHistory, query) {
             TvSearchHistoryLogic.matchingSuggestions(searchHistory, query, limit = 8)
@@ -2656,12 +2816,68 @@ private fun TvSearchScreen(
                     }
                 }
             }
-            if (localTiles.isNotEmpty()) {
-                item {
-                    TvSectionHeader("In Your Library (${localTiles.size})")
+            catalogStatus?.let { status ->
+                item(key = "search_catalog_status") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(Modifier.weight(1f)) { TvBanner(text = status.text, isError = status.failed) }
+                        if (status.failed) {
+                            TvMediaChip(label = "Retry", highlight = true, onClick = { model.submitSearch(watchQuery) })
+                        }
+                    }
+                }
+            }
+            if (watchHits.isNotEmpty()) {
+                item(key = "search_watch_hits") {
+                    TvSectionHeader("Movies & TV (${watchHits.size})")
                     Spacer(Modifier.height(10.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(localTiles.take(15), key = { "sl_${it.key}" }) { tile ->
+                        items(watchHits.take(20), key = { hit ->
+                            when (hit) {
+                                is WatchSearchHit.Library -> "sl_${hit.tile.key}"
+                                is WatchSearchHit.Catalog -> "sc_${hit.item.type}_${hit.item.imdbId}"
+                            }
+                        }) { hit ->
+                            when (hit) {
+                                is WatchSearchHit.Library -> TvLibraryPosterCard(
+                                    tile = hit.tile,
+                                    apiUrl = apiUrl,
+                                    failClosed = failClosed,
+                                    onClick = { model.openLibraryTile(hit.tile) },
+                                )
+                                is WatchSearchHit.Catalog -> {
+                                    val item = hit.item
+                                    TvCatalogPosterCard(
+                                        item = item,
+                                        apiUrl = apiUrl,
+                                        failClosed = failClosed,
+                                        onClick = {
+                                            model.openTitleDetail(
+                                                imdbId = item.imdbId,
+                                                type = item.type,
+                                                fallbackTitle = item.title,
+                                                year = item.year,
+                                                posterUrl = item.poster,
+                                                backdropUrl = item.backdrop,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (otherLibraryTiles.isNotEmpty()) {
+                item {
+                    TvSectionHeader("In Your Library (${otherLibraryTiles.size})")
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(otherLibraryTiles.take(15), key = { "sl_${it.key}" }) { tile ->
                             TvLibraryPosterCard(
                                 tile = tile,
                                 apiUrl = apiUrl,
@@ -2689,33 +2905,6 @@ private fun TvSearchScreen(
                                     TvBadge("Play Track", color = TvAccent, background = TvAccentSoft)
                                 }
                             }
-                        }
-                    }
-                }
-            }
-
-            val catalogHits = (catSearch.movies + catSearch.series).distinctBy { "${it.type}:${it.imdbId}" }
-            if (catalogHits.isNotEmpty()) {
-                item {
-                    TvSectionHeader("Discover Catalog (${catalogHits.size})")
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(catalogHits.take(20), key = { "sc_${it.type}_${it.imdbId}" }) { item ->
-                            TvCatalogPosterCard(
-                                item = item,
-                                apiUrl = apiUrl,
-                                failClosed = failClosed,
-                                onClick = {
-                                    model.openTitleDetail(
-                                        imdbId = item.imdbId,
-                                        type = item.type,
-                                        fallbackTitle = item.title,
-                                        year = item.year,
-                                        posterUrl = item.poster,
-                                        backdropUrl = item.backdrop,
-                                    )
-                                },
-                            )
                         }
                     }
                 }
@@ -2779,16 +2968,21 @@ private fun TvSearchScreen(
                     TvSectionHeader("Streams & Magnets (${catSearch.externalCandidates.size})")
                     Spacer(Modifier.height(8.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (isGuest) {
+                            TvGuestChannelGate(onLinkTv = model::startLinkCandidate)
+                        }
                         catSearch.externalCandidates.take(15).forEach { cand ->
                             val localTorrentOnly = cand.kind.equals("magnet", ignoreCase = true) && !cand.cached && tvDebridCount == 0
-                            val canSaveRelay = homeRelayConfigured && !localTorrentOnly
+                            val canSaveRelay = !isGuest && homeRelayConfigured && !localTorrentOnly
                             TvExternalCandidateRow(
                                 candidate = cand,
                                 resolving = resolvingId == cand.id,
                                 saving = savingId == cand.id,
                                 homeRelayConfigured = canSaveRelay,
                                 onPlay = { model.playExternalCandidate(cand, usePickerTarget = false) },
-                                onSaveLocal = { model.saveExternalCandidate(cand, target = "local", usePickerTarget = false) },
+                                onSaveLocal = if (isGuest) null else {
+                                    { model.saveExternalCandidate(cand, target = "local", usePickerTarget = false) }
+                                },
                                 onSaveRelay = if (canSaveRelay) {
                                     { model.saveExternalCandidate(cand, target = "relay", usePickerTarget = false) }
                                 } else null,
@@ -2855,7 +3049,20 @@ private fun TvTitleDetailScreen(
     val settings by model.settings.collectAsState()
     val failClosed = settings.privateRouting || settings.p2pOnlyMetadata
 
-    val detail = detailState.detail
+    val routeImdb = remember(route.imdbId) { TvRecentWatchLogic.normalizeImdbId(route.imdbId) }
+    val detailMatchesRoute = routeImdb.isNotEmpty() &&
+        TvRecentWatchLogic.normalizeImdbId(detailState.imdbId) == routeImdb
+    val detail = if (detailMatchesRoute) detailState.detail else null
+    val similarItems = if (detailMatchesRoute) detailState.similar else emptyList()
+    val detailBusy = if (detailMatchesRoute) detailState.busy else routeImdb.startsWith("tt")
+    val detailError = if (detailMatchesRoute) detailState.error else null
+    LaunchedEffect(route.imdbId, route.type) {
+        if (routeImdb.startsWith("tt") &&
+            TvRecentWatchLogic.normalizeImdbId(model.titleDetailState.value.imdbId) != routeImdb
+        ) {
+            model.loadTitleDetail(routeImdb, route.type)
+        }
+    }
     val title = detail?.title ?: route.fallbackTitle.ifBlank { "Loading title…" }
     val year = detail?.year ?: route.year
     val type = detail?.type ?: route.type
@@ -3236,7 +3443,7 @@ private fun TvTitleDetailScreen(
                 }
             }
 
-            if (detailState.busy) {
+            if (detailBusy) {
                 item {
                     Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = TvAccent)
@@ -3244,7 +3451,7 @@ private fun TvTitleDetailScreen(
                 }
             }
 
-            detailState.error?.let { err ->
+            detailError?.let { err ->
                 item {
                     Box(Modifier.padding(horizontal = 44.dp)) {
                         TvBanner(text = err, isError = true)
@@ -3405,6 +3612,52 @@ private fun TvTitleDetailScreen(
             if (!detail?.cast.isNullOrEmpty()) {
                 item {
                     TvCastStrip(cast = detail?.cast.orEmpty())
+                }
+            }
+
+            if (similarItems.isNotEmpty()) {
+                item(key = "similar_titles") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvShelfHeader(
+                            title = if (isSeries) "Similar Shows" else "Similar Movies",
+                            modifier = Modifier.padding(horizontal = 44.dp),
+                        )
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            contentPadding = PaddingValues(horizontal = 44.dp, vertical = 6.dp),
+                        ) {
+                            items(
+                                items = similarItems,
+                                key = { sim -> "sim_${CatalogShelfLogic.normalizedKey(sim)}" },
+                            ) { sim ->
+                                val simPosterUrl = remember(sim.poster, sim.imdbId, apiUrl, failClosed) {
+                                    TvImageCache.resolvePosterUrl(sim.poster, sim.imdbId, apiUrl, failClosed)
+                                }
+                                TvCinemaPosterCard(
+                                    title = sim.title,
+                                    subtitle = sim.year?.toString().orEmpty(),
+                                    posterUrl = simPosterUrl,
+                                    monogram = sim.title.take(2).uppercase(Locale.ROOT),
+                                    seed = sim.imdbId.hashCode().toLong(),
+                                    thumbLookupKey = sim.imdbId,
+                                    versionCount = sim.libraryCopies,
+                                    showLabels = true,
+                                    modifier = Modifier.width(134.dp),
+                                    onClick = {
+                                        model.openTitleDetail(
+                                            imdbId = sim.imdbId,
+                                            type = sim.type,
+                                            fallbackTitle = sim.title,
+                                            year = sim.year,
+                                            posterUrl = sim.poster,
+                                            backdropUrl = sim.backdrop,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
             }
@@ -3755,9 +4008,7 @@ private fun TvLibraryVideoDetailScreen(model: TvModel, tileKey: String) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(TvCard.copy(alpha = 0.86f))
-                            .border(1.dp, TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), TvCardElevated.copy(alpha = 0.86f))
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -3836,7 +4087,7 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
                         modifier = Modifier
                             .size(184.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .border(1.dp, TvWhite.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                            .border(TvStrokeHairline, TvArtEdge, RoundedCornerShape(16.dp)),
                     )
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("ALBUM", color = TvBrandHover, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
@@ -3895,61 +4146,6 @@ private fun TvAlbumDetailScreen(model: TvModel, tileKey: String) {
     }
 }
 
-@Composable
-private fun TvMusicMiniBarHost(model: TvModel) {
-    val musicState by model.musicState.collectAsState()
-    if (!musicState.isActive) return
-    Box(Modifier.padding(horizontal = 44.dp, vertical = 10.dp)) {
-        TvMusicMiniBar(
-            state = musicState,
-            onTogglePlay = model::toggleMusicPlayPause,
-            onPrev = model::prevMusicTrack,
-            onNext = model::nextMusicTrack,
-            onStop = model::stopMusic,
-        )
-    }
-}
-
-@Composable
-private fun TvMusicMiniBar(
-    state: TvMusicPlayerState,
-    onTogglePlay: () -> Unit,
-    onPrev: () -> Unit,
-    onNext: () -> Unit,
-    onStop: () -> Unit,
-) {
-    val track = state.currentTrack ?: return
-    val progressFrac = if (state.durationMs > 0L) (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(TvSurface.copy(alpha = 0.94f))
-            .border(1.dp, TvWhite.copy(alpha = 0.12f), RoundedCornerShape(16.dp)),
-    ) {
-        Box(Modifier.fillMaxWidth().height(2.5.dp).background(TvWhite.copy(alpha = 0.08f))) {
-            Box(Modifier.fillMaxWidth(progressFrac).fillMaxHeight().background(TvBrand))
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(track.name, color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val timeStr = if (state.durationMs > 0L) "${clock(state.positionMs)} / ${clock(state.durationMs)}" else clock(state.positionMs)
-                Text("${state.artist} · ${state.albumTitle} · $timeStr", color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            TvFocusButton("Prev", onClick = onPrev)
-            TvFocusButton(if (state.playing) "Pause" else "Play", primary = true, onClick = onTogglePlay)
-            TvFocusButton("Next", onClick = onNext)
-            TvFocusButton("Stop", accent = TvDanger, onClick = onStop)
-        }
-    }
-}
-
 /**
  * Velvet + Wholphin borderless poster card:
  * clean 2:3 (or 1:1 album) artwork, thin bright/violet focus ring with a small dark inset gap,
@@ -3991,17 +4187,7 @@ private fun TvCinemaPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(if (square) 1f else 2f / 3f)
-                .clip(RoundedCornerShape(8.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(1.75.dp, TvWhite, RoundedCornerShape(8.dp))
-                            .padding(3.dp)
-                            .clip(RoundedCornerShape(5.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(8.dp)),
         ) {
             TvPosterImage(
                 url = posterUrl,
@@ -4028,6 +4214,15 @@ private fun TvCinemaPosterCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvWhite else TvArtEdge,
+                        shape = RoundedCornerShape(8.dp),
+                    ),
+            )
         }
         if (showLabels) {
             Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -4069,6 +4264,9 @@ private fun TvWideResumeCard(
     val backdropUrl = remember(item.tile.imdb, apiUrl, failClosed) {
         TvImageCache.resolveBackdropUrl(null, item.tile.imdb, apiUrl, failClosed)
     }
+    val fallbackPosterUrl = remember(item.tile.imdb, apiUrl, failClosed) {
+        TvImageCache.resolvePosterUrl(null, item.tile.imdb, apiUrl, failClosed)
+    }
     var focused by remember { mutableStateOf(false) }
     val remMs = (item.progress.durationMs - item.progress.positionMs).takeIf { item.progress.durationMs > 0L && it > 0L }
     val sub = buildList {
@@ -4097,20 +4295,11 @@ private fun TvWideResumeCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(2.dp, TvBrandRing, RoundedCornerShape(12.dp))
-                            .padding(2.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             TvPosterImage(
                 url = backdropUrl,
+                fallbackUrl = fallbackPosterUrl,
                 fallbackTitle = item.tile.title,
                 monogram = item.tile.monogramText,
                 seed = item.tile.seed,
@@ -4133,6 +4322,15 @@ private fun TvWideResumeCard(
                         .background(TvBrand),
                 )
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvBrandRing else TvArtEdge,
+                        shape = RoundedCornerShape(12.dp),
+                    ),
+            )
         }
         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
@@ -4190,17 +4388,7 @@ private fun TvEpisodeBackdropCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(12.dp))
-                .then(
-                    if (focused) {
-                        Modifier
-                            .border(2.dp, TvBrandRing, RoundedCornerShape(12.dp))
-                            .padding(2.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    } else {
-                        Modifier
-                    },
-                ),
+                .clip(RoundedCornerShape(12.dp)),
         ) {
             TvPosterImage(
                 url = imageUrl,
@@ -4242,6 +4430,15 @@ private fun TvEpisodeBackdropCard(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .border(
+                        width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                        color = if (focused) TvBrandRing else TvArtEdge,
+                        shape = RoundedCornerShape(12.dp),
+                    ),
+            )
         }
         Text(
             text = title,
@@ -4297,8 +4494,7 @@ private fun TvCastStrip(cast: List<String>) {
                         modifier = Modifier
                             .size(64.dp)
                             .clip(CircleShape)
-                            .background(tvSleeveColor(person.hashCode().toLong()))
-                            .border(1.dp, TvLine, CircleShape),
+                            .background(tvSleeveColor(person.hashCode().toLong())),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -4461,9 +4657,7 @@ fun TvCastQrOverlay(model: TvModel, onDismiss: () -> Unit) {
                                 Box(
                                     modifier = Modifier
                                         .size(width = 40.dp, height = 48.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(TvCardElevated)
-                                        .tvOpticalFrame(RoundedCornerShape(10.dp)),
+                                        .tvPanel(RoundedCornerShape(10.dp), TvSurface),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
@@ -4559,9 +4753,12 @@ fun TvVideoQueueOverlay(model: TvModel, onDismiss: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isNow) TvBrandSoft else TvSurface)
-                            .border(1.dp, if (isNow) TvBrand else TvLine, RoundedCornerShape(14.dp))
+                            .tvPanel(RoundedCornerShape(14.dp), if (isNow) TvBrandSoft else TvSurface)
+                            .border(
+                                width = if (isNow) TvStrokeHairline else 0.dp,
+                                color = if (isNow) TvBrand else Color.Transparent,
+                                shape = RoundedCornerShape(14.dp),
+                            )
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),

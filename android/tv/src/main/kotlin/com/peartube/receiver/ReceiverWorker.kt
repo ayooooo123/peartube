@@ -13,7 +13,7 @@ import com.peartube.app.Entry
 import com.peartube.app.GlobalHit
 import com.peartube.app.IdentityInfo
 import com.peartube.app.OpenUriResult
-import com.peartube.app.PairJoinResult
+import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
 import com.peartube.app.RecoveryPhraseDraft
 import com.peartube.app.Settings
@@ -32,12 +32,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,6 +52,8 @@ import to.holepunch.bare.stow.host.Ipc as StowIpc
 import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
+
+class StaleNodeStartException : IllegalStateException("Stale node start aborted")
 
 data class TvReceiverInfo(
     val deviceId: String = "",
@@ -94,6 +99,14 @@ data class TvCommand(
     val positionMs: Long? = null,
     val deltaMs: Long? = null,
     val stream: Int? = null,
+    val entryKey: String = "",
+    val entryId: String = "",
+    val entrySize: Long = 0L,
+    val artist: String = "",
+    val album: String = "",
+    val artUrl: String = "",
+    val mediaKind: String = "",
+    val castSource: TvDirectSource? = null,
 ) {
     companion object {
         fun from(json: JSONObject): TvCommand {
@@ -109,6 +122,19 @@ data class TvCommand(
                 positionMs = if (json.isNull("positionMs")) null else json.optLong("positionMs"),
                 deltaMs = if (json.isNull("deltaMs")) null else json.optLong("deltaMs"),
                 stream = if (json.isNull("stream")) null else json.optInt("stream"),
+                entryKey = entry?.optString("key").orEmpty(),
+                entryId = entry?.optString("id").orEmpty(),
+                entrySize = entry?.optLong("size", 0L) ?: 0L,
+                artist = entry?.optString("artist")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("artist").orEmpty(),
+                album = entry?.optString("album")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("album").orEmpty(),
+                artUrl = entry?.optString("artUrl")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("artUrl").orEmpty(),
+                mediaKind = entry?.optString("mediaKind")?.takeIf { it.isNotBlank() }
+                    ?: json.optString("mediaKind").orEmpty(),
+                castSource = json.optString("mediaKey").takeUnless { json.isNull("mediaKey") || it.isEmpty() }
+                    ?.let { TvDirectSource(it, entry?.optLong("size", 0L) ?: 0L) },
             )
         }
     }
@@ -121,6 +147,7 @@ sealed interface ReceiverEvent {
     data class Vault(val status: VaultStatus) : ReceiverEvent
     data object Account : ReceiverEvent
     data class Pair(val status: PairStatus) : ReceiverEvent
+    data class PairUpdate(val event: PairEvent) : ReceiverEvent
     data class Command(val command: TvCommand) : ReceiverEvent
     data class Fatal(val message: String) : ReceiverEvent
     data object Exited : ReceiverEvent
@@ -133,6 +160,7 @@ class ReceiverWorkletSession(
     private val storeDir: File,
     transport: EngineTransport,
     private val pickPeerDir: () -> File = { File(storeDir, "cast").apply { mkdirs() } },
+    private val listExternalPeerDirs: () -> List<File> = { listOf(pickPeerDir()) },
     private val onCommandWake: ((TvCommand) -> Unit)? = null,
     private val autoRead: Boolean = false,
 ) {
@@ -150,13 +178,14 @@ class ReceiverWorkletSession(
     private val _events = MutableSharedFlow<ReceiverEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<ReceiverEvent> = _events.asSharedFlow()
 
-    private val _commands = MutableSharedFlow<TvCommand>(replay = 1, extraBufferCapacity = 32)
-    val commands: SharedFlow<TvCommand> = _commands.asSharedFlow()
+    private val _commands = Channel<TvCommand>(Channel.UNLIMITED)
+    val commands: Flow<TvCommand> = _commands.receiveAsFlow()
 
     @Volatile var isStreaming: Boolean = false
     @Volatile var activityResumed: Boolean = false
     @Volatile var lastHandledSeq: Long = 0L
     @Volatile var accountModeActive: Boolean = false
+    @Volatile var guestModeActive: Boolean = false
 
     private val startLock = Mutex()
     private val initLock = Mutex()
@@ -191,16 +220,61 @@ class ReceiverWorkletSession(
         bridge.fail(message)
     }
 
-    internal fun hasLinkedAccountStorage(): Boolean {
-        val linkedIdentity = File(storeDir, "trackers/linked/identity.json")
-        return linkedIdentity.isFile
+    internal fun hasLinkedAccountStorage(): Boolean = false
+
+    internal fun findExistingIdentityDir(): File? {
+        val nodeDir = File(storeDir, "node")
+        return if (hasPersistedIdentityInDir(nodeDir)) nodeDir else null
     }
 
-    private suspend fun ensureInit() {
+    internal fun findLegacyReceiverIdentityDir(): File? = null
+
+    internal fun hasExistingIdentityOnDisk(): Boolean = findExistingIdentityDir() != null
+
+    private fun hasPersistedIdentityInDir(dir: File): Boolean {
+        if (!dir.isDirectory) return false
+        if (File(dir, "vault.enc").isFile) return true
+        val idFile = File(dir, "identity.json")
+        if (!idFile.isFile) return false
+        return runCatching {
+            val obj = JSONObject(idFile.readText())
+            val masterSeed = obj.optString("masterSeed").trim()
+            val founded = obj.optString("founded").trim()
+            val mnemonic = obj.optString("mnemonic").trim()
+            masterSeed.length == 64 || founded.length == 64 || mnemonic.isNotEmpty()
+        }.getOrDefault(false)
+    }
+
+    private suspend fun ensureInit(peerStorage: String? = null) {
         initLock.withLock {
             if (initSent) return
-            bridge.call("init", JSONObject().put("castStorage", castDir))
+            val params = JSONObject().put("castStorage", castDir)
+            val candidatePeer = peerStorage?.takeIf { it.isNotBlank() }
+                ?: activePeerDir.ifEmpty { pickPeerDir().path }
+            if (candidatePeer.isNotBlank() && candidatePeer != castDir) {
+                params.put("peerStorage", candidatePeer)
+                params.put("legacyExternalStorageDirs", JSONArray().put(candidatePeer))
+            }
+            bridge.call("init", params)
             initSent = true
+        }
+    }
+
+    private suspend fun syncStoragePathsLocked(peerStorage: String) {
+        val candidate = peerStorage.takeIf { it.isNotBlank() && it != castDir } ?: return
+        val params = JSONObject()
+            .put("castStorage", castDir)
+            .put("peerStorage", candidate)
+            .put("legacyExternalStorageDirs", JSONArray().put(candidate))
+        try {
+            initLock.withLock {
+                bridge.call("init", params)
+                initSent = true
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Exception) {
+            System.err.println("PearTubeTV syncStoragePathsLocked failed: ${err.message}")
         }
     }
 
@@ -218,25 +292,36 @@ class ReceiverWorkletSession(
         vaultKey: String? = null,
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = startLock.withLock {
-        val chosenPeer = pickPeerDir().path
+        val explicitStore = if (guest) null else storageDirOverride?.trim()?.takeIf { it.isNotEmpty() }
+        val legacyIdentityDir = if (!guest && explicitStore == null) findLegacyReceiverIdentityDir() else null
+        val chosenPeer = explicitStore ?: legacyIdentityDir?.path ?: pickPeerDir().path
         val existing = _info.value
-        if (existing != null && (accountModeActive || isStreaming || !forceRefreshStorage || chosenPeer == activePeerDir)) {
+        if (existing != null && (accountModeActive || guestModeActive || isStreaming || !forceRefreshStorage || chosenPeer == activePeerDir)) {
+            if ((accountModeActive || guestModeActive) && forceRefreshStorage && chosenPeer != castDir) {
+                syncStoragePathsLocked(chosenPeer)
+            }
             return@withLock existing
         }
-        val shouldStartAccount = (settings != null && settings.hasSources) || hasLinkedAccountStorage()
-        if (existing == null && shouldStartAccount) {
+        val shouldStartAccount = !guest && (explicitStore != null || (settings != null && settings.hasSources) || hasLinkedAccountStorage())
+        if (existing == null && (guest || shouldStartAccount)) {
             val effectiveSettings = settings ?: Settings()
             return@withLock startNodeAndReceiverLocked(
                 settings = effectiveSettings,
                 name = name,
                 openAuth = openAuth,
-                masterSeed = masterSeed,
-                vaultKey = vaultKey,
+                masterSeed = if (guest) null else masterSeed,
+                vaultKey = if (guest) null else vaultKey,
+                guest = guest,
+                storageDirOverride = if (guest) null else (explicitStore ?: legacyIdentityDir?.path),
+                skipAutoMigrate = skipAutoMigrate,
             ).second
         }
         activePeerDir = chosenPeer
-        ensureInit()
+        ensureInit(peerStorage = chosenPeer)
         val res = receiverStartLocked(
             peerStorage = chosenPeer,
             name = name,
@@ -244,6 +329,7 @@ class ReceiverWorkletSession(
             settings = settings,
             vaultKey = vaultKey,
             masterSeed = masterSeed,
+            guest = guest,
         )
         res
     }
@@ -254,13 +340,23 @@ class ReceiverWorkletSession(
         openAuth: Boolean = true,
         masterSeed: String? = null,
         vaultKey: String? = null,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
+        shouldProceed: () -> Boolean = { true },
     ): Pair<Status, TvReceiverInfo> = startLock.withLock {
+        if (!shouldProceed()) throw StaleNodeStartException()
         startNodeAndReceiverLocked(
             settings = settings,
             name = name,
             openAuth = openAuth,
             masterSeed = masterSeed,
             vaultKey = vaultKey,
+            guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
         )
     }
 
@@ -270,16 +366,25 @@ class ReceiverWorkletSession(
         openAuth: Boolean,
         masterSeed: String?,
         vaultKey: String?,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Pair<Status, TvReceiverInfo> {
-        ensureInit()
+        val peerDir = storageDirOverride?.takeIf { it.isNotBlank() } ?: pickPeerDir().path
+        activePeerDir = peerDir
+        ensureInit(peerStorage = peerDir)
         val st = startLocked(
             settings = settings,
             masterSeed = masterSeed,
             vaultKey = vaultKey,
             useReceiverKey = true,
+            peerStorage = peerDir,
+            guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
         )
-        val peerDir = activePeerDir.ifEmpty { pickPeerDir().path }
-        activePeerDir = peerDir
         val recInfo = receiverStartLocked(
             peerStorage = peerDir,
             name = name,
@@ -287,8 +392,10 @@ class ReceiverWorkletSession(
             settings = null,
             vaultKey = null,
             masterSeed = null,
+            guest = guest,
         )
-        accountModeActive = true
+        accountModeActive = !guest
+        guestModeActive = guest
         updateApiUrl(recInfo.apiUrl ?: st.apiUrl)
         return st to recInfo
     }
@@ -298,9 +405,25 @@ class ReceiverWorkletSession(
         masterSeed: String? = null,
         vaultKey: String? = null,
         useReceiverKey: Boolean = true,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Status = startLock.withLock {
-        ensureInit()
-        startLocked(settings, masterSeed, vaultKey, useReceiverKey)
+        val peerDir = storageDirOverride?.takeIf { it.isNotBlank() } ?: pickPeerDir().path
+        activePeerDir = peerDir
+        ensureInit(peerStorage = peerDir)
+        startLocked(
+            settings = settings,
+            masterSeed = masterSeed,
+            vaultKey = vaultKey,
+            useReceiverKey = useReceiverKey,
+            peerStorage = peerDir,
+            guest = guest,
+            storageDirOverride = storageDirOverride,
+            keepCurrentStorage = keepCurrentStorage,
+            skipAutoMigrate = skipAutoMigrate,
+        )
     }
 
     private suspend fun startLocked(
@@ -308,21 +431,29 @@ class ReceiverWorkletSession(
         masterSeed: String?,
         vaultKey: String?,
         useReceiverKey: Boolean,
+        peerStorage: String? = null,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
     ): Status {
-        val trackersDir = File(storeDir, "trackers")
-        val hasSeed = !masterSeed.isNullOrBlank()
-        val legacyPreSynced = settings.tracker.isEmpty() && settings.mnemonic.isEmpty() && !hasSeed &&
-            settings.sources.size == 1 && File(trackersDir, settings.sources[0].key).isDirectory
-        val effectiveSettings = if (legacyPreSynced) settings.copy(tracker = settings.sources[0].key) else settings
+        val storagePath = storageDirOverride?.takeIf { it.isNotBlank() } ?: File(storeDir, "node").path
         val params = JSONObject()
-            .put("trackersDir", trackersDir.path)
-            .put("defaultFolder", "channels-v2")
-            .put("settings", effectiveSettings.toJson())
+            .put("storageDir", storagePath)
+            .put("settings", settings.toJson())
             .put("useReceiverKey", useReceiverKey)
-        if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
-        if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
+            .put("guest", guest)
+        if (!peerStorage.isNullOrBlank() && peerStorage != castDir) {
+            params.put("peerStorage", peerStorage)
+            params.put("legacyExternalStorageDirs", JSONArray().put(peerStorage))
+        }
+        if (keepCurrentStorage) params.put("keepCurrentStorage", true)
+        if (skipAutoMigrate) params.put("skipAutoMigrate", true)
+        if (!guest && !masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
+        if (!guest && !vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
         val res = Status.from(callRaw("start", params) as? JSONObject ?: JSONObject())
-        accountModeActive = true
+        accountModeActive = !guest
+        guestModeActive = guest
         updateApiUrl(res.apiUrl)
         return res
     }
@@ -334,11 +465,12 @@ class ReceiverWorkletSession(
         settings: Settings? = null,
         vaultKey: String? = null,
         masterSeed: String? = null,
+        guest: Boolean = false,
     ): TvReceiverInfo = startLock.withLock {
         ensureInit()
-        val resolvedPeer = peerStorage?.takeIf { it.isNotBlank() } ?: activePeerDir.ifEmpty { pickPeerDir().path }
+        val resolvedPeer = peerStorage?.takeIf { it.isNotBlank() } ?: pickPeerDir().path
         activePeerDir = resolvedPeer
-        receiverStartLocked(resolvedPeer, name, openAuth, settings, vaultKey, masterSeed)
+        receiverStartLocked(resolvedPeer, name, openAuth, settings, vaultKey, masterSeed, guest)
     }
 
     private suspend fun receiverStartLocked(
@@ -348,14 +480,16 @@ class ReceiverWorkletSession(
         settings: Settings?,
         vaultKey: String?,
         masterSeed: String?,
+        guest: Boolean = false,
     ): TvReceiverInfo {
         val params = JSONObject()
             .put("peerStorage", peerStorage)
             .put("name", name)
             .put("openAuth", openAuth)
+        if (guest) params.put("guest", true)
         if (settings != null) params.put("settings", settings.toJson())
-        if (!vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
-        if (!masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
+        if (!guest && !vaultKey.isNullOrBlank()) params.put("vaultKey", vaultKey)
+        if (!guest && !masterSeed.isNullOrBlank()) params.put("masterSeed", masterSeed)
         val res = TvReceiverInfo.from(callRaw("receiverStart", params) as? JSONObject ?: JSONObject())
         _info.value = res
         updateApiUrl(res.apiUrl)
@@ -381,8 +515,10 @@ class ReceiverWorkletSession(
         return List(list.length()) { Entry.from(list.getJSONObject(it)) }
     }
 
-    suspend fun searchGlobal(query: String): List<GlobalHit> {
-        val list = call("searchGlobal", JSONObject().put("query", query)) as? JSONArray ?: return emptyList()
+    // `cached`: only the rows the engine already holds for this search; no relay is asked.
+    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> {
+        val params = JSONObject().put("query", query).put("id", id.ifBlank { JSONObject.NULL }).put("cached", cached)
+        val list = call("searchGlobal", params) as? JSONArray ?: return emptyList()
         return List(list.length()) { GlobalHit.from(list.getJSONObject(it)) }
     }
 
@@ -396,15 +532,34 @@ class ReceiverWorkletSession(
     suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo =
         IdentityInfo.from(call("identity", JSONObject().put("revealMnemonic", revealMnemonic)) as? JSONObject ?: JSONObject())
 
-    suspend fun pairStart(deviceName: String = "", ttlMs: Long? = null): PairStatus {
-        val params = JSONObject()
+    suspend fun ensureVault(): JSONObject =
+        (call("ensureVault", JSONObject()) as? JSONObject) ?: JSONObject()
+
+    suspend fun migrateLocalLibrary(): JSONObject =
+        (call("migrateLocalLibrary", JSONObject()) as? JSONObject) ?: JSONObject()
+
+    suspend fun pairStart(
+        deviceName: String = "",
+        ttlMs: Long? = null,
+        mode: String = "inviter",
+    ): PairStatus {
+        val params = JSONObject().put("mode", mode)
         if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
         if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
-        return PairStatus.from(call("pairStart", params) as? JSONObject)
+        return if (mode.equals("candidate", ignoreCase = true)) {
+            // Serialize candidate host start with startLock so any already-running startNodeAndReceiver
+            // finishes first, and any queued stale reopen observes the bumped Linking epoch inside
+            // startLock and aborts before tearing down the live candidate node.
+            startLock.withLock {
+                PairStatus.from(call("pairStart", params) as? JSONObject)
+            }
+        } else {
+            PairStatus.from(call("pairStart", params) as? JSONObject)
+        }
     }
 
-    suspend fun pairCancel(): PairStatus =
-        PairStatus.from(call("pairCancel") as? JSONObject)
+    suspend fun pairCancel(reason: String = "cancelled"): PairStatus =
+        PairStatus.from(call("pairCancel", JSONObject().put("reason", reason)) as? JSONObject)
 
     suspend fun pairStatus(): PairStatus =
         PairStatus.from(call("pairStatus") as? JSONObject)
@@ -412,21 +567,8 @@ class ReceiverWorkletSession(
     suspend fun pairApprove(requestId: String): JSONObject =
         (call("pairApprove", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
 
-    suspend fun pairDeny(requestId: String): JSONObject =
-        (call("pairDeny", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
-
-    suspend fun pairJoin(uriOrCode: String, deviceName: String = "", applyNow: Boolean = true): PairJoinResult {
-        val trimmed = uriOrCode.trim()
-        val params = JSONObject()
-            .put("deviceName", deviceName)
-            .put("applyNow", applyNow)
-        if (trimmed.startsWith("peartube:", ignoreCase = true)) {
-            params.put("uri", trimmed)
-        } else {
-            params.put("code", trimmed)
-        }
-        return PairJoinResult.from(call("pairJoin", params) as? JSONObject)
-    }
+    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
+        (call("pairDeny", JSONObject().put("requestId", requestId).put("reason", reason)) as? JSONObject) ?: JSONObject()
 
     suspend fun claimDevice(
         masterSeed: String = "",
@@ -541,6 +683,9 @@ class ReceiverWorkletSession(
             "vault" -> _events.tryEmit(ReceiverEvent.Vault(VaultStatus.from(msg.optJSONObject("vault"))))
             "account" -> _events.tryEmit(ReceiverEvent.Account)
             "pair" -> _events.tryEmit(ReceiverEvent.Pair(PairStatus.from(msg.optJSONObject("pair"))))
+            "pairEvent" -> PairEvent.from(msg.optJSONObject("pairEvent"))?.let {
+                _events.tryEmit(ReceiverEvent.PairUpdate(it))
+            }
             "cast" -> {
                 val castObj = msg.optJSONObject("cast")
                 val recInfo = castObj?.optJSONObject("receiverMode")?.let { raw ->
@@ -558,7 +703,7 @@ class ReceiverWorkletSession(
                     if (cmd.action == "load" && !activityResumed) {
                         onCommandWake?.invoke(cmd)
                     }
-                    _commands.tryEmit(cmd)
+                    _commands.trySend(cmd)
                     _events.tryEmit(ReceiverEvent.Command(cmd))
                 }
             }
@@ -582,6 +727,7 @@ class ReceiverWorker(private val appContext: Context) {
         storeDir = appContext.noBackupFilesDir,
         transport = if (native) NativeTransport() else IpcTransport(ready) { worklet },
         pickPeerDir = ::pickPeerStorageDir,
+        listExternalPeerDirs = ::listExternalPeerStorageDirs,
         onCommandWake = ::wakeActivityForCast,
         autoRead = false,
     )
@@ -590,7 +736,7 @@ class ReceiverWorker(private val appContext: Context) {
     val apiUrl: StateFlow<String?> get() = session.apiUrl
     val error: StateFlow<String?> get() = session.error
     val events: SharedFlow<ReceiverEvent> get() = session.events
-    val commands: SharedFlow<TvCommand> get() = session.commands
+    val commands: Flow<TvCommand> get() = session.commands
 
     var isStreaming: Boolean
         get() = session.isStreaming
@@ -607,7 +753,12 @@ class ReceiverWorker(private val appContext: Context) {
     val accountModeActive: Boolean
         get() = session.accountModeActive
 
+    val guestModeActive: Boolean
+        get() = session.guestModeActive
+
     fun hasLinkedAccountStorage(): Boolean = session.hasLinkedAccountStorage()
+
+    fun hasExistingIdentityOnDisk(): Boolean = session.hasExistingIdentityOnDisk()
 
     init {
         if (native) {
@@ -618,8 +769,9 @@ class ReceiverWorker(private val appContext: Context) {
                     val bundle = appContext.assets.open("worker.bundle").use { it.readBytes() }
                     val w = Worklet(appContext)
                     val pipe = Ipc(w)
-                    w.start("/worker.bundle", bundle)
-                    val stowPipe = StowIpc(pipe.data, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
+                    // The worker opens every node as one the host never suspends (worklet/worker.js).
+                    w.start("/worker.bundle", bundle, listOf("--receiver"))
+                    val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
                     scope.launch { stowPipe.exited(w.wait()) }
                     stowPipe.ready()
                     worklet = w
@@ -634,6 +786,11 @@ class ReceiverWorker(private val appContext: Context) {
         }
     }
 
+    /** Shows the app for a load that did not come through the engine (a phone on this network sent it). */
+    fun wakeForCast() {
+        if (!activityResumed) wakeActivityForCast(TvCommand(action = "load"))
+    }
+
     private fun wakeActivityForCast(cmd: TvCommand) {
         if (cmd.action != "load") return
         runCatching {
@@ -645,6 +802,22 @@ class ReceiverWorker(private val appContext: Context) {
                 Intent(appContext, ReceiverActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             )
+        }
+    }
+
+    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
+    fun listExternalPeerStorageDirs(): List<File> {
+        val candidates = buildList {
+            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
+            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
+        }
+        return buildList {
+            for (base in candidates) {
+                val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
+                if (state != Environment.MEDIA_MOUNTED) continue
+                val dir = File(base, "peer-seed")
+                if (dir.isDirectory) add(dir)
+            }
         }
     }
 
@@ -678,6 +851,9 @@ class ReceiverWorker(private val appContext: Context) {
         vaultKey: String? = null,
         masterSeed: String? = null,
         forceRefreshStorage: Boolean = false,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        skipAutoMigrate: Boolean = false,
     ): TvReceiverInfo = session.ensureStarted(
         name = name,
         openAuth = openAuth,
@@ -685,6 +861,9 @@ class ReceiverWorker(private val appContext: Context) {
         vaultKey = vaultKey,
         masterSeed = masterSeed,
         forceRefreshStorage = forceRefreshStorage,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        skipAutoMigrate = skipAutoMigrate,
     )
 
     suspend fun startNodeAndReceiver(
@@ -693,12 +872,22 @@ class ReceiverWorker(private val appContext: Context) {
         openAuth: Boolean = true,
         masterSeed: String? = null,
         vaultKey: String? = null,
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
+        shouldProceed: () -> Boolean = { true },
     ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(
         settings = settings,
         name = name,
         openAuth = openAuth,
         masterSeed = masterSeed,
         vaultKey = vaultKey,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
+        shouldProceed = shouldProceed,
     )
 
     suspend fun start(
@@ -706,7 +895,20 @@ class ReceiverWorker(private val appContext: Context) {
         masterSeed: String? = null,
         vaultKey: String? = null,
         useReceiverKey: Boolean = true,
-    ): Status = session.start(settings, masterSeed, vaultKey, useReceiverKey)
+        guest: Boolean = false,
+        storageDirOverride: String? = null,
+        keepCurrentStorage: Boolean = false,
+        skipAutoMigrate: Boolean = false,
+    ): Status = session.start(
+        settings = settings,
+        masterSeed = masterSeed,
+        vaultKey = vaultKey,
+        useReceiverKey = useReceiverKey,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
+    )
 
     suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings =
         session.normalizeSettings(raw, requireChannel)
@@ -715,7 +917,8 @@ class ReceiverWorker(private val appContext: Context) {
 
     suspend fun search(id: String? = null): List<Entry> = session.search(id)
 
-    suspend fun searchGlobal(query: String): List<GlobalHit> = session.searchGlobal(query)
+    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> =
+        session.searchGlobal(query, id, cached)
 
     suspend fun openUri(uri: String): OpenUriResult = session.openUri(uri)
 
@@ -723,19 +926,24 @@ class ReceiverWorker(private val appContext: Context) {
 
     suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo = session.identity(revealMnemonic)
 
-    suspend fun pairStart(deviceName: String = "", ttlMs: Long? = null): PairStatus =
-        session.pairStart(deviceName, ttlMs)
+    suspend fun ensureVault(): JSONObject = session.ensureVault()
 
-    suspend fun pairCancel(): PairStatus = session.pairCancel()
+    suspend fun migrateLocalLibrary(): JSONObject = session.migrateLocalLibrary()
+
+    suspend fun pairStart(
+        deviceName: String = "",
+        ttlMs: Long? = null,
+        mode: String = "inviter",
+    ): PairStatus = session.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
+
+    suspend fun pairCancel(reason: String = "cancelled"): PairStatus = session.pairCancel(reason)
 
     suspend fun pairStatus(): PairStatus = session.pairStatus()
 
     suspend fun pairApprove(requestId: String): JSONObject = session.pairApprove(requestId)
 
-    suspend fun pairDeny(requestId: String): JSONObject = session.pairDeny(requestId)
-
-    suspend fun pairJoin(uriOrCode: String, deviceName: String = "", applyNow: Boolean = true): PairJoinResult =
-        session.pairJoin(uriOrCode, deviceName, applyNow)
+    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
+        session.pairDeny(requestId, reason)
 
     suspend fun claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = ""): ClaimDeviceResult =
         session.claimDevice(masterSeed, mnemonic, alias)
@@ -785,7 +993,8 @@ class ReceiverWorker(private val appContext: Context) {
         settings: Settings? = null,
         vaultKey: String? = null,
         masterSeed: String? = null,
-    ): TvReceiverInfo = session.receiverStart(peerStorage, name, openAuth, settings, vaultKey, masterSeed)
+        guest: Boolean = false,
+    ): TvReceiverInfo = session.receiverStart(peerStorage, name, openAuth, settings, vaultKey, masterSeed, guest)
 
     suspend fun receiverReportState(state: JSONObject) = session.receiverReportState(state)
 
@@ -798,4 +1007,44 @@ class ReceiverWorker(private val appContext: Context) {
     fun resume() {
         scope.launch(lifecycle) { session.resume() }
     }
+
+    internal fun asLinkingEngine(): TvLinkingEngine = session.asLinkingEngine()
+}
+
+internal fun ReceiverWorkletSession.asLinkingEngine(): TvLinkingEngine = object : TvLinkingEngine {
+    override suspend fun pairStart(deviceName: String, ttlMs: Long?, mode: String): PairStatus =
+        this@asLinkingEngine.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
+
+    override suspend fun pairCancel(reason: String): PairStatus =
+        this@asLinkingEngine.pairCancel(reason = reason)
+
+    override suspend fun startNodeAndReceiver(
+        settings: Settings,
+        name: String,
+        openAuth: Boolean,
+        vaultKey: String?,
+        guest: Boolean,
+        storageDirOverride: String?,
+        keepCurrentStorage: Boolean,
+        skipAutoMigrate: Boolean,
+        shouldProceed: () -> Boolean,
+    ): Pair<Status, TvReceiverInfo> = this@asLinkingEngine.startNodeAndReceiver(
+        settings = settings,
+        name = name,
+        openAuth = openAuth,
+        vaultKey = vaultKey,
+        guest = guest,
+        storageDirOverride = storageDirOverride,
+        keepCurrentStorage = keepCurrentStorage,
+        skipAutoMigrate = skipAutoMigrate,
+        shouldProceed = shouldProceed,
+    )
+
+    override suspend fun status(): Status = this@asLinkingEngine.status()
+    override suspend fun identity(revealMnemonic: Boolean): IdentityInfo = this@asLinkingEngine.identity(revealMnemonic)
+    override suspend fun accountSyncStatus(): AccountSyncStatus = this@asLinkingEngine.accountSyncStatus()
+    override suspend fun accountState(): AccountState = this@asLinkingEngine.accountState()
+    override suspend fun search(id: String?): List<Entry> = this@asLinkingEngine.search(id)
+    override suspend fun openUri(uri: String): OpenUriResult = this@asLinkingEngine.openUri(uri)
+    override suspend fun vaultStatus(): VaultStatus = this@asLinkingEngine.vaultStatus()
 }

@@ -47,6 +47,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
@@ -55,8 +56,13 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -65,17 +71,23 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // BEGIN GENERATED TOKENS — do not edit by hand; run `node scripts/gen-tokens.mjs`
 val TvBg = Color(0xFF06070A)
-val TvSurface = Color(0xFF0E1017)
-val TvCard = Color(0xFF0E1017)
-val TvCardElevated = Color(0xFF161923)
+val TvSurface = Color(0xFF11141C)
+// Cards sit on TvBg, so TvCard takes the raised tone and stays distinct from TvSurface.
+val TvCard = Color(0xFF1C2030)
+val TvCardElevated = Color(0xFF1C2030)
 val TvLine = Color(0xFF222634)
 val TvInk = Color(0xFFF4F5F7)
 val TvDim = Color(0xFF959CB0)
@@ -84,9 +96,18 @@ val TvPearlInk = Color(0xFF0B0C10)
 val TvBrand = Color(0xFF9B7BFF)
 val TvBrandHover = Color(0xFFB096FF)
 val TvBrandRing = Color(0xFFC2ADFF)
+val TvBrandOn = Color(0xFF0B0C10)
 val TvAccent = Color(0xFF45D08A)
 val TvWarn = Color(0xFFE8B45C)
 val TvDanger = Color(0xFFFF7D7D)
+val TvDivider = Color(0x1AF4F5F7) // rgba(244,245,247,.10)
+val TvFieldEdge = Color(0xFF666C80)
+val TvArtEdge = Color(0x2E8C91A0) // rgba(140,145,160,.18)
+val TvFloatEdge = Color(0x1FFFFFFF) // rgba(255,255,255,.12)
+val TvOverVideoEdge = Color(0x33FFFFFF) // rgba(255,255,255,.20)
+val TvStrokeHairline = 1.dp
+val TvStrokeFocus = 2.dp
+val TvStrokeTvFocus = 4.dp
 val TvSourceYoutube = Color(0xFFE05252)
 val TvSourceSoundCloud = Color(0xFFFF7A33)
 val TvSourceRumble = Color(0xFF7FD14B)
@@ -104,6 +125,7 @@ object TvContractIds {
     const val searchField = "search.field"
     const val librarySettings = "library.settings"
     const val libraryHood = "library.hood"
+    const val libraryShuffleAll = "library.shuffleAll"
     const val filtersAll = "filters.all"
     const val filtersMovies = "filters.movies"
     const val filtersSeries = "filters.series"
@@ -168,14 +190,17 @@ val TvTopScrim = Brush.verticalGradient(
     0.16f to Color.Transparent,
 )
 
-fun Modifier.tvOpticalFrame(shape: androidx.compose.ui.graphics.Shape = RoundedCornerShape(12.dp)): Modifier =
+fun Modifier.tvPanel(
+    shape: Shape = RoundedCornerShape(18.dp),
+    level: Color = TvCardElevated,
+): Modifier = this
+    .clip(shape)
+    .background(level)
+
+fun Modifier.tvOpticalFrame(shape: Shape = RoundedCornerShape(12.dp)): Modifier =
     this.border(
-        width = 1.dp,
-        brush = Brush.verticalGradient(
-            0f to TvWhite.copy(alpha = 0.16f),
-            0.35f to TvWhite.copy(alpha = 0.06f),
-            1f to TvWhite.copy(alpha = 0.03f),
-        ),
+        width = TvStrokeHairline,
+        color = TvArtEdge,
         shape = shape,
     )
 
@@ -232,12 +257,17 @@ private class TvKeyPressState {
 @OptIn(ExperimentalFoundationApi::class)
 fun Modifier.tvClickable(
     enabled: Boolean = true,
+    // Busy: the control's action runs. The control keeps the focus and drops presses. A disabled clickable cannot hold
+    // the focus, so a focused control that turned disabled would drop it, and the remote's keys would reach no control.
+    busy: Boolean = false,
     onFocused: (() -> Unit)? = null,
     onFocusChange: (Boolean) -> Unit = {},
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ): Modifier = composed {
     val press = remember { TvKeyPressState() }
+    val click = if (busy) ({}) else onClick
+    val longClick = if (busy && onLongClick != null) ({}) else onLongClick
     val base = this
         .onFocusChanged { state ->
             val focused = state.isFocused || state.hasFocus
@@ -247,20 +277,20 @@ fun Modifier.tvClickable(
         .onPreviewKeyEvent { ev ->
             if (!enabled) return@onPreviewKeyEvent false
             val code = ev.nativeKeyEvent.keyCode
-            if (onLongClick != null && code == KeyEvent.KEYCODE_MENU) {
+            if (longClick != null && code == KeyEvent.KEYCODE_MENU) {
                 if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.repeatCount == 0) {
-                    onLongClick()
+                    longClick()
                 }
                 return@onPreviewKeyEvent true
             }
             if (!isTvSelectKeyCode(code)) {
                 return@onPreviewKeyEvent false
             }
-            if (onLongClick == null) {
+            if (longClick == null) {
                 when (ev.type) {
                     KeyEventType.KeyDown -> {
                         if (ev.nativeKeyEvent.repeatCount == 0) {
-                            onClick()
+                            click()
                         }
                         true
                     }
@@ -280,7 +310,7 @@ fun Modifier.tvClickable(
                                 )
                         ) {
                             press.longPressFired = true
-                            onLongClick()
+                            longClick()
                         }
                         true
                     }
@@ -291,9 +321,9 @@ fun Modifier.tvClickable(
                         press.longPressFired = false
                         if (!wasLong) {
                             if (heldMs >= 500L) {
-                                onLongClick()
+                                longClick()
                             } else {
-                                onClick()
+                                click()
                             }
                         }
                         true
@@ -302,14 +332,14 @@ fun Modifier.tvClickable(
                 }
             }
         }
-    if (onLongClick != null) {
+    if (longClick != null) {
         base.combinedClickable(
             enabled = enabled,
-            onClick = onClick,
-            onLongClick = onLongClick,
+            onClick = click,
+            onLongClick = longClick,
         )
     } else {
-        base.clickable(enabled = enabled, onClick = onClick)
+        base.clickable(enabled = enabled, onClick = click)
     }
 }
 
@@ -337,8 +367,7 @@ fun TvFocusButton(
     val border by animateColorAsState(
         when {
             focused -> TvWhite
-            primary -> TvPearl.copy(alpha = 0.90f)
-            else -> TvWhite.copy(alpha = 0.14f)
+            else -> Color.Transparent
         },
         label = "tvBtnBorder",
     )
@@ -351,9 +380,10 @@ fun TvFocusButton(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, border, CircleShape)
+            .border(TvStrokeFocus, border, CircleShape)
             .tvClickable(
-                enabled = enabled && !busy,
+                enabled = enabled,
+                busy = busy,
                 onFocused = onFocused,
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -377,7 +407,7 @@ fun TvFocusButton(
                 else -> accent
             },
             fontSize = 15.sp,
-            fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold,
+            fontWeight = if (primary) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -391,13 +421,14 @@ fun TvFilterChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     badgeDot: Boolean = false,
+    restColor: Color = TvSurface.copy(alpha = 0.82f),
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg by animateColorAsState(
         when {
             focused -> TvPearl
             selected -> TvWhite.copy(alpha = 0.14f)
-            else -> TvSurface.copy(alpha = 0.65f)
+            else -> restColor
         },
         label = "tvChipBg",
     )
@@ -405,7 +436,7 @@ fun TvFilterChip(
         when {
             focused -> TvWhite
             selected -> TvBrandRing.copy(alpha = 0.65f)
-            else -> TvWhite.copy(alpha = 0.12f)
+            else -> Color.Transparent
         },
         label = "tvChipBorder",
     )
@@ -418,7 +449,7 @@ fun TvFilterChip(
             }
             .clip(CircleShape)
             .background(bg)
-            .border(if (focused) 2.dp else 1.dp, border, CircleShape)
+            .border(if (focused) TvStrokeFocus else TvStrokeHairline, border, CircleShape)
             .tvClickable(
                 onFocusChange = { focused = it },
                 onClick = onClick,
@@ -437,8 +468,8 @@ fun TvFilterChip(
                 selected -> TvWhite
                 else -> TvDim
             },
-            fontSize = 13.sp,
-            fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -451,6 +482,7 @@ fun TvFocusableCard(
     modifier: Modifier = Modifier,
     padding: Dp = 14.dp,
     shapeRadius: Dp = 14.dp,
+    containerColor: Color = TvCardElevated,
     content: @Composable BoxScope.() -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -462,11 +494,10 @@ fun TvFocusableCard(
                 scaleX = s
                 scaleY = s
             }
-            .clip(shape)
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.80f))
+            .tvPanel(shape, if (focused) TvCardElevated else containerColor)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl.copy(alpha = 0.90f) else TvWhite.copy(alpha = 0.08f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl.copy(alpha = 0.90f) else Color.Transparent,
                 shape = shape,
             )
             .tvClickable(
@@ -484,22 +515,44 @@ fun TvBadge(
     color: Color = TvInk,
     background: Color = TvSurface,
     modifier: Modifier = Modifier,
+    fontSize: TextUnit = 11.sp,
 ) {
     Text(
         text = text,
         color = color,
-        fontSize = 11.sp,
+        fontSize = fontSize,
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .background(background)
-            .border(1.dp, color.copy(alpha = 0.28f), RoundedCornerShape(6.dp))
             .padding(horizontal = 8.dp, vertical = 3.dp),
     )
 }
 
+private class TvTextFieldIme {
+    /** A pointer press on the unfocused field: the focus it causes keeps the IME. */
+    var tapFocusing = false
+
+    /** The next input session keeps the IME that it shows: set by a click or a focusing tap. */
+    var showOnStart = false
+}
+
+/**
+ * The one text field for every TV screen. The field is always editable, so a hardware keyboard
+ * types into it as soon as it has focus. Only the soft keyboard is gated:
+ * - D-pad or programmatic focus does not show it. On focus the field starts an input session,
+ *   which asks to show the IME. The interceptor queues a hide right after that request, in the
+ *   same step, unless a click or a tap came first. No hide waits on a dispatcher, so none can
+ *   arrive late.
+ * - A click (D-pad center, Enter, or gamepad A from a remote or hardware keyboard) shows it.
+ *   This also reopens it after Back closed it. The click never submits.
+ * - Submit is a separate step: the IME action (Search, Done, Go).
+ * - Leaving the field ends the input session, which hides the IME.
+ * A pointer tap that focuses the field keeps the IME, like a tap on a phone.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TvTextField(
     value: String,
@@ -513,25 +566,74 @@ fun TvTextField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val focusManager = LocalFocusManager.current
+    val ime = remember { TvTextFieldIme() }
     val keyboardController = LocalSoftwareKeyboardController.current
+    val sessionGate = remember(keyboardController) {
+        PlatformTextInputInterceptor { request, nextHandler ->
+            coroutineScope {
+                // Undispatched: the upstream session queues its show before it first suspends.
+                launch(start = CoroutineStart.UNDISPATCHED) { nextHandler.startInputMethod(request) }
+                if (!ime.showOnStart) keyboardController?.hide()
+                awaitCancellation()
+            }
+        }
+    }
+    val focusManager = LocalFocusManager.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.82f))
+            .background(if (focused) TvCardElevated else TvSurface)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.14f),
+                width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                color = if (focused) TvPearl else TvFieldEdge,
                 shape = RoundedCornerShape(14.dp),
             )
-            .onFocusChanged { focused = it.hasFocus }
-            .onPreviewKeyEvent { ev ->
-                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when (ev.nativeKeyEvent.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER -> {
-                        keyboardController?.show()
-                        false
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press && !focused) ime.tapFocusing = true
                     }
+                }
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        // Final pass: the inner field has handled this event. A gesture that ended
+                        // (released or canceled) without focusing the field gives up the tap.
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        if (event.changes.none { it.pressed }) ime.tapFocusing = false
+                    }
+                }
+            }
+            .onFocusChanged {
+                val gained = it.hasFocus && !focused
+                val lost = !it.hasFocus && focused
+                focused = it.hasFocus
+                if (lost) {
+                    ime.showOnStart = false
+                    ime.tapFocusing = false
+                }
+                if (gained) {
+                    // A click may come before this callback; do not clear the showOnStart it set.
+                    if (ime.tapFocusing) ime.showOnStart = true
+                    ime.tapFocusing = false
+                }
+            }
+            .onPreviewKeyEvent { ev ->
+                val native = ev.nativeKeyEvent
+                // Keys that the soft keyboard sends (its Enter, its letters) belong to the field.
+                if (native.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0) return@onPreviewKeyEvent false
+                if (isTvSelectKeyCode(native.keyCode)) {
+                    // Consume down and up, so no Enter reaches the field's IME action.
+                    if (ev.type == KeyEventType.KeyDown) {
+                        ime.showOnStart = true
+                        keyboardController?.show()
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (native.keyCode) {
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         focusManager.moveFocus(FocusDirection.Down)
                         true
@@ -539,15 +641,6 @@ fun TvTextField(
                     KeyEvent.KEYCODE_DPAD_UP -> {
                         focusManager.moveFocus(FocusDirection.Up)
                         true
-                    }
-                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                        if (singleLine && onSubmit != null && value.isNotBlank()) {
-                            keyboardController?.hide()
-                            onSubmit()
-                            true
-                        } else {
-                            false
-                        }
                     }
                     else -> false
                 }
@@ -563,30 +656,32 @@ fun TvTextField(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = singleLine,
-            textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-            cursorBrush = SolidColor(TvBrandHover),
-            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-            keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
-            keyboardActions = KeyboardActions(
-                onSearch = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-                onDone = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-                onGo = {
-                    keyboardController?.hide()
-                    onSubmit?.invoke()
-                },
-            ),
-            modifier = Modifier.fillMaxWidth(),
-        )
+        InterceptPlatformTextInput(sessionGate) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = singleLine,
+                textStyle = TextStyle(color = TvInk, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                cursorBrush = SolidColor(TvBrandHover),
+                visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+                keyboardOptions = KeyboardOptions(imeAction = imeAction, keyboardType = keyboardType),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                    onDone = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                    onGo = {
+                        keyboardController?.hide()
+                        onSubmit?.invoke()
+                    },
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -597,16 +692,16 @@ fun TvSwitchRow(
     checked: Boolean,
     onToggle: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = TvSurface,
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) TvCardElevated else TvSurface.copy(alpha = 0.72f))
+            .tvPanel(RoundedCornerShape(14.dp), if (focused) TvCardElevated else containerColor)
             .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = if (focused) TvPearl else TvWhite.copy(alpha = 0.08f),
+                width = if (focused) TvStrokeFocus else 0.dp,
+                color = if (focused) TvPearl else Color.Transparent,
                 shape = RoundedCornerShape(14.dp),
             )
             .tvClickable(
@@ -618,9 +713,9 @@ fun TvSwitchRow(
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = if (focused) TvWhite else TvInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = if (focused) TvWhite else TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, color = TvDim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, color = TvDim, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         // Clean Apple TV / Wholphin pill toggle switch
@@ -637,7 +732,8 @@ fun TvSwitchRow(
                 modifier = Modifier
                     .size(20.dp)
                     .clip(CircleShape)
-                    .background(TvWhite),
+                    // The checked knob is content on the brand track: white is 3.15:1 there, TvBrandOn 6.21:1.
+                    .background(if (checked) TvBrandOn else TvWhite),
             )
         }
     }
@@ -655,9 +751,9 @@ fun TvSectionHeader(
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, color = TvInk, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Text(title, color = TvInk, fontSize = 22.sp, fontWeight = FontWeight.Bold)
             if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, color = TvDim, fontSize = 13.sp)
+                Text(subtitle, color = TvDim, fontSize = 15.sp)
             }
         }
         if (trailing != null) {
@@ -704,9 +800,7 @@ fun TvModalOverlay(
                     .widthIn(max = maxWidth)
                     .fillMaxWidth(0.92f)
                     .heightIn(max = 620.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(TvSurface.copy(alpha = 0.97f))
-                    .border(1.dp, TvWhite.copy(alpha = 0.12f), RoundedCornerShape(22.dp))
+                    .tvPanel(RoundedCornerShape(22.dp), TvCardElevated)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .padding(28.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -719,7 +813,7 @@ fun TvModalOverlay(
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(title, color = TvInk, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                         if (!subtitle.isNullOrBlank()) {
-                            Text(subtitle, color = TvDim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(subtitle, color = TvDim, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -746,9 +840,15 @@ fun TvBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isError) TvDangerSoft.copy(alpha = 0.94f) else TvSurface.copy(alpha = 0.94f))
-            .border(1.dp, if (isError) TvDanger.copy(alpha = 0.45f) else TvWhite.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
+            .tvPanel(
+                RoundedCornerShape(14.dp),
+                if (isError) TvDangerSoft.copy(alpha = 0.94f) else TvCardElevated.copy(alpha = 0.96f),
+            )
+            .border(
+                width = if (isError) TvStrokeHairline else 0.dp,
+                color = if (isError) TvDanger.copy(alpha = 0.45f) else Color.Transparent,
+                shape = RoundedCornerShape(14.dp),
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,

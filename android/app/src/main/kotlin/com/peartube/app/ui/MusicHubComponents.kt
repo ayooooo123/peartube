@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,7 +31,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -38,16 +41,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
+import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.LibraryCatalog
+import com.peartube.app.ListenGridCell
 import com.peartube.app.MUSIC_MOODS
+import com.peartube.app.MusicState
 import com.peartube.app.SavedSongRecord
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.SuggestedArtist
 import com.peartube.app.SuggestedSong
 import com.peartube.app.buildArtists
 import com.peartube.app.fold
+import com.peartube.app.listenGridCells
 import com.peartube.app.plural
 import com.peartube.app.sleeveHash
 
@@ -63,6 +69,8 @@ internal data class HomeArtistCircleItem(
     val subtitle: String,
     val artUrl: String,
     val hue: Int,
+    /** True for an artist from the library, false for a Discover suggestion. */
+    val inLibrary: Boolean,
     val onClick: () -> Unit,
 )
 
@@ -108,7 +116,7 @@ internal fun buildQuickPickTracks(
 internal fun buildMusicArtists(
     catalog: LibraryCatalog,
     discoverArtists: List<SuggestedArtist>,
-    model: AppModel,
+    onOpenSuggestedArtist: (SuggestedArtist) -> Unit,
     onOpenArtist: (String) -> Unit,
 ): List<HomeArtistCircleItem> {
     val result = mutableListOf<HomeArtistCircleItem>()
@@ -130,6 +138,7 @@ internal fun buildMusicArtists(
                 subtitle = plural(artist.albumCount, "album", "albums"),
                 artUrl = cachedArt,
                 hue = hue,
+                inLibrary = true,
                 onClick = { onOpenArtist(artist.key) },
             ),
         )
@@ -147,11 +156,27 @@ internal fun buildMusicArtists(
                 subtitle = artist.genre,
                 artUrl = artist.artUrl,
                 hue = hue,
-                onClick = { model.openExternalArtist(name = artist.name, artUrl = artist.artUrl) },
+                inLibrary = false,
+                onClick = { onOpenSuggestedArtist(artist) },
             ),
         )
     }
     return result
+}
+
+/**
+ * The Artists tab fallback grid, for when no library artist passes the tab's filter: [buildMusicArtists] items with
+ * library artists unlabelled, then the suggested ones. With [savedOnly] the fallback is empty. The library grid is
+ * then empty only because no album has a saved track, so every library artist here has no saved music, and
+ * suggestions stay hidden.
+ */
+internal fun listenArtistFallbackCells(
+    items: List<HomeArtistCircleItem>,
+    savedOnly: Boolean,
+): List<ListenGridCell<HomeArtistCircleItem, HomeArtistCircleItem>> {
+    if (savedOnly) return emptyList()
+    val (owned, suggested) = items.partition { it.inLibrary }
+    return listenGridCells(owned, suggested, savedOnly = false)
 }
 
 /**
@@ -264,16 +289,16 @@ internal fun QuickPicksPagerSection(
                         }
                         Row(
                             modifier = Modifier
-                                .height(28.dp)
+                                .heightIn(min = 30.dp)
                                 .clip(PillShape)
                                 .background(CardBg)
                                 .clickable(onClick = onPlayAll)
-                                .padding(horizontal = 11.dp),
+                                .padding(horizontal = 11.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(13.dp))
-                            Text("Play all", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Play all", color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -291,11 +316,11 @@ internal fun QuickPicksPagerSection(
                     val active = mood.id == selectedMood
                     Box(
                         modifier = Modifier
-                            .height(30.dp)
+                            .heightIn(min = 32.dp)
                             .clip(PillShape)
                             .background(if (active) Pearl else CardBg)
                             .clickable { onSelectMood(mood.id) }
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -304,6 +329,8 @@ internal fun QuickPicksPagerSection(
                             fontSize = 12.sp,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -600,6 +627,341 @@ internal fun DiscoverAlbumShelfCard(
             text = listOfNotNull(album.artist.takeIf { it.isNotBlank() }, album.year.takeIf { it.isNotBlank() }).joinToString(" · "),
             color = Dim,
             fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Centerpiece one-tap Global Radio play/shuffle hero placed at the top of Listen and Home.
+ * Starts an endless, novelty-first personalized mix of new songs tuned to the user's taste.
+ */
+@Composable
+internal fun GlobalRadioHeroCard(
+    musicState: MusicState,
+    subtitle: String,
+    loading: Boolean,
+    privateRouting: Boolean,
+    onPlayRadio: () -> Unit,
+    onShuffleFreshMix: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isRadioActive = musicState.hasQueue && musicState.sourceLabel == GLOBAL_RADIO_SOURCE_LABEL
+    val curTrack = if (isRadioActive) musicState.currentTrack else null
+    val activeSubtitle = when {
+        loading -> "Finding new songs for your taste…"
+        privateRouting -> "Uses your saved library while Private routing is on"
+        curTrack != null -> {
+            val reason = curTrack.externalStreamSource?.takeIf { it.isNotBlank() }
+            if (reason != null) "${curTrack.title} · $reason" else "${curTrack.title} · ${curTrack.artist}"
+        }
+        else -> subtitle.ifBlank { "Endless new songs matched to your taste" }
+    }
+
+    val surfaceBrush = Brush.horizontalGradient(
+        colors = listOf(
+            Brand.copy(alpha = if (isRadioActive) 0.24f else 0.17f),
+            CardElevated,
+            CardBg,
+        ),
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .background(surfaceBrush)
+            .then(
+                if (isRadioActive) Modifier.border(StrokeHairline, BrandHover.copy(alpha = 0.55f), CardShape)
+                else Modifier,
+            )
+            .clickable(enabled = !loading) {
+                if (isRadioActive) onTogglePlayPause() else onPlayRadio()
+            }
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(Brand.copy(alpha = 0.22f))
+                .border(1.dp, BrandHover.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = Pearl,
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = SparklesIcon,
+                    contentDescription = null,
+                    tint = Pearl,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(
+                    text = "Global Radio",
+                    color = Ink,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(PillShape)
+                        .background(
+                            if (isRadioActive && musicState.playing) {
+                                Accent.copy(alpha = 0.20f)
+                            } else {
+                                Brand.copy(alpha = 0.22f)
+                            },
+                        )
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = if (isRadioActive && musicState.playing) "ON AIR" else "FOR YOU",
+                        color = if (isRadioActive && musicState.playing) Accent else BrandHover,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                text = activeSubtitle,
+                color = Dim,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (isRadioActive) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .cardSurface(CircleShape)
+                        .clickable(enabled = !loading, onClick = onShuffleFreshMix),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = ShuffleIcon,
+                        contentDescription = "New Global Radio mix",
+                        tint = Pearl,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(Pearl)
+                        .clickable(enabled = !loading, onClick = onTogglePlayPause),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (musicState.playing) PauseIcon else PlayIcon,
+                        contentDescription = if (musicState.playing) "Pause Global Radio" else "Resume Global Radio",
+                        tint = PearlInk,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .height(40.dp)
+                    .clip(PillShape)
+                    .background(Pearl)
+                    .clickable(enabled = !loading, onClick = onPlayRadio)
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = ShuffleIcon,
+                    contentDescription = null,
+                    tint = PearlInk,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = if (loading) "Tuning…" else "Play",
+                    color = PearlInk,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One-tap music launchpad surfaced at the top of Home and Listen so users can immediately
+ * search music, resume their queue, shuffle Liked Songs, or start cached/saved library tracks.
+ */
+@Composable
+internal fun MusicFastLaunchStrip(
+    musicState: MusicState,
+    likedCount: Int,
+    savedTrackCount: Int,
+    recentSongs: List<SavedSongRecord>,
+    showSearchBar: Boolean,
+    hideResumeChip: Boolean = false,
+    onSearchMusic: () -> Unit,
+    onResumeMusic: () -> Unit,
+    onShuffleLiked: () -> Unit,
+    onPlaySaved: () -> Unit,
+    onReplayRecent: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val curTrack = musicState.currentTrack
+    val showResumeChip = curTrack != null && !musicState.playing && !hideResumeChip
+    val showReplayChip = curTrack == null && recentSongs.isNotEmpty()
+    val hasAnyAction = showSearchBar || showResumeChip || likedCount > 0 || savedTrackCount > 0 || showReplayChip
+    if (!hasAnyAction) return
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (showSearchBar) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .height(42.dp)
+                    .cardSurface(PillShape)
+                    .clickable(onClick = onSearchMusic)
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(SearchIcon, contentDescription = null, tint = Dim, modifier = Modifier.size(17.dp))
+                Text(
+                    text = "Search songs, artists, albums…",
+                    color = Dim,
+                    fontSize = 13.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
+        val hasChips = showResumeChip || likedCount > 0 || savedTrackCount > 0 || showReplayChip || !showSearchBar
+        if (hasChips) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (showResumeChip) {
+                    val resumeTitle = curTrack?.title.orEmpty()
+                    item(key = "fast-resume") {
+                        FastMusicActionPill(
+                            label = "Resume · ${resumeTitle.take(20)}",
+                            icon = PlayIcon,
+                            primary = true,
+                            onClick = onResumeMusic,
+                        )
+                    }
+                } else if (showReplayChip) {
+                    val last = recentSongs.first()
+                    item(key = "fast-replay") {
+                        FastMusicActionPill(
+                            label = "Play ${last.title.take(20)}",
+                            icon = PlayIcon,
+                            primary = true,
+                            onClick = onReplayRecent,
+                        )
+                    }
+                }
+                if (likedCount > 0) {
+                    item(key = "fast-liked") {
+                        FastMusicActionPill(
+                            label = "Shuffle Liked",
+                            icon = ShuffleIcon,
+                            primary = !showResumeChip && !showReplayChip,
+                            onClick = onShuffleLiked,
+                        )
+                    }
+                }
+                if (savedTrackCount > 0) {
+                    item(key = "fast-saved") {
+                        FastMusicActionPill(
+                            label = "Saved · $savedTrackCount",
+                            icon = DownloadIcon,
+                            primary = false,
+                            onClick = onPlaySaved,
+                        )
+                    }
+                }
+                if (!showSearchBar) {
+                    item(key = "fast-search-music") {
+                        FastMusicActionPill(
+                            label = "Search Music",
+                            icon = SearchIcon,
+                            primary = false,
+                            onClick = onSearchMusic,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FastMusicActionPill(
+    label: String,
+    icon: ImageVector,
+    primary: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(36.dp)
+            .clip(PillShape)
+            .background(if (primary) Pearl else CardElevated)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (primary) PearlInk else Pearl,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = label,
+            color = if (primary) PearlInk else Ink,
+            fontSize = 12.5.sp,
+            fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

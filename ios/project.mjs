@@ -16,7 +16,10 @@ const config = {
   name: 'PearTube',
   options: { deploymentTarget: { iOS: '17.0' }, createIntermediateGroups: true },
   packages: {
-    BareStowHost: { path: 'Packages/BareStowHost' }
+    BareStowHost: { path: 'Packages/BareStowHost' },
+    BareRPC: { url: 'https://github.com/holepunchto/bare-rpc-swift', from: '1.0.0' },
+    PearTubeIPCSchema: { path: 'Packages/PearTubeIPC/Schema' },
+    PearTubeIPCHRPC: { path: 'Packages/PearTubeIPC/HRPC' }
   },
   settings: { base: {
     SWIFT_VERSION: '5.0', IPHONEOS_DEPLOYMENT_TARGET: '17.0', TARGETED_DEVICE_FAMILY: '1,2',
@@ -30,7 +33,13 @@ const config = {
   targets: {
     PearTube: {
       type: 'application', platform: 'iOS', sources: ['App', 'Runtime'],
-      dependencies: [{ target: 'PearTubeShare', embed: true }, { package: 'BareStowHost' }],
+      dependencies: [
+        { target: 'PearTubeShare', embed: true },
+        { package: 'BareStowHost' },
+        { package: 'BareRPC', product: 'BareRPC' },
+        { package: 'PearTubeIPCSchema', product: 'Schema' },
+        { package: 'PearTubeIPCHRPC', product: 'HRPC' }
+      ],
       settings: { base: {
         FRAMEWORK_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)/Frameworks'],
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/build/$(PLATFORM_NAME)'],
@@ -43,7 +52,7 @@ const config = {
         UILaunchScreen: {}, NSLocalNetworkUsageDescription: 'PearTube discovers nearby peers and TV receivers on your Wi-Fi network.',
         NSCameraUsageDescription: 'Scan PearTube channel and TV pairing QR codes.',
         NSFaceIDUsageDescription: 'Unlock your PearTube recovery vault with Face ID.',
-        NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp'],
+        NSBonjourServices: ['_hyperdht-mdns._udp', '_peartube-cast._tcp', '_peartube-tvcast._tcp'],
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
         CFBundleURLTypes: [{ CFBundleURLName: 'PearTube', CFBundleURLSchemes: ['peartube'] }],
         UISupportedInterfaceOrientations: ['UIInterfaceOrientationPortrait', 'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
@@ -76,7 +85,11 @@ const config = {
     },
     PearTubeTests: {
       type: 'bundle.unit-test', platform: 'iOS', sources: ['Tests'],
-      dependencies: [{ target: 'PearTube' }],
+      // The tests run inside the app and use its copy of the Swift packages. A package listed here too is built
+      // as a dynamic framework, and HRPC then does not link.
+      dependencies: [
+        { target: 'PearTube' }
+      ],
       settings: { base: {
         PRODUCT_BUNDLE_IDENTIFIER: 'com.peartube.app.dev.tests',
         GENERATE_INFOPLIST_FILE: 'YES',

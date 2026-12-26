@@ -12,33 +12,278 @@
 // decode order keeps all 24 of its pictures here too.
 mod controller;
 mod decode_order;
+mod dovi_p5;
 mod dovi_rpu;
 mod ffi;
+mod flac_fmp4;
 mod abi;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use oxideav_core::{
-    ChannelLayout, ChannelPosition, CodecParameters, ColorPrimaries, ColorRange, ColorSignal,
-    Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients, MediaType, Packet, PixelFormat,
-    ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo, SubtitleCue, TimeBase,
-    TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
+    ChannelLayout, ChannelPosition, CodecId, CodecInfo, CodecParameters, CodecTag, ColorPrimaries,
+    ColorRange, ColorSignal, Decoder, Demuxer, Error as AvError, Frame, MatrixCoefficients,
+    MediaType, Packet, PixelFormat, ProbeData, RuntimeContext, SampleFormat, Segment, StreamInfo,
+    SubtitleCue, TimeBase, TransferCharacteristics, VideoFrame, PROBE_SCORE_EXTENSION,
 };
+#[cfg(feature = "software")]
 use oxideav_pixfmt::{ColorSpace, ConvertOptions, FrameInfo};
-use serde_json::json;
 
-pub const MAX_HIDDEN_GOPS: usize = 12;
-pub const MAX_GOP_PKTS: usize = 320;
+pub(crate) fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
-const PROBE_PAGE_SIZE: usize = 128 * 1024;
+pub(crate) fn push_json_f64(out: &mut String, v: f64) {
+    use std::fmt::Write;
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        out.push_str("null");
+    }
+}
+
+pub(crate) fn push_json_opt_u32(out: &mut String, v: Option<u32>) {
+    use std::fmt::Write;
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+pub(crate) fn push_json_opt_str(out: &mut String, v: Option<&str>) {
+    match v {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+pub const MAX_HIDDEN_GOPS: usize = 512;
+pub const MAX_GOP_PKTS: usize = 1024;
+pub(crate) const ENGINE_TIER: &str =
+    if cfg!(any(feature = "full", feature = "software")) { "full" } else { "lite" };
+
+/// The on-demand video codec pack that decodes `codec_id`, if one is built for it.
+pub(crate) fn video_pack_for_codec(codec_id: &str) -> Option<&'static str> {
+    match codec_id {
+        "h264" => Some("h264"),
+        "h265" | "hevc" => Some("h265"),
+        "vp9" | "vp8" => Some("vp9"),
+        "av1" => Some("av1"),
+        _ => None,
+    }
+}
+
+const PROBE_PAGE_SIZE: usize = 64 * 1024;
 const STREAM_PAGE_SIZE: usize = 256 * 1024;
 const MAX_PAGES: usize = 4;
 const VIDEO_TIMESCALE: u32 = 90_000;
 
-static REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
+/// Instant-start core registry (~13 primary streaming containers, audio codecs, and subtitles).
+/// Initializes in <0.3 ms vs ~25 ms for all 70+ codecs.
+fn build_core_context() -> RuntimeContext {
+    let mut ctx = RuntimeContext::new();
+    subs_text::register(&mut ctx);
+    for register in [
+        codec_mlp::register_codecs,
+        codec_dca::register_codecs,
+        subs_text::register_codecs,
+        subs_bitmap::register_codecs,
+        codec_lpcm::register_codecs,
+    ] {
+        register(&mut ctx.codecs);
+    }
+    for register in [
+        // Primary streaming containers
+        oxideav_mkv::__oxideav_entry,
+        oxideav_mp4::__oxideav_entry,
+        oxideav_mpegts::__oxideav_entry,
+        // Primary audio decoders
+        oxideav_aac::__oxideav_entry,
+        oxideav_ac3::__oxideav_entry,
+        oxideav_flac::__oxideav_entry,
+        oxideav_mp3::__oxideav_entry,
+        oxideav_opus::__oxideav_entry,
+    ] {
+        register(&mut ctx);
+    }
+    for register in [
+        codec_mlp::register_containers,
+        codec_dca::register_containers,
+        subs_text::register_containers,
+        subs_bitmap::register_containers,
+    ] {
+        register(&mut ctx.containers);
+    }
+    // Lightweight tag-only video codec entries (no software decoder code pulled in) so container
+    // demuxers resolve FourCC / MP4 / Matroska video tags identically in both `lite` and `full` tiers.
+    ctx.codecs.register(CodecInfo::new(CodecId::new("h264")).tags([
+        CodecTag::fourcc(b"H264"),
+        CodecTag::fourcc(b"h264"),
+        CodecTag::fourcc(b"AVC1"),
+        CodecTag::fourcc(b"avc1"),
+        CodecTag::fourcc(b"avc3"),
+        CodecTag::fourcc(b"X264"),
+        CodecTag::fourcc(b"x264"),
+        CodecTag::matroska("V_MPEG4/ISO/AVC"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("h265")).tags([
+        CodecTag::fourcc(b"hvc1"),
+        CodecTag::fourcc(b"hev1"),
+        CodecTag::fourcc(b"HEVC"),
+        CodecTag::mp4_object_type(0x23),
+        CodecTag::matroska("V_MPEGH/ISO/HEVC"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("av1")).tags([
+        CodecTag::fourcc(b"AV01"),
+        CodecTag::fourcc(b"av01"),
+        CodecTag::matroska("V_AV1"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vp9")).tags([
+        CodecTag::fourcc(b"VP90"),
+        CodecTag::fourcc(b"VP09"),
+        CodecTag::fourcc(b"vp09"),
+        CodecTag::matroska("V_VP9"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vp8")).tags([
+        CodecTag::fourcc(b"VP80"),
+        CodecTag::fourcc(b"vp08"),
+        CodecTag::matroska("V_VP8"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("mpeg4")).tags([
+        CodecTag::fourcc(b"FMP4"),
+        CodecTag::fourcc(b"XVID"),
+        CodecTag::fourcc(b"xvid"),
+        CodecTag::fourcc(b"DIVX"),
+        CodecTag::fourcc(b"DX50"),
+        CodecTag::fourcc(b"MP4V"),
+        CodecTag::fourcc(b"mp4v"),
+        CodecTag::fourcc(b"3IV2"),
+        CodecTag::matroska("V_MPEG4/ISO/ASP"),
+        CodecTag::matroska("V_MPEG4/ISO/SP"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("mpeg2video")).tags([
+        CodecTag::fourcc(b"mpg2"),
+        CodecTag::fourcc(b"MPG2"),
+        CodecTag::matroska("V_MPEG2"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("vc1")).tags([
+        CodecTag::fourcc(b"WVC1"),
+        CodecTag::fourcc(b"WMVA"),
+    ]));
+    ctx.codecs.register(CodecInfo::new(CodecId::new("wmv3")).tags([
+        CodecTag::fourcc(b"WMV3"),
+    ]));
+    // On-demand video codec packs register one decoder family into the lite core registry;
+    // the full engine registers every codec through `codecs::context()`.
+    #[cfg(feature = "video-h264")]
+    oxideav_h264::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-h265")]
+    oxideav_h265::__oxideav_entry(&mut ctx);
+    #[cfg(feature = "video-vp9")]
+    {
+        oxideav_vp8::__oxideav_entry(&mut ctx);
+        oxideav_vp9::__oxideav_entry(&mut ctx);
+    }
+    #[cfg(feature = "video-av1")]
+    oxideav_av1::__oxideav_entry(&mut ctx);
+    ctx
+}
+
+static CORE_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(build_core_context);
+
+#[cfg(feature = "full")]
+static FULL_REGISTRY: LazyLock<RuntimeContext> = LazyLock::new(codecs::context);
+
+pub(crate) fn open_decoder(params: &CodecParameters) -> Option<Box<dyn Decoder>> {
+    if let Ok(dec) = CORE_REGISTRY.codecs.first_decoder(params) {
+        return Some(dec);
+    }
+    #[cfg(feature = "full")]
+    {
+        return FULL_REGISTRY.codecs.first_decoder(params).ok();
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn can_decode(params: &CodecParameters) -> bool {
+    if CORE_REGISTRY.codecs.first_decoder(params).is_ok() {
+        return true;
+    }
+    #[cfg(feature = "full")]
+    {
+        return FULL_REGISTRY.codecs.first_decoder(params).is_ok();
+    }
+    #[cfg(not(feature = "full"))]
+    {
+        false
+    }
+}
+
+/// O(1) magic-byte fast-path for common containers, avoiding 40 sequential 256 KiB container probers.
+pub(crate) fn fast_probe_container(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 4 && buf[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        let head = &buf[..buf.len().min(64)];
+        if head.windows(4).any(|w| w == b"webm") {
+            return Some("webm");
+        }
+        return Some("matroska");
+    }
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        if &buf[8..12] == b"qt  " {
+            return Some("mov");
+        }
+        return Some("mp4");
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" {
+        if &buf[8..12] == b"AVI " {
+            return Some("avi");
+        }
+        if &buf[8..12] == b"WAVE" {
+            return Some("wav");
+        }
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"OggS" {
+        return Some("ogg");
+    }
+    if buf.len() >= 4 && &buf[0..3] == b"FLV" && buf[3] == 1 {
+        return Some("flv");
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
+        return Some("flac");
+    }
+    if buf.len() >= 564 && buf[0] == 0x47 && buf[188] == 0x47 && buf[376] == 0x47 {
+        return Some("mpegts");
+    }
+    if buf.len() >= 576 && buf[4] == 0x47 && buf[196] == 0x47 && buf[388] == 0x47 {
+        return Some("mpegts");
+    }
+    None
+}
 
 struct CachePage {
     start: u64,
@@ -49,11 +294,81 @@ struct CachePage {
 
 // Lean 1 MiB (4 x 256 KiB) in-place page ring over the Worker's async-prefetched 2 MiB block cache:
 // zero per-page heap allocations and 19 MiB less WASM linear memory footprint.
+pub(crate) const DEFER_TAIL_MAX_SPAN: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFER_TAIL_CUTOFF: u64 = 4 * 1024 * 1024;
+
+pub(crate) struct DeferTailState {
+    pub(crate) active: AtomicBool,
+    pub(crate) cutoff: AtomicU64,
+    pub(crate) min_offset: AtomicU64,
+    pub(crate) void_base: AtomicU64,
+}
+
+impl DeferTailState {
+    pub(crate) fn new(cutoff: u64) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            cutoff: AtomicU64::new(cutoff),
+            min_offset: AtomicU64::new(u64::MAX),
+            void_base: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn recorded_offset(&self) -> Option<u64> {
+        let v = self.min_offset.load(Ordering::Relaxed);
+        (v < u64::MAX).then_some(v)
+    }
+}
+
+pub(crate) struct SyntheticOverlay {
+    pub(crate) active: AtomicBool,
+    pub(crate) start: u64,
+    pub(crate) data: Vec<u8>,
+}
+
+impl SyntheticOverlay {
+    pub(crate) fn new(start: u64, data: Vec<u8>) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            start,
+            data,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum ExtraSlice {
+    /// Small copied WASM slice (<= 512 KiB) passed via `pt_alloc` by legacy/small callers.
+    Owned { base: u64, data: Arc<[u8]> },
+    /// Host-backed JS slice `[base..base+len)` served via `ffi::read_at` without growing WASM memory.
+    HostRange { base: u64, len: usize },
+}
+
+impl ExtraSlice {
+    fn base(&self) -> u64 {
+        match self {
+            Self::Owned { base, .. } | Self::HostRange { base, .. } => *base,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { data, .. } => data.len(),
+            Self::HostRange { len, .. } => *len,
+        }
+    }
+}
+
 struct HttpRangeSource {
     len: u64,
     pos: u64,
     clock: u64,
     streaming: Arc<AtomicBool>,
+    cache_only: bool,
+    defer_tail: Option<Arc<DeferTailState>>,
+    overlay: Option<Arc<SyntheticOverlay>>,
+    extra_slice: Option<ExtraSlice>,
+    miss_offset: Option<Arc<AtomicU64>>,
     pages: Vec<CachePage>,
 }
 
@@ -65,8 +380,19 @@ impl HttpRangeSource {
             pos: 0,
             clock: 0,
             streaming,
+            cache_only: false,
+            defer_tail: None,
+            overlay: None,
+            extra_slice: None,
+            miss_offset: None,
             pages: Vec::with_capacity(MAX_PAGES),
         }
+    }
+
+    fn new_cache_only(streaming: Arc<AtomicBool>) -> Self {
+        let mut s = Self::new(streaming);
+        s.cache_only = true;
+        s
     }
 
     fn fetch_at(&mut self, pos: u64) -> io::Result<usize> {
@@ -85,10 +411,11 @@ impl HttpRangeSource {
             PROBE_PAGE_SIZE
         };
         let aligned_start = (pos / chunk_size as u64) * chunk_size as u64;
-        if aligned_start >= self.len {
+        let page_start = controller::CACHE.with(|c| c.borrow().page_start_for(pos, aligned_start));
+        if page_start >= self.len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past stream end"));
         }
-        let want = (self.len - aligned_start).min(chunk_size as u64) as usize;
+        let want = (self.len - page_start).min(chunk_size as u64) as usize;
         let slot = if self.pages.len() < MAX_PAGES {
             let idx = self.pages.len();
             self.pages.push(CachePage {
@@ -112,8 +439,9 @@ impl HttpRangeSource {
         }
         let streaming = self.streaming.load(Ordering::Relaxed);
         let mut filled = 0usize;
+        let need_past_pos = (pos - page_start) as usize;
         while filled < want {
-            let cur_off = aligned_start + filled as u64;
+            let cur_off = page_start + filled as u64;
             let cached_got = controller::CACHE.with(|c| {
                 c.borrow_mut().read_cached(cur_off, &mut page.data[filled..want], streaming)
             });
@@ -121,7 +449,18 @@ impl HttpRangeSource {
                 filled += cached_got;
                 continue;
             }
+            // If RAM cache already covered `pos`, return the cached slice immediately instead of
+            // firing a blocking `read_at` sync XHR for trailing bytes still arriving asynchronously.
+            if self.cache_only || filled > need_past_pos {
+                break;
+            }
+            let req_len = want - filled;
             let got = ffi::read_at(cur_off, &mut page.data[filled..want]);
+            if got == ffi::HOST_WOULD_BLOCK {
+                page.valid = 0;
+                controller::CACHE.with(|c| c.borrow_mut().record_miss(cur_off, req_len));
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "would block"));
+            }
             if got < 0 {
                 page.valid = 0;
                 return Err(io::Error::other("HTTP Range read failed"));
@@ -135,7 +474,7 @@ impl HttpRangeSource {
             page.valid = 0;
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty Range response"));
         }
-        page.start = aligned_start;
+        page.start = page_start;
         page.valid = filled;
         page.stamp = self.clock;
         Ok(slot)
@@ -145,6 +484,88 @@ impl HttpRangeSource {
 impl Read for HttpRangeSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(out.len() as u64) as usize;
+        // Synthetic EBML overlay used only during sub-ms RAM MKV re-open to inject a target
+        // CuePoint without downloading multi-megabyte EOF Cues. Deactivated immediately on open.
+        if let Some(ov) = self.overlay.as_ref()
+            && ov.active.load(Ordering::Relaxed)
+            && self.pos >= ov.start
+            && self.pos < ov.start.saturating_add(ov.data.len() as u64)
+        {
+            let rel = (self.pos - ov.start) as usize;
+            let n = avail.min(ov.data.len() - rel);
+            out[..n].copy_from_slice(&ov.data[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        // Out-of-band fetched range slice for non-disruptive subtitle backfill (never mutates StreamCache).
+        if let Some(extra) = &self.extra_slice {
+            match extra {
+                ExtraSlice::Owned { base, data }
+                    if self.pos >= *base && self.pos < base.saturating_add(data.len() as u64) =>
+                {
+                    let rel = (self.pos - *base) as usize;
+                    let n = avail.min(data.len() - rel);
+                    out[..n].copy_from_slice(&data[rel..rel + n]);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                ExtraSlice::HostRange { base, len }
+                    if self.pos >= *base && self.pos < base.saturating_add(*len as u64) =>
+                {
+                    let rem = (base.saturating_add(*len as u64) - self.pos) as usize;
+                    let n = avail.min(rem);
+                    let got = ffi::read_at(self.pos, &mut out[..n]);
+                    if got > 0 {
+                        let got = (got as usize).min(n);
+                        self.pos += got as u64;
+                        return Ok(got);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Zero-intermediate-copy fast path: read directly from StreamCache's 2 MiB blocks into `out`,
+        // completely bypassing the 4x256 KiB page ring on the 99.9% cache-hit hot path.
+        let streaming = self.streaming.load(Ordering::Relaxed);
+        let direct = controller::CACHE.with(|c| {
+            c.borrow_mut().read_cached(self.pos, &mut out[..avail], streaming)
+        });
+        if direct > 0 {
+            self.pos += direct as u64;
+            return Ok(direct);
+        }
+        // During initial MKV/WebM open, defer far-EOF SeekHead jumps (e.g. multi-megabyte Cues
+        // at the end of a 95 GB UHD remux) so frame 0 plays immediately; the Worker prefetches
+        // the exact recorded offset asynchronously after startup for 1-shot Cues seeks.
+        if let Some(dt) = self.defer_tail.as_ref()
+            && dt.active.load(Ordering::Relaxed)
+            && self.pos >= dt.cutoff.load(Ordering::Relaxed)
+        {
+            if self.len.saturating_sub(self.pos) <= DEFER_TAIL_MAX_SPAN {
+                dt.min_offset.fetch_min(self.pos, Ordering::Relaxed);
+            }
+            const VOID_HDR: [u8; 2] = [0xEC, 0x80];
+            let base = dt.void_base.load(Ordering::Relaxed);
+            let rel = if base != u64::MAX && self.pos == base + 1 {
+                1usize
+            } else {
+                dt.void_base.store(self.pos, Ordering::Relaxed);
+                0usize
+            };
+            let n = avail.min(VOID_HDR.len() - rel);
+            out[..n].copy_from_slice(&VOID_HDR[rel..rel + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        if self.cache_only {
+            if let Some(m) = self.miss_offset.as_ref() {
+                if m.load(Ordering::Relaxed) == u64::MAX {
+                    m.store(self.pos, Ordering::Relaxed);
+                }
+            }
             return Ok(0);
         }
         let slot = match self.fetch_at(self.pos) {
@@ -157,7 +578,7 @@ impl Read for HttpRangeSource {
         if page_off >= page.valid {
             return Ok(0);
         }
-        let n = out.len().min(page.valid - page_off);
+        let n = avail.min(page.valid - page_off);
         out[..n].copy_from_slice(&page.data[page_off..page_off + n]);
         self.pos += n as u64;
         Ok(n)
@@ -175,6 +596,9 @@ impl Seek for HttpRangeSource {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
         }
         self.pos = (next as u64).min(self.len);
+        controller::CACHE.with(|c| {
+            c.borrow_mut().last_seek_offset = self.pos as i64;
+        });
         Ok(self.pos)
     }
 }
@@ -272,11 +696,16 @@ impl StereoMix {
                 let dl = &mut out_l[base_idx..base_idx + avail];
                 let dr = &mut out_r[base_idx..base_idx + avail];
                 if ch == 2 {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::deinterleave_f32le_stereo_simd(plane, avail, dl, dr);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, frame) in plane[..avail * 8].chunks_exact(8).enumerate() {
                         let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                         let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                        dl[i] = if l.is_finite() { l.clamp(-1.0, 1.0) } else { 0.0 };
-                        dr[i] = if r.is_finite() { r.clamp(-1.0, 1.0) } else { 0.0 };
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 } else {
                     for (i, frame) in plane[..avail * ch * 4].chunks_exact(ch * 4).enumerate() {
@@ -289,8 +718,8 @@ impl StereoMix {
                                 r += s * gr;
                             }
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -306,6 +735,11 @@ impl StereoMix {
                     };
                     let sl = gl * SCALE;
                     let sr = gr * SCALE;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::accum_s16le_plane_simd(&plane[..n * 2], sl, sr, dst_l, dst_r);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, b) in plane[..n * 2].chunks_exact(2).enumerate() {
                         let s = i16::from_le_bytes([b[0], b[1]]) as f32;
                         dst_l[i] += s * sl;
@@ -324,6 +758,11 @@ impl StereoMix {
                 let dl = &mut out_l[base_idx..base_idx + avail];
                 let dr = &mut out_r[base_idx..base_idx + avail];
                 if ch == 2 {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::deinterleave_s16le_stereo_simd(plane, avail, dl, dr);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, frame) in plane[..avail * 4].chunks_exact(4).enumerate() {
                         dl[i] = i16::from_le_bytes([frame[0], frame[1]]) as f32 * SCALE;
                         dr[i] = i16::from_le_bytes([frame[2], frame[3]]) as f32 * SCALE;
@@ -337,8 +776,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -354,6 +793,11 @@ impl StereoMix {
                     };
                     let sl = gl * SCALE;
                     let sr = gr * SCALE;
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ffi::accum_s32le_plane_simd(&plane[..n * 4], sl, sr, dst_l, dst_r);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     for (i, b) in plane[..n * 4].chunks_exact(4).enumerate() {
                         let s = i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32;
                         dst_l[i] += s * sl;
@@ -385,8 +829,8 @@ impl StereoMix {
                             l += s * gl;
                             r += s * gr;
                         }
-                        dl[i] = l.clamp(-1.0, 1.0);
-                        dr[i] = r.clamp(-1.0, 1.0);
+                        dl[i] = ffi::soft_limit_f32(l);
+                        dr[i] = ffi::soft_limit_f32(r);
                     }
                 }
                 avail
@@ -405,8 +849,8 @@ impl StereoMix {
                             r += s * gr;
                         }
                     }
-                    dst_l[i] = l.clamp(-1.0, 1.0);
-                    dst_r[i] = r.clamp(-1.0, 1.0);
+                    dst_l[i] = ffi::soft_limit_f32(l);
+                    dst_r[i] = ffi::soft_limit_f32(r);
                 }
                 n
             }
@@ -424,7 +868,7 @@ fn decode_f32le_clamped(src_bytes: &[u8], dst: &mut [f32]) {
     {
         for (d, b) in dst.iter_mut().zip(src_bytes.chunks_exact(4)) {
             let s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            *d = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+            *d = ffi::soft_limit_f32(s);
         }
     }
 }
@@ -456,11 +900,28 @@ fn clamp_stereo_inplace(dst_l: &mut [f32], dst_r: &mut [f32]) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         for x in dst_l {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
         for x in dst_r {
-            *x = x.clamp(-1.0, 1.0);
+            *x = ffi::soft_limit_f32(*x);
         }
+    }
+}
+
+/// Applies a smooth 4 ms raised-cosine fade-in at the head of stereo planar PCM to eliminate
+/// seek, discontinuity, and layout-switch splice clicks.
+pub(crate) fn apply_audio_fade_in(left: &mut [f32], right: &mut [f32], rate: u32) {
+    let frames = left.len().min(right.len());
+    if frames == 0 {
+        return;
+    }
+    let ramp_len = ((rate as usize) * 4 / 1000).clamp(64, 384).min(frames);
+    let denom = ramp_len as f32;
+    for i in 0..ramp_len {
+        let t = (i as f32) / denom;
+        let gain = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        left[i] *= gain;
+        right[i] *= gain;
     }
 }
 
@@ -584,6 +1045,11 @@ fn subsample_444_chroma(plane: &oxideav_core::VideoPlane, wu: usize, hu: usize, 
         let row0 = &plane.data[s0..s0 + wu];
         let row1 = &plane.data[s1..s1 + wu];
         let drow = &mut out[cr * cwu..(cr + 1) * cwu];
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::subsample_444_row_simd(row0, row1, drow);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         for cx in 0..cwu {
             let x0 = (cx * 2).min(wu.saturating_sub(1));
             let x1 = (cx * 2 + 1).min(wu.saturating_sub(1));
@@ -635,10 +1101,28 @@ struct MseVideoConfig {
     colr_nclx: Option<(u8, u8, u8, bool)>,
     mdcv: Option<[u8; 24]>,
     clli: Option<[u8; 4]>,
-    dovi_config: Option<([u8; 4], [u8; 24])>,
+    dovi_config: Option<DoviSignal>,
     pasp: Option<(u32, u32)>,
 }
+
+/// How the MSE init segment signals Dolby Vision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DoviSignal {
+    /// A `dvcC`/`dvvC` box and its configuration record.
+    Record([u8; 4], [u8; 24]),
+    /// Profile 5 goes to MSE as plain HEVC. Browsers have no profile 5 decoder, and Chromium rejects a
+    /// `dvcC` stream in an `hvc1` SourceBuffer. The page reverses the IPT-PQ-c2 reshaping from per-frame RPUs.
+    P5Shader,
+}
+
+/// `colr` for profile 5 samples: BT.601 full range is a known matrix the page inverts to recover the raw
+/// IPT codes. Chromium ignores matrix 0 (GBR), and BT.601 clips the fewest IPT codes of the YCbCr matrices.
+const P5_CARRIER_NCLX: (u8, u8, u8, bool) = (1, 13, 6, true);
+
 impl MseVideoConfig {
+    fn is_dovi_p5(&self) -> bool {
+        self.dovi_config == Some(DoviSignal::P5Shader)
+    }
     /// The type the page hands `MediaSource.isTypeSupported` and `addSourceBuffer`.
     fn mime_type(&self) -> String {
         let base = match self.container {
@@ -655,15 +1139,16 @@ impl MseVideoConfig {
         }
     }
 
-    fn media_segment(
+    fn media_segment_into(
         &self,
         seq: u32,
         gop: &[GopPacket],
         lookahead: &[GopPacket],
-        min_dts_90k: &mut i64,
+        clock: &mut MseClock,
+        out: Vec<u8>,
     ) -> Option<(Vec<u8>, f64, f64)> {
         match self.container {
-            MseContainer::Fmp4 => build_fmp4_segment(seq, gop, lookahead, self.frame_ticks_90k, min_dts_90k),
+            MseContainer::Fmp4 => build_fmp4_segment_into(seq, gop, lookahead, self.frame_ticks_90k, clock, out),
             MseContainer::WebM(_) => build_webm_clusters(gop, lookahead, self.frame_ticks_90k),
         }
     }
@@ -681,7 +1166,8 @@ pub(crate) struct ResolvedVideoColor {
 }
 
 impl ResolvedVideoColor {
-    pub(crate) fn to_manifest_json(self) -> serde_json::Value {
+    pub(crate) fn write_manifest_json(self, out: &mut String) {
+        use std::fmt::Write;
         let primaries = match self.primaries {
             ColorPrimaries::BT2020 => "bt2020",
             ColorPrimaries::SMPTE_EG432 => "smpte432",
@@ -693,15 +1179,14 @@ impl ResolvedVideoColor {
             }
             _ => "other",
         };
-        json!({
-            "matrix": self.matrix_id,
-            "fullRange": self.full_range,
-            "primaries": primaries,
-            "wideGamut": self.wide_gamut,
-        })
+        let _ = write!(
+            out,
+            r#"{{"matrix":{},"fullRange":{},"primaries":"{primaries}","wideGamut":{}}}"#,
+            self.matrix_id, self.full_range, self.wide_gamut
+        );
     }
 
-    pub(crate) fn to_webcodecs_color_space(self) -> Option<serde_json::Value> {
+    pub(crate) fn to_webcodecs_color_space(self) -> Option<String> {
         let primaries = if self.primaries.is_unspecified() {
             None
         } else {
@@ -742,22 +1227,39 @@ impl ResolvedVideoColor {
         if primaries.is_none() && transfer.is_none() && matrix.is_none() && !self.explicit_range {
             return None;
         }
-        let mut obj = serde_json::Map::new();
+        let mut s = String::with_capacity(96);
+        s.push('{');
+        let mut sep = false;
         if let Some(p) = primaries {
-            obj.insert("primaries".into(), json!(p));
+            s.push_str(r#""primaries":""#);
+            s.push_str(p);
+            s.push('"');
+            sep = true;
         }
         if let Some(t) = transfer {
-            obj.insert("transfer".into(), json!(t));
+            if sep { s.push(','); }
+            s.push_str(r#""transfer":""#);
+            s.push_str(t);
+            s.push('"');
+            sep = true;
         }
         if let Some(m) = matrix {
-            obj.insert("matrix".into(), json!(m));
+            if sep { s.push(','); }
+            s.push_str(r#""matrix":""#);
+            s.push_str(m);
+            s.push('"');
+            sep = true;
         }
         if self.explicit_range {
-            obj.insert("fullRange".into(), json!(self.full_range));
+            if sep { s.push(','); }
+            s.push_str(r#""fullRange":"#);
+            s.push_str(if self.full_range { "true" } else { "false" });
         }
-        Some(serde_json::Value::Object(obj))
+        s.push('}');
+        Some(s)
     }
 
+    #[cfg(feature = "software")]
     fn pixfmt_color_space(self) -> ColorSpace {
         match (self.matrix_id, self.full_range) {
             (2, true) => ColorSpace::Bt2020Full,
@@ -784,7 +1286,7 @@ impl ResolvedVideoColor {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ActiveVideoMeta {
     time_base: TimeBase,
     width: u32,
@@ -799,6 +1301,7 @@ struct ActiveVideoMeta {
 struct ActiveAudioMeta {
     time_base: TimeBase,
     params: CodecParameters,
+    is_mlp_family: bool,
 }
 
 // Stride-3 startcode scanner skips non-0/1 bytes 3x faster than naive byte-by-byte Annex-B loops.
@@ -877,7 +1380,7 @@ fn push_hevc_fmp4_nal(out: &mut Vec<u8>, nal: &[u8]) {
 }
 
 // Moves 4-byte H.264, HEVC, AV1, and VP9 packet buffers straight through with zero allocations.
-fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind) -> Vec<u8> {
+fn to_fmp4_sample_bytes(mut data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind) -> Vec<u8> {
     match framing {
         NalFraming::RawPassthrough => data,
         NalFraming::LengthPrefixed(4) if kind == VideoCodecKind::H264 => data,
@@ -892,7 +1395,7 @@ fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind
                     break;
                 }
                 let nal = &data[pos + 4..pos + 4 + len];
-                if !keep_hevc_nal(nal) || dovi_rpu::is_p7_rpu_nal(nal) {
+                if !keep_hevc_nal(nal) || dovi_rpu::is_p7_rpu_nal_header_fast(nal) {
                     all_valid = false;
                     break;
                 }
@@ -901,17 +1404,73 @@ fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind
             if all_valid && pos == data.len() {
                 return data;
             }
-            let mut out = Vec::with_capacity(data.len());
-            let mut rpos = 0usize;
-            while rpos + 4 <= data.len() {
-                let len = u32::from_be_bytes([data[rpos], data[rpos + 1], data[rpos + 2], data[rpos + 3]]) as usize;
-                if len == 0 || rpos + 4 + len > data.len() {
+            // In-place compaction from `pos` onward: BL slices in `data[..pos]` (~300 KiB on 4K DoVi P7
+            // STDL frames) are never reallocated or copied, and P7 RPUs are parsed/rewritten only once.
+            let mut write_pos = pos;
+            let mut read_pos = pos;
+            while read_pos + 4 <= data.len() {
+                let len = u32::from_be_bytes([
+                    data[read_pos],
+                    data[read_pos + 1],
+                    data[read_pos + 2],
+                    data[read_pos + 3],
+                ]) as usize;
+                if len == 0 || read_pos + 4 + len > data.len() {
                     break;
                 }
-                push_hevc_fmp4_nal(&mut out, &data[rpos + 4..rpos + 4 + len]);
-                rpos += 4 + len;
+                let next_read = read_pos + 4 + len;
+                let nal = &data[read_pos + 4..next_read];
+                if !keep_hevc_nal(nal) {
+                    read_pos = next_read;
+                    continue;
+                }
+                if ((nal[0] >> 1) & 0x3F) == 62
+                    && let Some(rewritten) = dovi_rpu::rewrite_p7_rpu_nal_to_p81(nal)
+                {
+                    let new_total = 4 + rewritten.len();
+                    if write_pos + new_total <= next_read {
+                        data[write_pos..write_pos + 4]
+                            .copy_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                        data[write_pos + 4..write_pos + new_total].copy_from_slice(&rewritten);
+                        write_pos += new_total;
+                        read_pos = next_read;
+                        continue;
+                    }
+                    if next_read == data.len() {
+                        data.truncate(write_pos);
+                        data.extend_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                        data.extend_from_slice(&rewritten);
+                        return data;
+                    }
+                    // Rare fallback: rewritten RPU grew larger than freed space and more NALs follow.
+                    let mut out = Vec::with_capacity(data.len() + rewritten.len());
+                    out.extend_from_slice(&data[..write_pos]);
+                    out.extend_from_slice(&(rewritten.len() as u32).to_be_bytes());
+                    out.extend_from_slice(&rewritten);
+                    let mut rpos = next_read;
+                    while rpos + 4 <= data.len() {
+                        let rlen = u32::from_be_bytes([
+                            data[rpos],
+                            data[rpos + 1],
+                            data[rpos + 2],
+                            data[rpos + 3],
+                        ]) as usize;
+                        if rlen == 0 || rpos + 4 + rlen > data.len() {
+                            break;
+                        }
+                        push_hevc_fmp4_nal(&mut out, &data[rpos + 4..rpos + 4 + rlen]);
+                        rpos += 4 + rlen;
+                    }
+                    return out;
+                }
+                if write_pos != read_pos {
+                    data.copy_within(read_pos..next_read, write_pos);
+                }
+                write_pos += 4 + len;
+                read_pos = next_read;
             }
-            out
+            data.truncate(write_pos);
+            data
         }
         NalFraming::LengthPrefixed(w) => {
             let width = w as usize;
@@ -949,6 +1508,64 @@ fn to_fmp4_sample_bytes(data: Vec<u8>, framing: NalFraming, kind: VideoCodecKind
             }
             out
         }
+    }
+}
+
+/// What software decode does with one compressed video packet (see `sw_video_pace`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwVideoPace {
+    Decode,
+    /// Skip this packet alone: no other picture references it.
+    DropDisposable,
+    /// Too far behind the clock: skip everything up to the next keyframe.
+    SkipToKeyframe,
+}
+
+/// Degradation order for a software decoder slower than real time. Disposable
+/// non-reference pictures go first, as soon as a picture is 90 ms late, so reference
+/// pictures keep their decode budget. Only past 1.5 s of lag (`gop_skip_ok`) does the
+/// rest of the GOP go, resuming clean at the next keyframe. A reference picture is never
+/// dropped alone: every later picture of its GOP would decode against a missing frame.
+/// Disposable pictures before the seek target or before `resume_floor` (open-GOP leading
+/// pictures after a skip, whose references are gone) are dropped too.
+/// `disposable` parses the packet only when a drop is on the table.
+fn sw_video_pace(
+    clock: f64,
+    pts: f64,
+    keyframe: bool,
+    gop_skip_ok: bool,
+    seek_target: Option<f64>,
+    resume_floor: Option<f64>,
+    disposable: impl FnOnce() -> bool,
+) -> SwVideoPace {
+    if keyframe {
+        return SwVideoPace::Decode;
+    }
+    if gop_skip_ok && clock > 0.5 && pts + 1.50 < clock {
+        return SwVideoPace::SkipToKeyframe;
+    }
+    let droppable_window = (clock > 0.25 && pts + 0.090 < clock)
+        || seek_target.is_some_and(|t| pts + 0.040 < t)
+        || resume_floor.is_some_and(|f| pts + 0.001 < f);
+    if droppable_window && disposable() {
+        SwVideoPace::DropDisposable
+    } else {
+        SwVideoPace::Decode
+    }
+}
+
+/// Output gate after a skip resumed at the keyframe shown at `floor`: a decoded picture
+/// shown before it is a leading picture that may reference frames the skip discarded,
+/// so it is never shown. The first picture at or after the floor clears it (output is
+/// in presentation order).
+fn shown_after_resume(floor: &mut Option<f64>, pts: f64) -> bool {
+    match *floor {
+        Some(f) if pts + 0.001 < f => false,
+        Some(_) => {
+            *floor = None;
+            true
+        }
+        None => true,
     }
 }
 
@@ -1516,6 +2133,89 @@ fn read_ebml_size(buf: &[u8]) -> Option<(usize, usize)> {
     Some((sz as usize, len))
 }
 
+fn read_ebml_size_known(buf: &[u8]) -> Option<(usize, usize)> {
+    let b0 = *buf.first()?;
+    let len = b0.leading_zeros() as usize + 1;
+    if len > 8 || buf.len() < len {
+        return None;
+    }
+    let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
+    let mut sz = u64::from(b0 & mask);
+    let mut all_ones = (b0 & mask) == mask;
+    for &b in &buf[1..len] {
+        sz = (sz << 8) | u64::from(b);
+        all_ones &= b == 0xFF;
+    }
+    if all_ones {
+        return None;
+    }
+    usize::try_from(sz).ok().map(|s| (s, len))
+}
+
+/// Parses the byte offset where the EBML `Segment` (`0x18538067`) body begins from the start of
+/// a Matroska/WebM stream (typically within the first 64-256 bytes). MKV `CueClusterPosition`
+/// and `SeekPosition` values are relative to this exact offset.
+pub(crate) fn parse_mkv_segment_data_offset(buf: &[u8]) -> Option<u64> {
+    let (ebml_id, id_len) = read_ebml_id(buf)?;
+    if ebml_id != 0x1A45_DFA3 {
+        return None;
+    }
+    let (ebml_sz, sz_len) = read_ebml_size_known(&buf[id_len..])?;
+    let mut pos = id_len.checked_add(sz_len)?.checked_add(ebml_sz)?;
+    while pos < buf.len() {
+        let (id, el_id_len) = read_ebml_id(&buf[pos..])?;
+        let sz_slice = buf.get(pos + el_id_len..)?;
+        let b0 = *sz_slice.first()?;
+        let el_sz_len = b0.leading_zeros() as usize + 1;
+        if el_sz_len > 8 || sz_slice.len() < el_sz_len {
+            return None;
+        }
+        let body_start = pos.checked_add(el_id_len)?.checked_add(el_sz_len)?;
+        if id == 0x1853_8067 {
+            return Some(body_start as u64);
+        }
+        let (el_sz, _) = read_ebml_size_known(sz_slice)?;
+        pos = body_start.checked_add(el_sz)?;
+    }
+    None
+}
+
+/// Scans top-level Segment elements before the first `Cluster` (`0x1F43B675`) inside `buf`,
+/// returning `(first_cluster_offset, reusable_void_slot)`.
+pub(crate) fn scan_mkv_pre_cluster_layout(
+    buf: &[u8],
+    segment_data_off: u64,
+) -> (Option<u64>, Option<(u64, u64)>) {
+    let Ok(mut pos) = usize::try_from(segment_data_off) else {
+        return (None, None);
+    };
+    let mut first_cluster = None;
+    let mut void_slot: Option<(u64, u64)> = None;
+    while pos < buf.len() {
+        let Some((id, id_len)) = read_ebml_id(&buf[pos..]) else {
+            break;
+        };
+        if id == 0x1F43_B675 {
+            first_cluster = Some(pos as u64);
+            break;
+        }
+        let Some((sz, sz_len)) = read_ebml_size_known(&buf[pos + id_len..]) else {
+            break;
+        };
+        let Some(total) = id_len.checked_add(sz_len).and_then(|h| h.checked_add(sz)) else {
+            break;
+        };
+        if id == 0xEC && total >= 64 && void_slot.is_none() {
+            void_slot = Some((pos as u64, total as u64));
+        }
+        let Some(next) = pos.checked_add(total) else {
+            break;
+        };
+        pos = next;
+    }
+    (first_cluster, void_slot)
+}
+
 fn read_ebml_uint(buf: &[u8]) -> u64 {
     let mut v = 0u64;
     for &b in buf.iter().take(8) {
@@ -1876,7 +2576,8 @@ fn extract_hdr_and_dovi_boxes(
     framing: NalFraming,
     extra_sei_nals: &[Vec<u8>],
     colr_nclx: &mut Option<(u8, u8, u8, bool)>,
-) -> (Option<[u8; 24]>, Option<[u8; 4]>, Option<([u8; 4], [u8; 24])>) {
+    native_dovi_p5: bool,
+) -> (Option<[u8; 24]>, Option<[u8; 4]>, Option<DoviSignal>) {
     let mut mdcv: Option<[u8; 24]> = None;
     let mut clli: Option<[u8; 4]> = None;
     let extra = &params.extradata;
@@ -1979,22 +2680,28 @@ fn extract_hdr_and_dovi_boxes(
             },
         };
         if let Some((profile, record, compat_id)) = resolved {
-            if profile == 5 || compat_id == 1 {
-                let full = colr_nclx.is_some_and(|(_, _, _, f)| f);
-                *colr_nclx = Some((9, 16, 9, full));
-            } else if compat_id == 4 {
-                let full = colr_nclx.is_some_and(|(_, _, _, f)| f);
-                *colr_nclx = Some((9, 18, 9, full));
+            // A browser with a profile 5 decoder (Safari on Apple hardware) gets the native `dvcC` signaling.
+            if profile == 5 && !native_dovi_p5 && matches!(codec_id, "h265" | "hevc") {
+                *colr_nclx = Some(P5_CARRIER_NCLX);
+                dovi_config = Some(DoviSignal::P5Shader);
+            } else {
+                if profile == 5 || compat_id == 1 {
+                    let full = colr_nclx.is_some_and(|(_, _, _, f)| f);
+                    *colr_nclx = Some((9, 16, 9, full));
+                } else if compat_id == 4 {
+                    let full = colr_nclx.is_some_and(|(_, _, _, f)| f);
+                    *colr_nclx = Some((9, 18, 9, full));
+                }
+                let fourcc = if profile > 7 { *b"dvvC" } else { *b"dvcC" };
+                dovi_config = Some(DoviSignal::Record(fourcc, record));
             }
-            let fourcc = if profile > 7 { *b"dvvC" } else { *b"dvcC" };
-            dovi_config = Some((fourcc, record));
         }
     }
 
     (mdcv, clli, dovi_config)
 }
 
-fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option<MseVideoConfig> {
+fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>, native_dovi_p5: bool) -> Option<MseVideoConfig> {
     let params = &stream.params;
     let w = params.width.unwrap_or(0);
     let h = params.height.unwrap_or(0);
@@ -2021,7 +2728,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let len_size = (extra[4] & 3) + 1;
                 let framing = NalFraming::LengthPrefixed(len_size);
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let mut rec = extra.clone();
                 rec[4] |= 0x03;
                 let codec_string = format!("avc1.{:02x}{:02x}{:02x}", extra[1], extra[2], extra[3]);
@@ -2057,7 +2764,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let (sps, pps) = (sps?, pps?);
                 let framing = NalFraming::AnnexB;
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let codec_string = format!("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]);
                 let mut rec = Vec::with_capacity(11 + sps.len() + pps.len());
                 rec.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
@@ -2131,6 +2838,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                     framing,
                     &extra_sei_nals,
                     &mut colr_nclx,
+                    native_dovi_p5,
                 );
                 let mut rec = Vec::with_capacity(23 + 256);
                 rec.extend_from_slice(&header_22);
@@ -2182,7 +2890,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 let (vps, sps, pps) = (vps?, sps?, pps?);
                 let framing = NalFraming::AnnexB;
                 let (mdcv, clli, dovi_config) =
-                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx);
+                    extract_hdr_and_dovi_boxes(params, first_keyframe, framing, &[], &mut colr_nclx, native_dovi_p5);
                 let sps_rbsp = unescape_rbsp_prefix(&sps, 20);
                 if sps_rbsp.len() < 15 {
                     return None;
@@ -2228,6 +2936,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 NalFraming::RawPassthrough,
                 &[],
                 &mut colr_nclx,
+                native_dovi_p5,
             );
             Some(MseVideoConfig {
                 kind: VideoCodecKind::Av1,
@@ -2258,6 +2967,7 @@ fn probe_mse_video(stream: &StreamInfo, first_keyframe: Option<&[u8]>) -> Option
                 NalFraming::RawPassthrough,
                 &[],
                 &mut colr_nclx,
+                native_dovi_p5,
             );
             Some(MseVideoConfig {
                 kind: VideoCodecKind::Vp9,
@@ -2354,7 +3064,7 @@ fn build_fmp4_init(cfg: &MseVideoConfig) -> Vec<u8> {
     vse.extend_from_slice(&0x0018u16.to_be_bytes());
     vse.extend_from_slice(&0xFFFFu16.to_be_bytes());
     vse.extend_from_slice(&wrap_box(&cfg.config_box_fourcc, &cfg.config_payload));
-    if let Some((dovi_fourcc, dovi_rec)) = &cfg.dovi_config {
+    if let Some(DoviSignal::Record(dovi_fourcc, dovi_rec)) = &cfg.dovi_config {
         vse.extend_from_slice(&wrap_box(dovi_fourcc, dovi_rec));
     }
     if let Some((prim, trc, mat, full)) = cfg.colr_nclx {
@@ -2445,12 +3155,184 @@ struct GopPacket {
     data_4byte: Vec<u8>,
 }
 
+/// Where the next fMP4 video segment starts, in 90 kHz ticks.
+///
+/// A picture must be decoded before it is shown, so every sample's decode time stays at or
+/// below its presentation time. A browser handed a sample with a later decode time (a negative
+/// composition offset) removes buffered pictures around it as overlaps, which splits the
+/// buffered range and freezes the picture at the gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MseClock {
+    /// The lowest presentation time the next segment may start at.
+    pts: i64,
+    /// The lowest decode time the next sample may take: one tick after the last one.
+    dts: i64,
+    /// How far decode times run behind the presentation-ordered slots; it only grows, so decode
+    /// times never step back.
+    lead: i64,
+}
+
+impl MseClock {
+    /// The clock of a stream whose first keyframe shows at `pts_90k`.
+    fn starting_at(pts_90k: i64) -> Self {
+        Self { pts: pts_90k, dts: 0, lead: 0 }
+    }
+}
+
+/// The first HEVC `NAL_UNSPEC62` (Dolby Vision RPU) in a 4-byte length-prefixed sample.
+fn find_hevc_rpu_nal(sample: &[u8]) -> Option<&[u8]> {
+    let mut pos = 0usize;
+    while pos + 4 <= sample.len() {
+        let len = u32::from_be_bytes(sample[pos..pos + 4].try_into().ok()?) as usize;
+        let nal = sample.get(pos + 4..pos + 4 + len)?;
+        if nal.len() >= 2 && ((nal[0] >> 1) & 0x3F) == 62 {
+            return Some(nal);
+        }
+        pos += 4 + len;
+    }
+    None
+}
+
+/// Packs the profile 5 parameters of `chunk` (decode order) as little-endian `f64`:
+/// `[n_sets, n_frames, n_sets × P5_PARAMS_LEN params, n_frames × (pts_secs, set_index)]`.
+/// Frames that share parameters share one set, so a scene costs one set per segment.
+fn dovi_p5_params_bytes(tracker: &mut dovi_p5::P5Tracker, chunk: &[GopPacket]) -> Option<Vec<u8>> {
+    let mut sets: Vec<Vec<f32>> = Vec::new();
+    let mut frames: Vec<(f64, usize)> = Vec::with_capacity(chunk.len());
+    for pkt in chunk {
+        let Some(params) = find_hevc_rpu_nal(&pkt.data_4byte).and_then(|nal| tracker.frame_params(nal)) else {
+            continue;
+        };
+        let idx = match sets.iter().position(|s| *s == params) {
+            Some(i) => i,
+            None => {
+                sets.push(params);
+                sets.len() - 1
+            }
+        };
+        frames.push((pkt.pts_90k as f64 / f64::from(VIDEO_TIMESCALE), idx));
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(8 * (2 + sets.len() * dovi_p5::P5_PARAMS_LEN + frames.len() * 2));
+    out.extend_from_slice(&(sets.len() as f64).to_le_bytes());
+    out.extend_from_slice(&(frames.len() as f64).to_le_bytes());
+    for v in sets.iter().flatten() {
+        out.extend_from_slice(&f64::from(*v).to_le_bytes());
+    }
+    for (pts, idx) in frames {
+        out.extend_from_slice(&pts.to_le_bytes());
+        out.extend_from_slice(&(idx as f64).to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Segment emit `(min_emit, lookahead)` frame counts per MSE sequence number.
+/// `mse_seq == 0` emits after just 2 frames + `sps_reorder.max(2)` lookahead (~66-83 ms at
+/// 24-30 fps, clearing `minMsePrimeLeadSec = 0.04` and `HAVE_FUTURE_DATA` on the first append
+/// while halving startup/post-seek byte latency). Subsequent segments ramp geometrically up to
+/// 12 frames (~0.50 s) so heavy 60-90 Mbps 4K streams never hit a 24-frame (~10 MiB) cliff at
+/// `mse_seq == 4`.
+fn mse_segment_window(mse_seq: u32, sps_reorder: usize) -> (usize, usize) {
+    let la_init = sps_reorder.max(2);
+    let la_fast = sps_reorder.max(4);
+    let la_steady = sps_reorder.max(6);
+    match mse_seq {
+        0 => (2usize, la_init),
+        1..=2 => (4usize, la_fast),
+        3..=5 => (6usize, la_fast),
+        6..=8 => (8usize, la_steady),
+        _ => (12usize, la_steady),
+    }
+}
+
+const MSE_SEG_TARGET_BYTES: usize = 1_536 * 1024;
+
+/// Caps steady-state MSE segment size at ~1.5 MiB during high-bitrate 4K spikes so
+/// `mse_gop` + `mse_seg_buf` + worker `freeMsePool` never ratchet WASM linear memory
+/// with 4-7 MiB single segments, while keeping `lookahead` intact for strict PTS order.
+fn effective_mse_min_emit(mse_seq: u32, min_emit: usize, gop: &[GopPacket]) -> usize {
+    if mse_seq < 4 || min_emit <= 4 {
+        return min_emit;
+    }
+    let mut bytes = 0usize;
+    for pkt in gop {
+        bytes = bytes.saturating_add(pkt.data_4byte.len());
+        if bytes >= MSE_SEG_TARGET_BYTES {
+            return 4;
+        }
+    }
+    min_emit
+}
+
+/// Returns `true` when `gop[..k]` forms a gap-free contiguous PTS sequence starting at
+/// `next_pts_90k` (no missing earlier B-frame slots remain), allowing early startup/post-seek
+/// cuts without waiting for extra trailing lookahead frames.
+fn is_contiguous_pts_prefix(gop: &[GopPacket], next_pts_90k: i64, frame_ticks_90k: i64) -> bool {
+    if gop.len() < 2 || frame_ticks_90k <= 0 {
+        return false;
+    }
+    let mut pts: Vec<i64> = gop.iter().map(|p| p.pts_90k.max(0)).collect();
+    pts.sort_unstable();
+    let max_step = (frame_ticks_90k * 5) / 4 + 2;
+    if (pts[0] - next_pts_90k.max(0)).abs() > max_step {
+        return false;
+    }
+    pts.windows(2).all(|w| {
+        let gap = w[1] - w[0];
+        gap > 0 && gap <= max_step
+    })
+}
+
+/// Finds the earliest strict monotonic PTS cut `k` in `[min_emit..=n - lookahead]` where
+/// `max(gop[..k].pts) < min(gop[k..].pts)` in O(N), guaranteeing zero B-frame DTS/PTS inversion
+/// across fMP4 segment boundaries.
+fn find_mse_cut(gop: &[GopPacket], min_emit: usize, lookahead: usize) -> Option<usize> {
+    let n = gop.len();
+    if n < min_emit + lookahead {
+        return None;
+    }
+    let max_k = n - lookahead;
+    let mut suffix_min = vec![i64::MAX; n - min_emit + 1];
+    let mut cur_min = i64::MAX;
+    for i in (min_emit..n).rev() {
+        cur_min = cur_min.min(gop[i].pts_90k);
+        suffix_min[i - min_emit] = cur_min;
+    }
+    let mut prefix_max = i64::MIN;
+    for p in &gop[..min_emit] {
+        prefix_max = prefix_max.max(p.pts_90k);
+    }
+    for k in min_emit..=max_k {
+        if prefix_max < suffix_min[k - min_emit] {
+            return Some(k);
+        }
+        if k < max_k {
+            prefix_max = prefix_max.max(gop[k].pts_90k);
+        }
+    }
+    (n >= 64).then_some(min_emit)
+}
+
+#[cfg(test)]
 fn build_fmp4_segment(
     seq: u32,
     gop: &[GopPacket],
     lookahead: &[GopPacket],
     frame_90k: i64,
-    min_dts_90k: &mut i64,
+    clock: &mut MseClock,
+) -> Option<(Vec<u8>, f64, f64)> {
+    build_fmp4_segment_into(seq, gop, lookahead, frame_90k, clock, Vec::new())
+}
+
+fn build_fmp4_segment_into(
+    seq: u32,
+    gop: &[GopPacket],
+    lookahead: &[GopPacket],
+    frame_90k: i64,
+    clock: &mut MseClock,
+    mut out: Vec<u8>,
 ) -> Option<(Vec<u8>, f64, f64)> {
     if gop.is_empty() {
         return None;
@@ -2461,31 +3343,62 @@ fn build_fmp4_segment(
         .map(|p| p.pts_90k.max(0))
         .collect();
     sorted_pts.sort_unstable();
-    let mut dts = Vec::with_capacity(gop.len());
-    let mut prev = *min_dts_90k - 1;
-    for &p in &sorted_pts[..gop.len()] {
+    // Slot `i` is the `i`-th lowest presentation time, kept strictly rising: the decode clock
+    // of a stream without reordering.
+    let mut slots = Vec::with_capacity(sorted_pts.len());
+    let mut prev = clock.pts - 1;
+    for &p in &sorted_pts {
         let cur = p.max(prev + 1).max(0);
-        dts.push(cur);
+        slots.push(cur);
         prev = cur;
     }
-    let last_dts = *dts.last().unwrap_or(&0);
-    let end_dts = sorted_pts
+    let last_slot = slots[gop.len() - 1];
+    let end_slot = sorted_pts
         .get(gop.len())
         .copied()
-        .filter(|&n| n > last_dts)
-        .unwrap_or_else(|| last_dts + frame_90k.max(1));
-    *min_dts_90k = end_dts;
+        .filter(|&n| n > last_slot)
+        .unwrap_or_else(|| last_slot + frame_90k.max(1));
+    // A reordered picture shows before its slot; run decode times behind the slots by the
+    // largest such lead so far, so no picture shows before it decodes.
+    let lead = gop
+        .iter()
+        .zip(&slots)
+        .map(|(p, &slot)| slot - p.pts_90k.max(0))
+        .fold(clock.lead, i64::max);
+    // Where the lead does not fit above the previous decode time (at the very start of a stream,
+    // or when it grew in this segment) those few samples get one-tick decode steps until it is
+    // reached.
+    let mut floor = clock.dts;
+    let dts: Vec<i64> = slots[..gop.len()]
+        .iter()
+        .map(|&slot| {
+            let d = (slot - lead).max(floor);
+            floor = d + 1;
+            d
+        })
+        .collect();
+    let end_dts = (end_slot - lead).max(floor);
+    // The next segment may start decoding before `end_dts`: the lead can still grow, and
+    // `end_slot` is a guess when no lookahead shows the next picture.
+    *clock = MseClock { pts: end_slot, dts: floor, lead };
 
     let base_decode_time = dts[0] as u64;
     let start_secs = (sorted_pts[0] as f64) / (VIDEO_TIMESCALE as f64);
-    let end_secs = (end_dts as f64) / (VIDEO_TIMESCALE as f64);
+    let end_secs = (end_slot as f64) / (VIDEO_TIMESCALE as f64);
     let moof_body_size = 16 + 64 + gop.len() * 16;
     let moof_size = 8 + moof_body_size;
     let payload_bytes: usize = gop.iter().map(|p| p.data_4byte.len()).sum();
     let mdat_size = 8 + payload_bytes;
     let data_offset = (moof_size + 8) as i32;
 
-    let mut out = Vec::with_capacity(moof_size + mdat_size);
+    let total_bytes = moof_size + mdat_size;
+    out.clear();
+    if out.capacity() < total_bytes {
+        // Drop the old backing buffer first so talc frees it before allocating `total_bytes`,
+        // preventing overlapping `[old_cap] + [new_cap]` allocations that trigger wasm memory.grow.
+        out = Vec::new();
+        out.reserve_exact(total_bytes - out.len());
+    }
     out.extend_from_slice(&(moof_size as u32).to_be_bytes());
     out.extend_from_slice(b"moof");
     out.extend_from_slice(&16u32.to_be_bytes());
@@ -2723,10 +3636,19 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
     let mut bottom = 0usize;
     for y in 0..height {
         let row = &plane.data[y * stride..y * stride + width * 4];
-        let Some(first) = row.chunks_exact(4).position(|px| px[3] != 0) else {
+        #[cfg(target_arch = "wasm32")]
+        let Some((first, last)) = ffi::find_nonzero_alpha_bounds(row)
+        else {
             continue;
         };
-        let last = row.chunks_exact(4).rposition(|px| px[3] != 0).unwrap_or(first);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (first, last) = {
+            let Some(first) = row.chunks_exact(4).position(|px| px[3] != 0) else {
+                continue;
+            };
+            let last = row.chunks_exact(4).rposition(|px| px[3] != 0).unwrap_or(first);
+            (first, last)
+        };
         left = left.min(first);
         right = right.max(last + 1);
         top = top.min(y);
@@ -2756,12 +3678,61 @@ fn extract_visible_rgba(vf: &VideoFrame) -> Option<(i32, i32, u32, u32, u32, u32
 enum OutItem {
     MseInit(Vec<u8>),
     MseSegment { data: Vec<u8>, start: f64, end: f64, key_ms: u32 },
+    /// Profile 5 render parameters for the next `MseSegment` (layout: `dovi_p5_params_bytes`).
+    DoviP5Params(Vec<u8>),
+    MseAudioInit { data: Vec<u8>, rate: u32 },
+    MseAudioSegment { data: Vec<u8>, start: f64, end: f64, rate: u32, frames: u32 },
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     VideoRgba { data: Vec<u8>, pts: f64, w: u32, h: u32 },
     VideoYuv420 { data: Vec<u8>, pts: f64, w: u32, h: u32, matrix_id: u8, full_range: bool },
-    VideoPacket { data: Vec<u8>, pts: f64, dur: f64, keyframe: bool },
+    VideoPacket { data: Arc<Vec<u8>>, pts: f64, dur: f64, keyframe: bool },
     AudioPlanarF32 { data: Vec<u8>, pts: f64, rate: u32, frames: u32 },
     SubText { text: Vec<u8>, start: f64, end: f64 },
     SubBitmap { rgba: Vec<u8>, start: f64, end: f64, x: i32, y: i32, w: u32, h: u32, cw: u32, ch: u32 },
+}
+
+/// Output bytes exposed to JS without copying shared `Arc<Vec<u8>>` WebCodecs packets.
+enum OutBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Default for OutBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl OutBytes {
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Owned(v) => v.as_ptr(),
+            Self::Shared(a) => a.as_ptr(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Shared(a) => a.len(),
+        }
+    }
+
+    fn into_owned_if_unique(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Owned(v) => Some(v),
+            Self::Shared(a) => Arc::try_unwrap(a).ok(),
+        }
+    }
+}
+
+/// Zero-copy stashed WebCodecs packet for hidden-tab GOP replay.
+#[derive(Clone)]
+struct StashedWcPacket {
+    pts_secs: f64,
+    dur: f64,
+    keyframe: bool,
+    data: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2772,15 +3743,214 @@ pub(crate) enum VideoOutputMode {
     WebCodecs,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MkvLayout {
+    pub(crate) segment_data_off: u64,
+    pub(crate) timecode_scale_ns: u64,
+    pub(crate) video_track_num: u64,
+    pub(crate) seek_track_num: u64,
+    pub(crate) cues_seek_off: Option<u64>,
+    pub(crate) secondary_seek_head_off: Option<u64>,
+    pub(crate) first_cluster_off: Option<u64>,
+    pub(crate) void_slot: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SeekCue {
+    pub(crate) time_secs: f64,
+    pub(crate) cluster_off: u64,
+    pub(crate) rel_pos: u64,
+}
+
+pub(crate) fn insert_seek_cue(cues: &mut Vec<SeekCue>, cue: SeekCue) {
+    if !cue.time_secs.is_finite() || cue.time_secs < 0.0 {
+        return;
+    }
+    let idx = cues.partition_point(|c| {
+        c.time_secs
+            .total_cmp(&cue.time_secs)
+            .then_with(|| c.cluster_off.cmp(&cue.cluster_off))
+            .is_lt()
+    });
+    if let Some(prev) = idx.checked_sub(1).and_then(|i| cues.get_mut(i))
+        && (prev.time_secs - cue.time_secs).abs() < 1e-6
+    {
+        *prev = cue;
+        return;
+    }
+    if let Some(cur) = cues.get_mut(idx)
+        && (cur.time_secs - cue.time_secs).abs() < 1e-6
+    {
+        *cur = cue;
+        return;
+    }
+    cues.insert(idx, cue);
+}
+
+/// Encodes a compact valid Matroska `Cues` (`0x1C53BB6B`) EBML element for one or more cues so
+/// `oxideav_mkv::demux::open_typed` can jump directly to `cluster_off` in O(1) without downloading
+/// a multi-megabyte EOF Cues block.
+pub(crate) fn build_synthetic_mkv_cues(
+    segment_data_off: u64,
+    timecode_scale_ns: u64,
+    track_num: u64,
+    cues: &[SeekCue],
+) -> Vec<u8> {
+    let scale_ns = timecode_scale_ns.max(1) as f64;
+    let tn = track_num.max(1);
+    let mut body = Vec::with_capacity(cues.len() * 32);
+    for cue in cues {
+        if !cue.time_secs.is_finite() || cue.time_secs < 0.0 || cue.cluster_off < segment_data_off {
+            continue;
+        }
+        let ticks = (cue.time_secs * 1_000_000_000.0 / scale_ns).round().max(0.0) as u64;
+        let rel_cluster_off = cue.cluster_off - segment_data_off;
+        let mut tp_body = Vec::with_capacity(20);
+        ebml_uint(&mut tp_body, 0xF7, tn);
+        ebml_uint(&mut tp_body, 0xF1, rel_cluster_off);
+        if cue.rel_pos > 0 {
+            ebml_uint(&mut tp_body, 0xF0, cue.rel_pos);
+        }
+        let mut cp_body = Vec::with_capacity(12 + tp_body.len());
+        ebml_uint(&mut cp_body, 0xB3, ticks);
+        ebml_bytes(&mut cp_body, 0xB7, &tp_body);
+        ebml_bytes(&mut body, 0xBB, &cp_body);
+    }
+    let mut out = Vec::with_capacity(8 + body.len());
+    ebml_bytes(&mut out, 0x1C53_BB6B, &body);
+    out
+}
+
+/// Encodes a secondary `SeekHead` (`0x114D9B74`) pointing immediately to an adjacent `Cues`
+/// element, for MKVs whose front SeekHead delegates `Cues` to a deferred EOF SeekHead.
+pub(crate) fn build_synthetic_seekhead_with_cues(
+    segment_data_off: u64,
+    sh2_abs_off: u64,
+    cues_elem: &[u8],
+) -> Vec<u8> {
+    let sh2_rel = sh2_abs_off.saturating_sub(segment_data_off);
+    let mut sh_bytes = Vec::new();
+    let mut est_sh_len = 24u64;
+    for _ in 0..4 {
+        let mut seek_body = Vec::with_capacity(18);
+        ebml_bytes(&mut seek_body, 0x53AB, &0x1C53_BB6Bu32.to_be_bytes());
+        ebml_uint(&mut seek_body, 0x53AC, sh2_rel.saturating_add(est_sh_len));
+        let mut sh_body = Vec::with_capacity(4 + seek_body.len());
+        ebml_bytes(&mut sh_body, 0x4DBB, &seek_body);
+        sh_bytes.clear();
+        ebml_bytes(&mut sh_bytes, 0x114D_9B74, &sh_body);
+        if sh_bytes.len() as u64 == est_sh_len {
+            break;
+        }
+        est_sh_len = sh_bytes.len() as u64;
+    }
+    let mut out = Vec::with_capacity(sh_bytes.len() + cues_elem.len());
+    out.extend_from_slice(&sh_bytes);
+    out.extend_from_slice(cues_elem);
+    out
+}
+
+/// Packs `cues_elem` + trailing `Void` padding to match an existing pre-cluster `Void` slot's
+/// exact byte length without shifting any downstream Segment/Cluster offsets.
+pub(crate) fn build_synthetic_void_overlay(void_len: u64, cues_elem: &[u8]) -> Option<Vec<u8>> {
+    let target = usize::try_from(void_len).ok()?;
+    if cues_elem.len() > target {
+        return None;
+    }
+    let rem = target - cues_elem.len();
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(cues_elem);
+    if rem >= 2 {
+        // Choose exact Void header length so 1 + vint_len + payload == rem.
+        let mut vint_len = 1usize;
+        while vint_len < 8 {
+            let payload = rem - 1 - vint_len;
+            let max_for_width = (1usize << (7 * vint_len)).saturating_sub(2);
+            if payload <= max_for_width {
+                break;
+            }
+            vint_len += 1;
+        }
+        let payload = rem.checked_sub(1 + vint_len)?;
+        out.push(0xEC);
+        let marked = (payload as u64) | (1u64 << (7 * vint_len));
+        out.extend_from_slice(&marked.to_be_bytes()[8 - vint_len..]);
+        out.resize(target, 0);
+    }
+    (out.len() == target).then_some(out)
+}
+
+#[cfg(feature = "lite")]
+pub(crate) fn extract_mkv_seek_cues(
+    mkv: &oxideav_mkv::demux::MkvDemuxer,
+    target_track_num: Option<u64>,
+) -> Vec<SeekCue> {
+    let Some(seg) = mkv.segments().first() else {
+        return Vec::new();
+    };
+    let data_off = seg.data_offset();
+    let ts_scale_ns = seg.timestamp_scale_ns().max(1);
+    let collect = |filter_track: Option<u64>| -> Vec<SeekCue> {
+        let mut out = Vec::new();
+        for cp in mkv.cue_points() {
+            let time_secs = (cp.time as f64) * (ts_scale_ns as f64) / 1_000_000_000.0;
+            if !time_secs.is_finite() || time_secs < 0.0 {
+                continue;
+            }
+            let tp = match filter_track {
+                Some(tn) => cp
+                    .track_positions
+                    .iter()
+                    .find(|p| p.track == tn && p.cluster_position.is_some()),
+                None => cp.track_positions.iter().find(|p| p.cluster_position.is_some()),
+            };
+            if let Some(p) = tp
+                && let Some(cpos) = p.cluster_position
+            {
+                out.push(SeekCue {
+                    time_secs,
+                    cluster_off: data_off.saturating_add(cpos),
+                    rel_pos: p.relative_position.unwrap_or(0),
+                });
+            }
+        }
+        out
+    };
+    let mut cues = collect(target_track_num);
+    if cues.is_empty() && target_track_num.is_some() {
+        cues = collect(None);
+    }
+    cues.sort_unstable_by(|a, b| {
+        a.time_secs
+            .total_cmp(&b.time_secs)
+            .then_with(|| a.cluster_off.cmp(&b.cluster_off))
+    });
+    cues.dedup_by(|b, a| (a.time_secs - b.time_secs).abs() < 1e-6 && a.cluster_off == b.cluster_off);
+    cues
+}
+
 struct WebSession {
     container: String,
     streaming_io: Arc<AtomicBool>,
-    demuxer: Box<dyn Demuxer>,
+    demuxer: Box<decode_order::DecodeOrderDemuxer>,
+    standby_demuxer: Option<Box<decode_order::DecodeOrderDemuxer>>,
+    seek_cues: Vec<SeekCue>,
+    deferred_tail_offset: Option<u64>,
+    mkv_layout: Option<MkvLayout>,
+    has_full_mkv_cues: bool,
+    using_synthetic_cues: bool,
+    synthetic_cues_dirty: bool,
     streams: Vec<StreamInfo>,
     mse_cfg: Option<MseVideoConfig>,
     peek_packets: VecDeque<Packet>,
     out_queue: VecDeque<OutItem>,
     frame_pool: Vec<Vec<u8>>,
+    mse_seg_buf: Option<Vec<u8>>,
+    /// Profile 5 RPU state; used only when `mse_cfg` is `DoviSignal::P5Shader`.
+    dovi_p5: dovi_p5::P5Tracker,
     video_idx: Option<u32>,
     /// The stream seeks use: the file's first video stream, whether or not video is being decoded. Matroska Cues
     /// usually index only the video track, so a seek on the audio stream finds nothing and does not move.
@@ -2794,6 +3964,10 @@ struct WebSession {
     video_dec: Option<Box<dyn Decoder>>,
     audio_dec: Option<Box<dyn Decoder>>,
     sub_dec: Option<Box<dyn Decoder>>,
+    dec_video_idx: Option<u32>,
+    dec_audio_idx: Option<u32>,
+    dec_sub_idx: Option<u32>,
+    dec_video_mode: VideoOutputMode,
     audio_mix: Option<(ChannelLayout, StereoMix)>,
     audio_next_pts: Option<f64>,
     audio_left: Vec<f32>,
@@ -2801,17 +3975,29 @@ struct WebSession {
     audio_accum_pts: Option<f64>,
     audio_accum_rate: u32,
     audio_first_flushed: bool,
+    audio_needs_fade_in: bool,
+    audio_mse_enabled: bool,
+    audio_mse_init_rate: u32,
+    audio_mse_seq: u32,
+    audio_mse_next_sample: Option<u64>,
     video_next_pts: f64,
     video_seeded: bool,
     drop_until_keyframe: bool,
+    /// Presentation time of the keyframe a skip resumed at: pictures shown before it are
+    /// open-GOP leading pictures whose references the skip discarded (see `sw_video_pace`).
+    resume_floor_pts: Option<f64>,
     client_clock: f64,
     video_hidden: bool,
     replaying_hidden_gop: bool,
+    hidden_skipped_video: bool,
+    last_emitted_video_pts: Option<f64>,
     hidden_gops: VecDeque<Vec<Packet>>,
+    hidden_replay_pkts: VecDeque<Packet>,
+    hidden_wc_gops: VecDeque<Vec<StashedWcPacket>>,
     hidden_gop_bytes: usize,
     mse_gop: Vec<GopPacket>,
     mse_seq: u32,
-    mse_min_dts: i64,
+    mse_clock: MseClock,
     mse_started: bool,
     seek_target: Option<f64>,
     audio_seek_target: Option<f64>,
@@ -2821,11 +4007,36 @@ struct WebSession {
     controller: controller::PlayerController,
 }
 
+/// Flat C-layout output slot read by the Worker in one pass after `pt_step_fast`,
+/// cutting ~15 per-frame WASM FFI crossings down to 1.
+#[repr(C, align(8))]
+#[derive(Default, Clone, Copy)]
+pub(crate) struct StepSlot {
+    pub(crate) pts: f64,           // byte 0  (f64[0])
+    pub(crate) dur: f64,           // byte 8  (f64[1])
+    pub(crate) max_evict_cap: f64, // byte 16 (f64[2])
+    pub(crate) reserved_f64: f64,  // byte 24 (f64[3])
+    pub(crate) ptr: u32,           // byte 32 (u32[8])
+    pub(crate) len: u32,           // byte 36 (u32[9])
+    pub(crate) w: u32,             // byte 40 (u32[10])
+    pub(crate) h: u32,             // byte 44 (u32[11])
+    pub(crate) x: i32,             // byte 48 (i32[12])
+    pub(crate) y: i32,             // byte 52 (i32[13])
+    pub(crate) cw: u32,            // byte 56 (u32[14])
+    pub(crate) ch: u32,            // byte 60 (u32[15])
+    pub(crate) rate: u32,          // byte 64 (u32[16])
+    pub(crate) samples: u32,       // byte 68 (u32[17])
+    pub(crate) read_req: u32,      // byte 72 (u32[18])
+    pub(crate) yield_flags: u32,   // byte 76 (u32[19])
+    pub(crate) buffered_ahead: u32,// byte 80 (u32[20])
+    pub(crate) reserved_u32: u32,  // byte 84 (u32[21])
+}
+
 #[derive(Default)]
 struct WasmState {
     session: Option<WebSession>,
     json_buf: Vec<u8>,
-    out_buf: Vec<u8>,
+    out_buf: OutBytes,
     out_pts: f64,
     out_dur: f64,
     out_w: u32,
@@ -2836,6 +4047,39 @@ struct WasmState {
     out_ch: u32,
     out_rate: u32,
     out_samples: u32,
+    sub_backfill_offset: u64,
+    sub_backfill_len: u32,
+    step_slot: StepSlot,
+    /// The page's browser decodes Dolby Vision profile 5 (`dvh1.05`) in MSE; set before `pt_open`.
+    native_dovi_p5: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubBackfillResult {
+    Done(usize),
+    NeedRange { offset: u64, len: u32 },
+}
+
+pub(crate) fn compute_sub_backfill_range_len(
+    start_off: u64,
+    prev_read_off: i64,
+    stream_len: u64,
+    media_bps: f64,
+) -> u32 {
+    const MIN_SPAN: u64 = 2 * 1024 * 1024;
+    const MAX_SPAN: u64 = 16 * 1024 * 1024;
+    let rem = stream_len.saturating_sub(start_off);
+    if rem == 0 {
+        return 0;
+    }
+    let desired = if prev_read_off > 0 && (prev_read_off as u64) > start_off {
+        (prev_read_off as u64 - start_off).clamp(MIN_SPAN, MAX_SPAN)
+    } else if media_bps.is_finite() && media_bps > 0.0 {
+        ((media_bps * 6.0) as u64).clamp(MIN_SPAN, MAX_SPAN)
+    } else {
+        4 * 1024 * 1024
+    };
+    desired.min(rem).min(u32::MAX as u64) as u32
 }
 
 thread_local! {
@@ -2843,8 +4087,22 @@ thread_local! {
 }
 
 fn set_json_error(st: &mut WasmState, msg: &str) -> i32 {
-    st.json_buf = json!({ "error": msg }).to_string().into_bytes();
+    let mut s = String::with_capacity(msg.len() + 16);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push('}');
+    st.json_buf = s.into_bytes();
     -1
+}
+
+#[cfg(not(feature = "full"))]
+fn set_needs_full_error(st: &mut WasmState, msg: &str) -> i32 {
+    let mut s = String::with_capacity(msg.len() + 36);
+    s.push_str(r#"{"error":"#);
+    push_json_str(&mut s, msg);
+    s.push_str(r#","needsFull":true}"#);
+    st.json_buf = s.into_bytes();
+    abi::STEP_NEEDS_FULL
 }
 
 fn make_subtitle_cue(cue: &SubtitleCue, pkt_start: f64, pkt_dur: Option<f64>) -> Option<OutItem> {
@@ -2873,7 +4131,8 @@ fn build_webcodecs_hint(
     vs: &StreamInfo,
     mse_cfg: Option<&MseVideoConfig>,
     color: ResolvedVideoColor,
-) -> Option<serde_json::Value> {
+) -> Option<String> {
+    use std::fmt::Write;
     let w = vs.params.width.unwrap_or(0);
     let h = vs.params.height.unwrap_or(0);
     if w == 0 || h == 0 {
@@ -2881,11 +4140,14 @@ fn build_webcodecs_hint(
     }
     let color_space = color.to_webcodecs_color_space();
     if vs.params.codec_id.as_str() == "vp8" {
-        let mut hint = json!({ "codec": "vp8", "width": w, "height": h, "raw": true });
+        let mut s = String::with_capacity(96);
+        let _ = write!(s, r#"{{"codec":"vp8","width":{w},"height":{h},"raw":true"#);
         if let Some(cs) = color_space {
-            hint["colorSpace"] = cs;
+            s.push_str(r#","colorSpace":"#);
+            s.push_str(&cs);
         }
-        return Some(hint);
+        s.push('}');
+        return Some(s);
     }
     let cfg = mse_cfg?;
     let desc_bytes: &[u8] = match cfg.kind {
@@ -2893,21 +4155,20 @@ fn build_webcodecs_hint(
         VideoCodecKind::Vp9 => &[],
         _ => return None,
     };
-    let mut hex = String::with_capacity(desc_bytes.len() * 2);
+    let mut s = String::with_capacity(128 + desc_bytes.len() * 2);
+    s.push_str(r#"{"codec":"#);
+    push_json_str(&mut s, &cfg.codec_string);
+    let _ = write!(s, r#","width":{},"height":{},"descriptionHex":""#, cfg.width, cfg.height);
     for &b in desc_bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+        let _ = write!(s, "{b:02x}");
     }
-    let mut hint = json!({
-        "codec": cfg.codec_string,
-        "width": cfg.width,
-        "height": cfg.height,
-        "descriptionHex": hex,
-    });
+    s.push('"');
     if let Some(cs) = color_space {
-        hint["colorSpace"] = cs;
+        s.push_str(r#","colorSpace":"#);
+        s.push_str(&cs);
     }
-    Some(hint)
+    s.push('}');
+    Some(s)
 }
 
 impl WebSession {
@@ -2929,38 +4190,81 @@ impl WebSession {
         Vec::with_capacity(cap)
     }
 
+    fn active_stream_indices(&self) -> Vec<u32> {
+        let mut active = Vec::with_capacity(3);
+        if let Some(v) = self.video_idx {
+            active.push(v);
+        }
+        if let Some(a) = self.audio_idx {
+            active.push(a);
+        }
+        if let Some(s) = self.sub_idx {
+            active.push(s);
+        }
+        active
+    }
+
     fn recycle_buf(&mut self, mut buf: Vec<u8>) {
-        if buf.capacity() >= 16 * 1024 && self.frame_pool.len() < 6 {
+        let cap = buf.capacity();
+        if self.video_mode == VideoOutputMode::Mse {
+            // Keep at most 1 pooled video fMP4 segment buffer up to 8 MiB so 4K remux segments
+            // reuse linear memory without talc churn, separate from the <= 512 KiB audio pool.
+            if cap > 512 * 1024 {
+                if cap <= 8 * 1024 * 1024
+                    && self.mse_seg_buf.as_ref().is_none_or(|cur| cur.capacity() < cap)
+                {
+                    buf.clear();
+                    self.mse_seg_buf = Some(buf);
+                }
+                return;
+            }
+            if cap >= 16 * 1024 && self.frame_pool.len() < 6 {
+                buf.clear();
+                self.frame_pool.push(buf);
+            }
+            return;
+        }
+        if cap >= 16 * 1024 && self.frame_pool.len() < 6 {
             buf.clear();
             self.frame_pool.push(buf);
         }
     }
 
-    fn rebuild_decoders(&mut self) {
-        let ctx = &*REGISTRY;
-        self.video_dec = None;
-        self.audio_dec = None;
-        self.sub_dec = None;
-        self.video_meta = None;
-        self.audio_meta = None;
-        self.sub_meta = None;
-        self.audio_mix = None;
+    fn reset_stream_playback_state(&mut self) {
         self.audio_next_pts = None;
         self.audio_left.clear();
         self.audio_right.clear();
         self.audio_accum_pts = None;
         self.audio_accum_rate = 0;
         self.audio_first_flushed = false;
+        self.audio_mse_init_rate = 0;
+        self.audio_mse_seq = 0;
+        self.audio_mse_next_sample = None;
         self.preseek_mlp_gop.clear();
         self.video_next_pts = self.seek_target.unwrap_or(0.0);
         self.video_seeded = false;
         self.drop_until_keyframe = false;
+        self.resume_floor_pts = None;
         self.client_clock = self.seek_target.unwrap_or(0.0);
         self.replaying_hidden_gop = false;
+        self.hidden_skipped_video = false;
+        self.last_emitted_video_pts = None;
         self.hidden_gops.clear();
+        self.hidden_wc_gops.clear();
+        self.hidden_replay_pkts.clear();
+        self.controller.hidden_replay_pending = false;
         self.hidden_gop_bytes = 0;
         self.mse_gop.clear();
+        self.mse_seq = 0;
+        self.mse_clock = MseClock::default();
         self.mse_started = false;
+    }
+
+    fn rebuild_video_decoder(&mut self) {
+        self.video_dec = None;
+        self.video_meta = None;
+        self.dec_video_idx = self.video_idx;
+        self.dec_video_mode = self.video_mode;
         if let Some(vi) = self.video_idx
             && let Some(s) = self.stream_info(vi).cloned()
         {
@@ -2998,18 +4302,96 @@ impl WebSession {
                 color,
             });
             if self.video_mode == VideoOutputMode::Software {
-                self.video_dec = ctx.codecs.first_decoder(&s.params).ok();
+                self.video_dec = open_decoder(&s.params);
             }
         }
+    }
+
+    fn rebuild_audio_decoder(&mut self) {
+        self.audio_dec = None;
+        self.audio_meta = None;
+        self.audio_mix = None;
+        self.dec_audio_idx = self.audio_idx;
         if let Some(ai) = self.audio_idx
             && let Some(s) = self.stream_info(ai).cloned()
         {
-            self.audio_dec = ctx.codecs.first_decoder(&s.params).ok();
+            self.audio_dec = open_decoder(&s.params);
+            let is_mlp_family = matches!(s.params.codec_id.as_str(), "truehd" | "mlp");
             self.audio_meta = Some(ActiveAudioMeta {
                 time_base: s.time_base,
                 params: s.params,
+                is_mlp_family,
             });
         }
+    }
+
+    fn rebuild_decoders(&mut self) {
+        self.reset_stream_playback_state();
+        self.rebuild_video_decoder();
+        self.rebuild_audio_decoder();
+        self.rebuild_sub_decoder();
+    }
+
+    /// Resets existing decoders in place via `Decoder::reset()` on same-stream seeks to avoid
+    /// tearing down and reallocating codec tables on every seek, falling back to full rebuild
+    /// only when stream indices/mode changed, a decoder is absent, or `reset()` fails.
+    fn reset_decoders_for_seek(&mut self) {
+        self.reset_stream_playback_state();
+
+        let video_reuse = self.dec_video_idx == self.video_idx
+            && self.dec_video_mode == self.video_mode
+            && (self.video_idx.is_none()
+                || (self.video_meta.is_some()
+                    && (self.video_mode != VideoOutputMode::Software || self.video_dec.is_some())));
+        if video_reuse {
+            if let Some(dec) = self.video_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_video_decoder();
+            }
+        } else {
+            self.rebuild_video_decoder();
+        }
+
+        let audio_reuse = self.dec_audio_idx == self.audio_idx
+            && (self.audio_idx.is_none() || (self.audio_meta.is_some() && self.audio_dec.is_some()));
+        if audio_reuse {
+            if let Some(dec) = self.audio_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_audio_decoder();
+            }
+        } else {
+            self.rebuild_audio_decoder();
+        }
+
+        let sub_is_raw_ass = self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "ass" | "ssa"));
+        let sub_can_reset = !self
+            .sub_meta
+            .as_ref()
+            .is_some_and(|(_, cid)| matches!(cid.as_str(), "sami" | "vplayer"));
+        let sub_reuse = self.dec_sub_idx == self.sub_idx
+            && sub_can_reset
+            && (self.sub_idx.is_none()
+                || (self.sub_meta.is_some() && (self.sub_dec.is_some() || sub_is_raw_ass)));
+        if sub_reuse {
+            if let Some(dec) = self.sub_dec.as_mut()
+                && dec.reset().is_err()
+            {
+                self.rebuild_sub_decoder();
+            }
+        } else {
+            self.rebuild_sub_decoder();
+        }
+    }
+
+    fn rebuild_sub_decoder(&mut self) {
+        self.sub_dec = None;
+        self.sub_meta = None;
+        self.dec_sub_idx = self.sub_idx;
         if let Some(si) = self.sub_idx
             && let Some(s) = self.stream_info(si).cloned()
         {
@@ -3017,20 +4399,307 @@ impl WebSession {
             // (DVD/VobSub, PGS) is authored in the video's frame. Without the video size the
             // decoder paints onto a 720x576 default, and a rect that lives lower or further right
             // — Kung Fu Panda's at 758,709 on a 1920x816 frame — falls outside the canvas, so
-            // every cue comes out empty. Hand the subtitle decoder the picture it belongs to.
+            // every cue comes out empty. Cap the propagated canvas at 1920x1080 (preserving aspect
+            // ratio) so 4K UHD streams keep PGS at native 1080p instead of allocating a 33 MiB canvas.
             let mut params = s.params.clone();
             if let Some(vi) = self.video_idx
                 && let Some(v) = self.stream_info(vi)
             {
-                if let Some(w) = v.params.width.filter(|&w| w > 0) {
-                    params.width = Some(w);
-                }
-                if let Some(h) = v.params.height.filter(|&h| h > 0) {
-                    params.height = Some(h);
+                let vw = v.params.width.filter(|&w| w > 0);
+                let vh = v.params.height.filter(|&h| h > 0);
+                if let (Some(w), Some(h)) = (vw, vh) {
+                    let (sw, sh) = if w > 1920 || h > 1080 {
+                        let scale = (1920.0 / f64::from(w)).min(1080.0 / f64::from(h));
+                        (
+                            ((f64::from(w) * scale).round() as u32).max(1),
+                            ((f64::from(h) * scale).round() as u32).max(1),
+                        )
+                    } else {
+                        (w, h)
+                    };
+                    params.width = Some(sw);
+                    params.height = Some(sh);
+                } else {
+                    if let Some(w) = vw {
+                        params.width = Some(w.min(1920));
+                    }
+                    if let Some(h) = vh {
+                        params.height = Some(h.min(1080));
+                    }
                 }
             }
-            self.sub_dec = ctx.codecs.first_decoder(&params).ok();
+            if matches!(params.codec_id.as_str(), "hdmv_pgs_subtitle" | "pgs") {
+                params.width = params.width.map(|w| w.min(1920));
+                params.height = params.height.map(|h| h.min(1080));
+            }
+            self.sub_dec = open_decoder(&params);
             self.sub_meta = Some((s.time_base, s.params.codec_id.as_str().to_string()));
+        }
+    }
+
+    /// Scans cached RAM blocks (and an optional out-of-band fetched byte slice) for subtitle
+    /// packets in `[from_secs..to_secs]` so enabling/switching subtitles mid-playback shows the
+    /// current dialogue immediately without interrupting video/audio decoding or MSE playback.
+    /// Returns `NeedRange` when the target cluster was evicted from RAM so the Worker can fetch
+    /// that small range asynchronously instead of pausing/seeking `<video>`.
+    fn backfill_subtitles_window(
+        &mut self,
+        from_secs: f64,
+        to_secs: f64,
+        extra_slice: Option<ExtraSlice>,
+    ) -> SubBackfillResult {
+        let Some(si) = self.sub_idx else {
+            return SubBackfillResult::Done(0);
+        };
+        #[cfg(not(feature = "lite"))]
+        {
+            let _ = (si, from_secs, to_secs, extra_slice);
+            return SubBackfillResult::Done(0);
+        }
+        #[cfg(feature = "lite")]
+        {
+            if !matches!(self.container.as_str(), "matroska" | "webm") {
+                return SubBackfillResult::Done(0);
+            }
+            let (prev_read_off, prev_seek_off, prev_posted) =
+                controller::CACHE.with(|c| {
+                    let cache = c.borrow();
+                    (
+                        cache.last_read_offset,
+                        cache.last_seek_offset,
+                        cache.last_posted_block,
+                    )
+                });
+            let prev_streaming = self.streaming_io.swap(false, Ordering::Relaxed);
+            let miss_tracker = Arc::new(AtomicU64::new(u64::MAX));
+            let mut src = HttpRangeSource::new_cache_only(Arc::clone(&self.streaming_io));
+            let stream_len = src.len;
+            src.miss_offset = Some(Arc::clone(&miss_tracker));
+            src.extra_slice = extra_slice.clone();
+            let defer = (stream_len > DEFER_TAIL_CUTOFF)
+                .then(|| Arc::new(DeferTailState::new(DEFER_TAIL_CUTOFF)));
+            if let Some(d) = defer.as_ref() {
+                src.defer_tail = Some(Arc::clone(d));
+            }
+            let offset_available = |off: u64| -> bool {
+                if let Some(extra) = &extra_slice
+                    && off >= extra.base()
+                    && off < extra.base().saturating_add(extra.len() as u64)
+                {
+                    return true;
+                }
+                controller::CACHE.with(|c| c.borrow().has_cached_offset(off))
+            };
+            // For huge-Cues MKVs (where EOF Cues exceed the deferred tail cutoff and aren't in
+            // RAM cache), inject the matching synthetic SeekCue from `self.seek_cues` (or Cluster 0
+            // near t=0) so `mkv.seek_to` jumps straight into cached RAM or out-of-band slice bytes.
+            let mut target_seek_secs = from_secs.max(0.0);
+            let mut synth_overlay: Option<Arc<SyntheticOverlay>> = None;
+            let tail_in_ram = controller::CACHE.with(|c| c.borrow().has_tail_probe());
+            let mut evicted_cue_off: Option<u64> = None;
+            if (!self.has_full_mkv_cues || !tail_in_ram || extra_slice.is_some())
+                && let Some(layout) = self.mkv_layout
+            {
+                let mut matched_cue = if target_seek_secs <= 1.0
+                    && let Some(first_off) = layout.first_cluster_off
+                {
+                    Some(SeekCue {
+                        time_secs: 0.0,
+                        cluster_off: first_off,
+                        rel_pos: 0,
+                    })
+                } else if !self.seek_cues.is_empty() {
+                    let limit = target_seek_secs + 0.05;
+                    let idx = self.seek_cues.partition_point(|c| c.time_secs <= limit);
+                    idx.checked_sub(1)
+                        .map(|i| self.seek_cues[i])
+                        .filter(|c| (target_seek_secs - c.time_secs) <= 30.0)
+                } else {
+                    None
+                };
+                if let Some(cue) = matched_cue
+                    && !offset_available(cue.cluster_off)
+                {
+                    if extra_slice.is_none()
+                        && cue.cluster_off >= layout.segment_data_off
+                        && cue.cluster_off < stream_len
+                    {
+                        evicted_cue_off = Some(cue.cluster_off);
+                    }
+                    matched_cue = None;
+                }
+                if evicted_cue_off.is_none()
+                    && matched_cue.is_none()
+                    && let Some(extra) = &extra_slice
+                    && extra.base() >= layout.segment_data_off
+                {
+                    matched_cue = Some(SeekCue {
+                        time_secs: target_seek_secs,
+                        cluster_off: extra.base(),
+                        rel_pos: 0,
+                    });
+                }
+                if evicted_cue_off.is_none()
+                    && matched_cue.is_none()
+                    && (!self.has_full_mkv_cues || !tail_in_ram)
+                    && let Some(cluster_off) = controller::CACHE
+                        .with(|c| c.borrow().find_earliest_cached_mkv_cluster(layout.segment_data_off))
+                {
+                    matched_cue = Some(SeekCue {
+                        time_secs: target_seek_secs,
+                        cluster_off,
+                        rel_pos: 0,
+                    });
+                }
+                if evicted_cue_off.is_none()
+                    && (!self.has_full_mkv_cues || !tail_in_ram)
+                    && let Some(cue) = matched_cue
+                    && cue.cluster_off >= layout.segment_data_off
+                {
+                    let track_num = if layout.video_track_num > 0 {
+                        layout.video_track_num
+                    } else {
+                        layout.seek_track_num.max(1)
+                    };
+                    let cues_elem = build_synthetic_mkv_cues(
+                        layout.segment_data_off,
+                        layout.timecode_scale_ns,
+                        track_num,
+                        &[cue],
+                    );
+                    let spec = if let Some(cues_off) = layout.cues_seek_off
+                        && cues_off.saturating_add(cues_elem.len() as u64) <= stream_len
+                    {
+                        Some((cues_off, cues_elem))
+                    } else if let Some(sh2_off) = layout.secondary_seek_head_off {
+                        let sh2 = build_synthetic_seekhead_with_cues(
+                            layout.segment_data_off,
+                            sh2_off,
+                            &cues_elem,
+                        );
+                        (sh2_off.saturating_add(sh2.len() as u64) <= stream_len)
+                            .then_some((sh2_off, sh2))
+                    } else if let Some((void_start, void_len)) = layout.void_slot {
+                        build_synthetic_void_overlay(void_len, &cues_elem)
+                            .map(|buf| (void_start, buf))
+                    } else {
+                        None
+                    };
+                    if let Some((start, data)) = spec {
+                        let ov = Arc::new(SyntheticOverlay::new(start, data));
+                        src.overlay = Some(Arc::clone(&ov));
+                        synth_overlay = Some(ov);
+                        target_seek_secs = cue.time_secs;
+                    }
+                }
+            }
+            if let Some(miss_off) = evicted_cue_off {
+                self.streaming_io.store(prev_streaming, Ordering::Relaxed);
+                controller::CACHE.with(|c| {
+                    let mut cache = c.borrow_mut();
+                    cache.last_read_offset = prev_read_off;
+                    cache.last_seek_offset = prev_seek_off;
+                    cache.last_posted_block = prev_posted;
+                });
+                let len = compute_sub_backfill_range_len(
+                    miss_off,
+                    prev_read_off,
+                    stream_len,
+                    self.controller.media_bps,
+                );
+                return if len > 0 {
+                    SubBackfillResult::NeedRange {
+                        offset: miss_off,
+                        len,
+                    }
+                } else {
+                    SubBackfillResult::Done(0)
+                };
+            }
+            #[cfg(feature = "full")]
+            let codecs = &FULL_REGISTRY.codecs;
+            #[cfg(not(feature = "full"))]
+            let codecs = &CORE_REGISTRY.codecs;
+            let mut added = 0usize;
+            let open_res = oxideav_mkv::demux::open_typed(Box::new(src), codecs);
+            if let Some(ov) = synth_overlay.as_ref() {
+                ov.active.store(false, Ordering::Relaxed);
+            }
+            if let Some(d) = defer.as_ref() {
+                d.active.store(false, Ordering::Relaxed);
+            }
+            if let Ok(mut mkv) = open_res {
+                mkv.set_seek_precision(oxideav_mkv::demux::SeekPrecision::Index);
+                let seek_stream = self.seek_idx.unwrap_or(si);
+                let seek_tb = self
+                    .stream_info(seek_stream)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                let sub_tb = self
+                    .stream_info(si)
+                    .map(|s| s.time_base)
+                    .filter(|tb| tb.is_valid())
+                    .unwrap_or_else(|| TimeBase::new(1, 1000));
+                mkv.set_active_streams(&[si]);
+                let _ = mkv.seek_to(seek_stream, seek_tb.ticks_of(target_seek_secs));
+                let before_len = self.out_queue.len();
+                let mut seen = 0usize;
+                while seen < 512 && self.out_queue.len().saturating_sub(before_len) < 16 {
+                    let Ok(pkt) = mkv.next_packet() else { break };
+                    seen += 1;
+                    if pkt.stream_index != si {
+                        continue;
+                    }
+                    let pts_secs = pkt
+                        .pts
+                        .or(pkt.dts)
+                        .map(|t| sub_tb.seconds_of(t))
+                        .unwrap_or(from_secs);
+                    if pts_secs > to_secs {
+                        break;
+                    }
+                    if pts_secs < from_secs - 5.0 {
+                        continue;
+                    }
+                    self.handle_sub_packet(pkt);
+                }
+                if self.out_queue.len() > before_len + 16 {
+                    self.out_queue.truncate(before_len + 16);
+                }
+                added = self.out_queue.len().saturating_sub(before_len);
+                // Move newly backfilled subtitles to the front so the worker can pop them immediately
+                // without waiting for video/audio items ahead of them.
+                if added > 0 && before_len > 0 {
+                    let mut backfilled = self.out_queue.split_off(before_len);
+                    while let Some(item) = backfilled.pop_back() {
+                        self.out_queue.push_front(item);
+                    }
+                }
+            }
+            self.streaming_io.store(prev_streaming, Ordering::Relaxed);
+            controller::CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache.last_read_offset = prev_read_off;
+                cache.last_seek_offset = prev_seek_off;
+                cache.last_posted_block = prev_posted;
+            });
+            if added == 0 && extra_slice.is_none() {
+                let miss = miss_tracker.load(Ordering::Relaxed);
+                let min_data_off = self.mkv_layout.map_or(0, |l| l.segment_data_off);
+                if miss != u64::MAX && miss >= min_data_off && miss < stream_len {
+                    let len = compute_sub_backfill_range_len(
+                        miss,
+                        prev_read_off,
+                        stream_len,
+                        self.controller.media_bps,
+                    );
+                    if len > 0 {
+                        return SubBackfillResult::NeedRange { offset: miss, len };
+                    }
+                }
+            }
+            SubBackfillResult::Done(added)
         }
     }
 
@@ -3046,22 +4715,100 @@ impl WebSession {
         }
         if hidden {
             if self.video_mode == VideoOutputMode::Software {
-                self.hidden_gops.clear();
-                self.hidden_gop_bytes = 0;
+                self.replaying_hidden_gop = false;
+                self.hidden_skipped_video = false;
+                let pending = std::mem::take(&mut self.hidden_replay_pkts);
+                self.controller.hidden_replay_pending = false;
+                // Preserve the active visible GOP (already in hidden_gops) plus all queued
+                // incremental-replay packets so mid-GOP hides and rapid hide -> show -> hide
+                // transitions never drop the active GOP tail or already-demuxed keyframes.
+                for pkt in pending {
+                    self.hidden_skipped_video = true;
+                    self.stash_hidden_gop_packet(pkt);
+                }
             }
             return;
         }
+        if self.video_mode == VideoOutputMode::WebCodecs {
+            while self.hidden_wc_gops.len() >= 2
+                && self.hidden_wc_gops[1]
+                    .first()
+                    .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            let replay: Vec<StashedWcPacket> = self.hidden_wc_gops.iter().flatten().cloned().collect();
+            while self.hidden_wc_gops.len() > 1 {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if self.hidden_gop_bytes > 12 * 1024 * 1024 {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
+            self.mse_started = false;
+            for p in replay {
+                if !self.mse_started {
+                    if !p.keyframe {
+                        continue;
+                    }
+                    self.mse_started = true;
+                }
+                self.video_next_pts = p.pts_secs + p.dur;
+                self.out_queue.push_back(OutItem::VideoPacket {
+                    data: p.data,
+                    pts: p.pts_secs,
+                    dur: p.dur,
+                    keyframe: p.keyframe,
+                });
+            }
+            return;
+        }
+        if self.video_mode == VideoOutputMode::Software && !self.hidden_skipped_video {
+            // No video packets arrived while hidden, so the software decoder is still contiguous.
+            while self.hidden_gops.len() > 1 {
+                if let Some(old) = self.hidden_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if self.hidden_gop_bytes > 12 * 1024 * 1024 {
+                self.hidden_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
+            if let Some(last_pts) = self.controller.last_video_pts {
+                let remaining = (last_pts - self.client_clock).max(0.0);
+                if self.controller.queued_video_sec > remaining {
+                    self.controller.queued_video_sec = remaining;
+                }
+            }
+            return;
+        }
+        self.hidden_skipped_video = false;
         while self.hidden_gops.len() >= 2
             && self.hidden_gops[1]
                 .first()
                 .and_then(|p| self.pkt_secs(p))
                 .is_some_and(|s| s <= self.client_clock + 0.02)
         {
-            self.hidden_gops.pop_front();
+            if let Some(old) = self.hidden_gops.pop_front() {
+                let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+            }
         }
-        let mut gop: Vec<Packet> = self.hidden_gops.iter().flatten().cloned().collect();
-        if gop.is_empty() {
+        let hidden = std::mem::take(&mut self.hidden_gops);
+        self.hidden_gop_bytes = 0;
+        let has_packets = hidden.iter().any(|g| !g.is_empty());
+        if !has_packets {
             if self.video_mode == VideoOutputMode::Software {
+                self.hidden_replay_pkts.clear();
+                self.replaying_hidden_gop = false;
+                self.controller.hidden_replay_pending = false;
                 self.drop_until_keyframe = true;
                 self.video_seeded = false;
             }
@@ -3069,22 +4816,105 @@ impl WebSession {
         }
         if self.video_mode == VideoOutputMode::Software {
             if let Some(dec) = self.video_dec.as_mut() {
-                let _ = dec.flush();
+                drop(dec.flush());
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
-            self.replaying_hidden_gop = true;
-            for pkt in gop.drain(..) {
-                self.handle_video_packet(pkt);
+            self.hidden_replay_pkts.clear();
+            let total_pkts: usize = hidden.iter().map(Vec::len).sum();
+            self.hidden_replay_pkts.reserve(total_pkts);
+            for pkt in hidden.into_iter().flatten() {
+                self.hidden_replay_pkts.push_back(pkt);
             }
-            self.replaying_hidden_gop = false;
-        } else if self.video_mode == VideoOutputMode::WebCodecs {
-            self.mse_started = false;
-            self.replaying_hidden_gop = true;
-            for pkt in gop.drain(..) {
-                self.handle_video_packet(pkt);
+            self.replaying_hidden_gop = !self.hidden_replay_pkts.is_empty();
+            self.controller.hidden_replay_pending = self.replaying_hidden_gop;
+            // Clamp any stale pre-hide video queue credit against the live clock so pump() starts
+            // decoding the active GOP immediately without waiting for the 250 ms creditTimer tick.
+            if let Some(last_pts) = self.controller.last_video_pts {
+                let remaining = (last_pts - self.client_clock).max(0.0);
+                if self.controller.queued_video_sec > remaining {
+                    self.controller.queued_video_sec = remaining;
+                }
             }
-            self.replaying_hidden_gop = false;
+        }
+    }
+
+    /// Drops fully expired leading GOPs from `hidden_replay_pkts` if playback has already moved
+    /// past a later queued keyframe while still chewing pre-clock reference frames.
+    fn skip_stale_hidden_replay_gops(&mut self) {
+        let Some(tb) = self.video_meta.as_ref().map(|vm| vm.time_base) else {
+            return;
+        };
+        let drop_n = Self::stale_hidden_replay_prefix(&self.hidden_replay_pkts, tb, self.client_clock);
+        if drop_n > 0 {
+            self.hidden_replay_pkts.drain(..drop_n);
+            self.hidden_gops.clear();
+            self.hidden_gop_bytes = 0;
+            if let Some(dec) = self.video_dec.as_mut() {
+                drop(dec.flush());
+            }
+            self.video_seeded = false;
+        }
+    }
+
+    fn stash_hidden_wc_packet(&mut self, pkt: StashedWcPacket) {
+        let (max_gops, max_bytes) = if self.video_hidden {
+            (MAX_HIDDEN_GOPS, 64 * 1024 * 1024usize)
+        } else {
+            (1usize, 12 * 1024 * 1024usize)
+        };
+        if pkt.keyframe {
+            while self.hidden_wc_gops.len() >= 2
+                && self.hidden_wc_gops[1]
+                    .first()
+                    .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if pkt.pts_secs <= self.client_clock + 0.02 {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
+            while self.hidden_wc_gops.len() >= max_gops
+                || (self.hidden_wc_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > max_bytes)
+            {
+                if let Some(old) = self.hidden_wc_gops.pop_front() {
+                    let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                }
+            }
+            if pkt.data.len() <= max_bytes {
+                self.hidden_gop_bytes += pkt.data.len();
+                self.hidden_wc_gops.push_back(vec![pkt]);
+            }
+        } else {
+            if self.video_hidden && self.hidden_gop_bytes + pkt.data.len() > max_bytes {
+                while self.hidden_wc_gops.len() >= 2
+                    && self.hidden_wc_gops[1]
+                        .first()
+                        .is_some_and(|p| p.pts_secs <= self.client_clock + 0.02)
+                {
+                    if let Some(old) = self.hidden_wc_gops.pop_front() {
+                        let dropped: usize = old.iter().map(|p| p.data.len()).sum();
+                        self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    }
+                }
+            }
+            if let Some(cur) = self.hidden_wc_gops.back()
+                && cur.len() < MAX_GOP_PKTS
+                && self.hidden_gop_bytes + pkt.data.len() <= max_bytes
+            {
+                self.hidden_gop_bytes += pkt.data.len();
+                if let Some(last) = self.hidden_wc_gops.back_mut() {
+                    last.push(pkt);
+                }
+            } else if !self.video_hidden {
+                self.hidden_wc_gops.clear();
+                self.hidden_gop_bytes = 0;
+            }
         }
     }
 
@@ -3093,50 +4923,131 @@ impl WebSession {
         pkt.pts.or(pkt.dts).filter(|_| tb.is_valid()).map(|t| tb.seconds_of(t).max(0.0))
     }
 
-    fn stash_hidden_gop_packet(&mut self, pkt: Packet) {
-        const MAX_HIDDEN_BYTES: usize = 48 * 1024 * 1024;
-        if pkt.flags.keyframe {
-            // Audio buffers up to 5 s ahead while hidden; on 1 s Blu-ray GOPs that spans several keyframes,
-            // so keep every GOP from the active keyframe at client_clock forward and drop only spent ones.
-            while self.hidden_gops.len() >= 2
-                && self.hidden_gops[1]
+    /// Returns how many leading packets in `pkts` belong to already-expired GOPs when the front packet
+    /// is still pre-clock (`< client_clock - 0.085`) and a later keyframe is already `<= client_clock + 0.02`.
+    fn stale_hidden_replay_prefix(pkts: &VecDeque<Packet>, tb: TimeBase, client_clock: f64) -> usize {
+        if !tb.is_valid() || pkts.len() < 2 {
+            return 0;
+        }
+        let pkt_secs = |p: &Packet| p.pts.or(p.dts).map(|t| tb.seconds_of(t).max(0.0));
+        let Some(front_secs) = pkts.front().and_then(pkt_secs) else {
+            return 0;
+        };
+        if front_secs + 0.085 >= client_clock {
+            return 0;
+        }
+        let mut latest_key = 0usize;
+        for (i, pkt) in pkts.iter().enumerate().skip(1) {
+            if pkt.flags.keyframe
+                && pkt_secs(pkt).is_some_and(|s| s <= client_clock + 0.02)
+            {
+                latest_key = i;
+            }
+        }
+        latest_key
+    }
+
+    fn stash_sw_gop_packet_inner(
+        gops: &mut VecDeque<Vec<Packet>>,
+        total_bytes: &mut usize,
+        pkt: Packet,
+        tb: Option<TimeBase>,
+        client_clock: f64,
+        hidden: bool,
+    ) {
+        let (max_gops, max_bytes) = if hidden {
+            (MAX_HIDDEN_GOPS, 64 * 1024 * 1024usize)
+        } else {
+            (1usize, 12 * 1024 * 1024usize)
+        };
+        let pkt_secs = |p: &Packet| {
+            tb.filter(|t| t.is_valid())
+                .and_then(|t| p.pts.or(p.dts).map(|ts| t.seconds_of(ts).max(0.0)))
+        };
+        let prune_expired = |gops: &mut VecDeque<Vec<Packet>>, total_bytes: &mut usize| {
+            while gops.len() >= 2
+                && gops[1]
                     .first()
-                    .and_then(|p| self.pkt_secs(p))
-                    .is_some_and(|s| s <= self.client_clock + 0.02)
+                    .and_then(pkt_secs)
+                    .is_some_and(|s| s <= client_clock + 0.02)
             {
-                if let Some(old) = self.hidden_gops.pop_front() {
+                if let Some(old) = gops.pop_front() {
                     let dropped: usize = old.iter().map(|p| p.data.len()).sum();
-                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    *total_bytes = total_bytes.saturating_sub(dropped);
                 }
             }
-            if self.pkt_secs(&pkt).is_some_and(|s| s <= self.client_clock + 0.02) {
-                self.hidden_gops.clear();
-                self.hidden_gop_bytes = 0;
+        };
+        if pkt.flags.keyframe {
+            if !hidden {
+                gops.clear();
+                *total_bytes = 0;
+                if pkt.data.len() <= max_bytes {
+                    *total_bytes = pkt.data.len();
+                    gops.push_back(vec![pkt]);
+                }
+                return;
             }
-            while self.hidden_gops.len() >= MAX_HIDDEN_GOPS
-                || (self.hidden_gops.len() >= 2 && self.hidden_gop_bytes + pkt.data.len() > MAX_HIDDEN_BYTES)
+            // Audio buffers up to 6.5 s ahead while hidden; short-GOP Blu-ray/VC-1 scenes can
+            // emit 15-40+ keyframes in that window, so keep every GOP from the active keyframe
+            // at client_clock forward and prune only expired ones.
+            prune_expired(gops, total_bytes);
+            if pkt_secs(&pkt).is_some_and(|s| s <= client_clock + 0.02) {
+                gops.clear();
+                *total_bytes = 0;
+            }
+            while gops.len() >= max_gops
+                || (gops.len() >= 2 && *total_bytes + pkt.data.len() > max_bytes)
             {
-                if let Some(old) = self.hidden_gops.pop_front() {
+                if let Some(old) = gops.pop_front() {
                     let dropped: usize = old.iter().map(|p| p.data.len()).sum();
-                    self.hidden_gop_bytes = self.hidden_gop_bytes.saturating_sub(dropped);
+                    *total_bytes = total_bytes.saturating_sub(dropped);
                 }
             }
-            self.hidden_gop_bytes += pkt.data.len();
-            self.hidden_gops.push_back(vec![pkt]);
-        } else if let Some(cur) = self.hidden_gops.back()
-            && cur.len() < MAX_GOP_PKTS
-            && self.hidden_gop_bytes + pkt.data.len() <= MAX_HIDDEN_BYTES
-        {
-            self.hidden_gop_bytes += pkt.data.len();
-            if let Some(last) = self.hidden_gops.back_mut() {
-                last.push(pkt);
+            if pkt.data.len() <= max_bytes {
+                *total_bytes += pkt.data.len();
+                gops.push_back(vec![pkt]);
             }
         } else {
-            self.hidden_gops.clear();
-            self.hidden_gop_bytes = 0;
-            self.drop_until_keyframe = true;
-            self.video_seeded = false;
+            if hidden && *total_bytes + pkt.data.len() > max_bytes {
+                prune_expired(gops, total_bytes);
+            }
+            if let Some(cur) = gops.back()
+                && cur.len() < MAX_GOP_PKTS
+                && *total_bytes + pkt.data.len() <= max_bytes
+            {
+                *total_bytes += pkt.data.len();
+                if let Some(last) = gops.back_mut() {
+                    last.push(pkt);
+                }
+            } else if !hidden {
+                gops.clear();
+                *total_bytes = 0;
+            }
         }
+    }
+
+    fn stash_hidden_gop_packet(&mut self, pkt: Packet) {
+        let tb = self.video_meta.as_ref().map(|vm| vm.time_base);
+        Self::stash_sw_gop_packet_inner(
+            &mut self.hidden_gops,
+            &mut self.hidden_gop_bytes,
+            pkt,
+            tb,
+            self.client_clock,
+            true,
+        );
+    }
+
+    fn stash_visible_sw_gop_packet(&mut self, pkt: Packet) {
+        let tb = self.video_meta.as_ref().map(|vm| vm.time_base);
+        Self::stash_sw_gop_packet_inner(
+            &mut self.hidden_gops,
+            &mut self.hidden_gop_bytes,
+            pkt,
+            tb,
+            self.client_clock,
+            false,
+        );
     }
 
     fn flush_audio_accum(&mut self) {
@@ -3144,12 +5055,69 @@ impl WebSession {
         if frames > 0
             && let Some(pts) = self.audio_accum_pts.take()
         {
+            let rate = self.audio_accum_rate;
+            if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse && rate > 0 {
+                if frames < flac_fmp4::FLAC_MIN_BLOCK_SAMPLES {
+                    if !self.demux_eof {
+                        // Hold sub-16-sample fragments until more PCM arrives.
+                        self.audio_accum_pts = Some(pts);
+                        return;
+                    }
+                    self.audio_left.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                    self.audio_right.resize(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES, 0.0);
+                }
+                if self.audio_needs_fade_in {
+                    apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                    self.audio_needs_fade_in = false;
+                }
+                if self.audio_mse_init_rate != rate {
+                    let init = flac_fmp4::build_flac_fmp4_init(rate, 2, 16);
+                    self.audio_mse_init_rate = rate;
+                    self.audio_mse_seq = 0;
+                    self.audio_mse_next_sample = None;
+                    self.out_queue.push_back(OutItem::MseAudioInit { data: init, rate });
+                }
+                let pts_sample = (pts.max(0.0) * f64::from(rate)).round() as u64;
+                let jitter_tol = u64::from((rate / 20).max(1));
+                let base_sample = match self.audio_mse_next_sample {
+                    Some(expected) if expected.abs_diff(pts_sample) <= jitter_tol => expected,
+                    _ => pts_sample,
+                };
+                let next_seq = self.audio_mse_seq.saturating_add(1);
+                let mut seg_buf = self.take_pooled_buf(self.audio_left.len() * 4 + 256);
+                if let Some((start, end, count)) = flac_fmp4::build_flac_fmp4_segment_into(
+                    next_seq,
+                    base_sample,
+                    &self.audio_left,
+                    &self.audio_right,
+                    rate,
+                    &mut seg_buf,
+                ) {
+                    self.audio_mse_seq = next_seq;
+                    self.audio_mse_next_sample = Some(base_sample.saturating_add(u64::from(count)));
+                    self.out_queue.push_back(OutItem::MseAudioSegment {
+                        data: seg_buf,
+                        start,
+                        end,
+                        rate,
+                        frames: count,
+                    });
+                } else {
+                    self.recycle_buf(seg_buf);
+                }
+                self.audio_left.clear();
+                self.audio_right.clear();
+                return;
+            }
+            if self.audio_needs_fade_in {
+                apply_audio_fade_in(&mut self.audio_left, &mut self.audio_right, rate);
+                self.audio_needs_fade_in = false;
+            }
             let byte_len = frames * 2 * 4;
             let mut out = self.take_pooled_buf(byte_len);
             ffi::pack_audio_f32(&mut out, &self.audio_left, &self.audio_right);
             self.audio_left.clear();
             self.audio_right.clear();
-            let rate = self.audio_accum_rate;
             self.out_queue.push_back(OutItem::AudioPlanarF32 {
                 data: out,
                 pts,
@@ -3162,6 +5130,11 @@ impl WebSession {
         }
     }
 
+    fn push_video_item(&mut self, item: OutItem, pts: f64) {
+        self.last_emitted_video_pts = Some(self.last_emitted_video_pts.map_or(pts, |prev| prev.max(pts)));
+        self.out_queue.push_back(item);
+    }
+
     fn convert_and_push_video(&mut self, vf: &VideoFrame, pts: f64, w: u32, h: u32, fmt: PixelFormat) {
         if let Some(target) = self.seek_target {
             if pts + 0.025 < target {
@@ -3172,6 +5145,11 @@ impl WebSession {
         if self.video_hidden || (self.client_clock > 0.25 && pts + 0.085 < self.client_clock) {
             return;
         }
+        if self.replaying_hidden_gop
+            && self.last_emitted_video_pts.is_some_and(|lp| pts <= lp + 0.005)
+        {
+            return;
+        }
         let wu = w as usize;
         let hu = h as usize;
         let cwu = (wu + 1) / 2;
@@ -3179,12 +5157,21 @@ impl WebSession {
         let y_len = wu * hu;
         let c_len = cwu * chu;
         let total_yuv = y_len + c_len * 2;
-        let frame_color = self
-            .video_idx
-            .and_then(|vi| self.stream_info(vi))
-            .map(|s| resolve_video_color(&s.params, None, vf.color_signal(), Some(fmt)))
-            .or_else(|| self.video_meta.as_ref().map(|vm| vm.color))
-            .unwrap_or_default();
+        // Use cached stream color unless the decoded picture carries explicit VUI/color overrides
+        // or a full-range YUVJ pixel format, avoiding per-frame H.264/HEVC SPS re-parsing.
+        let cached_color = self.video_meta.map(|vm| vm.color).unwrap_or_default();
+        let is_yuvj = matches!(
+            fmt,
+            PixelFormat::YuvJ420P | PixelFormat::YuvJ422P | PixelFormat::YuvJ444P
+        );
+        let frame_color = if vf.color_signal().is_some() || (is_yuvj && !cached_color.full_range) {
+            self.video_idx
+                .and_then(|vi| self.stream_info(vi))
+                .map(|s| resolve_video_color(&s.params, None, vf.color_signal(), Some(fmt)))
+                .unwrap_or(cached_color)
+        } else {
+            cached_color
+        };
         let matrix_id = frame_color.matrix_id;
         let full_range = frame_color.full_range;
 
@@ -3195,14 +5182,17 @@ impl WebSession {
                 && pack_plane_8(&vf.planes[2], cwu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -3212,14 +5202,17 @@ impl WebSession {
             pack_plane_10_to_8(&vf.planes[1], cwu, chu, &mut packed);
             pack_plane_10_to_8(&vf.planes[2], cwu, chu, &mut packed);
             if packed.len() == total_yuv {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -3230,14 +5223,17 @@ impl WebSession {
                 && subsample_422_chroma(&vf.planes[2], cwu, hu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
@@ -3248,37 +5244,47 @@ impl WebSession {
                 && subsample_444_chroma(&vf.planes[2], wu, hu, cwu, chu, &mut packed)
                 && packed.len() == total_yuv
             {
-                self.out_queue.push_back(OutItem::VideoYuv420 {
-                    data: packed,
+                self.push_video_item(
+                    OutItem::VideoYuv420 {
+                        data: packed,
+                        pts,
+                        w,
+                        h,
+                        matrix_id,
+                        full_range,
+                    },
                     pts,
-                    w,
-                    h,
-                    matrix_id,
-                    full_range,
-                });
+                );
                 return;
             }
             self.recycle_buf(packed);
         }
 
-        let info = FrameInfo::new(fmt, w, h);
-        let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
-        let converted = oxideav_pixfmt::convert(vf, info, PixelFormat::Rgba, &opts);
-        if let Ok(rgba_frame) = converted
-            && let Some(plane) = rgba_frame.planes.first()
+        #[cfg(feature = "software")]
         {
-            let row_bytes = wu * 4;
-            let mut tight = self.take_pooled_buf(row_bytes * hu);
-            if pack_plane_8(plane, row_bytes, hu, &mut tight) && tight.len() == row_bytes * hu {
-                self.out_queue.push_back(OutItem::VideoRgba { data: tight, pts, w, h });
-            } else {
-                self.recycle_buf(tight);
+            let info = FrameInfo::new(fmt, w, h);
+            let opts = ConvertOptions::new().with_color_space(frame_color.pixfmt_color_space());
+            let converted = oxideav_pixfmt::convert(vf, info, PixelFormat::Rgba, &opts);
+            if let Ok(rgba_frame) = converted
+                && let Some(plane) = rgba_frame.planes.first()
+            {
+                let row_bytes = wu * 4;
+                let mut tight = self.take_pooled_buf(row_bytes * hu);
+                if pack_plane_8(plane, row_bytes, hu, &mut tight) && tight.len() == row_bytes * hu {
+                    self.push_video_item(OutItem::VideoRgba { data: tight, pts, w, h }, pts);
+                } else {
+                    self.recycle_buf(tight);
+                }
             }
+        }
+        #[cfg(not(feature = "software"))]
+        {
+            let _ = (vf, pts, fmt, frame_color);
         }
     }
 
     fn handle_video_packet(&mut self, pkt: Packet) {
-        let Some(vm) = self.video_meta.clone() else { return };
+        let Some(vm) = self.video_meta else { return };
         let tb = vm.time_base;
 
         if self.video_mode == VideoOutputMode::Mse {
@@ -3296,7 +5302,7 @@ impl WebSession {
                     return;
                 }
                 self.mse_started = true;
-                self.mse_min_dts = pts_90k;
+                self.mse_clock = MseClock::starting_at(pts_90k);
             }
             let data_4byte = to_fmp4_sample_bytes(pkt.data, framing, kind);
             if !data_4byte.is_empty() {
@@ -3306,43 +5312,43 @@ impl WebSession {
                     data_4byte,
                 });
             }
-            let (min_emit, lookahead) = if self.mse_seq == 0 { (8usize, 8usize) } else { (16usize, 8usize) };
-            if self.mse_gop.len() >= min_emit + lookahead {
-                let max_k = self.mse_gop.len() - lookahead;
-                let mut cut = (min_emit..=max_k).find(|&k| {
-                    let max_before = self.mse_gop[..k].iter().map(|p| p.pts_90k).max().unwrap_or(0);
-                    let min_after = self.mse_gop[k..].iter().map(|p| p.pts_90k).min().unwrap_or(i64::MAX);
-                    max_before < min_after
-                });
-                if cut.is_none() && self.mse_gop.len() >= 64 {
-                    cut = Some(min_emit);
+            let sps_reorder = self
+                .video_idx
+                .map_or(0, |vi| self.demuxer.reorder_depth(vi))
+                .min(8);
+            let (base_min_emit, lookahead) = mse_segment_window(self.mse_seq, sps_reorder);
+            let min_emit = effective_mse_min_emit(self.mse_seq, base_min_emit, &self.mse_gop);
+            let frame_ticks_90k = self.mse_cfg.as_ref().map_or(0, |c| c.frame_ticks_90k);
+            let early_contig_cut = (self.mse_seq <= 3
+                && self.mse_gop.len() >= min_emit.max(2)
+                && is_contiguous_pts_prefix(&self.mse_gop, self.mse_clock.pts, frame_ticks_90k))
+            .then_some(self.mse_gop.len());
+            if let Some(emit_n) = find_mse_cut(&self.mse_gop, min_emit, lookahead).or(early_contig_cut) {
+                let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
+                let key_ms = chunk
+                    .iter()
+                    .filter(|p| p.sync)
+                    .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                self.mse_seq = self.mse_seq.wrapping_add(1);
+                let seg_buf = self.mse_seg_buf.take().unwrap_or_default();
+                if self.mse_cfg.as_ref().is_some_and(MseVideoConfig::is_dovi_p5)
+                    && let Some(bytes) = dovi_p5_params_bytes(&mut self.dovi_p5, &chunk)
+                {
+                    self.out_queue.push_back(OutItem::DoviP5Params(bytes));
                 }
-                if let Some(emit_n) = cut {
-                    let chunk: Vec<GopPacket> = self.mse_gop.drain(..emit_n).collect();
-                    let key_ms = chunk
-                        .iter()
-                        .filter(|p| p.sync)
-                        .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
-                        .min()
-                        .unwrap_or(u32::MAX);
-                    self.mse_seq = self.mse_seq.wrapping_add(1);
-                    if let Some(cfg) = self.mse_cfg.as_ref()
-                        && let Some((seg, start, end)) =
-                            cfg.media_segment(self.mse_seq, &chunk, &self.mse_gop, &mut self.mse_min_dts)
-                    {
-                        self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
-                    }
+                if let Some(cfg) = self.mse_cfg.as_ref()
+                    && let Some((seg, start, end)) = cfg.media_segment_into(
+                        self.mse_seq,
+                        &chunk,
+                        &self.mse_gop,
+                        &mut self.mse_clock,
+                        seg_buf,
+                    )
+                {
+                    self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
-            }
-            return;
-        }
-
-        if self.video_mode == VideoOutputMode::WebCodecs && !self.replaying_hidden_gop {
-            self.stash_hidden_gop_packet(pkt.clone());
-        }
-        if self.video_hidden && self.container != "avi" {
-            if self.video_mode != VideoOutputMode::WebCodecs {
-                self.stash_hidden_gop_packet(pkt);
             }
             return;
         }
@@ -3351,6 +5357,25 @@ impl WebSession {
             let raw_ticks = pkt.pts.or(pkt.dts).unwrap_or(0);
             let pts_secs = if tb.is_valid() { tb.seconds_of(raw_ticks).max(0.0) } else { self.video_next_pts };
             let is_sync = pkt.flags.keyframe;
+            let payload = if let Some(cfg) = self.mse_cfg.as_ref() {
+                to_fmp4_sample_bytes(pkt.data, cfg.framing, cfg.kind)
+            } else {
+                pkt.data
+            };
+            if payload.is_empty() {
+                return;
+            }
+            // Share one allocation between hidden-tab GOP stash and outbound packet (0 memcpy/alloc).
+            let shared = Arc::new(payload);
+            self.stash_hidden_wc_packet(StashedWcPacket {
+                pts_secs,
+                dur: vm.frame_dur,
+                keyframe: is_sync,
+                data: Arc::clone(&shared),
+            });
+            if self.video_hidden && self.container != "avi" {
+                return;
+            }
             if !self.mse_started {
                 if !is_sync {
                     return;
@@ -3358,19 +5383,18 @@ impl WebSession {
                 self.mse_started = true;
             }
             self.video_next_pts = pts_secs + vm.frame_dur;
-            let payload = if let Some(cfg) = self.mse_cfg.as_ref() {
-                to_fmp4_sample_bytes(pkt.data, cfg.framing, cfg.kind)
-            } else {
-                pkt.data
-            };
-            if !payload.is_empty() {
-                self.out_queue.push_back(OutItem::VideoPacket {
-                    data: payload,
-                    pts: pts_secs,
-                    dur: vm.frame_dur,
-                    keyframe: is_sync,
-                });
-            }
+            self.out_queue.push_back(OutItem::VideoPacket {
+                data: shared,
+                pts: pts_secs,
+                dur: vm.frame_dur,
+                keyframe: is_sync,
+            });
+            return;
+        }
+
+        if self.video_hidden && self.container != "avi" {
+            self.hidden_skipped_video = true;
+            self.stash_hidden_gop_packet(pkt);
             return;
         }
 
@@ -3380,36 +5404,46 @@ impl WebSession {
             .filter(|_| tb.is_valid())
             .map(|t| tb.seconds_of(t).max(0.0));
 
-        // Pre-decode recovery: skip whole GOPs on >1.5s starvation, or skip disposable non-reference H.264 B-frames before decoding.
+        // Pre-decode recovery when software decode falls behind the clock: drop disposable
+        // non-reference pictures first, and skip the rest of the GOP only past 1.5 s of lag.
         if self.drop_until_keyframe {
             if !pkt.flags.keyframe {
                 return;
             }
             self.drop_until_keyframe = false;
             self.video_seeded = false;
+            self.resume_floor_pts = pkt_pts_secs;
             if let Some(dec) = self.video_dec.as_mut() {
                 let _ = dec.flush();
             }
         } else if let Some(est) = pkt_pts_secs {
             // AVI picture times rely on uninterrupted decode; dropping a GOP labels later pictures with earlier times.
-            if self.container != "avi" && !self.replaying_hidden_gop && self.client_clock > 0.5 && est + 1.50 < self.client_clock && !pkt.flags.keyframe {
-                self.drop_until_keyframe = true;
-                return;
-            }
-            let drop_b = (self.client_clock > 0.25 && est + 0.090 < self.client_clock)
-                || self.seek_target.is_some_and(|t| est + 0.040 < t);
-            if drop_b
-                && !pkt.flags.keyframe
-                && ((vm.codec_kind == VideoCodecKind::H264
-                    && is_droppable_h264_nonref(&pkt.data, vm.h264_framing))
-                    || (vm.codec_kind == VideoCodecKind::Hevc
-                        && is_droppable_hevc_nonref(&pkt.data, vm.h264_framing)))
-            {
-                return;
+            let gop_skip_ok = self.container != "avi" && !self.replaying_hidden_gop;
+            let pace = sw_video_pace(
+                self.client_clock,
+                est,
+                pkt.flags.keyframe,
+                gop_skip_ok,
+                self.seek_target,
+                self.resume_floor_pts,
+                || match vm.codec_kind {
+                    VideoCodecKind::H264 => is_droppable_h264_nonref(&pkt.data, vm.h264_framing),
+                    VideoCodecKind::Hevc => is_droppable_hevc_nonref(&pkt.data, vm.h264_framing),
+                    _ => false,
+                },
+            );
+            match pace {
+                SwVideoPace::Decode => {}
+                SwVideoPace::DropDisposable => return,
+                SwVideoPace::SkipToKeyframe => {
+                    self.drop_until_keyframe = true;
+                    return;
+                }
             }
         }
 
-        let mut decoded_frames = Vec::new();
+        let mut first_frame = None;
+        let mut extra_frames = Vec::new();
         let is_avi = self.container == "avi";
         if let Some(dec) = self.video_dec.as_mut() {
             if dec.send_packet(&pkt).is_err() {
@@ -3447,22 +5481,30 @@ impl WebSession {
                         .unwrap_or(self.video_next_pts)
                 };
                 self.video_next_pts = pts_secs + vm.frame_dur;
-                decoded_frames.push((vf, pts_secs, w, h, fmt));
+                if !shown_after_resume(&mut self.resume_floor_pts, pts_secs) {
+                    continue;
+                }
+                if first_frame.is_none() {
+                    first_frame = Some((vf, pts_secs, w, h, fmt));
+                } else {
+                    extra_frames.push((vf, pts_secs, w, h, fmt));
+                }
             }
         }
-        for (vf, pts, w, h, fmt) in decoded_frames {
+        if self.video_mode == VideoOutputMode::Software && !is_avi {
+            self.stash_visible_sw_gop_packet(pkt);
+        }
+        if let Some((vf, pts, w, h, fmt)) = first_frame {
+            self.convert_and_push_video(&vf, pts, w, h, fmt);
+        }
+        for (vf, pts, w, h, fmt) in extra_frames {
             self.convert_and_push_video(&vf, pts, w, h, fmt);
         }
     }
 
     fn handle_audio_packet(&mut self, pkt: Packet) {
         if let Some(target) = self.audio_seek_target
-            && let Some((tb, is_mlp_family)) = self.audio_meta.as_ref().map(|am| {
-                (
-                    am.time_base,
-                    matches!(am.params.codec_id.as_str(), "truehd" | "mlp"),
-                )
-            })
+            && let Some((tb, is_mlp_family)) = self.audio_meta.as_ref().map(|am| (am.time_base, am.is_mlp_family))
         {
             let pkt_secs = pkt
                 .pts
@@ -3501,6 +5543,105 @@ impl WebSession {
         self.decode_one_audio_packet(pkt);
     }
 
+    fn emit_decoded_audio_frame(
+        &mut self,
+        af: &oxideav_core::AudioFrame,
+        out_fmt: Option<oxideav_core::AudioFormat>,
+        tb: TimeBase,
+        pkt_pts: &mut Option<i64>,
+    ) {
+        let Some(am) = self.audio_meta.as_ref() else { return };
+        let af_layout = audio_trim::frame_layout(out_fmt, &am.params, af);
+        let format = af_layout.sample_format;
+        let rate = af_layout.sample_rate.max(8000);
+        let channels = (af_layout.channels as usize).clamp(1, 64);
+        let frames = af.samples as usize;
+
+        let pkt_secs = af
+            .pts
+            .or_else(|| pkt_pts.take())
+            .filter(|_| tb.is_valid())
+            .map(|t| tb.seconds_of(t).max(0.0));
+        let mut pts_discontinuity = false;
+        let pts_secs = match (self.audio_next_pts, pkt_secs) {
+            (None, Some(s)) => s,
+            (None, None) => self.seek_target.unwrap_or(0.0),
+            (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => {
+                pts_discontinuity = true;
+                s
+            }
+            (Some(next), _) => next,
+        };
+        self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
+        if let Some(target) = self.seek_target
+            && pts_secs + (frames as f64) / f64::from(rate) < target - 0.02
+        {
+            return;
+        }
+        if self.video_mode != VideoOutputMode::Software {
+            self.seek_target = None;
+        }
+        let chan_layout = am
+            .params
+            .resolved_layout()
+            .filter(|l| usize::from(l.channel_count()) == channels)
+            .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
+
+        let layout_changed = self
+            .audio_mix
+            .as_ref()
+            .is_some_and(|(prev, _)| *prev != chan_layout);
+        if !self.audio_left.is_empty()
+            && (self.audio_accum_rate != rate || pts_discontinuity || layout_changed)
+        {
+            if pts_discontinuity || layout_changed {
+                let n = self.audio_left.len();
+                let fade = ((self.audio_accum_rate.max(8000) as usize * 3) / 1000).clamp(16, 192).min(n);
+                let start = n - fade;
+                for i in 0..fade {
+                    let t = (i as f32 + 0.5) / (fade as f32);
+                    let w = 0.5 * (1.0 + (core::f32::consts::PI * t).cos());
+                    self.audio_left[start + i] *= w;
+                    self.audio_right[start + i] *= w;
+                }
+            }
+            self.flush_audio_accum();
+        }
+        if pts_discontinuity || layout_changed {
+            self.audio_needs_fade_in = true;
+        }
+        if self.audio_accum_pts.is_none() {
+            self.audio_accum_pts = Some(pts_secs);
+            self.audio_accum_rate = rate;
+        }
+        if self.audio_mix.as_ref().is_none_or(|(prev, _)| *prev != chan_layout) {
+            self.audio_mix = Some((chan_layout, StereoMix::new(chan_layout)));
+        }
+        let Some((_, mixer)) = self.audio_mix.as_ref() else { return };
+        mixer.append_frame_planar(af, format, &mut self.audio_left, &mut self.audio_right);
+
+        // Ramp native MSE FLAC segments (32 ms -> 100 ms -> 250 ms -> 500 ms) so TTFF/seek
+        // audio stays sub-50 ms while steady-state cuts appendBuffer/postMessage churn 2.5x.
+        // WebAudio fallback keeps 32 ms first chunk and 100 ms steady state.
+        let flush_thresh = if self.audio_mse_enabled && self.video_mode == VideoOutputMode::Mse {
+            let ms = match self.audio_mse_seq {
+                0 => 32usize,
+                1 => 100usize,
+                2 => 250usize,
+                _ => 500usize,
+            };
+            ((rate as usize * ms) / 1000).max(flac_fmp4::FLAC_MIN_BLOCK_SAMPLES)
+        } else if self.audio_first_flushed {
+            4800
+        } else {
+            1536
+        };
+        if self.audio_left.len() >= flush_thresh {
+            self.audio_first_flushed = true;
+            self.flush_audio_accum();
+        }
+    }
+
     fn decode_one_audio_packet(&mut self, pkt: Packet) {
         let Some(dec) = self.audio_dec.as_mut() else { return };
         let Some(am) = self.audio_meta.as_ref() else { return };
@@ -3509,71 +5650,29 @@ impl WebSession {
         if dec.send_packet(&pkt).is_err() {
             return;
         }
-        let mut raw_frames = Vec::new();
+        let mut first_frame = None;
+        let mut extra_frames = Vec::new();
         loop {
             match dec.receive_frame() {
                 Ok(Frame::Audio(af)) => {
                     if af.samples > 0 {
                         let out_fmt = dec.output_audio_format();
-                        raw_frames.push((af, out_fmt));
+                        if first_frame.is_none() {
+                            first_frame = Some((af, out_fmt));
+                        } else {
+                            extra_frames.push((af, out_fmt));
+                        }
                     }
                 }
                 Ok(_) => continue,
                 _ => break,
             }
         }
-        for (af, out_fmt) in raw_frames {
-            let Some(am) = self.audio_meta.as_ref() else { break };
-            let af_layout = audio_trim::frame_layout(out_fmt, &am.params, &af);
-            let format = af_layout.sample_format;
-            let rate = af_layout.sample_rate.max(8000);
-            let channels = (af_layout.channels as usize).clamp(1, 64);
-            let frames = af.samples as usize;
-
-            let pkt_secs = af
-                .pts
-                .or(pkt_pts.take())
-                .filter(|_| tb.is_valid())
-                .map(|t| tb.seconds_of(t).max(0.0));
-            let pts_secs = match (self.audio_next_pts, pkt_secs) {
-                (None, Some(s)) => s,
-                (None, None) => self.seek_target.unwrap_or(0.0),
-                (Some(next), Some(s)) if (s - next).abs() > 0.040 && (s - next).abs() < 30.0 => s,
-                (Some(next), _) => next,
-            };
-            self.audio_next_pts = Some(pts_secs + (frames as f64) / f64::from(rate));
-            if let Some(target) = self.seek_target
-                && pts_secs + (frames as f64) / f64::from(rate) < target - 0.02
-            {
-                continue;
-            }
-            if self.video_mode != VideoOutputMode::Software {
-                self.seek_target = None;
-            }
-            let chan_layout = am
-                .params
-                .resolved_layout()
-                .filter(|l| usize::from(l.channel_count()) == channels)
-                .unwrap_or_else(|| ChannelLayout::from_count(channels as u16));
-
-            if !self.audio_left.is_empty() && self.audio_accum_rate != rate {
-                self.flush_audio_accum();
-            }
-            if self.audio_accum_pts.is_none() {
-                self.audio_accum_pts = Some(pts_secs);
-                self.audio_accum_rate = rate;
-            }
-            if self.audio_mix.as_ref().is_none_or(|(prev, _)| *prev != chan_layout) {
-                self.audio_mix = Some((chan_layout, StereoMix::new(chan_layout)));
-            }
-            let (_, mixer) = self.audio_mix.as_ref().unwrap();
-            mixer.append_frame_planar(&af, format, &mut self.audio_left, &mut self.audio_right);
-
-            let flush_thresh = if self.audio_first_flushed { 4096 } else { 1024 };
-            if self.audio_left.len() >= flush_thresh {
-                self.audio_first_flushed = true;
-                self.flush_audio_accum();
-            }
+        if let Some((af, out_fmt)) = first_frame {
+            self.emit_decoded_audio_frame(&af, out_fmt, tb, &mut pkt_pts);
+        }
+        for (af, out_fmt) in extra_frames {
+            self.emit_decoded_audio_frame(&af, out_fmt, tb, &mut pkt_pts);
         }
     }
 
@@ -3668,12 +5767,20 @@ impl WebSession {
                     .map(|p| ((p.pts_90k.max(0) as f64) / 90.0).round() as u32)
                     .min()
                     .unwrap_or(u32::MAX);
-                if let Some((seg, start, end)) = cfg.media_segment(self.mse_seq, &gop, &[], &mut self.mse_min_dts) {
+                let seg_buf = self.mse_seg_buf.take().unwrap_or_default();
+                if cfg.is_dovi_p5()
+                    && let Some(bytes) = dovi_p5_params_bytes(&mut self.dovi_p5, &gop)
+                {
+                    self.out_queue.push_back(OutItem::DoviP5Params(bytes));
+                }
+                if let Some((seg, start, end)) =
+                    cfg.media_segment_into(self.mse_seq, &gop, &[], &mut self.mse_clock, seg_buf)
+                {
                     self.out_queue.push_back(OutItem::MseSegment { data: seg, start, end, key_ms });
                 }
             }
         } else if self.video_mode == VideoOutputMode::Software {
-            let vm = self.video_meta.clone();
+            let vm = self.video_meta;
             let mut tail_frames = Vec::new();
             if let (Some(dec), Some(vm)) = (self.video_dec.as_mut(), vm) {
                 let _ = dec.flush();
@@ -3729,13 +5836,8 @@ mod tests {
             None,
         );
         assert_eq!(
-            bt709.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "bt709",
-                "transfer": "bt709",
-                "matrix": "bt709",
-                "fullRange": false,
-            }))
+            bt709.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"bt709","transfer":"bt709","matrix":"bt709","fullRange":false}"#)
         );
 
         let p3 = resolve_video_color(
@@ -3751,13 +5853,8 @@ mod tests {
         );
         assert!(p3.wide_gamut);
         assert_eq!(
-            p3.to_webcodecs_color_space(),
-            Some(json!({
-                "primaries": "smpte432",
-                "transfer": "pq",
-                "matrix": "bt2020-ncl",
-                "fullRange": false,
-            }))
+            p3.to_webcodecs_color_space().as_deref(),
+            Some(r#"{"primaries":"smpte432","transfer":"pq","matrix":"bt2020-ncl","fullRange":false}"#)
         );
 
         // Non-representable standards must return None so WebCodecs keeps in-band bitstream VUI.
@@ -3803,7 +5900,9 @@ mod tests {
             None,
         );
         assert!(!dci_p3.wide_gamut);
-        assert_eq!(dci_p3.to_manifest_json()["primaries"], "other");
+        let mut dci_manifest = String::new();
+        dci_p3.write_manifest_json(&mut dci_manifest);
+        assert!(dci_manifest.contains(r#""primaries":"other""#));
         // Untagged streams must not invent nclx tags, and partially tagged streams keep H.273 2 (Unspecified).
         let untagged = resolve_video_color(
             &make_params(
@@ -3853,7 +5952,7 @@ mod tests {
         cfg.colr_nclx = partial.exact_nclx();
         cfg.mdcv = Some([0x33; 24]);
         cfg.clli = Some([0x03, 0xE8, 0x01, 0x90]); // MaxCLL=1000, MaxFALL=400
-        cfg.dovi_config = Some((*b"dvvC", build_dovi_record(8, 6, true, false, true, 1)));
+        cfg.dovi_config = Some(DoviSignal::Record(*b"dvvC", build_dovi_record(8, 6, true, false, true, 1)));
         cfg.pasp = Some((4, 3));
         let init_tagged = build_fmp4_init(&cfg);
         assert!(init_tagged.windows(15).any(|w| w == b"colrnclx\x00\x09\x00\x10\x00\x02\x00"), "tagged stream writes exact colr/nclx box with 2 for unspecified");
@@ -3861,6 +5960,78 @@ mod tests {
         assert!(init_tagged.windows(12).any(|w| w == b"\x00\x00\x00\x0cclli\x03\xe8\x01\x90"), "HDR stream writes 12-byte clli box with MaxCLL=1000 MaxFALL=400");
         assert!(init_tagged.windows(8).any(|w| w == b"\x00\x00\x00\x20dvvC"), "Dolby Vision P8 stream writes 32-byte dvvC box");
         assert!(init_tagged.windows(16).any(|w| w == b"\x00\x00\x00\x10pasp\x00\x00\x00\x04\x00\x00\x00\x03"), "anamorphic stream writes 16-byte pasp box");
+    }
+
+    #[test]
+    fn profile5_hevc_goes_to_mse_as_plain_hvc1_with_the_carrier_tag() {
+        // Chromium rejects a profile 5 dvcC on an hvc1 SourceBuffer; the page shader decodes the IPT carrier instead.
+        let mut params = CodecParameters::video("hevc".into());
+        params.width = Some(3840);
+        params.height = Some(2160);
+        params.options.insert(OPT_CONTAINER_DOVI, hex_encode(&build_dovi_record(5, 6, true, false, true, 0)));
+        let mut colr_nclx = Some((9, 16, 9, false));
+        let (_, _, dovi_config) =
+            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx, false);
+        assert_eq!(dovi_config, Some(DoviSignal::P5Shader));
+        assert_eq!(colr_nclx, Some((1, 13, 6, true)));
+
+        let cfg = MseVideoConfig {
+            kind: VideoCodecKind::Hevc,
+            width: 3840,
+            height: 2160,
+            framing: NalFraming::LengthPrefixed(4),
+            container: MseContainer::Fmp4,
+            config_box_fourcc: *b"hvcC",
+            sample_entry_fourcc: *b"hvc1",
+            config_payload: vec![1u8; 23],
+            codec_string: "hvc1.2.4.L153.B0".to_string(),
+            frame_ticks_90k: 3750,
+            colr_nclx,
+            mdcv: None,
+            clli: None,
+            dovi_config,
+            pasp: None,
+        };
+        let init = build_fmp4_init(&cfg);
+        assert!(!init.windows(4).any(|w| w == b"dvcC" || w == b"dvvC"), "profile 5 init must not carry a Dolby Vision record");
+        assert!(init.windows(15).any(|w| w == b"colrnclx\x00\x01\x00\x0d\x00\x06\x80"), "profile 5 init tags the carrier BT.601 full range");
+    }
+
+    #[test]
+    fn profile5_hevc_keeps_dvcc_and_pq_tag_for_a_browser_that_decodes_profile_5() {
+        // Safari (MediaSource or ManagedMediaSource) decodes profile 5 itself from the dvcC record.
+        let record = build_dovi_record(5, 6, true, false, true, 0);
+        let mut params = CodecParameters::video("hevc".into());
+        params.width = Some(3840);
+        params.height = Some(2160);
+        params.options.insert(OPT_CONTAINER_DOVI, hex_encode(&record));
+        let mut colr_nclx = None;
+        let (_, _, dovi_config) =
+            extract_hdr_and_dovi_boxes(&params, None, NalFraming::LengthPrefixed(4), &[], &mut colr_nclx, true);
+        assert_eq!(dovi_config, Some(DoviSignal::Record(*b"dvcC", record)));
+        assert_eq!(colr_nclx, Some((9, 16, 9, false)), "profile 5 keeps the PQ BT.2020 tag");
+
+        let cfg = MseVideoConfig {
+            kind: VideoCodecKind::Hevc,
+            width: 3840,
+            height: 2160,
+            framing: NalFraming::LengthPrefixed(4),
+            container: MseContainer::Fmp4,
+            config_box_fourcc: *b"hvcC",
+            sample_entry_fourcc: *b"hvc1",
+            config_payload: vec![1u8; 23],
+            codec_string: "hvc1.2.4.L153.B0".to_string(),
+            frame_ticks_90k: 3750,
+            colr_nclx,
+            mdcv: None,
+            clli: None,
+            dovi_config,
+            pasp: None,
+        };
+        assert!(!cfg.is_dovi_p5(), "no shader parameters for a native profile 5 decoder");
+        let init = build_fmp4_init(&cfg);
+        assert!(init.windows(8).any(|w| w == b"\x00\x00\x00\x20dvcC"), "profile 5 init carries the 32-byte dvcC box");
+        assert!(init.windows(15).any(|w| w == b"colrnclx\x00\x09\x00\x10\x00\x09\x00"), "profile 5 init tags PQ BT.2020");
     }
 
     #[test]
@@ -3888,16 +6059,22 @@ mod tests {
         );
 
         let mut colr_nclx = None;
-        let (mdcv, clli, dovi_config) = extract_hdr_and_dovi_boxes(
+        let (mdcv, clli, dovi_signal) = extract_hdr_and_dovi_boxes(
             &params,
             Some(&keyframe),
             NalFraming::LengthPrefixed(4),
             &[],
             &mut colr_nclx,
+            false,
         );
         assert_eq!(mdcv, Some([0x44; 24]));
         assert_eq!(clli, Some([0x04, 0xB0, 0x01, 0x5E]));
         // Profile 7 container record promotes to Profile 8.1 (`dvvC`) and forces PQ BT.2020 `colr`.
+        // Only a box record passes: the profile 5 shader signal and no signal both read as None.
+        let dovi_config = match &dovi_signal {
+            Some(DoviSignal::Record(fourcc, record)) => Some((*fourcc, *record)),
+            _ => None,
+        };
         assert_eq!(
             dovi_config,
             Some((*b"dvvC", build_dovi_record(8, 6, true, false, true, 1)))
@@ -3918,7 +6095,7 @@ mod tests {
             colr_nclx,
             mdcv,
             clli,
-            dovi_config,
+            dovi_config: dovi_signal,
             pasp: None,
         };
         let init = build_fmp4_init(&cfg);
@@ -4029,6 +6206,375 @@ mod tests {
         assert_eq!(emitted_rpu.profile, 8);
         assert!(emitted_rpu.header.disable_residual_flag);
         assert!(!emitted_rpu.header.el_spatial_resampling_filter_flag);
+    }
+
+    #[test]
+    fn audio_soft_knee_limiter_nonfinite_guard_and_fade_in() {
+        // Identity below and at 0.95 knee.
+        for x in [-0.95f32, -0.5, 0.0, 0.25, 0.95] {
+            assert_eq!(ffi::soft_limit_f32(x), x);
+        }
+        // C1 continuity across the knee (slope == 1.0 at 0.95+).
+        let eps = 1e-4f32;
+        let y_knee = ffi::soft_limit_f32(0.95);
+        let y_plus = ffi::soft_limit_f32(0.95 + eps);
+        let slope = (y_plus - y_knee) / eps;
+        assert!((slope - 1.0).abs() < 0.01, "expected C1 slope ~1.0 at knee, got {slope}");
+        // Smooth compression above knee, strictly bounded in [-1.0, 1.0] and odd-symmetric.
+        let y1 = ffi::soft_limit_f32(1.0);
+        assert!((y1 - 0.975).abs() < 1e-6, "expected 0.975 at 1.0, got {y1}");
+        assert_eq!(ffi::soft_limit_f32(-1.0), -y1);
+        let y_hot = ffi::soft_limit_f32(4.0);
+        assert!(y_hot > 0.99 && y_hot < 1.0, "expected (0.99, 1.0), got {y_hot}");
+        assert!(ffi::soft_limit_f32(f32::MAX) <= 1.0);
+        // NaN and ±Inf map to 0.0 (never full-scale ±1.0 click spikes).
+        assert_eq!(ffi::soft_limit_f32(f32::NAN), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::INFINITY), 0.0);
+        assert_eq!(ffi::soft_limit_f32(f32::NEG_INFINITY), 0.0);
+
+        // StereoMix planar F32P path applies soft-knee + NaN/±Inf -> 0.0.
+        let mixer = StereoMix::new(ChannelLayout::from_count(2));
+        let l_samples = [0.5f32, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0];
+        let r_samples = [-0.5f32, -1.0, f32::INFINITY, f32::NAN, 3.0, 0.95];
+        let mut p0 = Vec::with_capacity(l_samples.len() * 4);
+        let mut p1 = Vec::with_capacity(r_samples.len() * 4);
+        for s in l_samples {
+            p0.extend_from_slice(&s.to_le_bytes());
+        }
+        for s in r_samples {
+            p1.extend_from_slice(&s.to_le_bytes());
+        }
+        let af = oxideav_core::AudioFrame {
+            data: vec![p0, p1],
+            samples: l_samples.len() as u32,
+            pts: Some(0),
+        };
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        assert_eq!(mixer.append_frame_planar(&af, SampleFormat::F32P, &mut out_l, &mut out_r), 6);
+        assert_eq!(out_l[0], 0.5);
+        assert!((out_l[1] - 0.975).abs() < 1e-6);
+        assert_eq!(out_l[2], 0.0);
+        assert_eq!(out_l[3], 0.0);
+        assert_eq!(out_l[4], 0.0);
+        assert!(out_l[5] < -0.99 && out_l[5] > -1.0);
+        assert_eq!(out_r[2], 0.0);
+        assert_eq!(out_r[3], 0.0);
+        assert_eq!(out_r[5], 0.95);
+
+        // Post-seek 4 ms fade-in @ 48 kHz (192 samples): |y[0]| < 0.02, monotonic ramp to 1.0.
+        let mut fade_l = vec![0.8f32; 512];
+        let mut fade_r = vec![-0.8f32; 512];
+        apply_audio_fade_in(&mut fade_l, &mut fade_r, 48_000);
+        assert!(fade_l[0].abs() < 0.02, "first faded sample must start near zero: {}", fade_l[0]);
+        assert!(fade_r[0].abs() < 0.02);
+        assert!(fade_l[96] > 0.35 && fade_l[96] < 0.45, "midpoint around half gain: {}", fade_l[96]);
+        assert_eq!(fade_l[192], 0.8, "samples after 4 ms ramp are untouched");
+        assert_eq!(fade_r[192], -0.8);
+    }
+
+    #[test]
+    fn parse_mkv_segment_data_offset_handles_known_unknown_and_intervening_void() {
+        // 1. Standard EBML header + known-size 8-byte Segment size VINT.
+        let mut ebml_body = Vec::new();
+        ebml_bytes(&mut ebml_body, 0x4282, b"matroska");
+        let mut hdr = Vec::new();
+        ebml_bytes(&mut hdr, 0x1A45_DFA3, &ebml_body);
+        let seg_start = hdr.len();
+        hdr.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        hdr.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00]); // 8-byte known size
+        let expected = hdr.len() as u64;
+        assert_eq!(parse_mkv_segment_data_offset(&hdr), Some(expected));
+
+        // 2. Unknown-size Segment (`0x01 FF FF FF FF FF FF FF`, standard FFmpeg streaming layout).
+        let mut unknown = hdr[..seg_start].to_vec();
+        unknown.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        unknown.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(parse_mkv_segment_data_offset(&unknown), Some(expected));
+
+        // 3. Intervening Void element between EBML Header and Segment.
+        let mut with_void = hdr[..seg_start].to_vec();
+        ebml_bytes(&mut with_void, 0xEC, &[0u8; 10]);
+        with_void.extend_from_slice(&0x1853_8067u32.to_be_bytes());
+        with_void.push(0xFF); // 1-byte unknown size
+        assert_eq!(parse_mkv_segment_data_offset(&with_void), Some(with_void.len() as u64));
+
+        // 4. Non-EBML / truncated inputs return None.
+        assert_eq!(parse_mkv_segment_data_offset(b"ftypisom"), None);
+        assert_eq!(parse_mkv_segment_data_offset(&hdr[..seg_start + 4]), None);
+    }
+
+    #[test]
+    fn mse_seq_zero_emits_two_frames_with_monotonic_dts_and_pts_across_b_pyramids() {
+        let mk = |pts_frame: i64, sync: bool| GopPacket {
+            pts_90k: pts_frame * 3750,
+            sync,
+            data_4byte: vec![0, 0, 0, 2, 0x26, 0x01],
+        };
+
+        // 1. I-P-P-P (`sps_reorder = 0`): mse_seq == 0 needs only 2 + 2 = 4 frames and emits 2 frames (83 ms >= 40 ms).
+        let (min0, la0) = mse_segment_window(0, 0);
+        assert_eq!((min0, la0), (2, 2));
+        let ippp: Vec<GopPacket> = (0..4).map(|i| mk(i, i == 0)).collect();
+        let cut0 = find_mse_cut(&ippp, min0, la0).expect("4 I-P frames must emit 2-frame Seg 0");
+        assert_eq!(cut0, 2);
+        let mut clock = MseClock::default();
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &ippp[..cut0], &ippp[cut0..], 3750, &mut clock).unwrap();
+        assert!((s0 - 0.0).abs() < 1e-6);
+        assert!((e0 - (2.0 * 3750.0 / 90_000.0)).abs() < 1e-6, "exact 2-frame duration");
+        assert_eq!(clock.pts, 2 * 3750);
+
+        // 2. Blu-ray HEVC B-pyramid (`sps_reorder = 2`: 0, 3, 1, 2, 6, 4, 5):
+        //    must NOT cut inside the first mini-GOP; cuts cleanly at k=4 with exact end_dts = 4*3750.
+        let (min_b2, la_b2) = mse_segment_window(0, 2);
+        assert_eq!((min_b2, la_b2), (2, 2));
+        let b2_order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8];
+        let mut gop = Vec::new();
+        let mut cut_at = None;
+        for (idx, &p) in b2_order.iter().enumerate() {
+            gop.push(mk(p, idx == 0));
+            if let Some(k) = find_mse_cut(&gop, min_b2, la_b2) {
+                cut_at = Some((idx + 1, k));
+                break;
+            }
+        }
+        assert_eq!(cut_at, Some((6, 4)), "I-B-B-P cuts at k=4 after 6 frames (vs 8 previously)");
+        let mut clock2 = MseClock::default();
+        let (_seg0, s0, e0) = build_fmp4_segment(1, &gop[..4], &gop[4..], 3750, &mut clock2).unwrap();
+        assert_eq!(s0, 0.0);
+        assert_eq!(clock2.pts, 4 * 3750, "exact next mini-GOP PTS 4");
+        assert!((e0 - (4.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
+
+        // 3. 4-frame B-pyramid (`sps_reorder = 3`: 0, 4, 2, 1, 3, 8, 6, 5, 7):
+        //    lookahead automatically expands to 3 so end_dts = 5*3750 is exact with zero overlap.
+        let (min_b3, la_b3) = mse_segment_window(0, 3);
+        assert_eq!((min_b3, la_b3), (2, 3));
+        let b3_order = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+        let mut gop3 = Vec::new();
+        let mut cut3 = None;
+        for (idx, &p) in b3_order.iter().enumerate() {
+            gop3.push(mk(p, idx == 0));
+            if let Some(k) = find_mse_cut(&gop3, min_b3, la_b3) {
+                cut3 = Some((idx + 1, k));
+                break;
+            }
+        }
+        assert_eq!(cut3, Some((8, 5)));
+        let mut clock3 = MseClock::default();
+        let (_s, _st, end3) = build_fmp4_segment(1, &gop3[..5], &gop3[5..], 3750, &mut clock3).unwrap();
+        assert_eq!(clock3.pts, 5 * 3750, "exact next mini-GOP PTS 5");
+        assert!((end3 - (5.0 * 3750.0 / 90_000.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mse_segment_window_ramps_smoothly_and_contiguous_prefix_cuts_at_mini_gop() {
+        // Verify smooth geometric ramp with no 24-frame cliff at mse_seq == 4.
+        let mut prev_emit = 0usize;
+        for seq in 0..=10 {
+            let (min_emit, la) = mse_segment_window(seq, 3);
+            assert!(min_emit >= prev_emit, "min_emit should be monotonic at seq={seq}");
+            assert!(min_emit <= 12, "steady-state min_emit capped at 12 frames (got {min_emit} at seq={seq})");
+            assert!(min_emit + la <= 18, "window size capped at 18 frames (got {} at seq={seq})", min_emit + la);
+            prev_emit = min_emit;
+        }
+        assert_eq!(mse_segment_window(4, 3), (6, 4), "seq 4 bridges smoothly at (6, 4) instead of (16, 8)");
+
+        // 4-frame Blu-ray HEVC B-pyramid [0, 4, 2, 1, 3] is gap-free at frame 5 (saves 3 trailing frames / ~1.4 MiB).
+        let mk = |pts_frame: i64| GopPacket {
+            pts_90k: pts_frame * 3750,
+            sync: pts_frame == 0,
+            data_4byte: vec![0, 0, 0, 2, 0x26, 0x01],
+        };
+        let b3_partial: Vec<GopPacket> = [0, 4, 2, 1].into_iter().map(mk).collect();
+        assert!(!is_contiguous_pts_prefix(&b3_partial, 0, 3750), "missing frame 3 must NOT cut early");
+        let b3_complete: Vec<GopPacket> = [0, 4, 2, 1, 3].into_iter().map(mk).collect();
+        assert!(is_contiguous_pts_prefix(&b3_complete, 0, 3750), "gap-free 5-frame mini-GOP cuts at frame 5");
+    }
+
+    #[test]
+    fn build_fmp4_segment_into_reserves_exact_without_2x_overshoot() {
+        // Start with a 3.1 MiB buffer and grow to a 4.5 MiB 4K segment: Vec::reserve would double
+        // to 6.2 MiB (> 6 MiB old recycle cap), causing per-segment talc churn. reserve_exact keeps
+        // capacity exact at total_bytes (well under the 8 MiB recycle cap).
+        let seed = Vec::with_capacity(3_100_000);
+        let pkt = GopPacket {
+            pts_90k: 0,
+            sync: true,
+            data_4byte: vec![0xAB; 4_500_000],
+        };
+        let mut clock = MseClock::default();
+        let (seg, _s, _e) = build_fmp4_segment_into(1, &[pkt], &[], 3750, &mut clock, seed).unwrap();
+        assert_eq!(seg.capacity(), seg.len(), "reserve_exact must avoid 2x capacity overshoot");
+        assert!(seg.capacity() < 5_000_000, "capacity must stay tight around 4.5 MiB, got {}", seg.capacity());
+    }
+
+    #[test]
+    fn compute_sub_backfill_range_len_bounds_evicted_cluster_span() {
+        // 4K stream: demuxer 10 MiB ahead of evicted cluster -> fetch exact 10 MiB gap.
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 110_485_760, 50_000_000_000, 8_000_000.0),
+            10_485_760
+        );
+        // Very wide gap (e.g. 40 MiB burst) clamps to 16 MiB cap so OOB fetch stays fast and lean.
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 140_000_000, 50_000_000_000, 10_000_000.0),
+            16 * 1024 * 1024
+        );
+        // Tiny gap clamps up to 2 MiB floor (or remaining stream length near EOF).
+        assert_eq!(
+            compute_sub_backfill_range_len(100_000_000, 100_500_000, 50_000_000_000, 2_000_000.0),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_sub_backfill_range_len(49_999_000_000, -1, 50_000_000_000, 8_000_000.0),
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn effective_mse_min_emit_caps_steady_4k_segments_by_byte_budget() {
+        let mk_pkt = |pts: i64, size: usize| GopPacket {
+            pts_90k: pts,
+            sync: pts == 0,
+            data_4byte: vec![0x55; size],
+        };
+        // Low-bitrate 12-frame GOP (< 1.5 MiB total) keeps the full 12-frame steady window.
+        let small_gop: Vec<GopPacket> = (0..12).map(|i| mk_pkt(i * 3750, 64 * 1024)).collect();
+        assert_eq!(effective_mse_min_emit(10, 12, &small_gop), 12);
+
+        // Heavy 4K burst (>= 1.5 MiB across queued frames) cuts steady min_emit to 4 frames.
+        let heavy_gop: Vec<GopPacket> = (0..6).map(|i| mk_pkt(i * 3750, 300 * 1024)).collect();
+        assert_eq!(effective_mse_min_emit(10, 12, &heavy_gop), 4);
+
+        // Startup ramp (mse_seq < 4) keeps its small base window untouched.
+        assert_eq!(effective_mse_min_emit(2, 4, &heavy_gop), 4);
+    }
+
+    #[test]
+    fn stale_hidden_replay_prefix_skips_only_expired_preclock_gops() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool| {
+            let mut p = Packet::new(0, tb, vec![0x00, 0x01]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let pkts: VecDeque<Packet> = VecDeque::from([
+            mk(600_000, true),
+            mk(600_500, false),
+            mk(601_000, true),
+            mk(601_500, false),
+            mk(602_000, true),
+        ]);
+        // Clock inside GOP 0 (600.4s) -> keep GOP 0.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 600.4), 0);
+        // Clock moved past GOP 1 keyframe (601.1s) while front is still 600.0s -> skip to idx 2.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 601.1), 2);
+        // Clock moved past GOP 2 keyframe (602.05s) -> skip straight to idx 4.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 602.05), 4);
+        // Once front has caught up to visible clock (600.05s), never skip ahead.
+        assert_eq!(WebSession::stale_hidden_replay_prefix(&pkts, tb, 600.05), 0);
+    }
+
+    #[test]
+    fn stash_sw_gop_retains_more_than_12_short_gops_without_evicting_active() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool, len: usize| {
+            let mut p = Packet::new(0, tb, vec![0x11; len]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let mut gops = VecDeque::new();
+        let mut bytes = 0usize;
+        // Simulate 22 short 0.30s Blu-ray VC-1 GOPs across 39.9s..46.5s (audio lookahead = 6.5s)
+        // while client_clock sits inside GOP 0 at 40.05s. None of the active/future GOPs may evict.
+        for g in 0..22 {
+            let base = 39_900 + g * 300;
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(base, true, 120_000), Some(tb), 40.05, true);
+            for f in 1..7 {
+                WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(base + f * 42, false, 60_000), Some(tb), 40.05, true);
+            }
+        }
+        assert_eq!(gops.len(), 22, "all 22 short GOPs across 6.5s lookahead stay retained");
+        assert_eq!(gops.front().and_then(|g| g.first()).and_then(|p| p.pts), Some(39_900));
+    }
+
+    #[test]
+    fn stash_sw_gop_visible_to_hidden_keeps_active_gop_tail_and_never_clears_on_cap() {
+        let tb = TimeBase::new(1, 1000);
+        let mk = |ms: i64, key: bool, len: usize| {
+            let mut p = Packet::new(0, tb, vec![0x22; len]);
+            p.pts = Some(ms);
+            p.flags.keyframe = key;
+            p
+        };
+        let mut gops = VecDeque::new();
+        let mut bytes = 0usize;
+        // Visible playback decodes frames 0..3 of GOP at 19.18s.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180, true, 100_000), Some(tb), 19.0, false);
+        for f in 1..4 {
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180 + f * 42, false, 50_000), Some(tb), 19.0, false);
+        }
+        assert_eq!(gops.len(), 1);
+        assert_eq!(gops[0].len(), 4);
+
+        // Tab hides mid-GOP: remaining tail frames 4..7 append cleanly instead of dropping.
+        for f in 4..8 {
+            WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_180 + f * 42, false, 50_000), Some(tb), 19.0, true);
+        }
+        // Next GOP at 19.77s arrives behind it.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_770, true, 100_000), Some(tb), 19.0, true);
+        assert_eq!(gops.len(), 2);
+        assert_eq!(gops[0].len(), 8, "mid-GOP hide retains full pre-hide GOP plus hidden tail");
+        assert_eq!(gops[1][0].pts, Some(19_770));
+
+        // Non-keyframe overflow while hidden must NOT wipe the already-stashed active GOP prefix.
+        WebSession::stash_sw_gop_packet_inner(&mut gops, &mut bytes, mk(19_812, false, 70 * 1024 * 1024), Some(tb), 19.0, true);
+        assert_eq!(gops.len(), 2, "oversized hidden non-keyframe must not clear valid active GOPs");
+        assert_eq!(gops[0][0].pts, Some(19_180));
+    }
+
+    #[test]
+    fn slow_software_decode_drops_disposable_pictures_before_skipping_the_gop() {
+        use SwVideoPace::*;
+        let pace = |pts: f64, keyframe: bool, disposable: bool, gop_skip_ok: bool| {
+            sw_video_pace(10.0, pts, keyframe, gop_skip_ok, None, None, || disposable)
+        };
+        // 200 ms late: the disposable B picture goes, the reference picture is still decoded.
+        assert_eq!(pace(9.80, false, true, true), DropDisposable);
+        assert_eq!(pace(9.80, false, false, true), Decode);
+        // On time: nothing is dropped.
+        assert_eq!(pace(10.05, false, true, true), Decode);
+        // 1.6 s late: the rest of the GOP goes, and decode resumes at the keyframe.
+        assert_eq!(pace(8.40, false, false, true), SkipToKeyframe);
+        assert_eq!(pace(8.40, true, false, true), Decode);
+        // Containers whose times need uninterrupted decode (AVI) never skip a GOP.
+        assert_eq!(pace(8.40, false, false, false), Decode);
+        assert_eq!(pace(8.40, false, true, false), DropDisposable);
+    }
+
+    #[test]
+    fn leading_pictures_after_a_gop_skip_are_never_shown() {
+        use SwVideoPace::*;
+        // The skip resumed at an open-GOP keyframe shown at 20.0 s; the decoder is ahead of
+        // the 19.9 s clock, so nothing is late.
+        let mut floor = Some(20.0);
+        let pace = |pts: f64, disposable: bool, floor: Option<f64>| {
+            sw_video_pace(19.9, pts, false, true, None, floor, || disposable)
+        };
+        // A disposable leading picture references the discarded GOP: it is not decoded.
+        assert_eq!(pace(19.958, true, floor), DropDisposable);
+        // A reference leading picture must still be decoded (later pictures may list it) ...
+        assert_eq!(pace(19.917, false, floor), Decode);
+        // ... but it is never shown.
+        assert!(!shown_after_resume(&mut floor, 19.917));
+        assert_eq!(floor, Some(20.0));
+        // The keyframe and the pictures after it show normally and clear the gate.
+        assert!(shown_after_resume(&mut floor, 20.0));
+        assert_eq!(floor, None);
+        assert!(shown_after_resume(&mut floor, 20.042));
+        assert_eq!(pace(20.042, true, floor), Decode);
     }
 }
 

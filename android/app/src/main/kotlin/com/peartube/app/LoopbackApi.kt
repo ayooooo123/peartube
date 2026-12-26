@@ -1,9 +1,15 @@
 package com.peartube.app
 
+import com.peartube.shared.ActiveEngineBridge
+import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.formatBytes
+import com.peartube.shared.mapLoopbackRouteToHrpc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -198,15 +204,28 @@ data class AcquireJob(
     val error: String? = null,
     val note: String? = null,
     val retryable: Boolean = false,
+    // The files are saved: the next import adds them, and a new download would place a second copy.
+    val saved: Boolean = false,
     val peer: String? = null,
     val queuePlace: Int? = null,
     val tracksDone: Int? = null,
     val tracksTotal: Int? = null,
+    val idleMs: Long = 0L,
+    // The music tags of an audio save. The engine keeps them on the job and on the library item.
+    val music: MusicMeta? = null,
 ) {
     val isActive: Boolean get() = status.lowercase(Locale.ROOT) !in TERMINAL_JOB_STATUSES
     val isDone: Boolean get() = status.lowercase(Locale.ROOT) in DONE_JOB_STATUSES
     val isFailed: Boolean get() = status.lowercase(Locale.ROOT) in FAILED_JOB_STATUSES
     val isRetrying: Boolean get() = phase.equals("retrying", ignoreCase = true)
+
+    // Relays that predate `retryable` retry any failed Soulseek job, unless its files are saved.
+    val canRetry: Boolean
+        get() = isFailed && !saved && (retryable || plugin.equals("soulseek", ignoreCase = true))
+
+    /** Why a Retry reply did not start the job again, or null when it runs again. */
+    fun retryRefusal(): String? =
+        if (isActive) null else error?.takeIf { it.isNotBlank() } ?: "This download cannot be retried."
 
     val progressFraction: Float?
         get() {
@@ -241,7 +260,14 @@ data class AcquireJob(
                     else -> "Downloading…"
                 }
             }
-            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> "Saving"
+            // The engine retries a channel write that failed or ran past its limit: show why instead of "Saving".
+            "saving", "importing", "processing", "muxing", "verifying", "scanning", "publishing", "announcing" -> when {
+                !error.isNullOrBlank() -> "Retrying: $error"
+                phase.equals("waiting", ignoreCase = true) -> "Waiting to import"
+                phase.equals("importing", ignoreCase = true) || st == "importing" -> "Importing"
+                st == "announcing" || st == "publishing" -> "Adding to library"
+                else -> "Saving"
+            }
             "done", "completed", "complete", "added" -> "Added"
             "cancelled", "canceled" -> "Cancelled"
             "failed", "error", "dead" -> if (!error.isNullOrBlank()) "Failed: $error" else "Failed"
@@ -264,11 +290,46 @@ data class AcquireJob(
                 error = json.optString("error").takeUnless { json.isNull("error") || it.isBlank() },
                 note = json.optString("note").takeUnless { json.isNull("note") || it.isBlank() },
                 retryable = json.optBoolean("retryable", false),
+                saved = json.optBoolean("saved", false),
                 peer = json.optString("peer").takeUnless { json.isNull("peer") || it.isBlank() },
                 queuePlace = optNonNegativeInt(json, "queuePlace"),
                 tracksDone = optNonNegativeInt(json, "tracksDone") ?: optNonNegativeInt(json, "fileIndex"),
                 tracksTotal = optNonNegativeInt(json, "tracksTotal") ?: optNonNegativeInt(json, "fileCount"),
+                idleMs = json.optLong("idleMs", 0L).coerceAtLeast(0L),
+                music = MusicMeta.from(json.optJSONObject("music")),
             )
+        }
+
+        /**
+         * The jobs of a job list reply: `jobs`, then `providerJobs`. [strict] rejects a reply that is no job list:
+         * `jobs` is missing or no array, `providerJobs` is there and no array (null too), an entry is no object, or an
+         * entry has no `jobId` and no `id`. A caller that ends a save when the list leaves out its job needs that, so a
+         * reply that is no job list ends nothing.
+         */
+        fun listFrom(json: JSONObject, strict: Boolean = false): List<AcquireJob> {
+            val out = ArrayList<AcquireJob>()
+            val seen = HashSet<String>()
+            fun collect(name: String, required: Boolean) {
+                val arr = json.opt(name) as? JSONArray
+                if (arr == null) {
+                    if (strict && (required || json.has(name))) throw JSONException("$name is no array")
+                    return
+                }
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i)
+                    if (obj == null) {
+                        if (strict) throw JSONException("$name[$i] is no object")
+                        continue
+                    }
+                    val job = from(obj)
+                    if (strict && job.jobId.isBlank()) throw JSONException("$name[$i] has no job id")
+                    val key = job.jobId.ifBlank { "${job.plugin}:${job.peer.orEmpty()}:${job.title}:$i" }
+                    if (seen.add(key)) out.add(job)
+                }
+            }
+            collect("jobs", required = true)
+            collect("providerJobs", required = false)
+            return out
         }
     }
 }
@@ -401,6 +462,25 @@ data class SoulseekAlbumCandidate(
                     queue = optNonNegativeInt(first, "queue"),
                 )
             }
+        }
+    }
+}
+
+data class SoulseekSearchResponse(
+    val candidates: List<SoulseekAlbumCandidate> = emptyList(),
+    val cap: Int = 60,
+    val truncated: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject): SoulseekSearchResponse {
+            val arr = json.optJSONArray("candidates")
+                ?: json.optJSONArray("items")
+                ?: json.optJSONArray("folders")
+            return SoulseekSearchResponse(
+                candidates = SoulseekAlbumCandidate.listFrom(arr),
+                cap = json.optInt("cap", 60),
+                truncated = json.optBoolean("truncated", false),
+            )
         }
     }
 }
@@ -644,6 +724,8 @@ data class SoulseekPeerSettings(
     val username: String = "",
     val passwordSet: Boolean = false,
     val sharePublicMusic: Boolean = false,
+    // The peer reads the sharing settings only when it starts, so a saved change waits for a restart.
+    val shareRestartNeeded: Boolean = false,
 ) {
     val isConfigured: Boolean get() = username.isNotBlank() && passwordSet
 
@@ -669,10 +751,15 @@ data class SoulseekPeerSettings(
                 nested.has("slskShare") -> nested.optBoolean("slskShare", false)
                 else -> false
             }
+            val restart = json.optJSONArray("restartNeeded")
+            val shareRestartNeeded = restart != null && (0 until restart.length()).any {
+                restart.optString(it).startsWith("slskShare")
+            }
             return SoulseekPeerSettings(
                 username = username.trim(),
                 passwordSet = passwordSet,
                 sharePublicMusic = share,
+                shareRestartNeeded = shareRestartNeeded,
             )
         }
     }
@@ -1019,6 +1106,37 @@ data class DiscoverUnfollowResponse(
     val creators: List<DiscoverCreator> = emptyList(),
 )
 
+private val IMDB_META_ID = Regex("^imdb:(tt\\d{5,10})$")
+
+private val LOCAL_ART_HASH_URL = Regex("^(.*)/v1/art/([0-9a-f]{64})$")
+
+/**
+ * App-side art path for a metadata record. An IMDb title's art goes through `/v1/<kind>/<tt>?hash=<hash>`: the
+ * engine serves that hash when this device holds it and falls back to the title's art otherwise. A bare
+ * `/v1/art/<hash>` link has no fallback, so the poster stays blank when the peers that seed the bytes are
+ * offline. Other records keep the engine's URL, or `/v1/art/<hash>` when the JSON carries only the hash (HRPC
+ * `meta.card` replies are raw).
+ */
+internal fun metaArtPath(id: String, kind: String, hash: String, engineUrl: String): String? {
+    val tt = IMDB_META_ID.matchEntire(id)?.groupValues?.get(1)
+    if (tt != null && hash.length == 64) return "/v1/$kind/$tt?hash=$hash"
+    if (engineUrl.isNotBlank()) return engineUrl
+    return if (hash.length == 64) "/v1/art/$hash" else null
+}
+
+/**
+ * Gives a local `/v1/art/<hash>` URL for an IMDb title the same fallback as [metaArtPath]: it becomes
+ * `/v1/<kind>/<tt>?hash=<hash>` on the same host. Catalog JSON keeps plain `/v1/art/<hash>` links, so screens that
+ * show catalog art call this with the title id. Other URLs, and titles without an IMDb id, do not change.
+ */
+fun titleArtUrl(url: String, kind: String, imdbOrId: String?): String {
+    val tt = extractImdbId(imdbOrId) ?: return url
+    val match = LOCAL_ART_HASH_URL.matchEntire(url.trim()) ?: return url
+    val origin = match.groupValues[1]
+    if (origin.isNotEmpty() && !ExternalImageCache.isLoopbackUrl(url)) return url
+    return "$origin/v1/$kind/$tt?hash=${match.groupValues[2]}"
+}
+
 data class MetaCard(
     val id: String,
     val kind: String = "",
@@ -1038,16 +1156,13 @@ data class MetaCard(
 ) {
     companion object {
         fun from(json: JSONObject): MetaCard {
+            val id = optCleanString(json, "id")
             val posterHash = optCleanString(json, "posterHash")
             val backdropHash = optCleanString(json, "backdropHash")
-            val posterUrl = optCleanString(json, "posterUrl").ifBlank {
-                if (posterHash.length == 64) "/v1/art/$posterHash" else ""
-            }.takeIf { it.isNotEmpty() }
-            val backdropUrl = optCleanString(json, "backdropUrl").ifBlank {
-                if (backdropHash.length == 64) "/v1/art/$backdropHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val posterUrl = metaArtPath(id, "poster", posterHash, optCleanString(json, "posterUrl"))
+            val backdropUrl = metaArtPath(id, "backdrop", backdropHash, optCleanString(json, "backdropUrl"))
             return MetaCard(
-                id = optCleanString(json, "id"),
+                id = id,
                 kind = optCleanString(json, "kind").lowercase(Locale.ROOT),
                 title = optCleanString(json, "title"),
                 subtitle = optCleanString(json, "subtitle"),
@@ -1101,9 +1216,7 @@ data class MetaDetail(
     companion object {
         fun from(json: JSONObject): MetaDetail {
             val backdropHash = optCleanString(json, "backdropHash")
-            val backdropUrl = optCleanString(json, "backdropUrl").ifBlank {
-                if (backdropHash.length == 64) "/v1/art/$backdropHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val backdropUrl = metaArtPath(optCleanString(json, "id"), "backdrop", backdropHash, optCleanString(json, "backdropUrl"))
             val itemsArr = json.optJSONArray("items")
             val items = if (itemsArr == null) emptyList() else (0 until itemsArr.length()).mapNotNull {
                 itemsArr.optJSONObject(it)?.let(MetaDetailItem::from)
@@ -1188,9 +1301,7 @@ data class MetaSearchHit(
     companion object {
         fun from(json: JSONObject): MetaSearchHit {
             val posterHash = optCleanString(json, "posterHash")
-            val posterUrl = optCleanString(json, "posterUrl").ifBlank {
-                if (posterHash.length == 64) "/v1/art/$posterHash" else ""
-            }.takeIf { it.isNotEmpty() }
+            val posterUrl = metaArtPath(optCleanString(json, "id"), "poster", posterHash, optCleanString(json, "posterUrl"))
             return MetaSearchHit(
                 id = optCleanString(json, "id"),
                 kind = optCleanString(json, "kind").lowercase(Locale.ROOT),
@@ -1253,6 +1364,154 @@ data class MetaSourcesState(
     }
 }
 
+private val YOUTUBE_VIDEO_ID_RE = Regex("^[A-Za-z0-9_-]{11}$")
+
+/**
+ * Extracts an 11-character YouTube video ID from standard watch, short, live, embed, or youtu.be URLs,
+ * or from an explicit `youtube:<id>` / raw 11-char ID string.
+ */
+fun extractYouTubeThumbVideoId(rawUrl: String?, rawId: String = ""): String? {
+    val cleanUrl = rawUrl?.trim().orEmpty()
+    if (cleanUrl.isNotEmpty()) {
+        val uri = runCatching { URI(cleanUrl) }.getOrNull()
+        val host = uri?.host?.lowercase(Locale.ROOT).orEmpty().removePrefix("www.")
+        val path = uri?.path.orEmpty().trim('/')
+        val fromUrl = when {
+            host == "youtu.be" -> path.substringBefore('/')
+            host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" -> when {
+                path == "watch" -> uri?.rawQuery.orEmpty()
+                    .split('&')
+                    .firstOrNull { it.startsWith("v=") }
+                    ?.removePrefix("v=")
+                    ?.substringBefore('&')
+                    .orEmpty()
+                path.startsWith("shorts/") -> path.removePrefix("shorts/").substringBefore('/')
+                path.startsWith("live/") -> path.removePrefix("live/").substringBefore('/')
+                path.startsWith("embed/") -> path.removePrefix("embed/").substringBefore('/')
+                else -> ""
+            }
+            else -> ""
+        }
+        if (YOUTUBE_VIDEO_ID_RE.matches(fromUrl)) return fromUrl
+    }
+    val cleanId = rawId.trim().removePrefix("youtube:")
+    return cleanId.takeIf { YOUTUBE_VIDEO_ID_RE.matches(it) }
+}
+
+/**
+ * Permanent allowlisted YouTube thumbnail URL (`i.ytimg.com`) for a video URL or ID.
+ */
+fun youtubeVideoThumbnailUrl(externalUrl: String?, id: String = "", quality: String = "hqdefault"): String? {
+    val videoId = extractYouTubeThumbVideoId(externalUrl, id) ?: return null
+    return "https://i.ytimg.com/vi/$videoId/$quality.jpg"
+}
+
+/**
+ * Resolves an effective loopback base URL, falling back to `http://peartube.ipc` when the
+ * binary HRPC engine bridge is active and [apiUrl] is temporarily empty during startup.
+ */
+fun effectiveLoopbackApiUrl(apiUrl: String?): String? {
+    val clean = apiUrl?.trim()?.trimEnd('/')
+    if (!clean.isNullOrEmpty()) return clean
+    return if (ActiveEngineBridge.current()?.isBinaryRpc == true) "http://peartube.ipc" else null
+}
+
+/**
+ * Resolves an ordered, deduplicated list of thumbnail URLs to try for a [RecentWatchEntry].
+ *
+ * - Resolves relative `/v1/...` loopback paths against [apiUrl] so `ExternalImageCache` accepts them.
+ * - For YouTube `external_video` entries, includes permanent `i.ytimg.com` URLs ahead of ephemeral
+ *   `/v1/discover/thumb/<token>` paths (when not in [failClosed] mode) so cards survive engine restarts
+ *   and cross-device sync, healing already-persisted entries automatically.
+ * - In [failClosed] mode, clearnet URLs are never returned.
+ */
+fun resolveRecentWatchImageCandidates(
+    entry: RecentWatchEntry,
+    apiUrl: String?,
+    failClosed: Boolean = false,
+): List<String> {
+    val effectiveBase = effectiveLoopbackApiUrl(apiUrl)
+    val candidates = LinkedHashSet<String>()
+
+    fun addRaw(raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        val resolved = when {
+            normalized.startsWith("/") -> resolveLoopbackThumbUrl(effectiveBase, normalized)
+            ExternalImageCache.isLoopbackUrl(normalized) ->
+                resolveLoopbackThumbUrl(effectiveBase, normalized) ?: normalized
+            else -> normalized
+        } ?: return
+        if (failClosed && !ExternalImageCache.isLoopbackUrl(resolved)) return
+        candidates.add(resolved)
+    }
+
+    val ytVideoId = if (entry.kind == "external_video" || entry.source.equals("youtube", ignoreCase = true)) {
+        extractYouTubeThumbVideoId(entry.externalUrl)
+    } else {
+        null
+    }
+
+    if (entry.kind == "external_video") {
+        val rawThumb = entry.thumbnailUrl.trim()
+        val isEphemeralDiscoverThumb = rawThumb.startsWith("/v1/discover/thumb/") ||
+            rawThumb.contains("/v1/discover/thumb/")
+        if (ytVideoId != null && !failClosed) {
+            if (!isEphemeralDiscoverThumb && rawThumb.isNotEmpty()) {
+                addRaw(rawThumb)
+            }
+            candidates.add("https://i.ytimg.com/vi/$ytVideoId/hqdefault.jpg")
+            candidates.add("https://i.ytimg.com/vi/$ytVideoId/mqdefault.jpg")
+        }
+        addRaw(entry.backdropUrl)
+        addRaw(rawThumb)
+    } else {
+        addRaw(entry.backdropUrl)
+        addRaw(entry.thumbnailUrl)
+        val imdb = entry.imdbId.trim()
+        if (imdb.isNotEmpty() && !failClosed) {
+            imdbBackdropUrl(imdb)?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        }
+    }
+
+    return candidates.toList()
+}
+
+/**
+ * Resolves ordered thumbnail candidates for a discovery video card or detail hero:
+ * loopback proxy URL first, then direct normalized URL and durable YouTube `hqdefault`/`mqdefault`
+ * fallbacks when clearnet fallback is permitted (`!failClosed`).
+ */
+fun resolveDiscoverThumbCandidates(
+    apiUrl: String?,
+    rawThumb: String,
+    webpageUrl: String = "",
+    source: String = "",
+    failClosed: Boolean = false,
+): List<String> {
+    val effectiveBase = effectiveLoopbackApiUrl(apiUrl)
+    val candidates = LinkedHashSet<String>()
+    val clean = rawThumb.trim()
+    if (clean.isNotEmpty()) {
+        val normalized = if (clean.startsWith("//")) "https:$clean" else clean
+        val direct = resolveLoopbackThumbUrl(effectiveBase, normalized)
+        if (direct != null) {
+            candidates.add(direct)
+        } else if (!failClosed && (normalized.startsWith("https://", ignoreCase = true) || normalized.startsWith("http://", ignoreCase = true))) {
+            candidates.add(normalized)
+        }
+    }
+    if (!failClosed && (source.equals("youtube", ignoreCase = true) || webpageUrl.contains("youtu", ignoreCase = true))) {
+        val ytId = extractYouTubeThumbVideoId(webpageUrl) ?: extractYouTubeThumbVideoId(clean)
+        if (ytId != null) {
+            candidates.add("https://i.ytimg.com/vi/$ytId/hqdefault.jpg")
+            candidates.add("https://i.ytimg.com/vi/$ytId/mqdefault.jpg")
+        }
+    }
+    return candidates.toList()
+}
+
 /**
  * Resolves a proxied thumbnail path (`/v1/discover/thumb/...` or `/v1/providers/.../thumb/...`)
  * against the local loopback [apiUrl]. Refuses non-loopback external URLs so the UI never dials third parties.
@@ -1266,8 +1525,15 @@ fun resolveLoopbackThumbUrl(apiUrl: String?, rawPath: String): String? {
         return "$base$path"
     }
     if (path.startsWith("http://127.0.0.1:", ignoreCase = true) ||
-        path.startsWith("http://localhost:", ignoreCase = true)
+        path.startsWith("http://localhost:", ignoreCase = true) ||
+        path.startsWith("http://[::1]:", ignoreCase = true) ||
+        path.startsWith("http://peartube.ipc/", ignoreCase = true)
     ) {
+        val base = apiUrl?.trim()?.trimEnd('/')
+        if (!base.isNullOrEmpty() && path.startsWith("http://peartube.ipc/", ignoreCase = true)) {
+            val rest = path.substring("http://peartube.ipc".length)
+            return "$base$rest"
+        }
         return path
     }
     return null
@@ -1605,6 +1871,37 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
     }
 
     internal companion object {
+        /**
+         * Read-only lookups whose `readTimeoutMs` also bounds the in-process HRPC call, as the HTTP read timeout
+         * bounds the same route. Giving up on one changes nothing in the engine. Saves, acquisitions, playback,
+         * settings writes, pairing and job changes stay unbounded: an abandoned call there would hide work still
+         * running. Lookups the app polls while the engine starts (settings, job list, pair status) stay unbounded
+         * too, so a slow start reads as slow rather than as a failure. `catalog.browse` carries the Movies & TV
+         * search, which keeps listening past its on-screen limit, so it is never cut off either.
+         */
+        private val HRPC_BOUNDED_READ_METHODS = setOf(
+            "meta.search",
+            "meta.list",
+            "meta.segments",
+            "meta.card",
+            "meta.detail",
+            "meta.sources.list",
+            "catalog.title",
+            "catalog.similar",
+            "external.config.get",
+            "external.search",
+            "discover.feed",
+            "discover.browse",
+            "discover.channel",
+            "discover.creators.list",
+            "plugins.list",
+            "chromecast.devices",
+            "chromecast.status",
+        )
+
+        internal fun shouldEnforceHrpcReadTimeout(hrpcMethod: String): Boolean =
+            hrpcMethod in HRPC_BOUNDED_READ_METHODS
+
         internal fun buildAcquirePayload(
             id: String,
             title: String,
@@ -1649,14 +1946,12 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }
     }
 
-    suspend fun listJobs(): Result<List<AcquireJob>> = requestJson(
+    /** The job list of the engine. [strict]: see [AcquireJob.listFrom]. */
+    suspend fun listJobs(strict: Boolean = false): Result<List<AcquireJob>> = requestJson(
         method = "GET",
         path = "/v1/jobs",
         readTimeoutMs = 10_000,
-    ).mapCatching { json ->
-        val arr = json.optJSONArray("jobs") ?: return@mapCatching emptyList()
-        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(AcquireJob::from) }
-    }
+    ).mapCatching { json -> AcquireJob.listFrom(json, strict) }
 
     suspend fun cancelJob(jobId: String): Result<Unit> {
         val encoded = URLEncoder.encode(jobId, "UTF-8")
@@ -1706,6 +2001,25 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { SourceSearchResult.from(it) }
     }
 
+    suspend fun searchSoulseek(
+        query: String,
+        limit: Int = 200,
+        timeoutMs: Int? = null,
+    ): Result<SoulseekSearchResponse> {
+        val payload = JSONObject()
+            .put("query", query.trim())
+            .put("limit", limit)
+        if (timeoutMs != null && timeoutMs > 0) {
+            payload.put("timeoutMs", timeoutMs)
+        }
+        return requestJson(
+            method = "POST",
+            path = "/v1/providers/soulseek/search",
+            body = payload,
+            readTimeoutMs = 45_000,
+        ).mapCatching { SoulseekSearchResponse.from(it) }
+    }
+
     suspend fun mirrorSoulseek(
         peer: String,
         folder: String,
@@ -1714,12 +2028,15 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         year: String? = null,
         files: List<String> = emptyList(),
     ): Result<AcquireJob> {
+        val title = listOf(artist.trim(), album.trim()).filter { it.isNotBlank() }.joinToString(" - ")
+            .ifBlank { album.trim() }
         val payload = JSONObject()
             .put("username", peer)
             .put("peer", peer)
             .put("folder", folder)
             .put("artist", artist)
             .put("album", album)
+            .put("title", title)
             .apply {
                 if (!year.isNullOrBlank()) put("year", year)
                 if (files.isNotEmpty()) put("files", JSONArray(files))
@@ -1952,12 +2269,16 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         source: String = "",
         quality: String = "",
         audioOnly: Boolean = false,
+        preferHomeRelay: Boolean = false,
     ): Result<DiscoverWatchResult> {
         val payload = JSONObject()
             .put("url", url.trim())
             .put("source", source.trim().lowercase(Locale.ROOT))
             .put("quality", quality.trim())
             .put("audioOnly", audioOnly)
+            .apply {
+                if (preferHomeRelay) put("preferHomeRelay", true)
+            }
         return requestJson(
             method = "POST",
             path = "/v1/discover/watch",
@@ -1965,6 +2286,45 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
             readTimeoutMs = 45_000,
         ).mapCatching { DiscoverWatchResult.from(it) }
     }
+
+    suspend fun discoverAudio(
+        videoId: String = "",
+        artist: String = "",
+        title: String = "",
+        durationSec: Int = 0,
+        excludeSources: Set<String> = emptySet(),
+        preferWebm: Boolean = false,
+    ): Result<JSONObject> {
+        val payload = JSONObject()
+            .put("videoId", videoId.trim())
+            .put("artist", artist.trim())
+            .put("title", title.trim())
+            .apply {
+                if (durationSec > 0) put("durationSec", durationSec)
+                if (excludeSources.isNotEmpty()) {
+                    put("excludeSources", JSONArray(excludeSources.toList()))
+                }
+                if (preferWebm) put("preferWebm", true)
+            }
+        return requestJson(
+            method = "POST",
+            path = "/v1/discover/audio",
+            body = payload,
+            readTimeoutMs = 20_000,
+        )
+    }
+
+    /**
+     * Chapter frames for a YouTube title, fetched after the watch reply so the player never waits for them.
+     * The relay answers `{storyboard: null}` while a privacy mode blocks clearnet metadata.
+     */
+    suspend fun discoverStoryboard(url: String): Result<VideoStoryboard?> =
+        requestJson(
+            method = "POST",
+            path = "/v1/discover/watch",
+            body = JSONObject().put("url", url.trim()).put("storyboardOnly", true),
+            readTimeoutMs = 20_000,
+        ).mapCatching { VideoStoryboard.from(it.optJSONObject("storyboard")) }
 
     suspend fun discoverChannel(
         url: String = "",
@@ -2015,7 +2375,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         }.getOrNull()
     }
 
-    suspend fun getMetaList(kind: String, slug: String): MetaList? {
+    suspend fun getMetaList(kind: String, slug: String, readTimeoutMs: Int = 10_000): MetaList? {
         val cleanKind = kind.trim().lowercase(Locale.ROOT)
         val cleanSlug = slug.trim().lowercase(Locale.ROOT).trim('/')
         if (cleanKind.isEmpty() || cleanSlug.isEmpty()) return null
@@ -2026,7 +2386,7 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         return requestJson(
             method = "GET",
             path = "/v1/meta/list/$encodedKind/$encodedSlug",
-            readTimeoutMs = 10_000,
+            readTimeoutMs = readTimeoutMs,
         ).mapCatching { json ->
             val list = MetaList.from(json)
             list.takeIf { it.kind.isNotBlank() || it.cards.isNotEmpty() || it.ids.isNotEmpty() }
@@ -2125,6 +2485,13 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).mapCatching { MetaSourcesState.from(it) }.getOrThrow()
     }
 
+    suspend fun postMetaCache(payload: JSONObject): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/meta/cache",
+        body = payload,
+        readTimeoutMs = 5_000,
+    )
+
     suspend fun chromecastDiscover(
         timeoutMs: Int = 2_500,
         hosts: List<String> = emptyList(),
@@ -2205,12 +2572,146 @@ class LoopbackApi(private val baseUrlProvider: () -> String?) {
         ).map { EntryInfoResult.from(it) }
     }
 
+    suspend fun ensureVault(): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/identity/ensure-vault",
+        body = JSONObject(),
+        readTimeoutMs = 15_000,
+    )
+
+    suspend fun pairStatus(): Result<PairStatus> = requestJson(
+        method = "GET",
+        path = "/v1/pair/status",
+        readTimeoutMs = 10_000,
+    ).map { PairStatus.from(it) }
+
+    suspend fun pairStart(
+        mode: String = "inviter",
+        deviceName: String = "",
+        ttlMs: Long? = null,
+    ): Result<PairStatus> {
+        val body = JSONObject().put("mode", mode)
+        if (deviceName.isNotBlank()) body.put("deviceName", deviceName)
+        if (ttlMs != null && ttlMs > 0L) body.put("ttlMs", ttlMs)
+        return requestJson(
+            method = "POST",
+            path = "/v1/pair/start",
+            body = body,
+            readTimeoutMs = 15_000,
+        ).map { PairStatus.from(it) }
+    }
+
+    suspend fun pairCancel(reason: String = "cancelled"): Result<PairStatus> = requestJson(
+        method = "POST",
+        path = "/v1/pair/cancel",
+        body = JSONObject().put("reason", reason),
+        readTimeoutMs = 10_000,
+    ).map { PairStatus.from(it) }
+
+    suspend fun pairAccept(
+        uri: String,
+        phoneName: String = "",
+        timeoutMs: Long = 120_000L,
+    ): Result<PairAcceptResult> {
+        val body = JSONObject()
+            .put("uri", uri.trim())
+            .put("timeoutMs", timeoutMs)
+        if (phoneName.isNotBlank()) body.put("phoneName", phoneName)
+        return requestJson(
+            method = "POST",
+            path = "/v1/pair/accept",
+            body = body,
+            readTimeoutMs = (timeoutMs + 10_000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+        ).map { PairAcceptResult.from(it) }
+    }
+
+    suspend fun pairApprove(requestId: String = ""): Result<PairCandidateApproveResult> = requestJson(
+        method = "POST",
+        path = "/v1/pair/approve",
+        body = JSONObject().put("requestId", requestId),
+        readTimeoutMs = 70_000,
+    ).map { PairCandidateApproveResult.from(it) }
+
+    suspend fun pairDeny(requestId: String = "", reason: String = "denied"): Result<JSONObject> = requestJson(
+        method = "POST",
+        path = "/v1/pair/deny",
+        body = JSONObject()
+            .put("requestId", requestId)
+            .put("reason", reason),
+        readTimeoutMs = 15_000,
+    )
+
     internal suspend fun requestJson(
         method: String,
         path: String,
         body: JSONObject? = null,
         readTimeoutMs: Int = 15_000,
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        val bridge = ActiveEngineBridge.current()?.takeIf { it.isBinaryRpc }
+        if (bridge != null) {
+            val cleanPath = path.substringBefore('?').let { if (it.startsWith("/")) it else "/$it" }
+            if (method.equals("POST", ignoreCase = true) && cleanPath == "/v1/search/sources") {
+                val stream = try {
+                    bridge.controlStream("search.sources", body ?: JSONObject())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    return@withContext Result.failure(
+                        LoopbackApiException(e.message ?: "Source search failed."),
+                    )
+                }
+                try {
+                    var doneObj: JSONObject? = null
+                    while (true) {
+                        val chunk = stream.next() ?: break
+                        val frame = runCatching { JSONObject(String(chunk, Charsets.UTF_8)) }.getOrNull()
+                        if (frame?.optString("event") == "done") {
+                            doneObj = frame.optJSONObject("data")
+                        }
+                    }
+                    return@withContext if (doneObj != null) {
+                        Result.success(doneObj)
+                    } else {
+                        Result.failure(LoopbackApiException("Source search ended without summary."))
+                    }
+                } catch (e: CancellationException) {
+                    stream.cancel()
+                    throw e
+                } catch (e: Exception) {
+                    stream.cancel()
+                    return@withContext Result.failure(
+                        LoopbackApiException(e.message ?: "Source search failed."),
+                    )
+                }
+            }
+            val mapped = mapLoopbackRouteToHrpc(method, path, body)
+            if (mapped != null) {
+                return@withContext try {
+                    val raw = if (shouldEnforceHrpcReadTimeout(mapped.first)) {
+                        val timeoutMs = readTimeoutMs.toLong().coerceAtLeast(1L)
+                        withTimeoutOrNull(timeoutMs) {
+                            bridge.controlCallRaw(mapped.first, mapped.second)
+                        } ?: return@withContext Result.failure(
+                            LoopbackApiException("Local peer request timed out after ${timeoutMs}ms."),
+                        )
+                    } else {
+                        bridge.controlCallRaw(mapped.first, mapped.second)
+                    }
+                    val trimmed = raw.trim()
+                    val parsed = when {
+                        trimmed.isEmpty() || trimmed == "null" -> JSONObject()
+                        trimmed.startsWith("[") -> JSONObject().put("items", JSONArray(trimmed))
+                        else -> JSONObject(trimmed)
+                    }
+                    Result.success(parsed)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "Could not reach the local peer engine."
+                    Result.failure(LoopbackApiException(msg))
+                }
+            }
+        }
         val base = baseUrlProvider()?.trim()?.trimEnd('/')
         if (base.isNullOrEmpty()) {
             return@withContext Result.failure(

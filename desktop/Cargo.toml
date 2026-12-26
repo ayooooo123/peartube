@@ -13,6 +13,14 @@ engine-js = ["dep:bare-kit", "dep:bare-stow-host"]
 # (sync-native.py fetches it) instead of the Bare worklet and bare-kit.
 # desktop/bundle.sh --engine rust turns this on.
 engine-rust = []
+# Statically links peartube-native-ffi (rlib) directly into the macOS binary under
+# one fat LTO pass; desktop/bundle.sh generates a temporary overlay manifest in
+# target/static-manifest/ when PEARTUBE_NATIVE_STACK is set.
+engine-rust-static = ["engine-rust"]
+# The Pear OTA updater (worklet/updater.js) in a second bare-kit worklet, with either
+# engine. desktop/bundle.sh turns it on for builds with an upgrade link
+# (PEARTUBE_UPGRADE_LINK); a build without one has no updater.
+updater = ["dep:bare-kit"]
 
 [[bin]]
 name = "PearTube"
@@ -36,10 +44,14 @@ libc = "0.2"
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+bytes = "1"
+tokio = { version = "1", features = ["io-util", "rt", "rt-multi-thread", "sync"] }
+bare-rpc-rs = { git = "https://github.com/ayooooo123/bare-rpc-rs", rev = "ee980b9f46da37bc7f3a1eb0bcdd052b5eaa2c25" }
+compact-encoding-rs = { git = "https://github.com/ayooooo123/compact-encoding-rs", rev = "4569c81973fce378d6b214939b341cf9ec46ce0d" }
 # The video player: peartube-media's engine, OxideAV codecs and the
 # platform video decoders. See [patch.crates-io] below.
-player = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02", features = ["https"] }
-codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "159fe8f1f7a8f80468f060ea492e7e5366e52c02" }
+player = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b", features = ["https"] }
+codecs = { git = "https://github.com/ayooooo123/peartube-media", rev = "fe099d502c22254f90227bcffaef777d6f1eac8b" }
 oxideav-core = "*"
 
 [dev-dependencies]
@@ -49,20 +61,24 @@ ureq = { version = "3", default-features = false }
 
 [build-dependencies]
 serde_json = "1"
+hyperschema-rs = { git = "https://github.com/ayooooo123/hyperschema-rs", rev = "489b147c575378629a1a29bf5f43faf057e9d256" }
+hrpc-rs = { git = "https://github.com/ayooooo123/hrpc-rs", rev = "ef7acdd6a78ef2b0fe87aff7eed5106f158c722a" }
 
 [lints.clippy]
 todo = "deny"
 dbg_macro = "deny"
 await_holding_lock = "deny"
 
-# Stripped, fat LTO, one codegen unit. Cold dependencies build for size ("z");
-# the hot media decoders and player engine keep opt-level = 3 (matching
-# android/native/Cargo.toml and peartube-media/Cargo.toml). Unwinding stays on:
-# the player catches decoder panics.
+# Stripped, fat LTO, one codegen unit, panic=abort (drops ~6 MB of unwind
+# tables + landing pads alongside -C force-unwind-tables=no). Cold code and
+# dependencies build for size ("z"); all hot media decoders, player engine,
+# GPUI renderer, and crypto keep opt-level = 3.
 [profile.release]
+opt-level = "z"
 strip = true
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 
 [profile.release.package."*"]
 opt-level = "z"
@@ -165,7 +181,7 @@ opt-level = 3
 # BEGIN pin-oxideav
 [patch.crates-io]
 oxideav-aac = { git = "https://github.com/ayooooo123/oxideav-aac", rev = "9383aaf6f78f3759ff70b6a4ffd3a2e1c93f35f2" }
-oxideav-ac3 = { git = "https://github.com/OxideAV/oxideav-ac3", rev = "e427c5c0e8d0da184826721065a4abff56efd3a2" }
+oxideav-ac3 = { git = "https://github.com/ayooooo123/oxideav-ac3", rev = "e5a10f268d93f8e8ac98f9eaad5d24685fdc924b" }
 oxideav-adpcm = { git = "https://github.com/ayooooo123/oxideav-adpcm", rev = "15be27040d474381e487115b178d80f2cbf9787c" }
 oxideav-ass = { git = "https://github.com/OxideAV/oxideav-ass", rev = "8a5b530b6f69d23d9cab8ca591fe9c8ecac33905" }
 oxideav-av1 = { git = "https://github.com/ayooooo123/oxideav-av1", rev = "423d2eea5dd330a7cf799beeb3ddee83fc1e5d28" }
@@ -192,7 +208,7 @@ oxideav-mp2 = { git = "https://github.com/OxideAV/oxideav-mp2", rev = "9ffa87e91
 oxideav-mp3 = { git = "https://github.com/ayooooo123/oxideav-mp3", rev = "13a559afa158446acba15fa6740d9c07ca068f43" }
 oxideav-mp4 = { git = "https://github.com/ayooooo123/oxideav-mp4", rev = "2c71792cf43838d0d035cdf6f695c861de6967b4" }
 oxideav-mpeg12video = { git = "https://github.com/ayooooo123/oxideav-mpeg12video", rev = "68b0da6efd5f2adf5dd316e7ac686fbb83c79243" }
-oxideav-mpeg4video = { git = "https://github.com/OxideAV/oxideav-mpeg4video", rev = "29af812c7b4e33346b82b0fa53788c87526bc5ea" }
+oxideav-mpeg4video = { git = "https://github.com/ayooooo123/oxideav-mpeg4video", rev = "bec5faf607789276529e115c4fc32c5a50f15c8a" }
 oxideav-mpegts = { git = "https://github.com/ayooooo123/oxideav-mpegts", rev = "73957be6ea8481498817b4b4d0ea16ef0cb282d4" }
 oxideav-ogg = { git = "https://github.com/ayooooo123/oxideav-ogg", rev = "b69dc2d0dcf8707b3312ddd8b927b2312bb24fb0" }
 oxideav-opus = { git = "https://github.com/OxideAV/oxideav-opus", rev = "21b95834607862c92a65854b25d72ca5e5ae0f96" }
@@ -207,3 +223,6 @@ oxideav-vp8 = { git = "https://github.com/ayooooo123/oxideav-vp8", rev = "7ce916
 oxideav-vp9 = { git = "https://github.com/ayooooo123/oxideav-vp9", rev = "297a778660a053e14bb8ae5d79938e55e87995a5" }
 oxideav-wma = { git = "https://github.com/OxideAV/oxideav-wma", rev = "080c9198121b7b61fda84854ad323e5d2e0db9ad" }
 # END pin-oxideav
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }

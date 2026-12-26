@@ -158,8 +158,8 @@ struct WatchScreen: View {
                                 .font(.body)
                                 .foregroundStyle((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brandRing : PTColor.dim)
                                 .frame(width: 34, height: 34)
-                                .background(PTColor.surface, in: Circle())
-                                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                .background((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brand.opacity(0.18) : PTColor.raised, in: Circle())
+                                .overlay(Circle().strokeBorder((savedOnly || !model.sourceFilter.isEmpty) ? PTColor.brand.opacity(0.7) : Color.clear, lineWidth: PTStroke.hairline))
                         }
                         .accessibilityLabel("Filter Watch library")
                         .accessibilityIdentifier("filters.device")
@@ -587,8 +587,7 @@ struct WatchScreen: View {
                                             }
                                         }
                                         .frame(width: 56, height: 56)
-                                        .clipShape(Circle())
-                                        .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                                        .opticalCircleFrame()
 
                                         Text(creator.displayName)
                                             .font(.caption2.weight(.semibold))
@@ -646,12 +645,12 @@ struct WatchScreen: View {
                             model.room = .search
                             model.focusSearchTrigger += 1
                         }
-                        .buttonStyle(PTQuietButtonStyle(compact: true))
+                        .buttonStyle(PTQuietButtonStyle(compact: true, fill: PTColor.surface))
                     }
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.card))
+                .ptCard()
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(filteredCreatorFeed.prefix(30)) { item in
@@ -757,8 +756,7 @@ struct WatchScreen: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(12)
-                    .background(PTColor.surface, in: RoundedRectangle(cornerRadius: PTRadius.control))
-                    .overlay(RoundedRectangle(cornerRadius: PTRadius.control).strokeBorder(PTColor.line, lineWidth: 1))
+                    .ptFieldChrome()
                 Button {
                     let target = followInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !target.isEmpty else { return }
@@ -1169,10 +1167,13 @@ struct ClipWideCard: View {
 struct TitleScreen: View {
     let tileKey: String
     @ObservedObject var model: AppModel
+    var onNavigate: (AppRoute) -> Void = { _ in }
     @State private var selectedSeason: Int?
     @State private var showProvenanceSheet = false
     @State private var blurUnwatchedSpoilers = false
     @State private var revealedEpisodeKeys: Set<String> = []
+    @State private var similarItems: [CatalogItem] = []
+    @State private var similarLoading = false
 
     private var tile: LibraryTile? { model.catalog.tile(forKey: tileKey) }
 
@@ -1201,7 +1202,19 @@ struct TitleScreen: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, (tile.kind == .movie || tile.kind == .show) && !model.settings.privateRouting ? 8 : 28)
+
+                    if (tile.kind == .movie || tile.kind == .show) && !model.settings.privateRouting {
+                        SimilarTitlesShelfView(
+                            isSeries: tile.kind == .show,
+                            items: similarItems,
+                            loading: similarLoading,
+                            model: model,
+                            horizontalPadding: 16,
+                            onNavigate: onNavigate
+                        )
+                        .padding(.bottom, 28)
+                    }
                 }
             } else {
                 Text("This title is no longer in your library.")
@@ -1214,10 +1227,51 @@ struct TitleScreen: View {
         .navigationTitle(tile?.title ?? "Title")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
+        .task(id: "\(tileKey)|\(model.settings.privateRouting)") {
+            await loadSimilarIfNeeded()
+        }
         .sheet(isPresented: $showProvenanceSheet) {
             if let tile {
                 ProvenanceDetailSheet(title: "Source & Availability", rows: provenanceRows(for: tile))
             }
+        }
+    }
+
+    private func loadSimilarIfNeeded() async {
+        guard !model.settings.privateRouting,
+              let tile,
+              tile.kind == .movie || tile.kind == .show else {
+            similarItems = []
+            similarLoading = false
+            return
+        }
+        guard let imdbId = resolvedIMDbID(for: tile), !imdbId.isEmpty else {
+            similarItems = []
+            similarLoading = false
+            return
+        }
+        let mediaType = tile.kind == .show ? "series" : "movie"
+        similarLoading = true
+        var genres: [String] = []
+        var year: Int? = tile.year.flatMap { Int($0.prefix(4)) }
+        if let cached = model.cachedCatalogItem(forImdbId: imdbId) {
+            genres = cached.genres
+            if year == nil { year = cached.year }
+        }
+        if genres.isEmpty, let detail = try? await model.loadCatalogTitleDetail(imdbId: imdbId, type: mediaType) {
+            genres = detail.genres
+            if year == nil { year = detail.year }
+        }
+        let loaded = await model.loadSimilarTitles(
+            imdbId: imdbId,
+            mediaType: mediaType,
+            title: tile.title,
+            genres: genres,
+            year: year
+        )
+        if !Task.isCancelled {
+            similarItems = loaded
+            similarLoading = false
         }
     }
 
@@ -1455,8 +1509,7 @@ struct TitleScreen: View {
                 .foregroundStyle(blurUnwatchedSpoilers ? PTColor.pearlInk : PTColor.dim)
                 .padding(.horizontal, 11)
                 .frame(height: 30)
-                .background(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.surface, in: Capsule())
-                .overlay(Capsule().strokeBorder(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.line, lineWidth: 1))
+                .background(blurUnwatchedSpoilers ? PTColor.pearl : PTColor.raised, in: Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(blurUnwatchedSpoilers ? .isSelected : [])
@@ -1820,8 +1873,7 @@ struct CreatorChannelScreen: View {
                     }
                 }
                 .frame(width: 60, height: 60)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(PTColor.line, lineWidth: 1))
+                .opticalCircleFrame()
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 5) {

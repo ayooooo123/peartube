@@ -390,4 +390,28 @@ class TvNavigationAndSyncTest {
                 .contains("unlock Vault", ignoreCase = true),
         )
     }
+
+    @Test
+    fun titleDetailBackStackSupportsSimilarTitleHopAndReturnsToPriorTitle() {
+        var nav = TvStateLogic.selectTab(TvNavState(), TvTab.Discover)
+        val titleA = TvRoute.TitleDetail(imdbId = "tt1160419", type = "movie", fallbackTitle = "Dune")
+        val titleB = TvRoute.TitleDetail(imdbId = "tt2543164", type = "movie", fallbackTitle = "Arrival")
+
+        nav = TvStateLogic.pushRoute(nav, titleA)
+        assertEquals(titleA, nav.currentRoute)
+        assertEquals(2, nav.backStack.size)
+
+        nav = TvStateLogic.pushRoute(nav, titleB)
+        assertEquals(titleB, nav.currentRoute)
+        assertEquals(3, nav.backStack.size)
+
+        val backToA = TvStateLogic.navigateBack(nav)
+        assertEquals(titleA, backToA?.currentRoute)
+        assertEquals(TvTab.Discover, backToA?.activeTab)
+        assertEquals(2, backToA?.backStack?.size)
+
+        val backToMain = TvStateLogic.navigateBack(backToA ?: nav)
+        assertEquals(TvRoute.Main, backToMain?.currentRoute)
+        assertEquals(TvTab.Discover, backToMain?.activeTab)
+    }
 }

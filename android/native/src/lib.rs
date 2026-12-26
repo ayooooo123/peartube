@@ -6,18 +6,29 @@
 //! `AndroidBackend` and outlive single playbacks: the activity re-creates them
 //! on stop/start, whichever player is open.
 
-use jni::JNIEnv;
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jint, jlong, jstring};
-use oxideav_core::RuntimeContext;
+use jni::{JNIEnv, JavaVM};
+use oxideav_core::{Packet, RuntimeContext, VideoFrame};
 use player::android::surface::{SurfaceBinding, SurfaceRegistry, SurfaceRetirement};
-use player::{AndroidBackend, AudioOutputMode, FrameRateMode, Player, PlayerOptions, State, TrackKind};
+use player::backend::{
+    AudioSink, Backend, Clock, FrameDecision, PictureReady, PreparedFrameId, ProducerId,
+    SubtitleSink, VideoError, VideoMode, VideoOutput, VideoRequest, VideoSink, VideoTarget,
+};
+use player::{
+    AndroidBackend, AudioOutputMode, ByteSource, FrameRateMode, Player, PlayerOptions, State,
+    TrackKind,
+};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+
+#[cfg(any(feature = "engine-rust-static", test))]
+mod engine_jni;
 
 /// The player's allocator. The software decoders allocate and free a lot each
 /// frame: on a Pixel 5a, 720p XviD took 23 ms a frame with Android's own
@@ -32,42 +43,263 @@ static BACKEND: LazyLock<Arc<AndroidBackend>> = LazyLock::new(AndroidBackend::ne
 
 // ---- Playback ----
 
-fn player<'a>(handle: jlong) -> &'a Player {
-    // SAFETY: handles come from `open` and stay valid until `close`, which the
-    // Kotlin side calls once, after its last use.
-    unsafe { &*(handle as *const Player) }
+struct PresentationTelemetry {
+    requested_seek_gen: AtomicU64,
+    observed_seek_gen: AtomicU64,
+    presented_seek_gen: AtomicU64,
+    presented_frames: AtomicU64,
+    last_presented_pts_ms: AtomicU64,
 }
 
-/// Opens `url` with explicit audio routing (`"auto"`, `"passthrough"`, `"bitperfect"`, `"stereo"`),
-/// display frame-rate matching (`"seamless"`, `"exact"`, `"off"`), and optional 12-bit DV FEL mode.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions(
-    mut env: JNIEnv,
-    _class: JClass,
-    url: JString,
-    soundfont: JString,
-    audio_mode: JString,
-    frame_rate_mode: JString,
-    prefer_fel_12bit: jboolean,
-) -> jlong {
-    let url: String = match env.get_string(&url) {
-        Ok(url) => url.into(),
-        Err(err) => {
-            let _ = env.throw_new("java/lang/IllegalArgumentException", err.to_string());
-            return 0;
+impl PresentationTelemetry {
+    fn new() -> Self {
+        Self {
+            requested_seek_gen: AtomicU64::new(0),
+            observed_seek_gen: AtomicU64::new(0),
+            presented_seek_gen: AtomicU64::new(0),
+            presented_frames: AtomicU64::new(0),
+            last_presented_pts_ms: AtomicU64::new(u64::MAX),
         }
-    };
+    }
+
+    fn bump_requested_seek_gen(&self) -> u64 {
+        let floor = self
+            .observed_seek_gen
+            .load(Ordering::Acquire)
+            .max(self.presented_seek_gen.load(Ordering::Acquire));
+        let mut cur = self.requested_seek_gen.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(floor).saturating_add(1);
+            match self.requested_seek_gen.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn note_observed_seek_gen(&self, seek_gen: u64) {
+        self.observed_seek_gen.fetch_max(seek_gen, Ordering::AcqRel);
+    }
+
+    fn note_presented(&self, seek_gen: u64, pts: Duration) {
+        let pts_ms = pts.as_millis().min((u64::MAX - 1) as u128) as u64;
+        self.last_presented_pts_ms.store(pts_ms, Ordering::Release);
+        self.presented_seek_gen.fetch_max(seek_gen, Ordering::AcqRel);
+        self.presented_frames.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+struct ObservingVideoSink {
+    inner: Box<dyn VideoSink>,
+    telemetry: Arc<PresentationTelemetry>,
+}
+
+impl VideoSink for ObservingVideoSink {
+    fn output(&self) -> VideoOutput {
+        self.inner.output()
+    }
+
+    fn platform_decoder(&self) -> &'static str {
+        self.inner.platform_decoder()
+    }
+
+    fn prefer_software_decoder(&mut self, prefer: bool) -> bool {
+        self.inner.prefer_software_decoder(prefer)
+    }
+
+    fn poll_transition(&mut self, request: &VideoRequest) -> Poll<Result<VideoMode, VideoError>> {
+        let seek_gen = request.seek_generation;
+        self.telemetry.note_observed_seek_gen(seek_gen);
+        let target = match &request.target {
+            VideoTarget::Compressed { params, ready, present_from } => {
+                let orig = ready.clone();
+                let telemetry = Arc::clone(&self.telemetry);
+                let control = Arc::clone(&request.control);
+                let producer = request.producer;
+                let wrapped = PictureReady::new(move |pts| {
+                    if !control.cancelled(producer, seek_gen) {
+                        telemetry.note_presented(seek_gen, pts);
+                    }
+                    orig.ready(pts);
+                });
+                VideoTarget::Compressed {
+                    params: Arc::clone(params),
+                    ready: wrapped,
+                    present_from: *present_from,
+                }
+            }
+            VideoTarget::Frames { params, ready, reset } => {
+                let orig = ready.clone();
+                let telemetry = Arc::clone(&self.telemetry);
+                let control = Arc::clone(&request.control);
+                let producer = request.producer;
+                let wrapped = PictureReady::new(move |pts| {
+                    if !control.cancelled(producer, seek_gen) {
+                        telemetry.note_presented(seek_gen, pts);
+                    }
+                    orig.ready(pts);
+                });
+                VideoTarget::Frames {
+                    params: Arc::clone(params),
+                    ready: wrapped,
+                    reset: *reset,
+                }
+            }
+            VideoTarget::Retired => VideoTarget::Retired,
+        };
+        let wrapped_req = VideoRequest {
+            producer: request.producer,
+            seek_generation: request.seek_generation,
+            output_revision: request.output_revision,
+            target,
+            deadline: request.deadline,
+            control: Arc::clone(&request.control),
+        };
+        self.inner.poll_transition(&wrapped_req)
+    }
+
+    fn push_packet(
+        &mut self,
+        producer: ProducerId,
+        packet: &mut Option<Packet>,
+        pts: Duration,
+        random_access: bool,
+    ) -> Result<(), VideoError> {
+        self.inner.push_packet(producer, packet, pts, random_access)
+    }
+
+    fn push_frame(
+        &mut self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<(), VideoError> {
+        self.inner.push_frame(producer, frame, pts)
+    }
+
+    fn prepare_frame(
+        &mut self,
+        producer: ProducerId,
+        frame: &mut Option<VideoFrame>,
+        pts: Duration,
+    ) -> Result<PreparedFrameId, VideoError> {
+        self.inner.prepare_frame(producer, frame, pts)
+    }
+
+    fn decide_frame(
+        &mut self,
+        producer: ProducerId,
+        frame: PreparedFrameId,
+        decision: FrameDecision,
+    ) -> Result<(), VideoError> {
+        self.inner.decide_frame(producer, frame, decision)
+    }
+
+    fn present_from(&mut self, producer: ProducerId, start: Duration) -> Result<(), VideoError> {
+        self.inner.present_from(producer, start)
+    }
+
+    fn set_playing(&mut self, producer: ProducerId, playing: bool) -> Result<(), VideoError> {
+        self.inner.set_playing(producer, playing)
+    }
+
+    fn frame_lead(&self) -> Duration {
+        self.inner.frame_lead()
+    }
+
+    fn poll_finish(&mut self, producer: ProducerId) -> Poll<Result<(), VideoError>> {
+        self.inner.poll_finish(producer)
+    }
+}
+
+struct ObservingBackend {
+    inner: Arc<dyn Backend>,
+    telemetry: Arc<PresentationTelemetry>,
+}
+
+impl Backend for ObservingBackend {
+    fn audio(&self) -> Box<dyn AudioSink> {
+        self.inner.audio()
+    }
+
+    fn video(&self, clock: Arc<dyn Clock>) -> Box<dyn VideoSink> {
+        Box::new(ObservingVideoSink {
+            inner: self.inner.video(clock),
+            telemetry: Arc::clone(&self.telemetry),
+        })
+    }
+
+    fn video_with_frame_rate(
+        &self,
+        clock: Arc<dyn Clock>,
+        mode: FrameRateMode,
+    ) -> Box<dyn VideoSink> {
+        Box::new(ObservingVideoSink {
+            inner: self.inner.video_with_frame_rate(clock, mode),
+            telemetry: Arc::clone(&self.telemetry),
+        })
+    }
+
+    fn subtitles(&self) -> Box<dyn SubtitleSink> {
+        self.inner.subtitles()
+    }
+
+    fn suspend(&self) {
+        self.inner.suspend();
+    }
+
+    fn resume(&self) {
+        self.inner.resume();
+    }
+
+    fn player_scope(&self) -> Option<Arc<dyn Backend>> {
+        self.inner.player_scope().map(|scoped| {
+            Arc::new(ObservingBackend {
+                inner: scoped,
+                telemetry: Arc::clone(&self.telemetry),
+            }) as Arc<dyn Backend>
+        })
+    }
+}
+
+struct PlayerHandle {
+    player: Player,
+    telemetry: Arc<PresentationTelemetry>,
+}
+
+fn player_handle<'a>(handle: jlong) -> &'a PlayerHandle {
+    // SAFETY: handles come from `open` and stay valid until `close`, which the
+    // Kotlin side calls once, after its last use.
+    unsafe { &*(handle as *const PlayerHandle) }
+}
+
+fn player<'a>(handle: jlong) -> &'a Player {
+    &player_handle(handle).player
+}
+
+fn parse_player_options(
+    env: &mut JNIEnv,
+    soundfont: &JString,
+    audio_mode: &JString,
+    frame_rate_mode: &JString,
+    prefer_fel_12bit: jboolean,
+) -> PlayerOptions {
     let soundfont = if soundfont.is_null() {
         None
     } else {
-        env.get_string(&soundfont).ok().map(|path| PathBuf::from(String::from(path)))
+        env.get_string(soundfont).ok().map(|path| PathBuf::from(String::from(path)))
     };
     let am_str = (!audio_mode.is_null())
-        .then(|| env.get_string(&audio_mode).ok().map(String::from))
+        .then(|| env.get_string(audio_mode).ok().map(String::from))
         .flatten()
         .unwrap_or_default();
     let fr_str = (!frame_rate_mode.is_null())
-        .then(|| env.get_string(&frame_rate_mode).ok().map(String::from))
+        .then(|| env.get_string(frame_rate_mode).ok().map(String::from))
         .flatten()
         .unwrap_or_default();
     let audio_mode = match am_str.to_ascii_lowercase().as_str() {
@@ -81,17 +313,259 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions
         "off" => FrameRateMode::Off,
         _ => FrameRateMode::Seamless,
     };
-    let options = PlayerOptions {
+    PlayerOptions {
         soundfont,
         audio_mode,
         frame_rate_mode,
         prefer_fel_12bit: prefer_fel_12bit != 0,
         steep_dsd_filter: true,
         ..PlayerOptions::default()
+    }
+}
+
+struct JniByteSource {
+    vm: JavaVM,
+    source: GlobalRef,
+    read_at_mid: JMethodID,
+    cancel_mid: JMethodID,
+    release_mid: JMethodID,
+    known_size: Option<u64>,
+    ext_hint: Option<String>,
+    cancelled: AtomicBool,
+    released: AtomicBool,
+}
+
+// SAFETY: `GlobalRef` and `JavaVM` are Send+Sync; `JMethodID` is a process-wide
+// immutable method identifier for the pinned `ByteSourceCallback` interface.
+unsafe impl Send for JniByteSource {}
+unsafe impl Sync for JniByteSource {}
+
+impl ByteSource for JniByteSource {
+    fn size(&self) -> Option<u64> {
+        self.known_size
+    }
+
+    fn extension_hint(&self) -> Option<&str> {
+        self.ext_hint.as_deref()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut env = self
+            .vm
+            .attach_current_thread_as_daemon()
+            .map_err(|e| std::io::Error::other(format!("JNI attach failed: {e}")))?;
+        let len = buf.len().min(i32::MAX as usize);
+        let res = env.with_local_frame(8, |env| -> jni::errors::Result<i32> {
+            // SAFETY: `buf` stays pinned and valid for the synchronous duration of `readAt`.
+            let jbuf = unsafe { env.new_direct_byte_buffer(buf.as_mut_ptr(), len)? };
+            let args = [
+                JValue::Long(offset as jlong).as_jni(),
+                JValue::Object(&jbuf).as_jni(),
+                JValue::Int(len as jint).as_jni(),
+            ];
+            let ret = unsafe {
+                env.call_method_unchecked(
+                    self.source.as_obj(),
+                    self.read_at_mid,
+                    ReturnType::Primitive(Primitive::Int),
+                    &args,
+                )
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+                return Ok(-1);
+            }
+            ret?.i()
+        });
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        match res {
+            Ok(n) if n >= 0 => Ok((n as usize).min(len)),
+            Ok(-2) => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+            Ok(_) => Err(std::io::Error::other("IPC media read failed")),
+            Err(e) => Err(std::io::Error::other(format!("JNI readAt failed: {e}"))),
+        }
+    }
+
+    fn cancel(&self) {
+        if self.cancelled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(mut env) = self.vm.attach_current_thread_as_daemon() {
+            let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                let _ = unsafe {
+                    env.call_method_unchecked(
+                        self.source.as_obj(),
+                        self.cancel_mid,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[],
+                    )
+                };
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+impl Drop for JniByteSource {
+    fn drop(&mut self) {
+        self.cancel();
+        if !self.released.swap(true, Ordering::AcqRel)
+            && let Ok(mut env) = self.vm.attach_current_thread_as_daemon()
+        {
+            let _ = env.with_local_frame(4, |env| -> jni::errors::Result<()> {
+                let _ = unsafe {
+                    env.call_method_unchecked(
+                        self.source.as_obj(),
+                        self.release_mid,
+                        ReturnType::Primitive(Primitive::Void),
+                        &[],
+                    )
+                };
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// Opens `url` with explicit audio routing (`"auto"`, `"passthrough"`, `"bitperfect"`, `"stereo"`),
+/// display frame-rate matching (`"seamless"`, `"exact"`, `"off"`), and optional 12-bit DV FEL mode.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithOptions(
+    mut env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    soundfont: JString,
+    audio_mode: JString,
+    frame_rate_mode: JString,
+    prefer_fel_12bit: jboolean,
+    is_bittorrent: jboolean,
+) -> jlong {
+    let url: String = match env.get_string(&url) {
+        Ok(url) => url.into(),
+        Err(err) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", err.to_string());
+            return 0;
+        }
     };
-    let backend = BACKEND.clone();
+    let mut options = parse_player_options(
+        &mut env,
+        &soundfont,
+        &audio_mode,
+        &frame_rate_mode,
+        prefer_fel_12bit,
+    );
+    if is_bittorrent != 0 {
+        options.first_byte_timeouts = Some(player::source::FirstByteTimeouts::BITTORRENT);
+    }
+    let telemetry = Arc::new(PresentationTelemetry::new());
+    let backend: Arc<dyn Backend> = Arc::new(ObservingBackend {
+        inner: BACKEND.clone(),
+        telemetry: Arc::clone(&telemetry),
+    });
     let player = Player::open(&url, backend, CODECS.clone(), options, |_| {});
-    Box::into_raw(Box::new(player)) as jlong
+    Box::into_raw(Box::new(PlayerHandle { player, telemetry })) as jlong
+}
+
+/// Opens a custom host-supplied `ByteSourceCallback` directly without loopback HTTP.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_openWithSource(
+    mut env: JNIEnv,
+    _class: JClass,
+    known_size: jlong,
+    extension_hint: JString,
+    soundfont: JString,
+    audio_mode: JString,
+    frame_rate_mode: JString,
+    prefer_fel_12bit: jboolean,
+    source: JObject,
+) -> jlong {
+    if source.is_null() {
+        let _ = env.throw_new("java/lang/IllegalArgumentException", "ByteSourceCallback is null");
+        return 0;
+    }
+    let vm = match env.get_java_vm() {
+        Ok(vm) => vm,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", err.to_string());
+            return 0;
+        }
+    };
+    let cls = match env.get_object_class(&source) {
+        Ok(cls) => cls,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", err.to_string());
+            return 0;
+        }
+    };
+    let read_at_mid = env.get_method_id(&cls, "readAt", "(JLjava/nio/ByteBuffer;I)I");
+    let cancel_mid = env.get_method_id(&cls, "cancel", "()V");
+    let release_mid = env.get_method_id(&cls, "release", "()V");
+    let _ = env.delete_local_ref(cls);
+    let read_at_mid = match read_at_mid {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let cancel_mid = match cancel_mid {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let release_mid = match release_mid {
+        Ok(mid) => mid,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/NoSuchMethodError", err.to_string());
+            return 0;
+        }
+    };
+    let global = match env.new_global_ref(&source) {
+        Ok(g) => g,
+        Err(err) => {
+            let _ = env.throw_new("java/lang/OutOfMemoryError", err.to_string());
+            return 0;
+        }
+    };
+    let ext_hint = (!extension_hint.is_null())
+        .then(|| env.get_string(&extension_hint).ok().map(String::from))
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let options = parse_player_options(&mut env, &soundfont, &audio_mode, &frame_rate_mode, prefer_fel_12bit);
+    let byte_source = Arc::new(JniByteSource {
+        vm,
+        source: global,
+        read_at_mid,
+        cancel_mid,
+        release_mid,
+        known_size: (known_size >= 0).then_some(known_size as u64),
+        ext_hint,
+        cancelled: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+    });
+    let telemetry = Arc::new(PresentationTelemetry::new());
+    let backend: Arc<dyn Backend> = Arc::new(ObservingBackend {
+        inner: BACKEND.clone(),
+        telemetry: Arc::clone(&telemetry),
+    });
+    let player = Player::open_source(byte_source, backend, CODECS.clone(), options, |_| {});
+    Box::into_raw(Box::new(PlayerHandle { player, telemetry })) as jlong
 }
 
 /// Stops playback and frees the handle. Joining the pipeline can take a moment,
@@ -101,9 +575,9 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_close(_env: JNI
     if handle == 0 {
         return;
     }
-    // SAFETY: see `player`; this is the handle's last use.
-    let player = unsafe { Box::from_raw(handle as *mut Player) };
-    std::thread::spawn(move || drop(player));
+    // SAFETY: see `player_handle`; this is the handle's last use.
+    let handle_box = unsafe { Box::from_raw(handle as *mut PlayerHandle) };
+    std::thread::spawn(move || drop(handle_box));
 }
 
 #[unsafe(no_mangle)]
@@ -118,7 +592,9 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_pause(_env: JNI
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_peartube_app_player_NativePlayer_seek(_env: JNIEnv, _class: JClass, handle: jlong, ms: jlong) {
-    player(handle).seek(Duration::from_millis(ms.max(0) as u64));
+    let h = player_handle(handle);
+    h.telemetry.bump_requested_seek_gen();
+    h.player.seek(Duration::from_millis(ms.max(0) as u64));
 }
 
 /// `stream` < 0 means no audio.
@@ -144,6 +620,11 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_resume(_env: JN
     player(handle).resume();
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_peartube_app_player_NativePlayer_resumePaused(_env: JNIEnv, _class: JClass, handle: jlong) {
+    player(handle).resume_paused();
+}
+
 /// Drains video packets paced to the clock without requiring a video surface,
 /// letting audio continue uninterrupted with zero buffering across screen lock.
 #[unsafe(no_mangle)]
@@ -159,11 +640,12 @@ pub extern "system" fn Java_com_peartube_app_player_NativePlayer_setBackgroundAu
 /// The player's state as JSON (see PlayerState.kt).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_peartube_app_player_NativePlayer_state(env: JNIEnv, _class: JClass, handle: jlong) -> jstring {
-    let text = state_json(&player(handle).state());
+    let h = player_handle(handle);
+    let text = state_json(&h.player.state(), &h.telemetry);
     env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-fn state_json(st: &State) -> String {
+fn state_json(st: &State, telemetry: &PresentationTelemetry) -> String {
     let tracks: Vec<_> = st.tracks.iter().map(|t| json!({
         "stream": t.stream,
         "kind": match t.kind { TrackKind::Audio => "audio", TrackKind::Video => "video", TrackKind::Subtitle => "subtitle" },
@@ -205,6 +687,13 @@ fn state_json(st: &State) -> String {
         "videoChroma": st.video_chroma,
         "audioOutput": st.audio_output,
         "droppedFrames": st.dropped_frames,
+        "presentedFrames": telemetry.presented_frames.load(Ordering::Acquire),
+        "presentedSeekGeneration": telemetry.presented_seek_gen.load(Ordering::Acquire),
+        "requestedSeekGeneration": telemetry.requested_seek_gen.load(Ordering::Acquire),
+        "lastPresentedPtsMs": match telemetry.last_presented_pts_ms.load(Ordering::Acquire) {
+            u64::MAX => serde_json::Value::Null,
+            pts => json!(pts),
+        },
     })
     .to_string()
 }

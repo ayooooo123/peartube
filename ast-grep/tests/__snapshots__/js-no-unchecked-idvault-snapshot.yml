@@ -1,0 +1,35 @@
+id: js-no-unchecked-idvault
+snapshots:
+  ? |
+    const key = ctx.identity.idVault.channelKey
+  : labels:
+    - source: ctx.identity.idVault.channelKey
+      style: primary
+      start: 12
+      end: 43
+    - source: ctx.identity.idVault
+      style: secondary
+      start: 12
+      end: 32
+  ? |
+    const pair = ctx.identity.idVault.genesisKeyPair
+  : labels:
+    - source: ctx.identity.idVault.genesisKeyPair
+      style: primary
+      start: 13
+      end: 48
+    - source: ctx.identity.idVault
+      style: secondary
+      start: 13
+      end: 33
+  ? |
+    const sig = ctx.identity.idVault.signClaim(primaryKey, writerHex)
+  : labels:
+    - source: ctx.identity.idVault.signClaim
+      style: primary
+      start: 12
+      end: 42
+    - source: ctx.identity.idVault
+      style: secondary
+      start: 12
+      end: 32

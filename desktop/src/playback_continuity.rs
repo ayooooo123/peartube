@@ -93,22 +93,34 @@ pub fn normalize_chapters(
             .collect()
     };
 
+    // The same bounds as the web, phone, TV and iOS players: drop duplicate starts and starts at or past the
+    // end; clamp an explicit end to the next start and the duration, else end at the next start, else the
+    // duration; drop zero-length spans. A last chapter with no end and no known duration stays open (end = start).
     raw.sort_by_key(|(_, start_ms, _)| *start_ms);
+    raw.dedup_by_key(|(_, start_ms, _)| *start_ms);
+    if duration_ms > 0 {
+        raw.retain(|(_, start_ms, _)| *start_ms < duration_ms);
+    }
 
-    let len = raw.len();
-    let mut out = Vec::with_capacity(len);
-    for idx in 0..len {
-        let (ref title, start_ms, explicit_end) = raw[idx];
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, (title, start_ms, explicit_end)) in raw.iter().enumerate() {
+        let (start_ms, explicit_end) = (*start_ms, *explicit_end);
         let next_start = raw.get(idx + 1).map(|(_, s, _)| *s);
-        let inferred_end = explicit_end
-            .or_else(|| next_start.filter(|&ns| ns > start_ms))
-            .or_else(|| (duration_ms > start_ms).then_some(duration_ms))
-            .unwrap_or(start_ms);
-        out.push(NormalizedChapter {
-            title: title.clone(),
-            start_ms,
-            end_ms: inferred_end.max(start_ms),
-        });
+        let limit = match (next_start, duration_ms) {
+            (Some(ns), 0) => Some(ns),
+            (Some(ns), d) => Some(ns.min(d)),
+            (None, 0) => None,
+            (None, d) => Some(d),
+        };
+        let Some(limit) = limit else {
+            let end_ms = explicit_end.unwrap_or(start_ms);
+            out.push(NormalizedChapter { title: title.clone(), start_ms, end_ms });
+            continue;
+        };
+        let end_ms = explicit_end.map_or(limit, |e| e.min(limit));
+        if end_ms > start_ms {
+            out.push(NormalizedChapter { title: title.clone(), start_ms, end_ms });
+        }
     }
     out
 }
@@ -338,6 +350,27 @@ pub fn filter_unseen_related(
     out
 }
 
+/// Seek-bar gap positions (fractions of the whole), the same bounds as the web, phone, TV and iOS players:
+/// one at each chapter start above 0 (a late first start too), and one at each end that leaves uncovered
+/// time before the next start or the end. One chapter or an unknown duration needs no gaps.
+pub fn chapter_gap_fractions(chapters: &[NormalizedChapter], duration_ms: u64) -> Vec<f32> {
+    if duration_ms == 0 || chapters.len() < 2 {
+        return Vec::new();
+    }
+    let frac = |ms: u64| (ms as f64 / duration_ms as f64) as f32;
+    let mut out = Vec::with_capacity(chapters.len() * 2);
+    for (idx, ch) in chapters.iter().enumerate() {
+        if ch.start_ms > 0 && ch.start_ms < duration_ms {
+            out.push(frac(ch.start_ms));
+        }
+        let next_start = chapters.get(idx + 1).map_or(duration_ms, |n| n.start_ms);
+        if ch.end_ms > ch.start_ms && ch.end_ms < duration_ms && ch.end_ms < next_start {
+            out.push(frac(ch.end_ms));
+        }
+    }
+    out
+}
+
 /// Returns `true` for in-progress job/download notices that should remain
 /// visible until cleared by completion or cancellation rather than auto-dismissing.
 pub fn is_persistent_notice(message: &str) -> bool {
@@ -352,6 +385,35 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn chapter_gaps_sit_at_chapter_starts_after_the_first() {
+        let ch = |start_ms, end_ms| NormalizedChapter { title: String::new(), start_ms, end_ms };
+        let chapters = vec![ch(0, 60_000), ch(60_000, 600_000), ch(600_000, 1_000_000)];
+        assert_eq!(chapter_gap_fractions(&chapters, 1_000_000), vec![0.06, 0.6]);
+        assert!(chapter_gap_fractions(&chapters[..1], 1_000_000).is_empty());
+        assert!(chapter_gap_fractions(&chapters, 0).is_empty());
+    }
+
+    #[test]
+    fn chapter_bounds_match_the_other_players_for_late_starts_and_uncovered_spans() {
+        // Chapters [5,10] and [20,30] in a 40 s title: web, phone, TV and iOS cut at 5, 10, 20 and 30.
+        let discover = vec![
+            mk_discover_ch("A", 5, Some(10)),
+            mk_discover_ch("A again", 5, Some(9)),
+            mk_discover_ch("B", 20, Some(30)),
+            mk_discover_ch("Past the end", 40, None),
+        ];
+        let chapters = normalize_chapters(&[], &discover, 40_000);
+        assert_eq!(chapters, vec![mk_norm("A", 5_000, 10_000), mk_norm("B", 20_000, 30_000)]);
+        assert_eq!(chapter_gap_fractions(&chapters, 40_000), vec![0.125, 0.25, 0.5, 0.75]);
+
+        // An explicit end past the next start is clamped to it, so no gap sits inside the next chapter.
+        let overlap = vec![mk_discover_ch("A", 0, Some(25)), mk_discover_ch("B", 20, None)];
+        let chapters = normalize_chapters(&[], &overlap, 40_000);
+        assert_eq!(chapters, vec![mk_norm("A", 0, 20_000), mk_norm("B", 20_000, 40_000)]);
+        assert_eq!(chapter_gap_fractions(&chapters, 40_000), vec![0.5]);
+    }
 
     fn mk_container_ch(title: Option<&str>, start_ms: u64, end_ms: Option<u64>) -> player::Chapter {
         player::Chapter {

@@ -29,6 +29,7 @@ struct MusicQueueEngine {
     var repeatMode: RepeatMode = .off
     var pausedForVideo: Bool = false
     var finished: Bool = false
+    private var failuresInRow = 0
 
     var hasQueue: Bool { !queue.isEmpty && order.indices.contains(index) }
 
@@ -67,6 +68,7 @@ struct MusicQueueEngine {
 
         queue = playable
         self.sourceLabel = sourceLabel
+        failuresInRow = 0
         if let shuffleOn { shuffle = shuffleOn }
         pausedForVideo = false
         finished = false
@@ -193,6 +195,18 @@ struct MusicQueueEngine {
         return .unchanged
     }
 
+    /// The track that shuffle plays after the current one failed. It gives up after ten failures in a row, or when
+    /// every track failed: then the network is down, and the error stays on screen.
+    mutating func skipFailedTrack() -> StepOutcome {
+        guard shuffle, failuresInRow + 1 < min(order.count, 10) else { return .unchanged }
+        failuresInRow += 1
+        return advanceNext(automatic: false)
+    }
+
+    mutating func trackPlayed() {
+        failuresInRow = 0
+    }
+
     mutating func stepPrevious(currentPositionMs: Double, hasError: Bool) -> StepOutcome {
         guard hasQueue else { return .unchanged }
         if index == 0 || (currentPositionMs > 3000 && !hasError) {
@@ -289,6 +303,19 @@ struct MusicQueueEngine {
         pausedForVideo = state.pausedForVideo
         finished = state.finished
     }
+
+    /// How many saved songs `catalog` can play now. Locked songs do not count: their bytes need the vault.
+    static func restorable(_ state: PersistedMusicState, catalog: LibraryCatalog) -> Int {
+        let wanted = Set(state.queueKeys)
+        return Set(catalog.tracks.lazy.filter { $0.entry.playable }.map(\.entry.key)).intersection(wanted).count
+    }
+}
+
+extension PersistedMusicState {
+    var currentKey: String? {
+        let position = order.isEmpty ? index : (order.indices.contains(index) ? order[index] : -1)
+        return queueKeys.indices.contains(position) ? queueKeys[position] : nil
+    }
 }
 
 #if canImport(UIKit)
@@ -316,7 +343,9 @@ final class MusicController: ObservableObject {
     private var engine = MusicQueueEngine()
     private var parkedPositionMs: Double = 0
     private var persistedPending: PersistedMusicState?
+    /// True once every saved song is back, or once the user acted on the queue: later lists then change nothing.
     private var restored = false
+    private var restoredCount = 0
     private var endedHandled = false
     private var lastSavedAt = Date.distantPast
 
@@ -356,21 +385,47 @@ final class MusicController: ObservableObject {
         engine.pausedForVideo = state.pausedForVideo
         engine.finished = state.finished
         updatedAt = state.updatedAt
-        persistedPending = state
+        setPending(state)
         syncPublished()
     }
 
+    private func setPending(_ state: PersistedMusicState) {
+        persistedPending = state
+        restored = state.queueKeys.isEmpty
+        restoredCount = 0
+    }
+
+    /// Runs for each new list. A list from a locked vault, or one that is still loading, lacks saved songs that a
+    /// later list brings, so the restore repeats while more of them appear.
     func restoreIfNeeded(catalog: LibraryCatalog) {
-        guard !restored, !catalog.tracks.isEmpty, let state = persistedPending else { return }
-        restored = true
-        guard !engine.hasQueue else { return }
+        guard !restored, !isPlaying, let state = persistedPending else { return }
+        let found = MusicQueueEngine.restorable(state, catalog: catalog)
+        guard found > restoredCount else { return }
+        restoredCount = found
+        restored = found == Set(state.queueKeys).count
         engine.restore(from: state, catalog: catalog)
-        if engine.hasQueue {
-            parkedPositionMs = max(0, state.positionMs)
-            positionMs = parkedPositionMs
-            updatedAt = state.updatedAt
-        }
+        // The saved position belongs to the saved song only.
+        parkedPositionMs = engine.currentTrack?.entry.key == state.currentKey ? max(0, state.positionMs) : 0
+        positionMs = parkedPositionMs
+        updatedAt = state.updatedAt
         syncPublished()
+    }
+
+    /// The vault locks: a private song stops here, before the worker cuts its bytes. Otherwise the player reports an
+    /// error and a shuffled queue moves on. Song, queue and position stay, and the next Play opens the song anew.
+    func onVaultLock() {
+        guard let entry = engine.currentTrack?.entry, entry.isPrivate || entry.locked,
+              audioPlayer.entry != nil else { return }
+        if audioPlayer.state.positionMs > 0 { parkedPositionMs = audioPlayer.state.positionMs }
+        audioPlayer.close(deactivateAudioSession: true)
+        if isPlaying { updatedAt = Date().timeIntervalSince1970 * 1000 }
+        positionMs = parkedPositionMs
+        isPlaying = false
+        isBuffering = false
+        errorMessage = nil
+        endedHandled = false
+        syncPublished()
+        persist(force: true)
     }
 
     /// Applies a newer music queue snapshot received from Account Sync when local audio is idle.
@@ -380,7 +435,7 @@ final class MusicController: ObservableObject {
 
     func applySyncedState(_ state: PersistedMusicState, catalog: LibraryCatalog) {
         guard !isPlaying, state.updatedAt > updatedAt else { return }
-        persistedPending = state
+        setPending(state)
         updatedAt = state.updatedAt
         if audioPlayer.entry != nil {
             audioPlayer.close(deactivateAudioSession: false)
@@ -394,20 +449,12 @@ final class MusicController: ObservableObject {
             parkedPositionMs = 0
             positionMs = 0
             durationMs = 0
-            restored = true
-        } else if !catalog.tracks.isEmpty {
-            restored = true
-            engine.restore(from: state, catalog: catalog)
-            if engine.hasQueue {
-                parkedPositionMs = max(0, state.positionMs)
-                positionMs = parkedPositionMs
-            }
         } else {
             engine.shuffle = state.shuffle
             engine.repeatMode = state.repeatMode
             engine.pausedForVideo = state.pausedForVideo
             engine.finished = state.finished
-            restored = false
+            restoreIfNeeded(catalog: catalog)
         }
         syncPublished()
     }
@@ -436,6 +483,13 @@ final class MusicController: ObservableObject {
     func playOrderIndex(_ orderIndex: Int) {
         guard let track = engine.jump(toOrderIndex: orderIndex) else { return }
         openAndPlay(track, at: 0)
+    }
+
+    /// Moves to a track of the queue and `ms` in it without playing: the next play starts there.
+    func place(atOrderIndex orderIndex: Int, ms: Double) {
+        guard let track = engine.jump(toOrderIndex: orderIndex) else { return }
+        parkWithoutStarting(track)
+        seek(ms)
     }
 
     func togglePlayPause() {
@@ -530,6 +584,36 @@ final class MusicController: ObservableObject {
         persist(force: true)
     }
 
+    func pause() {
+        guard hasQueue else { return }
+        if audioPlayer.entry != nil {
+            parkedPositionMs = max(parkedPositionMs, audioPlayer.state.positionMs)
+            audioPlayer.pause()
+        }
+        isPlaying = false
+        isBuffering = false
+        syncPublished()
+        persist(force: true)
+    }
+
+    func resume(at positionMs: Double? = nil) {
+        guard let current = engine.currentTrack else { return }
+        let target = max(0, positionMs ?? parkedPositionMs)
+        parkedPositionMs = target
+        if audioPlayer.entry?.key == current.entry.key && errorMessage == nil {
+            onBeforeStartMusic?()
+            engine.pausedForVideo = false
+            endedHandled = false
+            if target > 0 { audioPlayer.seek(target) }
+            audioPlayer.play()
+            isPlaying = true
+            syncPublished()
+            persist(force: true)
+        } else {
+            openAndPlay(current, at: target)
+        }
+    }
+
     /// Rule 3: Music waits for a video. Keeps track, position, and list; shows `Paused for a video` when video closes.
     func pauseForVideo() {
         guard hasQueue else { return }
@@ -565,6 +649,13 @@ final class MusicController: ObservableObject {
         audioPlayer.poll()
         let st = audioPlayer.state
         let err = st.error.isEmpty ? nil : st.error
+        if err != nil, isPlaying, !endedHandled, !engine.pausedForVideo {
+            endedHandled = true
+            if case .play(let nextTrack) = engine.skipFailedTrack() {
+                openAndPlay(nextTrack, at: 0)
+                return
+            }
+        }
         if errorMessage != err { errorMessage = err }
         if isPlaying != st.playing { isPlaying = st.playing }
         if isBuffering != st.buffering { isBuffering = st.buffering }
@@ -574,6 +665,7 @@ final class MusicController: ObservableObject {
             durationMs = st.durationMs
         }
         if st.playing {
+            if st.positionMs > 0 { engine.trackPlayed() }
             updatedAt = Date().timeIntervalSince1970 * 1000
             persist(force: false)
         }
@@ -637,6 +729,7 @@ final class MusicController: ObservableObject {
     }
 
     private func persist(force: Bool) {
+        restored = true
         let now = Date()
         guard force || now.timeIntervalSince(lastSavedAt) >= 5 else { return }
         lastSavedAt = now

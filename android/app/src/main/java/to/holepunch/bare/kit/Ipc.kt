@@ -20,6 +20,7 @@ public class Ipc(worklet: Worklet) : AutoCloseable {
   private val writes = ArrayDeque<Write>()
   private var collected = false
   private var pending: CompletableDeferred<ByteArray?>? = null
+  private var pendingSlice: CompletableDeferred<Int>? = null
   private var ending = false
   private var closed = false
 
@@ -48,6 +49,26 @@ public class Ipc(worklet: Worklet) : AutoCloseable {
     }
 
     while (true) emit(read() ?: break)
+  }
+
+  /**
+   * Reads chunks from `Bare.IPC` directly out of the internal 64 KiB read buffer without
+   * allocating a per-chunk `ByteArray` copy. The slice passed to [onSlice] is valid only
+   * for the duration of the callback; `READABLE` polling stays disarmed until [onSlice]
+   * returns. Can be called only once (mutually exclusive with collecting [data]).
+   */
+  public suspend fun readSlices(onSlice: (ByteArray, Int) -> Unit) {
+    synchronized(lock) {
+      check(!collected) { "The data of the IPC can be collected just once" }
+
+      collected = true
+    }
+
+    while (true) {
+      val read = readSliceLength()
+      if (read <= 0) break
+      onSlice(buffer, read)
+    }
   }
 
   /**
@@ -102,6 +123,8 @@ public class Ipc(worklet: Worklet) : AutoCloseable {
 
       pending?.complete(null)
       pending = null
+      pendingSlice?.complete(-1)
+      pendingSlice = null
     }
 
     // Outside of the lock, as destroying the poll waits for a running callback, which takes it.
@@ -125,10 +148,44 @@ public class Ipc(worklet: Worklet) : AutoCloseable {
   private fun update() {
     var events = 0
 
-    if (pending != null) events = events or READABLE
+    if (pending != null || pendingSlice != null) events = events or READABLE
     if (writes.isNotEmpty()) events = events or WRITABLE
 
     if (events == 0) Native.pollStop(poll) else Native.pollStart(poll, events)
+  }
+
+  private suspend fun readSliceLength(): Int {
+    // Synchronous fast path: drain already-buffered pipe data without allocating a Deferred.
+    val immediate =
+      synchronized(lock) {
+        if (closed) return -1
+        val n = Native.ipcRead(handle, buffer)
+        if (n != WOULD_BLOCK) n else null
+      }
+    if (immediate != null) return immediate
+
+    val received = CompletableDeferred<Int>()
+
+    synchronized(lock) {
+      if (closed) return -1
+
+      pendingSlice = received
+
+      receive()
+      update()
+    }
+
+    try {
+      return received.await()
+    } finally {
+      synchronized(lock) {
+        if (pendingSlice === received) {
+          pendingSlice = null
+
+          update()
+        }
+      }
+    }
   }
 
   private suspend fun read(): ByteArray? {
@@ -157,6 +214,18 @@ public class Ipc(worklet: Worklet) : AutoCloseable {
   }
 
   private fun receive() {
+    val sliceWaiter = pendingSlice
+    if (sliceWaiter != null) {
+      val read = Native.ipcRead(handle, buffer)
+
+      if (read == WOULD_BLOCK) return
+
+      pendingSlice = null
+
+      sliceWaiter.complete(read)
+      return
+    }
+
     val received = pending ?: return
 
     val read = Native.ipcRead(handle, buffer)

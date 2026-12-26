@@ -1,0 +1,11 @@
+id: kt-discarded-runcatching
+snapshots:
+  ? |
+    fun save() {
+      runCatching { writeDisk() }
+    }
+  : labels:
+    - source: runCatching { writeDisk() }
+      style: primary
+      start: 15
+      end: 42

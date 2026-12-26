@@ -5,7 +5,6 @@ message: "Inside @media (max-width: ...) blocks, .find-box must use flex: 1 1 0 
 note: |
   Under flex-wrap: wrap at middle widths, a non-zero pixel flex-basis (such as flex: 1 1 180px or 140px)
   wraps the top bar before shrinking toward min-width on wider Linux fonts, even when macOS fonts fit.
-  See docs/code-rules.md#ui-no-nonzero-findbox-basis.
 files:
   - src/ui.js
 rule:

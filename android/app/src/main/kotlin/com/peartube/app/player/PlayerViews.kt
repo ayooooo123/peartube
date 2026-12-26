@@ -5,7 +5,9 @@ import android.app.UiModeManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,16 +17,26 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.RoundedCorner
 import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.Toast
+import com.peartube.app.VideoDisplayMode
+import com.peartube.app.shouldAllowNonSeamlessFrameRate
+import com.peartube.app.shouldApplyScreenEdgesForMode
+import com.peartube.app.shouldSkipLetterboxSamplingForMode
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -33,6 +45,9 @@ private const val RELEASE_WAIT_MS = 1_000L
 
 /** Read-backs of the shown frame are this many pixels square: bars are found to 1/256th. */
 private const val SAMPLE = 256
+
+/** The video layer's alpha for one transaction of an HDR refresh: one step below opaque. */
+private const val HDR_REFRESH_ALPHA = 254f / 255f
 
 /**
  * The surfaces the player draws on: video, and subtitles above it. They sit behind the
@@ -66,52 +81,132 @@ class PlayerHost(private val activity: Activity) {
     private var readPosition = Long.MIN_VALUE
     // Bumped whenever the picture changes, so a read-back of the last one is dropped.
     private var generation = 0
-    private var backgroundAudio = false
+    private val drain = VideoDrain()
+    private val hdrRefresh = HdrLayerRefresh()
+    private val volumeKeys = HdrVolumeKeys(activity.getSystemService(AudioManager::class.java))
     private var backgroundAudioListener: ((Boolean) -> Unit)? = null
+    private var pipMode = false
+    private var miniMode = false
+    private var miniCornerRadiusPx = 0f
+    private var hiddenForBackgroundAudio = false
+    private var subtitlesShown = false
+
+    /**
+     * Switches the native video container into or out of full-bleed PiP layout immediately when
+     * `Activity.onPictureInPictureModeChanged` fires, before Compose recomposition completes.
+     */
+    fun setPipMode(enabled: Boolean) {
+        if (destroyed || pipMode == enabled) return
+        pipMode = enabled
+        val current = views?.takeUnless { it.closing } ?: return
+        current.setPipMode(enabled, if (hasFrame) frame else null)
+    }
+
+    /** Configures floating mini-player surface chrome (transparent backing, hardware corner clip, no screen-edge shrink). */
+    fun setMiniMode(enabled: Boolean, cornerRadiusPx: Float = 0f) {
+        if (destroyed) return
+        val nextRadius = if (enabled) cornerRadiusPx.coerceAtLeast(0f) else 0f
+        if (miniMode == enabled && abs(miniCornerRadiusPx - nextRadius) < 0.5f) return
+        miniMode = enabled
+        miniCornerRadiusPx = nextRadius
+        views?.takeUnless { it.closing }?.setMiniMode(miniMode, miniCornerRadiusPx)
+    }
+
+    /** Hides or restores the native video surface for explicit audio-only background playback. */
+    fun setBackgroundAudioHidden(hidden: Boolean) {
+        if (destroyed || hiddenForBackgroundAudio == hidden) return
+        hiddenForBackgroundAudio = hidden
+        if (hidden) {
+            publish(drain.hide())
+        }
+        views?.takeUnless { it.closing }?.setBackgroundAudioHidden(hidden, if (hasFrame) frame else null)
+        if (!hidden) {
+            publish(drain.reveal())
+        }
+    }
 
     /** Observes whether the video surface is absent in background audio mode; fires immediately with current state. */
     fun setBackgroundAudioListener(listener: ((Boolean) -> Unit)?) {
         backgroundAudioListener = listener
-        listener?.invoke(backgroundAudio)
+        listener?.invoke(drain.audioOnly)
     }
 
-    internal fun setBackgroundAudio(enabled: Boolean) {
-        if (backgroundAudio != enabled) {
-            backgroundAudio = enabled
-            backgroundAudioListener?.invoke(enabled)
-        }
+    internal fun setBackgroundAudio(enabled: Boolean) = publish(drain.set(enabled))
+
+    internal fun videoSurfaceBound() {
+        hdrRefresh.reset()
+        publish(drain.surfaceBound())
+    }
+
+    /**
+     * A playback state sample: the stream's dynamic range ("SDR", "HDR10", ...) and the native
+     * `presentedFrames` count. Once HDR pictures have reached the screen, makes SurfaceFlinger
+     * report the video layer to the display again ([HdrLayerRefresh]); otherwise HDR video can
+     * stay at SDR brightness. Retries on later samples until the layer takes each refresh.
+     */
+    fun dynamicRange(range: String?, presentedFrames: Long) {
+        if (!hdrRefresh.due(range, presentedFrames)) return
+        if (views?.takeUnless { it.closing }?.refreshHdrLayer() == true) hdrRefresh.done()
+    }
+
+    /** The media volume to show after a volume key that [onKey] took; null until the first. */
+    val volume: StateFlow<VolumeLevel?> get() = volumeKeys.level
+
+    /** Takes the volume keys while HDR video is on screen ([HdrVolumeKeys]). True when the key was taken. */
+    fun onKey(event: KeyEvent): Boolean {
+        val hdrOnScreen = wanted && !destroyed && hdrRefresh.hdr && !hiddenForBackgroundAudio &&
+            !pipMode && !activity.isInPictureInPictureMode
+        return volumeKeys.onKey(event, hdrOnScreen)
+    }
+
+    internal fun videoSurfaceLost() = publish(drain.surfaceLost())
+
+    private fun publish(changed: Boolean) {
+        if (changed) backgroundAudioListener?.invoke(drain.audioOnly)
     }
 
     /** Requests fresh views; old ones stay attached until native retirement is proved. */
-    fun open() {
+    fun open(hiddenForBackgroundAudio: Boolean = false) {
         if (destroyed) return
         wanted = true
+        this.hiddenForBackgroundAudio = hiddenForBackgroundAudio
         aspect = 0f
         frameRate = 0f
         val interactive = runCatching {
             activity.getSystemService(PowerManager::class.java)?.isInteractive != false
         }.getOrDefault(true)
-        setBackgroundAudio(!interactive)
+        publish(drain.reset(hidden = hiddenForBackgroundAudio, audioOnly = !interactive))
+        hdrRefresh.reset()
+        subtitlesShown = false
         forgetPicture()
         beginRetirement()
         advance()
         requestVsyncSample()
     }
 
-    /** Moves the views over [left, top, width, height] in window pixels. */
+    /**
+     * Moves the views over [left, top, width, height] in window pixels. The edges grow out to
+     * even pixels: a 4:2:0 video plane takes only even positions and sizes on the screen.
+     */
     fun place(left: Int, top: Int, width: Int, height: Int) {
         val content = activity.findViewById<ViewGroup>(android.R.id.content)
         val origin = IntArray(2).also { content.getLocationInWindow(it) }
-        val nextLeft = left - origin[0]
-        val nextTop = top - origin[1]
+        val evenLeft = evenDown(left)
+        val evenTop = evenDown(top)
+        val evenWidth = evenUp(left + width) - evenLeft
+        val evenHeight = evenUp(top + height) - evenTop
+        val nextLeft = evenLeft - origin[0]
+        val nextTop = evenTop - origin[1]
         // Never poke Android's layout pass unless the slot truly moved, so SurfaceFlinger stays locked on its hardware plane.
-        if (hasFrame && frame[0] == nextLeft && frame[1] == nextTop && frame[2] == width && frame[3] == height) return
+        if (hasFrame && frame[0] == nextLeft && frame[1] == nextTop && frame[2] == evenWidth && frame[3] == evenHeight) return
         frame[0] = nextLeft
         frame[1] = nextTop
-        frame[2] = width
-        frame[3] = height
+        frame[2] = evenWidth
+        frame[3] = evenHeight
         hasFrame = true
-        views?.takeUnless { it.closing }?.place(frame)
+        if (!pipMode) {
+            views?.takeUnless { it.closing }?.place(frame)
+        }
     }
 
     /** The picture's width over its height. */
@@ -126,12 +221,30 @@ class PlayerHost(private val activity: Activity) {
     }
 
     /**
+     * Shows the subtitle surface only while the stream draws subtitles on it. A shown surface is
+     * one more layer on the screen above the video, even with nothing drawn.
+     */
+    fun showSubtitles(shown: Boolean) {
+        if (subtitlesShown == shown) return
+        subtitlesShown = shown
+        views?.takeUnless { it.closing }?.showSubtitles(shown)
+    }
+
+    /**
      * Playback reached [positionMs], so a new frame may be on screen: read it back and look for
-     * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time.
+     * bars encoded into it. Frames drive this, never a clock; one read-back runs at a time, and
+     * only one frame in [Letterbox.SPARSE] once [Letterbox.settled] ([Letterbox.wantsFrame]).
      */
     fun shown(positionMs: Long) {
-        if (positionMs == readPosition || reading || aspect <= 0f) return
+        val currentMode = when {
+            hiddenForBackgroundAudio -> VideoDisplayMode.BackgroundAudio
+            pipMode || activity.isInPictureInPictureMode -> VideoDisplayMode.Pip
+            miniMode -> VideoDisplayMode.Mini
+            else -> VideoDisplayMode.Fullscreen
+        }
+        if (shouldSkipLetterboxSamplingForMode(currentMode, pipMode || activity.isInPictureInPictureMode)) return
         val current = views?.takeUnless { it.closing } ?: return
+        if (positionMs == readPosition || reading || aspect <= 0f || !letterbox.wantsFrame()) return
         readPosition = positionMs
         val bitmap = sample ?: Bitmap.createBitmap(SAMPLE, SAMPLE, Bitmap.Config.ARGB_8888).also {
             sample = it
@@ -240,7 +353,10 @@ class PlayerHost(private val activity: Activity) {
     fun close() {
         wanted = false
         hasFrame = false
-        setBackgroundAudio(false)
+        miniMode = false
+        miniCornerRadiusPx = 0f
+        hiddenForBackgroundAudio = false
+        publish(drain.reset(hidden = false, audioOnly = false))
         stopVsyncSampling()
         restoreDisplayMode()
         beginRetirement()
@@ -296,18 +412,27 @@ class PlayerHost(private val activity: Activity) {
             views = PlayerViews(activity, this, handler).also {
                 it.crop(crop)
                 it.fit(aspect)
+                it.showSubtitles(subtitlesShown)
+                it.setMiniMode(miniMode, miniCornerRadiusPx)
                 if (frameRate > 0f) it.setSurfaceFrameRate(frameRate)
-                if (hasFrame) it.place(frame)
+                // Hide first, so PiP layout does not show views that open hidden.
+                if (hiddenForBackgroundAudio) it.setBackgroundAudioHidden(true, null)
+                if (pipMode) {
+                    it.setPipMode(true, if (hasFrame) frame else null)
+                } else if (hasFrame && !hiddenForBackgroundAudio) {
+                    it.place(frame)
+                }
             }
         }
     }
 }
 
-private class PlayerViews(activity: Activity, host: PlayerHost, private val handler: Handler) {
+private class PlayerViews(private val activity: Activity, host: PlayerHost, private val handler: Handler) {
     private val root = FrameLayout(activity)
     private val video = SurfaceView(activity)
     private val videoCallback = SurfaceCallback(activity, host, handler, 1)
     private val subtitleCallback = SurfaceCallback(activity, host, handler, 2)
+    private val subtitles = SurfaceView(activity)
 
     // The slot's size, the picture's width over its height (0: unknown, fill the slot), and
     // the part of the frame that is picture rather than encoded bars (null: all of it).
@@ -318,12 +443,15 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
     private var appliedLeft = Int.MIN_VALUE
     private var appliedTop = Int.MIN_VALUE
     private val appliedVideo = IntArray(4) { Int.MIN_VALUE }
+    private var pipMode = false
+    private var miniMode = false
+    private var miniCornerRadiusPx = 0f
+    private var hiddenForBackgroundAudio = false
     var closing = false
         private set
 
     init {
         video.holder.addCallback(videoCallback)
-        val subtitles = SurfaceView(activity)
         subtitles.setZOrderMediaOverlay(true)
         subtitles.holder.setFormat(PixelFormat.TRANSLUCENT)
         subtitles.holder.addCallback(subtitleCallback)
@@ -334,34 +462,147 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
         root.keepScreenOn = true
         // Rotation and fullscreen move the rounded corners and the camera hole the picture avoids.
         root.setOnApplyWindowInsetsListener { _, insets ->
-            layoutVideo()
+            if (!miniMode && !closing) layoutVideo()
             insets
+        }
+        // In PiP, root is MATCH_PARENT and tracks the OS PiP window bounds directly without waiting on Compose.
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (!closing && (pipMode || activity.isInPictureInPictureMode)) {
+                val w = right - left
+                val h = bottom - top
+                val oldW = oldRight - oldLeft
+                val oldH = oldBottom - oldTop
+                if (w > 0 && h > 0 && (w != slotWidth || h != slotHeight || w != oldW || h != oldH)) {
+                    slotWidth = w
+                    slotHeight = h
+                    layoutVideo()
+                }
+            }
         }
         // Invisible views get no surface: none exists until the screen reports its slot.
         root.visibility = View.INVISIBLE
         activity.findViewById<ViewGroup>(android.R.id.content).addView(root, 0, FrameLayout.LayoutParams(0, 0))
     }
 
-    fun place(rect: IntArray) {
+    private fun applyMiniSurfaceChrome() {
+        val activeMini = miniMode && !pipMode && !hiddenForBackgroundAudio
+        root.setBackgroundColor(if (activeMini) Color.TRANSPARENT else Color.BLACK)
+        val radius = if (activeMini) miniCornerRadiusPx else 0f
+        if (radius > 0f) {
+            val provider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
+            }
+            root.outlineProvider = provider
+            root.clipToOutline = true
+            if (Build.VERSION.SDK_INT >= 33) {
+                video.outlineProvider = provider
+                video.clipToOutline = true
+            }
+        } else {
+            root.outlineProvider = ViewOutlineProvider.BACKGROUND
+            root.clipToOutline = false
+            if (Build.VERSION.SDK_INT >= 33) {
+                video.outlineProvider = ViewOutlineProvider.BACKGROUND
+                video.clipToOutline = false
+            }
+        }
+    }
+
+    fun setMiniMode(enabled: Boolean, cornerRadiusPx: Float) {
         if (closing) return
-        if (appliedLeft != rect[0] || appliedTop != rect[1] || slotWidth != rect[2] || slotHeight != rect[3]) {
-            appliedLeft = rect[0]
-            appliedTop = rect[1]
-            slotWidth = rect[2]
-            slotHeight = rect[3]
-            root.layoutParams = FrameLayout.LayoutParams(rect[2], rect[3]).apply {
-                leftMargin = rect[0]
-                topMargin = rect[1]
+        if (miniMode == enabled && abs(miniCornerRadiusPx - cornerRadiusPx) < 0.5f) return
+        miniMode = enabled
+        miniCornerRadiusPx = cornerRadiusPx
+        applyMiniSurfaceChrome()
+        layoutVideo()
+    }
+
+    fun setBackgroundAudioHidden(hidden: Boolean, savedFrame: IntArray?) {
+        if (closing || hiddenForBackgroundAudio == hidden) return
+        hiddenForBackgroundAudio = hidden
+        if (hidden) {
+            root.keepScreenOn = false
+            root.visibility = View.INVISIBLE
+        } else {
+            root.keepScreenOn = true
+            applyMiniSurfaceChrome()
+            if (pipMode) {
+                root.visibility = View.VISIBLE
+                layoutVideo()
+            } else if (savedFrame != null) {
+                place(savedFrame)
+            }
+        }
+    }
+
+    fun setPipMode(enabled: Boolean, savedFrame: IntArray?) {
+        if (closing || pipMode == enabled) return
+        pipMode = enabled
+        applyMiniSurfaceChrome()
+        if (enabled) {
+            appliedLeft = 0
+            appliedTop = 0
+            root.translationX = 0f
+            root.translationY = 0f
+            root.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            if (!hiddenForBackgroundAudio && root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
+            val parent = root.parent as? View
+            val w = root.width.takeIf { it > 0 } ?: parent?.width ?: 0
+            val h = root.height.takeIf { it > 0 } ?: parent?.height ?: 0
+            if (w > 0 && h > 0) {
+                slotWidth = w
+                slotHeight = h
             }
             layoutVideo()
+        } else {
+            appliedLeft = Int.MIN_VALUE
+            appliedTop = Int.MIN_VALUE
+            slotWidth = 0
+            slotHeight = 0
+            if (!hiddenForBackgroundAudio && savedFrame != null) {
+                place(savedFrame)
+            } else {
+                layoutVideo()
+            }
         }
-        if (root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
+    }
+
+    fun place(rect: IntArray) {
+        if (closing || pipMode) return
+        val sizeChanged = slotWidth != rect[2] || slotHeight != rect[3]
+        val posChanged = appliedLeft != rect[0] || appliedTop != rect[1]
+        if (sizeChanged) {
+            slotWidth = rect[2]
+            slotHeight = rect[3]
+            root.layoutParams = FrameLayout.LayoutParams(rect[2], rect[3])
+        }
+        if (posChanged) {
+            appliedLeft = rect[0]
+            appliedTop = rect[1]
+            root.translationX = rect[0].toFloat()
+            root.translationY = rect[1].toFloat()
+        }
+        if (sizeChanged || (posChanged && !miniMode)) {
+            layoutVideo()
+        }
+        if (!hiddenForBackgroundAudio && root.visibility != View.VISIBLE) root.visibility = View.VISIBLE
     }
 
     fun fit(aspect: Float) {
         if (closing || abs(this.aspect - aspect) < 0.0005f) return
         this.aspect = aspect
         layoutVideo()
+    }
+
+    /** A gone surface view has no surface, so no layer on the screen. */
+    fun showSubtitles(shown: Boolean) {
+        if (closing) return
+        subtitles.visibility = if (shown) View.VISIBLE else View.GONE
     }
 
     fun crop(crop: Crop?) {
@@ -375,6 +616,20 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
         videoCallback.setDesiredFrameRate(fps)
     }
 
+    /**
+     * Makes one visible-region change on the video layer without a visible change: alpha one step
+     * down, then opaque again. SurfaceFlinger then reports the layer's HDR frames to the display.
+     * The video view sits below its window, so SurfaceView never sets this layer's alpha itself.
+     * Returns false when no shown layer took the change.
+     */
+    fun refreshHdrLayer(): Boolean {
+        if (closing || hiddenForBackgroundAudio) return false
+        val layer = video.surfaceControl?.takeIf { it.isValid } ?: return false
+        SurfaceControl.Transaction().use { it.setAlpha(layer, HDR_REFRESH_ALPHA).apply() }
+        SurfaceControl.Transaction().use { it.setAlpha(layer, 1f).apply() }
+        return true
+    }
+
     /** Copies the video surface's latest frame, whatever the view's size, scaled into [into]. */
     fun read(into: Bitmap, done: (Boolean) -> Unit): Boolean {
         if (closing || !video.holder.surface.isValid) return false
@@ -386,7 +641,9 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
     // The picture, less its encoded bars, as large as the slot allows, with every pixel of it on
     // the screen: clear of the rounded corners and the camera hole ([visibleFit]). The view holds
     // the whole frame at that scale, so the encoded bars fall around it, off the screen where the
-    // picture spans it. Resizing the view keeps its surface; only surfaceChanged follows.
+    // picture spans it. Resizing the view keeps its surface; only surfaceChanged follows. The
+    // view's edges grow out to even pixels, like the slot's in [PlayerHost.place], so the 4:2:0
+    // video plane gets an even position and size on the screen.
     private fun layoutVideo() {
         val (w, h) = slotWidth to slotHeight
         val next = if (aspect <= 0f || w <= 0 || h <= 0) {
@@ -397,11 +654,13 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
             val picture = visibleFit(w.toFloat(), h.toFloat(), aspect * c.width / c.height, corners, holes)
             val frameW = picture.width / c.width
             val frameH = picture.height / c.height
+            val left = evenDown(floor(picture.left - c.left * frameW).toInt())
+            val top = evenDown(floor(picture.top - c.top * frameH).toInt())
             intArrayOf(
-                frameW.roundToInt(),
-                frameH.roundToInt(),
-                (picture.left - c.left * frameW).roundToInt(),
-                (picture.top - c.top * frameH).roundToInt(),
+                evenUp(ceil(picture.left - c.left * frameW + frameW).toInt()) - left,
+                evenUp(ceil(picture.top - c.top * frameH + frameH).toInt()) - top,
+                left,
+                top,
             )
         }
         if (next.contentEquals(appliedVideo)) return
@@ -414,6 +673,15 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
 
     /** The window's rounded corners and camera holes, in the slot's pixels. */
     private fun screenEdges(): Pair<List<Corner>, List<Box>> {
+        val inPip = pipMode || activity.isInPictureInPictureMode
+        val mode = when {
+            inPip -> VideoDisplayMode.Pip
+            miniMode -> VideoDisplayMode.Mini
+            else -> VideoDisplayMode.Fullscreen
+        }
+        if (!shouldApplyScreenEdgesForMode(mode, inPip)) {
+            return emptyList<Corner>() to emptyList()
+        }
         val insets = root.rootWindowInsets ?: return emptyList<Corner>() to emptyList()
         val origin = IntArray(2)
         (root.parent as? View)?.getLocationInWindow(origin)
@@ -463,6 +731,12 @@ private class PlayerViews(activity: Activity, host: PlayerHost, private val hand
 
 private val FULL_FRAME = Crop(0f, 0f, 1f, 1f)
 
+/** [v] or the even pixel below it. */
+private fun evenDown(v: Int) = v and -2
+
+/** [v] or the even pixel above it. */
+private fun evenUp(v: Int) = (v + 1) and -2
+
 private class SurfaceCallback(
     private val activity: Activity,
     private val host: PlayerHost,
@@ -503,9 +777,16 @@ private class SurfaceCallback(
     private fun applySurfaceFrameRate() {
         if (role != 1 || desiredFps <= 0f || Build.VERSION.SDK_INT < 30) return
         val surface = holder?.surface?.takeIf { it.isValid } ?: return
+        val isTv = activity.getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val inPip = activity.isInPictureInPictureMode
         runCatching {
             if (Build.VERSION.SDK_INT >= 31) {
-                surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+                val strategy = if (shouldAllowNonSeamlessFrameRate(isTv, inPip)) {
+                    Surface.CHANGE_FRAME_RATE_ALWAYS
+                } else {
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                }
+                surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, strategy)
             } else {
                 surface.setFrameRate(desiredFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
@@ -530,7 +811,7 @@ private class SurfaceCallback(
         // Switch the native player into background audio-only drain mode BEFORE retiring the
         // SurfaceView so MediaCodec releases cleanly while AAudio plays with zero buffering.
         if (role == 1 && !closed) {
-            host.setBackgroundAudio(true)
+            host.videoSurfaceLost()
         }
         retire(abandonReceipt = false, forced = true)
     }
@@ -563,7 +844,7 @@ private class SurfaceCallback(
                     val error = NativePlayer.surfaceRegistrationError(id)
                     if (error == null) {
                         if (role == 1) {
-                            host.setBackgroundAudio(false)
+                            host.videoSurfaceBound()
                         }
                         return
                     }

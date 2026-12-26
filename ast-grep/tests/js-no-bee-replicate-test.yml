@@ -1,0 +1,15 @@
+id: js-no-bee-replicate
+valid:
+  - |
+    const stream = store.replicate(conn)
+  - |
+    const stream = accountStore.replicate(conn)
+  - |
+    core.replicate(state.stream)
+invalid:
+  - |
+    bee.replicate(conn)
+  - |
+    channel.replicate(conn)
+  - |
+    ctx.bee.replicate(conn)

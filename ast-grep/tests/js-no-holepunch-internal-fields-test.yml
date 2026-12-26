@@ -1,0 +1,15 @@
+id: js-no-holepunch-internal-fields
+valid:
+  - |
+    const n = core.count()
+  - |
+    const ok = core.has(0)
+  - |
+    for (const r of acceptedP2P.values()) if (r.cores.has(k)) n++
+invalid:
+  - |
+    const raw = core.core
+  - |
+    const map = store.cores
+  - |
+    const inner = blobCore.core

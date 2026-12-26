@@ -26,10 +26,11 @@ use crate::qr::qr_card;
 use crate::receiver_screens::{badge_pill, tv_album_sleeve};
 use crate::receiver_state::{
     KEEP_SECRET, SourcesOverlayAction, TvFocusZone, TvOverlay, TvSourcesPickerState, TvTrackItem,
-    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes,
+    build_home_relay_test_config, build_sources_overlay_actions, can_save_candidate, format_bytes, shown_identity,
 };
 use crate::theme::{
-    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, GLASS_BORDER, LINE, PEARL,
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, PEARL,
+    card_surface, divider, float_edge,
     RING,
 };
 
@@ -110,7 +111,7 @@ fn modal_shell(
                 .rounded(px(22.))
                 .bg(rgb(CARD))
                 .border_1()
-                .border_color(GLASS_BORDER)
+                .border_color(float_edge())
                 .child(
                     h_flex()
                         .justify_between()
@@ -143,13 +144,12 @@ fn modal_shell(
 }
 
 fn card_box(title: &str, body: Div) -> Div {
-    v_flex()
+    card_surface()
+        .flex()
+        .flex_col()
         .p_5()
         .gap_3()
         .rounded(px(18.))
-        .bg(rgb(CARD))
-        .border_1()
-        .border_color(rgb(LINE))
         .child(div().text_base().font_weight(FontWeight::BOLD).child(title.to_string()))
         .child(body)
 }
@@ -215,8 +215,6 @@ impl TvReceiverApp {
                         .p_3()
                         .rounded(px(10.))
                         .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
                         .child(
                             v_flex()
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(d.name))
@@ -277,8 +275,6 @@ impl TvReceiverApp {
                         .p_3()
                         .rounded(px(10.))
                         .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -341,8 +337,6 @@ impl TvReceiverApp {
                         .p_3()
                         .rounded(px(10.))
                         .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(LINE))
                         .child(div().text_xs().child(format!("{}:{} ({})", s.host, s.port, if s.tls { "TLS" } else { "Plain" })))
                         .child(
                             h_flex()
@@ -380,7 +374,7 @@ impl TvReceiverApp {
                         .items_center()
                         .pt_2()
                         .border_t_1()
-                        .border_color(rgb(LINE))
+                        .border_color(divider())
                         .child(Checkbox::new("tv-br-en").checked(self.bridge_enabled).label("HTTP Bridge").on_click(cx.listener(|this, v, _, cx| {
                             this.bridge_enabled = *v;
                             cx.notify();
@@ -509,7 +503,10 @@ impl TvReceiverApp {
     pub fn render_account_tab(&self, cx: &mut Context<Self>) -> Div {
         let sub_focused = self.nav.zone == TvFocusZone::SubBar && self.overlay.is_none();
         let content_focused = self.nav.zone == TvFocusZone::Content && self.overlay.is_none();
-        let sync_line = if self.vault.configured && self.vault.locked {
+        let notice = self.account_notice();
+        let sync_line = if let Some((_, detail)) = notice {
+            detail.to_string()
+        } else if self.vault.configured && self.vault.locked {
             "Vault locked — unlock to sync account state".to_string()
         } else if self.account_sync.open {
             format!(
@@ -519,8 +516,9 @@ impl TvReceiverApp {
         } else {
             "Standalone TV — pair with your phone or Mac to sync library, watch history, and providers".into()
         };
-        let writers = self.identity.as_ref().map(|i| i.writers.clone()).unwrap_or_default();
-        let can_revoke = self.identity.as_ref().and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
+        let identity = shown_identity(self.link, self.identity.as_ref());
+        let writers = identity.map(|i| i.writers.clone()).unwrap_or_default();
+        let can_revoke = identity.and_then(|i| i.role.as_deref()).is_some_and(|r| r == "owner" || r == "mod");
 
         v_flex()
             .gap_5()
@@ -542,7 +540,7 @@ impl TvReceiverApp {
                 v_flex()
                     .gap_3()
                     .child(div().text_sm().text_color(rgb(DIM)).child(sync_line))
-                    .when_some(self.identity.as_ref().filter(|i| !i.channel.is_empty()), |c, id| {
+                    .when_some(identity.filter(|i| !i.channel.is_empty()), |c, id| {
                         c.child(div().text_xs().text_color(rgb(DIM)).child(format!("Channel: {}", id.channel)))
                     })
                     .child(
@@ -550,7 +548,7 @@ impl TvReceiverApp {
                             .gap_3()
                             .child(dpad_wrap(
                                 content_focused && self.nav.content_idx == 0,
-                                Button::new("acct-link-tv").primary().label("Link TV to Account").on_click(cx.listener(|this, _, window, cx| {
+                                Button::new("acct-link-tv").primary().disabled(!self.link.can_link()).label("Link TV to Account").on_click(cx.listener(|this, _, window, cx| {
                                     this.pair_error = None;
                                     this.open_overlay(TvOverlay::PairJoin, cx);
                                     window.focus(&this.pair_join_input.read(cx).focus_handle(cx), cx);
@@ -558,7 +556,7 @@ impl TvReceiverApp {
                             ))
                             .child(dpad_wrap(
                                 content_focused && self.nav.content_idx == 1,
-                                Button::new("acct-add-dev").ghost().label("Add Another Device").on_click(cx.listener(|this, _, _, cx| {
+                                Button::new("acct-add-dev").ghost().disabled(notice.is_some()).label("Add Another Device").on_click(cx.listener(|this, _, _, cx| {
                                     this.start_add_device(cx);
                                 })),
                             )),
@@ -576,15 +574,13 @@ impl TvReceiverApp {
                             .p_3()
                             .rounded(px(10.))
                             .bg(rgb(BG))
-                            .border_1()
-                            .border_color(rgb(LINE))
                             .child(
                                 v_flex()
                                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if w.self_device { format!("{} (This TV)", if w.alias.is_empty() { &w.key } else { &w.alias }) } else if w.alias.is_empty() { w.key.clone() } else { w.alias.clone() }))
                                     .child(div().text_xs().text_color(rgb(DIM)).child(format!("{} · {}", w.role, w.key))),
                             )
                             .when(can_revoke && !w.self_device, |row| {
-                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Revoke").on_click(cx.listener(move |this, _, _, cx| {
+                                row.child(Button::new(SharedString::from(format!("acct-rev-{i}"))).ghost().small().label("Remove").on_click(cx.listener(move |this, _, _, cx| {
                                     this.revoke_writer(wkey.clone(), cx);
                                 })))
                             })
@@ -809,7 +805,7 @@ impl TvReceiverApp {
                             .rounded(px(12.))
                             .bg(rgb(BG))
                             .border_2()
-                            .border_color(if focused { rgb(RING) } else { rgb(LINE) })
+                            .border_color(if focused { rgb(RING) } else { transparent_black().into() })
                             .child(div().text_sm().truncate().child(format!("{} · {}", item.title, format_bytes(item.size))))
                             .child(dpad_wrap(
                                 focused,
@@ -832,7 +828,7 @@ impl TvReceiverApp {
                             .rounded(px(12.))
                             .bg(rgb(BG))
                             .border_2()
-                            .border_color(if focused { rgb(RING) } else { rgb(LINE) })
+                            .border_color(if focused { rgb(RING) } else { transparent_black().into() })
                             .child(div().text_sm().truncate().child(format!("{} · {} · {} relays", hit.title, format_bytes(hit.size), hit.relays)))
                             .child(dpad_wrap(
                                 focused,
@@ -863,7 +859,7 @@ impl TvReceiverApp {
                             .rounded(px(12.))
                             .bg(rgb(CARD_ELEVATED))
                             .border_2()
-                            .border_color(if play_focused || save_focused { rgb(RING) } else { rgb(LINE) })
+                            .border_color(if play_focused || save_focused { rgb(RING) } else { transparent_black().into() })
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -1066,7 +1062,7 @@ impl TvReceiverApp {
                         .rounded(px(10.))
                         .bg(rgb(BG))
                         .border_2()
-                        .border_color(if focused { rgb(RING) } else { rgb(LINE) })
+                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
                         .child(div().text_sm().child(format!("{}. {}", t.track_no, t.title)))
                         .child(dpad_wrap(
                             focused,
@@ -1138,7 +1134,7 @@ impl TvReceiverApp {
                         .rounded(px(10.))
                         .bg(rgb(BG))
                         .border_2()
-                        .border_color(if focused { rgb(RING) } else { rgb(LINE) })
+                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
                         .child(div().text_sm().truncate().child(ep_lbl))
                         .child(
                             h_flex()
@@ -1232,7 +1228,7 @@ impl TvReceiverApp {
                         .rounded(px(10.))
                         .bg(rgb(BG))
                         .border_2()
-                        .border_color(if focused { rgb(RING) } else { rgb(LINE) })
+                        .border_color(if focused { rgb(RING) } else { transparent_black().into() })
                         .child(
                             v_flex()
                                 .flex_1()

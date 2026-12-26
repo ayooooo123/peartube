@@ -1,9 +1,13 @@
 import b4a from 'b4a'
 import { canonicalMetaId } from './meta-wire.js'
+import { fetchIntroDbSegments } from './meta-segments.js'
+import { resolveMetaSegments } from './meta-segments-store.js'
 
 const HEX64_LOWER = /^[0-9a-f]{64}$/
+const IMDB_TT = /^tt\d{5,10}$/
 const ART_HASH_PATH = /^\/v1\/art\/([0-9a-f]{64})$/
 const LEGACY_ART_PATH = /^\/v1\/(poster|backdrop|logo)\/(tt\d{5,10})$/
+const LEGACY_ART_CACHE_CONTROL = 'public, max-age=86400'
 const META_CARD_PATH = /^\/v1\/meta\/card\/(.+)$/
 const META_DETAIL_PATH = /^\/v1\/meta\/detail\/(.+)$/
 const META_LIST_PATH = /^\/v1\/meta\/list\/([^/]+)\/(.+)$/
@@ -89,10 +93,63 @@ export function serializeDetail(detail, source = undefined) {
   }
 }
 
+async function settle(call) {
+  try {
+    return (await call()) || null
+  } catch (err) {
+    void err
+    return null
+  }
+}
+
+// The art hash that an IMDb title's card names for `kind`. `local: true` reads only the records that this
+// device holds and never waits on peers.
+async function titleArtHash(meta, kind, tt, local) {
+  const getCard = local ? meta?.getLocalCard : meta?.getCard
+  const getDetail = local ? meta?.getLocalDetail : meta?.getDetail
+  if (!getCard || !IMDB_TT.test(tt)) return ''
+  const card = await settle(() => getCard.call(meta, `imdb:${tt}`))
+  let hash = card?.[`${kind}Hash`] || ''
+  if (kind === 'backdrop' && !hash && getDetail) {
+    const detail = await settle(() => getDetail.call(meta, `imdb:${tt}`))
+    hash = detail?.backdropHash || ''
+  }
+  if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
+  return HEX64_LOWER.test(hash) ? hash : ''
+}
+
+// P2P bytes for an IMDb title's poster, backdrop, or logo, or null. `local: true` returns only bytes that this
+// device already holds, so a title whose seeders are offline costs no wait when clearnet art can stand in.
+// `hash` is the art hash that the client already knows. It is tried first, so the art loads even when the
+// title's card is not on this device; the card's own hash is tried only after that.
+export async function titleArt(meta, kind, tt, { local, hash = '' }) {
+  const getArt = local ? meta?.getLocalArt : meta?.getArt
+  if (!getArt) return null
+  const artFor = async (h) => {
+    if (!h) return null
+    const art = await settle(() => getArt.call(meta, h))
+    return art?.bytes?.byteLength ? { ...art, hash: h } : null
+  }
+  const hint = HEX64_LOWER.test(hash) ? hash : ''
+  const hinted = await artFor(hint)
+  if (hinted) return hinted
+  const cardHash = await titleArtHash(meta, kind, tt, local)
+  return cardHash === hint ? null : artFor(cardHash)
+}
+
 export function isClearnetMetaBlocked(state) {
   if (state?.node?.privateRouting) return true
   if (state?.node?.meta?.isP2pOnly) return Boolean(state.node.meta.isP2pOnly())
   return Boolean(state?.p2pOnlyMetadata?.())
+}
+
+// Segment lookups obey p2pOnlyMetadata exclusively; privateRouting only governs P2P video block sharing.
+export function isP2pOnlyMetadata(state) {
+  return Boolean(
+    state?.p2pOnlyMetadata?.() ||
+    state?.node?.meta?.isP2pOnly?.() ||
+    state?.settings?.get?.('p2pOnlyMetadata')
+  )
 }
 
 export async function handleArtRequest(req, res, url, state, cors) {
@@ -135,43 +192,39 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
   const match = url.pathname.match(LEGACY_ART_PATH)
   if (!match) return false
   const [, kind, tt] = match
-  let card = null
-  try {
-    if (state.node?.meta?.getCard) card = await state.node.meta.getCard(`imdb:${tt}`)
-  } catch (err) {
-    void err
-    card = null
-  }
-  const hashes = {
-    poster: card?.posterHash || '',
-    backdrop: card?.backdropHash || '',
-    logo: card?.logoHash || ''
-  }
-  let hash = hashes[kind] || ''
-  if (kind === 'backdrop' && !hash && state.node?.meta?.getDetail) {
-    try {
-      const detail = await state.node.meta.getDetail(`imdb:${tt}`)
-      hash = detail?.backdropHash || ''
-    } catch (err) {
-      void err
-    }
-  }
-  if (kind === 'backdrop' && !hash) hash = card?.posterHash || ''
-  if (hash && HEX64_LOWER.test(hash)) {
-    res.writeHead(302, {
-      ...cors,
-      location: `/v1/art/${hash}`,
-      'cache-control': 'public, max-age=86400'
-    })
-    res.end()
-    return true
-  }
+  const meta = state.node?.meta
   const missingStatus = url.searchParams?.get('optional') === '1' ? 204 : 404
-  if (isClearnetMetaBlocked(state)) {
-    res.writeHead(missingStatus, cors)
+  const hint = url.searchParams?.get('hash') || ''
+  // Privacy modes have no clearnet fallback: point at the art and let /v1/art wait on the peers.
+  const sendP2pArt = async () => {
+    const hash = HEX64_LOWER.test(hint) ? hint : await titleArtHash(meta, kind, tt, false)
+    res.writeHead(
+      hash ? 302 : missingStatus,
+      hash
+        ? { ...cors, location: `/v1/art/${hash}`, 'cache-control': LEGACY_ART_CACHE_CONTROL }
+        : cors
+    )
     res.end()
     return true
   }
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
+  // Clearnet is allowed: serve the P2P art only when this device already holds the bytes, so a title whose
+  // seeders are offline gets the clearnet copy at once and not a blank poster.
+  const local = await titleArt(meta, kind, tt, { local: true, hash: hint })
+  if (local) {
+    res.writeHead(200, {
+      ...cors,
+      'content-type': local.mime || 'image/webp',
+      'content-length': String(local.bytes.byteLength),
+      'cache-control': LEGACY_ART_CACHE_CONTROL,
+      'x-content-type-options': 'nosniff',
+      etag: `"${local.hash}"`
+    })
+    res.end(local.bytes)
+    return true
+  }
+  // Privacy settings can change while this request runs, so check them again around the clearnet lookup.
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
   const lookups = { poster: state.posterUrl, backdrop: state.backdropUrl, logo: state.logoUrl }
   const lookup = lookups[kind]
   let art = null
@@ -183,6 +236,7 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
       art = null
     }
   }
+  if (isClearnetMetaBlocked(state)) return sendP2pArt()
   const parsedData = parseSafeDataImage(art)
   if (parsedData) {
     res.writeHead(200, {
@@ -203,10 +257,19 @@ export async function handleLegacyArtRequest(req, res, url, state, cors) {
   return true
 }
 
-async function postMetaSources(req, state, { body, requireNode, srv }) {
-  const n = requireNode(state.node)
+export function listMetaSources(state) {
+  const meta = state?.node?.meta
+  return {
+    sources: meta?.listSources?.() || [],
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
+    seedFullMetadata: Boolean(meta?.isSeedFull?.()),
+    peerMesh: meta?.peerStats?.() || null
+  }
+}
+
+export async function updateMetaSources(state, payload, { requireNode, notify = null }) {
+  const n = requireNode(state?.node)
   if (!n.meta) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
-  const payload = await body(req)
   const hasSource = Boolean(payload?.uri || payload?.key)
   const hasP2p = typeof payload?.p2pOnlyMetadata === 'boolean'
   const hasSeed = typeof payload?.seedFullMetadata === 'boolean'
@@ -237,17 +300,36 @@ async function postMetaSources(req, state, { body, requireNode, srv }) {
       void err
     }
   }
-  srv.notify('update')
+  notify?.('update')
   return {
     ...(source ? { source } : {}),
     sources,
-    p2pOnlyMetadata: isClearnetMetaBlocked(state),
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
     seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
     peerMesh: n.meta.peerStats?.() || null
   }
 }
 
-const MAX_META_CACHE_BODY = 512 * 1024
+export async function deleteMetaSource(state, key, { requireNode, notify = null }) {
+  const n = requireNode(state?.node)
+  if (!n.meta) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
+  const cleanKey = String(key || '')
+    .trim()
+    .toLowerCase()
+  const res = await n.meta.removeSource(cleanKey)
+  const sources = n.meta.listSources()
+  await state.onMetaSourcesChanged?.(sources)
+  notify?.('update')
+  return {
+    ...res,
+    sources,
+    p2pOnlyMetadata: isP2pOnlyMetadata(state),
+    seedFullMetadata: Boolean(n.meta.isSeedFull?.()),
+    peerMesh: n.meta.peerStats?.() || null
+  }
+}
+
+const MAX_META_CACHE_BODY = 768 * 1024
 
 function decodeOptArtBase64(raw, label) {
   if (raw === undefined || raw === null || raw === '') return null
@@ -259,16 +341,18 @@ function decodeOptArtBase64(raw, label) {
   return buf
 }
 
-async function postMetaCache(req, state, { body, requireNode }) {
-  const n = requireNode(state.node)
+export function cacheLocalMetaPayload(state, payload, { requireNode }) {
+  const n = requireNode(state?.node)
   if (!n.meta?.cacheLocal)
     throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
-  const payload = await body(req, MAX_META_CACHE_BODY)
   const posterBytes = decodeOptArtBase64(payload?.posterBase64, 'posterBase64')
   const backdropBytes = decodeOptArtBase64(payload?.backdropBase64, 'backdropBase64')
   const hasTitle = typeof payload?.title === 'string' && payload.title.trim().length > 0
-  if (!posterBytes && !backdropBytes && !hasTitle) {
-    throw Object.assign(new Error('posterBase64, backdropBase64, or title is required'), {
+  const hasDetail = Boolean(
+    payload?.detail && typeof payload.detail === 'object' && !Array.isArray(payload.detail)
+  )
+  if (!posterBytes && !backdropBytes && !hasTitle && !hasDetail) {
+    throw Object.assign(new Error('posterBase64, backdropBase64, title, or detail is required'), {
       status: 400
     })
   }
@@ -279,9 +363,11 @@ async function postMetaCache(req, state, { body, requireNode }) {
     subtitle: payload?.subtitle,
     year: payload?.year,
     ratingX10: payload?.ratingX10,
+    runtimeMin: payload?.runtimeMin,
     genres: payload?.genres,
     posterBytes,
-    backdropBytes
+    backdropBytes,
+    detail: hasDetail ? payload.detail : null
   })
   return {
     cached: true,
@@ -290,8 +376,72 @@ async function postMetaCache(req, state, { body, requireNode }) {
     posterUrl: res.posterHash ? `/v1/art/${res.posterHash}` : null,
     backdropHash: res.backdropHash,
     backdropUrl: res.backdropHash ? `/v1/art/${res.backdropHash}` : null,
-    card: serializeCard(res.card, 'local-cache')
+    card: res.card ? serializeCard(res.card, 'local-cache') : null,
+    ...(res.detail ? { detail: serializeDetail(res.detail, 'local-cache') } : {})
   }
+}
+
+export async function searchMetaSerialized(meta, { kind = '', q = '', limit = 20 } = {}) {
+  const cleanKind = String(kind || '')
+    .trim()
+    .toLowerCase()
+  const rawLimit = Number(limit)
+  const bounded =
+    Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 64) : 20
+  const raw = meta?.searchIndex
+    ? await meta.searchIndex(cleanKind, q || '', { limit: bounded })
+    : []
+  const list = Array.isArray(raw) ? raw : raw?.hits || []
+  const hits = list.map((h) => ({
+    ...h,
+    thumbHash: h.thumbHash?.byteLength ? b4a.toString(h.thumbHash, 'base64') : '',
+    posterUrl: h.posterHash ? `/v1/art/${h.posterHash}` : null
+  }))
+  return { hits, source: list[0]?.source ?? raw?.source ?? null }
+}
+
+export async function getMetaCardSerialized(meta, rawId) {
+  const id = canonicalMetaId(rawId)
+  if (!id || !meta?.getCard) return null
+  const card = await meta.getCard(id)
+  return card ? serializeCard(card) : null
+}
+
+export async function getMetaDetailSerialized(meta, rawId) {
+  const id = canonicalMetaId(rawId)
+  if (!id || !meta?.getDetail) return null
+  const detail = await meta.getDetail(id)
+  return detail ? serializeDetail(detail) : null
+}
+
+export async function getMetaListSerialized(meta, rawKind, rawSlug) {
+  const kind = String(rawKind || '')
+    .trim()
+    .toLowerCase()
+  const slug = String(rawSlug || '')
+    .trim()
+    .toLowerCase()
+  if (!kind || !slug || !meta?.getList) return null
+  const list = await meta.getList(kind, slug)
+  if (!list) return null
+  return {
+    ...list,
+    cards: (list.cards || []).map((c) => serializeCard(c, c.source ?? list.source ?? null)),
+    source: list.source ?? null
+  }
+}
+
+export async function getMetaSegmentsSerialized(
+  state,
+  params = {},
+  { fetchSegments = fetchIntroDbSegments, now = Date.now, tempErrorBackoffMs } = {}
+) {
+  return resolveMetaSegments(state, params, {
+    isP2pOnly: isP2pOnlyMetadata,
+    fetchSegments,
+    now,
+    tempErrorBackoffMs
+  })
 }
 
 export async function handleMetaApiRoute(req, url, state, { body, requireNode, srv }) {
@@ -300,71 +450,51 @@ export async function handleMetaApiRoute(req, url, state, { body, requireNode, s
   const meta = state.node?.meta
 
   if (req.method === 'POST' && path === '/v1/meta/cache') {
-    return postMetaCache(req, state, { body, requireNode })
+    const payload = await body(req, MAX_META_CACHE_BODY)
+    return cacheLocalMetaPayload(state, payload, { requireNode })
   }
 
   if (req.method === 'GET' && path === '/v1/meta/sources') {
-    return {
-      sources: meta?.listSources?.() || [],
-      p2pOnlyMetadata: isClearnetMetaBlocked(state),
-      seedFullMetadata: Boolean(meta?.isSeedFull?.()),
-      peerMesh: meta?.peerStats?.() || null
-    }
+    return listMetaSources(state)
   }
   if (req.method === 'POST' && path === '/v1/meta/sources') {
-    return postMetaSources(req, state, { body, requireNode, srv })
+    const payload = await body(req)
+    return updateMetaSources(state, payload, { requireNode, notify: (ev) => srv.notify(ev) })
   }
   const delMatch = req.method === 'DELETE' && path.match(META_SOURCE_DEL_PATH)
   if (delMatch) {
-    const n = requireNode(state.node)
-    if (!n.meta) throw Object.assign(new Error('Metadata subsystem unavailable'), { status: 503 })
-    const res = await n.meta.removeSource(delMatch[1].toLowerCase())
-    const sources = n.meta.listSources()
-    await state.onMetaSourcesChanged?.(sources)
-    srv.notify('update')
-    return { ...res, sources, peerMesh: n.meta.peerStats?.() || null }
+    return deleteMetaSource(state, delMatch[1], { requireNode, notify: (ev) => srv.notify(ev) })
   }
   if (req.method === 'GET' && path === '/v1/meta/search') {
-    const kind = (url.searchParams.get('kind') || '').trim().toLowerCase()
-    const q = url.searchParams.get('q') || ''
-    const rawLimit = Number(url.searchParams.get('limit'))
-    const limit =
-      Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 64) : 20
-    const raw = meta?.searchIndex ? await meta.searchIndex(kind, q, { limit }) : []
-    const list = Array.isArray(raw) ? raw : raw?.hits || []
-    const hits = list.map((h) => ({
-      ...h,
-      thumbHash: h.thumbHash?.byteLength ? b4a.toString(h.thumbHash, 'base64') : '',
-      posterUrl: h.posterHash ? `/v1/art/${h.posterHash}` : null
-    }))
-    return { hits, source: list[0]?.source ?? raw?.source ?? null }
+    return searchMetaSerialized(meta, {
+      kind: url.searchParams.get('kind') || '',
+      q: url.searchParams.get('q') || '',
+      limit: url.searchParams.get('limit')
+    })
+  }
+  if (req.method === 'GET' && path === '/v1/meta/segments') {
+    return getMetaSegmentsSerialized(state, {
+      imdbId: url.searchParams.get('imdbId') || url.searchParams.get('imdb_id') || '',
+      season: url.searchParams.get('season'),
+      episode: url.searchParams.get('episode'),
+      isMovie: url.searchParams.get('isMovie') ?? url.searchParams.get('is_movie')
+    })
   }
   const cardMatch = req.method === 'GET' && path.match(META_CARD_PATH)
   if (cardMatch) {
-    const id = canonicalMetaId(decodePart(cardMatch[1], 'metadata id'))
-    if (!id || !meta?.getCard) return null
-    const card = await meta.getCard(id)
-    return card ? serializeCard(card) : null
+    return getMetaCardSerialized(meta, decodePart(cardMatch[1], 'metadata id'))
   }
   const detailMatch = req.method === 'GET' && path.match(META_DETAIL_PATH)
   if (detailMatch) {
-    const id = canonicalMetaId(decodePart(detailMatch[1], 'metadata id'))
-    if (!id || !meta?.getDetail) return null
-    const detail = await meta.getDetail(id)
-    return detail ? serializeDetail(detail) : null
+    return getMetaDetailSerialized(meta, decodePart(detailMatch[1], 'metadata id'))
   }
   const listMatch = req.method === 'GET' && path.match(META_LIST_PATH)
   if (listMatch) {
-    const kind = decodePart(listMatch[1], 'metadata kind').trim().toLowerCase()
-    const slug = decodePart(listMatch[2], 'metadata slug').trim().toLowerCase()
-    if (!kind || !slug || !meta?.getList) return null
-    const list = await meta.getList(kind, slug)
-    if (!list) return null
-    return {
-      ...list,
-      cards: (list.cards || []).map((c) => serializeCard(c, c.source ?? list.source ?? null)),
-      source: list.source ?? null
-    }
+    return getMetaListSerialized(
+      meta,
+      decodePart(listMatch[1], 'metadata kind'),
+      decodePart(listMatch[2], 'metadata slug')
+    )
   }
   return undefined
 }

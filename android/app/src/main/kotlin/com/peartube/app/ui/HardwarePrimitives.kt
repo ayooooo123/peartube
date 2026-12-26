@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -81,7 +82,7 @@ enum class NavbarStyle(
     OpticalLoupe(
         label = "Optical Loupe",
         shortLabel = "Loupe",
-        summary = "Single 60dp fused glass bar when playing + detached P2P utility puck + elastic thumb-scrub lens.",
+        summary = "Single 68dp fused glass bar when playing + detached P2P utility puck + lifted thumb-scrub lens.",
     ),
     HiFiMonolith(
         label = "Hi-Fi Monolith",
@@ -101,6 +102,21 @@ object NavbarLabState {
 }
 
 internal val TabularNumStyle = TextStyle(fontFeatureSettings = "tnum")
+
+/** True when the system's "Remove animations" is on (animator duration scale 0). */
+@Composable
+internal fun rememberReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        runCatching {
+            android.provider.Settings.Global.getFloat(
+                context.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+}
 
 /**
  * Tactile spring compression + haptic detent press modifier inspired by Opal & iOS Control Center.
@@ -214,13 +230,31 @@ fun HardwareSwitch(
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 580f),
         label = "hwSwitchThumb",
     )
+    // The checked knob is content on the active track: Pearl is 2.53:1 on Brand, BrandOn 6.21:1.
+    val thumbColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> Dim.copy(alpha = 0.5f)
+            checked -> BrandOn
+            else -> Pearl
+        },
+        animationSpec = tween(150),
+        label = "hwSwitchThumbColor",
+    )
     Box(
         modifier = modifier
             .width(42.dp)
             .height(24.dp)
             .clip(PillShape)
             .background(trackColor)
-            .border(0.75.dp, if (checked && enabled) activeTrackColor else Line, PillShape)
+            .border(
+                0.75.dp,
+                when {
+                    checked && enabled -> activeTrackColor
+                    enabled -> FieldEdge
+                    else -> FieldEdge.copy(alpha = 0.45f)
+                },
+                PillShape,
+            )
             .semantics {
                 stateDescription = if (checked) "On" else "Off"
             }
@@ -239,7 +273,7 @@ fun HardwareSwitch(
                 .offset(x = thumbOffset)
                 .size(18.dp)
                 .clip(CircleShape)
-                .background(if (enabled) Pearl else Dim.copy(alpha = 0.5f)),
+                .background(thumbColor),
         )
     }
 }
@@ -356,7 +390,6 @@ fun GlidingSegmentedRail(
             .height(height)
             .clip(RoundedCornerShape(13.dp))
             .background(CardBg)
-            .border(0.5.dp, Line.copy(alpha = if (subtle) 0.7f else 0.35f), RoundedCornerShape(13.dp))
             .padding(3.dp),
     ) {
         val segW = maxWidth / labels.size
@@ -371,11 +404,7 @@ fun GlidingSegmentedRail(
                 .width(segW)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (subtle) CardElevated else Pearl)
-                .then(
-                    if (subtle) Modifier.border(0.75.dp, Pearl.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
-                    else Modifier,
-                ),
+                .background(if (subtle) CardElevated else Pearl),
         )
         Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             labels.forEachIndexed { idx, label ->
@@ -437,9 +466,7 @@ fun DynamicInstrumentTray(
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(bottom = 12.dp)
-                .clip(HeroShape)
-                .background(CardBg)
-                .opticalFrame(HeroShape)
+                .cardSurface(HeroShape)
                 .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 480f))
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp),
@@ -474,14 +501,14 @@ fun DynamicInstrumentTray(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
-                        .background(CardElevated)
+                        .background(CardBg)
                         .tactilePress(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(CloseIcon, "Close", tint = Ink, modifier = Modifier.size(16.dp))
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = Line)
+            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             content()
         }
     }
@@ -566,9 +593,7 @@ fun ActiveRackModule(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(CardShape)
-            .background(CardBg)
-            .opticalFrame(CardShape)
+            .cardSurface(CardShape)
             .drawBehind {
                 drawRect(
                     color = railColor,
@@ -623,7 +648,7 @@ fun ActiveRackModule(
             modifier = Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(CardElevated)
+                .background(CardBg)
                 .tactilePress(enabled = !testing, onClick = onTest),
             contentAlignment = Alignment.Center,
         ) {

@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -76,6 +77,7 @@ import com.peartube.app.TrackMenuTarget
 import com.peartube.app.YtmArtistSummary
 import com.peartube.app.canonicalSongId
 import com.peartube.app.fold
+import com.peartube.app.libraryArtistKey
 import com.peartube.app.plural
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -262,11 +264,9 @@ fun LikedSongsContent(
     var sortMenu by remember { mutableStateOf(false) }
     var undoRemoved by remember { mutableStateOf<SavedSongRecord?>(null) }
 
-    val individuallyLikedIds = remember(likedSongs) {
-        likedSongs.map { it.id }.toHashSet()
-    }
-    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed) {
-        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed)
+    val individuallyLikedIds = remember(likedSongs, catalog) { catalog.likedIds(likedSongs) }
+    val effectiveSongs = remember(likedSongs, favoriteArtists, includeFollowed, catalog) {
+        FavoriteArtistReducer.mergeLikedWithFollowedArtists(likedSongs, favoriteArtists, includeFollowed, catalog)
     }
 
     LaunchedEffect(undoRemoved?.id) {
@@ -304,13 +304,14 @@ fun LikedSongsContent(
 
     val visibleSongs = remember(effectiveSongs, filterQuery, sort, facet, selectedArtist, libraryKeys, librarySigs) {
         val needle = fold(filterQuery)
+        val selectedKey = selectedArtist?.let(::libraryArtistKey)
         val filtered = effectiveSongs.filter { song ->
             val matchesFacet = when (facet) {
                 LikedFacet.All -> true
                 LikedFacet.Library -> isInLibrary(song)
                 LikedFacet.Streaming -> !isInLibrary(song)
             }
-            val matchesArtist = selectedArtist == null || song.artist.equals(selectedArtist, ignoreCase = true)
+            val matchesArtist = selectedKey == null || libraryArtistKey(song.artist) == selectedKey
             val matchesQuery = needle.isEmpty() ||
                 fold(song.title).contains(needle) ||
                 fold(song.artist).contains(needle) ||
@@ -325,8 +326,12 @@ fun LikedSongsContent(
         }
     }
 
-    val activeTrackId = musicState.currentTrack?.let { cur ->
-        canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId)
+    val activeTrackIds = remember(catalog, musicState.currentTrack) {
+        buildSet {
+            musicState.currentTrack?.let { cur ->
+                catalog.addLikeId(this, canonicalSongId(cur.title, cur.artist, cur.key, cur.externalVideoId))
+            }
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -444,7 +449,7 @@ fun LikedSongsContent(
                                             shuffleOn = false,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 )
                                 HeroGlassButton(
                                     text = "Shuffle",
@@ -459,16 +464,14 @@ fun LikedSongsContent(
                                             shuffleOn = true,
                                         )
                                     },
-                                    modifier = Modifier.weight(1f).height(44.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 )
                                 if (onBack == null && effectiveSongs.size > 1) {
                                     Box {
                                         Box(
                                             modifier = Modifier
                                                 .size(44.dp)
-                                                .clip(CircleShape)
-                                                .background(CardElevated)
-                                                .border(1.dp, Line, CircleShape)
+                                                .cardSurface(CircleShape)
                                                 .clickable { sortMenu = true },
                                             contentAlignment = Alignment.Center,
                                         ) {
@@ -537,13 +540,7 @@ fun LikedSongsContent(
                                             ?: fav.subscribers,
                                         artUrl = fav.artUrl,
                                     ),
-                                    onClick = {
-                                        model.openExternalArtist(
-                                            browseId = fav.browseId,
-                                            name = fav.name,
-                                            artUrl = fav.artUrl,
-                                        )
-                                    },
+                                    onClick = { openFollowedArtist(model, fav, onOpenArtist) },
                                 )
                             }
                         }
@@ -567,7 +564,7 @@ fun LikedSongsContent(
                                     .height(40.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(CardBg)
-                                    .border(1.dp, Line, RoundedCornerShape(10.dp))
+                                    .border(StrokeHairline, FieldEdge, RoundedCornerShape(10.dp))
                                     .padding(horizontal = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -675,7 +672,7 @@ fun LikedSongsContent(
                                     onExploreMusic()
                                 } else {
                                     onBack?.invoke()
-                                    model.selectRoom(Room.Listen)
+                                    model.selectRoom(Room.Music, tab = 0)
                                 }
                             },
                         )
@@ -708,7 +705,7 @@ fun LikedSongsContent(
                 }
             } else {
                 itemsIndexed(visibleSongs, key = { _, song -> song.id }) { idx, song ->
-                    val isPlaying = song.id == activeTrackId
+                    val isPlaying = song.id in activeTrackIds
                     val inLibrary = isInLibrary(song)
                     val isIndividuallyLiked = song.id in individuallyLikedIds
                     LikedSongRow(
@@ -768,9 +765,9 @@ fun LikedSongsContent(
                         },
                         onOpenArtist = if (song.artist.isNotBlank()) {
                             {
-                                val localArtistKey = fold(song.artist)
-                                if (catalog.artistByKey(localArtistKey) != null) {
-                                    onOpenArtist(localArtistKey)
+                                val local = catalog.libraryArtist(song.artist)
+                                if (local != null) {
+                                    onOpenArtist(local.key)
                                 } else {
                                     model.openExternalArtist(name = song.artist)
                                 }
@@ -778,10 +775,12 @@ fun LikedSongsContent(
                         } else {
                             null
                         },
-                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank()) {
+                        onOpenAlbum = if (song.albumKey.isNotBlank() || song.album.isNotBlank() || song.entryKey.isNotBlank()) {
                             {
-                                if (song.albumKey.isNotBlank() && catalog.albumByKey(song.albumKey) != null) {
-                                    onOpenAlbum(song.albumKey)
+                                val local = song.albumKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
+                                    ?: song.entryKey.takeIf { it.isNotBlank() }?.let(catalog::albumByKey)
+                                if (local != null) {
+                                    onOpenAlbum(local.key)
                                 } else if (song.album.isNotBlank()) {
                                     model.openExternalAlbum(
                                         browseId = song.albumBrowseId,
@@ -796,7 +795,8 @@ fun LikedSongsContent(
                         },
                     )
                     HorizontalDivider(
-                        color = Line.copy(alpha = 0.35f),
+                        thickness = 0.5.dp,
+                        color = ListDivider,
                         modifier = Modifier.padding(horizontal = 20.dp),
                     )
                 }
@@ -817,9 +817,8 @@ fun LikedSongsContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(CardElevated)
-                        .border(1.dp, GlassBorder, RoundedCornerShape(12.dp))
+                        .cardSurface(RoundedCornerShape(12.dp))
+                        .border(StrokeHairline, FloatEdge, RoundedCornerShape(12.dp))
                         .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -853,12 +852,11 @@ private fun LikedFacetPill(
 ) {
     Box(
         modifier = Modifier
-            .height(30.dp)
+            .heightIn(min = 32.dp)
             .clip(PillShape)
-            .background(if (selected) Pearl else Color.Transparent)
-            .border(1.dp, if (selected) Pearl else Line, PillShape)
+            .background(if (selected) Pearl else CardElevated)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -867,6 +865,8 @@ private fun LikedFacetPill(
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -907,7 +907,7 @@ private fun LikedSongRow(
             modifier = Modifier
                 .size(46.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .border(0.75.dp, GlassHighlight, RoundedCornerShape(8.dp)),
+                .opticalFrame(RoundedCornerShape(8.dp)),
         ) {
             AlbumSleeve(
                 hue = song.hue,
@@ -928,7 +928,7 @@ private fun LikedSongRow(
                         .background(Bg.copy(alpha = 0.56f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(PlayIcon, null, tint = BrandHover, modifier = Modifier.size(18.dp))
+                    Icon(PlayIcon, "Now playing", tint = BrandHover, modifier = Modifier.size(18.dp))
                 }
             }
         }

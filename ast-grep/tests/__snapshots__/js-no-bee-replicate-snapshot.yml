@@ -1,0 +1,59 @@
+id: js-no-bee-replicate
+snapshots:
+  ? |
+    bee.replicate(conn)
+  : labels:
+    - source: bee.replicate(conn)
+      style: primary
+      start: 0
+      end: 19
+    - source: bee
+      style: secondary
+      start: 0
+      end: 3
+    - source: replicate
+      style: secondary
+      start: 4
+      end: 13
+    - source: bee.replicate
+      style: secondary
+      start: 0
+      end: 13
+  ? |
+    channel.replicate(conn)
+  : labels:
+    - source: channel.replicate(conn)
+      style: primary
+      start: 0
+      end: 23
+    - source: channel
+      style: secondary
+      start: 0
+      end: 7
+    - source: replicate
+      style: secondary
+      start: 8
+      end: 17
+    - source: channel.replicate
+      style: secondary
+      start: 0
+      end: 17
+  ? |
+    ctx.bee.replicate(conn)
+  : labels:
+    - source: ctx.bee.replicate(conn)
+      style: primary
+      start: 0
+      end: 23
+    - source: ctx.bee
+      style: secondary
+      start: 0
+      end: 7
+    - source: replicate
+      style: secondary
+      start: 8
+      end: 17
+    - source: ctx.bee.replicate
+      style: secondary
+      start: 0
+      end: 17

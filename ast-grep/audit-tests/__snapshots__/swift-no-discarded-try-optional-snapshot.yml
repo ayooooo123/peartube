@@ -1,0 +1,28 @@
+id: swift-no-discarded-try-optional
+snapshots:
+  ? |
+    func claim() async {
+      _ = try? await worker.claimDevice()
+    }
+  : labels:
+    - source: try? await worker.claimDevice()
+      style: primary
+      start: 27
+      end: 58
+    - source: try?
+      style: secondary
+      start: 27
+      end: 31
+  ? |
+    func load() -> [String] {
+      return (try? decodeItems()) ?? []
+    }
+  : labels:
+    - source: try? decodeItems()
+      style: primary
+      start: 36
+      end: 54
+    - source: try?
+      style: secondary
+      start: 36
+      end: 40

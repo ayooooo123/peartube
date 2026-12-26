@@ -21,7 +21,7 @@ use crate::external_ui::ShelfSurface;
 use crate::home::ResumeVideo;
 use crate::list::{column, detail_column, floating_back_pill, format_bytes, grid_columns, label};
 use crate::sleeves::{held_dot, hero_primary_btn, hero_secondary_btn, video_art_with_poster};
-use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DIM, GLASS_BORDER, INK, LINE, PEARL, PEARL_INK, cubic_scrim};
+use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, cubic_scrim, divider, float_edge};
 use crate::video_queue::{VideoQueueItem, build_library_series_queue};
 
 impl PearTube {
@@ -331,9 +331,7 @@ impl PearTube {
                                                                 .px_2()
                                                                 .py_0p5()
                                                                 .rounded(px(6.))
-                                                                .bg(hsla(152. / 360., 0.70, 0.40, 0.18))
-                                                                .border_1()
-                                                                .border_color(hsla(152. / 360., 0.70, 0.50, 0.38))
+                                                                .bg(hsla(152. / 360., 0.70, 0.40, 0.20))
                                                                 .text_size(px(11.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(ACCENT))
@@ -489,7 +487,7 @@ impl PearTube {
             ),
         };
 
-        let rec_shelves: Vec<_> = self
+        let rec_shelves: Vec<&crate::catalog_shelves::ShelfData> = self
             .external_catalog
             .because_you_watched_shelves
             .iter()
@@ -497,12 +495,10 @@ impl PearTube {
                 !s.visible_items.is_empty()
                     && genre_media_type.is_none_or(|mt| s.spec.media_type == mt)
             })
-            .cloned()
             .collect();
-        let curated_shelves: Vec<_> = surface_shelves
+        let curated_shelves: Vec<&crate::catalog_shelves::ShelfData> = surface_shelves
             .iter()
             .filter(|s| !s.visible_items.is_empty() || s.loading)
-            .cloned()
             .collect();
         let any_shelf_items = !rec_shelves.is_empty()
             || curated_shelves.iter().any(|s| !s.visible_items.is_empty());
@@ -514,20 +510,32 @@ impl PearTube {
             })
             .when(genre_active, |col| col.child(self.render_watch_genre_grid(cx)))
             .when(!genre_active, |col| {
-                col.when(!rec_shelves.is_empty(), |c| {
-                    c.children(rec_shelves.iter().map(|shelf| {
-                        self.render_catalog_shelf_rail(
+                col.when(!rec_shelves.is_empty() || !curated_shelves.is_empty(), |c| {
+                    let mut y_cursor = 560.0;
+                    let mut rails = Vec::with_capacity(rec_shelves.len() + curated_shelves.len());
+                    for shelf in &rec_shelves {
+                        let h = Self::shelf_rail_height(shelf);
+                        rails.push(self.render_windowed_shelf_rail(
                             ShelfSurface::Recommendations,
                             shelf,
                             "watch-rec-shelf",
+                            y_cursor,
                             cx,
-                        )
-                    }))
-                })
-                .when(!curated_shelves.is_empty(), |c| {
-                    c.children(curated_shelves.iter().map(|shelf| {
-                        self.render_catalog_shelf_rail(surface, shelf, id_prefix, cx)
-                    }))
+                        ));
+                        y_cursor += h + 28.0;
+                    }
+                    for shelf in &curated_shelves {
+                        let h = Self::shelf_rail_height(shelf);
+                        rails.push(self.render_windowed_shelf_rail(
+                            surface,
+                            shelf,
+                            id_prefix,
+                            y_cursor,
+                            cx,
+                        ));
+                        y_cursor += h + 28.0;
+                    }
+                    c.children(rails)
                 })
                 .when(!any_shelf_items && surface_loading, |c| {
                     c.child(
@@ -632,13 +640,13 @@ impl PearTube {
                 .bg(if active {
                     Hsla::from(rgb(PEARL))
                 } else {
-                    hsla(0., 0., 1., 0.06)
+                    Hsla::from(rgb(CARD_ELEVATED))
                 })
                 .border_1()
                 .border_color(if active {
                     Hsla::from(rgb(PEARL))
                 } else {
-                    GLASS_BORDER
+                    transparent_black()
                 })
                 .text_xs()
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -699,7 +707,7 @@ impl PearTube {
                                 .rounded(px(99.))
                                 .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
                                 .border_1()
-                                .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                                .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                                 .text_xs()
                                 .text_color(if active { rgb(INK) } else { rgb(DIM) })
                                 .cursor_pointer()
@@ -727,7 +735,7 @@ impl PearTube {
                                 .rounded(px(99.))
                                 .bg(if active { Hsla::from(rgb(CARD_ELEVATED)) } else { transparent_black() })
                                 .border_1()
-                                .border_color(if active { rgb(BRAND) } else { rgb(LINE) })
+                                .border_color(if active { rgb(BRAND) } else { transparent_black().into() })
                                 .text_xs()
                                 .text_color(if active { rgb(INK) } else { rgb(DIM) })
                                 .cursor_pointer()
@@ -761,12 +769,10 @@ impl PearTube {
                             .id(SharedString::from(format!("kw-{}", e.key)))
                             .w(px(210.))
                             .rounded(px(12.))
-                            .bg(rgb(CARD))
-                            .border_1()
-                            .border_color(rgb(LINE))
+                            .bg(rgb(CARD_ELEVATED))
                             .overflow_hidden()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(CARD_ELEVATED)))
+                            .hover(|s| s.bg(hsla(228. / 360., 0.26, 0.20, 1.0)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate_entry(e.clone(), Some(pos), window, cx);
                             }))
@@ -1059,13 +1065,13 @@ impl PearTube {
                                                 .bg(if blur_on {
                                                     hsla(256. / 360., 0.85, 0.72, 0.20)
                                                 } else {
-                                                    hsla(0., 0., 1., 0.05)
+                                                    Hsla::from(rgb(CARD_ELEVATED))
                                                 })
                                                 .border_1()
                                                 .border_color(if blur_on {
                                                     hsla(256. / 360., 0.85, 0.72, 0.46)
                                                 } else {
-                                                    crate::sleeves::optical_hairline_color()
+                                                    transparent_black()
                                                 })
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1095,13 +1101,23 @@ impl PearTube {
                             .child(
                                 v_flex()
                                     .border_t_1()
-                                    .border_color(rgb(LINE))
+                                    .border_color(divider())
                                     .children(visible_items.into_iter().enumerate().map(|(idx, e)| {
                                         self.render_title_file_row(idx, e, &tile, cx)
                                     })),
                             ),
                     ),
             )
+            .when(tile.kind != VideoKind::Clip, |root| {
+                let mt = if tile.kind == VideoKind::Series {
+                    "series"
+                } else {
+                    "movie"
+                };
+                root.when_some(self.render_similar_titles_section(mt, cx), |r, section| {
+                    r.child(detail_column().child(section))
+                })
+            })
             .into_any_element()
     }
 
@@ -1234,9 +1250,7 @@ impl PearTube {
                                                     .px_2p5()
                                                     .py_0p5()
                                                     .rounded(px(99.))
-                                                    .bg(hsla(156. / 360., 0.72, 0.44, 0.18))
-                                                    .border_1()
-                                                    .border_color(hsla(156. / 360., 0.72, 0.54, 0.34))
+                                                    .bg(hsla(156. / 360., 0.72, 0.44, 0.20))
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(ACCENT))
@@ -1248,9 +1262,7 @@ impl PearTube {
                                                 .px_2p5()
                                                 .py_0p5()
                                                 .rounded(px(99.))
-                                                .bg(hsla(0., 0., 1., 0.10))
-                                                .border_1()
-                                                .border_color(hsla(0., 0., 1., 0.14))
+                                                .bg(hsla(0., 0., 1., 0.12))
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(PEARL))
@@ -1348,9 +1360,9 @@ impl PearTube {
                         .p_3()
                         .gap_2()
                         .rounded(px(12.))
-                        .bg(hsla(228. / 360., 0.24, 0.09, 0.94))
+                        .bg(rgb(CARD_ELEVATED))
                         .border_1()
-                        .border_color(crate::sleeves::optical_hairline_color())
+                        .border_color(float_edge())
                         .shadow_lg()
                         .child(row("Origin", origin_name))
                         .child(row(
@@ -1598,7 +1610,7 @@ impl PearTube {
             .py_3()
             .px_2()
             .border_b_1()
-            .border_color(hsla(0., 0., 1., 0.06))
+            .border_color(divider())
             .child(
                 v_flex()
                     .flex_1()
@@ -1627,9 +1639,7 @@ impl PearTube {
                                     .px_2p5()
                                     .py_0p5()
                                     .rounded(px(6.))
-                                    .bg(hsla(0., 0., 1., 0.06))
-                                    .border_1()
-                                    .border_color(hsla(0., 0., 1., 0.08))
+                                    .bg(rgb(CARD_ELEVATED))
                                     .text_xs()
                                     .text_color(Hsla::from(rgb(DIM)).opacity(0.75))
                                     .child("Episode title hidden · Click to reveal"),
@@ -1786,42 +1796,7 @@ impl PearTube {
 
 #[cfg(test)]
 mod tests {
-    use peartube::worker::Entry;
-
-    use super::{ChannelItem, build_channel_schedule, build_title_source_target, index_letter};
-
-    #[test]
-    fn channel_schedule_is_deterministic_and_covers_four_hours() {
-        let items = vec![
-            ChannelItem {
-                tile_key: "m1".into(),
-                entry: Entry { key: "k1".into(), title: "Movie A".into(), ..Entry::default() },
-                name: "Movie A".into(),
-                sub: None,
-                seconds: 5400,
-            },
-            ChannelItem {
-                tile_key: "m2".into(),
-                entry: Entry { key: "k2".into(), title: "Movie B".into(), ..Entry::default() },
-                name: "Movie B".into(),
-                sub: None,
-                seconds: 3600,
-            },
-        ];
-        let sched = build_channel_schedule(2, "Films", items, 36_600, 36_000, 4 * 3600).unwrap();
-        assert!(!sched.blocks.is_empty());
-        assert!(sched.blocks[sched.live_idx].live);
-        assert_eq!(sched.blocks.first().unwrap().from_secs, 36_000);
-        assert_eq!(sched.blocks.last().unwrap().to_secs, 36_000 + 4 * 3600);
-    }
-
-    #[test]
-    fn sort_title_strips_leading_articles_for_az_index() {
-        assert_eq!(index_letter("The Matrix"), 'M');
-        assert_eq!(index_letter("A Clockwork Orange"), 'C');
-        assert_eq!(index_letter("An Autumn Afternoon"), 'A');
-        assert_eq!(index_letter("2001: A Space Odyssey"), '#');
-    }
+    use super::build_title_source_target;
 
     #[test]
     fn build_title_source_target_formats_movie_episode_and_unmatched_series() {

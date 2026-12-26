@@ -1,0 +1,45 @@
+# The flaky tests that PR CI skips (each carries a QUARANTINED note in its file). Run them by hand on the same
+# runner image, as often as `runs` says, to measure a fix before the skip comes off.
+name: Quarantined tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: How many times to run the quarantined tests
+        default: '10'
+
+permissions:
+  contents: read
+
+jobs:
+  quarantine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci
+      - name: Run the quarantined tests and count failures
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          # At most 3 digits before any arithmetic, so no value can break the comparison; anything else fails closed.
+          if ! [[ "$RUNS" =~ ^[1-9][0-9]{0,2}$ ]] || (( RUNS > 200 )); then
+            echo "runs must be a whole number from 1 to 200, got '$RUNS'"
+            exit 1
+          fi
+          failed=0
+          for i in $(seq 1 "$RUNS"); do
+            npm run test:quarantine > "run-$i.log" 2>&1 || { failed=$((failed + 1)); echo "run $i failed"; grep -E '^not ok|error:' "run-$i.log" || true; }
+          done
+          echo "failed $failed of $RUNS runs" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$failed" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quarantine-logs
+          path: run-*.log

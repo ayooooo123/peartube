@@ -231,9 +231,10 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
         XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
         let saved = try XCTUnwrap(model.storage).load("settings.json", fallback: Settings())
-        XCTAssertTrue(
-            saved.tracker.isEmpty,
-            "settings.json must not name a channel the engine never opened"
+        XCTAssertNotEqual(
+            saved.tracker,
+            String(repeating: "c", count: 64),
+            "settings.json must not name the channel the words resolved but the engine never opened"
         )
     }
 

@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - android/**
+      - packages/player-tv/android/**
       - worklet/**
       - src/**
       - package.json

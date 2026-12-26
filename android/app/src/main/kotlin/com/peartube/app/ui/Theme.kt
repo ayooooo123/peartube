@@ -452,6 +452,15 @@ fun QuietActionButton(
     }
 }
 
+internal const val PUBLIC_SAVE_TEXT =
+    "Saves are public. People who follow your channel can see them, and others may find them in search."
+
+/** Shown once on each screen that starts a save, because every save lands in the public channel. */
+@Composable
+internal fun PublicSaveLine(modifier: Modifier = Modifier) {
+    Text(PUBLIC_SAVE_TEXT, color = Dim, fontSize = 12.sp, modifier = modifier)
+}
+
 @Composable
 fun SectionHeader(
     title: String,

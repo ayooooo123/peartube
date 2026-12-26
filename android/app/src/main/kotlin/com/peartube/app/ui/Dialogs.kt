@@ -1024,6 +1024,8 @@ fun AddToLibrarySheet(
                             Text(err, color = Danger, fontSize = 12.sp)
                         }
 
+                        PublicSaveLine()
+
                         val directStreamUrl = unwrappedHttp.takeIf { sheet.audioOnly && !info.isPage }
                         if (directStreamUrl != null) {
                             Row(

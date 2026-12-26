@@ -4578,6 +4578,10 @@ fun SearchScreen(
                                 }
                             }
 
+                            if (searchExternalVideos.isNotEmpty() || (showMusicPreview && musicResult.songs.isNotEmpty())) {
+                                item(key = "top-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
+                            }
+
                             // Unified cross-category Top Result hero card
                             if (topResult != null) {
                                 item(key = "top-result-hero") {
@@ -5343,6 +5347,9 @@ fun SearchScreen(
                                         modifier = Modifier.padding(horizontal = 20.dp),
                                     )
                                 }
+                                if (searchExternalVideos.isNotEmpty()) {
+                                    item("videos-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
+                                }
                                 itemsIndexed(
                                     searchExternalVideos,
                                     key = { idx, item -> "tab-extvid-${item.id}-$idx" },
@@ -5476,6 +5483,7 @@ fun SearchScreen(
                                     item(key = "music-scope-songs-head") {
                                         SectionHeader(title = "Songs")
                                     }
+                                    item(key = "music-scope-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
                                     itemsIndexed(musicResult.songs, key = { idx, s -> "ms-song-$idx-${s.videoId}" }) { idx, song ->
                                         val inLib = "${fold(song.artist)}|${fold(song.title)}" in ownedTrackSignatures
                                         val songId = canonicalSongId(song.title, song.artist, externalVideoId = song.videoId)
@@ -5664,6 +5672,7 @@ fun SearchScreen(
                                     )
                                 }
                                 else -> {
+                                    item(key = "lossless-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
                                     itemsIndexed(
                                         soulseekSearch.candidates,
                                         key = { idx, item -> "lossless-slsk-${item.peer}-${item.folder}-$idx" },
@@ -5919,6 +5928,16 @@ fun SearchScreen(
                                 }
                             }
 
+                            val showsSources = askedSources && (
+                                (SearchSource.Soulseek in selectedSources && sourceSearch.result.soulseek.isNotEmpty()) ||
+                                    (SearchSource.YouTube in selectedSources && sourceSearch.result.youtube.isNotEmpty()) ||
+                                    (SearchSource.SoundCloud in selectedSources && sourceSearch.result.soundcloud.isNotEmpty()) ||
+                                    (SearchSource.Rumble in selectedSources && sourceSearch.result.rumble.isNotEmpty())
+                                )
+                            if (showsSources || searchExternalVideos.isNotEmpty()) {
+                                item(key = "sources-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
+                            }
+
                             if (askedSources && SearchSource.Soulseek in selectedSources && sourceSearch.result.soulseek.isNotEmpty()) {
                                 item(key = "src-slsk-head") {
                                     SectionHeader("Soulseek (${sourceSearch.result.soulseek.size})")
@@ -6170,6 +6189,7 @@ fun SearchScreen(
                                 item(key = "relays-unified-cand-head") {
                                     SectionHeader("Streams & Magnets (${unifiedPlayable.size})")
                                 }
+                                item(key = "relays-public") { PublicSaveLine(Modifier.padding(horizontal = 20.dp)) }
                                 itemsIndexed(
                                     unifiedPlayable,
                                     key = { idx, cand -> "rel-cand-${cand.id}-$idx" },
@@ -6776,6 +6796,7 @@ fun ShelfDetailScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    item(key = "shelf-public") { PublicSaveLine() }
                     items(folders, key = { it.folder.ifBlank { "${it.artist}-${it.album}" } }) { folder ->
                         ShelfFolderCard(
                             folder = folder,
@@ -7296,7 +7317,7 @@ private fun YouTubeSaveDialog(
         containerColor = CardElevated,
         title = { Text("Save to Listen", color = Ink) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(candidate.title, color = Dim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 OutlinedTextField(
                     value = artist,
@@ -7322,6 +7343,7 @@ private fun YouTubeSaveDialog(
                     colors = fieldColors(),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                PublicSaveLine()
             }
         },
         confirmButton = {

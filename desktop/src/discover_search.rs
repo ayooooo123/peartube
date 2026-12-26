@@ -27,7 +27,7 @@ use crate::external_ui::{
     format_counts_summary, format_search_warnings, is_p2p_magnet_candidate,
     render_candidate_badges,
 };
-use crate::list::{column, format_bytes};
+use crate::list::{column, format_bytes, public_save_line};
 use crate::music::TrackItem;
 use crate::sleeves::{
     album_sleeve, album_sleeve_with_cover, hero_primary_btn, hero_secondary_btn, video_art,
@@ -1699,7 +1699,7 @@ impl PearTube {
                 )
             })
             .when(!items.is_empty(), |this| {
-                this.child(
+                this.child(public_save_line()).child(
                     h_flex()
                         .gap_4()
                         .flex_wrap()
@@ -2518,6 +2518,7 @@ impl PearTube {
                                     })),
                             ),
                     )
+                    .when(self.more_tab_has_saves(effective), |col| col.child(public_save_line()))
                     .child(self.render_unified_streams_section(effective, cx))
                     .child(
                         h_flex()
@@ -3498,6 +3499,7 @@ impl PearTube {
                         )
                     }),
             )
+            .child(public_save_line())
             .child(self.render_odysee_peertube_results(rows.iter().take(limit).cloned().collect(), cx))
     }
 
@@ -3853,6 +3855,23 @@ impl PearTube {
                             .child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
                     })),
             )
+    }
+
+    /// True when the More tab shows at least one result with a save button.
+    fn more_tab_has_saves(&self, typed: &str) -> bool {
+        let u = &self.unified_search;
+        let s = &self.source_search;
+        let on = |id: &str| s.enabled.contains(id);
+        (u.query == typed && u.result.as_ref().is_some_and(|r| !r.candidates.is_empty()))
+            || (s.query == typed
+                && s.result.as_ref().is_some_and(|r| {
+                    (on("soulseek") && !r.soulseek.is_empty())
+                        || (on("youtube") && !r.youtube.is_empty())
+                        || (on("soundcloud") && !r.soundcloud.is_empty())
+                        || (on("rumble") && !r.rumble.is_empty())
+                }))
+            || (self.search_video_browse_query == typed
+                && self.search_video_browse.as_ref().is_some_and(|b| !b.items.is_empty()))
     }
 
     fn render_unified_streams_section(&self, typed: &str, cx: &mut Context<Self>) -> Div {
@@ -5052,6 +5071,7 @@ impl PearTube {
                 this.child(
                     v_flex()
                         .gap_3()
+                        .child(public_save_line())
                         .children(folders.into_iter().take(60).enumerate().map(|(idx, folder)| {
                             let save_peer = peer_owned.clone();
                             let save_files = folder.files.clone();

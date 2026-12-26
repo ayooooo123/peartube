@@ -336,6 +336,8 @@ fun ExternalSourcesSheet(
                         }
                     }
 
+                    if (filteredCandidates.isNotEmpty()) PublicSaveLine()
+
                     // Recommended Edition Hero Card when viewing All
                     val topPick = if (activeFilter == EditionFilter.All) recommended else null
                     if (topPick != null) {

@@ -427,6 +427,15 @@ struct SettingsScreen: View {
                     .disabled(model.busy)
                     .accessibilityIdentifier("settings.account.linkDevice")
                 }
+
+                ForEach(model.filesBeforeLink) { file in
+                    Button(file.title) {
+                        Task { await model.addDataBeforeLink(file) }
+                    }
+                    .buttonStyle(PTQuietButtonStyle())
+                    .disabled(model.busy || model.pairBusy)
+                    .accessibilityIdentifier("settings.account.addDataBeforeLink")
+                }
             }
 
             // 03 · CHANNELS & MUSIC NETWORK (Unified Hairline Plate)

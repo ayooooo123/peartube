@@ -68,6 +68,9 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
+# The `Pending-jsRef:` justification line lives in the pull request description body, not in JS_REF
+# or native.lock. `\r?` before `$` accepts a body whose line ends with CRLF: without it a CRLF body
+# was rejected while the same body with LF endings was accepted.
 JUSTIFICATION = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Pending-jsRef:[ \t]+([^\r\n]+)\r?$", re.MULTILINE)
 SHA_TOKEN = re.compile(r"(?<![0-9a-zA-Z_])[0-9a-fA-F]{9,40}(?![0-9a-zA-Z_])")
 MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)

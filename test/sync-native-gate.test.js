@@ -401,8 +401,10 @@ test('a pending JS_REF off app main needs the pull request justification', (t) =
   )
   assert.equal(justified.status, 0, justified.stdout + justified.stderr)
 
-  // The same justification with CRLF line endings is just as valid: a `\r` before the newline is
-  // the line separator, not part of the justification line.
+  // A CRLF-terminated justification line in the pull request body is as valid as an LF one: `\r` is
+  // the line separator, not part of the line. This regression is red on the immediate parent
+  // ff1f0b34a, which added the parser - only the CRLF body was rejected there, the LF body passed;
+  // the merge base ad5de161 predates the parser and is not a baseline for it.
   const justifiedCrlf = checkJustified(
     `Pending-jsRef: ${changed.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\r\nDetails\r\n`,
     '--pr',

@@ -45,6 +45,9 @@ class ShadowDiscoverAvatarEngineBridge {
             puts += key to value
             return JSONObject().put("queued", false)
         }
+        // Bulk migration reads the account before and after its writes (AccountMove.moveToAccount).
+        if (method == "accountSyncStatus") return JSONObject().put("open", true).put("accountKey", "synthetic-account")
+        if (method == "accountState") return JSONObject().put("raw", JSONObject()).put("tombstones", JSONObject())
         throw WorkerException("not in this test: $method")
     }
 

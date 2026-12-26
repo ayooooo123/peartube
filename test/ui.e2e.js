@@ -1128,6 +1128,10 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     const hiddenFor = (Date.now() - hideAt) / 1000
     await browser.show()
     const hidden = await evaluate(`(() => { clearInterval(window.__hiddenTimer); return window.__hidden })()`)
+    // The samples are the measurement: with none collected, the checks below would compare against undefined and
+    // report a TypeError, and `every` over an empty array would pass. A test that passes while collecting nothing is
+    // not evidence, so the collection is asserted before anything is derived from it.
+    assert.ok(hidden.length > 0, `hidden-playback samples were collected (got ${hidden.length})`)
     const heard = hidden.at(-1).t - hiddenFrom
     // Neither stopped (the old bug) nor skipped ahead (an audio-only seek that did not move an MKV's demuxer).
     assert.ok(Math.abs(heard - hiddenFor) < 3, `hidden for ${hiddenFor.toFixed(1)} s, the clip advanced ${heard.toFixed(1)} s`)

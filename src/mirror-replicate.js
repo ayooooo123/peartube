@@ -39,14 +39,8 @@ export function registerReplication({
     skippedUnavailable: 0
   }
 
-  const transfer = createReplicaTransfer({ node, storage, traffic, replicateMbps, isClosed })
-  const {
-    freeDiskBytes,
-    pruneUnreferencedReplicaBlocks,
-    countLocal,
-    peersBusy,
-    downloadReplicaSlice
-  } = transfer
+  const transfer = createReplicaTransfer({ storage, traffic, replicateMbps, isClosed })
+  const { freeDiskBytes, countLocal, peersBusy, downloadReplicaSlice } = transfer
 
   async function runReplicatePass(payload = {}) {
     const minFreeBytes =
@@ -114,7 +108,6 @@ export function registerReplication({
     let doneBytes = 0
     let skippedFull = 0
     let skippedDead = 0
-    let prunedOnce = false
     let inflightMissingBytes = 0
     const pending = []
     // One core at a time. The node keeps 24 film cores open and closes the oldest (`blobCore`), so a pass
@@ -177,7 +170,7 @@ export function registerReplication({
           continue
         }
         // The node may have closed the session that the count used: take the core again.
-        let core = await node.blobCore(s.blobs).catch(() => null)
+        const core = await node.blobCore(s.blobs).catch(() => null)
         if (!core) {
           skippedDead++
           repState.skippedUnavailable = skippedDead
@@ -193,22 +186,10 @@ export function registerReplication({
           have > 0 ? Math.min(s.size, Math.round((have / s.blockLength) * s.size)) : 0
         const missingBytes = Math.max(0, s.size - priorPartial)
         if (freeDiskBytes() - inflightMissingBytes - missingBytes < minFreeBytes) {
-          if (!prunedOnce) {
-            prunedOnce = true
-            await pruneUnreferencedReplicaBlocks(allItems)
-            // The prune opens every listed core, so the node may have closed this one.
-            core = await node.blobCore(s.blobs).catch(() => null)
-            if (!core) {
-              skippedDead++
-              repState.skippedUnavailable = skippedDead
-              continue
-            }
-          }
-          if (freeDiskBytes() - inflightMissingBytes - missingBytes < minFreeBytes) {
-            skippedFull++
-            repState.skippedDiskFull = skippedFull
-            continue
-          }
+          // A catalog gap can contain a saved film on the same core.
+          skippedFull++
+          repState.skippedDiskFull = skippedFull
+          continue
         }
         inflightMissingBytes += missingBytes
         const label = `${s.id} · ${s.title}`

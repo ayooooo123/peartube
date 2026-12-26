@@ -11,25 +11,7 @@ import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { logger } from '#logger'
 
-// Jobs hold private source URLs and auth headers, so they stay collared inside a 0600 file and
-// never leak into Corestore where replication would serve them to any stranger who names the core.
-// What anyone may see of a job: no source secrets, no internal announce payload, no per-video key.
-export const publicJob = ({
-  source,
-  announce,
-  existing,
-  storeKey,
-  etag,
-  lastModified,
-  hashState,
-  hashBytes,
-  ...job
-}) => job
-
-export const isValidJobRecord = (job) =>
-  job !== null && typeof job === 'object' && !Array.isArray(job)
-
-export const validateJobList = (val) => Array.isArray(val) && val.every(isValidJobRecord)
+import { publicJob, validateJobList } from './acquire-jobs.js'
 
 export function createAcquirer(
   node,
@@ -170,14 +152,21 @@ export function createAcquirer(
       if (!job.announce) job.error = null
       save()
       logger.event('info', 'acquire', 'job started', { jobId: job.jobId, status: job.status })
+      if (job.announce?.blobs && job.existing?.blobs === job.announce.blobs) {
+        await node.keepCopy(job.existing.blobs)
+        if (closed || job.status === 'removed') return
+      }
       if (!job.announce && job.existing) {
         const op = await copyExisting(job, controller)
         if (closed) throw new Error('Closed')
         if (op) {
           Object.assign(job, { status: 'announcing', announce: op, source: null })
         } else {
-          await releaseKeptCopy(job.existing.blobs)
+          const previous = job.existing
           Object.assign(job, { status: 'running', existing: null, bytes: 0 })
+          save()
+          await releaseKeptCopy(previous.blobs)
+          if (closed || controller.aborted) throw new Error('Cancelled')
         }
         save()
       }
@@ -335,7 +324,12 @@ export function createAcquirer(
       // A job that will never run again must not leave a half-written core sitting on the array, nor a copy kept.
       if (job.status === 'cancelled' || (job.status === 'failed' && !job.source)) {
         if (job.store) node.dropStore?.(job.store)?.catch?.(() => {})
-        if (job.existing && !job.announce) await releaseKeptCopy(job.existing.blobs)
+        if (job.existing && !job.announce && !closed) {
+          const previous = job.existing
+          job.existing = null
+          if (safeSave('release failed copy')) await releaseKeptCopy(previous.blobs)
+          else job.existing = previous
+        }
       }
       const persistBlocked =
         err?.code === 'STATE_FILE_BLOCKED' || err?.code === 'STATE_FILE_UNREADABLE'
@@ -397,6 +391,7 @@ export function createAcquirer(
           !job.announce?.blobs
         )
           continue
+        if (job.existing?.blobs === job.announce.blobs) await node.keepCopy(job.existing.blobs)
         const found = await node.search(job.announce.id).catch(() => [])
         if (found.some((e) => e.sha256 === job.announce.sha256)) {
           job.announcedVerified = true

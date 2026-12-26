@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import b4a from 'b4a'
 import { followedSources } from './index.js'
-import { publicJob, validateJobList } from './acquire.js'
+import { publicJob, validateJobList } from './acquire-jobs.js'
 import { createMetaMirror } from './meta-mirror.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 

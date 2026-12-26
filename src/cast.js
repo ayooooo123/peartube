@@ -3,7 +3,7 @@
 // (src/cast-control.js). The film reaches it over the same connection and the swarm. Pairing secrets stay outside
 // Corestore, so they never reach replicating strangers.
 import { createServer } from 'node:http'
-import { mkdirSync, readdirSync, rmSync, statfsSync, statSync } from 'node:fs'
+import { mkdirSync, rmSync, statfsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { isIPv4 } from 'node:net'
 import os from 'node:os'
@@ -62,7 +62,7 @@ const CORS = {
   'access-control-allow-headers': 'content-type, authorization, range',
   'access-control-expose-headers': 'content-length, content-range, accept-ranges'
 }
-const LOW_DISK_BOOT_BYTES = 2 * 1024 * 1024 * 1024
+const LOW_DISK_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 const LOW_DISK_STREAM_BYTES = 1536 * 1024 * 1024
 // The receiver's read-ahead, in seconds of the stream it plays: the full window while the disk has room for it,
 // down to the floor as free space runs out, never planning to use the last STREAM_RESERVE_BYTES. Watched blocks are
@@ -91,28 +91,7 @@ function freeDiskBytes(dir) {
   }
 }
 
-// The TV receiver's peer folder, through the one storage gate: a folder a newer engine wrote is refused before the
-// low-disk purge (or anything else) writes in it.
-export function openReceiverStorage(storage) {
-  openStorageFolder(storage, () => reclaimLowDiskReceiverStorage(storage))
-}
-
-// Purges stale receiver Corestores on boot when a tiny TV disk is choked, keeping pairing identity untouched.
-export function reclaimLowDiskReceiverStorage(storage) {
-  if (!storage) return false
-  try {
-    mkdirSync(storage, { recursive: true, mode: 0o700 })
-    if (freeDiskBytes(storage) >= LOW_DISK_BOOT_BYTES) return false
-    for (const name of readdirSync(storage)) {
-      if (name === 'corestore' || name.startsWith('peer-')) {
-        rmSync(join(storage, name), { recursive: true, force: true })
-      }
-    }
-    return true
-  } catch {
-    return false
-  }
-}
+export { openStorageFolder as openReceiverStorage }
 
 const probedPeerDirs = new Map()
 
@@ -596,11 +575,20 @@ export async function createReceiver({
       Math.min(rate * READ_AHEAD_SECONDS, free - STREAM_RESERVE_BYTES + cachedAhead)
     )
     const ahead = Math.min(wanted, Math.max(0, free - STREAM_FLOOR_BYTES + cachedAhead))
-    const end = Math.min(last, first + Math.max(1, Math.ceil(ahead / bs)))
+    const room = node.cacheRoomBytes?.() ?? Infinity
+    const end = Math.min(last, first + Math.ceil(ahead / bs), first + Math.floor(room / bs))
     if (closing || !streams.has(media.token)) return
     const win = media.window
     const step = Math.max(4, Math.floor((end - first) / 8))
-    if (!win || Math.abs(first - win.start) >= step || Math.abs(end - win.end) >= step) {
+    if (end <= first) {
+      win?.range.destroy()
+      media.window = null
+    } else if (
+      !win ||
+      win.end > end ||
+      Math.abs(first - win.start) >= step ||
+      end - win.end >= step
+    ) {
       const range = core.download({ start: first, end, linear: true })
       win?.range.destroy()
       media.window = { range, start: first, end }
@@ -835,7 +823,7 @@ export async function createReceiver({
     const { blobs, blob } = watch.entry
     const freeNow = freeDiskBytes(peerRoot)
     if (
-      freeNow < LOW_DISK_BOOT_BYTES ||
+      freeNow < LOW_DISK_CACHE_BYTES ||
       (lastLoadedBlobs &&
         lastLoadedBlobs !== blobs &&
         freeNow < Math.max(3 * 1024 * 1024 * 1024, (entry.size || 0) + LOW_DISK_STREAM_BYTES))

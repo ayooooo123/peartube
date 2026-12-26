@@ -1,12 +1,10 @@
-import { logger } from '#logger'
 import { statfsSync } from 'node:fs'
-import { parseUri } from './protocol.js'
 
 // A slice that p2p-replicate copies is looked up by its core's topic only after it got no block for this long
 // from the peers this node already has.
 const REPLICA_LOOKUP_AFTER_MS = 5000
 
-export function createReplicaTransfer({ node, storage, traffic, replicateMbps, isClosed }) {
+export function createReplicaTransfer({ storage, traffic, replicateMbps, isClosed }) {
   const activeReplicaRanges = new Set()
 
   function freeDiskBytes() {
@@ -16,62 +14,6 @@ export function createReplicaTransfer({ node, storage, traffic, replicateMbps, i
     } catch {
       return Infinity
     }
-  }
-
-  // Purges cached spans in non-writable replica cores that no live catalog entry still points at so fresh Unraid flesh can take their place.
-  async function pruneUnreferencedReplicaBlocks(allItems) {
-    const keepByCore = new Map()
-    for (const item of allItems) {
-      if (!item?.magnetUrl) continue
-      let parsed
-      try {
-        parsed = parseUri(item.magnetUrl)
-      } catch {
-        continue
-      }
-      const b = parsed?.entry?.blob
-      if (!parsed?.entry?.blobs || !b || !(b.blockLength > 0)) continue
-      let list = keepByCore.get(parsed.entry.blobs)
-      if (!list) {
-        list = []
-        keepByCore.set(parsed.entry.blobs, list)
-      }
-      list.push([b.blockOffset, b.blockOffset + b.blockLength])
-    }
-    let clearedAny = false
-    for (const [blobsHex, spans] of keepByCore) {
-      const core = await node.blobCore(blobsHex).catch(() => null)
-      if (!core || core.writable || !core.opened || core.length === 0) continue
-      spans.sort((a, b) => a[0] - b[0])
-      const merged = []
-      for (const [s, e] of spans) {
-        if (!merged.length || s > merged[merged.length - 1][1]) merged.push([s, e])
-        else if (e > merged[merged.length - 1][1]) merged[merged.length - 1][1] = e
-      }
-      let cleared = false
-      let cursor = 0
-      for (const [s, e] of merged) {
-        const gapEnd = Math.min(s, core.length)
-        if (gapEnd > cursor && (await core.count(cursor, gapEnd)) > 0) {
-          await core.clear(cursor, gapEnd)
-          cleared = true
-        }
-        cursor = Math.max(cursor, e)
-      }
-      if (cursor < core.length && (await core.count(cursor, core.length)) > 0) {
-        await core.clear(cursor, core.length)
-        cleared = true
-      }
-      if (cleared) {
-        clearedAny = true
-        await node.refreshBlockCount(core)
-      }
-    }
-    if (clearedAny)
-      await node
-        .gcStorage?.({ full: false })
-        .catch((err) => logger.debug('replica GC failed:', err?.message || err))
-    return clearedAny
   }
 
   // One shared pacer for every replica worker: greedy backfill must leave seeders and this disk room for viewers.
@@ -199,7 +141,6 @@ export function createReplicaTransfer({ node, storage, traffic, replicateMbps, i
 
   return {
     freeDiskBytes,
-    pruneUnreferencedReplicaBlocks,
     countLocal,
     peersBusy,
     downloadReplicaSlice,

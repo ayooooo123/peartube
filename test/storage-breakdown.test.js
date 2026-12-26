@@ -355,7 +355,7 @@ test(
 
       // Race guard: if keepCopy(hex, true) runs while clearCache()/clearBlobHex() is mid-eviction,
       // eviction must abort before clearing blocks so the newly kept copy stays intact.
-      viewer.keepCopy(keptAnnounced.blobs, false)
+      await viewer.keepCopy(keptAnnounced.blobs, false)
       const origKeptClose = keptCore.close.bind(keptCore)
       let rekeptDuringEviction = false
       keptCore.close = async (...args) => {
@@ -377,7 +377,7 @@ test(
 
       // Pending-clear race guard: while core.clear() is in-flight, keepCopy(hex, true) must NOT
       // claim isKept() early, and both keepCopy() and blobCore() must wait for core.clear().
-      viewer.keepCopy(keptAnnounced.blobs, false)
+      await viewer.keepCopy(keptAnnounced.blobs, false)
       const origProtoClear = Hypercore.prototype.clear
       let releaseClear = null
       let clearEntered = null
@@ -438,7 +438,7 @@ test(
 
       // Rejected core.clear() guard: a failed eviction must NEVER emit an unhandledRejection
       // and must cleanly unblock subsequent blobCore(hex) calls.
-      viewer.keepCopy(keptAnnounced.blobs, false)
+      await viewer.keepCopy(keptAnnounced.blobs, false)
       const refillCore = await viewer.blobCore(keptAnnounced.blobs)
       const pubRefill = pub.openStoreSession()
       const vwRefill = viewer.openStoreSession()
@@ -1252,7 +1252,7 @@ test(
       assert.equal(syncThrew, false, 'keepCopy returns a rejected Promise instead of throwing sync')
       await assert.rejects(
         () => p,
-        /EISDIR|illegal operation/i,
+        /Refusing to overwrite directory/,
         'failed keepCopy persistence rejects'
       )
       const reportAfterFail = await viewer.storageBreakdown()

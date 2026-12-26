@@ -15,7 +15,7 @@ const VAULT_VERSION = 1
 // 3: keeps copied/known title fingerprints in every state, retries incomplete/checksum titles, and stamps finished
 // folders with a post-close corestore hash so late writes trigger a rescan.
 const MIGRATION_MARKER_VERSION = 3
-const MAX_V2_LOG_BLOCKS = 20_000
+const MAX_V2_LOG_BLOCKS = 100_000
 
 function isValidOptionalFounded(val) {
   if (val === undefined || val === '') return true

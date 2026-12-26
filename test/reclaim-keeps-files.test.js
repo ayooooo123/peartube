@@ -18,8 +18,17 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { createNode } from '../src/index.js'
-import { hashStoreEntries, readStoreStamp } from '../src/node/migrate-helpers.js'
+import * as migrateHelpers from '../src/node/migrate-helpers.js'
 import { openStartStorage } from '../worklet/helpers.js'
+
+const hashStoreEntries = (entries) => {
+  assert.equal(typeof migrateHelpers.hashStoreEntries, 'function')
+  return migrateHelpers.hashStoreEntries(entries)
+}
+const readStoreStamp = (dir) => {
+  assert.equal(typeof migrateHelpers.readStoreStamp, 'function')
+  return migrateHelpers.readStoreStamp(dir)
+}
 
 // Synthetic account seed.
 const ACCOUNT = '44'.repeat(32)

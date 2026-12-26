@@ -175,6 +175,22 @@ class LanTvLibraryCastTest {
     }
 
     @Test
+    fun anAppleTvWithARelayGetsTheKeyOfTheTitle() = FakeTv(listOf("media", "entryKey")).use { tv ->
+        choose(film)
+        model.castToLanTv(tv.device("tvos"))
+        pump { tv.loads.isNotEmpty() || model.chromecastError.value != null }
+        assertNull(model.chromecastError.value)
+
+        assertEquals(film.key, tv.loads.single().optString("entryKey"))
+        assertEquals(LINK, tv.loads.single().optString("watchLink"))
+        tv.plays(60_000L)
+        settle()
+        tv.plays(61_000L)
+        pump { model.notice.value != null }
+        assertEquals("Playing on Living Room", model.notice.value)
+    }
+
+    @Test
     fun aRefusalOfTheTvIsShownAndThePhoneKeepsItsPlayer() = FakeTv(listOf("watchLink")).use { tv ->
         tv.player = { it.put("loadState", "failed").put("loadError", "The TV couldn’t open this title") }
         choose(film)

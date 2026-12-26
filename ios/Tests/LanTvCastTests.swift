@@ -95,6 +95,16 @@ final class LanTvCastTests: XCTestCase {
         XCTAssertFalse(said.localizedCaseInsensitiveContains("pair"), said)
     }
 
+    func testAnAppleTvWithARelayGetsTheKeyOfTheTitle() async throws {
+        tv.capabilities = ["media", "entryKey"]
+        tv.platform = "tvos"
+        model.chooseCast(try entry(film))
+        await model.castToLanTv(tv.device)
+        XCTAssertEqual(tv.loads.map { $0["entryKey"] as? String }, ["key-\(film)"])
+        XCTAssertEqual(tv.loads.map { $0["watchLink"] as? String }, [link(film)])
+        XCTAssertEqual(model.notice, "Playing on Living Room")
+    }
+
     func testARefusalOfTheTvIsShown() async throws {
         tv.reports(["loadState": "failed", "loadError": "The TV couldn’t open this title"])
         model.chooseCast(try entry(film))

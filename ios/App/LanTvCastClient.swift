@@ -117,7 +117,9 @@ struct LanTvOrigin {
 
 /// Rules for a load to a TV that is on this network and not paired. The same as LanTvLoad.kt on Android.
 enum LanTvLoad {
-    static let watchLinkCapability = "watchLink"
+    /// What a TV that plays library titles names in its state: Android TV opens the link on its own node, Apple TV
+    /// looks for the key and the link on the relay that it is connected to.
+    private static let libraryCapabilities = ["watchLink", "entryKey"]
     private static let maxQueue = 100
     // The TV reads one request of up to 64 KiB, headers included. The rest is for the request line and headers.
     private static let maxBodyBytes = 65_536 - 1_024
@@ -147,10 +149,9 @@ enum LanTvLoad {
         }
         if !title.streamUrl.isEmpty { return nil }
         if title.watchLink.isEmpty { return "\(name) can’t open this stream. It plays only on this phone." }
-        if tv.capabilities.contains(watchLinkCapability) { return nil }
-        return pairs
-            ? "The PearTube app on \(name) is too old to open library titles from this list. Pair the TV to play this now, or update its app."
-            : "\(name) can’t play titles from your library. An Apple TV opens only direct streams from a phone."
+        if libraryCapabilities.contains(where: tv.capabilities.contains) { return nil }
+        return "The PearTube app on \(name) is too old to open library titles from this list. "
+            + (pairs ? "Pair the TV to play this now, or update its app." : "Update it to play this.")
     }
 
     /// What to tell after a load of a library title that did not play. The TV gives no reason, so that nobody on the

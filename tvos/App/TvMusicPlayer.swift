@@ -260,6 +260,15 @@ final class TvMusicPlayerController: ObservableObject {
     ) {
         let cleanUrl = streamUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUrl.isEmpty else { return }
+        let track = Self.castTrack(
+            streamUrl: cleanUrl, title: title, artist: artist, album: album, artUrl: artUrl, entryKey: entryKey
+        )
+        loadCastQueue([track], startIndex: 0, startPositionMs: startPositionMs, mode: mode)
+    }
+
+    static func castTrack(
+        streamUrl: String, title: String, artist: String, album: String, artUrl: String, entryKey: String
+    ) -> TvMusicTrack {
         let meta = TvMusicCastLogic.parseMetadata(
             title: title,
             artist: artist,
@@ -267,21 +276,25 @@ final class TvMusicPlayerController: ObservableObject {
             artUrl: artUrl,
             entryKey: entryKey
         )
-        let track = TvMusicTrack(
-            id: entryKey.isEmpty ? "cast:\(cleanUrl)" : entryKey,
+        return TvMusicTrack(
+            id: entryKey.isEmpty ? "cast:\(streamUrl)" : entryKey,
             entryKey: entryKey,
             title: meta.title,
             artist: meta.artist,
             album: meta.album,
             artUrl: meta.artUrl,
-            streamUrl: cleanUrl,
+            streamUrl: streamUrl,
             seed: meta.seed,
             monogram: meta.monogram
         )
+    }
+
+    /// Plays tracks that a phone sent, from `startIndex`.
+    func loadCastQueue(_ tracks: [TvMusicTrack], startIndex: Int, startPositionMs: Int64, mode: String = "lan") {
         // Cast music always starts minimized so browsing on TV stays unobstructed.
         openTrack(
-            queue: [track],
-            index: 0,
+            queue: tracks,
+            index: startIndex,
             startPositionMs: max(0, startPositionMs),
             isCast: true,
             castMode: mode,

@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCAN_DIRS = ['src', 'bin']
 
-function jsFiles (dir) {
+function jsFiles(dir) {
   return readdirSync(join(ROOT, dir), { recursive: true })
     .map(String)
     .filter((f) => f.endsWith('.js'))
@@ -28,7 +28,7 @@ function jsFiles (dir) {
     .sort()
 }
 
-function sitesMatching (re) {
+function sitesMatching(re) {
   const counts = new Map()
   for (const dir of SCAN_DIRS) {
     for (const rel of jsFiles(dir)) {
@@ -43,11 +43,11 @@ function sitesMatching (re) {
   return counts
 }
 
-function asList (counts) {
+function asList(counts) {
   return [...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
 }
 
-function diffSites (actual, entries) {
+function diffSites(actual, entries) {
   const want = new Map(entries.map(([k, n]) => [k, n]))
   return {
     missing: asList(actual).filter(([k, n]) => want.get(k) !== n),
@@ -55,8 +55,10 @@ function diffSites (actual, entries) {
   }
 }
 
-function format (rows) {
-  return rows.map(([k, n]) => `  ['${k}', ${n}, '<what it removes, and whether it settles the ledger>'],`).join('\n')
+function format(rows) {
+  return rows
+    .map(([k, n]) => `  ['${k}', ${n}, '<what it removes, and whether it settles the ledger>'],`)
+    .join('\n')
 }
 
 // [ "file::trimmed source line", occurrences, reason ]
@@ -160,6 +162,10 @@ test('every named door carries a reason', () => {
 
 test('the guarded deletion helper still exists', () => {
   const blobs = readFileSync(join(ROOT, 'src/node/blobs.js'), 'utf8')
-  assert.match(blobs, /function clearBlobHex\s*\(/, 'src/node/blobs.js must still define clearBlobHex')
+  assert.match(
+    blobs,
+    /function clearBlobHex\s*\(/,
+    'src/node/blobs.js must still define clearBlobHex'
+  )
   assert.match(blobs, /function keepCopy\s*\(/, 'src/node/blobs.js must still define keepCopy')
 })

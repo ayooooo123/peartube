@@ -202,7 +202,13 @@ export const page = `<!doctype html>
   main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 96px; }
   /* Until the library answers, the page shows only its note: the rooms reveal themselves in their final place,
      so nothing the reader can see moves when the data lands. */
-  .boot { max-width: 1440px; margin: 0 auto; color: var(--dim); font-size: 15px; }
+  .boot { max-width: 1440px; margin: 0 auto; min-height: 60vh; color: var(--dim); font-size: 15px; }
+  .boot-msg { margin: 24px 0 16px; }
+  .boot.err .boot-msg { color: var(--text); }
+  .boot-skel { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; }
+  .boot-skel > i { aspect-ratio: 2 / 3; border-radius: 10px; background: var(--raised); background-image: linear-gradient(90deg, transparent, var(--surface), transparent); background-size: 200% 100%; animation: srcSheen 1.4s linear infinite; }
+  .boot.err .boot-skel { display: none; }
+  @media (prefers-reduced-motion: reduce) { .boot-skel > i { animation: none; background-image: none; } }
   body:not(.loaded) [data-panel] { visibility: hidden; }
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
   h2 .count { color: var(--dim); font-weight: 500; font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -1505,7 +1511,12 @@ export const page = `<!doctype html>
 </header>
 <div id="offlineBar" role="status" hidden>Cannot reach the relay. The page shows the last library it saw.</div>
 <main>
-  <p class="boot" id="bootNote" hidden>Loading the library…</p>
+  <!-- Shown from the first byte: the library space reads as loading, never as a blank page, until /v1/entries lands. -->
+  <div class="boot" id="bootNote" role="status">
+    <p class="boot-msg" id="bootMsg">Loading the library…</p>
+    <button class="btn" id="bootRetry" type="button" hidden>Try again</button>
+    <div class="boot-skel" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
   <form id="authForm" class="card" hidden>
     <div class="field">
       <label for="tokenInput">Access token</label>
@@ -2516,17 +2527,39 @@ function paintBoot () {
   const b = $('bootNote')
   if (!b) return
   b.hidden = needsToken || !!S.loaded
-  if (!b.hidden) b.textContent = S.offline ? 'Cannot reach the relay. Check that it is running, then reload the page.' : 'Loading the library…'
+  const failed = !b.hidden && Boolean(S.loadError)
+  b.classList.toggle('err', failed)
+  $('bootMsg').textContent = !failed ? 'Loading the library…'
+    : S.offline && !S.loadError.status ? 'Cannot reach the relay. Check that it is running, then try again.'
+      : 'The library did not load: ' + S.loadError.message
+  $('bootRetry').hidden = !failed
   document.body.classList.toggle('loaded', !!S.loaded)
 }
+$('bootRetry').onclick = () => { S.loadError = null; paintBoot(); refresh() }
 const playerBlocking = () => Boolean(player && !$('playerModal').classList.contains('mini'))
-async function refresh () {
+// One refresh at a time. A call while one runs gets one more pass after it, never a second set of requests in
+// parallel: /v1/entries is the whole library, and overlapping copies of it starve the first paint on a slow link.
+let refreshing = null, refreshAgain = false
+function refresh () {
+  if (refreshing) { refreshAgain = true; return refreshing }
+  refreshing = (async () => {
+    try {
+      do { refreshAgain = false; await refreshNow() } while (refreshAgain)
+    } finally { refreshing = null }
+  })()
+  return refreshing
+}
+async function refreshNow () {
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   try {
     // A job missing from a list asked for after it started is gone (dismissed or trimmed), not yet to come.
     const asked = Date.now()
+    const status = api('/v1/status')
+    // Before the first library lands, the header shows the relay's real peers instead of "0 peers".
+    const first = !S.loaded
+    if (first) status.then(st => { S.status = st; recordNetSample(st) }, () => {})
     const [st, src, ent, jb, pl, set, ident, vlt, pr, ext] = await Promise.all([
-      api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
+      status, api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
       // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
@@ -2535,9 +2568,9 @@ async function refresh () {
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
       S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
     ])
-    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
+    Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false, relayError: null })
     if (videoQueue.length) updateVideoQueueControls()
-    if (typeof recordNetSample === 'function') recordNetSample(st)
+    if (!first && typeof recordNetSample === 'function') recordNetSample(st)
     if (set) S.settings = set
     if (ident) S.identity = ident
     if (vlt) S.vault = vlt
@@ -2550,15 +2583,34 @@ async function refresh () {
     }
     noticeJobs(!S.loaded)
     S.loaded = true
+    S.loadError = null
     restoreMusic()
   } catch (err) {
-    S.offline = !needsToken
+    noteRelayFailure(err)
+    // Before the first library, the loading space turns into this error with a retry instead of loading forever.
+    S.loadError = err
   }
   paintBoot()
   if (pressing || playerBlocking()) { refreshQueued = true; return }
   render()
   if (S.jobs.some(srcActive)) pollMirrors()
   if (tab === 'settings') refreshSettingsView()
+}
+// One rule for every read of the relay: a failed fetch means it cannot be reached; an HTTP error means it answered
+// with an error. Either way the page keeps the last library it saw and says so; only a full refresh clears it.
+function noteRelayFailure (err) {
+  const answered = Boolean(err && err.status)
+  S.offline = !needsToken && !answered
+  S.relayError = !needsToken && answered ? err : null
+}
+function paintOfflineBar () {
+  const bar = $('offlineBar')
+  // Before the first library the boot note says what failed.
+  const relayError = S.loaded && S.relayError
+  bar.hidden = !S.offline && !relayError
+  bar.textContent = relayError
+    ? 'The relay answered with an error: ' + relayError.message + '. The page shows the last library it saw.'
+    : 'Cannot reach the relay. The page shows the last library it saw.'
 }
 let settingsShown = ''
 function refreshSettingsView () {
@@ -2572,6 +2624,8 @@ async function loadSettings () {
   try { S.settings = await api('/v1/settings') } catch (err) { void err; S.settings = null }
   try { S.identity = S.settings ? await api('/v1/identity') : null } catch (err) { void err; S.identity = null }
   try { S.vault = S.settings ? await api('/v1/vault/status') : null } catch (err) { void err; S.vault = null }
+  // The page no longer re-reads everything every few seconds, so a pairing already under way shows from the start.
+  try { S.pair = S.settings ? await api('/v1/pair/status') : null } catch (err) { void err; S.pair = null }
   if (S.settings && !needsToken) loadExternalConfig()
   settingsLoaded = true
   if (tab === 'settings') renderSettings()
@@ -2598,7 +2652,7 @@ let refreshTimer = 0
 const soon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(refresh, 250) }
 
 function render () {
-  $('offlineBar').hidden = !S.offline
+  paintOfflineBar()
   renderPills()
   renderNetPill()
   if (tab === 'home') renderHome()
@@ -11786,6 +11840,10 @@ loadChromecast()
 const events = new EventSource('/v1/events')
 // Left open, each visit's stream keeps a connection to the relay; after six reloads the browser has none left.
 addEventListener('pagehide', () => events.close())
+// The stream tells this page when anything changes, but not what changed while it was down or the page was asleep.
+let eventsOpened = false
+events.onopen = () => { if (eventsOpened) soon(); eventsOpened = true }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') soon() })
 events.onmessage = ev => {
   let event = 'update'
   try { event = JSON.parse(ev.data).event } catch {}
@@ -11796,10 +11854,28 @@ events.onmessage = ev => {
     askGlobal().catch(() => {})
   }
 }
-setInterval(() => {
-  const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
-  if (busy || document.visibilityState === 'visible') refresh()
-}, 4000)
+// Idle, the page reads only /v1/status (peers and traffic for the header and Sharing); /v1/events says when the
+// library, sources, jobs or settings change. While work runs, the whole state is read every tick.
+async function pollStatus () {
+  if (!S.loaded || refreshing) return
+  let answered = false
+  try {
+    S.status = await api('/v1/status')
+    answered = true
+    recordNetSample(S.status)
+  } catch (err) {
+    noteRelayFailure(err)
+  }
+  // Answering again after a failure: only a full read clears it, and what changed meanwhile came through no event.
+  if (answered && (S.offline || S.relayError)) return refresh()
+  if (!pressing && !playerBlocking()) render()
+}
+function refreshTick () {
+  const busy = S.jobs.some(j => j.status === 'running' || j.status === 'queued' || j.status === 'copying' || j.status === 'transferring' || j.status === 'announcing') || plugin('p2p-replicate').replicating || plugin('blob-rechunk').running
+  if (busy) return refresh()
+  if (document.visibilityState === 'visible') return pollStatus()
+}
+setInterval(refreshTick, 4000)
 setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
 setInterval(() => { if (!tvsOpen() && S.cast && S.cast.session) loadCast() }, 5000)
 setInterval(() => { if (tvsOpen() || (S.chromecast && S.chromecast.status && S.chromecast.status.active)) loadChromecast() }, 5000)

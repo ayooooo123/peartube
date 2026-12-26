@@ -256,6 +256,31 @@ async function measure(
   }
 }
 
+// The instrument checks itself. A row is a result only when its fixture reached the state the row claims: the
+// streamed film is the probe's own control, so each row states what must happen to it - reclaimed where the ledger
+// is rebuilt from this device's own logs, kept where the ledger stays unknown and nothing may be deleted, and
+// absent in the fixtures that hold no film at all. A probe that cannot detect its own failure reports artifacts as
+// evidence, which is what the sparse row did when it passed while the streamed film was deleted.
+const FILM = {
+  'both list files are directories (EISDIR)': 'reclaimed',
+  'log without a referrer, both list files missing': 'reclaimed',
+  'empty list, no backup': 'reclaimed',
+  'sparse former log': 'reclaimed',
+  'sparse former log, both list files missing': 'kept',
+  'cut-short former log, both list files missing': 'kept',
+  'guest store, both list files are directories': 'absent',
+  'guest store, both list files missing, one unfinished job': 'absent',
+  'empty primary list beside a whole backup, no job record': 'absent'
+}
+
+function rowOk(row) {
+  if (row.saved !== 3) return false
+  const want = FILM[row.case] ?? 'reclaimed'
+  if (want === 'absent') return row.controlBefore === 0
+  if (want === 'kept') return row.controlBefore === 3 && row.control === 3
+  return row.controlBefore === 3 && row.control === 0
+}
+
 const rows = []
 const fixture = await buildFixture()
 // The constructions the reviewers used, not the outcomes: a true guest has no logs at all, and a store whose list
@@ -266,7 +291,7 @@ const unloggedFixture = await buildUnloggedFixture()
 for (const [name, damage] of Object.entries(CASES)) {
   for (const [pathName, path] of Object.entries(PATHS)) {
     const row = { case: name, path: pathName, ...(await measure(fixture, damage, path)) }
-    row.ok = row.saved === 3
+    row.ok = rowOk(row)
     rows.push(row)
   }
 }
@@ -279,7 +304,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
     sparseBlocks: sparse.sparseBlocks,
     ...(await measure(sparse, () => {}, path))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // The same, with the list also gone: the copies can then only come from the sparse log, which names none.
@@ -297,7 +322,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
       path
     ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // Both list files replaced by directories: reading either one throws EISDIR, which the released code swallowed and
@@ -317,7 +342,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
       path
     ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // A guest store: no channel namespace and no logs of its own, so there is no evidence to put the list together
@@ -345,7 +370,7 @@ for (const [name, damage] of Object.entries(guestCases)) {
       path: pathName,
       ...(await measure(guestFixture, damage, path, { guest: true }))
     }
-    row.ok = row.saved === 3
+    row.ok = rowOk(row)
     rows.push(row)
   }
 }
@@ -353,11 +378,18 @@ for (const [name, damage] of Object.entries(guestCases)) {
 // the backup must still be read.
 for (const [pathName, path] of Object.entries(PATHS)) {
   const row = {
-    case: 'empty primary list beside a whole backup',
+    case: 'empty primary list beside a whole backup, no job record',
     path: pathName,
-    ...(await measure(unloggedFixture, (dir) => writeFileSync(join(dir, LIST), '[]'), path))
+    ...(await measure(
+      unloggedFixture,
+      (dir) => {
+        writeFileSync(join(dir, LIST), '[]')
+        rmSync(join(dir, 'jobs.json'), { force: true })
+      },
+      path
+    ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // A former channel whose referrer metadata was dropped rather than cleared: the log still holds the announces this
@@ -383,11 +415,14 @@ for (const [pathName, path] of Object.entries(PATHS)) {
           const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
           await core.ready()
           await core.setUserData('referrer', null)
+          // The reviewer's construction changes the tracker as well, so the log cannot be reached by the tracker the
+          // store currently uses either.
+          await core.setUserData('tracker', b4a.from(randomBytes(32)))
           const readBack = await core.getUserData('referrer')
+          const trackerBack = await core.getUserData('tracker')
           referrerReadBack =
-            readBack === null || readBack === undefined
-              ? 'null (the referrer is gone)'
-              : `STILL READABLE: ${JSON.stringify(readBack)}`
+            `${readBack === null || readBack === undefined ? 'null (the referrer is gone)' : `STILL READABLE: ${JSON.stringify(readBack)}`}` +
+            `; tracker ${trackerBack === null || trackerBack === undefined ? 'gone' : 'changed'}`
           await core.close().catch(() => {})
         } finally {
           await node.close().catch(() => {})
@@ -396,7 +431,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
       path
     ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // The same, with the log cut short instead of holed: the rebuild sees nothing at all, and only the marker says the
@@ -416,7 +451,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
       path
     ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // A list that reads as empty with no backup at all: nothing names the copy, and the log itself is whole.
@@ -433,7 +468,7 @@ for (const [pathName, path] of Object.entries(PATHS)) {
       path
     ))
   }
-  row.ok = row.saved === 3
+  row.ok = rowOk(row)
   rows.push(row)
 }
 // The control: an intact list that does not name the streamed film still allows a reclaim.
@@ -444,7 +479,8 @@ for (const [pathName, path] of Object.entries(PATHS)) {
     path: pathName,
     ...(await measure(fixture, () => {}, path))
   }
-  row.ok = row.control === 0
+  // The control is also the self-check: if the fixture's film was not there to begin with, the row proves nothing.
+  row.ok = row.controlBefore === 3 && row.control === 0
   rows.push(row)
 }
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })

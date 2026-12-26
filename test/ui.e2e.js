@@ -364,11 +364,15 @@ function fakeUbit(dir, stubBase) {
 }
 
 async function startRelay(env) {
-  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
-    cwd: root,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
+  const proc = spawnRelayProcess(
+    join(root, 'node_modules/.bin/bare'),
+    [join(root, 'bin/relay.js')],
+    {
+      cwd: root,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    }
+  )
   const errors = []
   createInterface({ input: proc.stderr }).on('line', (line) => errors.push(line))
   await new Promise((resolve, reject) => {

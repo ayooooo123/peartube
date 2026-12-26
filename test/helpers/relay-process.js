@@ -11,22 +11,24 @@ import { spawn } from 'node:child_process'
 const live = new Set()
 let installed = false
 
-function killGroup (child, signal) {
+function killGroup(child, signal) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return
   try {
     if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal)
     else child.kill(signal)
   } catch {
     // The group leader may already be gone: fall back to the direct pid.
-    try { child.kill(signal) } catch {}
+    try {
+      child.kill(signal)
+    } catch {}
   }
 }
 
-function stopAll (signal) {
+function stopAll(signal) {
   for (const child of live) killGroup(child, signal)
 }
 
-function install () {
+function install() {
   if (installed) return
   installed = true
   // Runs synchronously on any exit, including the forced exit after a test timeout. This is what
@@ -37,29 +39,37 @@ function install () {
       stopAll('SIGKILL')
       // Drop our handler and let the signal end the process as it normally would.
       process.removeAllListeners(signal)
-      try { process.kill(process.pid, signal) } catch { process.exit(1) }
+      try {
+        process.kill(process.pid, signal)
+      } catch {
+        process.exit(1)
+      }
     })
   }
   // A fatal uncaught exception / rejection also ends the process, but not always through the
   // 'exit' event (node can abort first), so kill here too. We then hand the error back to
   // whatever would have handled it — node:test, or node's default — by removing our listener and
   // re-raising on the next tick, so a real failure still fails and is never swallowed.
-  function onUncaught (err) {
+  function onUncaught(err) {
     stopAll('SIGKILL')
     process.removeListener('uncaughtException', onUncaught)
-    process.nextTick(() => { throw err })
+    process.nextTick(() => {
+      throw err
+    })
   }
-  function onUnhandled (reason) {
+  function onUnhandled(reason) {
     stopAll('SIGKILL')
     process.removeListener('unhandledRejection', onUnhandled)
-    process.nextTick(() => { throw reason })
+    process.nextTick(() => {
+      throw reason
+    })
   }
   process.on('uncaughtException', onUncaught)
   process.on('unhandledRejection', onUnhandled)
 }
 
 // Spawns a relay in its own process group and returns the child. `stop(signal)` kills the group.
-export function spawnRelayProcess (command, args, options = {}) {
+export function spawnRelayProcess(command, args, options = {}) {
   install()
   const child = spawn(command, args, {
     ...options,

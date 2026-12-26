@@ -581,6 +581,21 @@ fun IncomingPairApprovalDialog(
     )
 }
 
+/** Asked once at a link when nothing was published here. Closing it means "Not now". */
+@Composable
+fun AddLocalItemsDialog(onYes: () -> Unit, onNotNow: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onNotNow,
+        containerColor = CardBg,
+        titleContentColor = Ink,
+        textContentColor = Dim,
+        title = { Text("Add the history and follows from this device to your account?", fontWeight = FontWeight.SemiBold) },
+        text = { Text("Not now: they stay on this device and are not added to the linked account.") },
+        confirmButton = { TextButton(onClick = onYes) { Text("Yes", color = Ink) } },
+        dismissButton = { TextButton(onClick = onNotNow) { Text("Not now", color = Dim) } },
+    )
+}
+
 @Composable
 fun LocalMigrationDialog(
     migration: PendingLocalMigration,
@@ -611,7 +626,7 @@ fun LocalMigrationDialog(
                     lineHeight = 20.sp,
                 )
                 Text(
-                    text = "You can import your local items and personal library state into the linked account, or replace the local channel cleanly.",
+                    text = "You can import your local items, history and follows into the linked account, or replace the local channel cleanly. Then your history and follows stay on this device only.",
                     color = Dim,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,

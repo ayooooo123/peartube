@@ -40,15 +40,22 @@ function install () {
       try { process.kill(process.pid, signal) } catch { process.exit(1) }
     })
   }
-  process.on('uncaughtException', err => {
+  // A fatal uncaught exception / rejection also ends the process, but not always through the
+  // 'exit' event (node can abort first), so kill here too. We then hand the error back to
+  // whatever would have handled it — node:test, or node's default — by removing our listener and
+  // re-raising on the next tick, so a real failure still fails and is never swallowed.
+  function onUncaught (err) {
     stopAll('SIGKILL')
-    // Preserve the default crash: re-throwing leaves the process with the same fatal error.
-    throw err
-  })
-  process.on('unhandledRejection', reason => {
+    process.removeListener('uncaughtException', onUncaught)
+    process.nextTick(() => { throw err })
+  }
+  function onUnhandled (reason) {
     stopAll('SIGKILL')
-    throw reason
-  })
+    process.removeListener('unhandledRejection', onUnhandled)
+    process.nextTick(() => { throw reason })
+  }
+  process.on('uncaughtException', onUncaught)
+  process.on('unhandledRejection', onUnhandled)
 }
 
 // Spawns a relay in its own process group and returns the child. `stop(signal)` kills the group.

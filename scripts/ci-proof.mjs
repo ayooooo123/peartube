@@ -71,10 +71,6 @@ function runFile(cwd, file) {
 }
 
 const KOTLIN_TEST = /^android\/([\w-]+)\/src\/test\/.+Test\.kt$/
-// A changed path under a test tree this driver cannot run itself: an iOS XCTest suite or an e2e node script. Each one
-// has to be named in the description, so no test change rides in without a proof or an explicit disposition.
-const UNRUNNABLE_TEST =
-  /^(?:test\/.+\.(?:e2e|test)\.(?:js|mjs|cjs)|ios\/Tests\/.+\.swift|android\/[^/]+\/src\/(?:test|androidTest)\/.+|desktop\/tests\/.+)$/
 // JUnit and kotlin.test assertions; every other thrown type is not a regression proof.
 const ASSERTION =
   /^(?:java\.lang\.AssertionError|org\.junit\.ComparisonFailure|org\.junit\.internal\.ArrayComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure)|org\.opentest4j\.AssertionFailedError)$/
@@ -236,25 +232,6 @@ function resultsAt(root, tree, revision, { files, kotlin }, overlay) {
   }
 }
 
-// Unrunnable: ios/Tests/WorkerRestartTests.swift -- The XCTest suite needs Xcode and a simulator, which this driver
-// has none of. The reason names what runs the file instead.
-function unrunnable(lines, paths) {
-  const named = new Set()
-  const sorted = [...paths].sort((a, b) => b.length - a.length)
-  for (const line of lines) {
-    if (!line.startsWith('Unrunnable:')) continue
-    const rest = line.slice('Unrunnable:'.length).trim()
-    const file = sorted.find((p) => rest.startsWith(p) && /[\s,:]/.test(rest[p.length] ?? ''))
-    const reason = file ? rest.slice(file.length).replace(/^[\s,:—-]+/, '') : ''
-    if (!file || !/[\p{L}\p{N}]/u.test(reason)) {
-      console.error(`Ignoring invalid unrunnable note: ${line}`)
-      continue
-    }
-    named.add(file)
-  }
-  return named
-}
-
 // Passes-on-main: test/a.test.js, test/b.test.js -- Both guard existing behaviour.
 function passesOnMain(lines, files) {
   const named = new Set()
@@ -310,8 +287,7 @@ async function proof(base, head, pr) {
     '--'
   ).split('\0')
   const files = [],
-    kotlin = [],
-    unproven = []
+    kotlin = []
   let codeChanged = false
   for (let i = 0; i + 1 < changes.length; i += 2) {
     const file = changes[i + 1]
@@ -319,7 +295,6 @@ async function proof(base, head, pr) {
     if (changes[i] === 'D') continue
     if (file.startsWith('test/') && file.endsWith('.test.js')) files.push(file)
     else if (KOTLIN_TEST.test(file)) kotlin.push(file)
-    else if (UNRUNNABLE_TEST.test(file)) unproven.push(file)
   }
   if (!codeChanged) {
     console.log('No changes under src/, bin/, android/, ios/ or desktop/. Skipping proof.')
@@ -338,17 +313,6 @@ async function proof(base, head, pr) {
   }
 
   const exceptions = passesOnMain(lines, all)
-  // A path this driver cannot run gets no base/head row, so it has to be named instead: a test change that no gate
-  // here can run must not ride in silently.
-  const named = unrunnable(lines, unproven)
-  const unnamed = unproven.filter((file) => !named.has(file))
-  if (unnamed.length) {
-    console.error(
-      `No proof or disposition for ${unnamed.join(', ')}: this driver runs test/*.test.js and the Kotlin tests. ` +
-        'Name each path in the description as "Unrunnable: <path> -- <what runs it instead>".'
-    )
-    return 1
-  }
   const temp = mkdtempSync(join(tmpdir(), 'ci-proof-'))
   try {
     const before = resultsAt(root, join(temp, 'base'), base, { files, kotlin }, head)

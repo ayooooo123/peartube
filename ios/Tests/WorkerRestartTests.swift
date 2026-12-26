@@ -221,6 +221,22 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
     }
 
+    /// A reopen that does not hold the channel the words resolved is not a restore: nothing may be persisted, or the
+    /// next launch shows a finished onboarding over an account the engine never opened.
+    func testRestoreWithARecoveryPhraseFailsWhenTheCanonicalReopenHoldsNoChannel() async throws {
+        let model = try await onboardingModel(script: FakeWorker.onboardingReopenFails)
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertFalse(restored, "A reopen that holds no channel is not a restore")
+        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+        let saved = try XCTUnwrap(model.storage).load("settings.json", fallback: Settings())
+        XCTAssertTrue(
+            saved.tracker.isEmpty,
+            "settings.json must not name a channel the engine never opened"
+        )
+    }
+
     /// A start that runs but resolves no channel leaves nothing to reopen: the restore fails and the welcome screen stays.
     func testRestoreWithARecoveryPhraseFailsWhenTheEngineResolvesNoChannel() async throws {
         let model = try await onboardingModel(holdsWords: false)
@@ -250,7 +266,11 @@ final class WorkerRestartTests: XCTestCase {
 
     /// A running model that has no account yet; the test's settings are removed when it ends.
     private func onboardingModel(holdsWords: Bool) async throws -> AppModel {
-        try hooks.use(script: FakeWorker.onboarding(holdsWords: holdsWords))
+        try await onboardingModel(script: FakeWorker.onboarding(holdsWords: holdsWords))
+    }
+
+    private func onboardingModel(script: String) async throws -> AppModel {
+        try hooks.use(script: script)
         let model = try await runningModel()
         let storage = try XCTUnwrap(model.storage)
         let saved = storage.load("settings.json", fallback: Settings())
@@ -401,6 +421,26 @@ enum FakeWorker {
     static let dyingInAccountSync = healthy.replacingOccurrences(of: "const busyPlan = 0", with: "const busyPlan = 2")
 
     static let phrase = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
+
+    /// `holdsWords` for the first start only: the transient start of a restore resolves the words' channel and the
+    /// canonical reopen, which carries no words, resolves none.
+    static let onboardingReopenFails = healthy
+        .replacingOccurrences(
+            of: "const results = {",
+            with: """
+            const wordsChannel = 'c'.repeat(64)
+            let channel = ''
+            const starts = []
+            const results = {
+              generateRecoveryPhrase: () => ({ mnemonic: '\(phrase)', channelKey: wordsChannel }),
+              normalizeSettings: ({ settings }) => settings,
+              start: ({ settings, masterSeed }) => {
+                starts.push({ found: settings.found === true, words: Boolean(masterSeed) })
+                channel = starts.count === 1 ? wordsChannel : ''
+                return { channel }
+              },
+            """)
+        .replacingOccurrences(of: "status: () => ({", with: "status: () => ({ channel, starts,")
 
     /// A worker that makes a phrase and records each start. `holdsWords`: it opens the channel of the words.
     static func onboarding(holdsWords: Bool) -> String {

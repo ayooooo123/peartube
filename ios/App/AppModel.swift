@@ -5469,10 +5469,23 @@ final class AppModel: ObservableObject {
             guard !resolvedChannelKey.isEmpty else {
                 throw AppFailure(error ?? "The words did not resolve a channel. Try again.")
             }
+            let previousTracker = settings.tracker
             settings.tracker = resolvedChannelKey
             settings.mnemonic = ""
-            try saveSettingsToDisk(settings)
             await start(masterSeed: resolvedSeed)
+            // The canonical reopen has to hold the channel the words resolved, and nothing is persisted until it
+            // does: settings written before the reopen mark a finished onboarding over an account the engine never
+            // opened, so the next launch shows no welcome screen and asks for no words.
+            let reopenedChannelKey = status.string("channel")
+            guard running, !reopenedChannelKey.isEmpty,
+                reopenedChannelKey.lowercased() == resolvedChannelKey.lowercased()
+            else {
+                settings.tracker = previousTracker
+                settings.mnemonic = mnemonic
+                throw AppFailure(error ?? "The account did not reopen. Try again.")
+            }
+            resolvedChannelKey = reopenedChannelKey
+            try saveSettingsToDisk(settings)
         } else {
             await start(masterSeed: resolvedSeed)
             resolvedChannelKey = status.string("channel")

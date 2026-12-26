@@ -142,7 +142,10 @@ export function createIdentity({
     if (!vault.isConfigured()) {
       return readJsonState(identityFile, { onMissing: () => ({}), quarantine: false }).masterSeed
     }
-    const { nonce, ct } = JSON.parse(readFileSync(vault.vaultFile, 'utf8'))
+    const { nonce, ct } = readJsonState(vault.vaultFile, {
+      onMissing: () => ({}),
+      quarantine: false
+    })
     return vault.decryptPayload(nonce, ct)?.masterSeed
   }
 

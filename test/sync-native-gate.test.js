@@ -94,7 +94,7 @@ function fixture(t) {
     writeFileSync(join(dest, 'ffi-manifest.json'), JSON.stringify(manifest))
     port(nativeCommit, jsRef)
   }
-  const check = (...args) =>
+  const spawn = (env, ...args) =>
     spawnSync(
       'python3',
       [
@@ -109,15 +109,24 @@ function fixture(t) {
       ],
       {
         cwd: repo,
-        encoding: 'utf8'
+        encoding: 'utf8',
+        env
       }
     )
+  // The test runner itself can run in Actions, where GITHUB_EVENT_PATH would hand the fixture a real
+  // pull request body: the fixture sets it, empty unless a test supplies one.
+  const check = (...args) => spawn({ ...process.env, GITHUB_EVENT_PATH: '' }, ...args)
+  const checkJustified = (body, ...args) => {
+    const event = join(dir, 'event.json')
+    writeFileSync(event, JSON.stringify({ pull_request: { body } }))
+    return spawn({ ...process.env, GITHUB_EVENT_PATH: event }, ...args)
+  }
 
   git('init', '-q', '-b', 'main')
   const first = commit({ 'src/a.js': 'a1\n', 'src/b.js': 'b1\n', 'README.md': 'r1\n' }, 'app')
   publish('ffi-ccccccccc', BASE_RELEASE, first, 'c')
   const base = commit({ 'native.lock': lock({ jsRef: first }) }, 'pin')
-  return { git, commit, lock, port, publish, check, first, base }
+  return { git, commit, lock, port, publish, check, checkJustified, first, base }
 }
 
 test('a PR that changes no contract file passes', (t) => {
@@ -238,7 +247,7 @@ test('a contract change with a coherent pin of a release whose JS_REF has it pas
 })
 
 test('a contract change paired with a pending native port passes, in the PR and on main', (t) => {
-  const { git, commit, lock, port, check, first, base } = fixture(t)
+  const { git, commit, lock, port, check, checkJustified, first, base } = fixture(t)
   git('checkout', '-q', '-b', 'feature')
   const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
   port(NATIVE_COMMIT, changed)
@@ -247,7 +256,11 @@ test('a contract change paired with a pending native port passes, in the PR and 
     'pair'
   )
 
-  const pr = check('--pr', base)
+  const pr = checkJustified(
+    `Pending-jsRef: ${changed.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\n`,
+    '--pr',
+    base
+  )
   assert.equal(pr.status, 0, pr.stdout + pr.stderr)
   assert.match(pr.stdout, /pending peartube-native aaaaaaaaa .*ports every changed contract file/)
 
@@ -346,6 +359,45 @@ test('a pending commit that GitHub does not serve is a clear error', (t) => {
   const res = check('--pr', base)
   assert.equal(res.status, 1, res.stdout + res.stderr)
   assert.match(res.stderr, /pending peartube-native commit aaaaaaaaa/)
+})
+
+test('a pending JS_REF off app main needs the pull request justification', (t) => {
+  const { git, commit, lock, port, checkJustified, first, base } = fixture(t)
+  git('checkout', '-q', '-b', 'feature')
+  const changed = commit({ 'src/a.js': 'a2\n' }, 'change a')
+  port(NATIVE_COMMIT, changed)
+  commit(
+    { 'native.lock': lock({ jsRef: first, pending: { commit: NATIVE_COMMIT, pr: 1 } }) },
+    'pair'
+  )
+
+  const bare = checkJustified('', '--pr', base)
+  assert.equal(bare.status, 1, bare.stdout + bare.stderr)
+  assert.match(
+    bare.stderr,
+    new RegExp(`native\\.lock pending JS_REF ${changed.slice(0, 9)} is not on app main`)
+  )
+
+  const justified = checkJustified(
+    `Pending-jsRef: ${changed.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\n`,
+    '--pr',
+    base
+  )
+  assert.equal(justified.status, 0, justified.stdout + justified.stderr)
+})
+
+test('a pending JS_REF that is not an app commit fails', (t) => {
+  const { git, commit, lock, port, check, first, base } = fixture(t)
+  git('checkout', '-q', '-b', 'feature')
+  commit({ 'src/a.js': 'a2\n' }, 'change a')
+  port(NATIVE_COMMIT, 'not-a-commit')
+  commit(
+    { 'native.lock': lock({ jsRef: first, pending: { commit: NATIVE_COMMIT, pr: 1 } }) },
+    'pair with a branch name'
+  )
+  const res = check('--pr', base)
+  assert.equal(res.status, 1, res.stdout + res.stderr)
+  assert.match(res.stderr, /JS_REF is not a full app commit hash: 'not-a-commit'/)
 })
 
 test('a jsRef off app main fails in every mode, naming the field, the commit and app main', (t) => {

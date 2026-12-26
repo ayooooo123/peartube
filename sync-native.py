@@ -41,9 +41,14 @@ gets the release check first, even if it changes no contract file.
 test for every contract file changed since `jsRef`, on each push to main.
 
 A pinned `jsRef` must name a commit on app main (`origin/main`, or `main`): a
-commit off main is served only while the PR ref that carries it lives. A
-`pending` port's `JS_REF` is the app PR's own commit until that PR merges, so it
-is not held to main.
+commit off main is served only while the PR ref that carries it lives.
+
+A `pending` port's `JS_REF` is the app PR's own commit until that PR merges,
+which is what pairs a change with its port, so it is not held to main. It must
+still be an app commit (not a native commit and not a branch name), and while it
+is off app main the pull request body must justify it in one line:
+
+    Pending-jsRef: <sha> is an unmerged app commit; it moves to app main when this change lands.
 """
 import hashlib
 import json
@@ -63,6 +68,7 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
+JUSTIFICATION = re.compile(r"(?im)^\s*(?:[-*]\s*)?pending-jsref\s*:\s*(.+)$")
 PINNED = ("release", "commit", "jsRef", "abiVersion", "assets")
 ASSET_KEYS = ("android-arm64", "android-arm64-dev", "android-armv7", "darwin-arm64", "header")
 OPTIONAL_ASSET_KEYS = frozenset(("android-armv7",))
@@ -296,6 +302,35 @@ def require_on_main(ref, field):
          "a JS_REF must name a commit on main, not a PR head that only borrows its ref")
 
 
+def pr_body():
+    """The pull request body this run was handed, or None on a push or a local run."""
+    path = os.environ.get("GITHUB_EVENT_PATH") or ""
+    if not path or not pathlib.Path(path).is_file():
+        return None
+    try:
+        event = json.loads(pathlib.Path(path).read_text())
+    except ValueError:
+        return None
+    pull = event.get("pull_request")
+    return pull.get("body") if isinstance(pull, dict) else None
+
+
+def require_pending_justification(js_ref):
+    """Fails unless a pending JS_REF off app main is justified in the pull request body."""
+    if git("merge-base", "--is-ancestor", js_ref, app_main()).returncode == 0:
+        return
+    body = pr_body()
+    if body is None:
+        print("no pull_request body in this run (a push or a local run): a pending JS_REF off app main "
+              "is justified in the pull request that sets it.")
+        return
+    if any(js_ref[:9] in line and "main" in line.lower() for line in JUSTIFICATION.findall(body)):
+        return
+    fail(f"native.lock pending JS_REF {js_ref[:9]} is not on app main and the pull request body does not "
+         f'justify it; add "Pending-jsRef: {js_ref[:9]} is an unmerged app commit; it moves to app main '
+         'when this change lands."')
+
+
 def changed_between(a, b, paths):
     diff = git("diff", "--name-only", a, b, "--", *paths)
     if diff.returncode != 0:
@@ -415,6 +450,7 @@ def cmd_gate(args):
         commit, js_ref = port
         differs = changed_between(js_ref, "HEAD", scope)
         if not differs:
+            require_pending_justification(js_ref)
             print(f"pending peartube-native {commit[:9]} (JS_REF {js_ref[:9]}) ports every changed contract file.")
             return 0
     where = "this PR changes" if base is not None else f"main changed since native.lock's jsRef {jsref[:9]}"

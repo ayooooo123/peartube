@@ -68,7 +68,9 @@ REPO = "https://github.com/ayooooo123/peartube-native"
 NATIVE_RAW = "https://raw.githubusercontent.com/ayooooo123/peartube-native"
 CONTRACT = ("src", "bin", "worklet/worker.js", ":!src/ui.js")
 FULL_HASH = re.compile(r"[0-9a-f]{40}")
-JUSTIFICATION = re.compile(r"(?im)^\s*(?:[-*]\s*)?pending-jsref\s*:\s*(.+)$")
+JUSTIFICATION = re.compile(r"^[ \t]*(?:[-*][ \t]+)?Pending-jsRef:[ \t]+([^\r\n]+)$", re.MULTILINE)
+SHA_TOKEN = re.compile(r"(?<![0-9a-zA-Z_])[0-9a-fA-F]{9,40}(?![0-9a-zA-Z_])")
+MAIN_WORD = re.compile(r"\bmain\b", re.IGNORECASE)
 PINNED = ("release", "commit", "jsRef", "abiVersion", "assets")
 ASSET_KEYS = ("android-arm64", "android-arm64-dev", "android-armv7", "darwin-arm64", "header")
 OPTIONAL_ASSET_KEYS = frozenset(("android-armv7",))
@@ -303,7 +305,10 @@ def require_on_main(ref, field):
 
 
 def pr_body():
-    """The pull request body this run was handed, or None on a push or a local run."""
+    """The pull request body this run was handed, or None on a push or a local run.
+
+    A pull_request event with body=null returns "" (unjustified), not None.
+    """
     path = os.environ.get("GITHUB_EVENT_PATH") or ""
     if not path or not pathlib.Path(path).is_file():
         return None
@@ -312,7 +317,20 @@ def pr_body():
     except ValueError:
         return None
     pull = event.get("pull_request")
-    return pull.get("body") if isinstance(pull, dict) else None
+    if not isinstance(pull, dict):
+        return None
+    body = pull.get("body")
+    return body if isinstance(body, str) else ""
+
+
+def justifies_pending(body, js_ref):
+    """True when `body` has a dedicated Pending-jsRef line naming `js_ref` (full or prefix) and `main`."""
+    for line in JUSTIFICATION.findall(body):
+        if not MAIN_WORD.search(line):
+            continue
+        if any(js_ref.startswith(tok.lower()) for tok in SHA_TOKEN.findall(line)):
+            return True
+    return False
 
 
 def require_pending_justification(js_ref):
@@ -324,7 +342,7 @@ def require_pending_justification(js_ref):
         print("no pull_request body in this run (a push or a local run): a pending JS_REF off app main "
               "is justified in the pull request that sets it.")
         return
-    if any(js_ref[:9] in line and "main" in line.lower() for line in JUSTIFICATION.findall(body)):
+    if justifies_pending(body, js_ref):
         return
     fail(f"native.lock pending JS_REF {js_ref[:9]} is not on app main and the pull request body does not "
          f'justify it; add "Pending-jsRef: {js_ref[:9]} is an unmerged app commit; it moves to app main '
@@ -426,6 +444,10 @@ def cmd_gate(args):
         if repinned:
             require_jsref(jsref)
             check_release(lock, jsref, base_lock)
+        pending_changed = (base_lock.get("pending") if base_lock else None) != lock.get("pending")
+        if pending_changed and lock.get("pending") is not None:
+            _, pending_js_ref = pending_port(lock)
+            require_pending_justification(pending_js_ref)
         changed = changed_between(merge_base, "HEAD", CONTRACT)
         if not changed:
             print("this PR changes no engine contract file.")

@@ -378,12 +378,59 @@ test('a pending JS_REF off app main needs the pull request justification', (t) =
     new RegExp(`native\\.lock pending JS_REF ${changed.slice(0, 9)} is not on app main`)
   )
 
+  const nullBody = checkJustified(null, '--pr', base)
+  assert.equal(nullBody.status, 1, nullBody.stdout + nullBody.stderr)
+
+  const otherFullSha = changed.slice(0, 9) + (changed[9] === '0' ? '1' : '0') + changed.slice(10)
+  for (const bad of [
+    `No-Pending-jsRef: ${changed.slice(0, 9)} domain\n`,
+    `Pending-jsRef: ${changed.slice(0, 9)} domain\n`,
+    `Pending-jsRef: x${changed.slice(0, 9)}x main\n`,
+    `Pending-jsRef: ${otherFullSha} moves to app main\n`,
+    `Pending-jsRef:\n${changed.slice(0, 9)} moves to app main\n`,
+    `Example error: "Pending-jsRef: ${changed.slice(0, 9)} moves to app main"\n`
+  ]) {
+    const res = checkJustified(bad, '--pr', base)
+    assert.equal(res.status, 1, `should reject ${JSON.stringify(bad)}: ${res.stdout}${res.stderr}`)
+  }
+
   const justified = checkJustified(
     `Pending-jsRef: ${changed.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\n`,
     '--pr',
     base
   )
   assert.equal(justified.status, 0, justified.stdout + justified.stderr)
+})
+
+test('a lock-only PR that sets an off-main or invalid pending JS_REF fails without justification', (t) => {
+  const { git, commit, lock, port, checkJustified, first, base } = fixture(t)
+  git('checkout', '-q', '-b', 'side')
+  const offMain = commit({ 'src/a.js': 'a2\n' }, 'off main')
+  git('checkout', '-q', 'main')
+  git('checkout', '-q', '-b', 'lock-only')
+
+  port(NATIVE_COMMIT, offMain)
+  commit(
+    { 'native.lock': lock({ jsRef: first, pending: { commit: NATIVE_COMMIT, pr: 1 } }) },
+    'pending-only lock change'
+  )
+  const bare = checkJustified('', '--pr', base)
+  assert.equal(bare.status, 1, bare.stdout + bare.stderr)
+
+  const ok = checkJustified(
+    `Pending-jsRef: ${offMain.slice(0, 9)} is an unmerged app commit; it moves to app main when this change lands.\n`,
+    '--pr',
+    base
+  )
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+
+  port(NATIVE_COMMIT, 'not-a-commit')
+  const badRef = checkJustified('', '--pr', base)
+  assert.equal(badRef.status, 1, badRef.stdout + badRef.stderr)
+
+  port(NATIVE_COMMIT, 'f'.repeat(40))
+  const absent = checkJustified('', '--pr', base)
+  assert.equal(absent.status, 1, absent.stdout + absent.stderr)
 })
 
 test('a pending JS_REF that is not an app commit fails', (t) => {

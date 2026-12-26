@@ -18,7 +18,7 @@
 // Writes desktop/target/e2e/relay-close-failure-result.json.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -87,7 +87,7 @@ async function startRelay (t, probe = {}) {
   mkdirSync(join(storage, 'plugins'))
   writeFileSync(join(storage, 'plugins', 'probe.mjs'), closeFailurePlugin(probe))
   const apiPort = await freePort()
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

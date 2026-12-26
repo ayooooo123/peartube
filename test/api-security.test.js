@@ -9,7 +9,7 @@
 // Writes desktop/target/e2e/api-security-result.json.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { request as httpRequest } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
@@ -57,7 +57,7 @@ test('relay: read-only resolve, owner-only writes, env-only import folder, off f
   writeFileSync(join(watchDir, 'Watched.Clip.2019.mp4'), randomBytes(64 * 1024))
   writeFileSync(join(elsewhere, 'Outside.Clip.2020.mp4'), randomBytes(64 * 1024))
   const apiPort = await freePort()
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

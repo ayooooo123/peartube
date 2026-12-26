@@ -7,7 +7,7 @@
 // and only an id that survives a rename and a different rip is worth writing into an append-only channel.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createInterface } from 'node:readline'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -209,7 +209,7 @@ test('a folder becomes one album through a relay', { timeout: 240_000 }, async (
   writeFileSync(join(mpegDir, '3.mp3'), Buffer.concat([tagged(3), mpegFrame([0xff, 0xfd, 0x90, 0x00], 0, 0)]))
 
   const port = 8300 + Math.floor(Math.random() * 400)
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: { ...process.env, PEARTUBE_STORAGE: storage, PEARTUBE_WATCH_DIR: watch, PEARTUBE_API_PORT: String(port), PEARTUBE_LAN_HOST: '127.0.0.1', PEARTUBE_API_TOKEN: '' },
     stdio: ['ignore', 'pipe', 'pipe']

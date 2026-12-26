@@ -25,6 +25,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -211,7 +212,7 @@ function fakeUbit (dir, stubBase) {
 }
 
 async function startRelay (env) {
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] })
   const errors = []
   createInterface({ input: proc.stderr }).on('line', line => errors.push(line))
   await new Promise((resolve, reject) => {

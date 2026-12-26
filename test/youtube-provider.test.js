@@ -13,7 +13,7 @@
 // Writes `desktop/target/e2e/youtube-provider-result.json`.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createServer } from 'node:net'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -88,7 +88,7 @@ test('YouTube source: unified search, audio-only save into a yt: album, partial 
   const testnet = await createTestnet(3)
   const apiPort = await freePort()
   const logs = []
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

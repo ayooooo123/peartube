@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { createInterface } from 'node:readline'
@@ -38,7 +38,7 @@ async function until (fn, ms = 90_000, label = 'Private peers did not converge')
 function spawnGuardDaemon ({ cwd, bootstrap }) {
   return new Promise((resolve, reject) => {
     const script = join(process.cwd(), 'bin/private-relay.js')
-    const proc = spawn(process.execPath, [script], {
+    const proc = spawnRelayProcess(process.execPath, [script], {
       cwd,
       env: {
         PATH: process.env.PATH || '',

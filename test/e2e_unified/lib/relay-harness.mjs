@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from '../../helpers/relay-process.js'
 import { chmodSync, cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer as createNetServer } from 'node:net'
@@ -277,10 +277,9 @@ export async function startRelay (opts = {}) {
   const childEnv = buildRelayEnv(opts, { apiPort, webDir }, storageDir)
   let proc
   try {
-    proc = spawn(cmd, args, {
+    proc = spawnRelayProcess(cmd, args, {
       cwd,
       env: childEnv,
-      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     })
   } catch (err) {

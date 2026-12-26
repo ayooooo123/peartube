@@ -4,7 +4,7 @@
 // theirs: the announces go, the files stay, and a scan does not import them again until a file changes.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -58,7 +58,7 @@ test('album delete in the import folder: mirrored folders go for good, owner fol
   const other = album(watch, 'Other Artist - Untouched (1999)', { artist: 'Other Artist', album: 'Untouched', year: '1999', mbid: MB.other }, ['Stay'])
 
   const port = 8300 + Math.floor(Math.random() * 400)
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: { ...process.env, PEARTUBE_STORAGE: storage, PEARTUBE_WATCH_DIR: watch, PEARTUBE_API_PORT: String(port), PEARTUBE_LAN_HOST: '127.0.0.1', PEARTUBE_API_TOKEN: '' },
     stdio: ['ignore', 'pipe', 'pipe']

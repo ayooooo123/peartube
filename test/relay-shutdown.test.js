@@ -25,7 +25,7 @@
 // Writes desktop/target/e2e/relay-shutdown-result.json.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -152,7 +152,7 @@ async function startRelay (t, plugins, extraEnv = {}, script = join(root, 'bin/r
   mkdirSync(join(storage, 'plugins'))
   for (const [file, source] of Object.entries(plugins)) writeFileSync(join(storage, 'plugins', file), source)
   const apiPort = await freePort()
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [script], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [script], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

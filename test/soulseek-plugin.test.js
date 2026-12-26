@@ -11,7 +11,7 @@
 // Writes `desktop/target/e2e/soulseek-plugin-result.json`.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { createServer } from 'node:net'
 import { deflateSync } from 'node:zlib'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs'
@@ -668,7 +668,7 @@ test('relay E2E: unconfigured inert, stub search+mirror one-level staging, mb: a
 
   const apiPort = await freePort()
   const logs = []
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

@@ -16,7 +16,8 @@
 // Writes desktop/target/e2e/relay-settings-result.json.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
@@ -93,7 +94,7 @@ async function guardKeysOnDht (bootstrap, version = 'v2') {
 async function startRelay (testnet, extraEnv = {}) {
   const storage = extraEnv.PEARTUBE_STORAGE || tmp()
   const apiPort = Number(extraEnv.PEARTUBE_API_PORT || await freePort())
-  const proc = spawn(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
+  const proc = spawnRelayProcess(join(root, 'node_modules/.bin/bare'), [join(root, 'bin/relay.js')], {
     cwd: root,
     env: {
       PATH: process.env.PATH,

@@ -4,7 +4,7 @@
 // - Bug 9: bin/relay.js applies PEARTUBE_CACHE_MAX_GB on startup and across /v1/restart
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawnRelayProcess } from './helpers/relay-process.js'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -254,7 +254,7 @@ test('Bug 9: bin/relay.js applies PEARTUBE_CACHE_MAX_GB on startup and across /v
   const port = await freePort()
   const bareBin = join(ROOT, 'node_modules/.bin/bare')
   const relayScript = join(ROOT, 'bin/relay.js')
-  const child = spawn(bareBin, [relayScript], {
+  const child = spawnRelayProcess(bareBin, [relayScript], {
     cwd: ROOT,
     env: {
       PATH: process.env.PATH || '',

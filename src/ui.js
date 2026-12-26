@@ -2751,7 +2751,7 @@ function renderPreview (url, r) {
   p.replaceChildren(
     h('div', { class: 'row', style: 'flex-wrap:nowrap;align-items:flex-start' },
       link.thumbnail ? posterBox(link.thumbnail, link.name, 'thumb') : null,
-      h('div', { class: 'grow' }, h('h3', null, link.name || r.parsed.title), h('div', { class: 'meta' }, facts.join(' · ')))),
+      h('div', { class: 'grow' }, h('h3', null, link.name || r.plain.title), h('div', { class: 'meta' }, facts.join(' · ')))),
     r.candidates.length ? h('fieldset', { class: 'cands' }, h('legend', null, 'Is this one of these?'), radios) : null,
     h('div', { class: 'field' }, h('label', { for: 'addTitle' }, 'Title in your library'), titleInput),
     artistField,
@@ -2764,22 +2764,23 @@ function renderPreview (url, r) {
     ev.preventDefault()
     const picked = p.querySelector('input[name=cand]:checked')
     let id = picked ? picked.value : r.plain.id
-    const rawTitle = titleInput.value.trim() || r.plain.title
+    // An emptied title of a private save goes out empty: the engine then says "Private video", never a file name.
+    const rawTitle = titleInput.value.trim() || (privOnly ? '' : r.plain.title)
     let finalTitle = rawTitle
     let music = null
     if (isPage && audioOnly) {
       const artist = artistInput ? artistInput.value.trim() : ((r.music && r.music.artist) || '')
       const trackTitle = artist && rawTitle.startsWith(artist + ' · ') ? rawTitle.slice(artist.length + 3).trim() : rawTitle
       music = { title: trackTitle || rawTitle, ...(artist ? { artist } : {}) }
-      if (artist && !rawTitle.startsWith(artist + ' · ')) finalTitle = artist + ' · ' + rawTitle
+      if (artist && rawTitle && !rawTitle.startsWith(artist + ' · ')) finalTitle = artist + ' · ' + rawTitle
       if (!id.startsWith('imdb:') && !/:s[0-9]{2}e[0-9]{2,3}$/i.test(id)) id = id + ':s01e01'
     }
     const source = { url, page: isPage, ...(isPage && audioOnly ? { audio: true } : {}) }
     await act($('confirmAdd'), async () => {
-      await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source, ...(music ? { music } : {}) } })
+      const job = await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source, ...(music ? { music } : {}) } })
       p.hidden = true
       $('addInput').value = ''
-      say('addMsg', 'Adding “' + finalTitle + '”.')
+      say('addMsg', 'Adding “' + ((job && job.title) || finalTitle) + '”.')
       refresh()
     }, 'addMsg')
   }

@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import b4a from 'b4a'
+import { jobError } from '../diagnostics.js'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import { RUMBLE_SEARCH_CAP, parseRumbleSearchHtml } from './rumble-search.js'
@@ -311,7 +312,7 @@ export function createRumblePlugin({
             job.bytes = doneBytes
           } catch (err) {
             if (job.controller.aborted || closed) throw new Error('Cancelled')
-            const reason = String(err?.message || err).slice(0, 200)
+            const reason = jobError(err?.message || err).slice(0, 200)
             job.skipped.push({ track: item.track, title: item.title, error: reason })
           }
         }

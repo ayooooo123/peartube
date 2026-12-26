@@ -3,12 +3,13 @@ import { randomUUID, randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import b4a from 'b4a'
 import { downloadPage } from './identify.js'
-import { cleanMusic } from './protocol.js'
+import { saveMusic, saveTitle, cleanStoredJob } from './save-title.js'
 import { privateUrlsAllowed } from './ssrf.js'
 import { TERMINAL_STATUS, createResumableHttp, mergeHeaders } from './acquire-http.js'
 import { copyExistingFromPeers } from './acquire-copy.js'
 import { UNADMITTED_WAIT, joinedWrites } from './announce-within.js'
 import { readJsonState, writeJsonState } from './state-file.js'
+import { jobError } from './diagnostics.js'
 import { logger } from '#logger'
 
 // Jobs hold private source URLs and auth headers, so they stay collared inside a 0600 file and
@@ -70,6 +71,7 @@ export function createAcquirer(
     logger.error('acquire jobs load failed:', err?.message || err)
   }
   for (const job of jobs) {
+    cleanStoredJob(job)
     if (
       job.status === 'running' ||
       job.status === 'copying' ||
@@ -315,7 +317,7 @@ export function createAcquirer(
       logger.event('info', 'acquire', 'job done', { jobId: job.jobId, status: job.status })
     } catch (err) {
       if (job.status !== 'cancelled') job.status = job.announce ? 'announcing' : 'failed'
-      job.error = err.message
+      job.error = jobError(err.message)
       if (job.status === 'announcing' && !closed) {
         const blocked = err.code === 'CHANNEL_NOT_WRITABLE' || /vault is locked/i.test(err.message)
         const waitMs = blocked ? 15_000 : 3_000
@@ -330,7 +332,7 @@ export function createAcquirer(
         if (TERMINAL_STATUS.has(err.status) || job.attempts >= maxAttempts) job.source = null
       }
       const level = job.status === 'cancelled' || closed ? 'info' : 'warn'
-      const failure = { status: job.status, code: err.code, http: err.status, reason: err.message }
+      const failure = { status: job.status, code: err.code, http: err.status, reason: job.error }
       logger.event(level, 'acquire', 'job failed', { jobId: job.jobId, ...failure })
       // A job that will never run again must not leave a half-written core sitting on the array, nor a copy kept.
       if (job.status === 'cancelled' || (job.status === 'failed' && !job.source)) {
@@ -439,14 +441,15 @@ export function createAcquirer(
   }) {
     if (typeof source?.url !== 'string' || !/^https?:\/\//.test(source.url))
       throw new Error('source.url must be http(s)')
-    const cleanedMusic = cleanMusic(music)
+    const cleanedMusic = saveMusic(music, source.url)
+    const secret = Boolean(isPrivate || source.private)
     const job = {
       jobId: randomUUID(),
       id,
-      title,
+      title: saveTitle(title, { link: source.url, private: secret }),
       plugin,
       channel: Boolean(channel),
-      private: Boolean(isPrivate || source.private),
+      private: secret,
       ...(cleanedMusic ? { music: cleanedMusic } : {}),
       status: 'queued',
       created: Date.now(),

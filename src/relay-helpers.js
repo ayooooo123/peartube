@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import b4a from 'b4a'
 import { followedSources } from './index.js'
 import { publicJob, validateJobList } from './acquire.js'
+import { cleanStoredJob } from './save-title.js'
 import { createMetaMirror } from './meta-mirror.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 
@@ -124,11 +125,13 @@ export function createRelayPersistence({ storage, env, cfg, getNode }) {
   }
 
   function fallbackJobs() {
-    return readRelayJson(
+    const jobs = readRelayJson(
       jobsFile,
       { onMissing: () => [], quarantine: false, validate: validateJobList },
       'jobs.json'
-    ).map(publicJob)
+    )
+    jobs.forEach(cleanStoredJob)
+    return jobs.map(publicJob)
   }
 
   function readSavedMetaChannelKey() {

@@ -67,7 +67,7 @@ xattr -dr com.apple.quarantine /Applications/PearTube.app
 
 ## Privacy and architecture boundaries
 
-- **Corestore holds public data only:** replication serves any stored core a peer can name. Private credentials, source URLs, feed URLs, and tokens live in local `0600` files (`settings.json`, `jobs.json`, `identity.json`) and are never replicated.
+- **Corestore holds public data only:** replication serves any stored core a peer can name. Private credentials, source URLs, feed URLs, and tokens live in local `0600` files (`settings.json`, `jobs.json`, `identity.json`) and are never replicated. The title of every entry is public, also of a private video: anyone with the channel link can read it, so a save cuts links out of its title. A save made by v0.5.0 or older without a title can still have its link as title.
 - **LAN viewing privacy:** only a node that published a video announces that topic, and a relay announces its complete cached copies too; an app never announces what it watched on the DHT, though a lookup still joins the title's hashed topic in this node's LAN mDNS advertisement, so LAN neighbours can see it.
 - **Recovery phrase derivation:** `src/mnemonic.js` uses the BIP-39 English wordlist and checksum with domain-separated SHA-256 (not PBKDF2-HMAC-SHA512), so third-party BIP-39 wallets derive different keys.
 - **MIDI SoundFonts:** no SoundFont bank is bundled; supply your own `.sf2` (up to 256 MiB).

@@ -20,6 +20,7 @@ import {
   parseName,
   strong
 } from './identify-meta.js'
+import { saveTitle, withoutLinks } from './save-title.js'
 
 export { posterUrl, backdropUrl, logoUrl } from './art.js'
 export { candidateEntry, cinemetaSearch, parseName }
@@ -446,9 +447,18 @@ async function probe(url, opts) {
   }
 }
 
+// The last part of the path as the only name can be an id or a token. That is not a title to suggest.
+function isPathId(link) {
+  if (link.kind === 'file') return !MEDIA_FILE.test(link.name)
+  const isId = /\d/.test(link.name) && /[a-z]/i.test(link.name)
+  return isId && Boolean(hostOf(link.pageId)) && link.name === fileName(link.pageId)
+}
+
 export async function identify(url, { cinemetaUrl = '', configDir = '', ubit = '' } = {}) {
   const link = await probe(url, { configDir, ubit })
-  const parsed = parseName(link.name)
+  link.name = withoutLinks(link.name, url)
+  const name = isPathId(link) ? '' : link.name
+  const parsed = parseName(name)
   if (link.resolution) parsed.resolution = link.resolution
   const audioOnly = Boolean(link.audioOnly)
   // Page titles are free text; only ones that read like a release (a year or an episode) get movie suggestions.
@@ -458,21 +468,23 @@ export async function identify(url, { cinemetaUrl = '', configDir = '', ubit = '
     parsed.season != null
       ? ` S${String(parsed.season).padStart(2, '0')}E${String(parsed.episode).padStart(2, '0')}`
       : ''
+  const named = (title) => saveTitle(title, { link: url })
   let plain
   let music = null
   if (link.kind === 'page' && audioOnly) {
     const isSc =
       /^soundcloud$/i.test(link.site) || /(^|\.)soundcloud\.com$/i.test(hostOf(link.pageId || url))
     const hash12 = createHash('sha256').update(link.pageId).digest('hex').slice(0, 12)
-    const trackTitle = (link.name || parsed.title || '').trim()
+    const trackTitle = name.trim()
     const author = (link.uploader || '').trim()
     music = cleanMusic({ title: trackTitle, artist: author || undefined })
     plain = {
       id: `${isSc ? 'sc' : 'clip'}:${hash12}:s01e01`,
-      title:
-        (author && trackTitle && !trackTitle.startsWith(`${author} · `)
+      title: named(
+        author && trackTitle && !trackTitle.startsWith(`${author} · `)
           ? `${author} · ${trackTitle}`
-          : trackTitle) || parsed.title
+          : trackTitle
+      )
     }
   } else {
     plain = {
@@ -482,7 +494,7 @@ export async function identify(url, { cinemetaUrl = '', configDir = '', ubit = '
           .update(link.kind === 'page' ? link.pageId : url)
           .digest('hex')
           .slice(0, 16),
-      title: (link.kind === 'page' ? link.name : parsed.title + se) || parsed.title
+      title: named(link.kind === 'page' ? name : parsed.title + se)
     }
   }
   const { pageId: _p, ...shown } = link

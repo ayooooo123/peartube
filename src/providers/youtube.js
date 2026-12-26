@@ -10,6 +10,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, statSync } from 'node:fs'
 import { extname, join } from 'node:path'
+import { jobError } from '../diagnostics.js'
 import { MAX_TITLE, MEDIA_FILE } from '../protocol.js'
 import { albumKey } from '../tags.js'
 import {
@@ -276,7 +277,7 @@ export function createYoutubePlugin({
             savesBlocked = false
           } catch (err) {
             if (job.controller.aborted || closed) throw new Error('Cancelled')
-            const reason = String(err?.message || err).slice(0, 200)
+            const reason = jobError(err?.message || err).slice(0, 200)
             if (BOT_CHECK.test(reason)) {
               savesBlocked = true
               refused = 'YouTube is refusing downloads from this network'

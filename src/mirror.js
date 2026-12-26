@@ -36,6 +36,7 @@ import { createHiverelaySeeder } from './hiverelay.js'
 import { createTrafficGate } from './traffic.js'
 import { readJsonState, writeJsonState } from './state-file.js'
 import { announceWithin } from './announce-within.js'
+import { saveMusic, saveTitle } from './save-title.js'
 import { logger } from '#logger'
 import { send } from './art.js'
 import { createSoulseekPlugin } from './providers/soulseek.js'
@@ -365,7 +366,15 @@ export async function createMirrorHost({
       },
       // A write that runs past the limit rejects with `late`: the op once that write lands, or null if it fails.
       async ingestStream({ id, title, stream, private: isPrivate = false, music = null }) {
-        const op = await node.put({ id, title, private: Boolean(isPrivate), music }, stream)
+        const op = await node.put(
+          {
+            id,
+            title: saveTitle(title, { private: isPrivate }),
+            private: Boolean(isPrivate),
+            music: saveMusic(music)
+          },
+          stream
+        )
         const write = Promise.resolve().then(() => node.append(op))
         try {
           await announceWithin(write, announceTimeoutMs)
@@ -388,7 +397,7 @@ export async function createMirrorHost({
         const op = {
           type: 'announce',
           id: entry.id,
-          title: entry.title,
+          title: saveTitle(entry.title, { private: Boolean(entry.epoch) }),
           size: entry.size,
           sha256: entry.sha256,
           blobs: entry.blobs,

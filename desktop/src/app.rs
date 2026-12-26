@@ -2034,13 +2034,14 @@ impl PearTube {
         };
         cx.notify();
 
-        let title = info.effective_title(&url);
+        // No fallback to the link: it can hold a token, and a title is public. The engine names the save.
+        let title = info.effective_title("");
         let id = info.effective_id(&url);
         let page = info.is_page();
-        let music = info.music_meta(audio_only, &url);
+        let music = info.music_meta(audio_only, "");
         let req = AcquireRequest {
             id,
-            title: title.clone(),
+            title,
             url,
             page,
             audio: audio_only,
@@ -2063,11 +2064,12 @@ impl PearTube {
                             form.identifying = false;
                             form.error = None;
                         }
+                        let notice = format!("Saving “{}” to your library…", job.title);
                         this.jobs.retain(|j| j.job_id != job.job_id);
                         this.jobs.insert(0, job);
                         this.had_active_jobs = true;
                         this.ensure_jobs_poller(cx);
-                        this.show_notice(format!("Saving “{title}” to your library…").into(), cx);
+                        this.show_notice(notice.into(), cx);
                     }
                     Err(err) => {
                         if let Some(form) = &mut this.add_modal {

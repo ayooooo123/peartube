@@ -714,6 +714,7 @@ async function checkV2LateSave(t, offset) {
   const start = activeStore(t)
   let node = await start()
   assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 2)
+  assert.ok(existsSync(folder.dir), 'the old folder stays')
   await deleteFilm(node, FILMS[0])
   const to = node.status().channel
   const path = markerOf(node, folder.dir)
@@ -775,6 +776,7 @@ test(
     const start = activeStore(t)
     let node = await start()
     assert.equal((await node.reclaimLegacyStorage({ legacyDirs: [folder.dir] })).migrated, 2)
+    assert.ok(existsSync(folder.dir), 'the old folder stays')
     await deleteFilm(node, FILMS[0])
     const to = node.status().channel
     writeFileSync(

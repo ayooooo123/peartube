@@ -1433,7 +1433,8 @@ private fun TvLibraryScreen(
                     onOpenItem = model::openRecentWatch,
                     onOpenDetails = model::openRecentWatchDetails,
                     onRemoveItem = model::removeRecentWatch,
-                    onClearAll = model::clearRecentWatchHistory,
+                    onClearAll = { askToClearWatchHistory(model, onQuickMenu) },
+                    clearWaiting = model.watchClearWaiting.collectAsState().value,
                     onQuickMenu = onQuickMenu,
                     onBrowseDiscover = { model.selectTab(TvTab.Discover) },
                     modifier = Modifier.weight(1f).fillMaxWidth().padding(end = 20.dp),
@@ -2321,13 +2322,28 @@ private fun TvWatchHistoryScreen(
                 onOpenItem = model::openRecentWatch,
                 onOpenDetails = model::openRecentWatchDetails,
                 onRemoveItem = model::removeRecentWatch,
-                onClearAll = model::clearRecentWatchHistory,
+                onClearAll = { askToClearWatchHistory(model, onQuickMenu) },
+                clearWaiting = model.watchClearWaiting.collectAsState().value,
                 onQuickMenu = onQuickMenu,
                 onBrowseDiscover = { model.selectTab(TvTab.Discover) },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
         }
     }
+}
+
+private fun askToClearWatchHistory(model: TvModel, onQuickMenu: (TvQuickActionMenu) -> Unit) {
+    if (!model.canClearWatchHistory()) return
+    onQuickMenu(
+        TvQuickActionMenu(
+            title = "Clear watch history on all your devices?",
+            subtitle = "Devices that are offline or not updated clear after they update and connect.",
+            actions = listOf(
+                TvQuickAction("Cancel", primary = true) {},
+                TvQuickAction("Clear History", onClick = model::clearRecentWatchHistory),
+            ),
+        ),
+    )
 }
 
 @Composable
@@ -2340,6 +2356,7 @@ private fun TvWatchHistoryGridBody(
     onOpenDetails: (TvRecentWatchItem) -> Unit,
     onRemoveItem: (String) -> Unit,
     onClearAll: () -> Unit,
+    clearWaiting: Boolean,
     onQuickMenu: (TvQuickActionMenu) -> Unit,
     onBrowseDiscover: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2376,6 +2393,14 @@ private fun TvWatchHistoryGridBody(
                     onClick = onClearAll,
                 )
             }
+        }
+
+        if (clearWaiting) {
+            Text(
+                text = "Cleared on this device. Your other devices will clear when they sync.",
+                color = TvDim,
+                fontSize = 13.sp,
+            )
         }
 
         if (focusedItem != null) {

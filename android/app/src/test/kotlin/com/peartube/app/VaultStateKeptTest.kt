@@ -10,8 +10,10 @@ import com.peartube.shared.SealedFurthest
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.WorkerException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -46,10 +48,14 @@ import java.util.Date
 import java.util.Enumeration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
 
 private const val FOLLOWED_AT = 1_700_000_000_000L
 
@@ -68,6 +74,7 @@ class VaultStateKeptTest {
     /**
      * An engine with an account: [refuse] fails writes ([only] one key), [forget] reports success but stores nothing,
      * [queue] seals writes for later, and [during] runs inside each write, as another device or an account switch would.
+     * A sync applies [plan], and stops at the first link that it opens until [release].
      */
     @Implements(value = EngineBridge::class, isInAndroidSdk = false)
     class Engine {
@@ -80,6 +87,15 @@ class VaultStateKeptTest {
             @Volatile var accountKey = "a1".repeat(32)
             val account = ConcurrentHashMap<String, JSONObject>()
             val writes = CopyOnWriteArrayList<String>()
+            val deletes = CopyOnWriteArrayList<String>()
+            @Volatile var plan: JSONObject? = null
+            @Volatile var held: Continuation<Any?>? = null
+
+            fun release() {
+                val link = held
+                held = null
+                link?.resume(JSONObject())
+            }
 
             fun store(key: String, value: JSONObject) {
                 val rev = (account[key]?.getInt("rev") ?: 0) + 1
@@ -99,18 +115,35 @@ class VaultStateKeptTest {
                 writes += key
                 JSONObject().put("key", key).apply { if (queue) put("queued", true).put("pendingCount", 1) }
             }
+            "accountDelete" -> {
+                deletes += params.getString("key")
+                JSONObject()
+            }
+            "accountMergePlan" -> plan ?: throw WorkerException("not in this test: $method")
+            "openUri" -> {
+                held = continuation
+                COROUTINE_SUSPENDED
+            }
             "accountSyncStatus" -> JSONObject().put("open", true).put("accountKey", accountKey)
             "accountState" -> JSONObject().put("raw", JSONObject(account as Map<*, *>)).put("tombstones", JSONObject())
             else -> throw WorkerException("not in this test: $method")
         }
     }
 
-    /** Stands in for the Android key store, which Robolectric lacks: one fixed key, or a failure while [down]. */
+    /**
+     * Stands in for the Android key store, which Robolectric lacks: one fixed key, or a failure while [down]. [onKey]
+     * runs before each answer.
+     */
     class FakeKeyStore : KeyStoreSpi() {
-        companion object { @Volatile var down = false }
+        companion object {
+            @Volatile var down = false
+            @Volatile var onKey: (alias: String?) -> Unit = {}
+        }
 
-        override fun engineGetKey(alias: String?, password: CharArray?): Key =
-            if (down) throw UnrecoverableKeyException("the key store is busy") else SecretKeySpec(ByteArray(32) { 7 }, "AES")
+        override fun engineGetKey(alias: String?, password: CharArray?): Key {
+            onKey(alias)
+            return if (down) throw UnrecoverableKeyException("the key store is busy") else SecretKeySpec(ByteArray(32) { 7 }, "AES")
+        }
         override fun engineGetCertificateChain(alias: String?): Array<Certificate>? = null
         override fun engineGetCertificate(alias: String?): Certificate? = null
         override fun engineGetCreationDate(alias: String?): Date? = null
@@ -148,6 +181,9 @@ class VaultStateKeptTest {
         Engine.accountKey = "a1".repeat(32)
         Engine.account.clear()
         Engine.writes.clear()
+        Engine.deletes.clear()
+        Engine.plan = null
+        Engine.held = null
         FakeKeyStore.down = false
         Security.addProvider(FakeKeyStoreProvider())
         File(app.noBackupFilesDir, "node").mkdirs()
@@ -473,6 +509,219 @@ class VaultStateKeptTest {
         unlocked()
         until("the good entry reaches the account") { Engine.account.containsKey("watch:old") }
         assertKept("watch-history.json", text)
+    }
+
+    // Changes that the person makes while a sync from the account is applied.
+
+    /** A sync brings a new channel and is still opening it. */
+    private fun syncing(sources: List<SourceSpec> = emptyList()): AppModel {
+        val model = unlocked()
+        settle()
+        model.settings.value = model.settings.value.copy(sources = sources)
+        val added = JSONObject().put("key", "ef".repeat(32)).put("kind", "channel").put("alias", "New")
+        Engine.plan = JSONObject().put("sources", JSONObject().put("add", JSONArray().put(added)))
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        until("the sync opens the new channel") { Engine.held != null }
+        return model
+    }
+
+    /** The sync goes on and ends. */
+    private fun endSync() {
+        Engine.plan = null
+        Engine.release()
+        settle()
+    }
+
+    @Test
+    fun aCreatorUnfollowedDuringASyncIsUnfollowedInTheAccount() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            thread(isDaemon = true) {
+                runCatching {
+                    while (true) server.accept().use { socket ->
+                        val request = socket.getInputStream().bufferedReader()
+                        while (!request.readLine().isNullOrEmpty()) Unit
+                        val body = """{"removed":true,"creators":[]}"""
+                        val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                        socket.getOutputStream().write("${head}Content-Length: ${body.length}\r\n\r\n$body".toByteArray())
+                    }
+                }
+            }
+            val model = syncing()
+            model.status.value = Status.from(JSONObject().put("apiUrl", "http://127.0.0.1:${server.localPort}"))
+            val creator = JSONObject().put("id", "UC1").put("source", "youtube").put("name", "A").put("url", "https://a.example")
+            model.discoverCreators.value = listOf(DiscoverCreator.from(creator))
+            model.unfollowDiscoverCreator("UC1")
+            until("the phone unfollows") { model.discoverCreators.value.isEmpty() }
+            endSync()
+            assertTrue("the account keeps the follow, so the next sync brings it back", "discover:youtube:UC1" in Engine.deletes)
+        }
+    }
+
+    @Test
+    fun aChannelRemovedDuringASyncIsRemovedInTheAccount() {
+        val model = syncing(listOf(SourceSpec(channel, "channel", "A")))
+        model.save(model.settings.value.let { s -> s.copy(sources = s.sources.filterNot { it.key == channel }) })
+        endSync()
+        assertEquals(listOf("source:$channel"), Engine.deletes.toList())
+    }
+
+    @Test
+    fun aPositionWatchedDuringASyncReachesTheAccount() {
+        val model = syncing()
+        model.recordWatchProgress(entry("new"), 90_000L, 600_000L, forceSync = true)
+        endSync()
+        assertTrue("the account gets the position", Engine.account.containsKey("watch:new"))
+    }
+
+    @Test
+    fun aSyncSendsNothingOfItsOwn() {
+        val model = unlocked()
+        settle()
+        Engine.writes.clear()
+        val key = "ef".repeat(32)
+        Engine.plan = JSONObject(
+            """{"sources":{"add":[{"key":"$key","kind":"channel","alias":"New"}]},
+            "watchHistory":{"put":[{"entryKey":"old","id":"id:old","positionMs":5000,"durationMs":9000,"updatedAt":5}]},
+            "visitedShelves":{"changed":true,"list":[{"peer":"anna","folderCount":3,"visitedAt":1000}]},
+            "musicState":{"apply":{"trackKey":"t","queueKeys":["t"],"updatedAt":9000}},
+            "networkPrefs":{"apply":{"privateRouting":true,"relayThrough":["$relay"],"bootstrap":[]}}}""",
+        )
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        until("the sync opens the new channel") { Engine.held != null }
+        endSync()
+        assertTrue("the sync is applied", model.settings.value.privateRouting && "old" in model.watchHistory.value)
+        assertEquals(emptyList<String>(), Engine.writes + Engine.deletes)
+    }
+
+    // "Clear History" on another device. The engine names the rows that go; its time is corrected for wrong clocks.
+
+    private val clearedAt = 2_000_000L
+    private val wrongClock = 9_000_000_000_000L
+
+    private fun clearFromAnotherDevice(model: AppModel) {
+        Engine.plan = JSONObject().put("watchClearedAt", clearedAt).put("watchClearedTimes", JSONArray().put(wrongClock))
+        CoroutineScope(Dispatchers.Main).launch { model.syncFromAccount() }
+        settle()
+    }
+
+    private val threeRows = arrayOf("old" to 1_000L, "wrong" to wrongClock, "after" to clearedAt + 1)
+    private fun rowsJson() = JSONObject().apply {
+        for ((key, at) in threeRows) put(key, WatchProgress(key, "id:$key", 60_000L, 600_000L, at).json())
+    }.toString()
+    private fun recentsJson() = RecentWatchStoreLogic.toJsonString(threeRows.map { (key, at) -> recent(key, at) })
+
+    /** What a clear must not touch. */
+    private val others = mapOf(
+        "liked-songs.json" to """{"version":1,"items":[]}""",
+        "favorite-artists.json" to """{"version":1,"artists":[]}""",
+        "recent-songs.json" to """{"version":1,"items":[]}""",
+    )
+
+    private fun assertOnlyTheNewerRowIsShown(model: AppModel) {
+        assertEquals(setOf("after"), model.watchHistory.value.keys)
+        assertEquals(listOf("after"), model.recentWatches.value.map { it.id })
+    }
+
+    @Test
+    fun aClearRemovesTheRowsFromThePlainFilesAndTheirCopies() {
+        File(app.noBackupFilesDir, "node/vault.enc").delete()
+        val names = listOf("watch-history.json", "watch-history.json.corrupt-1", "recent-watches.json", "recent-watches.json.corrupt-1")
+        for (name in names) file(name).writeText(if (name.startsWith("watch")) rowsJson() else recentsJson())
+        file("watch-history.json.corrupt-2").apply { writeText("""{"old":{"entry""") }.setLastModified(1_000L)
+        others.forEach { (name, text) -> file(name).writeText(text) }
+        val model = AppModel(app).also { models += it }
+        until("the files load") { model.recentWatches.value.size == 3 }
+        clearFromAnotherDevice(model)
+        assertOnlyTheNewerRowIsShown(model)
+        for (name in names) {
+            val text = file(name).readText()
+            assertTrue("$name keeps the newer row", "\"after\"" in text)
+            assertFalse("$name holds a cleared row", "\"old\"" in text || "\"wrong\"" in text)
+        }
+        assertFalse("an older damaged copy goes", file("watch-history.json.corrupt-2").exists())
+        others.forEach { (name, text) -> assertEquals("$name is not touched", text, file(name).readText()) }
+    }
+
+    @Test
+    fun aClearRemovesTheRowsFromTheSealedFilesAndTheirSecondFiles() {
+        for (end in listOf("", ".later")) {
+            seal(SealedPersonalBlob.WATCH_HISTORY_FILE + end, rowsJson())
+            seal(SealedPersonalBlob.RECENT_WATCHES_FILE + end, recentsJson())
+        }
+        file(SealedFurthest.FILE_NAME).writeBytes(
+            SealedFurthest.seal(mapOf("old" to 300_000L, "wrong" to 300_000L, "after" to 300_000L), SealedFurthest.keystoreKey()),
+        )
+        val model = unlocked()
+        until("the files load") { model.watchHistory.value.size == 3 && model.recentWatches.value.size == 3 }
+        clearFromAnotherDevice(model)
+        assertOnlyTheNewerRowIsShown(model)
+        val files = dir.listFiles()!!.filter { ".sealed" in it.name && it.name != "music-state.sealed" }
+        for (sealed in files) {
+            val text = open(sealed.name).orEmpty()
+            assertFalse("${sealed.name} holds a cleared row", "\"old\"" in text || "\"wrong\"" in text)
+        }
+        assertSealed("after")
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+    }
+
+    @Test
+    fun aSealedFileThatOpensAfterTheClearBringsNoClearedRowBack() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        FakeKeyStore.down = true
+        val model = unlocked()
+        settle()
+        clearFromAnotherDevice(model)
+        FakeKeyStore.down = false
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+        clearFromAnotherDevice(model)
+        for (name in sealedNames.take(2)) assertFalse("$name holds a cleared row", "\"old\"" in open(name).orEmpty())
+    }
+
+    @Test
+    fun aClearDuringTheUnlockLoadBringsNoClearedRowBack() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        val model = AppModel(app).also { models += it }
+        settle()
+        // The unlock load has read the history and stops before it opens the recent watches.
+        val opens = AtomicInteger()
+        val halfway = CountDownLatch(1)
+        val goOn = CountDownLatch(1)
+        FakeKeyStore.onKey = { alias ->
+            if (alias == "peartube.personal-state.v1" && opens.incrementAndGet() == 2) {
+                halfway.countDown()
+                goOn.await(20, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            setLocked(model, false)
+            assertTrue("the load is halfway", halfway.await(10, TimeUnit.SECONDS))
+            clearFromAnotherDevice(model)
+        } finally {
+            goOn.countDown()
+            FakeKeyStore.onKey = {}
+        }
+        until("the load ends") { "after" in model.watchHistory.value && model.recentWatches.value.isNotEmpty() }
+        assertOnlyTheNewerRowIsShown(model)
+        relock(model)
+        assertOnlyTheNewerRowIsShown(model)
+    }
+
+    @Test
+    fun aTitleWatchedAgainAfterTheClearStays() {
+        seal(SealedPersonalBlob.WATCH_HISTORY_FILE, rowsJson())
+        seal(SealedPersonalBlob.RECENT_WATCHES_FILE, recentsJson())
+        val model = unlocked()
+        settle()
+        clearFromAnotherDevice(model)
+        watch(model, "old")
+        clearFromAnotherDevice(model)
+        assertEquals(setOf("old", "after"), model.watchHistory.value.keys)
+        assertEquals(setOf("old", "after"), model.recentWatches.value.map { it.id }.toSet())
+        assertSealed("old")
     }
 
     // Sealed files that will not open.

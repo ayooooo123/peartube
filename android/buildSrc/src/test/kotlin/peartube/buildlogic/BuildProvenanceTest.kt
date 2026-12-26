@@ -15,17 +15,23 @@ class BuildProvenanceTest {
 
     private fun git(dir: File, vararg args: String) {
         val p = ProcessBuilder(listOf("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid") + args)
-            .directory(dir).redirectErrorStream(true).start()
+            .directory(dir).redirectErrorStream(true)
+            .apply { environment()["GIT_COMMITTER_DATE"] = "1700000000 +0000" }
+            .start()
         val out = p.inputStream.bufferedReader().readText()
         check(p.waitFor() == 0) { "git ${args.joinToString(" ")}: $out" }
     }
 
     private fun project() = ProjectBuilder.builder().withProjectDir(temp.newFolder("project")).build()
 
+    // By name, so that this test also compiles and fails on code without the commit time.
+    private fun timeOf(rev: SourceRevision) = rev.javaClass.methods.firstOrNull { it.name == "getTimeMs" }?.invoke(rev)
+
     @Test
     fun aTreeWithoutGitHasNoCommit() {
         val rev = project().sourceRevision(temp.newFolder("plain"))
         assertEquals("", rev.commit)
+        assertEquals(0L, timeOf(rev))
         assertFalse(rev.modified)
     }
 
@@ -44,6 +50,7 @@ class BuildProvenanceTest {
 
         File(repo, "a.txt").writeText("b")
         val edited = project.sourceRevision(repo)
+        assertEquals("the time is the commit's, whenever the build runs", 1_700_000_000_000L, timeOf(clean))
         assertEquals(clean.commit, edited.commit)
         assertTrue(edited.modified)
 

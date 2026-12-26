@@ -3,8 +3,11 @@ package peartube.buildlogic
 import org.gradle.api.Project
 import java.io.File
 
-/** The commit a build comes from. [commit] is empty when git or the repository is missing; the apps show "unknown". */
-class SourceRevision(val commit: String, val modified: Boolean)
+/**
+ * The commit a build comes from. [commit] is empty when git or the repository is missing; the apps show "unknown".
+ * [timeMs] is the date of the commit, not of the build, so the same commit always builds the same app; 0 without one.
+ */
+class SourceRevision(val commit: String, val modified: Boolean, val timeMs: Long = 0L)
 
 private val SHORT_HASH = Regex("^[0-9a-f]{7,40}$")
 
@@ -30,7 +33,9 @@ fun Project.sourceRevision(dir: File): SourceRevision {
         ?: return SourceRevision("", false)
     if (File(root).canonicalFile != dir.canonicalFile) return SourceRevision("", false)
     // --untracked-files=all overrides a status.showUntrackedFiles=no setting that would hide new files.
-    return SourceRevision(commit, git("status", "--porcelain", "--untracked-files=all")?.isEmpty() != true)
+    val modified = git("status", "--porcelain", "--untracked-files=all")?.isEmpty() != true
+    val seconds = git("show", "--no-patch", "--format=%ct", "HEAD")?.toLongOrNull() ?: 0L
+    return SourceRevision(commit, modified, seconds * 1000L)
 }
 
 /**

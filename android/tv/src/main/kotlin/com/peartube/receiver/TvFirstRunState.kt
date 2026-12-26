@@ -14,6 +14,7 @@ import com.peartube.app.Status
 import com.peartube.app.VaultStatus
 import com.peartube.app.WatchProgress
 import com.peartube.app.parseCandidatePairUri
+import com.peartube.shared.WatchClear
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -1491,6 +1492,8 @@ interface TvRemoteAccountSyncHost {
     suspend fun fetchAccountState(): AccountState
     fun onSettingsUpdated(next: Settings)
     suspend fun openChannelUri(uri: String)
+    /** The watch history was cleared on some device: removes the rows that [state] names from this TV. */
+    suspend fun onWatchCleared(state: AccountState) {}
     fun onWatchHistoryUpdated(next: Map<String, WatchProgress>)
     fun onNetworkPrefsAppliedLocally(next: Settings)
     suspend fun reopenNodeForNetworkPrefs(
@@ -1524,6 +1527,13 @@ class TvRemoteAccountSyncCoordinator(
 
     fun bumpAccountEpoch(): Long = accountEpoch.incrementAndGet()
 
+    private val historyClears = AtomicInteger(0)
+
+    /** The history was cleared here: a sync that read the account before that must not bring its rows back. */
+    fun onHistoryClearedHere() {
+        historyClears.incrementAndGet()
+    }
+
     fun currentToken(): TvAccountSyncToken {
         val state = host.currentFirstRunState()
         val status = host.currentStatus()
@@ -1555,6 +1565,7 @@ class TvRemoteAccountSyncCoordinator(
         }
         if (!isTokenCurrent(snapshotToken)) return
         if (host.isVaultLocked()) return
+        val clearsBefore = historyClears.get()
         val remote = runCatching { host.fetchAccountState() }.getOrNull() ?: return
         if (!isTokenCurrent(snapshotToken)) {
             if (TvFirstRunLogic.shouldDeferRemoteNetworkReopen(host.currentFirstRunState())) {
@@ -1589,13 +1600,15 @@ class TvRemoteAccountSyncCoordinator(
             }
 
             if (!isTokenCurrent(snapshotToken)) return
-            val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(
-                host.currentWatchHistory(),
-                remote.watchHistory,
-            )
-            if (watchChanged) {
-                if (!isTokenCurrent(snapshotToken)) return
-                host.onWatchHistoryUpdated(mergedWatch)
+            if (historyClears.get() == clearsBefore) host.onWatchCleared(remote)
+            if (!isTokenCurrent(snapshotToken)) return
+            // Checked again: the person can clear while the line above works on the files.
+            if (historyClears.get() == clearsBefore) {
+                val (mergedWatch, watchChanged) = TvStateLogic.mergeWatchHistory(
+                    host.currentWatchHistory(),
+                    remote.watchHistory,
+                )
+                if (watchChanged) host.onWatchHistoryUpdated(mergedWatch)
             }
 
             remote.networkPrefs?.let { prefs ->
@@ -1714,6 +1727,7 @@ internal interface TvLinkingAndSyncStateCallbacks {
     fun onPairStatusUpdated(status: PairStatus) {}
     fun onAccountSyncStatusUpdated(status: AccountSyncStatus) {}
     fun onSettingsUpdated(next: Settings)
+    suspend fun onWatchCleared(state: AccountState) {}
     fun onWatchHistoryUpdated(next: Map<String, WatchProgress>)
     fun onNetworkPrefsAppliedLocally(next: Settings)
     fun onNodeStatusAndApiUpdated(status: Status, apiUrl: String?)
@@ -1774,6 +1788,7 @@ internal class TvLinkingAndSyncWiring(
             override suspend fun openChannelUri(uri: String) {
                 engine.openUri(uri)
             }
+            override suspend fun onWatchCleared(state: AccountState) = callbacks.onWatchCleared(state)
             override fun onWatchHistoryUpdated(next: Map<String, WatchProgress>) =
                 callbacks.onWatchHistoryUpdated(next)
             override fun onNetworkPrefsAppliedLocally(next: Settings) =
@@ -2144,6 +2159,12 @@ class TvFirstRunAccountActions(
             preLinkStandaloneItemCount = obj.optInt("standaloneItemCount", 0).coerceAtLeast(0)
             preLinkWasStandalone = obj.optBoolean("fromStandalone", false)
         }
+    }
+
+    /** Removes cleared rows from the kept copy of the history from before the link. Call on [diskIo]. */
+    fun cutKeptGuestSnapshot(clear: WatchClear): Boolean {
+        preLinkWatchSnapshot = clear.rows(preLinkWatchSnapshot)
+        return clear.cutFile(keptGuestSnapshotFile) { (it as? JSONObject)?.optJSONObject("watch") }
     }
 
     fun clearKeptGuestSnapshot() {

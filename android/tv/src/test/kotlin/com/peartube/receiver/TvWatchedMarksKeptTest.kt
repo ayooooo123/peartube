@@ -207,6 +207,35 @@ class TvWatchedMarksKeptTest {
     }
 
     @Test
+    fun aDamagedSecondFileIsKeptAndTheMainFileStillWorks() {
+        sealOld()
+        val later = File(dir, "${sealed.name}.later")
+        val bytes = SealedFurthest.seal(mapOf("lib:later" to 30_000L), FakeKeyStore.key).also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+        later.writeBytes(bytes)
+        val model = unlocked()
+        assertEquals(old, model.chapterFurthest.value)
+        watch(model, "lib:new")
+        assertEquals(old + ("lib:new" to 45_000L), onDisk())
+        assertArrayEquals("the damaged second file is untouched", bytes, later.readBytes())
+        assertEquals(old + ("lib:new" to 45_000L), unlocked().chapterFurthest.value)
+    }
+
+    @Test
+    fun aClearDuringTheUnlockLoadBringsNoMarkBack() {
+        sealOld()
+        val model = start()
+        // The load runs on the disk thread; this thread has not taken its result yet.
+        model.setVaultStatusForTest(VaultStatus(configured = true, locked = false))
+        model.clearRecentWatchHistory()
+        settle(model)
+        settle(model)
+        assertEquals(emptyMap<String, Long>(), model.chapterFurthest.value)
+        assertEquals(emptyList<String>(), dir.list()!!.filter { "furthest" in it })
+        watch(model, "lib:new")
+        assertEquals("a mark made after the clear stays", mapOf("lib:new" to 45_000L), unlocked().chapterFurthest.value)
+    }
+
+    @Test
     fun clearingTheHistoryRemovesEveryMark() {
         sealed.writeBytes(ByteArray(40))
         val model = unlocked()

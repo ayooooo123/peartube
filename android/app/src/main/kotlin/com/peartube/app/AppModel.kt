@@ -33,6 +33,7 @@ import com.peartube.shared.SealedFurthestStore
 import com.peartube.shared.SealedPersonalBlob
 import com.peartube.shared.SealedSnapshot
 import com.peartube.shared.SimilarTitlesLogic
+import com.peartube.shared.WatchClear
 import com.peartube.shared.WorkerException
 import com.peartube.shared.formatBytes
 import com.peartube.shared.isP2PMediaTarget
@@ -1294,6 +1295,7 @@ class AppModel(private val app: Application) {
 
     /** Everything the user asked to keep on this device, with how much of each is held now. */
     val pinnedItems = MutableStateFlow<List<PinnedItem>>(emptyList())
+    private val watchClear = WatchClear()
     private val historyFile = AtomicFile(File(dataDir, "watch-history.json"))
     val watchHistory = MutableStateFlow(loadWatchHistory())
     private val likedSongsStore = SongCollectionFileStore(File(dataDir, "liked-songs.json"))
@@ -1316,8 +1318,8 @@ class AppModel(private val app: Application) {
     private val sealedFurthest = SealedFile.furthest(dataDir)
     private var furthestWhole = false
     private val furthestStore = SealedFurthestStore(write = { sealedFurthest.save(it, furthestWhole) })
-    private val sealedHistory = SealedFile.watchHistory(dataDir)
-    private val sealedRecentWatches = SealedFile.recentWatches(dataDir)
+    private val sealedHistory = SealedFile.watchHistory(dataDir, watchClear)
+    private val sealedRecentWatches = SealedFile.recentWatches(dataDir, watchClear)
 
     /** True while memory holds all that the sealed file holds; until then a write merges and never replaces. */
     @Volatile private var historyWhole = false
@@ -1331,7 +1333,6 @@ class AppModel(private val app: Application) {
     private var lastMusicSyncAt = 0L
     private var lastMusicSyncTrackKey = ""
     private val appliedAccessKeyIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
-    @Volatile private var applyingRemoteSync = false
 
     val loopbackApi = LoopbackApi { status.value?.apiUrl }
     val acquireJobs = MutableStateFlow<List<AcquireJob>>(emptyList())
@@ -2599,7 +2600,7 @@ class AppModel(private val app: Application) {
         }
     }
 
-    private fun loadWatchHistory(): Map<String, WatchProgress> = readPlainHistory(historyFile).value
+    private fun loadWatchHistory(): Map<String, WatchProgress> = watchClear.rows(readPlainHistory(historyFile).value)
 
     private fun historyFurthest(history: Map<String, WatchProgress>): Map<String, Long> =
         buildMap { for ((k, p) in history) if (p.furthestMs > 0L) put(k, p.furthestMs) }
@@ -2631,8 +2632,9 @@ class AppModel(private val app: Application) {
             }
         } ?: return
         if (!vaultStatus.value.configured || vaultStatus.value.locked) return
-        val diskHistory = loaded.first.value.orEmpty()
-        val diskRecent = loaded.second.value.orEmpty()
+        // A clear may have come while the files were read.
+        val diskHistory = watchClear.rows(loaded.first.value.orEmpty())
+        val diskRecent = watchClear.recents(loaded.second.value.orEmpty())
         if (diskHistory.isNotEmpty()) {
             // The watched marks may have loaded first, when this history was not there to raise.
             val mergedHistory = WatchProgress.withFurthest(
@@ -2680,7 +2682,9 @@ class AppModel(private val app: Application) {
     ) {
         if (positionMs <= 0 && !atStart) return
         val now = System.currentTimeMillis()
-        val progress = WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, now)
+        val watchedAt = watchClear.stamp(now)
+        val progress =
+            WatchProgress.next(watchHistory.value[entry.key], entry.key, entry.id, positionMs, durationMs ?: 0L, watchedAt)
         val locked = vaultStatus.value.locked
         val vaulted = vaultStatus.value.configured
         if (!locked) {
@@ -5977,7 +5981,7 @@ class AppModel(private val app: Application) {
                 if (loaded.isNotEmpty()) {
                     withContext(Dispatchers.Main.immediate) {
                         if (!(vaultStatus.value.configured && vaultStatus.value.locked) && _recentWatches.value.isEmpty()) {
-                            _recentWatches.value = loaded
+                            _recentWatches.value = watchClear.recents(loaded)
                         }
                     }
                 }
@@ -5988,7 +5992,7 @@ class AppModel(private val app: Application) {
                         withContext(personalStateIo) { sealedRecentWatches.save(items.value, items.whole) }
                     }
                 } else {
-                    saveRecentWatchesToDisk(items.value)
+                    withContext(personalStateIo) { saveRecentWatchesToDisk(watchClear.recents(items.value)) }
                 }
             }
         }
@@ -6008,7 +6012,7 @@ class AppModel(private val app: Application) {
                     continue
                 }
                 val json = JSONObject()
-                history.value.forEach { (key, progress) -> json.put(key, progress.json()) }
+                watchClear.rows(history.value).forEach { (key, progress) -> json.put(key, progress.json()) }
                 var stream: java.io.FileOutputStream? = null
                 try {
                     stream = historyFile.startWrite()
@@ -7761,8 +7765,9 @@ class AppModel(private val app: Application) {
                 val k = spec.key.lowercase(Locale.ROOT)
                 if (k.isNotBlank()) mergedSources[k] = spec.copy(key = k)
             }
-            val mergedWatch = SealedPersonalBlob.mergeWatchHistory(diskWatch.value, watchHistory.value)
-            val mergedRecentWatches = SealedPersonalBlob.mergeRecentWatches(diskRecentWatches.value, _recentWatches.value)
+            val mergedWatch = watchClear.rows(SealedPersonalBlob.mergeWatchHistory(diskWatch.value, watchHistory.value))
+            val mergedRecentWatches =
+                watchClear.recents(SealedPersonalBlob.mergeRecentWatches(diskRecentWatches.value, _recentWatches.value))
             if (mergedWatch != watchHistory.value) {
                 watchHistory.value = mergedWatch
             }
@@ -10562,8 +10567,8 @@ class AppModel(private val app: Application) {
         )
     }
 
+    /** Only a change that the person makes calls this and [pushAccountDelete]; what a sync applies is not sent back. */
     private fun pushAccountPut(key: String, value: JSONObject) {
-        if (applyingRemoteSync) return
         // A refused write is sealed again only for the account that sent it (Worker.vaultSealPending).
         val owner = vaultStatus.value.sealPublicKey
         scope.launch {
@@ -10595,7 +10600,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun pushAccountDelete(key: String) {
-        if (applyingRemoteSync) return
         // A refused delete is sealed again only for the account that sent it (Worker.vaultSealPending).
         val owner = vaultStatus.value.sealPublicKey
         scope.launch {
@@ -10626,7 +10630,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun syncSettingsDiffToAccount(prev: Settings, next: Settings) {
-        if (applyingRemoteSync) return
         if (vaultStatus.value.configured && vaultStatus.value.locked) return
         val prevByKey = prev.sources.associateBy { it.key.lowercase(Locale.ROOT) }
         val nextByKey = next.sources.associateBy { it.key.lowercase(Locale.ROOT) }
@@ -10663,7 +10666,6 @@ class AppModel(private val app: Application) {
     }
 
     private fun syncMusicStateToAccount(snapshot: MusicState) {
-        if (applyingRemoteSync) return
         if (!snapshot.hasQueue && !snapshot.finished) return
         val currentTrackKey = snapshot.currentTrack?.key.orEmpty()
         if (currentTrackKey.isBlank() && !snapshot.finished) return
@@ -10763,25 +10765,42 @@ class AppModel(private val app: Application) {
         if (vaultStatus.value.locked || pendingVaultLock) return
         val localSnapshot = buildAccountLocalSnapshot()
         val plan = runCatching { worker.accountMergePlan(localSnapshot) }.getOrNull() ?: return
-        applyingRemoteSync = true
-        try {
-            applyRemoteSourcesPlan(plan.sources)
-            applyRemoteWatchHistoryPlan(plan.watchHistory)
-            plan.musicState.apply?.let { music.applyRemoteState(it, entries.value) }
-            applyRemoteDiscoverCreatorsPlan(plan.discoverCreators)
-            applyRemoteAccessKeysPlan(plan.accessKeys)
-            plan.soulseek.apply?.let { mergeRemoteSoulseek(it) }
-            if (plan.visitedShelves.changed) {
-                visitedShelves.value = plan.visitedShelves.list
-                persistVisitedShelves(plan.visitedShelves.list)
-            }
-            plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
-        } finally {
-            applyingRemoteSync = false
+        applyRemoteSourcesPlan(plan.sources)
+        applyWatchClear(plan.watchCleared)
+        applyRemoteWatchHistoryPlan(plan.watchHistory)
+        plan.musicState.apply?.let { music.applyRemoteState(it, entries.value) }
+        applyRemoteDiscoverCreatorsPlan(plan.discoverCreators)
+        applyRemoteAccessKeysPlan(plan.accessKeys)
+        plan.soulseek.apply?.let { mergeRemoteSoulseek(it) }
+        if (plan.visitedShelves.changed) {
+            visitedShelves.value = plan.visitedShelves.list
+            persistVisitedShelves(plan.visitedShelves.list)
         }
-        // Album art parses URLs and writes a file per record, which held the main thread for seconds. It pushes
-        // nothing back to the account, so it also needs no place in the window that holds back pushes.
+        plan.networkPrefs.apply?.let { mergeRemoteNetworkPrefs(it, unlockVaultKey = unlockVaultKey) }
+        // Album art parses URLs and writes a file per record, which held the main thread for seconds.
         withContext(albumArtIo) { mergeRemoteAlbumArt(plan.albumArt) }
+    }
+
+    /** Another device cleared the watch history: the rows that the engine names go from memory and from every file. */
+    private suspend fun applyWatchClear(cleared: WatchClear.Answer) {
+        if (!watchClear.follow(cleared)) return
+        watchHistory.value = watchClear.rows(watchHistory.value)
+        _recentWatches.value = watchClear.recents(_recentWatches.value)
+        refreshBecauseYouWatchedShelves(force = true)
+        val filesDone = withContext(personalStateIo) {
+            listOf(
+                watchClear.cutFile(historyFile.baseFile),
+                watchClear.cutFile(recentWatchesFile.baseFile) { (it as? JSONObject)?.optJSONArray("items") },
+                sealedHistory.removeCut(cleared.limit),
+                sealedRecentWatches.removeCut(cleared.limit),
+            ).all { it }
+        }
+        val gone = watchClear.droppedTitles(kept = watchHistory.value.keys + _recentWatches.value.flatMap { listOf(it.id, it.entryKey) })
+        val marksDone = withContext(furthestIo) {
+            furthestStore.forget(gone)
+            SealedFile.removeMarks(sealedFurthest, gone)
+        }
+        if (filesDone && marksDone) watchClear.finish(cleared, gone)
     }
 
     private suspend fun applyRemoteSourcesPlan(plan: AccountSourcesMergePlan) {
@@ -12234,8 +12253,9 @@ class AppModel(private val app: Application) {
         return Triple(emptyList(), "", "")
     }
 
-    private fun upsertRecentWatchEntry(entry: RecentWatchEntry, persistNow: Boolean = true) {
+    private fun upsertRecentWatchEntry(watched: RecentWatchEntry, persistNow: Boolean = true) {
         if (vaultStatus.value.configured && vaultStatus.value.locked) return
+        val entry = watched.copy(watchedAtMs = watchClear.stamp(watched.watchedAtMs))
         val prevBywIds = _becauseYouWatchedShelves.value.map { it.id }
         val updated = RecentWatchStoreLogic.upsert(_recentWatches.value, entry)
         _recentWatches.value = updated
@@ -12423,7 +12443,7 @@ class AppModel(private val app: Application) {
             existing.copy(
                 positionMs = positionMs.coerceAtLeast(0L),
                 durationMs = if (durationMs > 0L) durationMs else existing.durationMs,
-                watchedAtMs = now,
+                watchedAtMs = watchClear.stamp(now),
             ),
             atStart = atStart,
         )

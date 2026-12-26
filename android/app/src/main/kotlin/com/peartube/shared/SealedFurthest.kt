@@ -140,6 +140,12 @@ class SealedFurthestStore(
         held = null
     }
 
+    /** Forgets the marks of [titles]. The caller does the same to the file. */
+    @Synchronized fun forget(titles: Set<String>) {
+        saved = saved?.minus(titles)
+        pending = pending - titles
+    }
+
     /**
      * Before or at a vault lock: write what is pending, then forget both maps. When that write fails or more raises
      * arrive while it runs, the remaining raises stay only as sealed bytes in memory until the next [load]. If the key

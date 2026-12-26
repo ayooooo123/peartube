@@ -5464,18 +5464,25 @@ final class AppModel: ObservableObject {
             // then reopen cleanly in the canonical `node/` store with `masterSeed` only.
             await start(masterSeed: resolvedSeed, transientMnemonic: mnemonic)
             resolvedChannelKey = status.string("channel")
-            if !resolvedChannelKey.isEmpty {
-                settings.tracker = resolvedChannelKey
-                settings.mnemonic = ""
-                try saveSettingsToDisk(settings)
-                await start(masterSeed: resolvedSeed)
+            // A start that runs but resolves no channel leaves nothing to reopen: fail the restore here, before the
+            // canonical reopen and the completion mark, so the welcome screen stays up and the words can be tried again.
+            guard !resolvedChannelKey.isEmpty else {
+                throw AppFailure(error ?? "The words did not resolve a channel. Try again.")
             }
+            settings.tracker = resolvedChannelKey
+            settings.mnemonic = ""
+            try saveSettingsToDisk(settings)
+            await start(masterSeed: resolvedSeed)
         } else {
             await start(masterSeed: resolvedSeed)
             resolvedChannelKey = status.string("channel")
         }
         if firstAccount {
-            guard running else { throw AppFailure(error ?? "The account did not open. Try again.") }
+            // A running worker alone is not a restored account: a start that resolved no channel has to fail, so the
+            // welcome screen stays up for another try.
+            guard running, !resolvedChannelKey.isEmpty else {
+                throw AppFailure(error ?? "The account did not open. Try again.")
+            }
             try saveSettingsToDisk(settings)
         }
         markOnboardingCompleted()

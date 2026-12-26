@@ -221,6 +221,18 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
     }
 
+    /// A start that runs but resolves no channel leaves nothing to reopen: the restore fails and the welcome screen stays.
+    func testRestoreWithARecoveryPhraseFailsWhenTheEngineResolvesNoChannel() async throws {
+        let model = try await onboardingModel(holdsWords: false)
+
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertFalse(restored, "A start that resolves no channel is not a restore")
+        XCTAssertNotNil(model.pairError, "The welcome screen shows why")
+        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+    }
+
     func testRestoreWithARecoveryPhraseSendsNoMark() async throws {
         let model = try await onboardingModel(holdsWords: true)
 

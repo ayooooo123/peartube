@@ -127,6 +127,11 @@ const rows = [
   }
 ]
 
+const shows = (job, want) =>
+  Object.entries(want).every(([key, value]) =>
+    value instanceof RegExp ? value.test(String(job[key])) : (job[key] ?? null) === value
+  )
+
 function assertShows(job, want, label) {
   for (const [key, value] of Object.entries(want)) {
     if (value instanceof RegExp) assert.match(String(job[key]), value, `${label}: ${key}`)
@@ -171,8 +176,9 @@ test(
     }
     const jobOf = (row) => acquirer.get(ids.get(row))
 
-    // Several stall timeouts in, and before the first piece: each torrent says what it waits for.
-    await sleep(STALL * 4)
+    // A fixed sleep is timing-fragile: a loaded host can stretch it past the peer wait, and the wait state is
+    // then already gone. Poll for it instead, bounded by the leash, and assert the state in the same tick.
+    await waitFor(() => rows.every((row) => shows(jobOf(row), row.waiting)), PEER_WAIT)
     for (const row of rows) assertShows(jobOf(row), row.waiting, `${row.name} while waiting`)
 
     // The first piece lands on the reader opened at the start, and the job shows the rate instead.

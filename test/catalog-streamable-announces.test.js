@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { createCatalog } from '../src/node/catalog.js'
+import { entryOwnedBytes, entryOwnedWhole } from '../src/node/blobs.js'
 import { createCatalogCache } from '../src/node/catalog-cache.js'
 import { createNode } from '../src/index.js'
 
@@ -56,6 +57,8 @@ function makeMockCatalogCtx(rawEntries) {
       blobDisc: (hex) => ({ hex, buf: Buffer.from(hex, 'hex') }),
       resolveVideoKey: () => null,
       entryCachedBytes: async () => 0,
+      isWholeOwned: (entry) => entryOwnedWhole(entry, undefined),
+      ownedHeldBytes: (entry) => entryOwnedBytes(entry, undefined),
       isHeldBlob: () => false,
       isPinnedKey: () => false,
       setAlternates: () => {},

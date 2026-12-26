@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCatalog } from '../src/node/catalog.js'
+import { entryOwnedBytes, entryOwnedWhole } from '../src/node/blobs.js'
 
 const SIZE = 28_000_000
 const SOURCE_KEY = '1'.repeat(64)
@@ -76,6 +77,8 @@ export function makeAvailabilityCtx(specs) {
       blobDisc: (hex) => ({ hex, buf: Buffer.from(hex, 'hex') }),
       resolveVideoKey: () => null,
       entryCachedBytes: async (core, entry) => cachedByHex.get(entry.blobs) || 0,
+      isWholeOwned: (entry) => entryOwnedWhole(entry, ownedBlobs.get(entry.blobs)),
+      ownedHeldBytes: (entry) => entryOwnedBytes(entry, ownedBlobs.get(entry.blobs)),
       isHeldBlob: () => false,
       isPinnedKey: () => false,
       setAlternates: () => {},

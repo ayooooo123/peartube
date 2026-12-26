@@ -215,10 +215,13 @@ export function createCatalog(ctx) {
       const owned = ctx.blobs.ownedBlobs.get(entry.blobs)
       let cached = 0
       let usage
-      // An owned core that ends before the file does (a cut-short write) does not hold it.
-      const whole = owned && owned.length >= entry.blob.blockOffset + entry.blob.blockLength
+      // An owned core that ends before the file does (a write cut short) does not hold it, even when every block
+      // it names is present: the last block may be shorter than the announce claims.
+      const whole = ctx.blobs.isWholeOwned(entry)
       if (whole) {
         cached = entry.size
+      } else if (owned) {
+        cached = ctx.blobs.ownedHeldBytes(entry)
       } else {
         const core = ctx.blobs.blobCores.get(entry.blobs)
         const meta = ctx.blobs.cachedBlobs.get(entry.blobs)
@@ -519,9 +522,9 @@ export function createCatalog(ctx) {
         title: entry.title,
         size: entry.size,
         sha256: entry.sha256,
-        local: ctx.blobs.isOwnedBlob(entry.blobs),
+        local: ctx.blobs.isWholeOwned(entry),
         pinned: ctx.blobs.isPinnedKey(key),
-        cachedBytes: await ctx.blobs.entryCachedBytes(ctx.blobs.blobCores.get(entry.blobs), entry),
+        cachedBytes: await ctx.blobs.heldBytes(entry),
         private: false,
         epoch: 0,
         locked: false,

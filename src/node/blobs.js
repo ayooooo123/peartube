@@ -38,6 +38,31 @@ async function sha256StateApi() {
 // How often the running state is checkpointed to the job: the gap re-read on resume is at most this plus one write batch.
 const HASH_CHECKPOINT = 64 * 1024 * 1024
 
+// Bytes of `entry`'s span a core holds, given the `blocks` of its span present and the core's total byte length.
+// The block count alone is not enough: a core that ends before the file does (a write cut short) holds fewer bytes
+// than the announce claims, and the last block of a cut-short write is shorter than the announce says. A span the
+// core holds whole reports the entry's size.
+export function heldSpanBytes(entry, blocks, coreByteLength) {
+  const b = entry?.blob
+  if (!b || !(b.blockLength > 0) || !(b.byteLength > 0)) return 0
+  const present = Math.max(0, Math.min(b.blockLength, blocks))
+  const start = Number(b.byteOffset) || 0
+  const avail = Math.max(0, Math.min(b.byteLength, (Number(coreByteLength) || 0) - start))
+  if (present >= b.blockLength && avail >= b.byteLength) return entry.size
+  const frac = Math.min(present / b.blockLength, avail / b.byteLength)
+  return Math.min(entry.size, Math.round(frac * entry.size))
+}
+
+// The bytes of an owned core this node holds of the entry, cut short or whole.
+export function entryOwnedBytes(entry, owned) {
+  return owned ? heldSpanBytes(entry, owned.length - entry.blob.blockOffset, owned.byteLength) : 0
+}
+
+// An owned core is the whole file only when it holds every block the entry names and every byte it claims.
+export function entryOwnedWhole(entry, owned) {
+  return Boolean(owned) && entry.size > 0 && entryOwnedBytes(entry, owned) >= entry.size
+}
+
 // Whether the peers of an open core have told it their ranges, so a count of whole peers is a verdict. Each
 // peer that discovery found (`found`, public keys) has opened the core's channel, each peer has sent its sync
 // (Hypercore sends a peer's first ranges in the same batch), and no peer is longer than the local core, which
@@ -694,6 +719,7 @@ export async function createBlobs(ctx) {
       blob: {
         blockOffset: entry.blob.blockOffset,
         blockLength: entry.blob.blockLength,
+        byteOffset: Number(entry.blob.byteOffset) || 0,
         byteLength: Number(entry.blob.byteLength) || 0
       },
       size,
@@ -705,11 +731,12 @@ export async function createBlobs(ctx) {
     return { pinned: true }
   }
   const isPinnedKey = (key) => pins.has(key)
+  const isWholeOwned = (entry) => entryOwnedWhole(entry, ownedBlobs.get(entry.blobs))
+  const ownedHeldBytes = (entry) => entryOwnedBytes(entry, ownedBlobs.get(entry.blobs))
   // Bytes of a file this node holds now, without asking any peer.
   async function heldBytes(entry) {
-    return isOwnedBlob(entry.blobs)
-      ? entry.size
-      : entryCachedBytes(blobCores.get(entry.blobs), entry)
+    const owned = ownedBlobs.get(entry.blobs)
+    return owned ? ownedHeldBytes(entry) : entryCachedBytes(blobCores.get(entry.blobs), entry)
   }
   async function listPins() {
     const out = []
@@ -740,6 +767,7 @@ export async function createBlobs(ctx) {
             blob: {
               blockOffset: entry.blob.blockOffset,
               blockLength: entry.blob.blockLength,
+              byteOffset: Number(entry.blob.byteOffset) || 0,
               byteLength: Number(entry.blob.byteLength) || 0
             },
             size: Math.max(0, Number(entry.size) || 0)
@@ -1326,9 +1354,7 @@ export async function createBlobs(ctx) {
       }
       if (blocks <= 0) return 0
       if (usage) usage.blocks = blocks
-      return blocks >= blockLength
-        ? entry.size
-        : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))
+      return heldSpanBytes(entry, blocks, core.byteLength)
     }
     const meta = cachedBlobs.get(entry.blobs)
     if (!meta || meta.blocks <= 0 || meta.length <= blockOffset) return 0
@@ -1351,9 +1377,7 @@ export async function createBlobs(ctx) {
     }
     if (blocks <= 0) return 0
     if (usage) usage.blocks = blocks
-    return blocks >= blockLength
-      ? entry.size
-      : Math.min(entry.size, Math.round((blocks / blockLength) * entry.size))
+    return heldSpanBytes(entry, blocks, meta.byteLength)
   }
 
   const dbDir = join(storage, 'corestore', 'db')
@@ -3098,6 +3122,8 @@ export async function createBlobs(ctx) {
     warm,
     entryCachedBytes,
     heldBytes,
+    isWholeOwned,
+    ownedHeldBytes,
     entryHealth,
     setAlternates,
     keepCopy,

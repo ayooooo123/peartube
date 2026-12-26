@@ -747,13 +747,26 @@ final class AppModel: ObservableObject {
                 try await applyLaunchArguments()
                 var startSettings = settings.json
                 if found { startSettings["found"] = true }
-                status = try await worker.start(
+                var opened = try await worker.start(
                     storageDir: storage.node.path,
                     settings: startSettings,
                     masterSeed: masterSeed,
                     replaceAccount: replaceAccount
                 )
+                if replaceAccount && !found && settings.tracker.isEmpty {
+                    // Typed words join without a tracker. Confirm the normal open by key before the app sees or saves it.
+                    let channel = opened.string("channel")
+                    guard !channel.isEmpty else { throw AppFailure("The words did not resolve a channel. Try again.") }
+                    startSettings["tracker"] = channel
+                    opened = try await worker.start(
+                        storageDir: storage.node.path, settings: startSettings, masterSeed: masterSeed, replaceAccount: true
+                    )
+                    guard opened.string("channel").lowercased() == channel.lowercased() else {
+                        throw AppFailure("The account did not reopen. Try again.")
+                    }
+                }
                 if let reason = worker.closeReason { throw WorkerError(message: reason) }
+                status = opened
                 break
             } catch {
                 if worker.isClosed && workerRestartsLeft > 0 { continue }
@@ -5508,10 +5521,10 @@ final class AppModel: ObservableObject {
         // The engine saves the account inside this start; only then may the settings name its channel. Without a
         // channel key (typed words) the engine opens the channel of the seed.
         await start(masterSeed: resolvedSeed, replaceAccount: true)
-        let resolvedChannelKey = channelKey.isEmpty ? status.string("channel") : channelKey
-        // A running worker alone is not a restored account: a start that resolved no channel has to fail before
-        // anything is saved, so the welcome screen stays up for another try.
-        guard running, !resolvedChannelKey.isEmpty else {
+        let resolvedChannelKey = status.string("channel")
+        guard running, !resolvedChannelKey.isEmpty,
+            channelKey.isEmpty || resolvedChannelKey.lowercased() == channelKey.lowercased()
+        else {
             let reason = error ?? "The account did not open. Try again."
             settings = before
             // The refused start closed the engine: open the account that this device still has.

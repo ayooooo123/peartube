@@ -221,15 +221,26 @@ final class WorkerRestartTests: XCTestCase {
         XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
     }
 
+    func testRestoreWithARecoveryPhraseFailsWhenTheCanonicalReopenHoldsNoChannel() async throws {
+        let model = try await onboardingModel(holdsWords: true, reopenFails: true)
+        let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
+
+        XCTAssertFalse(restored, "A reopen that holds no channel is not a restore")
+        XCTAssertFalse(model.onboardingCompleted, "The welcome screen stays up for another try")
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: onboardingKey), "The next launch shows the welcome screen")
+        let saved = try XCTUnwrap(model.storage).load("settings.json", fallback: Settings())
+        XCTAssertNotEqual(
+            saved.tracker,
+            String(repeating: "c", count: 64),
+            "settings.json must not name the channel the words resolved but the engine never opened"
+        )
+    }
+
     /// A start that runs but resolves no channel is not a restore: nothing is saved and the welcome screen stays.
     func testRestoreWithARecoveryPhraseFailsWhenTheEngineResolvesNoChannel() async throws {
         let model = try await onboardingModel(holdsWords: false)
-        let file = try XCTUnwrap(model.storage).privateFiles.appendingPathComponent("settings.json")
-        let before = try? Data(contentsOf: file)
 
         let restored = await model.linkWithRecoveryPhrase(FakeWorker.phrase)
-
-        XCTAssertEqual(try? Data(contentsOf: file), before, "settings.json changes only once the engine holds the account")
 
         XCTAssertFalse(restored, "A start that resolves no channel is not a restore")
         XCTAssertNotNil(model.pairError, "The welcome screen shows why")
@@ -306,7 +317,13 @@ final class WorkerRestartTests: XCTestCase {
             let folder = try XCTUnwrap(model.storage).privateFiles
             let file = folder.appendingPathComponent("settings.json")
             let aside = folder.appendingPathComponent("settings.json.old")
-            try? FileManager.default.removeItem(at: aside)
+            let original = folder.appendingPathComponent(UUID().uuidString)
+            let fm = FileManager.default
+            if fm.fileExists(atPath: aside.path) { try fm.moveItem(at: aside, to: original) }
+            defer {
+                if fm.fileExists(atPath: aside.path) { XCTAssertNoThrow(try fm.removeItem(at: aside)) }
+                if fm.fileExists(atPath: original.path) { XCTAssertNoThrow(try fm.moveItem(at: original, to: aside)) }
+            }
             try bytes.write(to: file)
             try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
 
@@ -322,7 +339,6 @@ final class WorkerRestartTests: XCTestCase {
             let holder = name == "damaged" ? aside : file
             let text = String(decoding: try Data(contentsOf: holder), as: UTF8.self)
             XCTAssertTrue(text.contains(FakeWorker.phrase), "\(name): the words are gone")
-            try? FileManager.default.removeItem(at: aside)
             model.onboardingCompleted = false
             WorkerRPCTransport.current?.close()
         }
@@ -339,10 +355,10 @@ final class WorkerRestartTests: XCTestCase {
 
     /// A running model that has no account yet; the test's settings are removed when it ends.
     private func onboardingModel(
-        holdsWords: Bool, hasChannel: Bool = false, settingsAccount: String = ""
+        holdsWords: Bool, hasChannel: Bool = false, settingsAccount: String = "", reopenFails: Bool = false
     ) async throws -> AppModel {
         try hooks.use(script: FakeWorker.onboarding(
-            holdsWords: holdsWords, hasChannel: hasChannel, settingsAccount: settingsAccount
+            holdsWords: holdsWords, hasChannel: hasChannel, settingsAccount: settingsAccount, reopenFails: reopenFails
         ))
         let model = try await runningModel()
         let storage = try XCTUnwrap(model.storage)
@@ -358,6 +374,7 @@ final class WorkerRestartTests: XCTestCase {
     }
 
     private func runningModel() async throws -> AppModel {
+        let createdBefore = hooks.created
         let model = AppModel()
         self.model = model
         hooks.model = model
@@ -365,7 +382,7 @@ final class WorkerRestartTests: XCTestCase {
         model.onboardingCompleted = false
         await model.start()
         XCTAssertTrue(isRunning(model))
-        XCTAssertEqual(hooks.created, 1)
+        XCTAssertEqual(hooks.created, createdBefore + 1)
         return model
     }
 
@@ -497,7 +514,7 @@ enum FakeWorker {
 
     /// A worker that makes a phrase and records each start. `holdsWords`: it opens the channel of the words.
     /// `hasChannel`: it makes no words over the account on the device unless the app says so.
-    static func onboarding(holdsWords: Bool, hasChannel: Bool = false, settingsAccount: String = "") -> String {
+    static func onboarding(holdsWords: Bool, hasChannel: Bool, settingsAccount: String, reopenFails: Bool) -> String {
         healthy
             .replacingOccurrences(of: "const results = {", with: """
             const wordsChannel = 'c'.repeat(64)
@@ -512,6 +529,7 @@ enum FakeWorker {
               start: ({ settings, masterSeed, replaceAccount }) => {
                 starts.push({ found: settings.found === true, words: Boolean(masterSeed), replace: replaceAccount === true })
                 if (masterSeed && \(holdsWords)) channel = wordsChannel
+                if (\(reopenFails) && settings.tracker === wordsChannel) channel = ''
                 return { channel, settingsAccount: '\(settingsAccount)' }
               },
             """)

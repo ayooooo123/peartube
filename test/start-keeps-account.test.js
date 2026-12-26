@@ -181,6 +181,12 @@ const asked = (secret) => (a) => ({ ...secret(a), replaceAccount: true })
 // Every app: the engine saves the account, then the app its settings, then the claim that may wait for another device.
 const ORDERS = {
   link: [start(linked, asked(seedOf)), save(linked), claimSent(seedOf)],
+  'iPhone, restore': [
+    start(unnamed, asked(seedOf)),
+    start(linked, asked(seedOf)),
+    save(linked),
+    claimSent(seedOf)
+  ],
   'restore from typed words': [
     start(
       (a) => ({ tracker: '', mnemonic: a.mnemonic }),

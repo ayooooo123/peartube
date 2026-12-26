@@ -7019,6 +7019,13 @@ impl PearTube {
             cx.notify();
             return;
         }
+        let position_ms = self.music_position_ms();
+        self.music_audio.close_for_link(&mut self.music_queue, position_ms);
+        self.music_queue.save();
+        self.music_state = PlayerState::default();
+        self.music_seek = None;
+        self.music_dragging = None;
+        self.music_tick = None;
         self.settings = next_settings.clone();
         self.status = None;
         self.entries.clear();

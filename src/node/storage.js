@@ -1,9 +1,9 @@
 import b4a from 'b4a'
 import Hypercore from 'hypercore'
 import { getDiskUsage, getUsage } from 'rocksdb-usage'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { logger } from '#logger'
 import { openCorestore } from './corestore-open.js'
 import { LOCAL_DB_CF } from './local-db.js'
@@ -47,7 +47,17 @@ function countBitfieldPageBits(page, pageIndex, totalLength) {
 export async function createStorage(ctx, { open = openCorestore } = {}) {
   const { storage, worklet: isWorklet } = ctx.opts
   const csDir = join(storage, 'corestore')
-  const isNew = !existsSync(csDir)
+  // Exclusive-creation evidence: a non-recursive mkdir succeeds only for the caller that created the directory, so a
+  // second opener that creates and closes the store between a freshness check and the open cannot be read as fresh.
+  // A false "fresh" would say a missing list is expected, which is the delete this guard exists to stop.
+  mkdirSync(dirname(csDir), { recursive: true })
+  let isNew = false
+  try {
+    mkdirSync(csDir)
+    isNew = true
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err
+  }
   // The node owns its hypercore-storage so compaction and core lookups go through that instance, not Corestore internals.
   // App worklets keep RocksDB caches and open SST readers small: a 50 GB library rides the OS page cache instead of app RAM.
   const isMobileWorklet = isWorklet && os.platform() !== 'darwin'

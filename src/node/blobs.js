@@ -447,7 +447,7 @@ export async function createBlobs(ctx) {
   }
   // Copies this node keeps for its own channel (a mirror that took another channel's core instead of downloading
   // the file again): never cleared as cache. Private, beside settings.json.
-  const kept = createKeptCopies(storage)
+  const kept = createKeptCopies(storage, { isNew: ctx.storage.isNew })
   // A store that this start created holds no files yet, so its empty list is complete.
   if (ctx.storage.isNew && kept.isLost()) kept.settle([])
   function commitKeptChange(hex, on) {
@@ -484,9 +484,14 @@ export async function createBlobs(ctx) {
     settlingKept ||= (async () => {
       const { copies, complete } = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
-      // An answer that is missing a part is not the list: it stays unknown, and nothing is deleted.
-      if (!complete) return false
-      kept.settle([...copies, ...jobCopies()])
+      const found = [...copies, ...jobCopies()]
+      // A guest store has no channel namespace and no logs of its own, so there is no evidence to put the list
+      // together from: an unknown list stays unknown there, and nothing is deleted. A job on record is not evidence
+      // about the files on disk either. A whole answer that names copies does settle it - that is how a store whose
+      // list was lost gets its list back.
+      if (ctx.channel?.isGuest && kept.isLost()) return false
+      if (!complete || (kept.isLost() && found.length === 0)) return false
+      kept.settle(found)
       return true
     })()
       .catch((err) => {

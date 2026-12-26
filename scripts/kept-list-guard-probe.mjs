@@ -8,7 +8,7 @@
 //
 // Exit code is 1 when a saved copy was deleted, or when the control film was kept.
 import { randomBytes } from 'node:crypto'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -43,6 +43,60 @@ async function blocks(node, blobs) {
   const core = await node.blobCore(blobs)
   await core.ready()
   return core.count(0, core.length)
+}
+
+// The same file in bytes, so the reclaimed size can be read off beside the block count.
+async function bytes(node, blobs) {
+  const core = await node.blobCore(blobs)
+  await core.ready()
+  return core.byteLength
+}
+
+// A store that saved a copy without ever announcing it: keepCopy wrote the list, no append wrote a log entry, so the
+// rebuild from this device's own logs cannot name the copy. That is what a crash between the two leaves behind, and
+// what a guest store always has - and it is the construction the reviewers used, not a store whose log still names
+// the copy.
+async function buildUnloggedFixture({ guest = false } = {}) {
+  const testnet = await createTestnet(3)
+  const original = folder(guest ? 'guest-fixture' : 'unlogged-fixture')
+  let publisher = null
+  let phone = null
+  try {
+    publisher = await createNode({ storage: folder('publisher'), bootstrap: testnet.bootstrap })
+    await publisher.publish(
+      { id: 'imdb:tt9000011', title: 'Probe unlogged' },
+      Readable.from([randomBytes(BYTES)])
+    )
+    const sources = [{ key: publisher.status().channel, kind: 'channel', alias: 'Probe' }]
+    phone = await createNode({
+      storage: original,
+      bootstrap: testnet.bootstrap,
+      worklet: true,
+      sources,
+      guest
+    })
+    const hit = await until(async () => (await phone.search('imdb:tt9000011'))[0], 'imdb:tt9000011')
+    const op = await phone.findEntry(hit.key)
+    const core = await phone.blobCore(op.blobs)
+    await core.download({ start: 0, end: op.blob.blockLength }).done()
+    await phone.keepCopy(op.blobs)
+    const keptList = JSON.parse(readFileSync(join(original, LIST), 'utf8'))
+    if (!keptList.includes(op.blobs))
+      throw new Error('unlogged fixture: the saved copy is not in the list')
+    return {
+      original,
+      saved: op.blobs,
+      streamed: null,
+      streamedBlocks: 0,
+      streamedBytes: 0,
+      sources,
+      channel: phone.status().channel
+    }
+  } finally {
+    await phone?.close().catch(() => {})
+    await publisher?.close().catch(() => {})
+    await testnet.destroy()
+  }
 }
 
 // One storage holding a saved copy (listed by this device and kept) and a film that was only streamed whole.
@@ -84,11 +138,13 @@ async function buildFixture() {
       throw new Error('fixture: the saved copy is not in the list')
     // Counted here, on the fixture itself: opening the core in a case copy would make the ceiling skip it.
     const streamedBlocks = await blocks(phone, streamed.blobs)
+    const streamedBytes = await bytes(phone, streamed.blobs)
     return {
       original,
       saved: saved.blobs,
       streamed: streamed.blobs,
       streamedBlocks,
+      streamedBytes,
       sources,
       channel: phone.status().channel
     }
@@ -151,12 +207,35 @@ async function sparseLog(fixture) {
   }
 }
 
+// A copy of the fixture whose own channel log has lost every block: a log cut short and a log that was never used look
+// exactly alike on disk, so only the marker beside the list can say the list was written once.
+async function cutLog(fixture) {
+  const storage = folder('cut')
+  cpSync(fixture.original, storage, { recursive: true })
+  const node = await createNode({ storage, bootstrap: [], worklet: true, sources: fixture.sources })
+  try {
+    const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
+    await core.ready()
+    const length = core.length
+    await core.truncate(0)
+    await core.close().catch(() => {})
+    return { ...fixture, original: storage, sparseBlocks: length }
+  } finally {
+    await node.close().catch(() => {})
+  }
+}
+
 // Runs one cleanup path on a fresh copy of the fixture with one damage applied.
-async function measure({ original, saved, streamed, streamedBlocks, sources }, damage, path) {
+async function measure(
+  { original, saved, streamed, streamedBlocks, streamedBytes, sources },
+  damage,
+  path,
+  opts = {}
+) {
   const storage = folder('case')
   cpSync(original, storage, { recursive: true })
-  damage(storage, saved)
-  const node = await createNode({ storage, bootstrap: [], worklet: true, sources })
+  await damage(storage, saved)
+  const node = await createNode({ storage, bootstrap: [], worklet: true, sources, ...opts })
   try {
     let error = null
     try {
@@ -167,7 +246,9 @@ async function measure({ original, saved, streamed, streamedBlocks, sources }, d
     return {
       saved: await blocks(node, saved),
       controlBefore: streamedBlocks,
-      control: await blocks(node, streamed),
+      control: streamed ? await blocks(node, streamed) : null,
+      controlBytesBefore: streamedBytes,
+      controlBytes: streamed ? await bytes(node, streamed) : null,
       error
     }
   } finally {
@@ -177,6 +258,11 @@ async function measure({ original, saved, streamed, streamedBlocks, sources }, d
 
 const rows = []
 const fixture = await buildFixture()
+// The constructions the reviewers used, not the outcomes: a true guest has no logs at all, and a store whose list
+// names a copy its own logs never announced is what a crash between keepCopy and the append leaves behind. On these
+// fixtures the rebuild finds NOTHING, which is the shape that was measured as losing on main.
+const guestFixture = await buildUnloggedFixture({ guest: true })
+const unloggedFixture = await buildUnloggedFixture()
 for (const [name, damage] of Object.entries(CASES)) {
   for (const [pathName, path] of Object.entries(PATHS)) {
     const row = { case: name, path: pathName, ...(await measure(fixture, damage, path)) }
@@ -204,6 +290,125 @@ for (const [pathName, path] of Object.entries(PATHS)) {
     sparseBlocks: sparse.sparseBlocks,
     ...(await measure(
       sparse,
+      (dir) => {
+        rmSync(join(dir, LIST), { force: true })
+        rmSync(join(dir, BACKUP), { force: true })
+      },
+      path
+    ))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// Both list files replaced by directories: reading either one throws EISDIR, which the released code swallowed and
+// then treated as an empty ledger.
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'both list files are directories (EISDIR)',
+    path: pathName,
+    ...(await measure(
+      fixture,
+      (dir) => {
+        for (const name of [LIST, BACKUP]) {
+          rmSync(join(dir, name), { force: true, recursive: true })
+          mkdirSync(join(dir, name), { recursive: true })
+        }
+      },
+      path
+    ))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// A guest store: no channel namespace and no logs of its own, so there is no evidence to put the list together
+// from. Both paths must refuse, and the ledger must stay unknown.
+const guestCases = {
+  'guest store, both list files are directories': (dir) => {
+    for (const name of [LIST, BACKUP]) {
+      rmSync(join(dir, name), { force: true, recursive: true })
+      mkdirSync(join(dir, name), { recursive: true })
+    }
+  },
+  'guest store, both list files missing, one unfinished job': (dir) => {
+    rmSync(join(dir, LIST), { force: true })
+    rmSync(join(dir, BACKUP), { force: true })
+    writeFileSync(
+      join(dir, 'jobs.json'),
+      JSON.stringify([{ status: 'downloading', announce: { blobs: 'a'.repeat(64) } }])
+    )
+  }
+}
+for (const [name, damage] of Object.entries(guestCases)) {
+  for (const [pathName, path] of Object.entries(PATHS)) {
+    const row = {
+      case: name,
+      path: pathName,
+      ...(await measure(guestFixture, damage, path, { guest: true }))
+    }
+    row.ok = row.saved === 3
+    rows.push(row)
+  }
+}
+// The primary list reads as empty while the backup is whole: an empty list is not evidence that nothing is kept, so
+// the backup must still be read.
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'empty primary list beside a whole backup',
+    path: pathName,
+    ...(await measure(unloggedFixture, (dir) => writeFileSync(join(dir, LIST), '[]'), path))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// A former channel whose referrer metadata was dropped rather than cleared: the log still holds the announces this
+// device wrote, so it must still be read. migrate.js:60-63 recognises the same shape. The read-back below is the
+// control on the construction itself: a green row while the referrer is still readable would be an untested row.
+let referrerReadBack = 'not attempted'
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'log without a referrer, both list files missing',
+    path: pathName,
+    ...(await measure(
+      fixture,
+      async (dir) => {
+        rmSync(join(dir, LIST), { force: true })
+        rmSync(join(dir, BACKUP), { force: true })
+        const node = await createNode({
+          storage: dir,
+          bootstrap: [],
+          worklet: true,
+          sources: fixture.sources
+        })
+        try {
+          const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
+          await core.ready()
+          await core.setUserData('referrer', null)
+          const readBack = await core.getUserData('referrer')
+          referrerReadBack =
+            readBack === null || readBack === undefined
+              ? 'null (the referrer is gone)'
+              : `STILL READABLE: ${JSON.stringify(readBack)}`
+          await core.close().catch(() => {})
+        } finally {
+          await node.close().catch(() => {})
+        }
+      },
+      path
+    ))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// The same, with the log cut short instead of holed: the rebuild sees nothing at all, and only the marker says the
+// list was written once.
+const cut = await cutLog(fixture)
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'cut-short former log, both list files missing',
+    path: pathName,
+    sparseBlocks: cut.sparseBlocks,
+    ...(await measure(
+      cut,
       (dir) => {
         rmSync(join(dir, LIST), { force: true })
         rmSync(join(dir, BACKUP), { force: true })
@@ -244,6 +449,9 @@ for (const [pathName, path] of Object.entries(PATHS)) {
 }
 for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 
+if (!asJson)
+  process.stdout.write(`referrer after setUserData('referrer', null): ${referrerReadBack}\n`)
+
 if (asJson) {
   process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`)
 } else {
@@ -251,7 +459,7 @@ if (asJson) {
   for (const row of rows) {
     const detail = row.error ? ` (${row.error})` : ''
     process.stdout.write(
-      `${row.ok ? 'OK  ' : 'FAIL'} ${row.case.padEnd(width)} | ${row.path.padEnd(17)} | saved ${row.saved}/3 | streamed ${row.controlBefore}->${row.control}${detail}\n`
+      `${row.ok ? 'OK  ' : 'FAIL'} ${row.case.padEnd(width)} | ${row.path.padEnd(17)} | saved ${row.saved}/3 | streamed ${row.controlBefore}->${row.control} (${row.controlBytesBefore}->${row.controlBytes} B)${detail}\n`
     )
   }
 }

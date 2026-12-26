@@ -1,6 +1,6 @@
 import { decodeOplog } from 'autobee/lib/encoding.js'
 import b4a from 'b4a'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { logger } from '#logger'
 import { HEX64, decodeOp } from '../protocol.js'
@@ -77,7 +77,7 @@ export async function listedByThisDevice(ctx) {
 // The files this device saved from other devices (kept-copies.json): cache cleanup must never delete them. A missing
 // or damaged list is `lost`: any cached file may then be a saved one, so nothing is deleted until `settle` has put
 // the list together again from other evidence.
-export function createKeptCopies(storage, { write = writeJsonState } = {}) {
+export function createKeptCopies(storage, { write = writeJsonState, isNew = false } = {}) {
   const file = join(storage, 'kept-copies.json')
   const backup = `${file}.bak`
   const kept = new Set()
@@ -108,11 +108,13 @@ export function createKeptCopies(storage, { write = writeJsonState } = {}) {
   }
 
   let lost = !load(file)
-  // The backup may be one change behind, so it is evidence and not the list.
-  if (lost) load(backup)
   // A list that reads as empty is not evidence that nothing is kept: an empty file may be a write that was cut
-  // short, and only this device's own logs name what it saved. Until they have, the list stays unknown.
-  if (!lost && kept.size === 0) lost = true
+  // short, and only this device's own logs name what it saved. So "empty" and "unreadable" are the same answer
+  // here - unknown - and the backup, one change behind, is read for an empty primary too. Skipping it there threw
+  // away the copies it names, and they were then treated as unreferenced.
+  const primaryEmpty = kept.size === 0
+  if (lost || primaryEmpty) load(backup)
+  if (primaryEmpty) lost = true
 
   const save = (path, list) => write(path, [...list], { mode: 0o600, spaces: 0 })
 
@@ -135,6 +137,10 @@ export function createKeptCopies(storage, { write = writeJsonState } = {}) {
     has: (hex) => kept.has(hex),
     [Symbol.iterator]: () => kept.values(),
     isLost: () => lost,
+    // The list file is gone from a store that this start did not create, so it was lost, not never written: nothing
+    // that may have been named in it is deleted. Only a store this start created may read a missing file as empty.
+    // A channel log cut short looks exactly like one that was never used, so the logs cannot stand in for this.
+    listWasLost: () => !existsSync(file) && !isNew,
     // Persist first, then change memory: a failed write leaves both as they were. While the list is lost only the
     // backup is written, because the file itself would read as complete.
     set(hex, on) {

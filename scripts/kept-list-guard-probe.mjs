@@ -139,10 +139,11 @@ async function sparseLog(fixture) {
   cpSync(fixture.original, storage, { recursive: true })
   const node = await createNode({ storage, bootstrap: [], worklet: true, sources: fixture.sources })
   try {
-    const core = node.store.get({ key: b4a.from(fixture.channel, 'hex') })
+    const core = node.store.get({ key: b4a.from(fixture.channel, 'hex'), writable: false })
     await core.ready()
     const length = core.length
-    await core.clear(0, length)
+    // A block that is not there any more: the log can no longer name every copy it once did.
+    await core.clear(0, 1)
     await core.close().catch(() => {})
     return { ...fixture, original: storage, sparseBlocks: length }
   } finally {
@@ -198,14 +199,39 @@ for (const [pathName, path] of Object.entries(PATHS)) {
 // The same, with the list also gone: the copies can then only come from the sparse log, which names none.
 for (const [pathName, path] of Object.entries(PATHS)) {
   const row = {
-    case: 'sparse former log, list also missing',
+    case: 'sparse former log, both list files missing',
     path: pathName,
     sparseBlocks: sparse.sparseBlocks,
-    ...(await measure(sparse, (dir) => rmSync(join(dir, LIST), { force: true }), path))
+    ...(await measure(
+      sparse,
+      (dir) => {
+        rmSync(join(dir, LIST), { force: true })
+        rmSync(join(dir, BACKUP), { force: true })
+      },
+      path
+    ))
   }
   row.ok = row.saved === 3
   rows.push(row)
 }
+// A list that reads as empty with no backup at all: nothing names the copy, and the log itself is whole.
+for (const [pathName, path] of Object.entries(PATHS)) {
+  const row = {
+    case: 'empty list, no backup',
+    path: pathName,
+    ...(await measure(
+      fixture,
+      (dir) => {
+        writeFileSync(join(dir, LIST), JSON.stringify([]))
+        rmSync(join(dir, BACKUP), { force: true })
+      },
+      path
+    ))
+  }
+  row.ok = row.saved === 3
+  rows.push(row)
+}
+// The control: an intact list that does not name the streamed film still allows a reclaim.
 // The control: an intact list that does not name the streamed film still allows a reclaim.
 for (const [pathName, path] of Object.entries(PATHS)) {
   const row = {

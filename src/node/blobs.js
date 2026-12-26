@@ -482,9 +482,11 @@ export async function createBlobs(ctx) {
   function settleKept() {
     if (!kept.isLost()) return Promise.resolve(true)
     settlingKept ||= (async () => {
-      const listed = await listedByThisDevice(ctx)
+      const { copies, complete } = await listedByThisDevice(ctx)
       if (ctx.life.closing) return false
-      kept.settle([...listed, ...jobCopies()])
+      // An answer that is missing a part is not the list: it stays unknown, and nothing is deleted.
+      if (!complete) return false
+      kept.settle([...copies, ...jobCopies()])
       return true
     })()
       .catch((err) => {

@@ -12,13 +12,14 @@ export const KEPT_UNKNOWN =
 const isKeptList = (list) =>
   Array.isArray(list) && list.every((hex) => typeof hex === 'string' && HEX64.test(hex))
 
-// Applies the entries that this device wrote to one channel log.
+// Applies the entries that this device wrote to one channel log. Returns false when a block is missing: a hole
+// means the log no longer names every copy it once did, so what it lists is not the whole answer.
 async function readOwnLog(core, listed, removed) {
   const writer = b4a.toString(core.key, 'hex')
   for (let seq = 0; seq < core.length; seq++) {
-    // A missing block came from another device with this key: this one keeps all that it writes.
     const block = await core.get(seq, { wait: false })
-    const value = block && decodeOplog(block).value
+    if (!block) return false
+    const value = decodeOplog(block).value
     const op = value && decodeOp(value)
     if (op?.type === 'remove') removed.add(op.key)
     if (op?.type !== 'announce') continue
@@ -26,28 +27,34 @@ async function readOwnLog(core, listed, removed) {
     removed.delete(key)
     listed.set(key, op.blobs)
   }
+  return true
 }
 
 // The files of other devices that this device listed in a channel and did not remove. They come from the logs this
 // device wrote, one per channel it ever used. Those are whole on disk, so the answer needs no peer and no vault key,
 // and it also holds while the channel loads, while an account moves, and after the device was paired again.
+//
+// `complete` is false when any of those logs could not be read whole: a list put together from part of the evidence
+// must never stand in for the whole one, or a copy only a missing part named is treated as unreferenced.
 export async function listedByThisDevice(ctx) {
   const { store, coreStorage } = ctx.storage
   const discs = []
   for await (const { discoveryKey } of coreStorage.createCoreStream()) discs.push(discoveryKey)
   const listed = new Map() // entry -> blobsHex
   const removed = new Set()
+  let complete = true
   for (let i = 0; i < discs.length; i += 256) {
     const batch = discs.slice(i, i + 256)
     const infos = await coreStorage.getInfos(batch, { auth: true, head: true, hints: false })
     for (let j = 0; j < batch.length; j++) {
-      if (ctx.life.closing) return []
+      if (ctx.life.closing) return { copies: [], complete: false }
       if (!infos[j]?.auth?.keyPair || !infos[j].head?.length) continue
       const core = store.get({ discoveryKey: batch[j], active: false })
       try {
         await core.ready()
         // Autobee names the channel on each log this device writes; a media file has no such name.
-        if (await core.getUserData('referrer')) await readOwnLog(core, listed, removed)
+        if (await core.getUserData('referrer'))
+          complete = (await readOwnLog(core, listed, removed)) && complete
       } finally {
         await core.close().catch(() => {})
       }
@@ -64,7 +71,7 @@ export async function listedByThisDevice(ctx) {
       await core.close().catch(() => {})
     }
   }
-  return [...copies]
+  return { copies: [...copies], complete }
 }
 
 // The files this device saved from other devices (kept-copies.json): cache cleanup must never delete them. A missing
@@ -103,9 +110,9 @@ export function createKeptCopies(storage, { write = writeJsonState } = {}) {
   let lost = !load(file)
   // The backup may be one change behind, so it is evidence and not the list.
   if (lost) load(backup)
-  // A list that reads as empty while a backup still names copies is not evidence that nothing is kept: the empty
-  // file may be a write that was cut short. The copies the backup names are kept, and the list is put together again.
-  if (!lost && kept.size === 0 && load(backup) && kept.size > 0) lost = true
+  // A list that reads as empty is not evidence that nothing is kept: an empty file may be a write that was cut
+  // short, and only this device's own logs name what it saved. Until they have, the list stays unknown.
+  if (!lost && kept.size === 0) lost = true
 
   const save = (path, list) => write(path, [...list], { mode: 0o600, spaces: 0 })
 

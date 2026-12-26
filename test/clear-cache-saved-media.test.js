@@ -224,7 +224,11 @@ test('cleanup keeps saved copies when their list is lost', async (t) => {
         phone = await createNode({ storage, bootstrap: [], worklet: true, sources })
         await run(phone)
         for (const op of [copied, unfinished, published]) {
-          assert.equal(await heldBlocks(phone, op.blobs), 3, `${name}: a saved copy survived ${what}`)
+          assert.equal(
+            await heldBlocks(phone, op.blobs),
+            3,
+            `${name}: a saved copy survived ${what}`
+          )
         }
         await phone.close()
         phone = null

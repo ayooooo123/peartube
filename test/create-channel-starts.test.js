@@ -43,8 +43,8 @@ function startOptions(storage, { settings, masterSeed: seed = null }) {
   return { ...opts, storage, found: Boolean(settings.found), bootstrap: [], lan: false }
 }
 
-async function session(storage, sent, fn) {
-  const node = await createNode(startOptions(storage, sent))
+async function session(storage, sent, fn, extra = {}) {
+  const node = await createNode({ ...startOptions(storage, sent), ...extra })
   try {
     return await fn(node)
   } finally {
@@ -92,6 +92,36 @@ for (const [app, { create, later }] of Object.entries(APPS)) {
     await session(storage, later, assertWaits)
   })
 }
+
+// A channel this store only joined must not be founded later, not even when its words come back with the mark: the join
+// is the record of the person following the channel, and founding it again makes this device a second writer of it.
+test('a channel this store joined is not founded again when its words return with the mark', async (t) => {
+  const creator = folder(t)
+  const linked = folder(t)
+  const other = identityOf(OTHER)
+  // Another device founds and publishes the channel.
+  await session(creator, { settings: { found: true }, masterSeed }, (node) =>
+    assertCanWrite(node, 'a1')
+  )
+  // This device links the channel with no peer and no blocks, then creates its own.
+  await session(linked, { settings: { tracker: channelKey, mnemonic: PHRASE } }, assertWaits, {
+    join: true
+  })
+  await session(linked, { settings: { found: true }, masterSeed: other.masterSeed }, (node) => {
+    assert.equal(node.status().channel, other.channelKey)
+    assert.equal(node.status().writer, other.channelKey, 'this device founded its own channel')
+  })
+  // The linked words come back with the mark: they must not found the channel this store only joined.
+  await session(linked, { settings: { tracker: channelKey, found: true }, masterSeed }, (node) => {
+    assert.equal(node.status().channel, channelKey)
+    assert.notEqual(
+      node.status().writer,
+      channelKey,
+      'never a second writer of a channel this store joined'
+    )
+    assert.equal(node.status().writable, false)
+  })
+})
 
 test('a mark without words founds nothing', async (t) => {
   const storage = folder(t)

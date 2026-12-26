@@ -75,10 +75,14 @@ export async function createChannel(ctx) {
     if (targetKey) {
       // Runs for every open by key too: it repairs the own-log record that a faulty start replaced.
       const { store } = ctx.storage
-      createdHere = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
+      const opened = await storeSignsGenesis(store, channelNamespaces(targetKey), targetKey)
+      createdHere = opened.signsGenesis
       const idVault = ctx.identity.idVault
       if (!joining && idVault?.channelKey === targetKey) {
-        createdHere ||= ctx.identity.seedIsNew() && !(await holdsBlocks(store, targetKey))
+        // A store that joined this channel before must not found it now, not even with no blocks in it: the join is
+        // the record of the person following the channel, and a second writer forks it for everyone.
+        createdHere ||=
+          ctx.identity.seedIsNew() && !opened.joined && !(await holdsBlocks(store, targetKey))
         if (createdHere) founderKeyPair = idVault.genesisKeyPair
       }
     }

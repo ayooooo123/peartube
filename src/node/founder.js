@@ -16,21 +16,33 @@ export const signsGenesis = (bee) => bee.local.writable && b4a.equals(bee.local.
 // log that refers to this base outranks the record, unless this store founded the base (CREATED). When nothing is
 // proven, the base opens by key with an own log: that can never fork, and it waits until the base admits it.
 //
+// Answers with what this store knows about the base: `signsGenesis` (the base's genesis core is this store's own
+// writer) and `joined` (a log of this store opened the base by key after a join). A bare false cannot tell a channel
+// this store only follows from one it never opened, and a caller that cannot tell them apart founds the channel the
+// person joined, which gives that channel a second history.
+//
 // `unproven`: decides for a store that wrote in the genesis core and has neither a log of its own nor a mark.
 export async function storeSignsGenesis(store, namespaces, keyHex, unproven = async () => true) {
   const key = b4a.from(keyHex, 'hex')
-  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return false
+  const unopened = { signsGenesis: false, joined: false }
+  if (!(await store.storage.hasCore(hypercoreCrypto.discoveryKey(key)))) return unopened
   const genesis = store.get({ key, active: false })
   try {
     await genesis.ready()
     const local = await genesis.getUserData('autobee/local')
-    if (!local || !b4a.equals(local, key)) return false
-    if (await genesis.getUserData(CREATED)) return true
+    if (!local) return unopened
+    if (!b4a.equals(local, key)) {
+      // The record names a log of this store's own: it opened the base as a joined device, not as its creator.
+      const { joined } = await ownLogs(store, namespaces, key)
+      return { signsGenesis: false, joined: Boolean(joined) }
+    }
+    if (await genesis.getUserData(CREATED)) return { signsGenesis: true, joined: false }
     const { joined, fresh } = await ownLogs(store, namespaces, key)
-    if (!joined && genesis.length > 0 && (await unproven())) return true
+    if (!joined && genesis.length > 0 && (await unproven()))
+      return { signsGenesis: true, joined: false }
     await genesis.setUserData('autobee/local', joined || fresh)
     logger.event('warn', 'channel', 'own log restored', { joined: Boolean(joined) })
-    return false
+    return { signsGenesis: false, joined: Boolean(joined) }
   } finally {
     await genesis.close()
   }
@@ -118,8 +130,9 @@ export async function foundsAccount(ctx, store, { names, hasLocal, localHex, joi
       ? ctx.channel.createdHere
       : ctx.identity.seedIsNew() ||
         (await storeSignsGenesis(ctx.storage.store, channelNamespaces(channelKey), channelKey))
+          .signsGenesis
   // A linked device could write in the creator's account log before this rule: the log alone proves nothing.
-  if (await storeSignsGenesis(store, names, accountKey, createdChannel)) return true
+  if ((await storeSignsGenesis(store, names, accountKey, createdChannel)).signsGenesis) return true
   if (hasLocal || joining || ctx.identity.isGuest()) return false
   return (await createdChannel()) && !(await holdsBlocks(store, accountKey))
 }
